@@ -114,7 +114,7 @@ impl Drop for Session {
 
 pub(super) struct CpuTrace {
     session: Session,
-    reader: JoinHandle<Result<Switches, Error>>,
+    reader: Option<JoinHandle<Result<Switches, Error>>>,
 }
 
 impl CpuTrace {
@@ -172,10 +172,15 @@ impl CpuTrace {
                 }
                 Ok(*events)
             })?;
-        let trace = Self { session, reader };
+        let mut trace = Self {
+            session,
+            reader: Some(reader),
+        };
         if rx.recv().is_err() {
             return Err(trace
                 .reader
+                .take()
+                .expect("reader just started")
                 .join()
                 .ok()
                 .and_then(Result::err)
@@ -188,10 +193,12 @@ impl CpuTrace {
         self.session.stop()?;
         let mut switches = self
             .reader
+            .take()
+            .expect("single trace consumer")
             .join()
             .map_err(|_| Error::Check("CSwitch consumer interrupted"))??
             .events;
-        switches.sort_unstable_by_key(|&(time, _)| time);
+        switches.sort_unstable();
         if switches.is_empty() {
             return Err(Error::Check("UI thread produced no CSwitch events"));
         }
@@ -222,5 +229,52 @@ impl CpuTrace {
             result.push(Duration::from_secs_f64(ticks as f64 / hz as f64));
         }
         Ok(result)
+    }
+}
+impl Drop for CpuTrace {
+    fn drop(&mut self) {
+        let _ = self.session.stop();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::RecvTimeoutError;
+
+    #[test]
+    fn abandoning_trace_waits_for_the_consumer_to_finish() {
+        let (allow, wait) = mpsc::sync_channel(0);
+        let (enter, dropping) = mpsc::sync_channel(0);
+        let (exit, done) = mpsc::sync_channel(0);
+        // This models an already stopped ETW session whose consumer is still
+        // unwinding. It also exercises Drop on a machine without CSwitch privileges.
+        let reader = thread::spawn(move || {
+            wait.recv().unwrap();
+            Ok(Switches {
+                tid: 0,
+                events: Vec::new(),
+            })
+        });
+        let trace = CpuTrace {
+            session: Session(None),
+            reader: Some(reader),
+        };
+        let dropper = thread::spawn(move || {
+            enter.send(()).unwrap();
+            drop(trace);
+            exit.send(()).unwrap();
+        });
+        dropping.recv().unwrap();
+        assert_eq!(
+            done.recv_timeout(Duration::from_millis(40)),
+            Err(RecvTimeoutError::Timeout)
+        );
+        allow.send(()).unwrap();
+        done.recv_timeout(Duration::from_secs(3)).unwrap();
+        dropper.join().unwrap();
     }
 }

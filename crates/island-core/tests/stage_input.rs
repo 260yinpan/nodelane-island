@@ -317,7 +317,7 @@ fn alert_and_expanded_anchor_cannot_be_dragged_and_clicking_a_banner_button_ends
     h.ticks(180);
     let mut button = None;
     h.stage.draw_commands(|cmd| {
-        if cmd.interactive && matches!(cmd.paint, Paint::Button) {
+        if cmd.interactive && matches!(cmd.paint, Paint::Button(_)) {
             button = Some(cmd.rect.midpoint());
         }
     });
@@ -329,7 +329,7 @@ fn alert_and_expanded_anchor_cannot_be_dragged_and_clicking_a_banner_button_ends
     h.ticks(90);
     let mut pressed = false;
     h.stage.draw_commands(|cmd| {
-        if matches!(cmd.paint, Paint::Button) && cmd.interactive {
+        if matches!(cmd.paint, Paint::Button(_)) && cmd.interactive {
             near(cmd.button_feedback, 2.);
             near(cmd.scale, 0.94);
             pressed = true;
@@ -474,7 +474,7 @@ fn updates_while_holding_a_keyed_button_route_click_to_the_latest_view_path() {
     h.ticks(180);
     let mut point = None;
     h.stage.draw_commands(|cmd| {
-        if matches!(cmd.paint, Paint::Button) {
+        if matches!(cmd.paint, Paint::Button(_)) {
             point = Some(cmd.rect.midpoint());
         }
     });

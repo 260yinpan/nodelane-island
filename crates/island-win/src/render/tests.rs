@@ -17,6 +17,8 @@ use windows::{
     core::w,
 };
 
+mod regressions;
+
 struct Desktop {
     gpu: Renderer,
     stage: Stage<TextLayouts>,
@@ -282,16 +284,21 @@ fn expanded_shadow_matches_both_gaussian_layers_after_rebuilding_the_pipeline() 
 }
 
 fn read_first_layer(d: &Desktop) -> Result<Pixels> {
+    read_layer(d, 0)
+}
+
+fn read_layer(d: &Desktop, index: u32) -> Result<Pixels> {
     let surface = &d.gpu.pool[d.gpu.order[0]];
     let origin = surface.offset.unwrap();
     let view = &surface.buffers.as_ref().unwrap().layers.view;
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-    // SAFETY: The staging copy owns its storage. Read subresource zero using
+    // SAFETY: The staging copy owns its storage. Read the selected array slice using
     // the driver's RowPitch and unmap before releasing its last reference.
     unsafe {
         let source: ID3D11Texture2D = view.GetResource()?.cast()?;
         source.GetDesc(&mut desc);
+        assert!(index < desc.ArraySize);
         desc.BindFlags = 0;
         desc.MiscFlags = 0;
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
@@ -300,13 +307,13 @@ fn read_first_layer(d: &Desktop) -> Result<Pixels> {
         d.gpu.context.CopyResource(&copy, &source);
         d.gpu
             .context
-            .Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+            .Map(&copy, index, D3D11_MAP_READ, 0, Some(&mut map))?;
         let mut bgra = Vec::with_capacity((desc.Width * desc.Height * 4) as usize);
         for y in 0..desc.Height {
             let row = map.pData.cast::<u8>().add((y * map.RowPitch) as usize);
             bgra.extend_from_slice(slice::from_raw_parts(row, desc.Width as usize * 4));
         }
-        d.gpu.context.Unmap(&copy, 0);
+        d.gpu.context.Unmap(&copy, index);
         Ok(Pixels {
             left: origin.0.round() as i32,
             top: origin.1.round() as i32,
@@ -745,6 +752,7 @@ fn numeric_glyphs_fade_through_four_dip_at_both_window_edges() -> Result<()> {
     d.capture(None)?;
     d.activity("first", 1, digits("8"));
     let mut covered = [0; 3];
+    let mut lateral = [0; 2];
     for ms in [25, 20, 20, 25, 25] {
         d.advance(Duration::from_millis(ms));
         d.capture(None)?;
@@ -755,10 +763,10 @@ fn numeric_glyphs_fade_through_four_dip_at_both_window_edges() -> Result<()> {
             let (reference, w) = digit_layer(&mut d, i, false)?;
             let (masked, _) = digit_layer(&mut d, i, true)?;
             for y in (w.y * d.scale).ceil() as i32 - 3..(w.bottom() * d.scale).floor() as i32 + 3 {
-                for x in (w.x * d.scale).ceil() as i32 + 1..(w.right() * d.scale).floor() as i32 - 1
+                for x in (w.x * d.scale).floor() as i32 - 3..(w.right() * d.scale).ceil() as i32 + 3
                 {
                     let alpha = pixel(&reference, x, y)[3];
-                    if alpha < 20 {
+                    if alpha < 5 {
                         continue;
                     }
                     let py = (y as f32 + 0.5) / d.scale;
@@ -779,6 +787,12 @@ fn numeric_glyphs_fade_through_four_dip_at_both_window_edges() -> Result<()> {
                     }
                     if gain == 1. {
                         covered[2] += 1;
+                        let px = (x as f32 + 0.5) / d.scale;
+                        if px < w.x {
+                            lateral[0] += 1;
+                        } else if px > w.right() {
+                            lateral[1] += 1;
+                        }
                     }
                 }
             }
@@ -787,6 +801,10 @@ fn numeric_glyphs_fade_through_four_dip_at_both_window_edges() -> Result<()> {
     assert!(
         covered.into_iter().all(|n| n > 5),
         "upper/lower/middle={covered:?}"
+    );
+    assert!(
+        lateral.into_iter().all(|n| n > 2),
+        "blurred pixels outside the rolling digit's left/right edges: {lateral:?}"
     );
     Ok(())
 }
@@ -1067,50 +1085,74 @@ fn fifty_detach_fuse_cycles_reuse_gpu_pool_and_windows_handles() -> Result<()> {
     };
 
     const CYCLES: usize = 50;
-    // Exercise a full workload before opening the measurement window. The
-    // Windows graphics runtime initializes background workers during long runs.
+    let start = Instant::now();
+    let sample = |gpu: &Renderer| -> Result<_> {
+        let counts = usage(gpu, &fence)?;
+        Ok((start.elapsed(), counts))
+    };
+    // Use the same three checkpoints on every run. A late process-wide USER
+    // allocation was observed around 94 s while the pool and GDI stayed stable.
     for _ in 0..5 + CYCLES {
         cycle(&mut d, &mut region)?;
     }
-    let initial = pool(&d.gpu)?;
-    // Querying DXGI memory for the first time may start a driver worker.
-    // Initialize the counters themselves before measuring any deltas.
-    let _ = usage(&d.gpu, &fence)?;
-    let before = usage(&d.gpu, &fence)?;
+    let (t55, at55) = sample(&d.gpu)?;
+    let pool55 = pool(&d.gpu)?;
+    for _ in 0..CYCLES {
+        cycle(&mut d, &mut region)?;
+    }
+    let (t105, at105) = sample(&d.gpu)?;
+    let pool105 = pool(&d.gpu)?;
     let first = d.gpu.presents;
     for _ in 0..CYCLES {
         cycle(&mut d, &mut region)?;
     }
-    let after = usage(&d.gpu, &fence)?;
-    let final_pool = pool(&d.gpu)?;
-    let buckets: Vec<_> = final_pool
+    let (t155, at155) = sample(&d.gpu)?;
+    let pool155 = pool(&d.gpu)?;
+    for (round, elapsed, counts) in [(55, t55, &at55), (105, t105, &at105), (155, t155, &at155)] {
+        println!("cycle={round} elapsed={elapsed:?} usage={counts:?}");
+    }
+    let buckets: Vec<_> = pool155
         .iter()
         .map(|&(_, _, size, buffers, targets)| (size, buffers, targets))
         .collect();
     println!(
-        "50 detach/fuse cycles, presents={}, (bucket, swap buffers, D2D layers)={buckets:?}, before={before:?} after={after:?}",
+        "50 detach/fuse cycles, presents={}, (bucket, swap buffers, D2D layers)={buckets:?}",
         d.gpu.presents - first
     );
+    assert_eq!(pool55.len(), 2);
     assert_eq!(
-        initial, final_pool,
-        "swap-chain and visual identities, buffer capacities and layer counts"
+        pool55, pool105,
+        "swap-chain identities and capacities at cycle 105"
     );
-    assert_eq!(final_pool.len(), 2);
-    assert!(before.gdi > 0 && before.user > 0);
+    assert_eq!(
+        pool55, pool155,
+        "swap-chain identities and capacities at cycle 155"
+    );
     assert!(
-        after.process <= before.process && after.gdi <= before.gdi && after.user <= before.user,
-        "before={before:?} after={after:?}"
+        [&at55, &at105, &at155]
+            .iter()
+            .all(|s| s.gdi > 0 && s.user > 0 && s.process > 0)
     );
-    for (first, last) in [
-        (before.local, after.local),
-        (before.nonlocal, after.nonlocal),
-    ] {
-        assert_eq!(first.is_some(), last.is_some(), "DXGI segment availability");
-        if let (Some(first), Some(last)) = (first, last) {
-            assert!(
-                last <= first,
-                "DXGI segment use in bytes: {first} -> {last}"
-            );
+    assert!(
+        at155.process <= at105.process && at155.user <= at105.user,
+        "105: {at105:?}, 155: {at155:?}"
+    );
+    for (round, baseline) in [(55, &at55), (105, &at105)] {
+        assert!(
+            at155.gdi <= baseline.gdi,
+            "{round}: {baseline:?}, 155: {at155:?}"
+        );
+        for (first, last) in [
+            (baseline.local, at155.local),
+            (baseline.nonlocal, at155.nonlocal),
+        ] {
+            assert_eq!(first.is_some(), last.is_some(), "DXGI segment availability");
+            if let (Some(first), Some(last)) = (first, last) {
+                assert!(
+                    last <= first,
+                    "DXGI segment bytes, cycle {round}: {first}, cycle 155: {last}"
+                );
+            }
         }
     }
     Ok(())

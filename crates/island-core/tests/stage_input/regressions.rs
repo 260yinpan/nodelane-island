@@ -589,7 +589,7 @@ fn five_dip_pointer_drift_on_ineligible_drag_targets_still_clicks() {
     h.ticks(180);
     let mut button = None;
     h.stage.draw_commands(|d| {
-        if matches!(d.paint, Paint::Button) {
+        if matches!(d.paint, Paint::Button(_)) {
             button = Some(d.rect.midpoint());
         }
     });
@@ -726,4 +726,114 @@ fn restoring_a_high_priority_activity_directly_to_its_placement_preserves_the_do
         assert_eq!(h.stage.arbiter().decision().primary, selected);
         assert_eq!(h.detached().count(), 1);
     }
+}
+
+#[test]
+fn hovering_a_full_width_primary_preserves_the_dock_layout_gap() {
+    let mut h = Host::new(false);
+    let mut wide = snapshot("wide", 2);
+    wide.views.compact_leading = Some(View::progress(0.4, None));
+    wide.views.compact_trailing = Some(View::progress(0.6, None));
+    h.upsert(wide);
+    h.upsert(snapshot("second", 1));
+    h.ticks(180);
+    near(
+        h.blob(&BlobId::Anchor(Anchor::Primary)).contour.blob.width,
+        280.,
+    );
+    h.input(Input::Move(h.center(Anchor::Primary)));
+    h.ticks(180);
+    let frame = h.stage.frame();
+    let primary = h.blob(&BlobId::Anchor(Anchor::Primary)).contour;
+    let minimal = h.blob(&BlobId::Anchor(Anchor::Minimal)).contour;
+    near(primary.blob.width, 280. * 1.025);
+    assert!(contour_gap(primary, minimal) < 9.5);
+    assert!(frame.clusters.iter().all(|c| c.couplings().is_empty()));
+}
+
+#[test]
+fn moving_between_expanded_buttons_keeps_only_the_initial_hover_delay() {
+    let mut h = Host::new(false);
+    let mut item = snapshot("actions", 1);
+    item.views.expanded.bottom = Some(View::hstack(
+        10.,
+        vec![
+            View::button(View::text("Left", TextStyle::Label)).key("left"),
+            View::button(View::text("Right", TextStyle::Label)).key("right"),
+        ],
+    ));
+    h.upsert(item);
+    h.ticks(180);
+    h.click(h.center(Anchor::Primary));
+    h.ticks(180);
+    h.input(Input::Leave);
+    let buttons = |h: &Host| {
+        let mut buttons = Vec::new();
+        h.stage.draw_commands(|cmd| {
+            if cmd.interactive && matches!(cmd.paint, Paint::Button(_)) {
+                buttons.push((cmd.rect.midpoint(), cmd.button_feedback));
+            }
+        });
+        buttons
+    };
+    let first = buttons(&h);
+    assert_eq!(first.len(), 2);
+    h.input(Input::Move(first[0].0));
+    let entered = h.now;
+    assert_eq!(
+        h.stage.next_deadline(),
+        Some(entered + Duration::from_millis(80))
+    );
+    advance_by(&mut h, Duration::from_millis(35));
+    h.input(Input::Move(first[1].0));
+    assert_eq!(
+        h.stage.next_deadline(),
+        Some(entered + Duration::from_millis(80))
+    );
+    near(buttons(&h)[1].1, 0.);
+    h.ticks(180);
+    near(buttons(&h)[1].1, 1.);
+    h.input(Input::Move(first[0].0));
+    assert!(h.stage.next_deadline().is_none());
+    h.tick();
+    let feedback = buttons(&h);
+    assert!(feedback[0].1 > 0. && feedback[1].1 < 1.);
+}
+
+#[test]
+fn deep_overlap_joins_only_the_attached_or_dragged_pair_until_reduced_motion() {
+    let mut h = Host::new(false);
+    h.upsert(snapshot("first", 2));
+    h.upsert(snapshot("second", 1));
+    h.ticks(180);
+    let primary = BlobId::Anchor(Anchor::Primary);
+    let expanded = BlobId::Expanded(Anchor::Primary);
+    let link = |h: &Host, partner: &BlobId| {
+        h.stage.frame().clusters.iter().find_map(|c| {
+            c.couplings().iter().find_map(|edge| {
+                let ids =
+                    [edge.a, edge.b].map(|i| &h.stage.frame().blobs[c.blobs()[usize::from(i)]].id);
+                (ids.contains(&&primary) && ids.contains(&partner)).then_some(edge.k)
+            })
+        })
+    };
+    h.click(h.center(Anchor::Primary));
+    h.tick();
+    assert!(contour_gap(h.blob(&primary).contour, h.blob(&expanded).contour) <= -24.);
+    assert_eq!(link(&h, &expanded), Some(0.));
+    h.input(Input::ReducedMotion(true));
+    h.tick();
+    assert_eq!(link(&h, &expanded), None);
+    h.input(Input::OutsideDown);
+    h.input(Input::ReducedMotion(false));
+    h.ticks(180);
+    let start = h.center(Anchor::Primary);
+    h.begin_drag(Anchor::Primary, Point::new(start.x, start.y + 4.));
+    h.tick();
+    let lifted = BlobId::Anchor(Anchor::Detached(id("first")));
+    assert!(contour_gap(h.blob(&primary).contour, h.blob(&lifted).contour) <= -24.);
+    assert_eq!(link(&h, &lifted), Some(0.));
+    h.input(Input::ReducedMotion(true));
+    h.tick();
+    assert_eq!(link(&h, &lifted), None);
 }

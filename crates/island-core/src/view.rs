@@ -285,7 +285,10 @@ pub enum ViewKind {
     /// Immediate-mode vector commands recorded off the UI thread (`ui.canvas`).
     Canvas(Canvas),
     /// Clickable area. The host keeps only the newest callback for the node identity.
-    Button(Box<View>),
+    Button {
+        child: Box<View>,
+        accent: Option<Color>,
+    },
 }
 
 /// Cross-axis alignment of stack children.
@@ -571,7 +574,17 @@ impl View {
     }
 
     pub fn button(child: View) -> Self {
-        Self::new(ViewKind::Button(Box::new(child)))
+        Self::new(ViewKind::Button {
+            child: Box::new(child),
+            accent: None,
+        })
+    }
+
+    pub fn accent_button(child: View, accent: Color) -> Self {
+        Self::new(ViewKind::Button {
+            child: Box::new(child),
+            accent: Some(accent),
+        })
     }
 
     pub fn spacer(min: f32) -> Self {

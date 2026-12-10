@@ -58,7 +58,8 @@ impl Constants {
             count: c.blobs().len() as u32,
             ..Default::default()
         };
-        // Name each connected component by its highest Z slot, then number in paint order.
+        // An explicit edge joins the silhouettes even when its smoothing width is zero.
+        // Name each connected component by its highest Z slot, in paint order.
         let mut roots = std::array::from_fn::<_, MAX_CLUSTER_BLOBS, _>(|i| i);
         for e in c.folds() {
             let (a, b) = (roots[e.a as usize], roots[e.b as usize]);
@@ -151,6 +152,7 @@ pub(super) struct Surface {
     pub members: Vec<BlobId>,
     pub revisions: [u64; MAX_CLUSTER_BLOBS],
     pub last: Option<Constants>,
+    pub has_overlay: bool,
     pub buffers: Option<Buffers>,
     pub presents: u64,
 }
@@ -213,6 +215,7 @@ impl Surface {
                 members: Vec::with_capacity(MAX_CLUSTER_BLOBS),
                 revisions: [0; MAX_CLUSTER_BLOBS],
                 last: None,
+                has_overlay: false,
                 buffers: None,
                 presents: 0,
             })

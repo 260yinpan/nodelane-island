@@ -238,8 +238,11 @@ impl Painter {
 
     fn prepare_image(&mut self, src: &Arc<DecodedImage>) -> Result<()> {
         let key = (src.source_hash, src.width, src.height);
-        if !self.images.contains_key(&key) {
-            self.images.retain(|_, i| i.source.strong_count() > 0);
+        if let Some(hit) = self.images.get_mut(&key) {
+            if hit.source.strong_count() == 0 {
+                hit.source = Arc::downgrade(src);
+            }
+        } else {
             let pitch = src.width.checked_mul(4).ok_or(E_INVALIDARG)?;
             if pitch == 0
                 || src.height == 0
@@ -272,6 +275,11 @@ impl Painter {
             self.image.SetBitmap(&self.images[&key].bitmap);
         }
         Ok(())
+    }
+
+    pub fn prune_caches(&mut self) {
+        self.images.retain(|_, i| i.source.strong_count() > 0);
+        self.paths.retain(|_, p| p.points.strong_count() > 0);
     }
 
     fn primitive(&mut self, c: &DrawCommand<'_>, r: Rect) -> Result<()> {
@@ -349,19 +357,28 @@ impl Painter {
                     self.image.SetOpacity(c.opacity);
                     self.dc
                         .FillRoundedRectangle(&rounded(r, c.radius), &self.image);
+                    self.image.SetBitmap(None);
                 }
-                Paint::Button => {
+                Paint::Button(accent) => {
+                    let (idle, hover, pressed) = accent.map_or(
+                        (
+                            Color::SURFACE_SUBTLE,
+                            Color::SURFACE_HOVER,
+                            Color::SURFACE_PRESSED,
+                        ),
+                        Color::accent_button_tints,
+                    );
                     let t = c.button_feedback;
                     let (from, to, f) = if t <= 1. {
-                        (Color::SURFACE_SUBTLE, Color::SURFACE_HOVER, t)
+                        (idle, hover, t)
                     } else {
-                        (Color::SURFACE_HOVER, Color::SURFACE_PRESSED, t - 1.)
+                        (hover, pressed, t - 1.)
                     };
                     let alpha =
                         (f32::from(from.a) + (f32::from(to.a) - f32::from(from.a)) * f) / 255.;
                     dc.FillRoundedRectangle(
                         &rounded(r, c.radius),
-                        self.ink(Color::TEXT_PRIMARY, alpha * c.opacity),
+                        self.ink(from.with_alpha(1.), alpha * c.opacity),
                     );
                 }
                 Paint::Progress(p) => {
@@ -379,7 +396,7 @@ impl Painter {
                 }
                 Paint::Ring(p) => {
                     let side = r.height.min(r.width);
-                    let stroke = 2. * c.scale;
+                    let stroke = (side / 11.).clamp(2., 4.) * c.scale;
                     let radius = ((side - stroke) * 0.5).max(0.);
                     let (x, y) = r.center();
                     let ellipse = D2D1_ELLIPSE {
@@ -477,8 +494,9 @@ impl Painter {
                     } => {
                         if let Some((first, tail)) = points.split_first() {
                             let key = (points.as_ptr() as usize, *closed, *fill);
-                            if !self.paths.contains_key(&key) {
-                                self.paths.retain(|_, p| p.points.strong_count() > 0);
+                            if let std::collections::hash_map::Entry::Vacant(entry) =
+                                self.paths.entry(key)
+                            {
                                 let geometry = dc.GetFactory()?.CreatePathGeometry()?;
                                 let sink = geometry.Open()?;
                                 sink.BeginFigure(
@@ -498,13 +516,10 @@ impl Painter {
                                     D2D1_FIGURE_END_OPEN
                                 });
                                 sink.Close()?;
-                                self.paths.insert(
-                                    key,
-                                    CachedPath {
-                                        points: Arc::downgrade(points),
-                                        geometry,
-                                    },
-                                );
+                                entry.insert(CachedPath {
+                                    points: Arc::downgrade(points),
+                                    geometry,
+                                });
                             }
                             let geometry = &self.paths[&key].geometry;
                             let brush = self.ink(*color, alpha);
@@ -538,24 +553,27 @@ impl Painter {
         // SAFETY: The scratch bitmap is a source only after switching back to the
         // content target. Blur is applied before the fixed screen-space digit mask.
         unsafe {
-            if c.blur > 0. {
+            let effect = if c.blur > 0. {
                 self.dc.SetTarget(&layers.scratch);
                 self.dc.Clear(None);
-                let result = self.primitive(&c, r);
-                // Finish the scratch draw before Gaussian Blur samples this bitmap.
-                self.dc.Flush(None, None)?;
+                let draw = self.primitive(&c, r);
+                let flush = self.dc.Flush(None, None);
                 self.dc.SetTarget(target);
-                result?;
-                self.blur.SetInput(0, &layers.scratch, true);
+                super::finish_draw(draw, flush)?;
                 self.blur.SetValue(
                     D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
                     D2D1_PROPERTY_TYPE_FLOAT,
                     &c.blur.to_ne_bytes(),
                 )?;
-            }
+                Some(self.blur.GetOutput()?)
+            } else {
+                None
+            };
             self.dc.SetTransform(&Matrix3x2::identity());
             let mask = c.digit_window.map(local);
             if let Some(w) = mask {
+                let pad = 3. * c.blur + 1.;
+                let bounds = Rect::new(w.x - pad, w.y, w.width + 2. * pad, w.height);
                 for (brush, start, end) in [
                     (&self.fade[0], w.y, w.y + 4.),
                     (&self.fade[1], w.bottom(), w.bottom() - 4.),
@@ -563,33 +581,30 @@ impl Painter {
                     brush.SetStartPoint(Vector2::new(0., start));
                     brush.SetEndPoint(Vector2::new(0., end));
                     let mut parameters = D2D1_LAYER_PARAMETERS1 {
-                        contentBounds: rect(w),
+                        contentBounds: rect(bounds),
                         maskTransform: Matrix3x2::identity(),
                         opacity: 1.,
-                        opacityBrush: ManuallyDrop::new(Some(brush.cast()?)),
+                        opacityBrush: ManuallyDrop::new(Some(brush.clone().into())),
                         ..Default::default()
                     };
                     self.dc.PushLayer(&parameters, None);
                     ManuallyDrop::drop(&mut parameters.opacityBrush);
                 }
             }
-            let result = if c.blur > 0. {
-                let output = self.blur.GetOutput()?;
+            let result = if let Some(output) = &effect {
+                self.blur.SetInput(0, &layers.scratch, true);
                 self.dc.PushAxisAlignedClip(
                     &rect(r.outset(3. * c.blur + 1.)),
                     D2D1_ANTIALIAS_MODE_ALIASED,
                 );
                 self.dc.DrawImage(
-                    &output,
+                    output,
                     None,
                     None,
                     D2D1_INTERPOLATION_MODE_LINEAR,
                     D2D1_COMPOSITE_MODE_SOURCE_OVER,
                 );
                 self.dc.PopAxisAlignedClip();
-                // Submit the effect before the next command clears its shared input bitmap.
-                self.dc.Flush(None, None)?;
-                self.blur.SetInput(0, None, true);
                 Ok(())
             } else {
                 self.primitive(&c, r)
@@ -598,7 +613,14 @@ impl Painter {
                 self.dc.PopLayer();
                 self.dc.PopLayer();
             }
-            result
+            if effect.is_some() {
+                // Submit the masked effect before another command reuses the scratch bitmap.
+                let flush = self.dc.Flush(None, None);
+                self.blur.SetInput(0, None, true);
+                super::finish_draw(result, flush)
+            } else {
+                result
+            }
         }
     }
 
@@ -622,12 +644,16 @@ impl Painter {
         // SAFETY: The caption is drawn into the same SDF-masked cluster target.
         unsafe {
             self.dc.SetTransform(&Matrix3x2::identity());
-            let y = r.bottom() - height;
-            self.dc.FillRectangle(
-                &rect(Rect::new(r.x, y, r.width, height)),
-                self.ink(Color::ISLAND_BG, 1.),
-            );
-            let mut x = r.x + 12.;
+            let expanded = r.height >= 80.;
+            let inset = if expanded { 24. } else { 12. };
+            let y = r.bottom() - height - if expanded { 6. } else { 0. };
+            if !expanded {
+                self.dc.FillRectangle(
+                    &rect(Rect::new(r.x, y, r.width, height)),
+                    self.ink(Color::ISLAND_BG, 1.),
+                );
+            }
+            let mut x = r.x + inset;
             for ch in s.chars() {
                 let mut glyph = [0; 4];
                 let (layout, Size { width, .. }) = self.layouts.layout(
@@ -646,5 +672,22 @@ impl Painter {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+impl Painter {
+    pub(super) fn cache_counts(&self) -> (usize, usize) {
+        (self.images.len(), self.paths.len())
+    }
+
+    pub(super) fn has_image_binding(&self) -> bool {
+        // SAFETY: The test inspects the bitmap brush on its owning D2D thread.
+        unsafe { self.image.GetBitmap().is_ok() }
+    }
+
+    pub(super) fn has_blur_input(&self) -> bool {
+        // SAFETY: The owning test reads the Gaussian Blur effect's sole input slot.
+        unsafe { self.blur.GetInput(0).is_ok() }
     }
 }

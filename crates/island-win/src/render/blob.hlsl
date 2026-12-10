@@ -39,15 +39,15 @@ float shadow(float3 d, float sigma) {
     float tail = gaussian_tail(2.0);
     return saturate((gaussian_tail(clamp(distance_px(d)/sigma,-2,2))-tail)/(1.0-2.0*tail));
 }
-float3 bridge(float3 a, float3 b, float k) {
-    float h = saturate(0.5 + 0.5*(b.x-a.x)/k);
+float3 bridge(float3 a, float3 b, float k, float h) {
     float3 field = lerp(b,a,h);
     field.x -= k*h*(1-h);
     return field;
 }
 
 float4 pixel(float4 position : SV_Position) : SV_Target {
-    float3 distances[8];
+    float3 distances[8], strokes[8];
+    float opacities[8];
     float4 result = 0;
     [loop] for (uint group=0; group<groups; ++group) {
         float nearest=1e20, opacity=0, base=0, shade=0;
@@ -64,18 +64,26 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
             float contact = shadow(contour(p-float2(0,b.contact_y),b),b.contact_sigma)*b.contact_alpha;
             float s = (key + (1-key)*contact)*b.opacity;
             shade = s + shade*(1-s);
+            float t = saturate(0.5 + p.y / max(2*b.half_size.y,1e-4));
+            strokes[i] = b.stroke.rgb * lerp(b.stroke.a,b.bottom,t) * b.opacity;
+            opacities[i] = b.opacity;
             if (d.x <= nearest) {
                 nearest = d.x;
                 field = d;
-                float t = saturate(0.5 + p.y / max(2*b.half_size.y,1e-4));
-                stroke = b.stroke.rgb * lerp(b.stroke.a,b.bottom,t) * b.opacity;
+                stroke = strokes[i];
                 opacity = b.opacity;
             }
         }
         [loop] for (uint j=0; j<links; ++j) {
             Coupling e = edges[j];
             if (e.layer == group) {
-                field = bridge(distances[e.a],distances[e.b],e.k);
+                float3 a=distances[e.a], b=distances[e.b];
+                float h = e.k <= 1e-4 ? step(a.x,b.x) : saturate(0.5+0.5*(b.x-a.x)/e.k);
+                field = bridge(a,b,e.k,h);
+                stroke = lerp(strokes[e.b],strokes[e.a],h);
+                opacity = lerp(opacities[e.b],opacities[e.a],h);
+                strokes[e.b]=stroke;
+                opacities[e.b]=opacity;
                 distances[e.b] = field;
             }
         }
@@ -86,7 +94,8 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
         float fill = max(base,cover*opacity);
         float alpha = fill + (1-fill)*shade;
         // Content carries its own animated opacity (including anchor absorption).
-        float4 layer = float4(ink.rgb*cover + stroke*rim*(1-ink.a), max(ink.a*cover,alpha));
+        float ink_a = ink.a*cover;
+        float4 layer = float4(ink.rgb*cover + stroke*rim*(1-ink_a), ink_a + alpha*(1-ink_a));
         result = layer + result*(1-layer.a);
     }
     return result;

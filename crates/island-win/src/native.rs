@@ -92,7 +92,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 LRESULT(0)
             }
             WM_DPICHANGED => {
-                let monitor = MonitorFromRect(l.0 as *const RECT, MONITOR_DEFAULTTONEAREST);
+                let monitor = if l.0 == 0 {
+                    MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+                } else {
+                    MonitorFromRect(l.0 as *const RECT, MONITOR_DEFAULTTONEAREST)
+                };
                 let _ = PostMessageW(
                     Some(hwnd),
                     ENVIRONMENT,

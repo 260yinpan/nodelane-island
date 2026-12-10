@@ -22,6 +22,11 @@ pub enum BlobId {
     Expanded(Anchor),
 }
 impl BlobId {
+    pub fn anchor(&self) -> &Anchor {
+        match self {
+            Self::Anchor(a) | Self::Expanded(a) => a,
+        }
+    }
     pub(crate) fn fullscreen_visible(&self) -> bool {
         matches!(
             self,
@@ -95,6 +100,8 @@ pub struct SceneBlob {
 #[derive(Clone, Copy, Debug, Default)]
 struct Bridge {
     connected: bool,
+    // A connected pair admitted to the cluster shares a silhouette even at k=0.
+    joined: bool,
     k: Spring,
 }
 
@@ -343,7 +350,7 @@ impl Body {
     pub fn coupled_to_dock(&self) -> bool {
         self.bridges
             .iter()
-            .any(|b| b.k.value > 0. || !b.k.is_settled())
+            .any(|b| b.joined || b.k.value > 0. || !b.k.is_settled())
     }
     pub fn settled(&self) -> bool {
         (self.wait_shape.is_some() || self.geom.settled() && self.exponent.is_settled())
@@ -380,6 +387,7 @@ pub(crate) fn bridges(bodies: &mut [Body], reduced: bool, dt: f32) {
         for (bridge, other) in body.bridges.iter_mut().zip(dock) {
             let Some(other) = other else {
                 bridge.connected = false;
+                bridge.joined = false;
                 bridge.k.snap(0.);
                 continue;
             };
@@ -398,12 +406,14 @@ pub(crate) fn bridges(bodies: &mut [Body], reduced: bool, dt: f32) {
                 }
             };
             if reduced {
+                bridge.joined = false;
                 bridge.k.snap(0.);
             } else {
-                if !admitted && target > 0. && free > 0 {
+                if !admitted && (bridge.connected || target > 0.) && free > 0 {
                     admitted = true;
                     free -= 1;
                 }
+                bridge.joined = admitted && bridge.connected;
                 bridge.k.target = if admitted { target } else { 0. };
                 bridge.k.advance(dt, Preset::MICRO, Limits::DIP);
             }
@@ -433,7 +443,7 @@ pub struct Cluster {
     nlinks: usize,
 }
 impl Cluster {
-    /// Evaluate these positive-k folds in order. Each operation combines the fields
+    /// Fold connected pairs in order. A zero-width edge uses the exact union. Each operation combines the fields
     /// at slots a and b and stores the result at b, the component's higher Z slot.
     pub fn folds(&self) -> impl Iterator<Item = Coupling> + '_ {
         let mut roots = std::array::from_fn::<_, MAX_CLUSTER_BLOBS, _>(|i| i as u8);
@@ -529,8 +539,7 @@ impl Cluster {
         self.count += 1;
     }
     fn couple(&mut self, a: usize, b: usize, k: f32) {
-        if k > 0.
-            && self.nlinks < self.links.len()
+        if self.nlinks < self.links.len()
             && let (Ok(a), Ok(b)) = (
                 self.blobs().binary_search(&a),
                 self.blobs().binary_search(&b),
@@ -539,7 +548,8 @@ impl Cluster {
             self.links[self.nlinks] = Coupling {
                 a: a.min(b) as u8,
                 b: a.max(b) as u8,
-                k,
+                // A spring may overshoot zero. Its sampled width is a length.
+                k: k.max(0.),
             };
             self.nlinks += 1;
         }
@@ -548,7 +558,7 @@ impl Cluster {
 
 #[derive(Debug, Default)]
 pub struct Frame {
-    /// Low to high Z. A zero-coupling overlap is painted as separate shapes.
+    /// Low to high Z. Unconnected overlapping Blobs retain their own silhouettes.
     pub blobs: Vec<SceneBlob>,
     pub clusters: Vec<Cluster>,
 }
@@ -582,11 +592,21 @@ impl Frame {
         if let [Some(a), Some(b)] = dock
             && !reduced
         {
-            self.clusters[0].couple(
-                a,
-                b,
-                k_meta(contour_gap(self.blobs[a].contour, self.blobs[b].contour)),
-            );
+            let layout_contour = |i: usize| {
+                let body = bodies
+                    .iter()
+                    .find(|body| body.id == self.blobs[i].id)
+                    .expect("frame Blob has a Body");
+                Contour::new(
+                    body.geom.rect(),
+                    body.geom.radius.value.max(0.),
+                    body.exponent.value.max(2.),
+                )
+            };
+            let k = k_meta(contour_gap(layout_contour(a), layout_contour(b)));
+            if k > 0. {
+                self.clusters[0].couple(a, b, k);
+            }
         }
 
         // A new drag can begin while the previous fill is still returning.
@@ -614,12 +634,14 @@ impl Frame {
                 .bridges
                 .iter()
                 .zip(dock)
-                .any(|(bridge, j)| j.is_some() && bridge.k.value > 0.);
+                .any(|(bridge, j)| j.is_some() && (bridge.joined || bridge.k.value > 0.));
             if coupled && self.clusters[0].count < dock_limit {
                 let cluster = &mut self.clusters[0];
                 cluster.push(i);
                 for (bridge, j) in body.bridges.iter().zip(dock) {
-                    if let Some(j) = j {
+                    if let Some(j) = j
+                        && (bridge.joined || bridge.k.value > 0.)
+                    {
                         cluster.couple(i, j, bridge.k.value);
                     }
                 }

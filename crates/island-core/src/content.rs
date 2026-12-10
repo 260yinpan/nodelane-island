@@ -33,7 +33,7 @@ pub struct DrawCommand<'a> {
     /// Animated Button background, 0 = subtle, 1 = hover, 2 = pressed.
     pub button_feedback: f32,
     pub interactive: bool,
-    /// Clip migrating ink to the entire cluster, including across a closing liquid bridge.
+    /// Allow migrating ink on both silhouettes of its anchor and attached expansion.
     pub migrating: bool,
     /// A numeric glyph substitutes for the full run. The vertical mask fades over
     /// the top and bottom 4 DIP inside digit_window.
@@ -624,7 +624,7 @@ impl Content {
         for t in self
             .tracks
             .iter_mut()
-            .filter(|t| matches!(t.item.paint, Paint::Button))
+            .filter(|t| matches!(t.item.paint, Paint::Button(_)))
         {
             let id = Some((&t.blob, &t.item.id));
             t.feedback.target = if t.live && id == press {
@@ -756,13 +756,15 @@ impl Content {
                 );
                 for g in [col.back, col.front].into_iter().flatten() {
                     let offset = g.offset.value;
+                    let travel = (offset.abs() / 12.).min(1.);
                     draw(DrawCommand {
                         glyph: Some(g.ch),
                         rect: translated(window, 0., offset * sy),
                         digit_window: (g.ch.is_ascii_digit()
                             && (col.back.is_some() || !g.offset.is_settled()))
                         .then_some(window),
-                        blur: cmd.blur.max((offset.abs() / 12.).min(1.) * 2.),
+                        opacity: cmd.opacity * (1. - travel),
+                        blur: cmd.blur.max(travel * 2.),
                         ..cmd.clone()
                     });
                 }

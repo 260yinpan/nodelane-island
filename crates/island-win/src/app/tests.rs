@@ -209,6 +209,109 @@ fn mouse(app: &App, message: u32, p: Point) -> MSG {
 }
 
 #[test]
+fn pointer_messages_hit_the_right_activity_with_a_top_or_left_taskbar() -> Result<(), Error> {
+    use island_core::arbiter::Owner;
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
+
+    let _desktop = init_desktop()?;
+    for (left, top) in [(0, 96), (120, 0)] {
+        let mut app = App::new(true)?;
+        // An off-origin monitor also distinguishes wheel screen coordinates from client coordinates.
+        let rect = RECT {
+            left: 90,
+            top: 110,
+            right: 1090,
+            bottom: 810,
+        };
+        let work = RECT {
+            left: rect.left + left,
+            top: rect.top + top,
+            ..rect
+        };
+        app.display = Display {
+            rect,
+            work,
+            scale: 1.25,
+            hz: 144,
+        };
+        app.input_window.position(work)?;
+        let mut actual = RECT::default();
+        // SAFETY: The test owns this popup and reads its physical screen bounds.
+        unsafe { GetWindowRect(app.input_window.0, &mut actual)? };
+        assert_eq!(actual, work);
+
+        let mut now = Duration::ZERO;
+        app.stage
+            .handle(Input::Viewport(app.display.viewport()), now);
+        for (id, priority) in [("first", 3), ("second", 2), ("third", 1)] {
+            app.stage.handle(activity(id, priority), now);
+        }
+        settle(&mut app.stage, &mut now);
+        let screen = |point: Point| POINT {
+            x: rect.left + (point.x * 1.25).floor() as i32,
+            y: rect.top + (point.y * 1.25).floor() as i32,
+        };
+        let pack =
+            |p: POINT| LPARAM((u32::from(p.y as u16) << 16 | u32::from(p.x as u16)) as isize);
+        let center = |app: &App, anchor| {
+            let id = BlobId::Anchor(anchor);
+            app.stage
+                .frame()
+                .blobs
+                .iter()
+                .find(|b| b.id == id)
+                .unwrap()
+                .contour
+                .center
+        };
+        let owner = |name| Some(Owner::Activity(ActivityId::new("region", name)));
+        assert_eq!(app.stage.arbiter().decision().primary, owner("first"));
+        app.pointer_message(
+            &MSG {
+                hwnd: app.input_window.0,
+                message: WM_MOUSEWHEEL,
+                wParam: WPARAM(120 << 16),
+                lParam: pack(screen(center(&app, Anchor::Primary))),
+                ..Default::default()
+            },
+            now,
+        )?;
+        assert_eq!(app.stage.arbiter().decision().primary, owner("second"));
+
+        settle(&mut app.stage, &mut now);
+        let minimal = app
+            .stage
+            .arbiter()
+            .decision()
+            .minimal
+            .clone()
+            .expect("visible Minimal");
+        let mut point = screen(center(&app, Anchor::Minimal));
+        // SAFETY: Convert the absolute point using the actual HWND before delivering a client message.
+        unsafe {
+            ScreenToClient(app.input_window.0, &mut point).ok()?;
+        }
+        for message in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+            app.pointer_message(
+                &MSG {
+                    hwnd: app.input_window.0,
+                    message,
+                    lParam: pack(point),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            assert_eq!(app.captured, message == WM_LBUTTONDOWN);
+        }
+        assert_eq!(
+            app.stage.arbiter().decision().expanded,
+            Some(Owner::Activity(minimal))
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn capture_holds_region_until_release_or_cancel_then_installs_detached_placement()
 -> Result<(), Error> {
     let _desktop = init_desktop()?;
@@ -438,5 +541,168 @@ fn dpi_monitor_change_moves_full_monitor_render_and_work_area_input() -> Result<
         assert!(app.display == display);
         assert_eq!(app.renderer.as_ref().unwrap().presents, presents);
     }
+    Ok(())
+}
+
+#[test]
+fn inaccessible_cursor_after_expanded_leave_preserves_the_collapse_deadline() -> Result<(), Error> {
+    let _com = init_desktop()?;
+    let mut app = App::new(true)?;
+    let mut now = Duration::ZERO;
+    app.stage.handle(activity("first", 1), now);
+    settle(&mut app.stage, &mut now);
+    let anchor = app.stage.frame().blobs[0].contour.center;
+    app.stage.handle(Input::Down(anchor), now);
+    app.stage.handle(Input::Up(anchor), now);
+    settle(&mut app.stage, &mut now);
+    let expanded = app
+        .stage
+        .frame()
+        .blobs
+        .iter()
+        .find(|b| matches!(b.id, BlobId::Expanded(_)))
+        .unwrap()
+        .contour
+        .center;
+    app.pointer_message(&mouse(&app, WM_MOUSEMOVE, expanded), now)?;
+    app.tracking_leave = true;
+    app.pointer_message(&mouse(&app, WM_MOUSELEAVE, expanded), now)?;
+    app.leave_cursor(now, Err(windows::core::Error::from(E_ACCESSDENIED)));
+    assert!(!app.tracking_leave);
+    let deadline = app.stage.next_deadline().expect("Leave armed collapse");
+    app.stage.expire(deadline);
+    assert!(app.stage.arbiter().decision().expanded.is_none());
+    Ok(())
+}
+
+#[test]
+fn hidden_empty_startup_waits_for_visible_content_before_creating_a_device() -> Result<(), Error> {
+    let _com = init_desktop()?;
+    let mut app = App::new(true)?;
+    let mut now = Duration::ZERO;
+    app.stage.handle(Input::Hidden(true), now);
+    settle(&mut app.stage, &mut now);
+    assert!(app.stage.frame().blobs.is_empty());
+    app.draw(false)?;
+    assert!(app.renderer.is_none());
+    // SAFETY: The app retains this live render HWND through its Hidden state.
+    assert!(!unsafe { IsWindowVisible(app.render_window.0) }.as_bool());
+    app.stage.handle(Input::Hidden(false), now);
+    settle(&mut app.stage, &mut now);
+    app.draw(false)?;
+    assert!(app.renderer.as_ref().unwrap().presents > 0);
+    Ok(())
+}
+
+#[test]
+fn repeated_device_loss_waits_for_a_future_deadline_and_resets_on_success() {
+    let start = Instant::now();
+    let frame = Duration::from_nanos(1_000_000_000 / 144);
+    let mut retry = DeviceRetry::default();
+    let mut now = start;
+    let mut previous = Duration::ZERO;
+    for _ in 0..10 {
+        retry.fail(now, frame);
+        let until = retry.deadline.expect("device retry has a wake deadline");
+        assert!(until > now);
+        let delay = until.duration_since(now);
+        assert!(delay >= previous);
+        previous = delay;
+        now = until;
+    }
+    retry.reset();
+    assert!(retry.deadline.is_none());
+    retry.fail(now, frame);
+    assert!(
+        retry
+            .deadline
+            .is_some_and(|at| at > now && at < now + previous)
+    );
+}
+
+#[test]
+fn dpi_message_without_suggestion_and_disappearing_monitor_preserve_valid_geometry()
+-> Result<(), Error> {
+    let _com = init_desktop()?;
+    let mut app = App::new(true)?;
+    let mut notification = MSG::default();
+    // SAFETY: We deliberately send WM_DPICHANGED without a suggested rectangle,
+    // then collect the resulting monitor notification on the window's own thread.
+    unsafe {
+        SendMessageW(
+            app.render_window.0,
+            WM_DPICHANGED,
+            Some(WPARAM(96 | (96 << 16))),
+            Some(LPARAM(0)),
+        );
+        loop {
+            assert!(
+                PeekMessageW(
+                    &mut notification,
+                    Some(app.render_window.0),
+                    ENVIRONMENT,
+                    ENVIRONMENT,
+                    PM_REMOVE
+                )
+                .as_bool()
+            );
+            if notification.wParam.0 == WM_DPICHANGED as usize {
+                break;
+            }
+        }
+    }
+    let original = app.display;
+    app.environment(&notification, Duration::ZERO)?;
+    assert!(app.display == original);
+    let mut former = original;
+    former.work.left += 31;
+    app.display = former;
+    app.environment(
+        &MSG {
+            wParam: WPARAM(WM_DPICHANGED as usize),
+            lParam: LPARAM(-2),
+            ..Default::default()
+        },
+        Duration::ZERO,
+    )?;
+    assert!(
+        app.display == former,
+        "failed monitor lookup discarded the last working Display"
+    );
+    Ok(())
+}
+
+#[test]
+fn advancing_a_collapse_deadline_synchronizes_the_expanded_hook() -> Result<(), Error> {
+    let _com = init_desktop()?;
+    let mut app = App::new(true)?;
+    let mut now = Duration::ZERO;
+    app.stage.handle(activity("first", 1), now);
+    settle(&mut app.stage, &mut now);
+    let p = app.stage.frame().blobs[0].contour.center;
+    app.stage.handle(Input::Down(p), now);
+    app.stage.handle(Input::Up(p), now);
+    assert!(app.hook.is_none());
+    app.advance(0., now)?;
+    assert!(app.hook.is_some());
+    settle(&mut app.stage, &mut now);
+    let expanded = app
+        .stage
+        .frame()
+        .blobs
+        .iter()
+        .find(|b| matches!(b.id, BlobId::Expanded(_)))
+        .unwrap()
+        .contour
+        .center;
+    app.stage.handle(Input::Move(expanded), now);
+    app.stage.handle(Input::Leave, now);
+    let until = app.stage.next_deadline().unwrap();
+    app.advance((until - now).as_secs_f32(), until)?;
+    assert!(app.stage.arbiter().decision().expanded.is_none());
+    assert!(
+        app.hook.is_none(),
+        "the last advance must remove the hook before idle wait"
+    );
     Ok(())
 }

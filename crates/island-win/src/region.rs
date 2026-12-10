@@ -160,34 +160,47 @@ impl Shape {
                 right: x.right.max(y.right) + growth,
                 bottom: x.bottom.max(y.bottom) + growth,
             };
-            if patch.left >= patch.right || patch.top >= patch.bottom {
+            if k == 0. || patch.left >= patch.right || patch.top >= patch.bottom {
                 continue;
             }
             if !cluster.settled {
                 total.union(&Region::new(patch)?)?;
                 continue;
             }
-            rows.clear();
-            for y in patch.top..patch.bottom {
-                let mut first = None;
-                for x in patch.left..patch.right {
-                    let p = Point::new(
-                        ((x + d.work.left - d.rect.left) as f32 + 0.5) / d.scale,
-                        ((y + d.work.top - d.rect.top) as f32 + 0.5) / d.scale,
-                    );
-                    if cluster.hit(&frame.blobs, p).is_some() {
-                        first.get_or_insert(x);
-                    } else if let Some(left) = first.take() {
-                        push_row(rows, left, x, y);
-                    }
-                }
-                if let Some(left) = first {
-                    push_row(rows, left, patch.right, y);
-                }
-            }
+            scan_patch(rows, patch, |x, y| {
+                let p = Point::new(
+                    ((x + d.work.left - d.rect.left) as f32 + 0.5) / d.scale,
+                    ((y + d.work.top - d.rect.top) as f32 + 0.5) / d.scale,
+                );
+                cluster.hit(&frame.blobs, p).is_some()
+            });
             total.union(&scan_region(rows)?)?;
         }
         Ok(total)
+    }
+}
+// Each scanline is a complete GDI band. A bridge can split into multiple runs.
+fn scan_patch(rows: &mut Vec<RECT>, area: RECT, mut contains: impl FnMut(i32, i32) -> bool) {
+    rows.clear();
+    for y in area.top..area.bottom {
+        let mut x = area.left;
+        while x < area.right {
+            if !contains(x, y) {
+                x += 1;
+                continue;
+            }
+            let left = x;
+            x += 1;
+            while x < area.right && contains(x, y) {
+                x += 1;
+            }
+            rows.push(RECT {
+                left,
+                right: x,
+                top: y,
+                bottom: y + 1,
+            });
+        }
     }
 }
 fn push_row(rows: &mut Vec<RECT>, left: i32, right: i32, y: i32) {
@@ -298,5 +311,42 @@ impl InputRegion {
         let _transferred = ManuallyDrop::new(region);
         self.installed = true;
         Ok(true)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn nonconvex_bridge_scanlines_are_disjoint_horizontal_bands() -> Result<()> {
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: 5,
+            bottom: 3,
+        };
+        let contains = |x: i32, y: i32| match y {
+            0 => x < 2,
+            1 => x != 2,
+            _ => x >= 3,
+        };
+        let mut rows = Vec::new();
+        scan_patch(&mut rows, area, contains);
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.left, r.right, r.top, r.bottom))
+                .collect::<Vec<_>>(),
+            [(0, 2, 0, 1), (0, 2, 1, 2), (3, 5, 1, 2), (3, 5, 2, 3)]
+        );
+        let region = scan_region(&rows)?;
+        for y in 0..3 {
+            for x in 0..5 {
+                // SAFETY: The test owns the live HRGN and queries its client pixel coordinates.
+                assert_eq!(
+                    unsafe { PtInRegion(region.0, x, y) }.as_bool(),
+                    contains(x, y)
+                );
+            }
+        }
+        Ok(())
     }
 }

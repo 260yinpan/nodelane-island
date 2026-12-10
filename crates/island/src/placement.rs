@@ -72,11 +72,17 @@ fn save(path: &Path, positions: &Positions) -> io::Result<()> {
     };
     let bytes = toml::to_string(&state).map_err(io::Error::other)?;
     let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
-    let mut file = File::create(&temporary)?;
-    file.write_all(bytes.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(temporary, path)
+    let result = (|| {
+        let mut file = File::create(&temporary)?;
+        file.write_all(bytes.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
 }
 
 pub struct Store {
@@ -106,7 +112,10 @@ impl Store {
             .name("Island Placement".into())
             .spawn(move || {
                 let result = (|| -> Result<(), Error> {
-                    let mut positions = load(&path)?;
+                    let mut positions = load(&path).unwrap_or_else(|error| {
+                        tracing::warn!(%error, path = %path.display(), "loading Placement, starting with an empty table");
+                        Positions::new()
+                    });
                     for (id, &p) in &positions {
                         restore(id.clone(), p)?;
                     }
@@ -118,6 +127,9 @@ impl Store {
                                 .lock()
                                 .expect("Placement worker owns no panicking lock scope"),
                         );
+                        if changes.is_empty() {
+                            continue;
+                        }
                         for (id, p) in changes {
                             if let Some(p) = p {
                                 positions.insert(id, p);
@@ -166,6 +178,28 @@ impl Drop for Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn corrupt_file_recovers_on_the_next_placement() -> io::Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("Island-corrupt-placement-{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("placement.toml");
+        fs::write(&path, "[[unclosed")?;
+        let (store, ready) = Store::open(path.clone(), |_, _| panic!("corrupt state restored"))?;
+        ready.recv().map_err(io::Error::other)?;
+        let id = ActivityId::new("fixture", "parked");
+        let p = Placement::clamped(0.2, 0.8);
+        store.update(id.clone(), Some(p));
+        drop(store);
+        assert_eq!(load(&path)?, Positions::from([(id, p)]));
+        assert!(save(&dir, &Positions::new()).is_err());
+        assert!(
+            !dir.with_extension(format!("{}.tmp", std::process::id()))
+                .exists()
+        );
+        fs::remove_file(path)?;
+        fs::remove_dir(dir)
+    }
     #[test]
     fn worker_flushes_latest_placement_and_restores_it_after_restart() -> io::Result<()> {
         let dir =

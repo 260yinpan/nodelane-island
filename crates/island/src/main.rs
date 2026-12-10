@@ -2,9 +2,11 @@
 
 mod demo;
 mod placement;
+mod smoke;
 
 use anyhow::{Result, bail};
-use island_win::{Options, Smoke};
+use island_win::{DesktopProbe, Options};
+use smoke::{Probe, Smoke};
 use std::{env, path::PathBuf, time::Duration};
 
 fn main() -> Result<()> {
@@ -58,8 +60,12 @@ fn main() -> Result<()> {
                     .map_err(anyhow::Error::msg)?;
             println!("lua51.dll: {vm}");
         }
-        options.smoke = test.then_some(smoke);
+        let mut probe = test.then(|| Probe::new(smoke));
+        options.probe = probe.as_mut().map(|p| p as &mut dyn DesktopProbe);
         island_win::run(options, |out| demo::connect(out, test))?;
+        if let Some(p) = probe {
+            p.export()?;
+        }
     }
     Ok(())
 }

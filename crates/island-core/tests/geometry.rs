@@ -269,9 +269,9 @@ fn frames_partition_all_blobs_and_only_couple_eligible_pairs() {
             near(cluster.bounds.width, expected.width);
             near(cluster.bounds.height, expected.height);
             for link in cluster.couplings() {
-                observed_bridge = true;
+                observed_bridge |= link.k > 0.;
                 let (a, b): (u8, u8) = (link.a, link.b);
-                assert!(link.k > 0. && a < b && usize::from(b) < indices.len());
+                assert!(link.k >= 0. && a < b && usize::from(b) < indices.len());
                 let ids = [a, b].map(|local| &frame.blobs[indices[usize::from(local)]].id);
                 assert!(
                     ids.iter()
@@ -532,6 +532,21 @@ fn rejoining_the_dock_retains_the_coupled_contours_while_the_blob_flies_home() {
 }
 
 #[test]
+fn dragging_a_stretched_bridge_back_to_deep_overlap_keeps_a_nonnegative_union_edge() {
+    let mut h = GeometryHost::new();
+    let (_, lifted, _) = h.approach();
+    h.handle(Input::Move(viewport().dock()));
+    for _ in 0..750 {
+        h.step(1);
+        let k = h
+            .bridge(&lifted)
+            .expect("held Blob stays connected to the Dock");
+        assert!(k >= 0., "negative union width during spring overshoot: {k}");
+    }
+    assert_eq!(h.bridge(&lifted), Some(0.));
+}
+
+#[test]
 fn breaking_the_bridge_keeps_the_residual_coupling_after_release() {
     let mut h = GeometryHost::new();
     let (id, detached, contact) = h.approach();
@@ -668,7 +683,7 @@ fn full_dock_cluster_handles_releases_during_an_expansion_and_four_restores() {
                 assert!(!std::mem::replace(&mut visited[i], true));
             }
             for link in c.couplings() {
-                assert!(link.a < link.b && usize::from(link.b) < c.blobs().len() && link.k > 0.);
+                assert!(link.a < link.b && usize::from(link.b) < c.blobs().len() && link.k >= 0.);
             }
         }
         assert!(visited.iter().all(|seen| *seen));

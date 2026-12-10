@@ -8,7 +8,7 @@ impl<M: TextMeasurer> Stage<M> {
         if let Some(body) = self.body(&b.id) {
             self.content.draw(body, self.reduced, |cmd| {
                 if cmd.interactive
-                    && matches!(cmd.paint, Paint::Button)
+                    && matches!(cmd.paint, Paint::Button(_))
                     && cmd.rect.contains(p.x, p.y)
                 {
                     let shape = crate::geometry::Contour::new(cmd.rect, cmd.radius, 2.);
@@ -146,10 +146,16 @@ impl<M: TextMeasurer> Stage<M> {
             }
         }
         if hit != self.hover {
-            self.hover_at = hit
-                .as_ref()
-                .filter(|h| h.button.is_some() || !matches!(h.blob, BlobId::Expanded(_)))
-                .map(|_| self.now.saturating_add(HOVER_DELAY));
+            // Keep the entry deadline while crossing Buttons in the same expanded body.
+            self.hover_at = hit.as_ref().and_then(|h| {
+                if matches!(h.blob, BlobId::Expanded(_))
+                    && self.hover.as_ref().is_some_and(|old| old.blob == h.blob)
+                {
+                    self.hover_at
+                } else {
+                    Some(self.now.saturating_add(HOVER_DELAY))
+                }
+            });
             self.hover = hit;
             self.feedback();
         }

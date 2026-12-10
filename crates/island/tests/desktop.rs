@@ -29,9 +29,11 @@ fn production_stage_draws_demo_views_restores_detached_activity_and_reaches_zero
         "Compact-Hover",
         "Migration",
         "Expanded-M",
+        "Reduced-Motion",
         "Blur",
         "Numeric",
         "Timer-Absorbed",
+        "Drag-Bridge",
         "Detached",
         "Detached-Expanded",
         "Expanded-L",
@@ -62,11 +64,12 @@ fn production_stage_draws_demo_views_restores_detached_activity_and_reaches_zero
         if matches!(name, "Detached" | "Detached-Expanded" | "Restored") {
             assert!(clusters >= 2 && blobs >= 3, "{line}");
         }
-        if matches!(name, "Expanded-M" | "Migration") {
+        if matches!(name, "Expanded-M" | "Migration" | "Reduced-Motion") {
             assert!(blobs >= 3, "{line}");
         }
         match name {
             "Timer-Absorbed" => assert_eq!((clusters, blobs), (1, 1), "{line}"),
+            "Drag-Bridge" => assert!(blobs > clusters, "{line}"),
             "Fused" => assert_eq!((clusters, blobs), (1, 2), "{line}"),
             "Three-Detached" => assert_eq!((clusters, blobs), (4, 4), "{line}"),
             _ => {}

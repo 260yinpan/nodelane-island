@@ -86,8 +86,8 @@ flowchart LR
 D3D11 设备以 `D3D11_CREATE_DEVICE_BGRA_SUPPORT` 创建，使用 `DXGI_FORMAT_B8G8R8A8_UNORM` 与预乘 alpha（`DXGI_ALPHA_MODE_PREMULTIPLIED`）FLIP swapchain，每帧两步完成：
 
 1. **离屏内容（Direct2D + DirectWrite）**：将各 **Slot** 的 View 绘制到离屏预乘纹理；内容过渡（`numeric` 数字滚动、`blur` 模糊替换、`fade` 淡入缩放）用 D2D effect 完成。
-2. **SDF 外形与合成（D3D11 像素着色器单次 pass）**：每个簇（`k > 0` 连通的 Blob 组；Dock 内 Blob 恒属同一簇，展开体与锚点同簇，与 Dock 相连的拖动/飞行 Blob 并入 Dock 簇）一个全屏三角形，解析评估簇内至多 8 个 **Blob**（支持 `L2` 胶囊/圆、`L_n` 连续曲率超椭圆；仅 `k > 0` 的 Blob 对做 `smooth-min` 液态融合，其余按 Z 序分层叠放，见 [ADR-0007](adr/0007-multi-blob-drag-detach.md)）、双层环境阴影、物理 `1px` 内切微亮描边，并将离屏内容纹理乘以实时 SDF 覆盖率遮罩输出到 swapchain 后备缓冲。这样避免用 D2D 几何近似超椭圆/metaball 造成的亚像素漏边。
-3. **提交**：窗口带 `WS_EX_NOREDIRECTIONBITMAP` 并覆盖目标显示器工作区；每簇一条三缓冲 swapchain 挂在各自的 DirectComposition visual 上，尺寸为簇包围盒加出血区并按 64 物理像素分桶，平移只改 visual 偏移，静止的簇不提交。设置根 visual 后提交一次 `Commit`。全屏三角形每帧覆盖整个后备缓冲，使用 `FLIP_DISCARD`，驱动明确拒绝此描述时回退到三缓冲 `FLIP_SEQUENTIAL`。Phase 0 在第一次绘制帧统计时创建离屏内容纹理及 DirectWrite 资源。
+2. **SDF 外形与合成（D3D11 像素着色器单次 pass）**。每簇绘制一个全屏三角形，解析评估至多 8 个 **Blob** 的 `L2` 胶囊、圆或 `L_n` 连续曲率超椭圆。正宽耦合边以 `smooth-min` 融合，已连接的 Blob 在深重叠处以零宽边取精确并集。没有耦合边的分量按 Z 序叠放。着色器计算双层环境阴影与物理 `1px` 内切描边，将离屏内容纹理乘以实时 SDF 覆盖率后合成到 swapchain 后备缓冲。[ADR-0007](adr/0007-multi-blob-drag-detach.md)
+3. **提交**：渲染窗口带 `WS_EX_NOREDIRECTIONBITMAP` 并覆盖目标显示器的整个 `rcMonitor`；每簇一条三缓冲 swapchain 挂在各自的 DirectComposition visual 上，尺寸为簇包围盒加出血区并按 64 物理像素分桶，平移只改 visual 偏移，静止的簇不提交。设置根 visual 后提交一次 `Commit`。全屏三角形每帧覆盖整个后备缓冲，使用 `FLIP_DISCARD`，驱动明确拒绝此描述时回退到三缓冲 `FLIP_SEQUENTIAL`。Phase 0 在第一次绘制帧统计时创建离屏内容纹理及 DirectWrite 资源。
 
 GPU 设备丢失（`DXGI_ERROR_DEVICE_REMOVED/RESET/HUNG`）时整条管线重建，布局/弹簧状态来自 core，位图从 CPU 侧 `Arc<DecodedImage>` 重新上传，渲染层无独占状态。
 

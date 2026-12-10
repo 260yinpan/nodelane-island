@@ -8,7 +8,7 @@ use super::{Pixels, Stats};
 use content::{Layers, Painter};
 use island_core::{
     Stage, TextMeasurer,
-    scene::{Frame, MAX_CLUSTER_BLOBS},
+    scene::{Anchor, BlobId, Frame, MAX_CLUSTER_BLOBS},
 };
 use std::{
     slice,
@@ -18,7 +18,7 @@ use surface::{Constants, Surface, offset};
 pub(crate) use text::TextLayouts;
 use windows::{
     Win32::{
-        Foundation::{E_POINTER, HWND},
+        Foundation::{D2DERR_RECREATE_TARGET, E_POINTER, HWND},
         Graphics::{
             Direct3D::{
                 D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0,
@@ -31,6 +31,24 @@ use windows::{
     },
     core::{Error, Interface, Result},
 };
+
+pub(crate) fn device_loss(error: &Error) -> bool {
+    matches!(
+        error.code(),
+        DXGI_ERROR_DEVICE_REMOVED
+            | DXGI_ERROR_DEVICE_HUNG
+            | DXGI_ERROR_DEVICE_RESET
+            | D2DERR_RECREATE_TARGET
+            | DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
+    )
+}
+
+fn finish_draw(draw: Result<()>, end: Result<()>) -> Result<()> {
+    match (draw, end) {
+        (Err(first), Err(last)) if device_loss(&last) && !device_loss(&first) => Err(last),
+        (first, last) => first.and(last),
+    }
+}
 
 fn created<T>(create: impl FnOnce(&mut Option<T>) -> Result<()>) -> Result<T> {
     let mut object = None;
@@ -233,9 +251,23 @@ impl Renderer {
     pub fn draw<M: TextMeasurer>(&mut self, stage: &Stage<M>, stats: Option<&Stats>) -> Result<()> {
         let frame = stage.frame();
         self.layouts.check()?;
-        self.layouts.next_frame();
+        if self.layouts.next_frame() {
+            self.painter.prune_caches();
+        }
         self.assign(frame)?;
         let reordered = self.next != self.order;
+        let overlay_blob = stats.and_then(|_| {
+            frame
+                .blobs
+                .iter()
+                .rposition(|b| b.interactive && matches!(b.id, BlobId::Expanded(_)))
+                .or_else(|| {
+                    frame
+                        .blobs
+                        .iter()
+                        .position(|b| b.id == BlobId::Anchor(Anchor::Primary))
+                })
+        });
         let mut changed = reordered;
         let mut submitted = None;
         let mut offset_time = Duration::ZERO;
@@ -261,7 +293,10 @@ impl Renderer {
                     .members
                     .iter()
                     .eq(c.blobs().iter().map(|&j| &frame.blobs[j].id));
-                if same && s.last.is_some() && !c.dirty && c.settled {
+                let overlay =
+                    stats.zip(overlay_blob.and_then(|j| c.blobs().binary_search(&j).ok()));
+                let overlay_changed = s.has_overlay != overlay.is_some();
+                if same && !overlay_changed && s.last.is_some() && !c.dirty && c.settled {
                     continue;
                 }
                 let origin = offset(
@@ -290,20 +325,10 @@ impl Renderer {
                 for (slot, &j) in c.blobs().iter().enumerate() {
                     revisions[slot] = frame.blobs[j].content_revision;
                 }
-                let overlay = stats.filter(|_| {
-                    c.blobs().iter().any(|&j| {
-                        matches!(
-                            frame.blobs[j].id,
-                            island_core::scene::BlobId::Anchor(island_core::scene::Anchor::Primary)
-                                | island_core::scene::BlobId::Expanded(
-                                    island_core::scene::Anchor::Primary
-                                )
-                        )
-                    })
-                });
                 if same
                     && s.revisions == revisions
                     && overlay.is_none()
+                    && !overlay_changed
                     && s.last
                         .as_ref()
                         .is_some_and(|last| constants.same_raster(last))
@@ -315,9 +340,10 @@ impl Renderer {
                     s.members
                         .extend(c.blobs().iter().map(|&j| frame.blobs[j].id.clone()));
                 }
-                s.revisions = revisions;
-                s.last = Some(constants);
                 self.paint(stage, ci, i, &constants, overlay)?;
+                self.pool[i].revisions = revisions;
+                self.pool[i].last = Some(constants);
+                self.pool[i].has_overlay = overlay.is_some();
                 if submitted.is_none() || self.stats_chain == Some(i) {
                     submitted = Some(i);
                 }
@@ -335,6 +361,19 @@ impl Renderer {
         }
         self.stats_chain = submitted;
         std::mem::swap(&mut self.next, &mut self.order);
+        while self.pool.len() > self.order.len() + 4 {
+            let idle = (0..self.pool.len())
+                .rfind(|i| !self.order.contains(i))
+                .expect("pool contains more surfaces than active clusters");
+            self.pool.swap_remove(idle);
+            // swap_remove moved the previous last surface into the vacant slot.
+            if let Some(i) = self.order.iter_mut().find(|i| **i == self.pool.len()) {
+                *i = idle;
+            }
+            if self.stats_chain == Some(self.pool.len()) {
+                self.stats_chain = Some(idle);
+            }
+        }
         Ok(())
     }
 
@@ -344,7 +383,7 @@ impl Renderer {
         ci: usize,
         i: usize,
         constants: &Constants,
-        stats: Option<&Stats>,
+        overlay: Option<(&Stats, usize)>,
     ) -> Result<()> {
         let s = &mut self.pool[i];
         let c = &stage.frame().clusters[ci];
@@ -368,38 +407,29 @@ impl Renderer {
                 self.painter.dc.Clear(None);
                 let mut result = Ok(());
                 stage.draw_cluster(c, |cmd| {
-                    let slot = c
-                        .blobs()
-                        .iter()
-                        .position(|&j| stage.frame().blobs[j].id == *cmd.blob)
-                        .expect("command belongs to cluster");
                     if result.is_ok()
-                        && (constants.blobs[slot].group as usize == group || cmd.migrating)
+                        && c.blobs().iter().enumerate().any(|(slot, &j)| {
+                            let id = &stage.frame().blobs[j].id;
+                            constants.blobs[slot].group as usize == group
+                                && (id == cmd.blob
+                                    || cmd.migrating && id.anchor() == cmd.blob.anchor())
+                        })
                     {
                         result = self.painter.command(cmd, origin, layers, group);
                     }
                 });
-                if let Some(stats) = stats
+                if let Some((stats, slot)) = overlay
                     && result.is_ok()
-                    && let Some((slot, &j)) =
-                        c.blobs().iter().enumerate().max_by(|(_, a), (_, b)| {
-                            stage.frame().blobs[**a]
-                                .contour
-                                .blob
-                                .width
-                                .total_cmp(&stage.frame().blobs[**b].contour.blob.width)
-                        })
                     && constants.blobs[slot].group as usize == group
                 {
-                    let mut r = stage.frame().blobs[j].contour.rect();
+                    let mut r = stage.frame().blobs[c.blobs()[slot]].contour.rect();
                     r.x -= origin.0;
                     r.y -= origin.1;
                     result = self.painter.stats(r, stats);
                 }
                 let end = self.painter.dc.EndDraw(None, None);
                 self.painter.dc.SetTarget(None);
-                end?;
-                result?;
+                finish_draw(result, end)?;
             }
             self.context.UpdateSubresource(
                 &self.constants,
@@ -447,8 +477,14 @@ impl Renderer {
         let Some(i) = self.stats_chain else {
             return Ok(None);
         };
+        let chain = &self.pool[i].chain;
         // SAFETY: The selected chain was presented by this UI thread.
-        unsafe { Ok(Some((i, self.pool[i].chain.GetLastPresentCount()?))) }
+        unsafe {
+            Ok(Some((
+                chain.as_raw() as usize,
+                chain.GetLastPresentCount()?,
+            )))
+        }
     }
 
     pub fn statistics(&self) -> Result<Option<(usize, DXGI_FRAME_STATISTICS)>> {
@@ -460,7 +496,7 @@ impl Renderer {
         unsafe {
             self.pool[i].chain.GetFrameStatistics(&mut sample)?;
         }
-        Ok((sample.SyncQPCTime != 0).then_some((i, sample)))
+        Ok((sample.SyncQPCTime != 0).then_some((self.pool[i].chain.as_raw() as usize, sample)))
     }
 
     pub fn adapter(&self) -> Result<String> {

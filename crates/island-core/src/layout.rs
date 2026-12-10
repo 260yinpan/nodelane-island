@@ -106,7 +106,7 @@ pub enum Paint {
     Progress(Progress),
     Ring(Progress),
     Canvas(Canvas),
-    Button,
+    Button(Option<Color>),
 }
 
 impl PartialEq for Paint {
@@ -120,7 +120,7 @@ impl PartialEq for Paint {
             (Self::Symbol(a), Self::Symbol(b)) => a == b,
             (Self::Progress(a), Self::Progress(b)) | (Self::Ring(a), Self::Ring(b)) => a == b,
             (Self::Canvas(a), Self::Canvas(b)) => a == b,
-            (Self::Button, Self::Button) => true,
+            (Self::Button(a), Self::Button(b)) => a == b,
             _ => false,
         }
     }
@@ -201,7 +201,7 @@ impl Layout {
     pub fn buttons(&self) -> impl Iterator<Item = &Primitive> {
         self.primitives
             .iter()
-            .filter(|p| matches!(p.paint, Paint::Button))
+            .filter(|p| matches!(p.paint, Paint::Button(_)))
     }
 }
 
@@ -332,7 +332,7 @@ impl Node<'_> {
                     .map(|c| c.size.height)
                     .fold(0., f32::max)
             }
-            ViewKind::Button(_) => {
+            ViewKind::Button { .. } => {
                 let c = &mut self.children[0];
                 c.fit_width(width, m);
                 c.size
@@ -470,7 +470,7 @@ impl<'a> Measure<'a> {
                 Size::new(0., if top.is_some() { 6. } else { 4. })
             }
             ViewKind::Canvas(c) => Size::new(c.width, c.height),
-            ViewKind::Button(child) => {
+            ViewKind::Button { child, .. } => {
                 path.push(0);
                 children.extend(self.node(child, slot, path, parent_key, parent_axis, width));
                 path.pop();
@@ -537,7 +537,7 @@ impl<'a> Measure<'a> {
                     ViewKind::HStack(_)
                         | ViewKind::VStack(_)
                         | ViewKind::ZStack(_)
-                        | ViewKind::Button(_)
+                        | ViewKind::Button { .. }
                 )
             {
                 out.containers.push((key.clone(), n.path.clone()));
@@ -610,9 +610,9 @@ impl<'a> Measure<'a> {
                 radius = rect.width.min(rect.height) * 0.5;
                 Paint::Ring(*p)
             }
-            ViewKind::Button(_) => {
+            ViewKind::Button { accent, .. } => {
                 radius = rect.height * 0.5;
-                Paint::Button
+                Paint::Button(*accent)
             }
         };
         if n.view.common.key.is_none() && matches!(paint, Paint::Image(_) | Paint::Symbol(_)) {
@@ -627,7 +627,7 @@ impl<'a> Measure<'a> {
             paint,
             parent_button: button.cloned(),
         });
-        if let ViewKind::Button(_) = n.view.kind {
+        if let ViewKind::Button { .. } = n.view.kind {
             let child = &n.children[0];
             self.draw(
                 child,
@@ -881,7 +881,7 @@ pub(crate) fn expanded_layout(
     m.slot(
         leading,
         Rect::new(x, spec.y, lw, spec.row),
-        Align::Start,
+        Align::Center,
         &mut out,
     );
     if fallback {

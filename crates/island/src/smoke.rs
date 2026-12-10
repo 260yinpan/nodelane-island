@@ -1,87 +1,62 @@
-use crate::{
-    Error, Pixels, Smoke, Stats,
-    native::Display,
-    render::{Renderer, TextLayouts},
-};
+//! Rust demo's desktop acceptance scenario.
 use island_core::{
-    Stage,
     arbiter::Owner,
     geometry::Point,
     layout::{Identity, NodeId, Paint},
     scene::{Anchor, BlobId, SceneBlob},
     view::{Color, Rect},
 };
-use std::{path::Path, time::Duration};
-use windows::{
-    Win32::{
-        Foundation::*,
-        Graphics::Imaging::*,
-        System::{
-            Com::*,
-            Threading::{GetCurrentProcess, GetProcessTimes},
-        },
-        UI::WindowsAndMessaging::*,
-    },
-    core::HSTRING,
-};
+use island_win::{DesktopProbe, Error, Pixels, Sample, export_frames, process_cpu};
+use std::{path::PathBuf, time::Duration};
 
-pub(crate) const OUTSIDE_DOWN: u32 = WM_APP + 6;
-
-pub(crate) struct Sample<'a> {
-    pub stage: &'a Stage<TextLayouts>,
-    pub renderer: &'a Renderer,
-    pub display: Display,
-    pub input: HWND,
-    pub stats: &'a Stats,
-    pub now: Duration,
+pub struct Smoke {
+    pub directory: Option<PathBuf>,
+    pub idle: Duration,
 }
-impl Sample<'_> {
+
+impl Default for Smoke {
+    fn default() -> Self {
+        Self {
+            directory: None,
+            idle: Duration::from_secs(1),
+        }
+    }
+}
+
+struct DemoFrame<'a>(Sample<'a>);
+
+impl<'a> std::ops::Deref for DemoFrame<'a> {
+    type Target = Sample<'a>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DemoFrame<'_> {
     fn blob(&self, id: BlobId) -> Option<&SceneBlob> {
-        self.stage.frame().blobs.iter().find(|b| b.id == id)
+        self.stage().frame().blobs.iter().find(|b| b.id == id)
     }
     fn primary(&self) -> Result<&SceneBlob, Error> {
         self.blob(BlobId::Anchor(Anchor::Primary))
             .ok_or(Error::Check("missing primary Blob"))
     }
     fn expanded(&self) -> Option<&SceneBlob> {
-        self.stage
+        self.stage()
             .frame()
             .blobs
             .iter()
             .find(|b| matches!(b.id, BlobId::Expanded(_)) && b.interactive)
     }
     fn owner(&self) -> Option<&str> {
-        match self.stage.arbiter().decision().primary.as_ref()? {
+        match self.stage().arbiter().decision().primary.as_ref()? {
             Owner::Activity(id) | Owner::Alert(id) => Some(&id.id),
         }
     }
-    fn post(&self, msg: u32, p: Point, key: usize) -> Result<(), Error> {
-        let screen = self.display.screen(p);
-        let (x, y) = if msg == WM_MOUSEWHEEL {
-            (screen.x, screen.y)
-        } else {
-            (
-                screen.x - self.display.work.left,
-                screen.y - self.display.work.top,
-            )
-        };
-        let packed = (u32::from(y as u16) << 16) | u32::from(x as u16);
-        // SAFETY: Messages carry only scalar coordinates; they target our hidden
-        // input HWND through the same message pump as real mouse input.
-        unsafe {
-            PostMessageW(Some(self.input), msg, WPARAM(key), LPARAM(packed as isize))?;
-        }
-        Ok(())
-    }
-    fn click(&self, p: Point) -> Result<(), Error> {
-        self.post(WM_LBUTTONDOWN, p, 1)?;
-        self.post(WM_LBUTTONUP, p, 0)
-    }
     fn button(&self, key: &str) -> Result<(), Error> {
         let mut p = None;
-        self.stage.draw_commands(|c| {
+        self.stage().draw_commands(|c| {
             if c.interactive
-                && matches!(c.paint, Paint::Button)
+                && matches!(c.paint, Paint::Button(_))
                 && matches!(c.node,NodeId::Stable(Identity::Key(k)) if &*k.0==key)
             {
                 p = Some(c.rect.midpoint());
@@ -89,21 +64,18 @@ impl Sample<'_> {
         });
         self.click(p.ok_or(Error::Check("missing demo button"))?)
     }
-    fn outside(&self) -> Result<(), Error> {
-        self.post(OUTSIDE_DOWN, Point::default(), 0)
-    }
     fn wheel(&self) -> Result<(), Error> {
-        self.post(WM_MOUSEWHEEL, self.primary()?.contour.center, 120 << 16)
+        self.wheel_at(self.primary()?.contour.center, 120)
     }
     fn detached(&self) -> Option<&SceneBlob> {
-        self.stage
+        self.stage()
             .frame()
             .blobs
             .iter()
             .find(|b| matches!(b.id, BlobId::Anchor(Anchor::Detached(_))))
     }
     fn landing(&self) -> Point {
-        let v = self.display.viewport();
+        let v = self.viewport();
         let dock = v.dock();
         Point::new(dock.x + v.work.width * 0.10, dock.y + v.work.height * 0.25)
     }
@@ -115,6 +87,8 @@ enum Step {
     Hover,
     Migration,
     Expanded,
+    Reduced,
+    ResumeMotion,
     Blur,
     Track,
     TimerOpen,
@@ -124,6 +98,7 @@ enum Step {
     Solo,
     Absorbed,
     Wheel,
+    DragBridge,
     Drag,
     Release,
     Download,
@@ -164,17 +139,17 @@ impl Probe {
             idle: None,
         }
     }
-    fn save(&mut self, name: &'static str, s: &Sample<'_>) -> Result<Pixels, Error> {
-        let p = s.renderer.capture(s.display.extent())?;
+    fn save(&mut self, name: &'static str, s: &DemoFrame<'_>) -> Result<Pixels, Error> {
+        let p = s.capture()?;
         if !p.bgra.chunks_exact(4).any(|v| v[3] == 255) {
             return Err(Error::Check("empty GPU readback"));
         }
         println!(
             "{name}: frame={} presents={} clusters={} blobs={} interval_ms={:.2} missed_periods={} display={:?}",
             s.stats.frame,
-            s.renderer.presents,
-            s.stage.frame().clusters.len(),
-            s.stage.frame().blobs.len(),
+            s.presents(),
+            s.stage().frame().clusters.len(),
+            s.stage().frame().blobs.len(),
             s.stats.interval_ms,
             s.stats.dropped,
             s.stats.displayed
@@ -186,15 +161,18 @@ impl Probe {
             self.frames.push((name, p));
         }
     }
-    fn capture(&mut self, name: &'static str, s: &Sample<'_>) -> Result<(), Error> {
+    fn capture(&mut self, name: &'static str, s: &DemoFrame<'_>) -> Result<(), Error> {
         let p = self.save(name, s)?;
         self.record(name, p);
         Ok(())
     }
+}
 
-    pub fn observe(&mut self, s: Sample<'_>) -> Result<bool, Error> {
+impl DesktopProbe for Probe {
+    fn observe(&mut self, s: Sample<'_>) -> Result<bool, Error> {
         use Step::*;
-        let settled = s.stage.is_settled();
+        let s = DemoFrame(s);
+        let settled = s.stage().is_settled();
         if s.now >= self.timeout && !matches!(self.step, Idle) {
             eprintln!(
                 "smoke stuck at {:?} owner={:?} settled={settled}",
@@ -210,12 +188,12 @@ impl Probe {
             Compact
                 if settled
                     && s.owner() == Some("music")
-                    && s.stage.arbiter().decision().minimal.is_some() =>
+                    && s.stage().arbiter().decision().minimal.is_some() =>
             {
                 let p = self.save("Compact", &s)?;
                 check_ink(&s, &p, &["image", "text", "canvas", "ring"])?;
                 self.record("Compact", p);
-                s.post(WM_MOUSEMOVE, s.primary()?.contour.center, 0)?;
+                s.move_pointer(s.primary()?.contour.center, false)?;
                 Hover
             }
             Hover if settled && s.primary()?.contour.blob.hover > 0.99 => {
@@ -225,7 +203,7 @@ impl Probe {
             }
             Migration if s.expanded().is_some_and(|b| b.contour.blob.height > 40.) => {
                 let mut images = 0;
-                s.stage
+                s.stage()
                     .draw_commands(|c| images += usize::from(matches!(c.paint, Paint::Image(_))));
                 if images != 1 {
                     return Err(Error::Check("duplicate migrating image"));
@@ -241,7 +219,7 @@ impl Probe {
                 if (a.blob.width - 34.).abs() > 0.1
                     || a.sdf(bridge) <= 0.
                     || b.sdf(bridge) <= 0.
-                    || pixel_at(&p, s.display, bridge)[3] < 245
+                    || pixel_at(&p, s.scale(), bridge)[3] < 245
                 {
                     return Err(Error::Check(
                         "attached expansion liquid bridge or anchor missing",
@@ -249,12 +227,43 @@ impl Probe {
                 }
                 check_ink(&s, &p, &["image", "text", "symbol", "canvas", "button"])?;
                 self.record("Expanded-M", p);
+                s.reduced_motion(true)?;
+                Reduced
+            }
+            Reduced
+                if settled
+                    && active("music")
+                    && s.stage()
+                        .frame()
+                        .clusters
+                        .iter()
+                        .all(|c| c.couplings().is_empty()) =>
+            {
+                let p = self.save("Reduced-Motion", &s)?;
+                let a = s.primary()?.contour;
+                let b = s.expanded().expect("expanded music").contour;
+                let gap = Point::new(a.center.x, (a.rect().bottom() + b.rect().y) * 0.5);
+                if pixel_at(&p, s.scale(), gap)[3] >= 245 {
+                    return Err(Error::Check("Reduced Motion retained the liquid bridge"));
+                }
+                self.record("Reduced-Motion", p);
+                s.reduced_motion(false)?;
+                ResumeMotion
+            }
+            ResumeMotion
+                if settled
+                    && s.stage()
+                        .frame()
+                        .clusters
+                        .iter()
+                        .any(|c| !c.couplings().is_empty()) =>
+            {
                 s.button("next")?;
                 Blur
             }
             Blur => {
                 let mut titles = 0;
-                s.stage.draw_commands(|c| {
+                s.stage().draw_commands(|c| {
                     titles += usize::from(
                         matches!(c.node,NodeId::Stable(Identity::Key(k)) if &*k.0=="title")
                             && c.blur > 0.15
@@ -265,14 +274,24 @@ impl Probe {
                     return Ok(false);
                 }
                 let p = self.save("Blur", &s)?;
+                let mut covers = [None; 2];
                 let mut peak = 0;
-                s.stage.draw_commands(|c| {
+                s.stage().draw_commands(|c| {
+                    if let Paint::Image(src) = c.paint
+                        && matches!(c.node, NodeId::Stable(Identity::Key(k)) if k.0.as_ref() == "cover")
+                        && c.opacity > 0.
+                    {
+                        let px = pixel_at(&p, s.scale(), c.rect.midpoint());
+                        if px[..3].iter().any(|&v| v >= 16) {
+                            covers[usize::from(c.interactive)] = Some(src.source_hash);
+                        }
+                    }
                     if matches!(c.node,NodeId::Stable(Identity::Key(k)) if &*k.0=="title") {
                         for x in 0..c.rect.width as i32 {
                             for y in 0..c.rect.height as i32 {
                                 let px = pixel_at(
                                     &p,
-                                    s.display,
+                                    s.scale(),
                                     Point::new(c.rect.x + x as f32, c.rect.y + y as f32),
                                 );
                                 peak = peak.max(px[0]);
@@ -282,6 +301,11 @@ impl Probe {
                 });
                 if peak < 24 {
                     return Err(Error::Check("blurred title disappeared from GPU readback"));
+                }
+                if !matches!(covers, [Some(old), Some(new)] if old != new) {
+                    return Err(Error::Check(
+                        "keyed cover did not crossfade on track change",
+                    ));
                 }
                 self.record("Blur", p);
                 Track
@@ -303,8 +327,11 @@ impl Probe {
             }
             Digits => {
                 let mut digit = false;
-                s.stage
-                    .draw_commands(|c| digit |= c.digit_window.is_some() && c.blur > 0.1);
+                s.stage().draw_commands(|c| {
+                    digit |= c.digit_window.is_some()
+                        && (0.67..1.34).contains(&c.blur)
+                        && c.opacity > 0.25
+                });
                 if !digit {
                     return Ok(false);
                 }
@@ -319,7 +346,7 @@ impl Probe {
             Solo if settled
                 && !active("timer")
                 && s.owner() == Some("timer")
-                && s.stage.arbiter().decision().minimal.is_none() =>
+                && s.stage().arbiter().decision().minimal.is_none() =>
             {
                 s.click(s.primary()?.contour.center)?;
                 Absorbed
@@ -327,7 +354,7 @@ impl Probe {
             Absorbed if settled && active("timer") => {
                 if s.blob(BlobId::Anchor(Anchor::Primary)).is_some()
                     || (s.expanded().expect("timer Expanded").contour.rect().y
-                        - s.display.viewport().work.y
+                        - s.viewport().work.y
                         - 8.)
                         .abs()
                         > 0.05
@@ -341,15 +368,43 @@ impl Probe {
             Wheel if settled && s.expanded().is_none() => {
                 if s.owner() == Some("download") {
                     let start = s.primary()?.contour.center;
-                    s.post(WM_LBUTTONDOWN, start, 1)?;
-                    s.post(WM_MOUSEMOVE, s.landing(), 1)?;
-                    Drag
+                    s.press(start)?;
+                    s.move_pointer(Point::new(start.x, start.y + 40.), true)?;
+                    DragBridge
                 } else {
                     s.wheel()?;
                     return Ok(false);
                 }
             }
-            Drag if settled && s.stage.capturing() => {
+            DragBridge if settled && s.stage().capturing() => {
+                let frame = s.stage().frame();
+                let a = s.primary()?;
+                let b = s.detached().ok_or(Error::Check("missing lifted Blob"))?;
+                let linked = frame.clusters.iter().any(|c| {
+                    c.couplings().iter().any(|e| {
+                        let ids = [e.a, e.b].map(|i| &frame.blobs[c.blobs()[usize::from(i)]].id);
+                        e.k > 0. && ids.contains(&&a.id) && ids.contains(&&b.id)
+                    })
+                });
+                let p = self.save("Drag-Bridge", &s)?;
+                let gap = Point::new(
+                    (a.contour.center.x + b.contour.center.x) * 0.5,
+                    (a.contour.rect().bottom() + b.contour.rect().y) * 0.5,
+                );
+                if !linked
+                    || a.contour.sdf(gap) <= 0.
+                    || b.contour.sdf(gap) <= 0.
+                    || pixel_at(&p, s.scale(), gap)[3] < 245
+                {
+                    return Err(Error::Check(
+                        "dragged contours lack a visible liquid bridge",
+                    ));
+                }
+                self.record("Drag-Bridge", p);
+                s.move_pointer(s.landing(), true)?;
+                Drag
+            }
+            Drag if settled && s.stage().capturing() => {
                 let p = s
                     .detached()
                     .ok_or(Error::Check("drag did not lift Activity"))?
@@ -358,10 +413,10 @@ impl Probe {
                 if p.distance(s.landing()) > 2. {
                     return Err(Error::Check("capture did not follow pointer"));
                 }
-                s.post(WM_CAPTURECHANGED, p, 0)?;
+                s.capture_lost()?;
                 Release
             }
-            Release if !s.stage.capturing() && settled => {
+            Release if !s.stage().capturing() && settled => {
                 self.capture("Detached", &s)?;
                 s.click(
                     s.detached()
@@ -429,22 +484,26 @@ impl Probe {
                     return Ok(false);
                 }
             }
-            Hidden if settled && s.stage.arbiter().hidden() && s.stage.frame().blobs.is_empty() => {
+            Hidden
+                if settled
+                    && s.stage().arbiter().hidden()
+                    && s.stage().frame().blobs.is_empty() =>
+            {
                 println!("Hidden: no visible Blob");
                 Prominent
             }
             Prominent if settled && active("critical") => {
                 let p = self.save("Prominent-XL", &s)?;
                 let b = s.expanded().expect("critical has expansion");
-                if !s.stage.arbiter().hidden()
+                if !s.stage().arbiter().hidden()
                     || s.detached().is_some()
                     || (b.contour.blob.height - 260.).abs() > 0.05
                 {
                     return Err(Error::Check("fullscreen prominent exception"));
                 }
                 let r = b.contour.rect();
-                let edge = Point::new(r.center().0 + r.width * 0.25, r.y + 0.5 / s.display.scale);
-                let px = pixel_at(&p, s.display, edge);
+                let edge = Point::new(r.center().0 + r.width * 0.25, r.y + 0.5 / s.scale());
+                let px = pixel_at(&p, s.scale(), edge);
                 if px[2] < 90 || px[2] < px[0].saturating_mul(2) {
                     return Err(Error::Check("prominent accent hairline"));
                 }
@@ -452,21 +511,21 @@ impl Probe {
                 s.button("dismiss")?;
                 ReturnHidden
             }
-            ReturnHidden if settled && s.stage.frame().blobs.is_empty() => Restored,
-            Restored if settled && !s.stage.arbiter().hidden() && s.detached().is_some() => {
+            ReturnHidden if settled && s.stage().frame().blobs.is_empty() => Restored,
+            Restored if settled && !s.stage().arbiter().hidden() && s.detached().is_some() => {
                 self.capture("Restored", &s)?;
                 let start = s.detached().expect("restored Detached Blob").contour.center;
-                s.post(WM_LBUTTONDOWN, start, 1)?;
-                s.post(WM_MOUSEMOVE, s.display.viewport().dock(), 1)?;
+                s.press(start)?;
+                s.move_pointer(s.viewport().dock(), true)?;
                 Fuse
             }
-            Fuse if settled && s.stage.capturing() => {
-                s.post(WM_LBUTTONUP, s.display.viewport().dock(), 0)?;
+            Fuse if settled && s.stage().capturing() => {
+                s.release(s.viewport().dock())?;
                 Redock
             }
-            Redock if settled && s.detached().is_none() && !s.stage.capturing() => {
+            Redock if settled && s.detached().is_none() && !s.stage().capturing() => {
                 self.capture("Fused", &s)?;
-                s.post(WM_MOUSEMOVE, s.primary()?.contour.center, 0)?;
+                s.move_pointer(s.primary()?.contour.center, false)?;
                 Lift(0)
             }
             Lift(i) if settled => {
@@ -475,33 +534,34 @@ impl Probe {
                     s.wheel()?;
                     return Ok(false);
                 }
-                let v = s.display.viewport();
+                let v = s.viewport();
                 let p = Point::new(
                     v.work.x + v.work.width * (0.36 + 0.14 * f32::from(i)),
                     v.work.y + v.work.height * (0.24 + 0.17 * f32::from(i)),
                 );
-                s.post(WM_LBUTTONDOWN, s.primary()?.contour.center, 1)?;
-                s.post(WM_MOUSEMOVE, p, 1)?;
+                s.press(s.primary()?.contour.center)?;
+                s.move_pointer(p, true)?;
                 Park(i)
             }
-            Park(i) if settled && s.stage.capturing() => {
+            Park(i) if settled && s.stage().capturing() => {
                 let drag = s
-                    .stage
+                    .stage()
                     .frame()
                     .blobs
                     .iter()
                     .find(|b| b.z.0 == 2)
                     .ok_or(Error::Check("missing lifted Activity"))?;
-                s.post(WM_LBUTTONUP, drag.contour.center, 0)?;
+                s.release(drag.contour.center)?;
                 if i == 2 { Three } else { Lift(i + 1) }
             }
-            Three if settled && !s.stage.capturing() && s.owner().is_none() => {
-                if s.stage.frame().clusters.len() != 4 || s.stage.arbiter().detached().count() != 3
+            Three if settled && !s.stage().capturing() && s.owner().is_none() => {
+                if s.stage().frame().clusters.len() != 4
+                    || s.stage().arbiter().detached().count() != 3
                 {
                     return Err(Error::Check("three Detached Blobs and Idle Dock required"));
                 }
                 self.capture("Three-Detached", &s)?;
-                self.idle = Some((s.now, s.stats.frame, s.renderer.presents, process_cpu()?));
+                self.idle = Some((s.now, s.stats.frame, s.presents(), process_cpu()?));
                 Idle
             }
             Idle => {
@@ -511,7 +571,7 @@ impl Probe {
                     return Ok(false);
                 }
                 let df = s.stats.frame - frame;
-                let dp = s.renderer.presents - presents;
+                let dp = s.presents() - presents;
                 println!(
                     "idle_ms={} frames_before={frame} frames_after={} delta={df} present_delta={dp} cpu_one_core={:.4}%",
                     elapsed.as_millis(),
@@ -529,37 +589,29 @@ impl Probe {
         self.timeout = s.now + Duration::from_secs(20);
         Ok(matches!(next, Done))
     }
-    pub fn deadline(&self) -> Option<Duration> {
+    fn deadline(&self) -> Option<Duration> {
         Some(
             self.idle
                 .map_or(self.timeout, |(start, ..)| start + self.options.idle),
         )
     }
+}
+
+impl Probe {
     pub fn export(self) -> Result<(), Error> {
         if !matches!(self.step, Step::Done) {
             return Err(Error::Check("desktop scenario interrupted"));
         }
         if let Some(directory) = self.options.directory {
-            std::thread::Builder::new()
-                .name("Island PNG export".into())
-                .spawn(move || -> Result<(), Error> {
-                    let _apartment = crate::native::Apartment::init()?;
-                    std::fs::create_dir_all(&directory)?;
-                    for (name, pixels) in self.frames {
-                        write_png(&directory.join(format!("{name}.png")), pixels)?;
-                    }
-                    Ok(())
-                })?
-                .join()
-                .map_err(|_| Error::Check("PNG export thread panicked"))??;
+            export_frames(directory, self.frames)?;
         }
         Ok(())
     }
 }
 
-fn pixel_at(p: &Pixels, d: Display, point: Point) -> [u8; 4] {
-    let x = (point.x * d.scale).floor() as i32 - p.left;
-    let y = (point.y * d.scale).floor() as i32 - p.top;
+fn pixel_at(p: &Pixels, scale: f32, point: Point) -> [u8; 4] {
+    let x = (point.x * scale).floor() as i32 - p.left;
+    let y = (point.y * scale).floor() as i32 - p.top;
     if x < 0 || y < 0 || x >= p.width as i32 || y >= p.height as i32 {
         return [0; 4];
     }
@@ -567,17 +619,17 @@ fn pixel_at(p: &Pixels, d: Display, point: Point) -> [u8; 4] {
     p.bgra[i..i + 4].try_into().expect("BGRA pixel")
 }
 
-fn check_ink(s: &Sample<'_>, p: &Pixels, kinds: &[&str]) -> Result<(), Error> {
+fn check_ink(s: &DemoFrame<'_>, p: &Pixels, kinds: &[&str]) -> Result<(), Error> {
     for &kind in kinds {
         let mut found = false;
-        s.stage.draw_commands(|c| {
+        s.stage().draw_commands(|c| {
             let name = match c.paint {
                 Paint::Image(_) => "image",
                 Paint::Text(_) => "text",
                 Paint::Symbol(_) => "symbol",
                 Paint::Progress(_) => "progress",
                 Paint::Ring(_) => "ring",
-                Paint::Button => "button",
+                Paint::Button(_) => "button",
                 Paint::Canvas(_) => "canvas",
             };
             if found || name != kind || !c.interactive {
@@ -593,7 +645,7 @@ fn check_ink(s: &Sample<'_>, p: &Pixels, kinds: &[&str]) -> Result<(), Error> {
                 for dx in 0..width.ceil() as i32 {
                     let px = pixel_at(
                         p,
-                        s.display,
+                        s.scale(),
                         Point::new(x + dx as f32 + 0.5, y + dy as f32 + 0.5),
                     );
                     let threshold = if kind == "button" || kind == "ring" {
@@ -612,58 +664,6 @@ fn check_ink(s: &Sample<'_>, p: &Pixels, kinds: &[&str]) -> Result<(), Error> {
             eprintln!("missing {kind} pixels");
             return Err(Error::Check("View missing from GPU readback"));
         }
-    }
-    Ok(())
-}
-
-fn process_cpu() -> windows::core::Result<Duration> {
-    let (mut created, mut exited, mut kernel, mut user) = Default::default();
-    // SAFETY: The process pseudo-handle is always valid and all four out-pointers are writable.
-    unsafe {
-        GetProcessTimes(
-            GetCurrentProcess(),
-            &mut created,
-            &mut exited,
-            &mut kernel,
-            &mut user,
-        )?;
-    }
-    let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
-    Ok(Duration::from_nanos((ticks(kernel) + ticks(user)) * 100))
-}
-
-pub(crate) fn write_png(path: &Path, mut pixels: Pixels) -> Result<(), Error> {
-    // PNG carries straight alpha; the swap chain supplies premultiplied BGRA.
-    for px in pixels.bgra.chunks_exact_mut(4) {
-        let a = u32::from(px[3]);
-        if (1..255).contains(&a) {
-            for c in &mut px[..3] {
-                *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
-            }
-        }
-    }
-    // SAFETY: COM is initialized on this thread; WIC owns the stream. The BGRA buffer
-    // covers every row at the specified stride and remains live until WritePixels returns.
-    unsafe {
-        let wic: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-        let stream = wic.CreateStream()?;
-        stream.InitializeFromFilename(&HSTRING::from(path.as_os_str()), GENERIC_WRITE.0)?;
-        let encoder = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
-        encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
-        let mut frame = None;
-        encoder.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
-        let frame = frame.ok_or(Error::Check("WIC returned no PNG frame"))?;
-        frame.Initialize(None)?;
-        frame.SetSize(pixels.width, pixels.height)?;
-        let mut format = GUID_WICPixelFormat32bppBGRA;
-        frame.SetPixelFormat(&mut format)?;
-        if format != GUID_WICPixelFormat32bppBGRA {
-            return Err(Error::Check("WIC rejected straight BGRA"));
-        }
-        frame.WritePixels(pixels.height, pixels.width * 4, &pixels.bgra)?;
-        frame.Commit()?;
-        encoder.Commit()?;
     }
     Ok(())
 }

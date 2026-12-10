@@ -1,9 +1,9 @@
 use crate::{
     DisplayCounts, Error, InputSender, Options, Stats, hook, mailbox,
     native::*,
+    probe::{self, Sample},
     region::InputRegion,
-    render::{Renderer, TextLayouts},
-    smoke::{Probe, Sample},
+    render::{Renderer, TextLayouts, device_loss},
 };
 use island_core::{
     Stage,
@@ -67,7 +67,6 @@ impl App {
             layouts.clone(),
         );
         let power = DisplayPower::subscribe(render_window.0)?;
-        render_window.visible(true);
         Ok(Self {
             hook: None,
             renderer: None,
@@ -80,7 +79,7 @@ impl App {
             layouts,
             test,
             visible: false,
-            render_visible: true,
+            render_visible: false,
             redraw: true,
             captured: false,
             tracking_leave: false,
@@ -92,14 +91,19 @@ impl App {
 
     fn environment(&mut self, msg: &MSG, now: Duration) -> Result<(), Error> {
         let display = match msg.wParam.0 as u32 {
-            WM_DPICHANGED => {
-                Display::on(HMONITOR(msg.lParam.0 as *mut _)).or_else(|_| Display::primary())?
-            }
-            WM_DISPLAYCHANGE => Display::primary()?,
+            WM_DPICHANGED => Display::on(HMONITOR(msg.lParam.0 as *mut _)),
+            WM_DISPLAYCHANGE => Display::primary(),
             // SAFETY: The render HWND remains live during display changes.
             _ => Display::on(unsafe {
                 MonitorFromWindow(self.render_window.0, MONITOR_DEFAULTTOPRIMARY)
-            })?,
+            }),
+        };
+        let display = match display {
+            Ok(d) => d,
+            Err(error) => {
+                tracing::warn!(%error, "display temporarily unavailable");
+                return Ok(());
+            }
         };
         if display != self.display {
             let old = self.display;
@@ -133,8 +137,10 @@ impl App {
             }
         }
         if !self.test {
-            self.stage
-                .handle(Input::ReducedMotion(reduced_motion()?), now);
+            match reduced_motion() {
+                Ok(reduced) => self.stage.handle(Input::ReducedMotion(reduced), now),
+                Err(error) => tracing::warn!(%error, "animation setting temporarily unavailable"),
+            }
         }
         Ok(())
     }
@@ -155,8 +161,10 @@ impl App {
                 return Ok(false);
             }
             if msg.hwnd == self.render_window.0 {
-                if msg.message == ENVIRONMENT {
-                    self.environment(&msg, start.elapsed())?;
+                if msg.message == ENVIRONMENT
+                    && let Err(error) = self.environment(&msg, start.elapsed())
+                {
+                    tracing::warn!(%error, "display transition deferred");
                 }
                 if msg.message == CHECK_DEVICE
                     && self
@@ -164,9 +172,7 @@ impl App {
                         .as_ref()
                         .is_some_and(|r| !r.is_valid().unwrap_or(false))
                 {
-                    self.renderer = None;
-                    self.burst = None;
-                    self.displayed = None;
+                    self.discard_renderer();
                 }
             }
             if msg.hwnd == self.input_window.0 {
@@ -179,6 +185,18 @@ impl App {
         }
         self.stage.expire(start.elapsed());
         self.stage.drain_events().for_each(events);
+        self.sync_hook()?;
+        Ok(true)
+    }
+
+    fn discard_renderer(&mut self) {
+        self.renderer = None;
+        self.burst = None;
+        self.displayed = None;
+        self.redraw = true;
+    }
+
+    fn sync_hook(&mut self) -> Result<(), Error> {
         let expanded = self.stage.arbiter().decision().expanded.is_some();
         if expanded && self.hook.is_none() {
             self.hook = Some(hook::OutsideHook::start(self.input_window.0)?);
@@ -186,7 +204,7 @@ impl App {
         if !expanded {
             self.hook = None;
         }
-        Ok(true)
+        Ok(())
     }
 
     fn pointer_message(&mut self, msg: &MSG, now: Duration) -> Result<(), Error> {
@@ -283,7 +301,8 @@ impl App {
                 }
                 Input::OutsideDown
             }
-            crate::smoke::OUTSIDE_DOWN if self.test => Input::OutsideDown,
+            probe::OUTSIDE_DOWN if self.test => Input::OutsideDown,
+            probe::REDUCED_MOTION if self.test => Input::ReducedMotion(msg.wParam.0 != 0),
             _ => return Ok(()),
         };
         self.stage.handle(input, now);
@@ -298,15 +317,25 @@ impl App {
             let mut cursor = POINT::default();
             // SAFETY: GetCursorPos writes the current screen point. Preserve the
             // expanded leave margin even if the hook move preceded WM_MOUSELEAVE.
-            unsafe {
-                GetCursorPos(&mut cursor)?;
-            }
-            let p = self.display.point(cursor);
+            let position = unsafe { GetCursorPos(&mut cursor) }.map(|()| cursor);
+            self.leave_cursor(now, position);
+        }
+        Ok(())
+    }
+
+    fn leave_cursor(&mut self, now: Duration, cursor: windows::core::Result<POINT>) {
+        if let Ok(point) = cursor {
+            let p = self.display.point(point);
             if self.stage.hit_test(p).is_none() {
                 self.stage.handle(Input::Move(p), now);
             }
         }
-        Ok(())
+    }
+
+    fn advance(&mut self, dt: f32, now: Duration) -> Result<bool, Error> {
+        let changed = self.stage.advance(dt, now);
+        self.sync_hook()?;
+        Ok(changed)
     }
 
     fn release_capture(&mut self) -> Result<(), Error> {
@@ -323,23 +352,24 @@ impl App {
     fn draw(&mut self, overlay: bool) -> Result<(), Error> {
         let _span = tracing::trace_span!("frame").entered();
 
-        let renderer = match &mut self.renderer {
-            Some(r) => r,
-            slot @ None => slot.insert(Renderer::new(
-                self.render_window.0,
-                self.display.scale,
-                self.layouts.clone(),
-                self.test,
-            )?),
-        };
-        let show =
-            !self.stage.frame().blobs.is_empty() || self.render_visible && !self.stage.is_settled();
+        let has_blobs = !self.stage.frame().blobs.is_empty();
+        let show = has_blobs || self.visible && !self.stage.is_settled();
         let reveal = show && !self.visible;
         if show && !self.render_visible {
             self.render_window.visible(true);
             self.render_visible = true;
         }
-        renderer.draw(&self.stage, overlay.then_some(&self.stats))?;
+        if self.renderer.is_none() && has_blobs {
+            self.renderer = Some(Renderer::new(
+                self.render_window.0,
+                self.display.scale,
+                self.layouts.clone(),
+                self.test,
+            )?);
+        }
+        if let Some(renderer) = &mut self.renderer {
+            renderer.draw(&self.stage, overlay.then_some(&self.stats))?;
+        }
         if !self.captured {
             self.region
                 .update(&self.input_window, self.display, self.stage.frame())?;
@@ -357,7 +387,9 @@ impl App {
         }
         self.visible = show;
         self.redraw = false;
-        self.stats.frame += 1;
+        if has_blobs {
+            self.stats.frame += 1;
+        }
         Ok(())
     }
 
@@ -408,6 +440,24 @@ fn record_display(
     total.skipped += u64::from(p.saturating_sub(r));
 }
 
+#[derive(Default)]
+struct DeviceRetry {
+    deadline: Option<Instant>,
+    delay: Duration,
+}
+
+impl DeviceRetry {
+    fn fail(&mut self, now: Instant, frame_interval: Duration) {
+        self.delay = (self.delay * 2)
+            .max(frame_interval)
+            .min(Duration::from_secs(1));
+        self.deadline = Some(now + self.delay);
+    }
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 fn wait(wake: &OwnedHandle, timeout: Option<Duration>) -> Result<(), Error> {
     let ms = timeout.map_or(INFINITE, |d| {
         d.as_nanos()
@@ -434,11 +484,11 @@ fn wait(wake: &OwnedHandle, timeout: Option<Duration>) -> Result<(), Error> {
 mod tests;
 
 pub fn run<F: FnMut(StageEvent)>(
-    options: Options,
+    options: Options<'_>,
     connect: impl FnOnce(InputSender) -> Result<F, Error>,
 ) -> Result<(), Error> {
     let _desktop = init_desktop()?;
-    let mut probe = options.smoke.map(Probe::new);
+    let mut probe = options.probe;
     let mut app = App::new(probe.is_some())?;
     let (out, receiver, wake) = mailbox::channel()?;
     let mut events = connect(out)?;
@@ -447,18 +497,27 @@ pub fn run<F: FnMut(StageEvent)>(
     let start = Instant::now();
     let mut previous = None;
     let mut offscreen = false;
+    let mut retry = DeviceRetry::default();
     loop {
         if !app.messages(&rx, start, &mut events)? {
             break;
         }
-        if !app.render_visible
-            && !app.stage.is_settled()
-            && (!app.stage.arbiter().hidden() || app.stage.arbiter().decision().expanded.is_some())
+        if app.stage.frame().blobs.is_empty() && app.stage.is_settled() {
+            retry.reset();
+        } else if let Some(deadline) = retry.deadline
+            && let Some(delay) = deadline.checked_duration_since(Instant::now())
         {
+            wait(&wake, Some(delay))?;
+            continue;
+        }
+        let has_blobs = !app.stage.frame().blobs.is_empty();
+        let revealing = !app.stage.is_settled()
+            && (!app.stage.arbiter().hidden() || app.stage.arbiter().decision().expanded.is_some());
+        if !app.render_visible && (has_blobs || revealing) {
             app.render_window.visible(true);
             app.render_visible = true;
         }
-        if !app.stage.is_settled() || (app.renderer.is_none() || app.redraw) && app.visible {
+        if !app.stage.is_settled() || (app.renderer.is_none() || app.redraw) && has_blobs {
             // SAFETY: Wait only while an animation or device rebuild is active.
             let status = unsafe { DCompositionWaitForCompositorClock(None, INFINITE) };
             if status == STATUS_GRAPHICS_PRESENT_OCCLUDED.0 as u32 {
@@ -509,35 +568,26 @@ pub fn run<F: FnMut(StageEvent)>(
             app.stats.active_time += elapsed;
             app.stats.dropped += (dt * app.display.hz as f32).round().max(1.) as u64 - 1;
         }
-        let changed = app.stage.advance(elapsed.as_secs_f32(), start.elapsed());
+        let changed = app.advance(elapsed.as_secs_f32(), start.elapsed())?;
         app.stage.drain_events().for_each(&mut events);
-        if changed || app.renderer.is_none() || app.redraw {
+        if changed || app.redraw || app.renderer.is_none() && !app.stage.frame().blobs.is_empty() {
             match app.draw(options.stats) {
-                Err(Error::Windows(e))
-                    if matches!(
-                        e.code(),
-                        DXGI_ERROR_DEVICE_REMOVED
-                            | DXGI_ERROR_DEVICE_HUNG
-                            | DXGI_ERROR_DEVICE_RESET
-                            | D2DERR_RECREATE_TARGET
-                            | DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
-                    ) =>
-                {
-                    app.renderer = None;
-                    app.burst = None;
-                    app.displayed = None;
+                Err(Error::Windows(e)) if device_loss(&e) => {
+                    app.discard_renderer();
+                    retry.fail(
+                        Instant::now(),
+                        Duration::from_secs_f64(1. / f64::from(app.display.hz)),
+                    );
                     continue;
                 }
-                result => result?,
+                Ok(()) => retry.reset(),
+                Err(e) => return Err(e),
             }
         }
         if let Some(p) = &mut probe
             && p.observe(Sample {
                 stage: &app.stage,
-                renderer: app
-                    .renderer
-                    .as_ref()
-                    .expect("successful draw initialized renderer"),
+                renderer: app.renderer.as_ref(),
                 display: app.display,
                 input: app.input_window.0,
                 stats: &app.stats,
@@ -555,7 +605,7 @@ pub fn run<F: FnMut(StageEvent)>(
                 .stage
                 .next_deadline()
                 .into_iter()
-                .chain(probe.as_ref().and_then(Probe::deadline))
+                .chain(probe.as_ref().and_then(|p| p.deadline()))
                 .min();
             wait(&wake, deadline.map(|t| t.saturating_sub(start.elapsed())))?;
         }
@@ -563,8 +613,5 @@ pub fn run<F: FnMut(StageEvent)>(
     drop(rx);
     drop(app);
     drop(events);
-    if let Some(p) = probe {
-        p.export()?;
-    }
     Ok(())
 }

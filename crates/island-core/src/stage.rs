@@ -415,7 +415,13 @@ impl<M: TextMeasurer> Stage<M> {
         [
             self.arbiter.next_deadline(),
             self.animation_start().filter(|at| *at > self.now),
-            self.hover_at,
+            // An empty Expanded surface has no hover paint. Remember its entry time for
+            // the next Button without waking the UI solely to clear the debounce.
+            self.hover_at.filter(|_| {
+                self.hover
+                    .as_ref()
+                    .is_some_and(|h| h.button.is_some() || !matches!(h.blob, BlobId::Expanded(_)))
+            }),
             self.collapse_at,
             self.fullscreen_at.map(|(at, _)| at),
         ]

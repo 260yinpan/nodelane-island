@@ -35,10 +35,40 @@ fn symbol(name: &str, c: Color) -> View {
 fn action(key: &str, child: View) -> View {
     View::button(child).key(key)
 }
+const COLUMN: f32 = (340. - 2. * 10.) / 3.;
+
+fn label_button(key: &str, label: &str, width: f32, accent: Option<Color>) -> View {
+    let text = View::text_with(label, TextStyle::Label, accent, None);
+    let button = match accent {
+        Some(color) => View::accent_button(text, color),
+        None => View::button(text),
+    };
+    button.key(key).frame(Some(width), Some(38.))
+}
 fn label_action(key: &str, label: &str) -> View {
-    action(
-        key,
-        View::text(label, TextStyle::Label).padding(Insets::xy(12., 0.)),
+    label_button(key, label, COLUMN, None)
+}
+
+fn badge(name: &str, accent: Color, tier: ExpandedTier) -> View {
+    let (side, radius, glyph) = match tier {
+        ExpandedTier::S => (52., 14., 24.),
+        ExpandedTier::M | ExpandedTier::L => (56., 16., 24.),
+        ExpandedTier::Xl => (64., 20., 28.),
+    };
+    View::zstack(
+        Align::Center,
+        vec![
+            View::canvas(
+                side,
+                side,
+                vec![CanvasOp::Rect {
+                    rect: Rect::new(0., 0., side, side),
+                    corner: radius,
+                    color: accent.with_alpha(0.20),
+                }],
+            ),
+            View::symbol_with(name, Some(glyph), Some(accent)),
+        ],
     )
 }
 fn titles(title: &str, subtitle: &str) -> View {
@@ -133,7 +163,7 @@ fn spectrum(playing: bool, track: usize) -> View {
             }
         })
         .collect::<Vec<_>>();
-    View::canvas(28., 22., bars).key("spectrum")
+    View::canvas(26., 22., bars).key("spectrum")
 }
 
 struct Demo {
@@ -192,7 +222,7 @@ impl Demo {
                 compact_leading: Some(View::hstack(
                     6.,
                     vec![
-                        View::image(c.small.clone(), None, None),
+                        View::image(c.small.clone(), None, None).key("cover"),
                         View::text_with(
                             title,
                             TextStyle::Label,
@@ -210,7 +240,7 @@ impl Demo {
                     } else {
                         ExpandedSize::M
                     },
-                    leading: Some(View::image(c.large.clone(), None, None)),
+                    leading: Some(View::image(c.large.clone(), None, None).key("cover")),
                     center: Some(titles(title, artist)),
                     trailing: Some(action("details", spectrum(self.playing, self.track))),
                     bottom: Some(bottom),
@@ -231,28 +261,36 @@ impl Demo {
             )
             .key("ring")
         };
-        let timer = || symbol("Timer", Color::SEMANTIC_WARNING);
+        let timer = |size| View::symbol_with("Timer", Some(size), Some(Color::SEMANTIC_WARNING));
+        let dial = |side, glyph| {
+            View::zstack(
+                Align::Center,
+                vec![ring().frame(Some(side), Some(side)), timer(glyph)],
+            )
+        };
         snapshot(
             "timer",
             70,
             ActivityViews {
-                compact_leading: Some(timer()),
+                compact_leading: Some(timer(16.)),
                 compact_trailing: Some(time(TextStyle::Metric)),
-                minimal: Some(View::zstack(Align::Center, vec![ring(), timer()])),
+                minimal: Some(dial(22., 14.)),
                 expanded: ExpandedViews {
-                    leading: Some(View::zstack(Align::Center, vec![ring(), timer()])),
+                    leading: Some(dial(48., 20.)),
                     center: Some(time(TextStyle::Kpi)),
-                    trailing: Some(View::text("专注", TextStyle::Caption)),
+                    trailing: Some(View::text("专注", TextStyle::Subtitle)),
                     bottom: Some(View::hstack(
                         10.,
                         vec![
-                            label_action(
+                            label_button(
                                 "clock",
                                 if self.tick.is_none() {
                                     "开始"
                                 } else {
                                     "暂停"
                                 },
+                                COLUMN,
+                                Some(Color::SEMANTIC_WARNING),
                             ),
                             label_action("reset", "重置"),
                             label_action(
@@ -280,7 +318,7 @@ impl Demo {
                 compact_trailing: Some(View::text("64%", TextStyle::Metric).key("percent")),
                 minimal: Some(View::symbol("Download")),
                 expanded: ExpandedViews {
-                    leading: Some(View::symbol("Download")),
+                    leading: Some(badge("Download", Color::ACCENT_DEFAULT, ExpandedTier::M)),
                     center: Some(titles("离线地图", "正在下载 · 12.8 MB/s")),
                     trailing: Some(View::text("64%", TextStyle::Metric).key("percent")),
                     bottom: Some(View::progress(0.64, None)),
@@ -300,11 +338,11 @@ impl Demo {
                 minimal: Some(View::symbol("Battery")),
                 expanded: ExpandedViews {
                     size: ExpandedSize::L,
-                    leading: Some(symbol("Battery", Color::SEMANTIC_POSITIVE)),
+                    leading: Some(badge("Battery", Color::SEMANTIC_POSITIVE, ExpandedTier::L)),
                     center: Some(titles("电池", "72% · 演示控制")),
                     trailing: None,
                     bottom: Some(View::vstack(
-                        8.,
+                        10.,
                         vec![
                             View::hstack(
                                 10.,
@@ -346,22 +384,42 @@ impl Demo {
             _ => (
                 "Warning",
                 "电量告急",
-                "剩余 3% · 请连接电源",
+                "请立即连接电源",
                 Color::SEMANTIC_DESTRUCTIVE,
             ),
+        };
+        let expanded = if channel == "critical" {
+            ExpandedViews {
+                leading: Some(badge(name, accent, ExpandedTier::Xl)),
+                center: Some(titles(title, detail)),
+                trailing: Some(View::text_with("3%", TextStyle::Kpi, Some(accent), None)),
+                bottom: Some(View::new(ViewKind::VStack(Stack {
+                    spacing: 10.,
+                    align: Align::Start,
+                    children: vec![
+                        View::progress(0.03, Some(accent)),
+                        View::text("预计剩余使用时间约 5 分钟", TextStyle::Caption),
+                        View::spacer(0.),
+                        label_button("dismiss", "知道了", 432., Some(accent)),
+                    ],
+                }))),
+                ..Default::default()
+            }
+        } else {
+            ExpandedViews {
+                size: ExpandedSize::S,
+                leading: Some(badge(name, accent, ExpandedTier::S)),
+                center: Some(titles(title, detail)),
+                trailing: Some(action("dismiss", View::symbol("Check"))),
+                bottom: None,
+            }
         };
         let mut a = AlertSnapshot::new(
             id(channel),
             ActivityViews {
                 compact_leading: Some(symbol(name, accent)),
                 compact_trailing: Some(View::text(title, TextStyle::Label)),
-                expanded: ExpandedViews {
-                    size: ExpandedSize::S,
-                    leading: Some(symbol(name, accent)),
-                    center: Some(titles(title, detail)),
-                    trailing: Some(action("dismiss", View::symbol("Check"))),
-                    bottom: (channel == "critical").then(|| View::progress(0.03, Some(accent))),
-                },
+                expanded,
                 ..Default::default()
             },
         );
@@ -573,4 +631,90 @@ pub fn connect(out: InputSender, fixture: bool) -> Result<impl FnMut(StageEvent)
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use island_core::layout::{Layout, Monospace, Paint, Slot, expanded};
+
+    fn panel(input: Input, tier: ExpandedTier) -> Layout {
+        let (views, alert) = match input {
+            Input::Command(HostCommand::Upsert(s)) => (s.views, false),
+            Input::Command(HostCommand::Alert(s)) => (s.views, true),
+            _ => panic!("expected a published View snapshot"),
+        };
+        expanded(&views, tier, 1920., alert, &Monospace)
+    }
+
+    #[test]
+    fn timer_and_console_buttons_fill_aligned_rows_and_the_timer_has_a_primary_action() {
+        let demo = Demo::new();
+        for (input, tier, rows) in [
+            (demo.timer(), ExpandedTier::M, 1),
+            (demo.battery(), ExpandedTier::L, 2),
+        ] {
+            let layout = panel(input, tier);
+            let buttons: Vec<_> = layout
+                .primitives
+                .iter()
+                .filter_map(|p| match p.paint {
+                    Paint::Button(accent) if p.path.slot == Slot::Bottom => Some((p, accent)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(buttons.len(), 3 * rows);
+            for (i, (p, accent)) in buttons.iter().enumerate() {
+                assert!((p.rect.width - COLUMN).abs() < 0.001);
+                assert!((p.rect.x - (20. + (i % 3) as f32 * (COLUMN + 10.))).abs() < 0.001);
+                assert!((p.rect.y - buttons[0].0.rect.y - (i / 3) as f32 * 48.).abs() < 0.001);
+                assert_eq!((p.rect.height, p.radius), (38., 19.));
+                assert_eq!(
+                    *accent,
+                    (tier == ExpandedTier::M && i == 0).then_some(Color::SEMANTIC_WARNING)
+                );
+            }
+            if tier == ExpandedTier::M {
+                let dial = layout
+                    .primitives
+                    .iter()
+                    .find(|p| p.path.slot == Slot::Leading && matches!(p.paint, Paint::Ring(_)))
+                    .unwrap();
+                assert_eq!(dial.rect, Rect::new(24., 22., 48., 48.));
+            }
+        }
+    }
+
+    #[test]
+    fn prominent_alert_fills_its_leading_and_bottom_slots() {
+        let layout = panel(Demo::new().alert("critical"), ExpandedTier::Xl);
+        let find = |slot, test: fn(&Paint) -> bool| {
+            layout
+                .primitives
+                .iter()
+                .find(|p| p.path.slot == slot && test(&p.paint))
+                .unwrap()
+        };
+        let badge = find(Slot::Leading, |p| matches!(p, Paint::Canvas(_)));
+        assert_eq!(badge.rect, Rect::new(24., 20., 64., 64.));
+        let metric = find(
+            Slot::Trailing,
+            |p| matches!(p, Paint::Text(run) if run.text.style == TextStyle::Kpi && run.text.content.as_ref() == "3%" && run.text.color == Some(Color::SEMANTIC_DESTRUCTIVE)),
+        );
+        assert!(metric.rect.x > badge.rect.right());
+        let progress = find(Slot::Bottom, |p| matches!(p, Paint::Progress(_)));
+        let caption = find(
+            Slot::Bottom,
+            |p| matches!(p, Paint::Text(run) if run.text.style == TextStyle::Caption),
+        );
+        let action = find(Slot::Bottom, |p| {
+            matches!(p, Paint::Button(Some(Color::SEMANTIC_DESTRUCTIVE)))
+        });
+        assert_eq!(progress.rect, Rect::new(24., 100., 432., 6.));
+        assert!(caption.rect.y >= progress.rect.bottom() && caption.rect.bottom() <= action.rect.y);
+        assert_eq!(action.rect, Rect::new(24., 202., 432., 38.));
+        assert!(
+            matches!(&action.id, NodeId::Stable(Identity::Key(k)) if k.0.as_ref() == "dismiss")
+        );
+    }
 }
