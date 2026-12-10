@@ -1,0 +1,93 @@
+# 显示模型：Channel、打扰等级与附着展开
+
+插件发布什么、用户允许怎样被打扰、此刻显示什么，分别由插件、用户和宿主 Arbiter 决定。
+
+## Channel
+
+插件在 Header 的 `==Channels==` 块中静态声明 **Channel**，宿主无需执行插件即可读取。每个 Channel 是一类 Activity 或一类 Alert；同一插件内 Channel 名唯一，不区分种类。插件运行时用 `channel` 字段引用 Channel，用户在 `config.toml` 中逐项覆盖。
+
+- 没有声明 Channel 的插件，隐含两个 Channel：名为 `default` 的 Activity Channel（`resident = "always"`），以及名为 `alert` 的 Alert Channel（`level = "banner"`）。
+- 引用未声明的 Channel 时，按同种类的隐含 Channel 处理，并记 `warn` 日志，不拒绝。
+- 宿主自身发出的提示（插件出错、Safe Mode 停用、看门狗）走保留的 `host` Channel，等级为 `banner`。
+
+**Activity Channel 的常驻程度 `resident`：**
+
+- `always`：参与 Dock 仲裁，可以拖成 Detached Blob。
+- `on_demand`：不主动占位。用户滚轮轮换或单击 Idle 胶囊时，它临时占用主 Blob；指针离开 Dock `3 s` 后，或用户再次滚轮时，归还主 Blob。临时显示期间可以拖出，拖出后成为 Detached Blob 并获得 Placement。
+- `off`：完全不显示，也不能拖出。
+
+**Alert Channel 的属性：**
+
+- 打扰等级 `level`：由 Channel 决定，单次调用不能改；用户可以升级或降级。
+- `enabled = false` 关闭整个 Channel。
+- `break_fullscreen`：只对 `prominent` 有效。用户开启后，该 Channel 的 Alert 在 Hidden 时也会显示。
+
+| 等级 | 形态 | 停留 | 抢占与排队 |
+|---|---|---|---|
+| `peek` | 临时借用 Dock 主 Blob 的 Compact；期间主 Blob 不可拖动 | 固定 `1.5 s` | 同 Channel 的新 peek 原地替换旧的。不同 Channel 的 peek 排在当前 peek 之后。存在展开体时直接丢弃，不排队 |
+| `banner` | 附着在 Dock 下方，展开为插件选择的 S/M/L 档 | `3 s`，悬停时暂停 | 遇到用户展开或另一个 banner 时，按先进先出排队。`ttl`（默认 `10 s`）从首次入队起算，不会重置，超时作废 |
+| `prominent` | 附着在 Dock 下方的 `Expanded-XL` 档，`1px` 内描边改用强调色 | 等待用户操作，最长 `30 s` | 立即抢占用户展开和 banner：被抢占的 banner 带剩余停留时长回到队列，用户展开收起后不自动恢复。多个 prominent 之间先进先出 |
+
+**正在显示 banner 时用户单击：**
+
+- 单击其他 Blob：banner 带剩余停留时长回到队列，被单击的 Blob 展开。
+- 单击 banner 的锚点：banner 结束，原因 `user`。
+
+同 `id` 的 Alert 原地更新。Alert 结束后不会自动变成常驻 Activity。宿主不做通知中心，也不保留历史。
+
+**结局回传 `on_end(reason)`：**
+
+| reason | 何时 |
+|---|---|
+| `timeout` | 停留到期（含 prominent 的 `30 s` 上限） |
+| `user` | 单击外部、单击锚点或单击其中按钮 |
+| `preempted` | peek 被同 Channel、不同 `id` 的新 peek 替换 |
+| `suppressed` | 到达或排队期间所属 Channel 被关闭；到达时处于 Hidden（未开启 `break_fullscreen`）；peek 到达时已有展开体 |
+| `expired` | 排队超过 `ttl` |
+
+插件自己调用 `dismiss()`、或插件卸载时，不回传。
+
+## 两层仲裁
+
+两层各自决定一件事，互不挤占。banner 挂在正在播放的 Compact 下方，音乐不必让位。所有 Alert 都附着在 Dock 上。
+
+| 层 | 决定什么 | 抢占顺序（由高到低） |
+|---|---|---|
+| 锚点层 | Dock 本身显示什么 | `peek` → `always` Activity（主 Blob + Minimal Blob，其余排队）与临时显示的 `on_demand` → Idle |
+| 展开层 | 全局唯一的展开体给谁 | `prominent` → 用户展开 → `banner` |
+
+## 附着展开与液态迁移
+
+Expanded 不再把被点击的 Blob 整体变形：
+
+- 被点击的 Blob 留在原位，作为**锚点**。
+- **展开体**是另一个 Blob，从锚点内部生成，下落到锚点下方，两者之间以常驻液桥相连（净距 `6 DIP`，耦合 `k = 20 DIP`）。
+- 旁边的 Blob 不再为展开让位，原地不动。
+
+同一 Activity 内，同一元素在屏幕上只出现一次。身份判定：
+
+- 显式 `key` 相同，即为同一元素。
+- 未写 `key` 时，**缩放前源数据**（文件字节、`bytes` 或 `HICON` 原始像素）哈希相同的图像视为同一元素；名称与颜色都相同的图标也视为同一元素。
+- 文本只按显式 `key` 匹配。
+
+展开时，同一元素从锚点**迁移**到展开体，收起时迁回。锚点只保留未迁走的元素，以自身中心为不动点收缩，最窄为 `34 DIP` 的圆。锚点的元素全部迁走时：
+
+- 锚点是 Dock 内唯一的 Blob（Idle 或单个 Compact）时，锚点并入展开体，展开体上升到 Dock 顶距 `8 DIP`，效果等同原来的整体变形。
+- 锚点是 Detached Blob 时同样并入，展开体顶边锚定原锚点的顶边。
+- 在 Compact+Minimal 下，锚点保持 `34 DIP` 圆，不并入。
+
+几何与时序数值以视觉规格 2.6–2.8 节为准。
+
+## Considered Options
+
+- **整体变形（原方案）**：Compact 的上下文丢失；在 Compact+Minimal 下展开，必须先把另一个 Blob 并入。
+- **锚点改为宿主统一标题栏**：丢失实时信息和液态特征。
+- **要求插件在 Expanded 只写增量内容**：去重负担落在每个插件作者身上，效果也不统一。
+- **按单次调用指定等级**：用户无法按类别控制打扰，而插件总有把等级调高的动机。
+
+## Consequences
+
+- `ActivitySnapshot` 用 `channel` 替代 `kind`。Alert 单独建模，带 `channel`、`duration`、`ttl`；等级由宿主按 Channel 策略解析。
+- Arbiter 的输入增加 Channel 用户策略、Detached 集合和 Alert 队列。core 测试必须覆盖两层仲裁、抢占与排队。
+- 锚点未被吸收时，Dock 展开纵向最多多占 `40 DIP`。Expanded-XL 最大占到顶边以下 `8 + 34 + 6 + 260 = 308 DIP`。
+- 宿主需要按元素身份，在锚点与展开体之间做跨 Blob 的过渡。内容遮罩仍是簇内 SDF 并集，不新增渲染能力。

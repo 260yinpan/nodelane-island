@@ -21,29 +21,30 @@
 
 ## Phase 1 — 核心体验
 
-- `island-core`：View 树、栈布局、`TextMeasurer`、Key 差分、内容过渡（numeric / blur / fade）。
-- Activity 模型与 Arbiter；compact / minimal / expanded 全部 Presentation；双 Blob 液态融合与分离。
+- `island-core`：View 树、栈布局、`TextMeasurer`、Key 差分、内容过渡（numeric / blur / fade）、迁移身份匹配。
+- 显示模型（[ADR-0008](adr/0008-display-model-channels-attached-expansion.md)）：Activity / Alert 模型、Channel 用户策略、两层 Arbiter（锚点层 / 展开层、peek / banner / prominent 抢占与排队）；compact / minimal / expanded（S/M/L/XL）全部 Presentation；Dock 双 Blob 液态融合与分离；锚点 + 附着展开体与液态迁移。
+- 多 Blob（[ADR-0007](adr/0007-multi-blob-drag-detach.md)）：拖动 Activity 脱离 Dock 成为 Detached Blob、拖回融合（液桥滞回与 `k` 弹簧）、附着展开、Placement 持久化（持久化线程）；工作区尺寸的渲染/输入窗口与按簇分配的交换链，先做 spike 并回填 ADR-0007。
 - DirectWrite 文本、图像、Fluent 图标字形、进度与环。
-- 用 Rust 硬编码的假 Activity 驱动全部状态（尚无插件）。
+- 用 Rust 硬编码的假 Activity 与假 Alert（含各打扰等级与 Channel 策略组合）驱动全部状态（尚无插件）。
 
-退出条件：视觉规格中的每一条状态转场都可复现，且与规格数值一致（设计 + QA 共同验收）；core 测试覆盖弹簧、布局、Arbiter。
+退出条件：视觉规格中的每一条状态转场（含 2.6 拖动脱离与融合、2.7 附着展开与迁移、2.8 Alert 等级；全屏相关条目以模拟 Hidden 上下文验证）都可复现，且与规格数值一致（设计 + QA 共同验收）；core 测试覆盖弹簧、布局、两层仲裁与抢占、迁移身份匹配、液桥状态与 Placement 钳制；16 个 Detached Blob 同时运动时 UI 线程 p99 < 2 ms，全部静止后 0 帧。
 
 ## Phase 2 — 插件运行时
 
-- 插件发现（跳过 `.island/` 与无 Header 文件）与 Header 解析；每插件 VM + 带 Win32 消息泵线程；Lua 表 → View 转换；有界合并通道。
-- 事件回传（最新 View 按钮回调、展开/收起）、定时器、`island.wait`、日志、`island.http`、`island.process`、`island.utf8`。
+- 插件发现（跳过 `.island/` 与无 Header 文件）与 Header / Settings / Channels 解析；每插件 VM + 带 Win32 消息泵线程；Lua 表 → View 转换；有界合并通道；`config.toml` 的 Channel 策略覆盖与热重载。
+- 内核 API：`island.activity`、`island.alert`（`on_end` 结局回传）、事件回传（最新 View 按钮回调、`presentation` 变化）、定时器、`island.wait`、日志。标准库 `island.http`、`island.process`、`island.utf8` 作为 workspace 内 `cdylib` 官方库交付（[ADR-0009](adr/0009-microkernel-host.md)）。
 - 无闪烁热重载（1 s Activity 宽限期）、Safe Mode、CPU 看门狗与卡死线程放弃策略、无分配模块地址崩溃归因。
-- 整目录 `*.dll` 影子拷贝（同时覆盖 `require` C 模块与 `island.native`）、`island.h`、FFI 与 Lua C 模块（workspace 内 `cdylib` 测试夹具）各一个示例。
+- 整目录 `*.dll` 影子拷贝（同时覆盖 `require` C 模块与 `island.native`）、`island.h`（ABI 2，含 `busy_begin/end`）、FFI 与 Lua C 模块（workspace 内 `cdylib` 测试夹具）各一个示例。
 - `sdk/lua/island.d.lua`、`sdk/lib/lua51.lib` 与自动释放 `plugins/.luarc.json` + `plugins/.island/island.d.lua`。
 
 退出条件：番茄钟示例原样可跑；故意写死循环 / 抛错 / 原生崩溃的三个夹具插件分别被看门狗、错误恢复、Safe Mode 正确处理（无头集成测试覆盖）；改动插件文件后 ≤ 300 ms 生效。
 
-## Phase 3 — 服务与官方插件
+## Phase 3 — 官方库与官方插件
 
-- 服务：`island.media`、`island.power`、`island.devices`。
-- 官方插件：正在播放、充电/电量、计时器、设备连接 Alert、麦克风/摄像头占用（纯 FFI 实现，作为示范）。
+- 官方原生库（Rust `cdylib` Lua C 模块，只用公开契约）：`island.media`、`island.power`、`island.devices`。
+- 官方插件：正在播放、充电/电量（含 peek / banner / prominent 三类 Channel）、计时器、设备连接 Alert、麦克风/摄像头占用（纯 FFI 实现，作为示范）。
 
-退出条件：每个官方插件只用公开 API 实现（不得调用宿主内部接口）。
+退出条件：每个官方库与官方插件只用公开契约实现（不得调用宿主内部接口）；内核 crate 的依赖树中不出现 `Windows.Media.*`、`Windows.Devices.*`、`Windows.System.Power`。
 
 ## Phase 4 — 打磨与分发
 

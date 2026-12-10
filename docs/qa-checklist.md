@@ -16,6 +16,17 @@
 - [ ] 任何交互都不抢走前台窗口焦点，不出现在 Alt-Tab / 任务栏
 - [ ] 全屏游戏（独占与无边框）、全屏视频、演示模式下隐藏，退出后恢复
 - [ ] Explorer 重启后 Island 仍在、托盘图标恢复
+- [ ] 从主 Blob / Minimal Blob 拖出 Activity：液桥在 `g = 12 DIP` 断开；拖回吸附后松手融合；位移 `< 4 DIP` 的按下松手仍是单击
+- [ ] 拖动中失去 capture（切换窗口、UAC 弹窗）按原地松手处理，不卡住、不抢焦点
+- [ ] Detached Blob 的 Placement 重启后恢复；修改分辨率、DPI、任务栏位置后仍在工作区内且静止时互不重叠
+- [ ] Detached Blob 外形之外点击穿透；原地附着展开时不越出工作区；全屏时与 Dock 一起隐藏
+
+## 显示模型
+
+- [ ] Channel 策略：常驻 Channel 设为 `off` 后不显示，同插件的 banner Alert 照常附着在 Dock 下方弹出；`on_demand` 只在滚轮或单击 Idle 时出现
+- [ ] 打扰等级：peek 借用 Compact 1.5 s 后复原；用户展开中 banner 排队，10 s 后作废；prominent 立即抢占且最长 30 s；开启 `break_fullscreen` 的 prominent 在全屏游戏中也弹出，其余 Alert 全屏时丢弃
+- [ ] 附着展开：锚点留在原位，旁边的 Blob 不动；同一元素在锚点与展开体之间迁移，屏幕上从不出现两份；锚点元素全部迁走时并入展开体
+- [ ] Detached Blob 靠近工作区底边时，展开体翻到锚点上方且不越出工作区
 
 ## 生命周期
 
@@ -35,4 +46,5 @@
 
 - [ ] 空闲 10 分钟：CPU < 0.1%，0 帧
 - [ ] 连续展开收起 50 次：PresentMon 无丢帧，内存无增长
+- [ ] 16 个 Detached Blob 同时运动：UI 线程 p99 < 2 ms、无丢帧；全部静止后 0 帧；反复拖出/融合 50 次后显存与句柄无增长
 - [ ] 10 个官方插件同时运行时私有内存与冷启动时间在 ARCHITECTURE 预算内

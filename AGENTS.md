@@ -17,7 +17,7 @@ Island：Rust 编写、仅支持 **Windows 11（Build 22000+）** 的单实例�
 
 违反任何一条都是缺陷，即使测试通过。
 
-1. **UI 线程只消费快照**：它从不执行 Lua、从不做文件/图像解码等阻塞 I/O、从不等待插件线程；图像须在插件/服务线程解码为 `Arc<DecodedImage>` 后随快照送入。
+1. **UI 线程只消费快照**：它从不执行 Lua、从不做文件/图像解码等阻塞 I/O、从不等待插件线程；图像须在插件线程（经 `ui.image`）解码为 `Arc<DecodedImage>` 后随快照送入。
 2. **一个插件 = 一个 LuaJIT VM = 一个带 Win32 消息泵的 OS 线程**。跨线程进入 Lua 的唯一入口是向该插件线程的有界合并通道投递 `PluginEvent`；超时卡死的旧代线程只放弃（泄漏），绝不跨线程调用 `lua_close` 或强杀线程。
 3. **宿主拥有全部动画**：所有可动属性（含“降低动态效果”下的临界阻尼快弹簧）均由宿主闭式解析弹簧驱动，打断时从当前位置与速度续接；插件 API 不暴露逐帧驱动。
 4. **空闲零帧零轮询**：`core.is_settled() == true` 时不渲染、不唤醒（集成测试断言静止后帧计数增量为 0）；系统状态检测一律走事件钩子，新增任何定时器都必须在提交信息中证明无法事件驱动。
@@ -25,6 +25,7 @@ Island：Rust 编写、仅支持 **Windows 11（Build 22000+）** 的单实例�
 6. **LuaJIT 以 `lua51.dll` 动态链接**：mlua 只用 `luajit` 特性并以 dylib 链接（动态 UCRT `/MD`），保持 `vendored` 关闭；VM 用 `Lua::unsafe_new_with` 创建（[ADR-0002](docs/adr/0002-luajit-dynamic-lua51-dll.md)）。
 7. **`island-core` 零 Windows 依赖**：可测试的逻辑都放这里，平台相关代码通过 trait 接缝注入；`cargo tree -p island-core -e normal -i windows` 必须为空。依赖方向：`island → island-win, island-script → island-core`。
 8. **插件 API 是契约**：Phase 2 建立 `sdk/lua/island.d.lua` 后，改动 Lua 可见 API 须在同一提交内同步更新 `sdk/lua/island.d.lua`、概念文档 `docs/PLUGIN_API.md`（若涉及概念/示例）与至少一个示例；`island.h` 只追加字段并递增 `ISLAND_ABI_VERSION`。
+9. **宿主是微内核**：内核只提供与业务无关的机制（外形、动画、布局、Arbiter、插件运行时、输入路由），代码里不出现具体业务（电池、媒体、设备……）的分支；业务能力一律是只用公开契约的官方库或插件（[ADR-0009](docs/adr/0009-microkernel-host.md)）。显示策略只认 Channel、Priority 与打扰等级（[ADR-0008](docs/adr/0008-display-model-channels-attached-expansion.md)）。
 
 ## 代码约定
 
@@ -70,4 +71,4 @@ Cargo 1.95 在所选依赖图完全没有 `windows` 时，反向查询的标准�
 - **内容裁剪与设备丢失**（「渲染管线」）：D2D 离屏纹理在 D3D11 SDF 着色器内按覆盖率遮罩合成；`DXGI_ERROR_DEVICE_REMOVED/RESET` 无状态整管线重建。
 - **桌面事件**（「窗口与输入」）：处理 `TaskbarCreated` 重建托盘；全屏检测走 `SetWinEventHook` + `ABN_FULLSCREENAPP` 事件驱动。
 - **FFI 回调与影子拷贝**（「插件运行时」与 [docs/PLUGIN_API.md](docs/PLUGIN_API.md)）：FFI 回调仅限本插件线程、调用方 `jit.off`、体内 `pcall`；跨线程用 `IslandApi::post`；插件目录全部 `*.dll` 整目录影子拷贝后再加载。
-- **子进程与包身份**（「服务」）：用 `island.process.spawn` 代替闪黑框的 `os.execute`；`UserNotificationListener` 无 sparse package 包身份时直接报错，不做伪降级。
+- **子进程与包身份**（「官方库」）：用 `require "island.process"` 代替闪黑框的 `os.execute`；`UserNotificationListener` 无 sparse package 包身份时直接报错，不做伪降级。
