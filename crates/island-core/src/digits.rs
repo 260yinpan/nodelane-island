@@ -68,6 +68,7 @@ impl Digits {
     pub fn update(&mut self, old: &TextRun, new: &TextRun) {
         let travel = 12. * direction(&old.text.content, &new.text.content);
         let mut incoming = new.text.content.chars().rev().zip(new.cells.iter().rev());
+        let mut left_edge = new.cells.first().map_or(0., |cell| cell.0);
         let count = self.columns.len().max(new.cells.len());
         self.columns.resize(
             count,
@@ -86,8 +87,12 @@ impl Digits {
                 if col.front.is_some_and(|g| g.ch == ch) {
                     continue;
                 }
-            } else if col.front.is_none() {
-                continue;
+            } else {
+                left_edge -= col.width;
+                col.x = left_edge;
+                if col.front.is_none() {
+                    continue;
+                }
             }
             let outgoing = col.front.take();
             let mut incoming_glyph = next.map(|(ch, _)| {

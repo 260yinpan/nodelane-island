@@ -103,7 +103,7 @@ pub enum InterruptionLevel {
     Prominent,
 }
 
-/// Effective policy of one Channel after merging Header defaults with user overrides.
+/// Channel defaults declared in the plugin Header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChannelPolicy {
     Activity {
@@ -112,8 +112,6 @@ pub enum ChannelPolicy {
     Alert {
         level: InterruptionLevel,
         enabled: bool,
-        /// Only honoured for [`InterruptionLevel::Prominent`].
-        break_fullscreen: bool,
     },
 }
 
@@ -124,7 +122,6 @@ impl ChannelPolicy {
     pub const DEFAULT_ALERT: Self = Self::Alert {
         level: InterruptionLevel::Banner,
         enabled: true,
-        break_fullscreen: false,
     };
 }
 

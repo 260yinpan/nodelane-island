@@ -4,32 +4,49 @@ use crate::{
     view::{Rect, Size},
 };
 
+// Boundary projections and intersections stay in double precision until the
+// final screen DIP is selected, including the intermediate Dock push-out.
+#[derive(Clone, Copy)]
+struct Position {
+    x: f64,
+    y: f64,
+}
+impl Position {
+    fn new(x: f64, y: f64) -> Self {
+        Self { x, y }
+    }
+    fn distance(self, other: Self) -> f64 {
+        (self.x - other.x).hypot(self.y - other.y)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Obstacle {
     spine: Rect,
     radius: f32,
 }
 impl Obstacle {
-    fn distance(self, p: Point) -> f32 {
-        let nearest = Point::new(
-            p.x.clamp(self.spine.x, self.spine.right()),
-            p.y.clamp(self.spine.y, self.spine.bottom()),
+    fn distance(self, p: Position) -> f64 {
+        let nearest = Position::new(
+            p.x.clamp(self.spine.x.into(), self.spine.right().into()),
+            p.y.clamp(self.spine.y.into(), self.spine.bottom().into()),
         );
-        nearest.distance(p) - self.radius
+        nearest.distance(p) - f64::from(self.radius)
     }
     fn boundary(self, edges: &mut Vec<Edge>) {
         let r = self.spine;
-        let d = self.radius;
+        let d = f64::from(self.radius);
+        let [left, top, right, bottom] = [r.x, r.y, r.right(), r.bottom()].map(f64::from);
         edges.extend([
-            Edge::H(r.y - d, r.x, r.right()),
-            Edge::H(r.bottom() + d, r.x, r.right()),
-            Edge::V(r.x - d, r.y, r.bottom()),
-            Edge::V(r.right() + d, r.y, r.bottom()),
+            Edge::H(top - d, left, right),
+            Edge::H(bottom + d, left, right),
+            Edge::V(left - d, top, bottom),
+            Edge::V(right + d, top, bottom),
         ]);
         if d > 0. {
-            for x in [r.x, r.right()] {
-                for y in [r.y, r.bottom()] {
-                    edges.push(Edge::Circle(Point::new(x, y), d));
+            for x in [left, right] {
+                for y in [top, bottom] {
+                    edges.push(Edge::Circle(Position::new(x, y), d));
                 }
             }
         }
@@ -38,27 +55,27 @@ impl Obstacle {
 
 #[derive(Clone, Copy)]
 enum Edge {
-    H(f32, f32, f32),
-    V(f32, f32, f32),
-    Circle(Point, f32),
+    H(f64, f64, f64),
+    V(f64, f64, f64),
+    Circle(Position, f64),
 }
 impl Edge {
-    fn project(self, p: Point, mut test: impl FnMut(Point)) {
+    fn project(self, p: Position, mut test: impl FnMut(Position)) {
         match self {
             Self::H(y, a, b) => {
                 for x in [a, p.x.clamp(a, b), b] {
-                    test(Point::new(x, y));
+                    test(Position::new(x, y));
                 }
             }
             Self::V(x, a, b) => {
                 for y in [a, p.y.clamp(a, b), b] {
-                    test(Point::new(x, y));
+                    test(Position::new(x, y));
                 }
             }
             Self::Circle(c, r) => {
                 let length = c.distance(p);
                 if length > 0. {
-                    test(Point::new(
+                    test(Position::new(
                         c.x + (p.x - c.x) * r / length,
                         c.y + (p.y - c.y) * r / length,
                     ));
@@ -66,19 +83,19 @@ impl Edge {
             }
         }
     }
-    fn intersect(self, other: Self, mut test: impl FnMut(Point)) {
+    fn intersect(self, other: Self, mut test: impl FnMut(Position)) {
         match (self, other) {
             (Self::V(x, a, b), Self::H(y, c, d)) | (Self::H(y, c, d), Self::V(x, a, b))
                 if (a..=b).contains(&y) && (c..=d).contains(&x) =>
             {
-                test(Point::new(x, y))
+                test(Position::new(x, y))
             }
             (Self::Circle(c, r), Self::H(y, a, b)) | (Self::H(y, a, b), Self::Circle(c, r)) => {
                 let dy = y - c.y;
                 let dx = (r * r - dy * dy).sqrt();
                 for x in [c.x - dx, c.x + dx] {
                     if (a..=b).contains(&x) {
-                        test(Point::new(x, y));
+                        test(Position::new(x, y));
                     }
                 }
             }
@@ -87,7 +104,7 @@ impl Edge {
                 let dy = (r * r - dx * dx).sqrt();
                 for y in [c.y - dy, c.y + dy] {
                     if (a..=b).contains(&y) {
-                        test(Point::new(x, y));
+                        test(Position::new(x, y));
                     }
                 }
             }
@@ -96,12 +113,12 @@ impl Edge {
                 if d == 0. || d > r + s || d < (r - s).abs() {
                     return;
                 }
-                let u = (r * r - s * s + d * d) / (2. * d);
-                let v = (r * r - u * u).max(0.).sqrt();
+                let u = 0.5 * (d + (r - s) * (r + s) / d);
+                let v = ((r - u) * (r + u)).max(0.).sqrt();
                 let dx = (b.x - c.x) / d;
                 let dy = (b.y - c.y) / d;
                 for v in [v, -v] {
-                    test(Point::new(c.x + dx * u - dy * v, c.y + dy * u + dx * v));
+                    test(Position::new(c.x + dx * u - dy * v, c.y + dy * u + dx * v));
                 }
             }
             _ => {}
@@ -109,19 +126,22 @@ impl Edge {
     }
 }
 
-fn closest(p: Point, work: Rect, obstacles: &[Obstacle]) -> Option<Point> {
-    let feasible = |c: Point| {
-        work.contains(c.x, c.y)
-            && obstacles.iter().all(|o|
-        // A boundary intersection rounded to the nearest representable screen DIP.
-        o.distance(c)>=-f32::EPSILON*c.x.abs().max(c.y.abs()).max(o.radius))
+fn closest(p: Position, work: Rect, obstacles: &[Obstacle]) -> Option<Position> {
+    let feasible = |c: Position| {
+        (f64::from(work.x)..=f64::from(work.right())).contains(&c.x)
+            && (f64::from(work.y)..=f64::from(work.bottom())).contains(&c.y)
+            && obstacles.iter().all(|o| {
+                // Roundoff of the projection and distance evaluation at screen coordinates.
+                let scale = c.x.abs().max(c.y.abs()).max(f64::from(o.radius)).max(1.);
+                o.distance(c) >= -8. * f64::EPSILON * scale
+            })
     };
     if feasible(p) {
         return Some(p);
     }
     let mut best = None;
-    let mut distance = f32::INFINITY;
-    let mut consider = |c: Point| {
+    let mut distance = f64::INFINITY;
+    let mut consider = |c: Position| {
         let d = p.distance(c);
         if d < distance && feasible(c) {
             distance = d;
@@ -168,9 +188,9 @@ pub fn clamp_placement(
     if allowed.width < 0. || allowed.height < 0. {
         return None;
     }
-    let inside = Point::new(
-        wanted.x.clamp(allowed.x, allowed.right()),
-        wanted.y.clamp(allowed.y, allowed.bottom()),
+    let inside = Position::new(
+        wanted.x.clamp(allowed.x, allowed.right()).into(),
+        wanted.y.clamp(allowed.y, allowed.bottom()).into(),
     );
     let r = half_x.min(half_y);
     let expand = |rect: Rect, x: f32, y: f32| {
@@ -197,5 +217,5 @@ pub fn clamp_placement(
             radius: r + other + 16.,
         });
     }
-    closest(outside, allowed, &obstacles)
+    closest(outside, allowed, &obstacles).map(|p| Point::new(p.x as f32, p.y as f32))
 }

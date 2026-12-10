@@ -3,7 +3,7 @@ use super::*;
 impl<M: TextMeasurer> Stage<M> {
     /// Reserve resting footprints for flights as well as parked Blobs, so simultaneous
     /// restores of colliding Placements cannot settle on top of one another.
-    pub(super) fn update_parking(&mut self) {
+    pub(super) fn update_parking(&mut self, changed_ranks: &[PreviousRank]) {
         let removed: Vec<_> = self
             .parks
             .keys()
@@ -12,7 +12,7 @@ impl<M: TextMeasurer> Stage<M> {
             .collect();
         for id in removed {
             self.parks.remove(&id);
-            self.arbiter.set_detached(&id, false, self.now);
+            self.arbiter.park(&id, false);
         }
         if self
             .drag
@@ -38,8 +38,7 @@ impl<M: TextMeasurer> Stage<M> {
                 .layout(
                     &Owner::Activity(id.clone()),
                     Form::Compact(false),
-                    false,
-                    None,
+                    LayoutPeer::None,
                 )
                 .size;
             let request = (self.viewport, self.placements[&id]);
@@ -77,31 +76,55 @@ impl<M: TextMeasurer> Stage<M> {
                         },
                     );
                 }
-                self.arbiter.set_detached(&id, true, self.now);
+                self.arbiter.park(&id, true);
             } else {
                 self.parks.remove(&id);
-                self.arbiter.set_detached(&id, false, self.now);
+                self.arbiter.park(&id, false);
             }
         }
         self.start_restores();
+        self.arbiter.publish(changed_ranks, self.now);
     }
-    fn start_restores(&mut self) {
-        let ids: Vec<_> = self.arbiter.detached().map(|a| a.id.clone()).collect();
-        let active = self
-            .parks
-            .iter()
-            .filter(|(id, p)| p.flight == Flight::Restoring && ids.contains(id))
-            .count();
-        let mut queue: Vec<_> = self
-            .parks
-            .iter_mut()
-            .filter(|(id, p)| p.flight == Flight::Queued && ids.contains(id))
-            .map(|(_, p)| p)
-            .collect();
-        queue.sort_unstable_by_key(|p| p.reservation);
-        for p in queue.into_iter().take(4usize.saturating_sub(active)) {
-            p.flight = Flight::Restoring;
+    fn start_restores(&mut self) -> bool {
+        if !self.parks.values().any(|p| p.flight == Flight::Queued) {
+            return false;
         }
+        // Two Dock slots, one drag and one expansion leave four flight slots.
+        // A returning fill and a retracting bridge still occupy their old slot.
+        let restoring = self
+            .parks
+            .values()
+            .filter(|p| p.flight == Flight::Restoring)
+            .count();
+        let lingering = self
+            .bodies
+            .iter()
+            .filter(|b| {
+                let BlobId::Anchor(Anchor::Detached(id)) = &b.id else {
+                    return false;
+                };
+                !self
+                    .parks
+                    .get(id)
+                    .is_some_and(|p| matches!(p.flight, Flight::Drag | Flight::Restoring))
+                    && (b.coupled_to_dock()
+                        || b.dock_motion == DockMotion::Flying && b.presence == Presence::Retiring)
+            })
+            .count();
+        let mut started = false;
+        for _ in restoring + lingering..4 {
+            let Some(p) = self
+                .parks
+                .values_mut()
+                .filter(|p| p.flight == Flight::Queued)
+                .min_by_key(|p| p.reservation)
+            else {
+                break;
+            };
+            p.flight = Flight::Restoring;
+            started = true;
+        }
+        started
     }
 
     pub(super) fn finish_flights(&mut self) {
@@ -137,8 +160,7 @@ impl<M: TextMeasurer> Stage<M> {
                 changed = true;
             }
         }
-        if changed {
-            self.start_restores();
+        if self.start_restores() || changed {
             self.sync(false);
         }
     }

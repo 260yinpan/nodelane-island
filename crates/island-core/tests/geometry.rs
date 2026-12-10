@@ -1,14 +1,16 @@
 use island_core::{
     Stage,
-    activity::{ActivityId, ActivitySnapshot, ActivityViews, HostCommand, Placement},
+    activity::{
+        ActivityId, ActivitySnapshot, ActivityViews, ExpandedViews, HostCommand, Placement,
+    },
     geometry::{
         Contour, Point, Viewport, bleed_bounds, bucket_pixels, contour_gap, k_attach, k_meta,
         smooth_min, stretch,
     },
     layout::Monospace,
     placement::clamp_placement,
-    scene::{Anchor, BlobId},
-    stage::Input,
+    scene::{Anchor, BlobId, SceneBlob},
+    stage::{Input, StageEvent},
     view::{Rect, Size, TextStyle, View},
 };
 use std::time::{Duration, Instant};
@@ -261,11 +263,16 @@ fn frames_partition_all_blobs_and_only_couple_eligible_pairs() {
                 })
                 .reduce(Rect::union)
                 .unwrap();
-            assert_eq!(cluster.bounds, bleed_bounds(union, viewport.monitor.y));
+            let expected = bleed_bounds(union, viewport.monitor.y);
+            near(cluster.bounds.x, expected.x);
+            near(cluster.bounds.y, expected.y);
+            near(cluster.bounds.width, expected.width);
+            near(cluster.bounds.height, expected.height);
             for link in cluster.couplings() {
                 observed_bridge = true;
-                assert!(link.k > 0. && indices.contains(&link.a) && indices.contains(&link.b));
-                let ids = [&frame.blobs[link.a].id, &frame.blobs[link.b].id];
+                let (a, b): (u8, u8) = (link.a, link.b);
+                assert!(link.k > 0. && a < b && usize::from(b) < indices.len());
+                let ids = [a, b].map(|local| &frame.blobs[indices[usize::from(local)]].id);
                 assert!(
                     ids.iter()
                         .any(|id| matches!(id, BlobId::Anchor(Anchor::Primary | Anchor::Minimal)))
@@ -382,5 +389,321 @@ fn sixteen_detached_blobs_move_together_and_idle_presents_stay_at_zero() {
     eprintln!(
         "Detached=16, draws/frame=48, frequency=240 Hz, moving frames={}, advance+draw p99={p99:?}, frames in 600s simulated idle={idle_frames}",
         samples.len()
+    );
+}
+
+#[test]
+fn two_rounded_obstacles_keep_their_nearest_intersection_at_4k_coordinates() {
+    let monitor = Rect::new(0., 0., 3840., 2160.);
+    let v = Viewport {
+        monitor,
+        work: monitor,
+    };
+    let size = Size::new(168., 34.);
+    for i in 0..40 {
+        let middle = Point::new(3000.2 + i as f32 * 13.7, 1671.1 + i as f32 * 1.7);
+        let x = 20.5 + 0.47 * i as f32;
+        let y = 3.3 + 0.04 * i as f32;
+        let obstacles = [-1., 1.].map(|s| {
+            Rect::around(
+                Point::new(middle.x + s * (134. + x), middle.y + s * y),
+                size,
+            )
+        });
+        // Radius 50 at the ends of the two 134 DIP half-spines, tilted center line.
+        let half = x.hypot(y);
+        let height = (50. * 50. - half * half).sqrt();
+        let expected = Point::new(middle.x + height * y / half, middle.y - height * x / half);
+        let wanted = Point::new(middle.x, middle.y - 0.5);
+        let actual = clamp_placement(v, wanted, size, &obstacles).unwrap();
+        near(actual.distance(expected), 0.);
+        for obstacle in obstacles {
+            near(
+                contour_gap(
+                    Contour::new(Rect::around(actual, size), 17., 2.),
+                    Contour::new(obstacle, 17., 2.),
+                ),
+                16.,
+            );
+        }
+    }
+}
+
+struct GeometryHost {
+    stage: Stage<Monospace>,
+    now: Duration,
+}
+
+impl GeometryHost {
+    fn new() -> Self {
+        Self {
+            stage: Stage::new(viewport(), false, Monospace),
+            now: Duration::ZERO,
+        }
+    }
+    fn handle(&mut self, input: Input) {
+        self.stage.handle(input, self.now);
+    }
+    fn step(&mut self, ms: u64) {
+        let elapsed = Duration::from_millis(ms);
+        self.now += elapsed;
+        self.stage.advance(elapsed.as_secs_f32(), self.now);
+    }
+    fn settle(&mut self) {
+        for _ in 0..250 {
+            self.step(5);
+        }
+        assert!(self.stage.is_settled());
+    }
+    fn publish(&mut self, id: &ActivityId, value: f32) {
+        self.handle(Input::Command(HostCommand::Upsert(Box::new(
+            ActivitySnapshot {
+                id: id.clone(),
+                priority: 10,
+                channel: "default".into(),
+                accent: None,
+                views: ActivityViews {
+                    compact_leading: Some(View::progress(value, None).key("progress")),
+                    minimal: Some(View::symbol("Play")),
+                    expanded: ExpandedViews {
+                        center: Some(View::text("expanded", TextStyle::Title)),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            },
+        ))));
+    }
+    fn blob(&self, id: &BlobId) -> &SceneBlob {
+        self.stage
+            .frame()
+            .blobs
+            .iter()
+            .find(|b| &b.id == id)
+            .unwrap()
+    }
+    fn bridge(&self, id: &BlobId) -> Option<f32> {
+        let frame = self.stage.frame();
+        for cluster in &frame.clusters {
+            for link in cluster.couplings() {
+                let [a, b] =
+                    [link.a, link.b].map(|n| &frame.blobs[cluster.blobs()[usize::from(n)]].id);
+                if (a == id && b == &BlobId::Anchor(Anchor::Primary))
+                    || (b == id && a == &BlobId::Anchor(Anchor::Primary))
+                {
+                    return Some(link.k);
+                }
+            }
+        }
+        None
+    }
+    fn approach(&mut self) -> (ActivityId, BlobId, Point) {
+        let id = ActivityId::new("qa", "dragged");
+        let detached = BlobId::Anchor(Anchor::Detached(id.clone()));
+        self.handle(Input::Restore(id.clone(), Placement::clamped(0.5, 0.6)));
+        self.publish(&id, 0.5);
+        self.settle();
+        self.handle(Input::Down(self.blob(&detached).contour.center));
+        // From outside the Dock, stop within the 6.5 DIP reattachment gap.
+        let near = Point::new(viewport().dock().x, 55.);
+        self.handle(Input::Move(near));
+        self.settle();
+        assert!(self.stage.capturing());
+        assert!((self.bridge(&detached).unwrap() - 24.).abs() < 0.002);
+        (id, detached, near)
+    }
+}
+
+#[test]
+fn rejoining_the_dock_retains_the_coupled_contours_while_the_blob_flies_home() {
+    let mut h = GeometryHost::new();
+    let (id, detached, near) = h.approach();
+    let before = h.blob(&detached).contour.center;
+    h.handle(Input::Up(near));
+    let events: Vec<_> = h.stage.drain_events().collect();
+    assert!(events.contains(&StageEvent::Placement(id, None)));
+    for _ in 0..5 {
+        h.step(4);
+        assert!(h.bridge(&detached).is_some_and(|k| k > 0.));
+    }
+    assert!(h.blob(&detached).contour.center.y < before.y);
+    h.settle();
+    assert!(h.stage.frame().blobs.iter().all(|b| b.id != detached));
+}
+
+#[test]
+fn breaking_the_bridge_keeps_the_residual_coupling_after_release() {
+    let mut h = GeometryHost::new();
+    let (id, detached, contact) = h.approach();
+    h.handle(Input::Move(Point::new(contact.x, 190.)));
+    let mut crossed = false;
+    for _ in 0..120 {
+        h.step(1);
+        let primary = h.blob(&BlobId::Anchor(Anchor::Primary)).contour;
+        if contour_gap(primary, h.blob(&detached).contour) >= 12. {
+            crossed = true;
+            break;
+        }
+    }
+    assert!(crossed);
+    let before = h.bridge(&detached).unwrap();
+    h.handle(Input::CaptureLost);
+    assert!(
+        h.stage
+            .drain_events()
+            .any(|e| matches!(e,StageEvent::Placement(who,Some(_)) if who == id))
+    );
+    near(h.bridge(&detached).unwrap(), before);
+    h.step(20);
+    assert!(h.bridge(&detached).is_some_and(|k| k > 0. && k < before));
+    h.settle();
+    assert!(h.bridge(&detached).is_none());
+}
+
+#[test]
+fn dirty_and_settled_and_drawing_belong_to_each_individual_cluster() {
+    let mut h = GeometryHost::new();
+    let a = ActivityId::new("qa", "left");
+    let b = ActivityId::new("qa", "right");
+    for (id, x) in [(&a, 0.25), (&b, 0.75)] {
+        h.handle(Input::Restore(id.clone(), Placement::clamped(x, 0.5)));
+        h.publish(id, 0.0);
+    }
+    h.settle();
+    h.publish(&a, 1.);
+    let mut previous = 0.;
+    let mut animated = false;
+    for _ in 0..220 {
+        h.step(5);
+        let frame = h.stage.frame();
+        let mut total_draws = 0;
+        for cluster in &frame.clusters {
+            let mut sampled = None;
+            h.stage.draw_cluster(cluster, |cmd| {
+                assert!(
+                    cluster
+                        .blobs()
+                        .iter()
+                        .any(|&i| &frame.blobs[i].id == cmd.blob)
+                );
+                assert!(sampled.is_none(), "one progress per Detached Blob");
+                sampled = Some((cmd.owner.clone(), cmd.progress.unwrap()));
+                total_draws += 1;
+            });
+            if let Some((owner, value)) = sampled
+                && owner == island_core::arbiter::Owner::Activity(a.clone())
+            {
+                if value != previous {
+                    assert!(cluster.dirty);
+                }
+                if value > 0. && value < 1. {
+                    animated = true;
+                    assert!(!cluster.settled);
+                }
+                previous = value;
+            } else {
+                assert!(
+                    cluster.settled && !cluster.dirty,
+                    "unchanged Dock or Detached surface"
+                );
+            }
+        }
+        let mut global = 0;
+        h.stage.draw_commands(|_| global += 1);
+        assert_eq!((total_draws, global), (2, 2));
+    }
+    assert!(animated && previous == 1. && h.stage.is_settled());
+}
+
+#[test]
+fn full_dock_cluster_handles_releases_during_an_expansion_and_four_restores() {
+    let mut h = GeometryHost::new();
+    h.publish(&ActivityId::new("qa", "one"), 0.5);
+    h.publish(&ActivityId::new("qa", "two"), 0.5);
+    let spare_id = ActivityId::new("qa", "next-drag");
+    let spare = BlobId::Anchor(Anchor::Detached(spare_id.clone()));
+    h.handle(Input::Restore(
+        spare_id.clone(),
+        viewport().placement(Point::new(428., 75.)),
+    ));
+    h.publish(&spare_id, 0.5);
+    let id = ActivityId::new("qa", "held");
+    let held = BlobId::Anchor(Anchor::Detached(id.clone()));
+    h.handle(Input::Restore(id.clone(), Placement::clamped(0.5, 0.7)));
+    h.publish(&id, 0.5);
+    h.settle();
+    h.handle(Input::Down(h.blob(&held).contour.center));
+    let home = Point::new(378., 60.);
+    h.handle(Input::Move(home));
+    h.settle();
+    assert!(h.stage.capturing() && h.bridge(&held).unwrap() > 0.);
+    for (i, (x, y)) in [
+        (0.18, 0.5),
+        (0.47, 0.5),
+        (0.75, 0.5),
+        (0.51, 0.7),
+        (0.20, 0.75),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let restored = ActivityId::new("qa", &format!("restore{i}"));
+        h.handle(Input::Restore(restored.clone(), Placement::clamped(x, y)));
+        h.publish(&restored, 0.5);
+    }
+    h.handle(Input::Command(HostCommand::Alert(Box::new(
+        island_core::activity::AlertSnapshot::new(
+            ActivityId::new("qa", "banner"),
+            ActivityViews::default(),
+        ),
+    ))));
+    let mut full = false;
+    for _ in 0..400 {
+        h.step(2);
+        let frame = h.stage.frame();
+        let mut visited = vec![false; frame.blobs.len()];
+        for c in &frame.clusters {
+            assert!(c.blobs().len() <= 8);
+            for &i in c.blobs() {
+                assert!(!std::mem::replace(&mut visited[i], true));
+            }
+            for link in c.couplings() {
+                assert!(link.a < link.b && usize::from(link.b) < c.blobs().len() && link.k > 0.);
+            }
+        }
+        assert!(visited.iter().all(|seen| *seen));
+        if let (Some(anchor), Some(expanded)) = (
+            frame
+                .blobs
+                .iter()
+                .position(|b| b.id == BlobId::Anchor(Anchor::Primary)),
+            frame
+                .blobs
+                .iter()
+                .position(|b| b.id == BlobId::Expanded(Anchor::Primary)),
+        ) {
+            assert!(
+                frame
+                    .clusters
+                    .iter()
+                    .any(|c| c.blobs().contains(&anchor) && c.blobs().contains(&expanded)),
+                "the live expansion must share its anchor's surface"
+            );
+        }
+        if !full && frame.clusters.iter().any(|c| c.blobs().len() == 8) {
+            full = true;
+            h.handle(Input::Up(home));
+            assert!(h.bridge(&held).is_some_and(|k| k > 0.));
+            // Pick up another already parked Blob while the previous one still
+            // flies home and all four restoration springs are in flight.
+            let center = h.blob(&spare).contour.center;
+            h.handle(Input::Down(center));
+            h.handle(Input::Move(Point::new(home.x, 47.)));
+            assert!(h.stage.capturing());
+        }
+    }
+    assert!(
+        full,
+        "expected two Dock Blobs, expansion, four restores and one drag"
     );
 }

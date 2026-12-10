@@ -6,7 +6,7 @@ use island_core::{
     layout::{Identity, Monospace, NodeId, Paint},
     scene::{Anchor, BlobId},
     stage::Input,
-    view::{ContentTransition as Transition, Rect, Size, TextStyle, View},
+    view::{Color, ContentTransition as Transition, Rect, Size, TextStyle, View},
 };
 use std::{cell::Cell, rc::Rc, time::Duration};
 
@@ -15,6 +15,10 @@ impl TextMeasurer for Counting {
     fn measure(&self, t: &str, s: TextStyle, w: f32, l: u8) -> Size {
         self.0.set(self.0.get() + 1);
         Monospace.measure(t, s, w, l)
+    }
+    fn measure_cells(&self, text: &str, style: TextStyle, width: f32) -> Option<Vec<(f32, f32)>> {
+        self.0.set(self.0.get() + 1);
+        Monospace.measure_cells(text, style, width)
     }
 }
 struct Host {
@@ -34,6 +38,7 @@ struct Sample {
     glyph: Option<char>,
     window: Option<Rect>,
     button: f32,
+    accent: Color,
 }
 
 impl Host {
@@ -106,6 +111,7 @@ impl Host {
                     glyph: c.glyph,
                     window: c.digit_window,
                     button: c.button_feedback,
+                    accent: c.accent,
                 });
             }
         });
@@ -457,4 +463,330 @@ fn narrow_work_area_constrains_the_xl_layout_before_positioning_it() {
         .contour
         .rect();
     assert_eq!((rect.x, rect.right()), (56., 492.));
+}
+
+#[test]
+fn disappearing_most_significant_digit_has_its_own_column() {
+    for (from, to) in [("100", "99"), ("10%", "9%")] {
+        let mut h = Host::new(false);
+        h.update("a", from, Transition::Numeric);
+        h.settle();
+        h.update("a", to, Transition::Numeric);
+        for _ in 0..4 {
+            h.tick(5);
+            let samples = h.samples("value");
+            let removed = samples.iter().find(|s| s.glyph == Some('1')).unwrap();
+            let leftmost = samples
+                .iter()
+                .filter(|s| s.glyph == Some('9'))
+                .map(|s| s.rect.x)
+                .reduce(f32::min)
+                .unwrap();
+            assert!(
+                removed.rect.right() <= leftmost + 0.002,
+                "{from} → {to}: {samples:?}"
+            );
+            assert!(removed.window.is_some());
+        }
+        h.settle();
+        assert_eq!(h.samples("value").len(), to.chars().count());
+    }
+}
+
+fn snapshot(id: &str, priority: u8, accent: Option<Color>, views: ActivityViews) -> Input {
+    Input::Command(HostCommand::Upsert(Box::new(ActivitySnapshot {
+        id: ActivityId::new("sample", id),
+        channel: "default".into(),
+        priority,
+        accent,
+        views,
+    })))
+}
+
+#[test]
+fn reduced_ordinary_content_follows_the_live_blob_during_hiding_and_dock_separation() {
+    let mut h = Host::new(true);
+    let views = ActivityViews {
+        compact_leading: Some(View::symbol("Clock").key("pin")),
+        ..Default::default()
+    };
+    h.input(snapshot("primary", 90, None, views));
+    h.settle();
+    let pin = h.samples("pin")[0].rect.midpoint();
+    let initial = h.primary_center();
+    for input in [
+        Input::Hidden(true),
+        Input::Hidden(false),
+        snapshot("other", 10, None, ActivityViews::default()),
+        Input::Command(HostCommand::End(ActivityId::new("sample", "other"))),
+    ] {
+        let starting = h
+            .stage
+            .frame()
+            .blobs
+            .iter()
+            .find(|b| b.id == BlobId::Anchor(Anchor::Primary))
+            .map(|b| b.contour.center);
+        h.input(input);
+        let mut centers = Vec::new();
+        for _ in 0..40 {
+            h.tick(5);
+            for s in h.samples("pin") {
+                let actual = s.rect.midpoint();
+                let center = h.primary_center();
+                near(actual.x - center.x, pin.x - initial.x);
+                near(actual.y - center.y, pin.y - initial.y);
+                assert_eq!(s.scale, 1.);
+                centers.push(center);
+            }
+        }
+        assert!(
+            centers.len() > 1 && centers.windows(2).any(|w| w[0] != w[1]),
+            "{starting:?}: {centers:?}"
+        );
+        h.settle();
+    }
+}
+
+#[test]
+fn reduced_same_key_replacement_tracks_the_moving_blob_in_both_layers() {
+    let mut h = Host::new(true);
+    let replace = |value| {
+        snapshot(
+            "primary",
+            90,
+            None,
+            ActivityViews {
+                compact_leading: Some(View::text(value, TextStyle::Metric).key("value")),
+                ..Default::default()
+            },
+        )
+    };
+    h.input(replace("old"));
+    h.settle();
+    let start = h.primary_center();
+    let text = h.samples("value")[0].rect.midpoint();
+    h.input(snapshot("other", 10, None, Default::default()));
+    h.tick(8);
+    h.input(replace("new"));
+    let mut moving = false;
+    let mut hiding = false;
+    for frame in 0..10 {
+        if frame == 4 {
+            h.input(Input::Hidden(true));
+        }
+        h.tick(4);
+        let layers = h.samples("value");
+        assert!(layers.iter().any(|s| s.text == "old"));
+        assert!(layers.iter().any(|s| s.text == "new"));
+        let center = h.primary_center();
+        moving |= center.x != start.x;
+        hiding |= center.y < start.y;
+        for layer in layers {
+            let p = layer.rect.midpoint();
+            near(p.x - center.x, text.x - start.x);
+            near(p.y - center.y, text.y - start.y);
+            assert_eq!((layer.scale, layer.blur), (1., 0.));
+        }
+    }
+    assert!(moving && hiding);
+}
+
+#[test]
+fn enabling_reduced_motion_mid_migration_fades_at_interruption_and_destination() {
+    let mut h = Host::new(false);
+    h.update("a", "value", Transition::Blur);
+    h.settle();
+    let anchor = h.samples("value")[0].rect.midpoint();
+    h.open();
+    h.tick(65);
+    let interrupted = h.samples("value")[0].rect.midpoint();
+    assert!(interrupted.distance(anchor) > 1.);
+    h.input(Input::ReducedMotion(true));
+    let immediate = h.samples("value");
+    assert_eq!(immediate.len(), 1);
+    near(immediate[0].rect.midpoint().distance(interrupted), 0.);
+    let mut samples = Vec::new();
+    for _ in 0..160 {
+        h.tick(4);
+        let layers = h.samples("value");
+        assert!(layers.len() <= 1);
+        if let Some(s) = layers.first() {
+            assert_eq!((s.scale, s.blur), (1., 0.));
+            samples.push((s.rect.midpoint(), s.alpha));
+        }
+    }
+    h.settle();
+    let destination = h.samples("value")[0].rect.midpoint();
+    assert!(destination.distance(interrupted) > 1.);
+    let mut faded_out = false;
+    let mut faded_in = false;
+    for (point, alpha) in samples {
+        if point.distance(interrupted) < 0.002 {
+            assert!(!faded_in);
+            faded_out |= alpha < 1.;
+        } else {
+            near(point.distance(destination), 0.);
+            faded_in |= alpha < 1.;
+        }
+    }
+    assert!(faded_out && faded_in);
+}
+
+#[test]
+fn a_formerly_migrating_element_uses_the_retiring_detached_blobs_opacity_and_accent() {
+    let mut h = Host::new(false);
+    let id = ActivityId::new("sample", "parked");
+    let blob = BlobId::Anchor(Anchor::Detached(id.clone()));
+    let accent = Color::rgb(0x102870);
+    let views = ActivityViews {
+        compact_leading: Some(View::symbol("Clock").key("migrated")),
+        compact_trailing: Some(View::symbol("Play").key("stayed")),
+        expanded: ExpandedViews {
+            center: Some(View::symbol("Clock").key("migrated")),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    h.input(Input::Restore(id.clone(), Placement::clamped(0.3, 0.4)));
+    h.input(snapshot("parked", 1, Some(accent), views));
+    h.settle();
+    let hit = h
+        .stage
+        .frame()
+        .blobs
+        .iter()
+        .find(|b| b.id == blob)
+        .unwrap()
+        .contour
+        .center;
+    h.input(Input::Down(hit));
+    h.input(Input::Up(hit));
+    h.settle();
+    assert!(matches!(h.samples("migrated")[0].blob, BlobId::Expanded(_)));
+    h.input(Input::OutsideDown);
+    h.settle();
+    assert_eq!(h.samples("migrated")[0].blob, blob);
+    h.input(Input::Command(HostCommand::End(id)));
+    for _ in 0..5 {
+        h.tick(10);
+        let fill = h
+            .stage
+            .frame()
+            .blobs
+            .iter()
+            .find(|b| b.id == blob)
+            .unwrap()
+            .opacity;
+        let moved = &h.samples("migrated")[0];
+        let stayed = &h.samples("stayed")[0];
+        assert!(fill < 1. && moved.alpha <= fill);
+        near(moved.alpha, stayed.alpha);
+        assert_eq!(moved.accent, accent.guarded_accent());
+        assert_eq!(stayed.accent, moved.accent);
+    }
+}
+
+#[test]
+fn an_external_migration_starts_at_the_sibling_outside_the_migrating_container() {
+    use island_core::{layout::Slot, view::DecodedImage};
+    use std::sync::Arc;
+    let mut h = Host::new(false);
+    let pixels = Arc::new(DecodedImage {
+        width: 1,
+        height: 1,
+        source_hash: 42,
+        bgra: vec![0; 4].into_boxed_slice(),
+    });
+    let image = |side| View::image(pixels.clone(), Some(Size::new(side, side)), 6.);
+    let group = || View::hstack(6., vec![image(20.), View::symbol("Play")]);
+    h.input(snapshot(
+        "a",
+        1,
+        None,
+        ActivityViews {
+            compact_leading: Some(group().key("group")),
+            compact_trailing: Some(group()),
+            expanded: ExpandedViews {
+                leading: Some(
+                    View::hstack(2., vec![View::text("new", TextStyle::Title)]).key("group"),
+                ),
+                center: Some(image(40.)),
+                trailing: Some(View::symbol("Play")),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    ));
+    h.settle();
+    let positions = |stage: &Stage<Counting>, slots: &[Slot]| {
+        let mut positions = [None; 2];
+        stage.draw_commands(|cmd| {
+            if slots.contains(&cmd.path.slot) {
+                match cmd.paint {
+                    Paint::Image(_) => positions[0] = Some(cmd.rect.midpoint()),
+                    Paint::Symbol(_) => positions[1] = Some(cmd.rect.midpoint()),
+                    _ => {}
+                }
+            }
+        });
+        positions.map(Option::unwrap)
+    };
+    let external = positions(&h.stage, &[Slot::CompactTrailing]);
+    h.open();
+    let destination = positions(&h.stage, &[Slot::Center, Slot::Trailing]);
+    for (from, to) in external.into_iter().zip(destination) {
+        near(from.x, to.x);
+        near(from.y, to.y);
+    }
+    h.settle();
+    let expanded = positions(&h.stage, &[Slot::Center, Slot::Trailing]);
+    h.input(Input::OutsideDown);
+    let returning = positions(&h.stage, &[Slot::CompactTrailing]);
+    for (from, to) in expanded.into_iter().zip(returning) {
+        near(from.x, to.x);
+        near(from.y, to.y);
+    }
+}
+
+#[test]
+fn replacing_a_banner_keeps_each_outgoing_and_incoming_layers_accent() {
+    let mut h = Host::new(false);
+    let a = ActivityId::new("sample", "first");
+    let b = ActivityId::new("sample", "next");
+    let first = Color::rgb(0x163023);
+    let next = Color::SEMANTIC_WARNING;
+    let alert = |id: &ActivityId, accent| {
+        let mut snap = AlertSnapshot::new(
+            id.clone(),
+            ActivityViews {
+                expanded: ExpandedViews {
+                    center: Some(View::ring(0.5, None).key("badge")),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        snap.accent = Some(accent);
+        Input::Command(HostCommand::Alert(Box::new(snap)))
+    };
+    h.input(alert(&a, first));
+    h.settle();
+    h.input(alert(&b, next));
+    h.input(Input::Command(HostCommand::Dismiss(a.clone())));
+    for _ in 0..8 {
+        h.tick(10);
+    }
+    let layers = h.samples("badge");
+    assert_eq!(layers.len(), 2);
+    for (owner, accent) in [(Owner::Alert(a), first), (Owner::Alert(b), next)] {
+        assert_eq!(
+            layers
+                .iter()
+                .find(|sample| sample.owner == owner)
+                .unwrap()
+                .accent,
+            accent.guarded_accent()
+        );
+    }
 }

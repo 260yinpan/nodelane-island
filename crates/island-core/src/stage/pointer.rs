@@ -60,7 +60,7 @@ impl<M: TextMeasurer> Stage<M> {
                 .as_ref()
                 .is_some_and(|d| b.id == BlobId::Anchor(Anchor::Detached(d.id.clone())));
             b.micro = if down { Preset::PRESS } else { Preset::MICRO };
-            b.scale.target = if self.reduced || b.highlighted {
+            b.scale.target = if self.reduced || b.in_expansion {
                 1.
             } else if dragging {
                 1.04
@@ -81,7 +81,7 @@ impl<M: TextMeasurer> Stage<M> {
             } else {
                 1.
             };
-            b.outline.target = if !b.highlighted && (hover || down && self.reduced) {
+            b.outline.target = if !b.in_expansion && (hover || down && self.reduced) {
                 1.
             } else {
                 0.
@@ -99,8 +99,15 @@ impl<M: TextMeasurer> Stage<M> {
             .iter()
             .find(|b| matches!(b.id, BlobId::Expanded(_)) && b.presence == Presence::Live)
             .is_some_and(|b| {
-                let inside=|body:&Body|body.contour(self.reduced).rect().outset(LEAVE_MARGIN).contains(p.x,p.y);
-                inside(b) || matches!(&b.id, BlobId::Expanded(a) if self.body(&BlobId::Anchor(a.clone())).is_some_and(inside))
+                let inside = |body: &Body| {
+                    body.contour(self.reduced)
+                        .rect()
+                        .outset(LEAVE_MARGIN)
+                        .contains(p.x, p.y)
+                };
+                inside(b)
+                    || matches!(&b.id, BlobId::Expanded(a)
+                    if self.body(&BlobId::Anchor(a.clone())).is_some_and(inside))
             })
     }
 
@@ -114,8 +121,15 @@ impl<M: TextMeasurer> Stage<M> {
         {
             press.clickable = false;
         }
-        self.arbiter
-            .dock_hover(hit.as_ref().is_some_and(|h| h.blob.dock()), self.now);
+        let within = self.within_expanded(p);
+        let dock_expansion = self.bodies.iter().any(|b| {
+            matches!(b.id, BlobId::Expanded(Anchor::Primary | Anchor::Minimal))
+                && b.presence == Presence::Live
+        });
+        self.arbiter.dock_hover(
+            hit.as_ref().is_some_and(|h| h.blob.dock()) || dock_expansion && within,
+            self.now,
+        );
         self.arbiter.banner_hover(
             hit.as_ref().is_some_and(|h| {
                 matches!(h.blob, BlobId::Expanded(_)) && h.owner == self.arbiter.decision().expanded
@@ -123,7 +137,7 @@ impl<M: TextMeasurer> Stage<M> {
             self.now,
         );
         if matches!(self.arbiter.decision().expanded, Some(Owner::Activity(_))) {
-            if self.within_expanded(p) {
+            if within {
                 self.entered_expanded = true;
                 self.collapse_at = None;
             } else if self.entered_expanded {
@@ -139,6 +153,24 @@ impl<M: TextMeasurer> Stage<M> {
             self.hover = hit;
             self.feedback();
         }
+    }
+
+    pub(super) fn leave(&mut self) {
+        self.cursor = None;
+        self.hover = None;
+        self.hover_at = None;
+        if let Some(press) = &mut self.pressed {
+            press.clickable = false;
+        }
+        self.arbiter.dock_hover(false, self.now);
+        self.arbiter.banner_hover(false, self.now);
+        if self.entered_expanded
+            && matches!(self.arbiter.decision().expanded, Some(Owner::Activity(_)))
+        {
+            self.collapse_at
+                .get_or_insert(self.now.saturating_add(COLLAPSE_DELAY));
+        }
+        self.feedback();
     }
 
     pub(super) fn pointer_move(&mut self, p: Point) {
@@ -165,16 +197,16 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     fn lift(&mut self, p: Point) {
-        let Some(press) = self.pressed.take() else {
+        let Some(press) = self.pressed.as_ref() else {
             return;
         };
-        let Some(Owner::Activity(id)) = press.hit.owner else {
+        let Some(Owner::Activity(id)) = &press.hit.owner else {
             return;
         };
         let Some(body) = self.body(&press.hit.blob) else {
             return;
         };
-        if body.highlighted
+        if body.in_expansion
             || press.hit.button.is_some()
             || !matches!(press.hit.blob, BlobId::Anchor(_))
             || body.owner != Some(Owner::Activity(id.clone()))
@@ -184,6 +216,8 @@ impl<M: TextMeasurer> Stage<M> {
         }
         let geom = body.geom;
         let scale = body.scale;
+        let id = id.clone();
+        let press = self.pressed.take().expect("the drag has an eligible press");
         let minimal = press.hit.blob == BlobId::Anchor(Anchor::Minimal);
         let primary_width = self
             .body(&BlobId::Anchor(Anchor::Primary))
@@ -234,8 +268,7 @@ impl<M: TextMeasurer> Stage<M> {
                 .layout(
                     &Owner::Activity(id.clone()),
                     Form::Compact(false),
-                    false,
-                    None,
+                    LayoutPeer::None,
                 )
                 .size;
             let others: Vec<_> = self

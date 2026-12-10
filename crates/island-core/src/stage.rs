@@ -7,13 +7,13 @@ mod pointer;
 use crate::{
     COLLAPSE_DELAY, HOVER_DELAY, LEAVE_MARGIN, SpringPreset as Preset,
     activity::*,
-    arbiter::{Arbiter, Notice, Owner, PluginPolicy},
+    arbiter::{Arbiter, Notice, Owner, PluginPolicy, PreviousRank},
     content::{Content, ContentPlan, DrawCommand},
     geometry::{Point, Viewport, contour_gap},
     layout::{self, Layout, NodeId, Paint, TextMeasurer, ViewPath},
     motion::BoxMotion,
     placement::clamp_placement,
-    scene::{self, Anchor, BlobId, Body, Frame, Presence},
+    scene::{self, Anchor, BlobId, Body, Cluster, DockMotion, Frame, Presence},
     view::{Color, Rect, Size},
 };
 use std::{
@@ -38,6 +38,8 @@ pub enum Input {
     Fullscreen(bool),
     IdleVisible(bool),
     Move(Point),
+    /// The pointer left the input window (WM_MOUSELEAVE).
+    Leave,
     Down(Point),
     Up(Point),
     CaptureLost,
@@ -66,12 +68,18 @@ enum Form {
     Minimal,
     Expanded(ExpandedTier),
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum LayoutPeer {
+    None,
+    Match(Form),
+    Omit(ExpandedTier),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct LayoutKey {
     owner: Owner,
     form: Form,
-    filter: Option<ExpandedTier>,
-    anchor: bool,
+    peer: LayoutPeer,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -128,6 +136,7 @@ struct Target {
     anchor: bool,
     z: (u8, u64),
     stroke: Option<Color>,
+    accent: Color,
 }
 
 pub struct Stage<M> {
@@ -155,6 +164,7 @@ pub struct Stage<M> {
     wheel_delta: i64,
     dirty: bool,
     last_targets: Vec<Target>,
+    last_dual: bool,
     now: Duration,
 }
 
@@ -185,6 +195,7 @@ impl<M: TextMeasurer> Stage<M> {
             wheel_delta: 0,
             dirty: true,
             last_targets: Vec::new(),
+            last_dual: false,
             now: Duration::ZERO,
         };
         s.sync(false);
@@ -209,6 +220,14 @@ impl<M: TextMeasurer> Stage<M> {
             }
         }
     }
+    /// Draw just this frame's cluster, from its lowest to highest Z slot.
+    pub fn draw_cluster<'a>(&'a self, cluster: &Cluster, mut draw: impl FnMut(DrawCommand<'a>)) {
+        for &i in cluster.blobs() {
+            if let Some(body) = self.frame.blobs.get(i).and_then(|b| self.body(&b.id)) {
+                self.content.draw(body, self.reduced, &mut draw);
+            }
+        }
+    }
     fn body(&self, id: &BlobId) -> Option<&Body> {
         self.bodies.iter().find(|b| &b.id == id)
     }
@@ -228,18 +247,26 @@ impl<M: TextMeasurer> Stage<M> {
                     HostCommand::Dismiss(id) => Owner::Alert(id.clone()),
                 };
                 self.cache.retain(|k, _| k.owner != owner);
-                self.arbiter.command(command, now);
-                self.update_parking();
+                if self.concealed() {
+                    self.content.forget_owner(&owner);
+                }
+                if let HostCommand::Upsert(snapshot) = command {
+                    let previous = self.arbiter.upsert(snapshot);
+                    self.update_parking(&[previous]);
+                } else {
+                    self.arbiter.command(command, now);
+                    self.update_parking(&[]);
+                }
                 self.sync(false);
             }
             Input::Configure(plugin, p) => {
-                self.arbiter.configure(plugin, p, now);
-                self.update_parking();
+                let changed = self.arbiter.apply_policy(plugin, p);
+                self.update_parking(&changed);
                 self.sync(false);
             }
             Input::Unload(plugin) => {
                 self.arbiter.unload(&plugin, now);
-                self.update_parking();
+                self.update_parking(&[]);
                 self.sync(false);
             }
             Input::Reload(plugin) => {
@@ -248,21 +275,21 @@ impl<M: TextMeasurer> Stage<M> {
             }
             Input::Restore(id, placement) => {
                 self.placements.insert(id, placement);
-                self.update_parking();
+                self.update_parking(&[]);
                 self.sync(false);
             }
             Input::Viewport(viewport) => {
                 self.viewport = viewport;
                 self.last_targets.clear();
                 self.cache.clear();
-                self.update_parking();
+                self.update_parking(&[]);
                 self.sync(false);
             }
             Input::ReducedMotion(reduced) => {
                 if self.reduced != reduced {
                     self.reduced = reduced;
                     self.last_targets.clear();
-                    self.content.reduce(reduced);
+                    self.content.reduce(reduced, &self.bodies);
                     self.sync(false);
                 }
             }
@@ -286,6 +313,7 @@ impl<M: TextMeasurer> Stage<M> {
                 self.sync(false);
             }
             Input::Move(p) => self.pointer_move(p),
+            Input::Leave => self.leave(),
             Input::Down(p) => {
                 self.pointer_move(p);
                 if let Some(hit) = self.hit_test(p) {
@@ -307,10 +335,7 @@ impl<M: TextMeasurer> Stage<M> {
             }
             Input::CaptureLost => self.release(false),
             Input::OutsideDown => {
-                self.cursor = None;
-                self.hover = None;
-                self.hover_at = None;
-                self.arbiter.dock_hover(false, now);
+                self.leave();
                 self.close();
             }
             Input::Wheel { point, delta } => {
@@ -369,9 +394,14 @@ impl<M: TextMeasurer> Stage<M> {
             return None;
         }
         self.content
-            .deadline()
+            .deadline(self.arbiter.hidden())
             .into_iter()
-            .chain(self.bodies.iter().filter_map(|b| b.wait_shape))
+            .chain(
+                self.bodies
+                    .iter()
+                    .filter(|b| !self.arbiter.hidden() || b.id.fullscreen_visible())
+                    .filter_map(|b| b.wait_shape),
+            )
             .min()
     }
 
@@ -390,9 +420,10 @@ impl<M: TextMeasurer> Stage<M> {
 
     pub fn expire(&mut self, now: Duration) {
         self.now = self.now.max(now);
+        let now = self.now;
         if self.arbiter.next_deadline().is_some_and(|at| at <= now) {
             self.arbiter.expire(now);
-            self.update_parking();
+            self.update_parking(&[]);
             self.sync(false);
         }
         if let Some((at, full)) = self.fullscreen_at
@@ -418,14 +449,65 @@ impl<M: TextMeasurer> Stage<M> {
         self.arbiter.hidden() && self.arbiter.decision().expanded.is_none()
     }
 
+    fn rebuild_frame(&mut self) {
+        // A split or a disappearing Blob changes the old surface too. Carry its
+        // pending paint to the surviving members before rebuilding the cluster list.
+        for cluster in &self.frame.clusters {
+            if cluster.blobs().len() > 1
+                && cluster
+                    .blobs()
+                    .iter()
+                    .any(|&i| self.body(&self.frame.blobs[i].id).is_none_or(|b| b.dirty))
+            {
+                for &i in cluster.blobs() {
+                    if let Some(b) = self
+                        .bodies
+                        .iter_mut()
+                        .find(|b| b.id == self.frame.blobs[i].id)
+                    {
+                        b.dirty = true;
+                    }
+                }
+            }
+        }
+        let fullscreen_alert = self.arbiter.hidden() && self.arbiter.decision().expanded.is_some();
+        self.frame
+            .rebuild(&self.bodies, self.viewport, self.reduced, fullscreen_alert);
+        let concealed = self.concealed();
+        for c in &mut self.frame.clusters {
+            let mut settled = true;
+            let mut dirty = false;
+            for &i in c.blobs() {
+                let id = &self.frame.blobs[i].id;
+                let b = self
+                    .bodies
+                    .iter()
+                    .find(|b| &b.id == id)
+                    .expect("frame Blob has a Body");
+                settled &= if concealed {
+                    b.hidden.is_settled()
+                } else {
+                    b.settled() && self.content.blob_settled(id, self.now)
+                };
+                dirty |= b.dirty;
+            }
+            c.settled = settled;
+            c.dirty = dirty || !settled;
+        }
+    }
+
     /// Settled motion can coexist with a one-shot deadline (e.g. a paused layout before entry).
     pub fn is_settled(&self) -> bool {
         if self.concealed() {
             return self.bodies.iter().all(|b| b.hidden.is_settled());
         }
         self.animation_start().is_none_or(|at| at > self.now)
-            && self.content.settled()
-            && self.bodies.iter().all(Body::settled)
+            && self.content.settled(self.arbiter.hidden())
+            && self
+                .bodies
+                .iter()
+                .filter(|b| !self.arbiter.hidden() || b.id.fullscreen_visible())
+                .all(Body::settled)
     }
 
     /// Returns true exactly when the host has a frame to present. No allocation or
@@ -436,15 +518,22 @@ impl<M: TextMeasurer> Stage<M> {
             return false;
         }
         for b in &mut self.bodies {
+            b.dirty |= !b.settled() || !self.content.blob_settled(&b.id, self.now);
             b.advance(dt, self.reduced, self.now);
         }
-        self.content.advance(dt, self.now, self.reduced);
+        self.content
+            .advance(dt, self.now, self.reduced, &self.bodies);
         scene::bridges(&mut self.bodies, self.reduced, dt);
         self.bodies
             .retain(|b| b.presence != Presence::Retiring || !b.settled() || b.opacity.value != 0.);
         self.finish_flights();
-        self.frame
-            .rebuild(&self.bodies, self.viewport, self.reduced);
+        if self.concealed() && self.bodies.iter().all(|b| b.hidden.is_settled()) {
+            self.discard_expansion();
+        }
+        self.rebuild_frame();
+        for b in &mut self.bodies {
+            b.dirty = false;
+        }
         self.track_pointer();
         self.dirty = false;
         true

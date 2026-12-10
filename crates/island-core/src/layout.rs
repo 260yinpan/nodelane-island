@@ -9,6 +9,33 @@ use std::{collections::HashSet, sync::Arc};
 /// wrapping and tail ellipsis inside the resulting layout box.
 pub trait TextMeasurer {
     fn measure(&self, text: &str, style: TextStyle, max_width: f32, lines: u8) -> Size;
+
+    /// Leading edge and advance for each character of one untrimmed line. A shaping
+    /// backend can obtain these from the same text layout it uses to paint the run.
+    /// The fallback measures prefixes so tracking and kerning contribute to advances.
+    fn measure_cells(
+        &self,
+        text: &str,
+        style: TextStyle,
+        max_width: f32,
+    ) -> Option<Vec<(f32, f32)>> {
+        if text.contains(['\r', '\n']) || self.measure(text, style, f32::MAX, 1).width > max_width {
+            return None;
+        }
+        let mut x = 0.;
+        Some(
+            text.char_indices()
+                .map(|(i, ch)| {
+                    let end = self
+                        .measure(&text[..i + ch.len_utf8()], style, f32::MAX, 1)
+                        .width;
+                    let cell = (x, end - x);
+                    x = end;
+                    cell
+                })
+                .collect(),
+        )
+    }
 }
 
 /// Deterministic measurement seam for headless hosts and tests. One cell is one em.
@@ -116,8 +143,58 @@ pub struct Layout {
     pub radius: f32,
     pub primitives: Vec<Primitive>,
     identities: HashSet<Identity>,
+    // Automatic identities in paint order and the visible containers that can claim them.
+    media: Vec<usize>,
+    containers: Vec<(Key, ViewPath)>,
 }
 impl Layout {
+    pub(crate) fn has_keyed_media(&self) -> bool {
+        !self.media.is_empty() && !self.containers.is_empty()
+    }
+
+    /// Resolve automatic identities against visible keyed subtrees in the other
+    /// Presentation. This reuses measured rectangles and cached text runs.
+    pub(crate) fn scoped_to(&self, peer: &Layout) -> Option<Self> {
+        let containers: Vec<_> = self
+            .containers
+            .iter()
+            .filter(|(key, _)| peer.identities.contains(&Identity::Key(key.clone())))
+            .collect();
+        if containers.is_empty() {
+            return None;
+        }
+        let mut layout = self.clone();
+        layout
+            .identities
+            .retain(|id| !matches!(id, Identity::Image(_) | Identity::Symbol(..)));
+        for &index in &self.media {
+            let p = &mut layout.primitives[index];
+            // Containers are in preorder. Among ancestors the last match is the nearest.
+            let scope = containers.iter().rev().find_map(|(key, path)| {
+                if path.slot != p.path.slot {
+                    return None;
+                }
+                p.path
+                    .children
+                    .strip_prefix(path.children.as_ref())
+                    .map(|relative| Identity::Child(key.clone(), relative.into()))
+            });
+            let id = scope.unwrap_or_else(|| match &p.paint {
+                Paint::Image(i) => Identity::Image(i.source_hash),
+                Paint::Symbol(s) => {
+                    Identity::Symbol(s.name.clone(), s.color.unwrap_or(Color::TEXT_PRIMARY))
+                }
+                _ => unreachable!("only automatic Image and Symbol identities are recorded"),
+            });
+            p.id = if layout.identities.insert(id.clone()) {
+                NodeId::Stable(id)
+            } else {
+                NodeId::Path(p.path.clone())
+            };
+        }
+        Some(layout)
+    }
+
     pub fn has_elements(&self) -> bool {
         !self.primitives.is_empty()
     }
@@ -320,9 +397,12 @@ impl<'a> Measure<'a> {
             }
         };
         let stable = identity.filter(|id| self.seen.insert(id.clone()));
-        let omit = stable
+        if stable
             .as_ref()
-            .is_some_and(|id| self.omit.is_some_and(|omit| omit.contains(id)));
+            .is_some_and(|id| self.omit.is_some_and(|omit| omit.contains(id)))
+        {
+            return None;
+        }
         let parent_key = match &stable {
             Some(Identity::Key(k)) => Some((k, path.len())),
             _ => parent_key,
@@ -403,9 +483,6 @@ impl<'a> Measure<'a> {
                 Size::new(inner.width.max(min), inner.height.max(min))
             }
         };
-        if omit {
-            return None;
-        }
         let size = Size::new(
             frame
                 .width
@@ -454,6 +531,17 @@ impl<'a> Measure<'a> {
         }
         if let NodeId::Stable(id) = &n.id {
             out.identities.insert(id.clone());
+            if let Identity::Key(key) = id
+                && matches!(
+                    n.view.kind,
+                    ViewKind::HStack(_)
+                        | ViewKind::VStack(_)
+                        | ViewKind::ZStack(_)
+                        | ViewKind::Button(_)
+                )
+            {
+                out.containers.push((key.clone(), n.path.clone()));
+            }
         }
         let mut radius = 0.;
         let paint = match &n.view.kind {
@@ -489,23 +577,14 @@ impl<'a> Measure<'a> {
                     lines: self.lines(t),
                     ..t.clone()
                 };
-                let mut cells = Vec::new();
-                if text.transition == Some(ContentTransition::Numeric) && text.lines == 1 {
-                    let mut x = 0.;
-                    for ch in text.content.chars() {
-                        let mut utf8 = [0; 4];
-                        let width = self
-                            .text
-                            .measure(ch.encode_utf8(&mut utf8), text.style, f32::MAX, 1)
-                            .width;
-                        cells.push((x, width));
-                        x += width;
-                    }
-                    // When truncated, keep one properly ellipsized run.
-                    if x > rect.width + f32::EPSILON * rect.width {
-                        cells.clear();
-                    }
-                }
+                let cells =
+                    if text.transition == Some(ContentTransition::Numeric) && text.lines == 1 {
+                        self.text
+                            .measure_cells(&text.content, text.style, rect.width)
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
                 Paint::Text(TextRun {
                     text,
                     cells: cells.into(),
@@ -536,6 +615,9 @@ impl<'a> Measure<'a> {
                 Paint::Button
             }
         };
+        if n.view.common.key.is_none() && matches!(paint, Paint::Image(_) | Paint::Symbol(_)) {
+            out.media.push(out.primitives.len());
+        }
         out.primitives.push(Primitive {
             id: n.id.clone(),
             path: n.path.clone(),
@@ -747,6 +829,23 @@ fn tier_metrics(tier: ExpandedTier) -> TierMetrics {
 }
 
 pub fn expanded(
+    views: &ActivityViews,
+    tier: ExpandedTier,
+    monitor_width: f32,
+    alert: bool,
+    text: &dyn TextMeasurer,
+) -> Layout {
+    let layout = expanded_layout(views, tier, monitor_width, alert, text);
+    if layout.has_keyed_media() {
+        let source = compact(views, monitor_width, false, None, alert, text);
+        if let Some(scoped) = layout.scoped_to(&source) {
+            return scoped;
+        }
+    }
+    layout
+}
+
+pub(crate) fn expanded_layout(
     views: &ActivityViews,
     tier: ExpandedTier,
     monitor_width: f32,

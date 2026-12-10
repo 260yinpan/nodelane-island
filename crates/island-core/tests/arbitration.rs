@@ -48,7 +48,6 @@ fn levels(channels: &[(&str, InterruptionLevel)]) -> PluginPolicy {
             ChannelPolicy::Alert {
                 level,
                 enabled: true,
-                break_fullscreen: false,
             },
         );
     }
@@ -470,7 +469,6 @@ fn a_prominent_header_cannot_opt_the_user_into_breaking_fullscreen() {
         ChannelPolicy::Alert {
             level: InterruptionLevel::Prominent,
             enabled: true,
-            break_fullscreen: true,
         },
     );
     let mut arbiter = Arbiter::default();

@@ -1,16 +1,16 @@
 //! Key diff and interruptible offscreen content. Layout runs only when a target changes.
 use crate::{
     SpringPreset as Preset,
-    arbiter::Owner,
+    arbiter::{Arbiter, Decision, Owner},
     digits::Digits,
     geometry::Point,
     layout::{Layout, NodeId, Paint, Primitive, Slot, ViewPath},
     motion::{BoxMotion, scaled, translated},
     scene::{BlobId, Body, Presence},
     spring::{Limits, Spring},
-    view::{ContentTransition, Rect, Size},
+    view::{Color, ContentTransition, Rect, Size},
 };
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{collections::HashSet, time::Duration};
 
 /// Draw in screen DIP, then mask by the owning cluster's SDF coverage. Cached text
 /// uses layout_size and the target style, including during a font-size migration.
@@ -18,6 +18,8 @@ use std::{collections::HashSet, sync::Arc, time::Duration};
 pub struct DrawCommand<'a> {
     pub blob: &'a BlobId,
     pub owner: &'a Owner,
+    /// The owning snapshot's guarded accent, retained through its exit.
+    pub accent: Color,
     pub node: &'a NodeId,
     pub path: &'a ViewPath,
     pub paint: &'a Paint,
@@ -75,11 +77,13 @@ struct Handoff {
     blob: BlobId,
     item: Primitive,
     local: Rect,
+    center: Point,
 }
 
 struct Track {
     blob: BlobId,
     owner: Owner,
+    accent: Color,
     item: Primitive,
     geom: BoxMotion,
     morph: Preset,
@@ -97,7 +101,6 @@ struct Track {
     seen: bool,
     handoff: Option<Box<Handoff>>,
     fixed_center: Option<Point>,
-    at_destination: bool,
     migrating: bool,
 }
 fn value(p: &Paint) -> f32 {
@@ -115,26 +118,18 @@ fn digits(p: &Paint, reduced: bool) -> Digits {
 
 impl Track {
     fn center(&self, body: &Body, reduced: bool) -> Point {
-        self.fixed_center.unwrap_or_else(|| {
-            if self.at_destination && !body.stretching && body.z.0 != 1 {
-                body.geom.target_rect().midpoint()
-            } else {
-                body.transform(reduced).0
-            }
+        let live = body.transform(reduced).0;
+        self.fixed_center.map_or(live, |fixed| {
+            let base = body.geom.center();
+            Point::new(fixed.x + (live.x - base.x), fixed.y + (live.y - base.y))
         })
     }
-    fn new(
-        blob: &BlobId,
-        owner: &Owner,
-        p: &Primitive,
-        local: Rect,
-        fx: Effect,
-        now: Duration,
-    ) -> Self {
+    fn new(plan: &ContentPlan<'_>, p: &Primitive, local: Rect, fx: Effect, now: Duration) -> Self {
         let (scale, blur, effect, delay) = fx.values(true);
         Self {
-            blob: blob.clone(),
-            owner: owner.clone(),
+            blob: plan.blob.clone(),
+            owner: plan.owner.clone(),
+            accent: plan.accent,
             item: p.clone(),
             geom: BoxMotion::new(local, p.radius),
             morph: Preset::MORPH_RETARGET,
@@ -152,7 +147,6 @@ impl Track {
             seen: true,
             handoff: None,
             fixed_center: None,
-            at_destination: fx == Effect::Reduced,
             migrating: false,
         }
     }
@@ -249,8 +243,7 @@ impl Track {
             self.progress.snap(value(&next.item.paint));
             self.item = next.item;
             self.blob = next.blob;
-            self.fixed_center = None;
-            self.at_destination = true;
+            self.fixed_center = Some(next.center);
         }
     }
     fn settled(&self) -> bool {
@@ -272,23 +265,53 @@ impl Track {
     }
 }
 
-pub(crate) type ContentPlan = (BlobId, Owner, Arc<Layout>);
+pub(crate) struct ContentPlan<'a> {
+    pub blob: &'a BlobId,
+    pub owner: &'a Owner,
+    pub layout: &'a Layout,
+    pub accent: Color,
+}
 #[derive(Default)]
 pub(crate) struct Content {
     tracks: Vec<Track>,
 }
 
 impl Content {
-    pub fn freeze_centers(&mut self, bodies: &[Body]) {
-        for t in &mut self.tracks {
-            if let Some(b) = bodies.iter().find(|b| b.id == t.blob) {
-                t.fixed_center = Some(t.center(b, true));
-            }
-        }
+    pub fn discard_expansion(&mut self) {
+        self.tracks.retain(|t| {
+            !matches!(t.blob, BlobId::Expanded(_))
+                && !t
+                    .handoff
+                    .as_ref()
+                    .is_some_and(|next| matches!(next.blob, BlobId::Expanded(_)))
+        });
     }
+
+    pub fn forget_owner(&mut self, owner: &Owner) {
+        self.tracks.retain(|t| &t.owner != owner);
+    }
+
+    pub fn retain_hidden_owners(&mut self, arbiter: &Arbiter) {
+        self.tracks.retain(|t| match &t.owner {
+            Owner::Activity(id) => arbiter.enabled(id),
+            Owner::Alert(id) => arbiter.alert(id).is_some(),
+        });
+    }
+
+    pub fn fullscreen_alert(&mut self, decision: &Decision) {
+        self.tracks.retain(|t| {
+            !t.blob.fullscreen_visible()
+                || Some(&t.owner)
+                    == match t.blob {
+                        BlobId::Anchor(_) => decision.primary.as_ref(),
+                        BlobId::Expanded(_) => decision.expanded.as_ref(),
+                    }
+        });
+    }
+
     pub fn sync(
         &mut self,
-        plans: &[ContentPlan],
+        plans: &[ContentPlan<'_>],
         bodies: &[Body],
         now: Duration,
         reduced: bool,
@@ -300,13 +323,14 @@ impl Content {
             .filter(|t| t.live)
             .map(|t| t.owner.clone())
             .collect();
-        let new_owners: HashSet<_> = plans.iter().map(|(_, owner, _)| owner.clone()).collect();
+        let new_owners: HashSet<_> = plans.iter().map(|p| p.owner).collect();
         for t in &mut self.tracks {
             t.seen = false;
         }
         // Moving existing tracks into paint order also preserves stack Z order after keyed reorders.
         let mut next = Vec::new();
-        for (blob, owner, layout) in plans {
+        for plan in plans {
+            let (blob, owner, layout) = (plan.blob, plan.owner, plan.layout);
             for p in &layout.primitives {
                 let local = translated(p.rect, -layout.size.width * 0.5, -layout.size.height * 0.5);
                 let same = |t: &Track| {
@@ -375,17 +399,15 @@ impl Content {
                             Effect::Fade
                         };
                     }
-                    if reduced && migration {
+                    if reduced && (migration || t.handoff.as_ref().is_some_and(|h| h.blob == *blob))
+                    {
                         let mut t = self.tracks.swap_remove(index);
+                        t.accent = plan.accent;
                         t.migrating = true;
                         if t.fixed_center.is_none()
                             && let Some(body) = bodies.iter().find(|b| b.id == t.blob)
                         {
-                            t.fixed_center = Some(if t.at_destination {
-                                body.geom.target_rect().midpoint()
-                            } else {
-                                body.transform(true).0
-                            });
+                            t.fixed_center = Some(body.geom.center());
                         }
                         t.alpha.target = 0.;
                         t.effect = Preset::REDUCED_CONTENT;
@@ -394,6 +416,13 @@ impl Content {
                             blob: blob.clone(),
                             item: p.clone(),
                             local,
+                            center: bodies
+                                .iter()
+                                .find(|b| b.id == *blob)
+                                .expect("migration destination has a Body")
+                                .geom
+                                .target_rect()
+                                .midpoint(),
                         }));
                         t.seen = true;
                         t.live = true;
@@ -404,12 +433,14 @@ impl Content {
                     }
                     if replacement {
                         t.exit(fx);
+                        t.fixed_center = None;
                         t.seen = true;
                         // A → B → A reverses the existing A layer at its live velocity.
                         if let Some(i) = self.tracks.iter().position(|t| {
                             same(t) && !t.live && t.blob == *blob && t.item.paint == p.paint
                         }) {
                             let mut returning = self.tracks.swap_remove(i);
+                            returning.accent = plan.accent;
                             returning.geom.target(local, p.radius);
                             returning.item = p.clone();
                             returning.fixed_center = None;
@@ -421,13 +452,23 @@ impl Content {
                             returning.live = true;
                             next.push(returning);
                         } else {
-                            next.push(Track::new(blob, owner, p, local, fx, now));
+                            next.push(Track::new(plan, p, local, fx, now));
                         }
                         continue;
                     } else {
                         let mut t = self.tracks.swap_remove(index);
+                        t.accent = plan.accent;
+                        let keep_destination = reduced
+                            && !moved
+                            && t.handoff.is_none()
+                            && bodies.iter().any(|b| {
+                                b.id == *blob
+                                    && t.fixed_center == Some(b.geom.target_rect().midpoint())
+                            });
                         t.handoff = None;
-                        t.fixed_center = None;
+                        if !keep_destination {
+                            t.fixed_center = None;
+                        }
                         if moved {
                             t.migrating = migration;
                             self.tracks
@@ -470,12 +511,6 @@ impl Content {
                         if reduced {
                             t.geom = BoxMotion::new(local, p.radius);
                         }
-                        if !reduced
-                            || moved && !migration
-                            || bodies.iter().any(|b| b.id == *blob && b.stretching)
-                        {
-                            t.at_destination = false;
-                        }
                         t.progress.target = value(&p.paint);
                         t.item = p.clone();
                         if !t.live {
@@ -495,7 +530,7 @@ impl Content {
                         continue;
                     }
                 }
-                next.push(Track::new(blob, owner, p, local, fx, now));
+                next.push(Track::new(plan, p, local, fx, now));
             }
         }
         for t in &mut self.tracks {
@@ -509,7 +544,7 @@ impl Content {
             } else if matches!(t.blob, BlobId::Expanded(_)) {
                 if plans
                     .iter()
-                    .any(|(id, o, _)| id == &t.blob && o != &t.owner)
+                    .any(|p| p.blob == &t.blob && p.owner != &t.owner)
                 {
                     Effect::Blur
                 } else {
@@ -521,26 +556,59 @@ impl Content {
                 Effect::Activity
             };
             t.exit(fx);
+            t.fixed_center = if reduced && matches!(t.blob, BlobId::Expanded(_)) {
+                bodies
+                    .iter()
+                    .find(|b| b.id == t.blob && b.presence == Presence::Retiring)
+                    .map(|b| b.geom.center())
+            } else {
+                None
+            };
         }
         self.tracks.append(&mut next);
     }
 
-    pub fn reduce(&mut self, reduced: bool) {
+    pub fn reduce(&mut self, reduced: bool, bodies: &[Body]) {
         for t in &mut self.tracks {
+            let body = bodies.iter().find(|b| b.id == t.blob);
             if reduced {
+                let destination = t.geom.target_rect();
+                if let Some(b) = body.filter(|_| t.migrating && t.live) {
+                    // Freeze the interrupted screen position for the outgoing half.
+                    // The destination reuses its existing target layout at zero alpha.
+                    let (center, sx, sy) = b.transform(false);
+                    let visibility_offset = b.transform(true).0.y - b.geom.y.value;
+                    t.fixed_center = Some(Point::new(center.x, center.y - visibility_offset));
+                    t.handoff = Some(Box::new(Handoff {
+                        blob: t.blob.clone(),
+                        item: t.item.clone(),
+                        local: destination,
+                        center: b.geom.target_rect().midpoint(),
+                    }));
+                    let rect = Rect::around(
+                        Point::new(t.geom.x.value * sx, t.geom.y.value * sy),
+                        Size::new(t.geom.width.value * sx, t.geom.height.value * sy),
+                    );
+                    t.geom = BoxMotion::new(rect, t.geom.radius.value * sy);
+                    t.alpha.target = 0.;
+                } else {
+                    t.geom = BoxMotion::new(destination, t.geom.radius.target);
+                }
                 t.font_scale.snap(1.);
                 t.scale.snap(1.);
                 t.blur.snap(0.);
                 t.button_scale.snap(1.);
                 t.effect = Preset::REDUCED_CONTENT;
                 t.start = None;
-                t.geom = BoxMotion::new(t.geom.target_rect(), t.geom.radius.target);
-                t.at_destination = true;
                 t.digits.columns.clear();
             } else {
                 t.handoff = None;
-                t.fixed_center = None;
-                t.at_destination = false;
+                if let Some(fixed) = t.fixed_center.take()
+                    && let Some(b) = body
+                {
+                    t.geom.x.value += fixed.x - b.geom.x.value;
+                    t.geom.y.value += fixed.y - b.geom.y.value;
+                }
                 t.digits = digits(&t.item.paint, false);
             }
         }
@@ -571,15 +639,38 @@ impl Content {
             };
         }
     }
-    pub fn deadline(&self) -> Option<Duration> {
-        self.tracks.iter().filter_map(|t| t.start).min()
+    pub fn deadline(&self, fullscreen: bool) -> Option<Duration> {
+        self.tracks
+            .iter()
+            .filter(|t| !fullscreen || t.blob.fullscreen_visible())
+            .filter_map(|t| t.start)
+            .min()
     }
-    pub fn settled(&self) -> bool {
-        self.tracks.iter().all(Track::settled)
+    pub fn settled(&self, fullscreen: bool) -> bool {
+        self.tracks
+            .iter()
+            .filter(|t| !fullscreen || t.blob.fullscreen_visible())
+            .all(Track::settled)
     }
-    pub fn advance(&mut self, dt: f32, now: Duration, reduced: bool) {
+    pub fn blob_settled(&self, blob: &BlobId, now: Duration) -> bool {
+        self.tracks
+            .iter()
+            .filter(|t| t.blob == *blob || t.handoff.as_ref().is_some_and(|h| h.blob == *blob))
+            .all(|t| t.settled() && t.start.is_none_or(|at| now < at))
+    }
+
+    pub fn advance(&mut self, dt: f32, now: Duration, reduced: bool, bodies: &[Body]) {
         for t in &mut self.tracks {
             t.advance(dt, now, reduced);
+            if t.handoff.is_none() && t.geom.settled() {
+                t.migrating = false;
+                if t.live
+                    && t.fixed_center.is_some()
+                    && bodies.iter().any(|b| b.id == t.blob && b.geom.settled())
+                {
+                    t.fixed_center = None;
+                }
+            }
         }
         self.tracks
             .retain(|t| t.live || t.alpha.value != 0. || !t.alpha.is_settled());
@@ -627,6 +718,7 @@ impl Content {
             let cmd = DrawCommand {
                 blob: &body.id,
                 owner: &t.owner,
+                accent: t.accent,
                 node: &t.item.id,
                 path: &t.item.path,
                 paint: &t.item.paint,

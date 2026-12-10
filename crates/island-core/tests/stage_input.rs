@@ -13,6 +13,9 @@ use island_core::{
 };
 use std::time::{Duration, Instant};
 
+#[path = "stage_input/regressions.rs"]
+mod regressions;
+
 const FRAME: Duration = Duration::from_nanos(1_000_000_000 / 144);
 
 fn id(name: &str) -> ActivityId {
@@ -278,7 +281,6 @@ fn alert_and_expanded_anchor_cannot_be_dragged_and_clicking_a_banner_button_ends
         ChannelPolicy::Alert {
             level: InterruptionLevel::Peek,
             enabled: true,
-            break_fullscreen: false,
         },
     );
     h.input(Input::Configure("test".into(), p));
@@ -366,7 +368,6 @@ fn fullscreen_exception_only_reveals_the_permitted_prominent_and_its_anchor() {
         ChannelPolicy::Alert {
             level: InterruptionLevel::Prominent,
             enabled: true,
-            break_fullscreen: false,
         },
     );
     p.overrides.insert(

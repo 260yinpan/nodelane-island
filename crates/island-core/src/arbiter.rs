@@ -59,6 +59,12 @@ struct Activity {
     grace: Option<Duration>,
 }
 
+impl Activity {
+    fn always_priority(&self) -> Option<u8> {
+        (self.resident == Residency::Always && !self.detached).then_some(self.priority)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stay {
     Queued(Duration),
@@ -98,6 +104,12 @@ impl Alert {
     }
 }
 
+pub(crate) struct PreviousRank {
+    id: ActivityId,
+    priority: Option<u8>,
+    always: Option<u8>,
+}
+
 #[derive(Default)]
 pub struct Arbiter {
     policies: BTreeMap<Arc<str>, PluginPolicy>,
@@ -107,6 +119,7 @@ pub struct Arbiter {
     arrival: u64,
     selected: Option<ActivityId>,
     return_at: Option<Duration>,
+    dock_inside: bool,
     wheel_at: Option<Duration>,
     user_expanded: Option<ActivityId>,
     hidden: bool,
@@ -120,12 +133,19 @@ enum Kind {
     Alert,
 }
 
+struct Resolved<'a> {
+    name: &'a str,
+    policy: ChannelPolicy,
+    unknown: bool,
+    breaks_hidden: bool,
+}
+
 fn resolve<'a>(
     policies: &'a BTreeMap<Arc<str>, PluginPolicy>,
     id: &ActivityId,
     requested: &'a str,
     kind: Kind,
-) -> (&'a str, ChannelPolicy, bool) {
+) -> Resolved<'a> {
     let plugin = policies.get(&id.plugin);
     let enabled = plugin.is_none_or(|p| p.enabled);
     let default = match kind {
@@ -170,7 +190,6 @@ fn resolve<'a>(
         ChannelPolicy::Alert {
             level,
             enabled: channel,
-            ..
         } => ChannelPolicy::Alert {
             level: if host {
                 InterruptionLevel::Banner
@@ -178,10 +197,21 @@ fn resolve<'a>(
                 settings.level.unwrap_or(level)
             },
             enabled: enabled && settings.enabled.unwrap_or(channel),
-            break_fullscreen: settings.break_fullscreen.unwrap_or(false),
         },
     };
-    (name, effective, unknown)
+    Resolved {
+        name,
+        policy: effective,
+        unknown,
+        breaks_hidden: settings.break_fullscreen == Some(true)
+            && matches!(
+                effective,
+                ChannelPolicy::Alert {
+                    level: InterruptionLevel::Prominent,
+                    ..
+                }
+            ),
+    }
 }
 
 fn duration(snapshot: &AlertSnapshot, level: InterruptionLevel) -> Duration {
@@ -230,48 +260,83 @@ impl Arbiter {
         self.expire(now);
         match command {
             HostCommand::Upsert(snapshot) => {
-                let (_, policy, unknown) = resolve(
-                    &self.policies,
-                    &snapshot.id,
-                    &snapshot.channel,
-                    Kind::Activity,
-                );
-                if unknown {
-                    self.warn(&snapshot.id, &snapshot.channel);
-                }
-                let ChannelPolicy::Activity { resident } = policy else {
-                    unreachable!()
-                };
-                let priority = self
-                    .policies
-                    .get(&snapshot.id.plugin)
-                    .and_then(|p| p.priority)
-                    .unwrap_or(snapshot.priority);
-                if let Some(a) = self.activities.get_mut(&snapshot.id) {
-                    a.snapshot = snapshot;
-                    a.grace = None;
-                    a.resident = resident;
-                    a.priority = priority;
-                } else {
-                    self.arrival += 1;
-                    self.activities.insert(
-                        snapshot.id.clone(),
-                        Activity {
-                            snapshot,
-                            resident,
-                            priority,
-                            arrival: self.arrival,
-                            detached: false,
-                            grace: None,
-                        },
-                    );
-                }
+                let previous = self.upsert(snapshot);
+                self.publish(&[previous], now);
+                return;
             }
             HostCommand::End(id) => {
                 self.activities.remove(&id);
             }
             HostCommand::Alert(snapshot) => self.receive_alert(snapshot, now),
             HostCommand::Dismiss(id) => self.alerts.retain(|a| a.snapshot.id != id),
+        }
+        self.reconcile(now);
+    }
+
+    /// Store the snapshot before resolving its saved Placement. The Stage publishes
+    /// a single ranking after it knows whether the Activity actually enters the Dock.
+    pub(crate) fn upsert(&mut self, snapshot: Box<ActivitySnapshot>) -> PreviousRank {
+        let Resolved {
+            policy, unknown, ..
+        } = resolve(
+            &self.policies,
+            &snapshot.id,
+            &snapshot.channel,
+            Kind::Activity,
+        );
+        if unknown {
+            self.warn(&snapshot.id, &snapshot.channel);
+        }
+        let ChannelPolicy::Activity { resident } = policy else {
+            unreachable!()
+        };
+        let priority = self
+            .policies
+            .get(&snapshot.id.plugin)
+            .and_then(|p| p.priority)
+            .unwrap_or(snapshot.priority);
+        let old = self.activities.get(&snapshot.id);
+        let previous = PreviousRank {
+            id: snapshot.id.clone(),
+            priority: old.map(|a| a.priority),
+            always: old.and_then(Activity::always_priority),
+        };
+        if let Some(a) = self.activities.get_mut(&snapshot.id) {
+            a.snapshot = snapshot;
+            a.grace = None;
+            a.resident = resident;
+            a.priority = priority;
+        } else {
+            self.arrival += 1;
+            self.activities.insert(
+                snapshot.id.clone(),
+                Activity {
+                    snapshot,
+                    resident,
+                    priority,
+                    arrival: self.arrival,
+                    detached: false,
+                    grace: None,
+                },
+            );
+        }
+        previous
+    }
+
+    pub(crate) fn publish(&mut self, changed: &[PreviousRank], now: Duration) {
+        if let Some(selected) = self.selected_priority()
+            && changed.iter().any(|old| {
+                let new = self.activities[&old.id].always_priority();
+                new > Some(selected) && new > old.always
+                    || self.selected.as_ref() == Some(&old.id)
+                        && old.priority > Some(selected)
+                        && self
+                            .activities
+                            .values()
+                            .any(|a| a.always_priority() > Some(selected))
+            })
+        {
+            self.selected = None;
         }
         self.reconcile(now);
     }
@@ -283,21 +348,19 @@ impl Arbiter {
     }
 
     fn receive_alert(&mut self, snapshot: Box<AlertSnapshot>, now: Duration) {
-        let (name, policy, unknown) =
-            resolve(&self.policies, &snapshot.id, &snapshot.channel, Kind::Alert);
+        let Resolved {
+            name,
+            policy,
+            unknown,
+            breaks_hidden,
+        } = resolve(&self.policies, &snapshot.id, &snapshot.channel, Kind::Alert);
         let channel: Arc<str> = name.into();
         if unknown {
             self.warn(&snapshot.id, &snapshot.channel);
         }
-        let ChannelPolicy::Alert {
-            level,
-            enabled,
-            break_fullscreen,
-        } = policy
-        else {
+        let ChannelPolicy::Alert { level, enabled } = policy else {
             unreachable!()
         };
-        let breaks_hidden = level == InterruptionLevel::Prominent && break_fullscreen;
         let existing = self
             .alerts
             .iter()
@@ -358,13 +421,30 @@ impl Arbiter {
 
     pub fn configure(&mut self, plugin: Arc<str>, policy: PluginPolicy, now: Duration) {
         self.expire(now);
+        let changed = self.apply_policy(plugin, policy);
+        self.publish(&changed, now);
+    }
+
+    pub(crate) fn apply_policy(
+        &mut self,
+        plugin: Arc<str>,
+        policy: PluginPolicy,
+    ) -> Vec<PreviousRank> {
         self.policies.insert(plugin.clone(), policy);
+        let mut previous = Vec::new();
         for a in self
             .activities
             .values_mut()
             .filter(|a| a.snapshot.id.plugin == plugin)
         {
-            let (_, policy, _) = resolve(
+            if self.selected.is_some() {
+                previous.push(PreviousRank {
+                    id: a.snapshot.id.clone(),
+                    priority: Some(a.priority),
+                    always: a.always_priority(),
+                });
+            }
+            let Resolved { policy, .. } = resolve(
                 &self.policies,
                 &a.snapshot.id,
                 &a.snapshot.channel,
@@ -383,21 +463,21 @@ impl Arbiter {
                 self.alerts.push(a);
                 continue;
             }
-            let (name, policy, _) = resolve(
+            let Resolved {
+                name,
+                policy,
+                breaks_hidden,
+                ..
+            } = resolve(
                 &self.policies,
                 &a.snapshot.id,
                 &a.snapshot.channel,
                 Kind::Alert,
             );
-            let ChannelPolicy::Alert {
-                level,
-                enabled,
-                break_fullscreen,
-            } = policy
-            else {
+            let ChannelPolicy::Alert { level, enabled } = policy else {
                 unreachable!()
             };
-            a.breaks_hidden = level == InterruptionLevel::Prominent && break_fullscreen;
+            a.breaks_hidden = breaks_hidden;
             if !enabled || self.hidden && !a.breaks_hidden {
                 self.notices.push(Notice::AlertEnded(
                     a.snapshot.id.clone(),
@@ -419,7 +499,7 @@ impl Arbiter {
             self.enqueue(a);
         }
 
-        self.reconcile(now);
+        previous
     }
 
     pub fn reload(&mut self, plugin: &str, now: Duration) {
@@ -466,10 +546,19 @@ impl Arbiter {
 
     pub fn set_detached(&mut self, id: &ActivityId, detached: bool, now: Duration) {
         self.expire(now);
-        if let Some(a) = self.activities.get_mut(id) {
-            a.detached = detached;
-        }
+        self.park(id, detached);
         self.reconcile(now);
+    }
+
+    pub(crate) fn park(&mut self, id: &ActivityId, detached: bool) {
+        let selected = self.selected_priority();
+        if let Some(a) = self.activities.get_mut(id) {
+            let returning = a.detached && !detached;
+            a.detached = detached;
+            if returning && selected.is_some() && a.always_priority() > selected {
+                self.selected = None;
+            }
+        }
     }
 
     fn ranked(&self) -> Vec<&Activity> {
@@ -480,6 +569,12 @@ impl Arbiter {
             .collect();
         ranked.sort_unstable_by_key(|a| std::cmp::Reverse((a.priority, a.arrival)));
         ranked
+    }
+
+    fn selected_priority(&self) -> Option<u8> {
+        self.activities
+            .get(self.selected.as_ref()?)
+            .map(|a| a.priority)
     }
 
     pub fn rotate(&mut self, reverse: bool, now: Duration) {
@@ -509,23 +604,41 @@ impl Arbiter {
             (Some(i), false) => (i + 1) % ranked.len(),
             (Some(i), true) => (i + ranked.len() - 1) % ranked.len(),
         };
-        self.selected = Some(ranked[i].snapshot.id.clone());
+        let only_on_demand =
+            current.is_some() && ranked.len() == 1 && ranked[i].resident == Residency::OnDemand;
+        let natural = ranked.iter().find(|a| a.resident == Residency::Always);
+        self.selected = (!only_on_demand
+            && natural.is_none_or(|a| a.snapshot.id != ranked[i].snapshot.id))
+        .then(|| ranked[i].snapshot.id.clone());
         self.return_at = None;
+        self.dock_inside = true;
         self.reconcile(now);
     }
 
     pub fn dock_hover(&mut self, inside: bool, now: Duration) {
         self.expire(now);
-        if inside {
-            self.return_at = None;
-        } else if self
-            .selected
-            .as_ref()
-            .and_then(|id| self.activities.get(id))
-            .is_some_and(|a| a.resident == Residency::OnDemand)
+        self.dock_inside = inside;
+        self.update_return(now);
+    }
+
+    fn update_return(&mut self, now: Duration) {
+        let dock_expanded = match &self.decision.expanded {
+            Some(Owner::Activity(id)) => self.activities.get(id).is_some_and(|a| !a.detached),
+            Some(Owner::Alert(_)) => true,
+            None => false,
+        };
+        if !self.dock_inside
+            && !dock_expanded
+            && self
+                .selected
+                .as_ref()
+                .and_then(|id| self.activities.get(id))
+                .is_some_and(|a| a.resident == Residency::OnDemand)
         {
             self.return_at
                 .get_or_insert(now.saturating_add(ON_DEMAND_LEAVE_DELAY));
+        } else {
+            self.return_at = None;
         }
     }
 
@@ -668,8 +781,13 @@ impl Arbiter {
             .iter()
             .filter(|a| a.resident == Residency::Always)
             .map(|a| &a.snapshot.id);
+        let natural = always.clone().next();
+        let resume_ranking = self.selected.as_ref().is_some_and(|id| natural == Some(id));
         let primary = self.selected.clone().or_else(|| always.next().cloned());
         let minimal = always.find(|id| Some(*id) != primary.as_ref()).cloned();
+        if resume_ranking {
+            self.selected = None;
+        }
         self.user_expanded = self.user_expanded.take().filter(|id| {
             primary.as_ref() == Some(id)
                 || minimal.as_ref() == Some(id)
@@ -741,6 +859,7 @@ impl Arbiter {
             minimal: if self.hidden { None } else { minimal },
             expanded,
         };
+        self.update_return(now);
     }
 
     fn activate_first(&mut self, level: InterruptionLevel, now: Duration) -> Option<AlertId> {

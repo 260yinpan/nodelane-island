@@ -1,23 +1,32 @@
 use super::*;
 
 impl<M: TextMeasurer> Stage<M> {
-    pub(super) fn layout(
-        &mut self,
-        owner: &Owner,
-        form: Form,
-        anchor: bool,
-        filter: Option<ExpandedTier>,
-    ) -> Arc<Layout> {
+    pub(super) fn layout(&mut self, owner: &Owner, form: Form, peer: LayoutPeer) -> Arc<Layout> {
         let key = LayoutKey {
             owner: owner.clone(),
             form,
-            filter,
-            anchor,
+            peer,
         };
-        if let Some(l) = self.cache.get(&key) {
-            return l.clone();
+        if let Some(layout) = self.cache.get(&key) {
+            return layout.clone();
         }
-        let expanded = filter.map(|t| self.layout(owner, Form::Expanded(t), false, None));
+        if let LayoutPeer::Match(other) = peer {
+            let base = self.layout(owner, form, LayoutPeer::None);
+            let scoped = if base.has_keyed_media() {
+                let other = self.layout(owner, other, LayoutPeer::None);
+                base.scoped_to(&other).map(Arc::new)
+            } else {
+                None
+            };
+            let layout = scoped.unwrap_or(base);
+            self.cache.insert(key, layout.clone());
+            return layout;
+        }
+        let expanded = if let LayoutPeer::Omit(tier) = peer {
+            Some(self.layout(owner, Form::Expanded(tier), LayoutPeer::Match(form)))
+        } else {
+            None
+        };
         let v = match owner {
             Owner::Activity(id) => {
                 &self
@@ -35,19 +44,14 @@ impl<M: TextMeasurer> Stage<M> {
                     .views
             }
         };
-        let empty = Layout::default();
-        let prune = if anchor {
-            Some(expanded.as_deref().unwrap_or(&empty))
-        } else {
-            None
-        };
+        let prune = expanded.as_deref();
         let width = self.viewport.monitor.width;
         let alert = matches!(owner, Owner::Alert(_));
         let layout = Arc::new(match form {
             // Expanded reserves 32 DIP on the monitor and 8 DIP per work-area edge.
-            Form::Expanded(t) => layout::expanded(
+            Form::Expanded(tier) => layout::expanded_layout(
                 v,
-                t,
+                tier,
                 width.min(self.viewport.work.width + 16.),
                 alert,
                 &self.measurer,
@@ -57,6 +61,15 @@ impl<M: TextMeasurer> Stage<M> {
         });
         self.cache.insert(key, layout.clone());
         layout
+    }
+
+    fn accent(&self, owner: &Owner) -> Color {
+        match owner {
+            Owner::Activity(id) => self.arbiter.activity(id).and_then(|a| a.accent),
+            Owner::Alert(id) => self.arbiter.alert(id).and_then(|(a, _)| a.accent),
+        }
+        .unwrap_or(Color::ACCENT_DEFAULT)
+        .guarded_accent()
     }
 
     fn targets(&mut self) -> Vec<Target> {
@@ -72,11 +85,7 @@ impl<M: TextMeasurer> Stage<M> {
                 Owner::Alert(id) => {
                     let (a, level) = self.arbiter.alert(id).expect("active Alert");
                     if level == InterruptionLevel::Prominent {
-                        (
-                            Anchor::Primary,
-                            ExpandedTier::Xl,
-                            Some(a.accent.unwrap_or(Color::ACCENT_DEFAULT).guarded_accent()),
-                        )
+                        (Anchor::Primary, ExpandedTier::Xl, Some(self.accent(owner)))
                     } else {
                         (Anchor::Primary, a.views.expanded.size.into(), None)
                     }
@@ -135,7 +144,19 @@ impl<M: TextMeasurer> Stage<M> {
         for (a, owner, form) in anchors {
             let attachment = expanded.as_ref().filter(|(anchor, ..)| *anchor == a);
             let base = if let Some(o) = &owner {
-                self.layout(o, form, false, None)
+                let peer = match o {
+                    Owner::Activity(id) => LayoutPeer::Match(Form::Expanded(
+                        self.arbiter
+                            .activity(id)
+                            .expect("visible Activity")
+                            .views
+                            .expanded
+                            .size
+                            .into(),
+                    )),
+                    Owner::Alert(_) => LayoutPeer::None,
+                };
+                self.layout(o, form, peer)
             } else {
                 let mut idle = Layout::default();
                 idle.size = Size::new(96., 24.);
@@ -153,13 +174,12 @@ impl<M: TextMeasurer> Stage<M> {
                 Anchor::Minimal => Point::new(dock.x + primary_width * 0.5 + 5., dock.y),
                 Anchor::Detached(id) => self.parks[id].center,
             };
-            let layout = if let (Some((_, t, _, expanded_owner)), Some(o)) = (attachment, &owner) {
-                self.layout(
-                    o,
-                    form,
-                    true,
-                    (o == expanded_owner && matches!(o, Owner::Activity(_))).then_some(*t),
-                )
+            let migration = attachment.filter(|(_, _, _, expanded_owner)| {
+                matches!(expanded_owner, Owner::Activity(_))
+                    && Some(expanded_owner) == owner.as_ref()
+            });
+            let layout = if let Some((_, tier, _, o)) = migration {
+                self.layout(o, form, LayoutPeer::Omit(*tier))
             } else {
                 base
             };
@@ -179,6 +199,7 @@ impl<M: TextMeasurer> Stage<M> {
                 }
             };
             let absorbed = attachment.is_some()
+                && (owner.is_none() || migration.is_some())
                 && !layout.has_elements()
                 && (matches!(a, Anchor::Detached(_)) || !dual);
             targets.push(Target {
@@ -190,9 +211,16 @@ impl<M: TextMeasurer> Stage<M> {
                 anchor: attachment.is_some(),
                 z: (rank, park.map_or(0, |p| p.order)),
                 stroke: None,
+                accent: owner
+                    .as_ref()
+                    .map_or(Color::ACCENT_DEFAULT, |o| self.accent(o)),
             });
             if let Some((_, tier, stroke, expanded_owner)) = attachment {
-                let layout = self.layout(expanded_owner, Form::Expanded(*tier), false, None);
+                let layout = self.layout(
+                    expanded_owner,
+                    Form::Expanded(*tier),
+                    LayoutPeer::Match(form),
+                );
                 let rect = self.viewport.expanded_rect(rect, layout.size, absorbed);
                 targets.push(Target {
                     id: BlobId::Expanded(a),
@@ -203,6 +231,7 @@ impl<M: TextMeasurer> Stage<M> {
                     anchor: false,
                     z: (4, 0),
                     stroke: *stroke,
+                    accent: self.accent(expanded_owner),
                 });
             }
         }
@@ -267,7 +296,7 @@ impl<M: TextMeasurer> Stage<M> {
         };
         let now = self.now;
         let b = self.body_mut(&target.id).expect("target has a Body");
-        let was_anchor = b.highlighted;
+        let was_anchor = b.in_expansion;
         let old_presence = b.presence;
         let old_geom = b.geom.target_rect();
         let old_owner = b.owner.clone();
@@ -316,7 +345,7 @@ impl<M: TextMeasurer> Stage<M> {
             Presence::Live
         };
         b.opacity.target = if target.absorbed { 0. } else { 1. };
-        b.highlighted = target.anchor || expanded;
+        b.in_expansion = target.anchor || expanded;
         b.hidden.target = if shown { 1. } else { 0. };
         if !existed && !shown {
             b.hidden.snap(0.);
@@ -324,7 +353,11 @@ impl<M: TextMeasurer> Stage<M> {
         b.exponent.target = if expanded { 3.6 } else { 2. };
         b.z = target.z;
         b.stroke = target.stroke;
-        b.stretching = matches!(flight, Some(Flight::Restoring | Flight::Drag));
+        b.dock_motion = match flight {
+            Some(Flight::Restoring | Flight::Drag) => DockMotion::Stretching,
+            Some(Flight::Release) => DockMotion::Flying,
+            _ => DockMotion::Resting,
+        };
         b.shadow.target = if expanded {
             2.
         } else if flight == Some(Flight::Drag) {
@@ -348,8 +381,9 @@ impl<M: TextMeasurer> Stage<M> {
             }
             let new_exit = b.presence != Presence::Retiring;
             b.presence = Presence::Retiring;
-            b.highlighted = false;
-            b.stretching = false;
+            b.in_expansion = false;
+            b.dock_motion = DockMotion::Resting;
+            b.dirty |= new_exit;
             b.z.0 = 0;
             b.opacity.target = 0.;
             match &b.id {
@@ -372,7 +406,9 @@ impl<M: TextMeasurer> Stage<M> {
                     b.shape = Preset::MORPH_MERGE;
                 }
                 BlobId::Anchor(Anchor::Detached(id)) => {
-                    if self.arbiter.activity(id).is_some() && !self.parks.contains_key(id) {
+                    if self.arbiter.enabled(id) && !self.parks.contains_key(id) {
+                        b.dock_motion = DockMotion::Flying;
+                        b.z.0 = 1;
                         let destination = targets
                             .iter()
                             .find(|t| t.id.dock() && t.owner == b.owner)
@@ -389,6 +425,11 @@ impl<M: TextMeasurer> Stage<M> {
             b.position = b.shape;
         }
     }
+    pub(super) fn discard_expansion(&mut self) {
+        self.bodies.retain(|b| !matches!(b.id, BlobId::Expanded(_)));
+        self.content.discard_expansion();
+    }
+
     pub(super) fn sync(&mut self, wheel: bool) {
         self.cache.retain(|k, _| match &k.owner {
             Owner::Activity(id) => self.arbiter.activity(id).is_some(),
@@ -398,14 +439,31 @@ impl<M: TextMeasurer> Stage<M> {
             self.last_targets.clear();
             self.collapse_at = None;
             self.hover_at = None;
+            self.entered_expanded = false;
+            self.content.retain_hidden_owners(&self.arbiter);
             for b in &mut self.bodies {
                 b.hidden.target = 0.;
                 b.wait_shape = None;
+                if matches!(b.id, BlobId::Expanded(_)) {
+                    b.presence = Presence::Retiring;
+                }
             }
-            self.frame
-                .rebuild(&self.bodies, self.viewport, self.reduced);
+            self.rebuild_frame();
             self.collect_notices();
             return;
+        }
+        // A fullscreen exception starts from its own anchor, including when two
+        // prominent Alerts meet at the same deadline without a visible Hidden frame.
+        if self.bodies.iter().any(|b| {
+            matches!(b.id, BlobId::Expanded(_))
+                && (b.hidden.target == 0.
+                    || self.arbiter.hidden() && b.owner != self.arbiter.decision().expanded)
+        }) {
+            self.discard_expansion();
+        }
+        let fullscreen = self.arbiter.hidden();
+        if fullscreen {
+            self.content.fullscreen_alert(self.arbiter.decision());
         }
         let targets = self.targets();
         if targets == self.last_targets && !wheel {
@@ -413,15 +471,16 @@ impl<M: TextMeasurer> Stage<M> {
             self.collect_notices();
             return;
         }
-        if self.reduced {
-            self.content.freeze_centers(&self.bodies);
-        }
+        // Background snapshots stay current through a fullscreen exception,
+        // without submitting the two visible Blobs again.
+        let visible_changed = !fullscreen
+            || !targets.iter().filter(|t| t.id.fullscreen_visible()).eq(self
+                .last_targets
+                .iter()
+                .filter(|t| t.id.fullscreen_visible()));
         let primary = BlobId::Anchor(Anchor::Primary);
-        let minimal = BlobId::Anchor(Anchor::Minimal);
-        let old_dual = self
-            .body(&minimal)
-            .is_some_and(|b| b.presence != Presence::Retiring);
-        let dual = targets.iter().any(|t| t.id == minimal);
+        let dual = self.arbiter.decision().minimal.is_some()
+            || self.drag.as_ref().is_some_and(|d| d.minimal);
         let old_expanded = self
             .bodies
             .iter()
@@ -445,7 +504,7 @@ impl<M: TextMeasurer> Stage<M> {
                 || matches!(new_owner, Some(Owner::Alert(_))));
         let dock_shape = if peek || wheel {
             Preset::MORPH_RETARGET
-        } else if dual != old_dual {
+        } else if dual != self.last_dual {
             if dual {
                 Preset::MORPH_ELASTIC
             } else {
@@ -458,11 +517,20 @@ impl<M: TextMeasurer> Stage<M> {
         } else {
             Preset::MORPH_RETARGET
         };
-        let mut plans = Vec::<ContentPlan>::new();
+        self.last_dual = dual;
+        let mut plans = Vec::new();
         for target in &targets {
             self.apply_target(target, dock_shape);
+            if !self.last_targets.iter().any(|old| old == target) {
+                self.body_mut(&target.id).expect("target has a Body").dirty = true;
+            }
             if let Some(owner) = &target.owner {
-                plans.push((target.id.clone(), owner.clone(), target.layout.clone()));
+                plans.push(ContentPlan {
+                    blob: &target.id,
+                    owner,
+                    layout: &target.layout,
+                    accent: target.accent,
+                });
             }
         }
         self.retire_bodies(&targets);
@@ -470,9 +538,8 @@ impl<M: TextMeasurer> Stage<M> {
             .sync(&plans, &self.bodies, self.now, self.reduced, wheel || peek);
         self.last_targets = targets;
         scene::bridges(&mut self.bodies, self.reduced, 0.);
-        self.frame
-            .rebuild(&self.bodies, self.viewport, self.reduced);
-        self.dirty = true;
+        self.rebuild_frame();
+        self.dirty |= visible_changed;
         self.track_pointer();
         self.feedback();
         self.collect_notices();

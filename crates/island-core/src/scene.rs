@@ -22,6 +22,12 @@ pub enum BlobId {
     Expanded(Anchor),
 }
 impl BlobId {
+    pub(crate) fn fullscreen_visible(&self) -> bool {
+        matches!(
+            self,
+            Self::Anchor(Anchor::Primary) | Self::Expanded(Anchor::Primary)
+        )
+    }
     pub(crate) fn dock(&self) -> bool {
         matches!(self, Self::Anchor(Anchor::Primary | Anchor::Minimal))
     }
@@ -97,6 +103,13 @@ pub(crate) enum Presence {
     Retiring,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DockMotion {
+    Resting,
+    Stretching,
+    Flying,
+}
+
 pub(crate) struct Body {
     pub id: BlobId,
     pub owner: Option<Owner>,
@@ -116,8 +129,9 @@ pub(crate) struct Body {
     pub wait_shape: Option<std::time::Duration>,
     pub stroke: Option<Color>,
     pub z: (u8, u64),
-    pub stretching: bool,
-    pub highlighted: bool,
+    pub dock_motion: DockMotion,
+    pub in_expansion: bool,
+    pub dirty: bool,
     bridges: [Bridge; 2],
 }
 
@@ -142,8 +156,9 @@ impl Body {
             wait_shape: None,
             stroke: None,
             z: (0, 0),
-            stretching: false,
-            highlighted: false,
+            dock_motion: DockMotion::Resting,
+            in_expansion: false,
+            dirty: true,
             bridges: [Bridge::default(); 2],
         }
     }
@@ -286,7 +301,11 @@ impl Body {
         }
         self.shadow.advance(
             dt,
-            if self.stretching { micro } else { shape },
+            if self.dock_motion == DockMotion::Stretching {
+                micro
+            } else {
+                shape
+            },
             Limits::NORMALIZED,
         );
         self.opacity.advance(
@@ -316,6 +335,11 @@ impl Body {
     pub fn connected(&self) -> bool {
         self.bridges.iter().any(|b| b.connected)
     }
+    pub fn coupled_to_dock(&self) -> bool {
+        self.bridges
+            .iter()
+            .any(|b| b.k.value > 0. || !b.k.is_settled())
+    }
     pub fn settled(&self) -> bool {
         (self.wait_shape.is_some() || self.geom.settled() && self.exponent.is_settled())
             && [
@@ -340,21 +364,42 @@ pub(crate) fn bridges(bodies: &mut [Body], reduced: bool, dt: f32) {
             .find(|b| b.id == BlobId::Anchor(a.clone()) && b.presence == Presence::Live)
             .map(|b| b.contour(reduced))
     });
+    // Keep every existing liquid bridge until its spring rests. Two Dock Blobs
+    // and their expansion can appear at any time, so only admit new bridges
+    // in the other five slots. Drag hit testing still uses the contour gap.
+    let occupied = bodies.iter().filter(|b| b.coupled_to_dock()).count();
+    let mut free = (MAX_CLUSTER_BLOBS - 3).saturating_sub(occupied);
     for body in bodies.iter_mut().filter(|b| b.id.detached()) {
+        let mut admitted = body.coupled_to_dock();
         let moving = body.contour(reduced);
         for (bridge, other) in body.bridges.iter_mut().zip(dock) {
-            if body.stretching
-                && let Some(other) = other
-            {
-                let g = contour_gap(moving, other);
-                bridge.k.target = stretch(g, &mut bridge.connected);
-            } else {
+            let Some(other) = other else {
                 bridge.connected = false;
-                bridge.k.target = 0.;
-            }
-            if reduced || other.is_none() || !body.stretching {
+                bridge.k.snap(0.);
+                continue;
+            };
+            let target = match body.dock_motion {
+                DockMotion::Stretching => {
+                    stretch(contour_gap(moving, other), &mut bridge.connected)
+                }
+                DockMotion::Flying => {
+                    let g = contour_gap(moving, other);
+                    bridge.connected = g <= 6.5;
+                    k_meta(g)
+                }
+                DockMotion::Resting => {
+                    bridge.connected = false;
+                    0.
+                }
+            };
+            if reduced {
                 bridge.k.snap(0.);
             } else {
+                if !admitted && target > 0. && free > 0 {
+                    admitted = true;
+                    free -= 1;
+                }
+                bridge.k.target = if admitted { target } else { 0. };
                 bridge.k.advance(dt, Preset::MICRO, Limits::DIP);
             }
         }
@@ -364,21 +409,37 @@ pub(crate) fn bridges(bodies: &mut [Body], reduced: bool, dt: f32) {
 pub const MAX_CLUSTER_BLOBS: usize = 8;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Coupling {
-    /// Indices into Frame.blobs, in paint order.
-    pub a: usize,
-    pub b: usize,
+    /// Local slots in Cluster::blobs(), in paint order.
+    pub a: u8,
+    pub b: u8,
     pub k: f32,
 }
 
 #[derive(Debug, Clone)]
 pub struct Cluster {
     pub bounds: Rect,
+    /// Geometry and offscreen content have no active springs in this cluster.
+    pub settled: bool,
+    /// Submit this cluster on this frame, including the final settled sample.
+    pub dirty: bool,
     indices: [usize; MAX_CLUSTER_BLOBS],
     count: usize,
     links: [Coupling; MAX_CLUSTER_BLOBS * (MAX_CLUSTER_BLOBS - 1) / 2],
     nlinks: usize,
 }
 impl Cluster {
+    fn neighbors(&self, i: usize) -> impl Iterator<Item = (usize, f32)> + '_ {
+        self.couplings().iter().filter_map(move |c| {
+            let [a, b] = [c.a, c.b].map(|slot| self.indices[usize::from(slot)]);
+            if a == i {
+                Some((b, c.k))
+            } else if b == i {
+                Some((a, c.k))
+            } else {
+                None
+            }
+        })
+    }
     pub fn blobs(&self) -> &[usize] {
         &self.indices[..self.count]
     }
@@ -394,26 +455,36 @@ impl Cluster {
     fn new() -> Self {
         Self {
             bounds: Rect::default(),
+            settled: true,
+            dirty: false,
             indices: [0; MAX_CLUSTER_BLOBS],
             count: 0,
             links: [Coupling::default(); 28],
             nlinks: 0,
         }
     }
-    fn push(&mut self, i: usize, rect: Rect) {
-        self.bounds = if self.count == 0 {
-            rect
-        } else {
-            self.bounds.union(rect)
-        };
-        self.indices[self.count] = i;
+    fn push(&mut self, i: usize) {
+        debug_assert!(self.count < MAX_CLUSTER_BLOBS);
+        let slot = self.blobs().partition_point(|&j| j < i);
+        self.indices.copy_within(slot..self.count, slot + 1);
+        self.indices[slot] = i;
+        for link in &mut self.links[..self.nlinks] {
+            link.a += u8::from(usize::from(link.a) >= slot);
+            link.b += u8::from(usize::from(link.b) >= slot);
+        }
         self.count += 1;
     }
     fn couple(&mut self, a: usize, b: usize, k: f32) {
-        if k > 0. {
+        if k > 0.
+            && self.nlinks < self.links.len()
+            && let (Ok(a), Ok(b)) = (
+                self.blobs().binary_search(&a),
+                self.blobs().binary_search(&b),
+            )
+        {
             self.links[self.nlinks] = Coupling {
-                a: a.min(b),
-                b: a.max(b),
+                a: a.min(b) as u8,
+                b: a.max(b) as u8,
                 k,
             };
             self.nlinks += 1;
@@ -429,10 +500,20 @@ pub struct Frame {
 }
 
 impl Frame {
-    pub(crate) fn rebuild(&mut self, bodies: &[Body], viewport: Viewport, reduced: bool) {
+    pub(crate) fn rebuild(
+        &mut self,
+        bodies: &[Body],
+        viewport: Viewport,
+        reduced: bool,
+        fullscreen_alert: bool,
+    ) {
         self.blobs.clear();
-        self.blobs
-            .extend(bodies.iter().filter_map(|b| b.snapshot(reduced)));
+        self.blobs.extend(
+            bodies
+                .iter()
+                .filter(|b| !fullscreen_alert || b.id.fullscreen_visible())
+                .filter_map(|b| b.snapshot(reduced)),
+        );
         self.blobs.sort_unstable_by_key(|b| b.z);
         self.clusters.clear();
         self.clusters.push(Cluster::new());
@@ -442,7 +523,7 @@ impl Frame {
                 .position(|b| b.id == BlobId::Anchor(a.clone()))
         });
         for i in dock.into_iter().flatten() {
-            self.clusters[0].push(i, self.blobs[i].contour.rect());
+            self.clusters[0].push(i);
         }
         if let [Some(a), Some(b)] = dock
             && !reduced
@@ -454,12 +535,21 @@ impl Frame {
             );
         }
 
-        // The Dock needs at most two resting Blobs, four restores, one drag,
-        // and the single active expansion. Always keep every live liquid bridge.
+        // A new drag can begin while the previous fill is still returning.
+        // Reserve the visible expansion's slot before assigning flights.
+        let attached_to_dock = self.blobs.iter().any(|b| match &b.id {
+            BlobId::Expanded(Anchor::Primary | Anchor::Minimal) => b.interactive,
+            BlobId::Expanded(a @ Anchor::Detached(_)) if b.interactive => bodies
+                .iter()
+                .any(|body| body.id == BlobId::Anchor(a.clone()) && body.coupled_to_dock()),
+            _ => false,
+        });
+        let dock_limit = MAX_CLUSTER_BLOBS - usize::from(attached_to_dock);
         for (i, b) in self
             .blobs
             .iter()
             .enumerate()
+            .rev()
             .filter(|(_, b)| b.id.detached())
         {
             let body = bodies
@@ -471,9 +561,9 @@ impl Frame {
                 .iter()
                 .zip(dock)
                 .any(|(bridge, j)| j.is_some() && bridge.k.value > 0.);
-            if coupled {
+            if coupled && self.clusters[0].count < dock_limit {
                 let cluster = &mut self.clusters[0];
-                cluster.push(i, b.contour.rect());
+                cluster.push(i);
                 for (bridge, j) in body.bridges.iter().zip(dock) {
                     if let Some(j) = j {
                         cluster.couple(i, j, bridge.k.value);
@@ -481,7 +571,7 @@ impl Frame {
                 }
             } else {
                 let mut own = Cluster::new();
-                own.push(i, b.contour.rect());
+                own.push(i);
                 self.clusters.push(own);
             }
         }
@@ -503,7 +593,7 @@ impl Frame {
                 && self.clusters[group].count < MAX_CLUSTER_BLOBS
             {
                 let c = &mut self.clusters[group];
-                c.push(i, b.contour.rect());
+                c.push(i);
                 if let Some(j) = anchor
                     && !reduced
                 {
@@ -515,14 +605,19 @@ impl Frame {
                 }
             } else {
                 let mut own = Cluster::new();
-                own.push(i, b.contour.rect());
+                own.push(i);
                 self.clusters.push(own);
             }
         }
         self.clusters.retain(|c| c.count != 0);
         for c in &mut self.clusters {
-            c.indices[..c.count].sort_unstable();
-            c.bounds = bleed_bounds(c.bounds, viewport.monitor.y);
+            let bounds = c
+                .blobs()
+                .iter()
+                .map(|&i| self.blobs[i].contour.rect())
+                .reduce(Rect::union)
+                .expect("empty clusters were removed");
+            c.bounds = bleed_bounds(bounds, viewport.monitor.y);
         }
         self.clusters
             .sort_unstable_by_key(|c| c.indices[c.count - 1]);
@@ -540,12 +635,11 @@ impl Frame {
             }
             self.clusters
                 .iter()
-                .flat_map(Cluster::couplings)
-                .filter(|c| c.a == i || c.b == i)
-                .find_map(|c| {
-                    let other = &self.blobs[if c.a == i { c.b } else { c.a }];
-                    let other_d = other.contour.sdf(p);
-                    (d <= other_d && smooth_min(d, other_d, c.k) <= 0.).then_some(b)
+                .find(|c| c.blobs().contains(&i))?
+                .neighbors(i)
+                .find_map(|(j, k)| {
+                    let other_d = self.blobs[j].contour.sdf(p);
+                    (d <= other_d && smooth_min(d, other_d, k) <= 0.).then_some(b)
                 })
         })
     }

@@ -1,6 +1,8 @@
 use island_core::{
     activity::{ActivityViews, ExpandedTier, ExpandedViews},
-    layout::{Layout, Monospace, NodeId, Paint, Primitive, Slot, compact, expanded, minimal},
+    layout::{
+        Layout, Monospace, NodeId, Paint, Primitive, Slot, TextMeasurer, compact, expanded, minimal,
+    },
     view::{Align, CanvasOp, Color, DecodedImage, Insets, Rect, Size, TextStyle, View, ViewKind},
 };
 use std::sync::Arc;
@@ -414,6 +416,121 @@ fn nested_stacks_wrap_each_text_using_its_own_final_width() {
     assert!(text.rect.width < 156. && text.rect.width >= 78.);
     assert_eq!(text.rect.height, 36.);
     assert_eq!(l.primitives[1].rect.y, text.rect.bottom() + 2.);
+}
+
+#[test]
+fn a_migrating_keyed_container_does_not_consume_its_external_siblings_identities() {
+    let inside = vec![image(42, 20, 6.), View::symbol("Play")];
+    let views = ActivityViews {
+        compact_leading: Some(View::hstack(
+            2.,
+            vec![
+                View::hstack(2., inside.clone()).key("group"),
+                View::hstack(2., inside),
+            ],
+        )),
+        expanded: ExpandedViews {
+            leading: Some(
+                View::hstack(2., vec![View::text("group", TextStyle::Title)]).key("group"),
+            ),
+            center: Some(image(42, 56, 16.)),
+            trailing: Some(View::symbol("Play")),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let destination = expanded(&views, ExpandedTier::M, 800., false, &Monospace);
+    let anchor = compact(&views, 800., true, Some(&destination), false, &Monospace);
+    assert_eq!(anchor.primitives.len(), 0);
+    assert_eq!(anchor.size.width, 34.);
+}
+
+#[test]
+fn a_clipped_peer_key_leaves_a_nested_image_eligible_to_migrate_on_its_own() {
+    let views = ActivityViews {
+        compact_leading: Some(View::hstack(2., vec![image(42, 20, 6.)]).key("group")),
+        expanded: ExpandedViews {
+            center: Some(image(42, 32, 6.)),
+            trailing: Some(View::hstack(2., vec![View::symbol("Play")]).key("group")),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let destination = expanded(&views, ExpandedTier::M, 210., false, &Monospace);
+    assert_eq!(destination.primitives.len(), 1);
+    assert_eq!(destination.primitives[0].path.slot, Slot::Center);
+    let anchor = compact(&views, 210., false, Some(&destination), false, &Monospace);
+    assert!(!anchor.has_elements());
+}
+
+#[test]
+fn numeric_uses_advances_of_the_shaped_run_including_negative_tracking() {
+    struct Kerned;
+    impl TextMeasurer for Kerned {
+        fn measure(&self, text: &str, style: TextStyle, width: f32, _: u8) -> Size {
+            let metrics = style.metrics();
+            let count = text.chars().count() as f32;
+            let length = metrics.size * (count + (count - 1.).max(0.) * metrics.tracking);
+            Size::new(length.min(width), metrics.line_height)
+        }
+        fn measure_cells(
+            &self,
+            text: &str,
+            style: TextStyle,
+            width: f32,
+        ) -> Option<Vec<(f32, f32)>> {
+            let metrics = style.metrics();
+            let advance = (1. + metrics.tracking) * metrics.size;
+            let n = text.chars().count();
+            let measured = self.measure(text, style, f32::MAX, 1).width;
+            (measured <= width).then(|| {
+                (0..n)
+                    .map(|i| {
+                        let cell = if i + 1 == n { metrics.size } else { advance };
+                        (i as f32 * advance, cell)
+                    })
+                    .collect()
+            })
+        }
+    }
+    let views = ActivityViews {
+        expanded: ExpandedViews {
+            center: Some(View::text_with(
+                "123",
+                TextStyle::Kpi,
+                None,
+                Some(island_core::view::ContentTransition::Numeric),
+            )),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let l = expanded(&views, ExpandedTier::M, 800., false, &Kerned);
+    let p = slot(&l, Slot::Center);
+    let Paint::Text(run) = &p.paint else {
+        panic!("expected numeric text")
+    };
+    let advance = 24. * 0.98;
+    assert_eq!(
+        run.cells.as_ref(),
+        [(0., advance), (advance, advance), (2. * advance, 24.)]
+    );
+    assert!((p.rect.width - (2. * advance + 24.)).abs() < 0.001);
+    // Hosts implementing only measure() still support negative tracking.
+    struct PrefixOnly;
+    impl TextMeasurer for PrefixOnly {
+        fn measure(&self, text: &str, style: TextStyle, width: f32, lines: u8) -> Size {
+            Kerned.measure(text, style, width, lines)
+        }
+    }
+    let l = expanded(&views, ExpandedTier::M, 800., false, &PrefixOnly);
+    let p = slot(&l, Slot::Center);
+    let Paint::Text(run) = &p.paint else {
+        panic!("expected numeric text")
+    };
+    assert_eq!(run.cells.len(), 3);
+    let (left, last_advance) = run.cells[2];
+    assert!((left + last_advance - p.rect.width).abs() < 0.001);
 }
 
 #[test]
