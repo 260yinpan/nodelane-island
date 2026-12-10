@@ -1,0 +1,59 @@
+# 路线图
+
+每个阶段以**退出条件**结束：全部满足才进入下一阶段。阶段内的功能各自开 worktree 开发，并经独立 QA 验收。
+
+## Phase 0 — 曳光弹（技术风险前置）
+
+目标：用最少代码打穿“窗口 → 外形 → 弹簧 → 输入”整条链路，暴露最难的 Windows 问题。
+
+- Cargo workspace 与四个 crate 骨架；固定 `third_party/luajit` 子模块，配置 `.cargo/config.toml`（`LUA_INC`/`LUA_LIB`/`LUA_LIB_NAME=lua51`/`LUA_LINK=dylib`）与延迟加载/输出拷贝，使 `cargo test --workspace` 开箱通过（尚不接入插件运行时）。
+- 置顶、不激活、逐像素透明的 DirectComposition 窗口（仅支持 Win11 22000+），位于主显示器顶部居中。
+- D3D11 SDF 胶囊；点击后用弹簧在 compact ↔ expanded 两个尺寸间变形，可中途打断。
+- 命中测试 spike：实测对比 ARCHITECTURE「窗口与输入」中的双窗口分离方案与单窗口 `SetWindowRgn` 方案（检验 48 DIP 阴影出血区裁剪与 DWM 同步开销），选定后写 ADR-0006。
+- 帧统计覆盖层（帧时间、是否丢帧）。
+
+退出条件：
+
+- [ ] 144 Hz 显示器上变形全程无丢帧（PresentMon 证据），连续快速点击时动画从当前速度续接。
+- [ ] Island 外形以外的区域点击穿透到下方窗口；外形内可点击；不抢焦点。
+- [ ] 空闲 10 分钟 CPU < 0.1%、0 帧。
+- [ ] 100% / 150% / 200% DPI 下尺寸正确，拖到另一显示器后正确重建。
+
+## Phase 1 — 核心体验
+
+- `island-core`：View 树、栈布局、`TextMeasurer`、Key 差分、内容过渡（numeric / blur / fade）。
+- Activity 模型与 Arbiter；compact / minimal / expanded 全部 Presentation；双 Blob 液态融合与分离。
+- DirectWrite 文本、图像、Fluent 图标字形、进度与环。
+- 用 Rust 硬编码的假 Activity 驱动全部状态（尚无插件）。
+
+退出条件：视觉规格中的每一条状态转场都可复现，且与规格数值一致（设计 + QA 共同验收）；core 测试覆盖弹簧、布局、Arbiter。
+
+## Phase 2 — 插件运行时
+
+- 插件发现（跳过 `.island/` 与无 Header 文件）与 Header 解析；每插件 VM + 带 Win32 消息泵线程；Lua 表 → View 转换；有界合并通道。
+- 事件回传（最新 View 按钮回调、展开/收起）、定时器、`island.wait`、日志、`island.http`、`island.process`、`island.utf8`。
+- 无闪烁热重载（1 s Activity 宽限期）、Safe Mode、CPU 看门狗与卡死线程放弃策略、无分配模块地址崩溃归因。
+- 整目录 `*.dll` 影子拷贝（同时覆盖 `require` C 模块与 `island.native`）、`island.h`、FFI 与 Lua C 模块（workspace 内 `cdylib` 测试夹具）各一个示例。
+- `sdk/lua/island.d.lua`、`sdk/lib/lua51.lib` 与自动释放 `plugins/.luarc.json` + `plugins/.island/island.d.lua`。
+
+退出条件：番茄钟示例原样可跑；故意写死循环 / 抛错 / 原生崩溃的三个夹具插件分别被看门狗、错误恢复、Safe Mode 正确处理（无头集成测试覆盖）；改动插件文件后 ≤ 300 ms 生效。
+
+## Phase 3 — 服务与官方插件
+
+- 服务：`island.media`、`island.power`、`island.devices`。
+- 官方插件：正在播放、充电/电量、计时器、设备连接 Alert、麦克风/摄像头占用（纯 FFI 实现，作为示范）。
+
+退出条件：每个官方插件只用公开 API 实现（不得调用宿主内部接口）。
+
+## Phase 4 — 打磨与分发
+
+- 托盘菜单、开机自启、单实例、事件驱动全屏隐藏、降低动态效果（快响应临界阻尼弹簧）。
+- 延后交互与可访问性：多显示器策略（主屏 / 跟随光标 / 跟随前台窗口）、自绘右键紧凑菜单、全局快捷键 `Win+Alt+I` 键盘焦点环导航、Windows 高对比度系统色映射。
+- 分发与信任链：统一动态 UCRT（`/MD`）及 VC++ 运行库检查/随附；便携 zip（`island.exe` + `lua51.dll`）与可选安装器；**代码签名**（降低 `WH_MOUSE_LL` + 动态加载 DLL + 全局热键引发的 SmartScreen / 杀软误报）。
+- 可选：基于已签名证书注册 sparse package 获取包身份，解锁 `island.notifications`。
+
+退出条件：[qa-checklist.md](qa-checklist.md) 全部通过。
+
+## 暂不做
+
+插件市场、内置设置界面、内置编辑器/编译器、跨平台、Island 内文本输入、插件自定义着色器（候选：信任模型下可开放 HLSL 节点，待核心稳定后评估）。
