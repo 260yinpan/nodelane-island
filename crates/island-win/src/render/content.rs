@@ -396,7 +396,11 @@ impl Painter {
                 }
                 Paint::Ring(p) => {
                     let side = r.height.min(r.width);
-                    let stroke = (side / 11.).clamp(2., 4.) * c.scale;
+                    let stroke = if c.scale > 1e-4 {
+                        (side / c.scale / 11.).clamp(2., 4.) * c.scale
+                    } else {
+                        0.
+                    };
                     let radius = ((side - stroke) * 0.5).max(0.);
                     let (x, y) = r.center();
                     let ellipse = D2D1_ELLIPSE {

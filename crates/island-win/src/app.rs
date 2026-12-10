@@ -349,13 +349,19 @@ impl App {
         Ok(())
     }
 
+    fn revealing(&self) -> bool {
+        let arbiter = self.stage.arbiter();
+        !self.stage.is_settled() && (!arbiter.hidden() || arbiter.decision().expanded.is_some())
+    }
+
     fn draw(&mut self, overlay: bool) -> Result<(), Error> {
         let _span = tracing::trace_span!("frame").entered();
 
         let has_blobs = !self.stage.frame().blobs.is_empty();
         let show = has_blobs || self.visible && !self.stage.is_settled();
+        let show_render = show || self.revealing();
         let reveal = show && !self.visible;
-        if show && !self.render_visible {
+        if show_render && !self.render_visible {
             self.render_window.visible(true);
             self.render_visible = true;
         }
@@ -381,7 +387,7 @@ impl App {
             self.release_capture()?;
             self.input_window.visible(false);
         }
-        if !show && self.render_visible {
+        if !show_render && self.render_visible {
             self.render_window.visible(false);
             self.render_visible = false;
         }
@@ -511,9 +517,7 @@ pub fn run<F: FnMut(StageEvent)>(
             continue;
         }
         let has_blobs = !app.stage.frame().blobs.is_empty();
-        let revealing = !app.stage.is_settled()
-            && (!app.stage.arbiter().hidden() || app.stage.arbiter().decision().expanded.is_some());
-        if !app.render_visible && (has_blobs || revealing) {
+        if !app.render_visible && (has_blobs || app.revealing()) {
             app.render_window.visible(true);
             app.render_visible = true;
         }

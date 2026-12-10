@@ -588,6 +588,10 @@ fn hidden_empty_startup_waits_for_visible_content_before_creating_a_device() -> 
     // SAFETY: The app retains this live render HWND through its Hidden state.
     assert!(!unsafe { IsWindowVisible(app.render_window.0) }.as_bool());
     app.stage.handle(Input::Hidden(false), now);
+    app.advance(0., now)?;
+    assert!(app.stage.frame().blobs.is_empty());
+    app.draw(false)?;
+    assert!(app.render_visible && !app.visible);
     settle(&mut app.stage, &mut now);
     app.draw(false)?;
     assert!(app.renderer.as_ref().unwrap().presents > 0);
