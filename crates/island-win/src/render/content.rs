@@ -14,6 +14,7 @@ use windows::{
 };
 use windows_numerics::Vector2;
 
+const CAPTION_SIZE: f32 = 11.0;
 const LINE_HEIGHT: f32 = 14.0;
 const PRIMARY: D2D1_COLOR_F = D2D1_COLOR_F {
     r: 1.0,
@@ -29,15 +30,15 @@ const SECONDARY: D2D1_COLOR_F = D2D1_COLOR_F {
 };
 
 struct Glyph {
-    layout: IDWriteTextLayout,
+    layout: IDWriteTextLayout1,
     advance: f32,
 }
 
 pub(super) struct Content {
     pub(super) view: ID3D11ShaderResourceView,
     context: ID2D1DeviceContext,
-    write: IDWriteFactory,
-    format: IDWriteTextFormat,
+    write: IDWriteFactory6,
+    format: IDWriteTextFormat3,
     tabular: IDWriteTypography,
     glyphs: [OnceCell<Glyph>; 128],
     brush: ID2D1SolidColorBrush,
@@ -88,14 +89,21 @@ impl Content {
             context.SetTarget(&bitmap);
             context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let brush = context.CreateSolidColorBrush(&PRIMARY, None)?;
-            let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let write: IDWriteFactory6 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let format = write.CreateTextFormat(
                 w!("Segoe UI Variable"),
                 None,
-                DWRITE_FONT_WEIGHT_MEDIUM,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                11.0,
+                &[
+                    DWRITE_FONT_AXIS_VALUE {
+                        axisTag: DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE,
+                        value: CAPTION_SIZE,
+                    },
+                    DWRITE_FONT_AXIS_VALUE {
+                        axisTag: DWRITE_FONT_AXIS_TAG_WEIGHT,
+                        value: 500.0,
+                    },
+                ],
+                CAPTION_SIZE,
                 w!("en-US"),
             )?;
             format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
@@ -125,19 +133,17 @@ impl Content {
         // SAFETY: Each diagnostic glyph is one ASCII code unit; the typography range
         // covers exactly that unit. DirectWrite metrics and cached layouts are in DIPs.
         unsafe {
-            let layout = self.write.CreateTextLayout(
-                &[u16::from(ascii)],
-                &self.format,
-                LINE_HEIGHT,
-                LINE_HEIGHT,
-            )?;
-            layout.SetTypography(
-                &self.tabular,
-                DWRITE_TEXT_RANGE {
-                    startPosition: 0,
-                    length: 1,
-                },
-            )?;
+            let layout: IDWriteTextLayout1 = self
+                .write
+                .CreateTextLayout(&[u16::from(ascii)], &self.format, LINE_HEIGHT, LINE_HEIGHT)?
+                .cast()?;
+            let range = DWRITE_TEXT_RANGE {
+                startPosition: 0,
+                length: 1,
+            };
+            layout.SetTypography(&self.tabular, range)?;
+            let spacing = CAPTION_SIZE * 0.02;
+            layout.SetCharacterSpacing(spacing * 0.5, spacing * 0.5, 0.0, range)?;
             let mut metrics = DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&mut metrics)?;
             Ok(slot.get_or_init(|| Glyph {

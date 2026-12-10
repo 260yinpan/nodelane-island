@@ -24,6 +24,6 @@ Build 26200，主屏 2560 × 1600，150% DPI，165 Hz，Release。独立进程�
 
 覆盖层的 `miss >=` 统计运动中两次连续 Present ID 之间多出的显示刷新周期。跳号采样无法判定中间各帧的显示时刻，因此累计值是下界。尚无有效 DXGI 采样时，`est. miss` 显示相对目标刷新周期的帧间隔估算。`--self-test` 同时输出 DXGI 的 Present ID、vblank 计数和这两项指标。[DXGI 翻转模型帧统计](https://learn.microsoft.com/windows/win32/direct3ddxgi/dxgi-flip-model)
 
-在上述 165 Hz 主屏上，Release 一轮从悬停到展开再收起，应用线程的 `missed_periods` 始终为 0。DXGI 逐帧采样在三个阶段结束时累计确认了 9、24、38 个额外刷新周期。主屏在原生分辨率下提供 60 Hz 和 165 Hz；本次会话启动 PresentMon 的 ETW 跟踪返回 `access denied`。路线图中的 144 Hz 全程无丢帧验收仍待完成。
+在上述 165 Hz 主屏上，Release 一轮从悬停到展开再收起，应用线程的 `missed_periods` 始终为 0。DXGI 逐帧采样在三个阶段结束时累计确认了 9、26、38 个额外刷新周期。主屏在原生分辨率下提供 60 Hz 和 165 Hz；本次会话启动 PresentMon 的 ETW 跟踪返回 `access denied`。路线图中的 144 Hz 全程无丢帧验收仍待完成。
 
 PNG 与空闲测试使用 `cargo run --release -p island -- --dump-frames target/phase0-screenshots --idle-seconds 600`。命令在正常消息循环中完成悬停、展开和收起，从后备缓冲回读三个静止呈现，并核对空闲期前后的累计帧号。进程 CPU 按一个逻辑核的满载百分比计算。
