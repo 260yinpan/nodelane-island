@@ -1,0 +1,10 @@
+[package]
+name = "island"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow = "1"
+island-win = { path = "../island-win" }
+island-script = { path = "../island-script" }

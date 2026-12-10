@@ -1,0 +1,6 @@
+[env]
+LUA_INC = { value = "third_party/luajit/src", relative = true, force = true }
+# island-script supplies the target-specific import library directory at final link.
+LUA_LIB = { value = "", force = true }
+LUA_LIB_NAME = { value = "lua51", force = true }
+LUA_LINK = { value = "dylib", force = true }

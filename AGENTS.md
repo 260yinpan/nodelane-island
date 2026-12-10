@@ -45,11 +45,15 @@ cargo test --workspace
 cargo tree -p island-core -e normal -i windows   # 必须无输出
 ```
 
+Cargo 1.95 在所选依赖图完全没有 `windows` 时，反向查询的标准输出为空，并以退出码 101 报无匹配包。此时运行 `cargo tree -p island-core -e normal` 复核实际依赖；Phase 0 的正向树只有 `island-core` 自身。
+
 - 动渲染：附更新前后的黄金图或截图。
 - 动动画或帧循环：附帧统计覆盖层或 PresentMon 数据，证明无丢帧、空闲零帧。
 - 动插件运行时：无头集成测试覆盖新行为，含出错路径。
 
-LuaJIT（`lua51.dll`）的构建入口在 Phase 0 建立后补充到本节。
+首次检出后运行 `git submodule update --init -- third_party/luajit`（或以 `git clone --recurse-submodules` 克隆）。安装 Visual Studio 的 x64 C++ 工具和 Windows SDK 后，可直接在普通 PowerShell 运行 `cargo test --workspace`。
+
+`crates/island-script/build.rs` 通过 `vswhere` 定位 `vcvars64.bat`，在当前 `OUT_DIR` 中用上游 `msvcbuild.bat` 的默认动态配置（`/MD`）构建固定的 LuaJIT v2.1。`mlua-sys` 只声明链接名，最终链接时由 `island-script` 提供 `lua51.lib` 的搜索路径。`lua51.dll` 复制到同一 profile 的可执行文件目录和 `deps` 测试目录，无需设置 `PATH`。
 
 ## 工作方式
 
