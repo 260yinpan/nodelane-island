@@ -18,8 +18,17 @@ impl SpringPreset {
     pub const DIGIT: Self = Self::new(0.30, 0.90);
     pub const CONTENT: Self = Self::new(0.28, 1.00);
     pub const MICRO: Self = Self::new(0.22, 0.85);
+    pub const DRAG: Self = Self::new(0.10, 1.00);
+    pub const HIDDEN_REVEAL: Self = Self::new(0.40, 0.86);
+    pub const BLUR_EXIT: Self = Self::new(0.20, 1.00);
+    pub const CONTENT_EXIT: Self = Self::new(0.18, 1.00);
+    pub const EXPAND_FADEOUT: Self = Self::new(0.16, 1.00);
     pub const PRESS: Self = Self::new(0.16, 0.90);
+    pub const BUTTON_PRESS: Self = Self::new(0.14, 0.92);
+    pub const IDLE_PULSE: Self = Self::new(0.26, 0.65);
+    pub const WHEEL: Self = Self::new(0.28, 0.85);
     pub const REDUCED_MORPH: Self = Self::new(0.12, 1.0);
+    pub const REDUCED_CONTENT: Self = Self::new(0.10, 1.0);
     pub const REDUCED_MICRO: Self = Self::new(0.08, 1.0);
 
     const fn new(response: f64, damping_fraction: f64) -> Self {
@@ -118,11 +127,11 @@ impl SpringPreset {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct Limits {
-    displacement: f32,
-    speed: f32,
-    max_speed: f32,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Limits {
+    pub(crate) displacement: f32,
+    pub(crate) speed: f32,
+    pub(crate) max_speed: f32,
 }
 
 impl Limits {
@@ -138,19 +147,46 @@ impl Limits {
     };
 }
 
-pub(super) struct Spring {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Spring {
     pub value: f32,
     pub target: f32,
     velocity: f32,
 }
 
 impl Spring {
-    pub fn new(value: f32) -> Self {
+    pub const fn new(value: f32) -> Self {
         Self {
             value,
             target: value,
             velocity: 0.0,
         }
+    }
+
+    #[allow(dead_code)]
+    pub const fn with_velocity(value: f32, target: f32, velocity: f32) -> Self {
+        Self {
+            value,
+            target,
+            velocity,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub const fn velocity(&self) -> f32 {
+        self.velocity
+    }
+
+    #[allow(dead_code)]
+    pub fn snap(&mut self, value: f32) {
+        self.value = value;
+        self.target = value;
+        self.velocity = 0.0;
+    }
+
+    #[allow(dead_code)]
+    pub fn add_velocity(&mut self, delta: f32, limits: Limits) {
+        self.velocity = (self.velocity + delta).clamp(-limits.max_speed, limits.max_speed);
     }
 
     pub fn is_settled(&self) -> bool {

@@ -1,6 +1,8 @@
-//! Phase 0 single-Blob geometry and input, in device-independent pixels.
+//! Island geometry, input, Activity model and View trees, in device-independent pixels.
 
+pub mod activity;
 mod spring;
+pub mod view;
 
 use std::time::Duration;
 
