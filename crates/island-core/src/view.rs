@@ -385,7 +385,8 @@ pub struct DecodedImage {
 pub struct Image {
     pub source: Arc<DecodedImage>,
     pub size: Option<Size>,
-    pub corner: f32,
+    /// None uses the host's corner for the current Presentation.
+    pub corner: Option<f32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -541,11 +542,15 @@ impl View {
         }))
     }
 
-    pub fn image(source: Arc<DecodedImage>, size: Option<Size>, corner: f32) -> Self {
+    pub fn image(
+        source: Arc<DecodedImage>,
+        size: Option<Size>,
+        corner: impl Into<Option<f32>>,
+    ) -> Self {
         Self::new(ViewKind::Image(Image {
             source,
             size,
-            corner,
+            corner: corner.into(),
         }))
     }
 

@@ -1,8 +1,23 @@
 //! Island geometry, input, Activity model and View trees, in device-independent pixels.
 
+#![forbid(unsafe_code)]
+
 pub mod activity;
+pub mod arbiter;
+mod content;
+mod digits;
+pub mod geometry;
+pub mod layout;
+mod motion;
+pub mod placement;
+pub mod scene;
 mod spring;
+pub mod stage;
 pub mod view;
+
+pub use content::DrawCommand;
+pub use layout::TextMeasurer;
+pub use stage::Stage;
 
 use std::time::Duration;
 

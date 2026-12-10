@@ -1,0 +1,714 @@
+use island_core::{
+    Stage,
+    activity::{
+        ActivityId, ActivitySnapshot, ActivityViews, AlertEndReason, AlertSnapshot, ChannelPolicy,
+        DEFAULT_ALERT_TTL, ExpandedViews, HostCommand, InterruptionLevel, Placement, Residency,
+    },
+    arbiter::{ChannelOverride, Owner, PluginPolicy},
+    geometry::{Point, Viewport, contour_gap},
+    layout::{Identity, Monospace, NodeId, Paint, Slot, ViewPath},
+    scene::{Anchor, BlobId, SceneBlob},
+    stage::{Input, StageEvent},
+    view::{Align, Rect, TextStyle, View},
+};
+use std::time::{Duration, Instant};
+
+const FRAME: Duration = Duration::from_nanos(1_000_000_000 / 144);
+
+fn id(name: &str) -> ActivityId {
+    ActivityId::new("test", name)
+}
+
+fn snapshot(name: &str, priority: u8) -> ActivitySnapshot {
+    ActivitySnapshot {
+        id: id(name),
+        channel: "default".into(),
+        priority,
+        accent: None,
+        views: ActivityViews {
+            compact_leading: Some(View::text("compact", TextStyle::Label)),
+            minimal: Some(View::symbol("Clock")),
+            expanded: ExpandedViews {
+                center: Some(View::text("expanded", TextStyle::Title)),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    }
+}
+
+fn alert(name: &str, channel: &str) -> Input {
+    Input::Command(HostCommand::Alert(Box::new(AlertSnapshot {
+        id: id(name),
+        channel: channel.into(),
+        duration: None,
+        ttl: DEFAULT_ALERT_TTL,
+        accent: None,
+        views: snapshot(name, 0).views,
+    })))
+}
+
+fn viewport() -> Viewport {
+    Viewport {
+        monitor: Rect::new(-320., 0., 1920., 1080.),
+        work: Rect::new(-320., 32., 1920., 1000.),
+    }
+}
+
+struct Host {
+    stage: Stage<Monospace>,
+    now: Duration,
+}
+impl Host {
+    fn new(reduced: bool) -> Self {
+        Self {
+            stage: Stage::new(viewport(), reduced, Monospace),
+            now: Duration::ZERO,
+        }
+    }
+    fn input(&mut self, input: Input) {
+        self.stage.handle(input, self.now);
+    }
+    fn upsert(&mut self, s: ActivitySnapshot) {
+        self.input(Input::Command(HostCommand::Upsert(Box::new(s))));
+    }
+    fn tick(&mut self) -> bool {
+        self.now += FRAME;
+        self.stage.advance(FRAME.as_secs_f32(), self.now)
+    }
+    fn ticks(&mut self, count: usize) -> usize {
+        (0..count).filter(|_| self.tick()).count()
+    }
+    fn blob(&self, id: &BlobId) -> &SceneBlob {
+        self.stage
+            .frame()
+            .blobs
+            .iter()
+            .find(|b| &b.id == id)
+            .expect("visible Blob")
+    }
+    fn center(&self, anchor: Anchor) -> Point {
+        self.blob(&BlobId::Anchor(anchor)).contour.center
+    }
+    fn click(&mut self, p: Point) {
+        self.input(Input::Down(p));
+        self.input(Input::Up(p));
+    }
+    fn detached(&self) -> impl Iterator<Item = &SceneBlob> {
+        self.stage
+            .frame()
+            .blobs
+            .iter()
+            .filter(|b| matches!(b.id, BlobId::Anchor(Anchor::Detached(_))))
+    }
+    fn begin_drag(&mut self, anchor: Anchor, to: Point) {
+        let from = self.center(anchor);
+        self.input(Input::Down(from));
+        self.input(Input::Move(to));
+        assert!(self.stage.capturing());
+    }
+}
+
+fn near(a: f32, b: f32) {
+    assert!((a - b).abs() < 0.01, "{a} != {b}");
+}
+
+#[test]
+fn threshold_capture_loss_and_merge_emit_one_placement_per_release() {
+    let mut h = Host::new(false);
+    h.upsert(snapshot("a", 1));
+    h.ticks(180);
+    let primary = h.center(Anchor::Primary);
+    h.input(Input::Down(primary));
+    h.input(Input::Move(Point::new(primary.x + 2.99, primary.y + 2.)));
+    assert!(!h.stage.capturing());
+    h.input(Input::Up(Point::new(primary.x + 2.99, primary.y + 2.)));
+    assert_eq!(
+        h.stage.arbiter().decision().expanded,
+        Some(Owner::Activity(id("a")))
+    );
+    h.input(Input::OutsideDown);
+    h.ticks(180);
+    let origin = h.center(Anchor::Primary);
+    h.begin_drag(Anchor::Primary, Point::new(origin.x, origin.y + 4.));
+    assert!(h.stage.arbiter().decision().primary.is_none());
+    let desired = Point::new(250., 500.);
+    h.input(Input::Move(desired));
+    h.ticks(180);
+    let moving = h.blob(&BlobId::Anchor(Anchor::Detached(id("a"))));
+    near(moving.contour.center.x, desired.x);
+    near(moving.contour.center.y, desired.y);
+    near(moving.contour.blob.height, 34. * 1.04);
+    near(moving.shadows.key.offset_y, 8.);
+    h.input(Input::CaptureLost);
+    assert!(!h.stage.capturing());
+    assert_eq!(
+        h.stage.drain_events().collect::<Vec<_>>(),
+        [StageEvent::Placement(
+            id("a"),
+            Some(viewport().placement(desired))
+        )]
+    );
+    h.input(Input::Up(desired));
+    assert!(h.stage.drain_events().next().is_none());
+    h.ticks(180);
+    h.begin_drag(Anchor::Detached(id("a")), viewport().dock());
+    h.ticks(180);
+    h.input(Input::Up(viewport().dock()));
+    assert_eq!(
+        h.stage.drain_events().collect::<Vec<_>>(),
+        [StageEvent::Placement(id("a"), None)]
+    );
+    h.ticks(180);
+    assert_eq!(h.detached().count(), 0);
+    assert_eq!(
+        h.stage.arbiter().decision().primary,
+        Some(Owner::Activity(id("a")))
+    );
+    assert!(h.stage.arbiter().decision().expanded.is_none());
+}
+
+#[test]
+fn minimal_stays_round_until_separation_and_other_activity_keeps_its_dock_position() {
+    let mut h = Host::new(true);
+    h.upsert(snapshot("main", 2));
+    h.upsert(snapshot("second", 1));
+    h.ticks(180);
+    let primary = h.center(Anchor::Primary);
+    let origin = h.center(Anchor::Minimal);
+    h.begin_drag(Anchor::Minimal, Point::new(origin.x, origin.y + 4.));
+    h.ticks(60);
+    near(h.center(Anchor::Primary).x, primary.x);
+    near(
+        h.blob(&BlobId::Anchor(Anchor::Detached(id("second"))))
+            .contour
+            .blob
+            .width,
+        34.,
+    );
+    let target = Point::new(origin.x, origin.y + 180.);
+    h.input(Input::Move(target));
+    h.ticks(180);
+    near(h.center(Anchor::Primary).x, viewport().dock().x);
+    assert!(
+        h.blob(&BlobId::Anchor(Anchor::Detached(id("second"))))
+            .contour
+            .blob
+            .width
+            >= 168.
+    );
+    assert!(
+        h.stage
+            .frame()
+            .clusters
+            .iter()
+            .all(|c| c.couplings().is_empty())
+    );
+    h.input(Input::Up(target));
+    assert!(matches!(
+        h.stage.drain_events().next(),
+        Some(StageEvent::Placement(_, Some(_)))
+    ));
+}
+
+#[test]
+fn saved_placement_restores_after_end_fullscreen_and_work_area_change() {
+    let mut h = Host::new(true);
+    let saved = Placement::clamped(0.93, 0.92);
+    h.input(Input::Restore(id("parked"), saved));
+    h.upsert(snapshot("parked", 5));
+    h.upsert(snapshot("main", 4));
+    h.ticks(240);
+    near(
+        h.center(Anchor::Detached(id("parked"))).x,
+        viewport().restore(saved).x,
+    );
+    h.input(Input::Fullscreen(true));
+    assert_eq!(
+        h.stage.next_deadline(),
+        Some(h.now + Duration::from_millis(150))
+    );
+    h.ticks(10);
+    h.input(Input::Fullscreen(false));
+    assert_eq!(h.stage.next_deadline(), None);
+    assert!(!h.stage.arbiter().hidden());
+    h.input(Input::Fullscreen(true));
+    h.ticks(180);
+    assert!(h.stage.arbiter().hidden());
+    assert!(h.stage.frame().blobs.is_empty());
+    assert!(h.stage.frame().hit(viewport().restore(saved)).is_none());
+    assert!(h.stage.next_deadline().is_none());
+    h.input(Input::Hidden(false));
+    h.ticks(180);
+    let next = Viewport {
+        monitor: Rect::new(120., 0., 900., 570.),
+        work: Rect::new(120., 42., 900., 490.),
+    };
+    h.input(Input::Viewport(next));
+    h.ticks(180);
+    let restored = h
+        .blob(&BlobId::Anchor(Anchor::Detached(id("parked"))))
+        .contour
+        .rect();
+    assert!(restored.right() <= next.work.right() - 8.);
+    assert!(restored.bottom() <= next.work.bottom() - 8.);
+    h.click(restored.midpoint());
+    h.ticks(180);
+    let expanded = h
+        .blob(&BlobId::Expanded(Anchor::Detached(id("parked"))))
+        .contour
+        .rect();
+    near(expanded.bottom() + 6., restored.y);
+    assert!(expanded.right() <= next.work.right() - 8.);
+    h.input(Input::Command(HostCommand::End(id("parked"))));
+    h.ticks(180);
+    assert_eq!(h.detached().count(), 0);
+    h.upsert(snapshot("parked", 5));
+    h.ticks(240);
+    assert_eq!(h.detached().count(), 1);
+    assert!(h.stage.drain_events().next().is_none());
+}
+
+#[test]
+fn alert_and_expanded_anchor_cannot_be_dragged_and_clicking_a_banner_button_ends_it() {
+    let mut h = Host::new(false);
+    let mut p = PluginPolicy::default();
+    p.channels.insert(
+        "brief".into(),
+        ChannelPolicy::Alert {
+            level: InterruptionLevel::Peek,
+            enabled: true,
+            break_fullscreen: false,
+        },
+    );
+    h.input(Input::Configure("test".into(), p));
+    h.input(alert("peek", "brief"));
+    h.ticks(85);
+    let primary = h.center(Anchor::Primary);
+    let far = Point::new(primary.x, primary.y + 60.);
+    h.input(Input::Down(primary));
+    h.input(Input::Move(far));
+    assert!(!h.stage.capturing());
+    h.input(Input::Up(far));
+    h.input(Input::Command(HostCommand::Dismiss(id("peek"))));
+    let mut a = snapshot("main", 1);
+    a.views.expanded.center = Some(View::button(View::symbol("Next")).key("next"));
+    h.upsert(a.clone());
+    h.ticks(180);
+    let primary = h.center(Anchor::Primary);
+    h.click(primary);
+    h.ticks(180);
+    h.input(Input::Down(primary));
+    h.input(Input::Move(far));
+    assert!(!h.stage.capturing());
+    h.input(Input::Up(far));
+    h.input(Input::OutsideDown);
+    let banner = AlertSnapshot {
+        id: id("banner"),
+        channel: "alert".into(),
+        duration: Some(Duration::from_secs(8)),
+        ttl: DEFAULT_ALERT_TTL,
+        accent: None,
+        views: a.views,
+    };
+    h.input(Input::Command(HostCommand::Alert(Box::new(banner))));
+    h.ticks(180);
+    let mut button = None;
+    h.stage.draw_commands(|cmd| {
+        if cmd.interactive && matches!(cmd.paint, Paint::Button) {
+            button = Some(cmd.rect.midpoint());
+        }
+    });
+    let button = button.expect("Expanded Button has a hit region");
+    h.input(Input::Move(button));
+    h.ticks(100);
+    assert!(h.stage.next_deadline().is_none());
+    h.input(Input::Down(button));
+    h.ticks(90);
+    let mut pressed = false;
+    h.stage.draw_commands(|cmd| {
+        if matches!(cmd.paint, Paint::Button) && cmd.interactive {
+            near(cmd.button_feedback, 2.);
+            near(cmd.scale, 0.94);
+            pressed = true;
+        }
+    });
+    assert!(pressed);
+    h.input(Input::Up(button));
+    let events: Vec<_> = h.stage.drain_events().collect();
+    assert_eq!(
+        events,
+        [
+            StageEvent::Click {
+                owner: Owner::Alert(id("banner")),
+                node: NodeId::Stable(Identity::Key("next".into())),
+                path: ViewPath {
+                    slot: Slot::Center,
+                    children: [].into()
+                },
+            },
+            StageEvent::AlertEnded(id("banner"), AlertEndReason::User),
+        ]
+    );
+}
+
+#[test]
+fn fullscreen_exception_only_reveals_the_permitted_prominent_and_its_anchor() {
+    let mut h = Host::new(true);
+    h.upsert(snapshot("main", 2));
+    h.upsert(snapshot("minimal", 1));
+    h.input(Input::Restore(id("parked"), Placement::clamped(0.3, 0.4)));
+    h.upsert(snapshot("parked", 3));
+    h.ticks(240);
+    let mut p = PluginPolicy::default();
+    p.channels.insert(
+        "prominent".into(),
+        ChannelPolicy::Alert {
+            level: InterruptionLevel::Prominent,
+            enabled: true,
+            break_fullscreen: false,
+        },
+    );
+    p.overrides.insert(
+        "prominent".into(),
+        ChannelOverride {
+            break_fullscreen: Some(true),
+            ..ChannelOverride::default()
+        },
+    );
+    h.input(Input::Configure("test".into(), p));
+    h.input(Input::Hidden(true));
+    h.ticks(180);
+    h.input(alert("suppressed", "alert"));
+    h.input(alert("permitted", "prominent"));
+    h.ticks(180);
+    let ids: Vec<_> = h.stage.frame().blobs.iter().map(|b| b.id.clone()).collect();
+    assert_eq!(
+        ids,
+        [
+            BlobId::Anchor(Anchor::Primary),
+            BlobId::Expanded(Anchor::Primary)
+        ]
+    );
+    let expanded = h.blob(&BlobId::Expanded(Anchor::Primary));
+    near(expanded.contour.blob.width, 480.);
+    near(expanded.contour.blob.height, 260.);
+    assert_eq!(expanded.stroke_alpha, (0.60, 0.30));
+    h.input(Input::OutsideDown);
+    h.ticks(180);
+    assert!(h.stage.frame().blobs.is_empty());
+    assert_eq!(
+        h.stage.drain_events().collect::<Vec<_>>(),
+        [
+            StageEvent::AlertEnded(id("suppressed"), AlertEndReason::Suppressed),
+            StageEvent::AlertEnded(id("permitted"), AlertEndReason::User),
+        ]
+    );
+}
+
+#[test]
+fn on_demand_is_draggable_and_a_detached_blob_ignores_the_wheel() {
+    let mut h = Host::new(true);
+    let mut p = PluginPolicy::default();
+    p.channels.insert(
+        "manual".into(),
+        ChannelPolicy::Activity {
+            resident: Residency::OnDemand,
+        },
+    );
+    h.input(Input::Configure("test".into(), p));
+    let mut a = snapshot("manual", 1);
+    a.channel = "manual".into();
+    h.upsert(a);
+    h.ticks(180);
+    assert!(h.stage.arbiter().decision().primary.is_none());
+    let dock = h.center(Anchor::Primary);
+    h.click(dock);
+    h.ticks(180);
+    assert_eq!(
+        h.stage.arbiter().decision().primary,
+        Some(Owner::Activity(id("manual")))
+    );
+    let target = Point::new(dock.x, 400.);
+    h.begin_drag(Anchor::Primary, target);
+    h.ticks(180);
+    h.input(Input::Up(target));
+    h.ticks(180);
+    let mut b = snapshot("spare", 3);
+    b.channel = "manual".into();
+    h.upsert(b);
+    h.ticks(180);
+    h.input(Input::Wheel {
+        point: target,
+        delta: 120,
+    });
+    assert!(h.stage.arbiter().decision().primary.is_none());
+    h.input(Input::Wheel {
+        point: dock,
+        delta: 60,
+    });
+    h.input(Input::Wheel {
+        point: dock,
+        delta: 60,
+    });
+    assert_eq!(
+        h.stage.arbiter().decision().primary,
+        Some(Owner::Activity(id("spare")))
+    );
+}
+
+#[test]
+fn updates_while_holding_a_keyed_button_route_click_to_the_latest_view_path() {
+    let mut h = Host::new(true);
+    let mut a = snapshot("owner", 5);
+    let button = View::button(View::symbol("Next")).key("action");
+    let label = View::text("x", TextStyle::Label);
+    a.views.expanded.center = Some(View::zstack(
+        Align::Center,
+        vec![button.clone(), label.clone()],
+    ));
+    h.upsert(a.clone());
+    h.ticks(180);
+    h.click(h.center(Anchor::Primary));
+    h.ticks(180);
+    let mut point = None;
+    h.stage.draw_commands(|cmd| {
+        if matches!(cmd.paint, Paint::Button) {
+            point = Some(cmd.rect.midpoint());
+        }
+    });
+    let point = point.unwrap();
+    h.input(Input::Down(point));
+    a.views.expanded.center = Some(View::zstack(Align::Center, vec![label, button]));
+    h.upsert(a);
+    h.input(Input::Up(point));
+    let events: Vec<_> = h.stage.drain_events().collect();
+    assert_eq!(
+        events,
+        [StageEvent::Click {
+            owner: Owner::Activity(id("owner")),
+            node: NodeId::Stable(Identity::Key("action".into())),
+            path: ViewPath {
+                slot: Slot::Center,
+                children: [1].into()
+            },
+        }]
+    );
+}
+
+fn measure_frame(h: &mut Host, times: &mut Vec<Duration>, handle_input: impl FnOnce(&mut Host)) {
+    let start = Instant::now();
+    handle_input(h);
+    if h.tick() {
+        h.stage.draw_commands(|cmd| {
+            std::hint::black_box(cmd);
+        });
+        times.push(start.elapsed());
+    }
+}
+fn report(label: &str, times: &mut [Duration]) {
+    times.sort_unstable();
+    let p99 = times[(times.len() * 99).div_ceil(100) - 1];
+    let over = times.iter().filter(|&&d| d > FRAME).count();
+    println!(
+        "{label}: {} core frames at simulated 144 Hz, p99 {:.3} ms, {over} over {:.3} ms",
+        times.len(),
+        p99.as_secs_f64() * 1000.,
+        FRAME.as_secs_f64() * 1000.
+    );
+}
+
+#[test]
+fn sixteen_detached_blobs_and_fifty_open_close_cycles_return_to_zero_idle_frames() {
+    let mut h = Host::new(false);
+    for i in 0..16 {
+        let name = format!("activity-{i}");
+        let placement =
+            Placement::clamped(0.125 + (i % 4) as f32 * 0.25, 0.2 + (i / 4) as f32 * 0.23);
+        h.input(Input::Restore(id(&name), placement));
+        h.upsert(snapshot(&name, 1));
+    }
+    assert_eq!(h.detached().count(), 4);
+    for _ in 0..1440 {
+        h.tick();
+        assert!(h.detached().filter(|b| b.z.0 == 1).count() <= 4);
+        for c in &h.stage.frame().clusters {
+            assert!(c.blobs().len() <= 8);
+        }
+        if h.detached().count() == 16 && h.stage.is_settled() {
+            break;
+        }
+    }
+    assert_eq!(h.detached().count(), 16);
+    let before: Vec<_> = h
+        .detached()
+        .map(|b| (b.id.clone(), b.contour.center))
+        .collect();
+    let smaller = Viewport {
+        monitor: Rect::new(-150., 10., 1520., 1000.),
+        work: Rect::new(-150., 50., 1520., 940.),
+    };
+    let mut resize_times = Vec::new();
+    measure_frame(&mut h, &mut resize_times, |h| {
+        h.input(Input::Viewport(smaller))
+    });
+    for _ in 1..8 {
+        measure_frame(&mut h, &mut resize_times, |_| {});
+    }
+    for (id, old) in &before {
+        assert!(h.blob(id).contour.center.distance(*old) > 1.);
+    }
+    for _ in 0..240 {
+        measure_frame(&mut h, &mut resize_times, |_| {});
+    }
+    report("16 moving Detached Blobs", &mut resize_times);
+    let parked: Vec<_> = h.detached().map(|b| b.contour).collect();
+    for (i, a) in parked.iter().enumerate() {
+        for b in &parked[..i] {
+            assert!(contour_gap(*a, *b) >= 16. - 0.01);
+        }
+    }
+    let anchor = Anchor::Detached(id("activity-5"));
+    let point = h.center(anchor);
+    let mut click_times = Vec::new();
+    for _ in 0..50 {
+        measure_frame(&mut h, &mut click_times, |h| h.click(point));
+        assert_eq!(
+            h.stage.arbiter().decision().expanded,
+            Some(Owner::Activity(id("activity-5")))
+        );
+        for _ in 1..180 {
+            measure_frame(&mut h, &mut click_times, |_| {});
+        }
+        measure_frame(&mut h, &mut click_times, |h| h.input(Input::OutsideDown));
+        assert!(h.stage.arbiter().decision().expanded.is_none());
+        for _ in 1..180 {
+            measure_frame(&mut h, &mut click_times, |_| {});
+        }
+    }
+    report("50 open/close cycles", &mut click_times);
+    h.input(Input::Move(Point::new(-1000., -1000.)));
+    h.ticks(180);
+    assert!(h.stage.is_settled());
+    assert_eq!(h.stage.next_deadline(), None);
+    let idle = h.ticks(144 * 600);
+    assert_eq!(idle, 0);
+    println!("600 simulated idle seconds: {idle} additional core frames");
+}
+
+#[test]
+fn disabling_the_activity_channel_during_drag_releases_capture_and_does_not_park_it() {
+    let mut h = Host::new(false);
+    h.upsert(snapshot("held", 1));
+    h.ticks(180);
+    h.begin_drag(Anchor::Primary, Point::new(200., 500.));
+    h.ticks(180);
+    let mut p = PluginPolicy::default();
+    p.overrides.insert(
+        "default".into(),
+        ChannelOverride {
+            resident: Some(Residency::Off),
+            ..ChannelOverride::default()
+        },
+    );
+    h.input(Input::Configure("test".into(), p));
+    assert!(!h.stage.capturing());
+    h.input(Input::CaptureLost);
+    h.ticks(180);
+    assert!(h.stage.arbiter().decision().primary.is_none());
+    assert_eq!(h.detached().count(), 0);
+    assert!(h.stage.drain_events().next().is_none());
+}
+
+#[test]
+fn outside_click_resumes_the_queue_without_leaving_the_next_banner_hovered() {
+    let mut h = Host::new(true);
+    h.upsert(snapshot("resident", 1));
+    h.ticks(180);
+    h.input(alert("first", "alert"));
+    h.input(alert("queued", "alert"));
+    h.ticks(140);
+    let inside = h.blob(&BlobId::Expanded(Anchor::Primary)).contour.center;
+    h.input(Input::Move(inside));
+    h.ticks(600);
+    assert_eq!(
+        h.stage.arbiter().decision().expanded,
+        Some(Owner::Alert(id("first")))
+    );
+    h.input(Input::OutsideDown);
+    assert_eq!(
+        h.stage.arbiter().decision().expanded,
+        Some(Owner::Alert(id("queued")))
+    );
+    assert_eq!(
+        h.stage.arbiter().next_deadline(),
+        Some(h.now + Duration::from_secs(3))
+    );
+    h.ticks(500);
+    assert!(h.stage.arbiter().decision().expanded.is_none());
+    assert_eq!(
+        h.stage.drain_events().collect::<Vec<_>>(),
+        [
+            StageEvent::AlertEnded(id("first"), AlertEndReason::User),
+            StageEvent::AlertEnded(id("queued"), AlertEndReason::Timeout),
+        ]
+    );
+}
+
+#[test]
+fn an_unrelated_upsert_preserves_the_resting_positions_of_colliding_saved_placements() {
+    let mut h = Host::new(false);
+    let saved = Placement::clamped(0.5, 0.65);
+    for name in ["z", "a", "b"] {
+        h.input(Input::Restore(id(name), saved));
+        h.upsert(snapshot(name, 1));
+    }
+    h.ticks(360);
+    let before: Vec<_> = h
+        .detached()
+        .map(|b| (b.id.clone(), b.contour.center))
+        .collect();
+    assert_eq!(before.len(), 3);
+    h.upsert(snapshot("dock", 2));
+    h.ticks(240);
+    for (id, p) in before {
+        assert_eq!(
+            h.blob(&id).contour.center,
+            p,
+            "A parked Blob moved after an unrelated Activity arrived"
+        );
+    }
+}
+
+#[test]
+fn updating_an_already_hidden_detached_blob_keeps_the_host_asleep_until_reveal() {
+    let mut h = Host::new(false);
+    h.input(Input::Restore(id("parked"), Placement::clamped(0.25, 0.7)));
+    let mut parked = snapshot("parked", 4);
+    h.upsert(parked.clone());
+    h.ticks(240);
+    h.input(Input::Hidden(true));
+    h.ticks(240);
+    assert!(h.stage.frame().blobs.is_empty() && h.stage.is_settled());
+    parked.views.compact_leading = Some(View::text("new content", TextStyle::Label));
+    h.upsert(parked);
+    assert!(h.stage.is_settled());
+    assert_eq!(h.stage.next_deadline(), None);
+    assert_eq!(
+        h.ticks(180),
+        0,
+        "The fully Hidden Island requested empty frames"
+    );
+    assert!(h.stage.next_deadline().is_none());
+    h.input(Input::Hidden(false));
+    h.ticks(240);
+    let mut latest = false;
+    h.stage.draw_commands(|cmd| {
+        if let Paint::Text(run) = cmd.paint
+            && run.text.content.as_ref() == "new content"
+        {
+            latest = true;
+        }
+    });
+    assert!(latest);
+}

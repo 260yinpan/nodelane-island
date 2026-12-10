@@ -147,7 +147,7 @@ impl Limits {
     };
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Spring {
     pub value: f32,
     pub target: f32,
@@ -163,7 +163,6 @@ impl Spring {
         }
     }
 
-    #[allow(dead_code)]
     pub const fn with_velocity(value: f32, target: f32, velocity: f32) -> Self {
         Self {
             value,
@@ -172,21 +171,14 @@ impl Spring {
         }
     }
 
-    #[allow(dead_code)]
     pub const fn velocity(&self) -> f32 {
         self.velocity
     }
 
-    #[allow(dead_code)]
     pub fn snap(&mut self, value: f32) {
         self.value = value;
         self.target = value;
         self.velocity = 0.0;
-    }
-
-    #[allow(dead_code)]
-    pub fn add_velocity(&mut self, delta: f32, limits: Limits) {
-        self.velocity = (self.velocity + delta).clamp(-limits.max_speed, limits.max_speed);
     }
 
     pub fn is_settled(&self) -> bool {

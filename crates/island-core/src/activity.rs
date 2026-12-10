@@ -219,6 +219,20 @@ pub struct AlertSnapshot {
     pub views: ActivityViews,
 }
 
+impl AlertSnapshot {
+    /// Unspecified Alert timing uses its effective Channel level and the original 10 s queue TTL.
+    pub fn new(id: AlertId, views: ActivityViews) -> Self {
+        Self {
+            id,
+            channel: DEFAULT_ALERT_CHANNEL.into(),
+            duration: None,
+            ttl: DEFAULT_ALERT_TTL,
+            accent: None,
+            views,
+        }
+    }
+}
+
 /// Why an Alert ended. Reported back to the plugin through `on_end` (`dismiss()` and unload do
 /// not trigger `on_end`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
