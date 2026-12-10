@@ -1,4 +1,4 @@
-use crate::{Error, Pixels, Scene, Smoke, Stats, hook};
+use crate::{Error, Pixels, Scene, Smoke, Stats};
 use island_core::{Island, Presentation};
 use std::{path::Path, time::Duration};
 use windows::{
@@ -31,15 +31,10 @@ pub(crate) struct Probe {
     options: Smoke,
     stage: Stage,
     frames: Vec<(&'static str, Pixels)>,
-    first_frame: u64,
+    previous: Stats,
 }
 
-// The low 32 bits retain the hook's signed screen coordinate on the supported x64 target.
-const PROBE_TAG: usize = 1 << 40;
-
-pub(crate) fn from_probe(msg: &MSG) -> bool {
-    msg.wParam.0 >> 32 == PROBE_TAG >> 32
-}
+pub(crate) const OUTSIDE_DOWN: u32 = WM_APP + 6;
 
 impl Probe {
     pub fn new(options: Smoke) -> Self {
@@ -47,7 +42,7 @@ impl Probe {
             options,
             stage: Stage::Compact,
             frames: Vec::new(),
-            first_frame: 0,
+            previous: Stats::default(),
         }
     }
 
@@ -103,7 +98,6 @@ impl Probe {
         };
         let (name, next) = match self.stage {
             Stage::Compact => {
-                self.first_frame = frame;
                 post(WM_MOUSEMOVE, 0, client)?;
                 ("Compact", Stage::Hover)
             }
@@ -116,13 +110,14 @@ impl Probe {
                 ("Compact-Hover", Stage::Expanded)
             }
             Stage::Expanded => {
-                if island.presentation() != Presentation::Expanded || frame <= self.first_frame + 2
+                if island.presentation() != Presentation::Expanded
+                    || frame <= self.previous.frame + 2
                 {
                     return Err(Error::Check("expansion did not render intermediate frames"));
                 }
                 post(
-                    hook::DOWN,
-                    PROBE_TAG | bounds.right as u32 as usize,
+                    OUTSIDE_DOWN,
+                    bounds.right as usize,
                     LPARAM(bounds.bottom as isize),
                 )?;
                 ("Expanded-M", Stage::Collapsed)
@@ -144,15 +139,36 @@ impl Probe {
                 return Err(Error::Check("unexpected capture while idle"));
             }
         };
+        let active = (stats.active_time - self.previous.active_time).as_secs_f64();
+        let active_fps = if active > 0.0 {
+            (stats.ticks - self.previous.ticks) as f64 / active
+        } else {
+            0.0
+        };
         println!(
-            "{name}: frame={frame} size={:.2}x{:.2} DIP dpi={:.0} interval_ms={:.2} missed_periods={} dxgi_confirmed_misses={:?}",
+            "{name}: frame={frame} size={:.2}x{:.2} DIP dpi={:.0} interval_ms={:.2} active_fps={active_fps:.2} missed_periods={} dxgi_confirmed_misses={:?} dxgi_skipped={:?}",
             b.width,
             b.height,
             scene.dpi_scale * 96.0,
             stats.interval_ms,
             stats.dropped,
-            stats.displayed_misses
+            stats.displayed.map(|s| s.misses),
+            stats.displayed.map(|s| s.skipped),
         );
+        if let Some(s) = stats.displayed {
+            let previous = self.previous.displayed.unwrap_or_default();
+            if let (Some(p), Some(r), Some(misses), Some(skipped)) = (
+                s.presents.checked_sub(previous.presents),
+                s.refreshes.checked_sub(previous.refreshes),
+                s.misses.checked_sub(previous.misses),
+                s.skipped.checked_sub(previous.skipped),
+            ) {
+                println!(
+                    "DXGI {name}: sampled_delta_p={p} sampled_delta_r={r} misses={misses} skipped={skipped}"
+                );
+            }
+        }
+        self.previous = *stats;
         if self.options.directory.is_some() && !matches!(next, Stage::Idle { .. }) {
             self.frames.push((name, pixels));
         }

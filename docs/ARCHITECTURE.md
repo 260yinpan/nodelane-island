@@ -76,7 +76,7 @@ flowchart LR
 ## 帧循环
 
 - 平时 UI 线程阻塞在 `MsgWaitForMultipleObjectsEx` 上：等 Win32 消息或插件快照的事件句柄。**没有动画就没有帧。**
-- 有活动弹簧时进入动画循环：以 `DCompositionWaitForCompositorClock`（Win11 22000+ 原生合成器时钟）节拍等待，推进闭式解析弹簧 → 布局插值 → 绘制 → `Present` + `Commit`。所有弹簧静止（位移与速度低于阈值）后立即退出循环。
+- 有活动弹簧时以 `DCompositionWaitForCompositorClock` 等待合成器节拍，醒来先排空输入消息，再推进闭式解析弹簧、插值布局、绘制并调用 `Present(1, 0)`。所有弹簧静止后退出动画循环。
 - 动画全部由宿主的弹簧完成，而不是 DirectComposition 的关键帧动画：弹簧可被随时打断并从当前速度续接（见 [ADR-0004](adr/0004-host-owns-all-animation.md)）。当系统开启“降低动态效果”（`SPI_GETCLIENTAREAANIMATION == false`）时，复用同一套弹簧管线，切换为快响应临界阻尼预设（`0.12 s / 1.00`、`k_meta = 0`、无缩放与模糊），不引入第二套动画机制。
 
 ## 渲染管线
@@ -85,9 +85,9 @@ D3D11 设备以 `D3D11_CREATE_DEVICE_BGRA_SUPPORT` 创建，使用 `DXGI_FORMAT_
 
 1. **离屏内容（Direct2D + DirectWrite）**：将各 **Slot** 的 View 绘制到离屏预乘纹理；内容过渡（`numeric` 数字滚动、`blur` 模糊替换、`fade` 淡入缩放）用 D2D effect 完成。
 2. **SDF 外形与合成（D3D11 像素着色器单次 pass）**：一个全屏三角形，同时解析评估 1–2 个 **Blob**（主 Blob 与可选 Minimal Blob，支持 `L2` 胶囊/圆、`L_n` 连续曲率超椭圆与 `smooth-min` 液态融合）、双层环境阴影、物理 `1px` 内切微亮描边，并将离屏内容纹理乘以实时 SDF 覆盖率遮罩输出到 swapchain 后备缓冲。这样避免用 D2D 几何近似超椭圆/metaball 造成的亚像素漏边。
-3. **提交**：swapchain 挂在 DirectComposition visual 上，窗口带 `WS_EX_NOREDIRECTIONBITMAP`，得到逐像素透明且无 `UpdateLayeredWindow` 开销。
+3. **提交**：窗口带 `WS_EX_NOREDIRECTIONBITMAP`，三缓冲 swapchain 挂在 DirectComposition visual 上。设置根 visual 后提交一次 `Commit`。全屏三角形每帧覆盖整个后备缓冲，使用 `FLIP_DISCARD`，驱动明确拒绝此描述时回退到三缓冲 `FLIP_SEQUENTIAL`。Phase 0 在第一次绘制帧统计时创建离屏内容纹理及 DirectWrite 资源。
 
-GPU 设备丢失（`DXGI_ERROR_DEVICE_REMOVED/RESET`）时整条管线重建，布局/弹簧状态来自 core，位图从 CPU 侧 `Arc<DecodedImage>` 重新上传，渲染层无独占状态。
+GPU 设备丢失（`DXGI_ERROR_DEVICE_REMOVED/RESET/HUNG`）时整条管线重建，布局/弹簧状态来自 core，位图从 CPU 侧 `Arc<DecodedImage>` 重新上传，渲染层无独占状态。
 
 ## 窗口与输入
 
@@ -95,9 +95,9 @@ GPU 设备丢失（`DXGI_ERROR_DEVICE_REMOVED/RESET`）时整条管线重建，�
 - **命中测试是第一号技术风险**：DirectComposition 窗口的透明像素默认仍拦截鼠标；同时 Win32 中 `WS_EX_TRANSPARENT` **只有配合 `WS_EX_LAYERED` 才能跨进程点击穿透**，且穿透后窗口收不到 `WM_MOUSEMOVE`（因此“按光标位置切换穿透样式”要么轮询要么常驻全局钩子，直接淘汰）。Phase 0 的 spike 在以下两个可行方案中实测并选定一个，结论写成 ADR-0006：
   - **方案 A（首选验证）：渲染窗口与输入窗口分离**。渲染窗口固定为“最大 Expanded + 48 DIP 阴影出血区”，带 `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT`，整窗永久穿透、阴影永不被裁切；另建一个不可见的 `WS_POPUP` 输入窗口（`WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP`），矩形随活跃 Blob 并集包围盒更新并转发鼠标消息，core 内再按精确 SDF（`d ≤ 0`）判定悬停/按下/点击语义。
   - **方案 B：单窗口 `SetWindowRgn`**。按活跃 Blob 包围盒更新窗口区域（spike 需实测 Win11 下 `SetWindowRgn` 是否裁切 DComp 48 DIP 阴影出血区，以及形变期更新频率的 DWM 同步开销）。
-- Phase 0 实测采用方案 A。输入窗额外按当前 SDF 的像素扫描线设置窗口区域，使包围盒四角也能跨进程穿透。对照数据与复测命令见 [ADR-0006](adr/0006-split-render-and-input-windows.md)。
+- Phase 0 采用方案 A。独立输入窗静止时按 SDF 像素扫描线设置精确区域。展开中分段调整内接矩形包围盒，轮廓越过指针时同步，弹簧静止后安装最终轮廓。对照数据与复测命令见 [ADR-0006](adr/0006-split-render-and-input-windows.md)。
 - `Hidden` 态：收起弹簧静止后直接 `ShowWindow(SW_HIDE)`，唤醒前 `ShowWindow(SW_SHOWNA)`。
-- “点击外部立即收起”：仅在 Expanded 期间安装 `WH_MOUSE_LL`，运行在只做消息投递的专用线程上，收起后立即卸载。
+- “点击外部立即收起”：仅在 Expanded 期间安装 `WH_MOUSE_LL`。专用线程以原子单槽合并移动消息，按键按下逐个投递，收起后立即卸载。
 - 键盘导航、自绘右键弹窗与高对比度系统色映射统一归入 Phase 4：平时窗口永不激活（`MA_NOACTIVATE`），绝不抢前台焦点。
 - Per-Monitor-V2 DPI；处理 `WM_DPICHANGED`、`WM_DISPLAYCHANGE`、显示器热插拔、`TaskbarCreated`（Explorer 重启）、睡眠唤醒。
 - **事件驱动全屏检测**（零轮询）：通过 `SetWinEventHook`（`EVENT_SYSTEM_FOREGROUND`、`EVENT_OBJECT_LOCATIONCHANGE`）与 AppBar 通知 `ABN_FULLSCREENAPP` 触发检查，事件到达时判定前台窗口是否完全覆盖目标显示器并核对 `SHQueryUserNotificationState`。

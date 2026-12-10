@@ -156,24 +156,26 @@ impl Content {
     pub(super) fn draw(&self, scene: &Scene, stats: &Stats) -> Result<()> {
         let mut ascii = Cursor::new([0u8; 192]);
         let expanded = scene.morph >= 0.5;
-        let (label, misses) = match stats.displayed_misses {
-            Some(n) => ("miss >=", n),
-            None => ("est. miss ", stats.dropped),
-        };
         if expanded {
             write!(
                 ascii,
-                "{:.2} ms    {:.0} fps\nframe {}    {label}{misses}",
+                "{:.2} ms    {:.0} fps\nframe {}    ",
                 stats.interval_ms, stats.fps, stats.frame
             )
         } else {
             write!(
                 ascii,
-                "#{}  {:.2}ms  {:.0}fps  {label}{misses}",
+                "#{} {:.2}ms {:.0}fps  ",
                 stats.frame, stats.interval_ms, stats.fps
             )
         }
-        .expect("two f32 metrics and two u64 counters fit in 192 ASCII bytes");
+        .expect("frame and two f32 metrics fit in 192 ASCII bytes");
+        match stats.displayed {
+            Some(c) if expanded => write!(ascii, "miss >={}    skip >={}", c.misses, c.skipped),
+            Some(c) => write!(ascii, "m>={} s>={}", c.misses, c.skipped),
+            None => write!(ascii, "est. miss {}", stats.dropped),
+        }
+        .expect("the two u64 display counters fit in the remaining caption buffer");
         let len = ascii.position() as usize;
         let mut glyphs = [None; 192];
         for (slot, &byte) in glyphs[..len].iter_mut().zip(ascii.get_ref()) {

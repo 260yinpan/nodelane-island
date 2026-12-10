@@ -2,7 +2,9 @@
 
 Phase 0 采用方案 A。渲染窗口常驻主显示器工作区顶边，保留左右和底部各 48 DIP 的阴影画布。它使用 `WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT`。两个窗口均为置顶、不激活的工具窗口，响应 `MA_NOACTIVATE`。
 
-输入窗口随当前 Blob 的包围盒移动。在这个窗口上以 `ExtCreateRegion` / `SetWindowRgn` 安装当前轮廓覆盖的像素行，区域相同时复用已安装的区域。矩形输入窗口的端帽外角也会拦截下方进程的点击，仅在应用内忽略这个点击无法补发给原目标。扫描线按物理像素中心取样；core 按同一 `L_n` 场的 `d ≤ 0` 判定悬停、按下和松开。Expanded 期间独立消息线程的 `WH_MOUSE_LL` 仅投递指针消息，收起时立即卸载。
+矩形输入窗会截获端帽外角的点击。方案 A 用 `ExtCreateRegion` 和 `SetWindowRgn` 安装 SDF 内部的像素行，按物理像素中心取样。core 用同一 `L_n` 场的 `d ≤ 0` 判定悬停、按下和松开。
+
+展开开始时清除 Compact 的 HRGN。运动期间输入窗使用内接矩形，展开进度跨过四分点后只调整矩形包围盒。运动边缘越过指针也会同步包围盒。指针进入端帽时，用指针所在扫描行到轮廓中线的内接矩形接住它，外角继续穿透。展开静止后安装精确 HRGN，收起开始即将外圈交还桌面。隐藏的烟测输入窗只在静止截帧时同步精确轮廓。Expanded 期间，专用线程通过 `WH_MOUSE_LL` 合并移动消息，按下事件逐个投递并携带钩子代次，收起时卸载。
 
 ## Windows 11 实测
 
@@ -15,15 +17,33 @@ Build 26200，主屏 2560 × 1600，150% DPI，165 Hz，Release。独立进程�
 | 下缘阴影处点击 | 底板进程 | 底板进程 |
 | 中心 / 下缘外 3 DIP 桌面灰度（纯白为 255） | 0 / 217 | 0 / 255 |
 | 确认松键目标，点击后前台 HWND 保持 | 3/3，是 | 3/3，是 |
-| 区域更新 p50 / p95，µs | 835.9 / 1684.2 | 653.4 / 1734.4 |
-| Present 后 DwmFlush p50 / p95，ms | 5.13 / 19.13 | 5.17 / 18.97 |
+| 60 个形变采样中调用 SetWindowRgn 的次数 | 2 | 60 |
+| 每次区域检查或更新 p50 / p95，µs | 0.5 / 426.9 | 664.5 / 1372.0 |
+| Present 后 DwmFlush p50 / p95，ms | 5.88 / 22.20 | 5.32 / 20.11 |
 
-每个候选方案测量 60 个形变采样，包括展开与中途收起。更新耗时包含构造并设置区域，A 还包含移动输入窗。DwmFlush 等待整个桌面的合成，仅在探针中用作测量围栏。B 的区域更新中位耗时较短，裁掉了出血区，矩形角落也拦截了点击。A 的独立渲染窗保留可见阴影，两处外形外的点击均到达底板。
+每个候选方案测量 60 个形变采样，包括展开与中途收起。A 在展开开始时清除区域，在中途收起时安装 Compact 区域。其余 58 次检查只在必要时调整矩形包围盒，百分位包含这些检查。旧版 A 每帧处理区域，p50 / p95 为 835.9 / 1684.2 µs。DwmFlush 仅用作探针的桌面合成围栏。B 裁掉了出血区，矩形角落也拦截了点击。A 保留可见阴影，两处外形外的点击均到达底板。
 
 从当前工作区复测时运行 `cargo run --release -p island -- --hit-test-spike`。需要可交互的输入桌面，约两秒的探针期间保持鼠标静止。普通启动使用 `cargo run --release -p island -- --stats`。
 
-覆盖层的 `miss >=` 统计运动中两次连续 Present ID 之间多出的显示刷新周期。跳号采样无法判定中间各帧的显示时刻，因此累计值是下界。尚无有效 DXGI 采样时，`est. miss` 显示相对目标刷新周期的帧间隔估算。`--self-test` 同时输出 DXGI 的 Present ID、vblank 计数和这两项指标。[DXGI 翻转模型帧统计](https://learn.microsoft.com/windows/win32/direct3ddxgi/dxgi-flip-model)
+## 165 Hz 呈现与内存
 
-在上述 165 Hz 主屏上，Release 一轮从悬停到展开再收起，应用线程的 `missed_periods` 始终为 0。DXGI 逐帧采样在三个阶段结束时累计确认了 9、26、38 个额外刷新周期。主屏在原生分辨率下提供 60 Hz 和 165 Hz；本次会话启动 PresentMon 的 ETW 跟踪返回 `access denied`。路线图中的 144 Hz 全程无丢帧验收仍待完成。
+Intel UHD 在 714 × 300 预乘 BGRA 窗口上接受三缓冲 `FLIP_DISCARD`，回读 `SwapEffect=4 BufferCount=3 AlphaMode=1`。产品使用 `Present(1, 0)`，只在设置根 visual 后提交一次 DComp 事务。该 API 文档要求 `FLIP_SEQUENTIAL`，驱动明确拒绝 DISCARD 描述时保留三缓冲并使用 SEQUENTIAL。[Microsoft 的交换链创建约束](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgifactory2-createswapchainforcomposition)
 
-PNG 与空闲测试使用 `cargo run --release -p island -- --dump-frames target/phase0-screenshots --idle-seconds 600`。命令在正常消息循环中完成悬停、展开和收起，从后备缓冲回读三个静止呈现，并核对空闲期前后的累计帧号。进程 CPU 按一个逻辑核的满载百分比计算。
+在一次连续动画内，令 ΔP、ΔR 分别为相邻有效样本的 `PresentCount`、`PresentRefreshCount` 增量。覆盖层的 `miss >=` 累加 max(ΔR−ΔP, 0)，`skip >=` 累加 max(ΔP−ΔR, 0)。跨多个提交的样本可能掩盖中间互相抵消的重复与跳跃，两者均为下界。每段从新提交的显示样本开始，空闲、DISJOINT 与设备重建会断开基线。覆盖层无有效样本时以 `est. miss` 标出 CPU 提交间隔估算。[DXGI 帧统计字段](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/ns-dxgi-dxgi_frame_statistics)
+
+| Release 动画阶段 | 活跃期提交 fps | 采样 ΔP / ΔR | 阶段 miss / skip |
+|---|---:|---:|---:|
+| 默认，展开 | 162.31 | 111 / 113 | 23 / 21 |
+| 默认，收起 | 163.30 | 87 / 88 | 14 / 13 |
+| 全程开启 `--stats`，展开 | 163.64 | 113 / 116 | 23 / 20 |
+| 全程开启 `--stats`，收起 | 161.55 | 87 / 88 | 12 / 11 |
+
+默认轮与统计轮的 CPU `missed_periods` 分别累计 4 和 3。默认轮的 Expanded-M 截图为第 177 帧，包含悬停阶段后累计为 `miss >=33`、`skip >=28`。旧版双缓冲 `Present(0)` 在展开阶段也曾得到相同的起止 ΔP 和 ΔR，内部仍记录到额外刷新。
+
+两种模式另各复测三轮。默认展开为 156.96–162.29 fps，每轮 miss 16–25、skip 14–18。开启覆盖层后展开为 158.15–163.64 fps，每轮 miss 20–21、skip 15–18。三缓冲没有出现稳定的半帧率，重复与跳帧在所有复测中都存在。
+
+独立交换链探针以 `SyncRefreshCount/SyncQPCTime` 测得 165.02 Hz。两轮中 44 个 ΔP=1、ΔR≥2 的样本均可追溯到至少提前一个刷新周期就返回的 Present。另六轮共提交 1,260 帧，其中 169 个同类样本的 D3D11 EVENT 均在对应 DXGI 刷新时刻至少 12.069 ms 前观察到 Draw 完成。每帧提前 Flush、等待缓冲区信用、调整合成器节拍相位均未稳定消除跳跃。Media 查询报告 COMPOSED 模式，复用了相同计数。本机 DWM 的 `cRefresh` 在相隔微秒的查询间就会递增，不适合用作刷新门控。DWM 的实际锁存时刻与面板扫描仍缺独立测量。主屏原生分辨率提供 60 和 165 Hz。PresentMon 2.6.1 启动 ETW 返回 `access denied`。**144 Hz 全程无丢帧的退出条件仍开放。**
+
+首次绘制统计内容时才分配 D2D 离屏纹理及 DirectWrite 资源。关闭统计，10 次预热后再做 50 次可打断展开与收起，进程 PrivateUsage 前后均为 49,008,640 字节，两个端点均为 276 个句柄。旧版第 60 轮为 57,495,552 字节。私有提交内存仍高于架构目标 40 MB。
+
+PNG 与空闲测试可用 `cargo run --release -p island -- --dump-frames target/phase0-screenshots --idle-seconds 600` 复现。命令在正常消息循环中完成悬停、展开和收起，从后备缓冲回读三个静止呈现，并核对空闲期前后的累计帧号。本轮另行运行 600 秒空闲探针，实测 600,003 ms 内帧号保持 263，增量 0，进程 CPU 为单核的 0.0000%。

@@ -7,7 +7,7 @@ use content::Content;
 use std::slice;
 use windows::{
     Win32::{
-        Foundation::{E_POINTER, HWND},
+        Foundation::{E_INVALIDARG, E_POINTER, HWND},
         Graphics::{
             Direct3D::{
                 D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0,
@@ -55,7 +55,7 @@ pub(crate) struct Renderer {
     pixel: ID3D11PixelShader,
     constants: ID3D11Buffer,
     viewport: D3D11_VIEWPORT,
-    content: Content,
+    content: Option<Box<Content>>,
 }
 
 impl Renderer {
@@ -97,13 +97,31 @@ impl Renderer {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
+                BufferCount: 3,
                 Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
                 ..Default::default()
             };
-            let chain = factory.CreateSwapChainForComposition(&device, &desc, None)?;
+            let chain = match factory.CreateSwapChainForComposition(&device, &desc, None) {
+                Err(e)
+                    if matches!(
+                        e.code(),
+                        DXGI_ERROR_INVALID_CALL | DXGI_ERROR_UNSUPPORTED | E_INVALIDARG
+                    ) =>
+                {
+                    tracing::warn!(hresult = ?e.code(), "FLIP_DISCARD rejected; trying FLIP_SEQUENTIAL");
+                    factory.CreateSwapChainForComposition(
+                        &device,
+                        &DXGI_SWAP_CHAIN_DESC1 {
+                            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                            ..desc
+                        },
+                        None,
+                    )?
+                }
+                result => result?,
+            };
             let back: ID3D11Texture2D = chain.GetBuffer(0)?;
             let output = created(|out| device.CreateRenderTargetView(&back, None, Some(out)))?;
             let vertex = created(|out| {
@@ -131,7 +149,6 @@ impl Renderer {
                     Some(out),
                 )
             })?;
-            let content = Content::new(&device, &dxgi, &desc)?;
             let viewport = D3D11_VIEWPORT {
                 Width: width as f32,
                 Height: height as f32,
@@ -143,6 +160,7 @@ impl Renderer {
             let visual = composition.CreateVisual()?;
             visual.SetContent(&chain)?;
             target.SetRoot(&visual)?;
+            composition.Commit()?;
             Ok(Self {
                 _target: target,
                 composition,
@@ -155,20 +173,35 @@ impl Renderer {
                 pixel,
                 constants,
                 viewport,
-                content,
+                content: None,
             })
         }
     }
 
     pub(crate) fn draw(
-        &self,
+        &mut self,
         scene: &Scene,
         stats: Option<&Stats>,
         capture: bool,
     ) -> Result<Option<Pixels>> {
-        if let Some(stats) = stats {
-            self.content.draw(scene, stats)?;
-        }
+        let view = if let Some(stats) = stats {
+            let content = match &mut self.content {
+                Some(content) => content,
+                slot @ None => {
+                    // SAFETY: The live swap chain describes the format and dimensions for its overlay.
+                    let desc = unsafe { self.chain.GetDesc1()? };
+                    slot.insert(Box::new(Content::new(
+                        &self.device,
+                        &self.device.cast()?,
+                        &desc,
+                    )?))
+                }
+            };
+            content.draw(scene, stats)?;
+            Some(content.view.clone())
+        } else {
+            None
+        };
         let half = [scene.width * 0.5, scene.height * 0.5];
         let constants = Constants {
             center: [scene.center_x, scene.top + half[1]],
@@ -178,7 +211,7 @@ impl Renderer {
             hover: scene.hover.clamp(0.0, 1.0),
             morph: scene.morph.clamp(0.0, 1.0),
             dpi_scale: scene.dpi_scale,
-            has_content: u32::from(stats.is_some()),
+            has_content: u32::from(view.is_some()),
             padding: [0.0; 2],
         };
         // SAFETY: This immediate context is confined to the UI thread. The constant
@@ -199,21 +232,21 @@ impl Renderer {
             self.context
                 .PSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
             self.context
-                .PSSetShaderResources(0, Some(&[Some(self.content.view.clone())]));
-            self.context
                 .RSSetViewports(Some(slice::from_ref(&self.viewport)));
             self.context
                 .OMSetRenderTargets(Some(&[Some(self.output.clone())]), None);
+            if view.is_some() {
+                self.context
+                    .PSSetShaderResources(0, Some(slice::from_ref(&view)));
+            }
             self.context.Draw(3, 0);
-            self.context.PSSetShaderResources(0, Some(&[None]));
+            if view.is_some() {
+                self.context.PSSetShaderResources(0, Some(&[None]));
+            }
         }
         let staging = capture.then(|| self.stage_back_buffer()).transpose()?;
-        // SAFETY: Any readback copy is queued before this flip. The target retains the visual tree.
-        unsafe {
-            // DComposition supplies the pacing signal for each submitted frame.
-            self.chain.Present(0, DXGI_PRESENT(0)).ok()?;
-            self.composition.Commit()?;
-        }
+        // SAFETY: The committed visual retains the swap chain. Any readback copy precedes this flip.
+        unsafe { self.chain.Present(1, DXGI_PRESENT(0)).ok()? };
         staging.map(|texture| self.pixels(&texture)).transpose()
     }
 

@@ -41,7 +41,7 @@ fn visible_chain_reports_advancing_present_and_refresh_counts() -> Result<()> {
     )?;
     // SAFETY: This HWND has WS_EX_LAYERED and is still owned by this thread.
     unsafe { SetLayeredWindowAttributes(window.0, COLORREF(0), 255, LWA_ALPHA)? };
-    let renderer = Renderer::new(window.0, 320, 92)?;
+    let mut renderer = Renderer::new(window.0, 320, 92)?;
     let mut scene = Scene {
         center_x: 160.0,
         top: 8.0,
@@ -102,7 +102,16 @@ fn flip_chain_readback_preserves_physical_hairline_and_masks_content() -> Result
     // An odd width exercises RowPitch padding on readback.
     let (width, height) = (953, 400);
     let window = window(width, height, WINDOW_EX_STYLE(0))?;
-    let renderer = Renderer::new(window.0, width as u32, height as u32)?;
+    let mut renderer = Renderer::new(window.0, width as u32, height as u32)?;
+    // SAFETY: The test owns this live composition swap chain.
+    let desc = unsafe { renderer.chain.GetDesc1()? };
+    assert_eq!(desc.BufferCount, 3);
+    assert!(matches!(
+        desc.SwapEffect,
+        DXGI_SWAP_EFFECT_FLIP_DISCARD | DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL
+    ));
+    assert!(renderer.content.is_none());
+    let mut first_view = None;
     for scale in [1.0, 1.5, 2.0] {
         let scene = Scene {
             center_x: 476.0,
@@ -116,6 +125,10 @@ fn flip_chain_readback_preserves_physical_hairline_and_masks_content() -> Result
             dpi_scale: scale,
         };
         let frame = renderer.draw(&scene, None, true)?.unwrap();
+        assert_eq!(
+            renderer.content.as_ref().map(|c| &c.view),
+            first_view.as_ref()
+        );
         assert_eq!((frame.width, frame.height), (width as u32, height as u32));
         assert_eq!(frame.bgra.len(), (width * height * 4) as usize);
         let x = scene.center_x as u32;
@@ -132,9 +145,16 @@ fn flip_chain_readback_preserves_physical_hairline_and_masks_content() -> Result
             interval_ms: 6.94,
             fps: 144.0,
             dropped: 1,
-            displayed_misses: Some(0),
+            displayed: Some(Default::default()),
+            ..Default::default()
         };
         let overlay = renderer.draw(&scene, Some(&stats), true)?.unwrap();
+        let view = &renderer.content.as_ref().unwrap().view;
+        assert_eq!(view, first_view.get_or_insert_with(|| view.clone()));
+        let mut bound = [None];
+        // SAFETY: The output slot receives the shader view currently bound to t0.
+        unsafe { renderer.context.PSGetShaderResources(0, Some(&mut bound)) };
+        assert!(bound[0].is_none());
         assert!(overlay.bgra.chunks_exact(4).any(|p| p[0] > 128));
         for (plain, ink) in frame.bgra.chunks_exact(4).zip(overlay.bgra.chunks_exact(4)) {
             assert_eq!(plain[3], ink[3]);
@@ -170,7 +190,7 @@ fn flip_chain_readback_preserves_physical_hairline_and_masks_content() -> Result
 #[ignore = "requires a Windows desktop with hardware D3D11 and DirectComposition"]
 fn expanded_shadow_follows_gaussian_falloff_through_both_offsets() -> Result<()> {
     let window = window(714, 300, WINDOW_EX_STYLE(0))?;
-    let renderer = Renderer::new(window.0, 714, 300)?;
+    let mut renderer = Renderer::new(window.0, 714, 300)?;
     let scene = Scene {
         center_x: 357.0,
         top: 12.0,
@@ -202,8 +222,15 @@ fn expanded_shadow_follows_gaussian_falloff_through_both_offsets() -> Result<()>
     for y in 294..300 {
         assert_eq!(pixel(&frame, 357, y), [0; 4]);
     }
+    let stats = Stats::default();
+    let overlay = renderer.draw(&scene, Some(&stats), true)?.unwrap();
     drop(renderer);
-    let rebuilt = Renderer::new(window.0, 714, 300)?;
+    let mut rebuilt = Renderer::new(window.0, 714, 300)?;
     assert_eq!(rebuilt.draw(&scene, None, true)?.unwrap().bgra, frame.bgra);
+    assert!(rebuilt.content.is_none());
+    assert_eq!(
+        rebuilt.draw(&scene, Some(&stats), true)?.unwrap().bgra,
+        overlay.bgra
+    );
     Ok(())
 }

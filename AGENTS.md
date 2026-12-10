@@ -53,7 +53,7 @@ Cargo 1.95 在所选依赖图完全没有 `windows` 时，反向查询的标准�
 
 首次检出后运行 `git submodule update --init -- third_party/luajit`（或以 `git clone --recurse-submodules` 克隆）。安装 Visual Studio 的 x64 C++ 工具和 Windows SDK 后，可直接在普通 PowerShell 运行 `cargo test --workspace`。
 
-`crates/island-script/build.rs` 通过 `vswhere` 定位 `vcvars64.bat`，在当前 `OUT_DIR` 中用上游 `msvcbuild.bat` 的默认动态配置（`/MD`）构建固定的 LuaJIT v2.1。`mlua-sys` 只声明链接名，最终链接时由 `island-script` 提供 `lua51.lib` 的搜索路径。`lua51.dll` 复制到同一 profile 的可执行文件目录和 `deps` 测试目录，无需设置 `PATH`。
+`crates/island-script/build.rs` 通过 `vswhere` 定位 `vcvars64.bat`，在当前 `OUT_DIR` 中用上游 `msvcbuild.bat` 的默认动态配置（`/MD`）构建固定的 LuaJIT v2.1。同一 profile 下的 Clippy 和测试按子模块版本、构建脚本和编译链接选项共用一对 `lua51.dll` 和 `lua51.lib`。`mlua-sys` 声明链接名，`island-script` 提供导入库搜索路径。构建脚本将 DLL 部署到可执行文件目录和 `deps` 测试目录，字节相同时跳过写入，无需设置 `PATH`。原地更换 MSVC 或 Windows SDK 后，清除该 profile 的 `build/island-luajit` 缓存以重新编译。
 
 ## 工作方式
 

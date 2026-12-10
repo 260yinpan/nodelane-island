@@ -53,13 +53,23 @@ struct Scene {
     dpi_scale: f32,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DisplayCounts {
+    presents: u64,
+    refreshes: u64,
+    misses: u64,
+    skipped: u64,
+}
+
+#[derive(Clone, Copy, Default)]
 struct Stats {
     frame: u64,
     interval_ms: f32,
     fps: f32,
     dropped: u64,
-    displayed_misses: Option<u64>,
+    displayed: Option<DisplayCounts>,
+    ticks: u64,
+    active_time: Duration,
 }
 
 struct Pixels {

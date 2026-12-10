@@ -1,6 +1,9 @@
 use crate::Scene;
-use island_core::{Blob, TOP_MARGIN};
-use std::mem::{align_of, size_of};
+use island_core::{Blob, Island, Presentation, TOP_MARGIN};
+use std::{
+    marker::PhantomData,
+    mem::{align_of, size_of},
+};
 use windows::{
     Win32::{
         Foundation::*,
@@ -20,7 +23,7 @@ const CLASS: PCWSTR = w!("Island.Blob");
 const BASE: WINDOW_EX_STYLE =
     WINDOW_EX_STYLE(WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0);
 
-pub(crate) struct Apartment;
+pub(crate) struct Apartment(PhantomData<*const ()>);
 
 impl Apartment {
     pub fn init() -> Result<Self> {
@@ -28,14 +31,20 @@ impl Apartment {
         unsafe {
             CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         }
-        Ok(Self)
+        Ok(Self(PhantomData))
     }
 }
 
 pub(crate) fn init_desktop() -> Result<Apartment> {
-    // SAFETY: Called at process startup before creating the first HWND.
+    // SAFETY: Windows allows setting the process default once, including via a manifest.
     unsafe {
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
+        let pmv2 = DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2;
+        if let Err(e) = SetProcessDpiAwarenessContext(pmv2)
+            && (e.code() != ERROR_ACCESS_DENIED.to_hresult()
+                || !AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), pmv2).as_bool())
+        {
+            return Err(e);
+        }
     }
     let apartment = Apartment::init()?;
     let class = WNDCLASSW {
@@ -324,6 +333,10 @@ pub(crate) struct InputRegion {
     storage: Vec<RECT>,
     installed: Vec<RECT>,
     last_bounds: Option<RECT>,
+    progress: Option<(Presentation, u8)>,
+    rectangular: bool,
+    pub pointer: Option<POINT>,
+    compact: Scene,
 }
 
 impl InputRegion {
@@ -333,22 +346,118 @@ impl InputRegion {
             storage: Vec::with_capacity(capacity),
             installed: Vec::with_capacity(capacity),
             last_bounds: None,
+            progress: None,
+            rectangular: false,
+            pointer: None,
+            compact: display.scene(Island::new(display.monitor_width, false).blob(), true),
         }
     }
     /// Install only the SDF interior on the input HWND; its transparent corners belong
     /// to other processes. The independent render HWND retains its entire shadow canvas.
-    pub fn update(&mut self, window: &Window, display: Display, s: &Scene) -> Result<()> {
+    pub fn update(
+        &mut self,
+        window: &Window,
+        display: Display,
+        scene: &Scene,
+        presentation: Presentation,
+        settled: bool,
+    ) -> Result<bool> {
+        // The final shape is installed at rest, even if the spring overshoots before settling.
+        let expansion = if presentation == Presentation::Expanded {
+            ((scene.morph * 4.0) as u8).min(3)
+        } else {
+            0
+        };
+        let progress = (presentation, expansion);
+        let previous = self.progress.replace(progress);
+        if !settled {
+            let pointer_row = self.pointer.and_then(|p| {
+                let x = p.x.saturating_sub(display.rect.left);
+                let y = p.y.saturating_sub(display.rect.top);
+                let (left, right) = pixel_span(scene, y)?;
+                (left..right).contains(&x).then_some((x, y, left, right))
+            });
+            let crossed = self.rectangular
+                && self.pointer.zip(self.last_bounds).is_some_and(|(p, b)| {
+                    let captured =
+                        (b.left..b.right).contains(&p.x) && (b.top..b.bottom).contains(&p.y);
+                    captured != pointer_row.is_some()
+                });
+            if previous == Some(progress) && !crossed {
+                return Ok(false);
+            }
+            // SAFETY: The input HWND is live on this thread. Hidden smoke inputs sync at rest.
+            if !unsafe { IsWindowVisible(window.0) }.as_bool() {
+                return Ok(false);
+            }
+            if presentation == Presentation::Expanded {
+                // The full-height middle rectangle is inside the SDF. A corner pointer uses
+                // its own scanline down to the widest row, which stays inside a convex Blob.
+                let inner = scene.width * 0.5 - scene.radius;
+                let mut bounds = RECT {
+                    left: (scene.center_x - inner - 0.5).ceil() as i32,
+                    right: (scene.center_x + inner - 0.5).floor() as i32 + 1,
+                    top: (scene.top - 0.5).ceil() as i32,
+                    bottom: (scene.top + scene.height - 0.5).floor() as i32 + 1,
+                };
+                if let Some((x, y, left, right)) = pointer_row
+                    && !(bounds.left..bounds.right).contains(&x)
+                {
+                    let middle = (scene.top + scene.height * 0.5 - 0.5).round() as i32;
+                    bounds = RECT {
+                        left,
+                        right,
+                        top: y.min(middle),
+                        bottom: y.max(middle) + 1,
+                    };
+                }
+                self.position(window, display, bounds)?;
+                if self.rectangular {
+                    return Ok(false);
+                }
+                // SAFETY: Clearing the previous HRGN gives this live HWND ordinary rectangular bounds.
+                if unsafe { SetWindowRgn(window.0, None, false) } == 0 {
+                    return Err(Error::from_thread());
+                }
+                self.rectangular = true;
+                self.installed.clear();
+                return Ok(true);
+            }
+        }
+        // Give the shrinking outer band back to the desktop immediately on collapse.
+        let s = if !settled
+            && presentation == Presentation::Compact
+            && scene.width >= self.compact.width
+            && scene.height >= self.compact.height
+        {
+            self.compact
+        } else {
+            *scene
+        };
         let left = (s.center_x - s.width * 0.5).floor() as i32;
         let right = (s.center_x + s.width * 0.5).ceil() as i32;
         let top = s.top.floor() as i32;
         let bottom = (s.top + s.height).ceil() as i32;
-        let bounds = RECT {
-            left: left + display.rect.left,
-            right: right + display.rect.left,
-            top: top + display.rect.top,
-            bottom: bottom + display.rect.top,
-        };
-        self.install(window, s, left, top, right - left, bottom - top)?;
+        let installed = self.install(window, &s, left, top, right - left, bottom - top)?;
+        self.position(
+            window,
+            display,
+            RECT {
+                left,
+                right,
+                top,
+                bottom,
+            },
+        )?;
+        self.rectangular = false;
+        Ok(installed)
+    }
+
+    fn position(&mut self, window: &Window, display: Display, mut bounds: RECT) -> Result<()> {
+        bounds.left += display.rect.left;
+        bounds.right += display.rect.left;
+        bounds.top += display.rect.top;
+        bounds.bottom += display.rect.top;
         if self.last_bounds != Some(bounds) {
             window.position(bounds)?;
             self.last_bounds = Some(bounds);
@@ -364,7 +473,7 @@ impl InputRegion {
         top: i32,
         width: i32,
         height: i32,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         const HEADER: usize = size_of::<RGNDATAHEADER>() / size_of::<RECT>();
         const {
             assert!(HEADER * size_of::<RECT>() == size_of::<RGNDATAHEADER>());
@@ -372,27 +481,11 @@ impl InputRegion {
         }
         self.storage.clear();
         self.storage.resize(HEADER, RECT::default());
-        let r = s.radius.min(s.width.min(s.height) * 0.5);
         for row in 0..height {
-            let y = (top + row) as f32 + 0.5 - s.top;
-            if y < 0.0 || y > s.height {
+            let Some((x0, x1)) = pixel_span(s, top + row) else {
                 continue;
-            }
-            let edge = (r - y.min(s.height - y)).max(0.0);
-            let inset = if edge > 0.0 {
-                r * (1.0
-                    - (1.0 - (edge / r).powf(s.exponent))
-                        .max(0.0)
-                        .powf(1.0 / s.exponent))
-            } else {
-                0.0
             };
-            let half = s.width * 0.5 - inset;
-            let x0 = (s.center_x - half - 0.5).ceil() as i32 - left;
-            let x1 = (s.center_x + half - 0.5).floor() as i32 - left + 1;
-            if x0 >= x1 {
-                continue;
-            }
+            let (x0, x1) = (x0 - left, x1 - left);
             if self.storage.len() > HEADER
                 && let Some(last) = self.storage.last_mut()
                 && last.left == x0
@@ -411,7 +504,7 @@ impl InputRegion {
         }
         let rows = self.storage.len() - HEADER;
         if self.installed.get(HEADER..) == Some(&self.storage[HEADER..]) {
-            return Ok(());
+            return Ok(false);
         }
         let header = RGNDATAHEADER {
             dwSize: size_of::<RGNDATAHEADER>() as u32,
@@ -447,8 +540,29 @@ impl InputRegion {
             }
         }
         std::mem::swap(&mut self.installed, &mut self.storage);
-        Ok(())
+        Ok(true)
     }
+}
+
+fn pixel_span(s: &Scene, row: i32) -> Option<(i32, i32)> {
+    let y = row as f32 + 0.5 - s.top;
+    if !(0.0..=s.height).contains(&y) {
+        return None;
+    }
+    let r = s.radius.min(s.width.min(s.height) * 0.5);
+    let edge = (r - y.min(s.height - y)).max(0.0);
+    let inset = if edge > 0.0 {
+        r * (1.0
+            - (1.0 - (edge / r).powf(s.exponent))
+                .max(0.0)
+                .powf(1.0 / s.exponent))
+    } else {
+        0.0
+    };
+    let half = s.width * 0.5 - inset;
+    let left = (s.center_x - half - 0.5).ceil() as i32;
+    let right = (s.center_x + half - 0.5).floor() as i32 + 1;
+    (left < right).then_some((left, right))
 }
 
 #[cfg(test)]

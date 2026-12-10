@@ -6,8 +6,7 @@ if not exist "%LUA_INC%\msvcbuild.bat" (
 )
 
 cd /d "%LUA_INC%\.." || exit /b 1
-for /f "delims=" %%G in ('git rev-parse --absolute-git-dir') do echo cargo::rerun-if-changed=%%G/HEAD
-git archive -o "%OUT_DIR%\luajit.tar" HEAD .relver dynasm src || exit /b 1
+git archive -o "%OUT_DIR%\luajit.tar" "%ISLAND_LUA_PIN%" .relver dynasm src || exit /b 1
 cd /d "%OUT_DIR%\luajit" || exit /b 1
 tar -xf ..\luajit.tar || exit /b 1
 

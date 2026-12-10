@@ -223,8 +223,8 @@ fn clip_render(window: &Window, s: &Scene) -> windows::core::Result<()> {
         let r = CreateRectRgn(
             (s.center_x - s.width / 2.0).floor() as i32,
             s.top.floor() as i32,
-            (s.center_x + s.width / 2.0).ceil() as i32 + 1,
-            (s.top + s.height).ceil() as i32 + 1,
+            (s.center_x + s.width / 2.0).ceil() as i32,
+            (s.top + s.height).ceil() as i32,
         );
         if r.is_invalid() {
             return Err(windows::core::Error::from_thread());
@@ -290,14 +290,20 @@ pub fn hit_test_spike() -> Result<(), Error> {
             None
         };
         let mut region = InputRegion::new(display);
-        let renderer = Renderer::new(render.0, display.width(), display.height())?;
+        let mut renderer = Renderer::new(render.0, display.width(), display.height())?;
         let mut island = Island::new(display.monitor_width, false);
-        let set_region = |region: &mut InputRegion, s: &Scene| match &input {
-            Some(window) => region.update(window, display, s),
-            None => clip_render(&render, s),
+        let set_region = |region: &mut InputRegion, s: &Scene, island: &Island| match &input {
+            Some(window) => region.update(
+                window,
+                display,
+                s,
+                island.presentation(),
+                island.is_settled(),
+            ),
+            None => clip_render(&render, s).map(|()| true),
         };
         let compact = display.scene(island.blob(), true);
-        set_region(&mut region, &compact)?;
+        set_region(&mut region, &compact, &island)?;
         renderer.draw(&compact, None, false)?;
         render.show()?;
         if let Some(input) = &input {
@@ -353,16 +359,17 @@ pub fn hit_test_spike() -> Result<(), Error> {
         island.pointer_up(0.0, 25.0, Duration::ZERO);
         let mut updates = [0.0_f64; 60];
         let mut fences = [0.0_f64; 60];
+        let mut region_writes = 0;
         for i in 0..updates.len() {
             if i == updates.len() / 2 {
                 island.outside_down();
             }
             island.advance(1.0 / display.hz as f32);
             let scene = display.scene(island.blob(), island.is_settled());
-            let t = Instant::now();
-            set_region(&mut region, &scene)?;
-            updates[i] = t.elapsed().as_secs_f64() * 1e6;
             renderer.draw(&scene, None, false)?;
+            let t = Instant::now();
+            region_writes += u32::from(set_region(&mut region, &scene, &island)?);
+            updates[i] = t.elapsed().as_secs_f64() * 1e6;
             let t = Instant::now();
             // SAFETY: A fence in the measurement tool includes DWM processing for this update.
             unsafe {
@@ -373,7 +380,7 @@ pub fn hit_test_spike() -> Result<(), Error> {
         updates.sort_by(f64::total_cmp);
         fences.sort_by(f64::total_cmp);
         println!(
-            "{label}: samples=60 region_p50_us={:.1} region_p95_us={:.1} after_present_DwmFlush_p50_ms={:.2} p95_ms={:.2}",
+            "{label}: samples=60 region_writes={region_writes} region_p50_us={:.1} region_p95_us={:.1} after_present_DwmFlush_p50_ms={:.2} p95_ms={:.2}",
             updates[29], updates[56], fences[29], fences[56]
         );
     }
