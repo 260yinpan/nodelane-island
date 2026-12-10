@@ -33,6 +33,8 @@ pub struct DrawCommand<'a> {
     /// Animated Button background, 0 = subtle, 1 = hover, 2 = pressed.
     pub button_feedback: f32,
     pub interactive: bool,
+    /// Clip migrating ink to the entire cluster, including across a closing liquid bridge.
+    pub migrating: bool,
     /// A numeric glyph substitutes for the full run. The vertical mask fades over
     /// the top and bottom 4 DIP inside digit_window.
     pub glyph: Option<char>,
@@ -735,6 +737,7 @@ impl Content {
                     && t.handoff.is_none()
                     && body.presence == Presence::Live
                     && body.hidden.target > 0.,
+                migrating: t.migrating,
                 glyph: None,
                 digit_window: None,
             };

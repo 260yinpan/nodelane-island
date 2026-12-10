@@ -1,8 +1,19 @@
 use crate::{
-    DisplayCounts, Error, Options, Scene, Stats, hook, native::*, render::Renderer, smoke::Probe,
+    DisplayCounts, Error, InputSender, Options, Stats, hook, mailbox,
+    native::*,
+    region::InputRegion,
+    render::{Renderer, TextLayouts},
+    smoke::{Probe, Sample},
 };
-use island_core::{Island, Presentation, TOP_MARGIN};
-use std::time::{Duration, Instant};
+use island_core::{
+    Stage,
+    stage::{Input, StageEvent},
+};
+use std::{
+    os::windows::io::{AsRawHandle, OwnedHandle},
+    sync::mpsc::Receiver,
+    time::{Duration, Instant},
+};
 use windows::{
     Win32::{
         Foundation::*,
@@ -20,22 +31,24 @@ use windows::{
 pub(crate) const CANCEL_PRESS: u32 = WM_APP + 4;
 
 struct App {
-    // Drop the hook and DComp target before their HWNDs.
     hook: Option<hook::OutsideHook>,
     renderer: Option<Renderer>,
     _power: DisplayPower,
     render_window: Window,
     input_window: Window,
-    region: InputRegion,
     display: Display,
-    island: Island,
-    scene: Scene,
-    dirty: bool,
+    region: InputRegion,
+    stage: Stage<TextLayouts>,
+    layouts: TextLayouts,
     test: bool,
+    visible: bool,
+    render_visible: bool,
+    redraw: bool,
+    captured: bool,
     tracking_leave: bool,
     stats: Stats,
+    burst: Option<(usize, u32)>,
     displayed: Option<(u32, u32)>,
-    burst_start: Option<u32>,
 }
 
 impl App {
@@ -46,319 +59,335 @@ impl App {
             WS_EX_LAYERED | WS_EX_TRANSPARENT,
             display.rect,
         )?;
-        let input_window = Window::new(w!("Island input"), WINDOW_EX_STYLE(0), display.rect)?;
-        let renderer = Renderer::new(render_window.0, display.width(), display.height())?;
+        let input_window = Window::new(w!("Island input"), WINDOW_EX_STYLE(0), display.work)?;
+        let layouts = TextLayouts::new()?;
+        let stage = Stage::new(
+            display.viewport(),
+            !test && reduced_motion()?,
+            layouts.clone(),
+        );
         let power = DisplayPower::subscribe(render_window.0)?;
-        let island = Island::new(display.monitor_width, !test && reduced_motion()?);
-        let scene = display.scene(island.blob(), true);
-        let mut region = InputRegion::new(display);
-        region.update(&input_window, display, &scene, island.presentation(), true)?;
-        render_window.show()?;
-        if !test {
-            input_window.show()?;
-        }
+        render_window.visible(true);
         Ok(Self {
             hook: None,
-            renderer: Some(renderer),
+            renderer: None,
+            _power: power,
             render_window,
             input_window,
-            region,
             display,
-            island,
-            scene,
-            _power: power,
-            dirty: true,
+            region: InputRegion::default(),
+            stage,
+            layouts,
             test,
+            visible: false,
+            render_visible: true,
+            redraw: true,
+            captured: false,
             tracking_leave: false,
             stats: Stats::default(),
+            burst: None,
             displayed: None,
-            burst_start: None,
         })
     }
 
-    fn invalidate_device(&mut self) {
-        self.renderer = None;
-        self.displayed = None;
-        self.stats.displayed = None;
-        self.burst_start = None;
-        self.dirty = true;
-    }
-
-    fn environment(&mut self, msg: &MSG) -> Result<(), Error> {
+    fn environment(&mut self, msg: &MSG, now: Duration) -> Result<(), Error> {
         let display = match msg.wParam.0 as u32 {
             WM_DPICHANGED => {
                 Display::on(HMONITOR(msg.lParam.0 as *mut _)).or_else(|_| Display::primary())?
             }
             WM_DISPLAYCHANGE => Display::primary()?,
-            // SAFETY: The render HWND remains live during display and work-area changes.
+            // SAFETY: The render HWND remains live during display changes.
             _ => Display::on(unsafe {
                 MonitorFromWindow(self.render_window.0, MONITOR_DEFAULTTOPRIMARY)
             })?,
         };
         if display != self.display {
-            self.render_window.position(display.rect)?;
-            self.island.set_monitor_width(display.monitor_width);
-            self.display = display;
-            self.region = InputRegion::new(display);
-            self.scene = display.scene(self.island.blob(), self.island.is_settled());
-            self.region.update(
-                &self.input_window,
-                display,
-                &self.scene,
-                self.island.presentation(),
-                self.island.is_settled(),
-            )?;
-            self.invalidate_device();
-        } else if msg.wParam.0 as u32 == WM_MOVE {
-            let mut actual = RECT::default();
-            // SAFETY: Re-anchor the live render HWND when the shell moves it on the same monitor.
-            unsafe {
-                GetWindowRect(self.render_window.0, &mut actual)?;
+            let old = self.display;
+            if old.rect != display.rect {
+                self.render_window.position(display.rect)?;
             }
-            if actual != display.rect {
+            if old.work != display.work {
+                self.input_window.position(display.work)?;
+            }
+            if old.scale != display.scale
+                && let Some(renderer) = &mut self.renderer
+            {
+                renderer.set_scale(display.scale);
+            }
+            self.display = display;
+            self.stage.handle(Input::Viewport(display.viewport()), now);
+            if old.rect != display.rect || old.work != display.work || old.scale != display.scale {
+                self.region = InputRegion::default();
+                self.redraw = true;
+            }
+            self.burst = None;
+            self.displayed = None;
+        } else if msg.wParam.0 as u32 == WM_MOVE {
+            let mut rect = RECT::default();
+            // SAFETY: Read physical bounds of the live render HWND.
+            unsafe {
+                GetWindowRect(self.render_window.0, &mut rect)?;
+            }
+            if rect != display.rect {
                 self.render_window.position(display.rect)?;
             }
         }
         if !self.test {
-            let before = self.island.blob();
-            self.island.set_reduced_motion(reduced_motion()?);
-            self.dirty |= before != self.island.blob();
+            self.stage
+                .handle(Input::ReducedMotion(reduced_motion()?), now);
         }
         Ok(())
     }
 
-    fn messages(&mut self, start: Instant) -> Result<bool, Error> {
+    fn messages(
+        &mut self,
+        rx: &Receiver<Input>,
+        start: Instant,
+        events: &mut impl FnMut(StageEvent),
+    ) -> Result<bool, Error> {
+        for input in rx.try_iter() {
+            self.stage.handle(input, start.elapsed());
+        }
         let mut msg = MSG::default();
-        // SAFETY: PeekMessage initializes msg on success and dispatch is on its owning thread.
+        // SAFETY: PeekMessage initializes the MSG and dispatch is on its owning thread.
         while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
             if msg.message == WM_QUIT {
                 return Ok(false);
             }
-            if msg.message == ENVIRONMENT && msg.hwnd == self.render_window.0 {
-                self.environment(&msg)?;
-            }
-            if msg.message == CHECK_DEVICE
-                && msg.hwnd == self.render_window.0
-                && self
-                    .renderer
-                    .as_ref()
-                    .is_some_and(|r| !r.is_valid().unwrap_or(false))
-            {
-                self.invalidate_device();
-            }
-            if msg.hwnd == self.input_window.0 {
-                let previous = self.island.presentation();
-                self.pointer_message(&msg, start.elapsed())?;
-                if self.island.presentation() != previous {
-                    self.synchronize_hook()?;
+            if msg.hwnd == self.render_window.0 {
+                if msg.message == ENVIRONMENT {
+                    self.environment(&msg, start.elapsed())?;
+                }
+                if msg.message == CHECK_DEVICE
+                    && self
+                        .renderer
+                        .as_ref()
+                        .is_some_and(|r| !r.is_valid().unwrap_or(false))
+                {
+                    self.renderer = None;
+                    self.burst = None;
+                    self.displayed = None;
                 }
             }
-            // SAFETY: msg is a live message retrieved from this thread's queue.
+            if msg.hwnd == self.input_window.0 {
+                self.pointer_message(&msg, start.elapsed())?;
+            }
+            // SAFETY: MSG came from this thread's queue.
             unsafe {
                 DispatchMessageW(&msg);
             }
         }
-        self.island.expire(start.elapsed());
-        self.synchronize_hook()?;
+        self.stage.expire(start.elapsed());
+        self.stage.drain_events().for_each(events);
+        let expanded = self.stage.arbiter().decision().expanded.is_some();
+        if expanded && self.hook.is_none() {
+            self.hook = Some(hook::OutsideHook::start(self.input_window.0)?);
+        }
+        if !expanded {
+            self.hook = None;
+        }
         Ok(true)
     }
 
     fn pointer_message(&mut self, msg: &MSG, now: Duration) -> Result<(), Error> {
+        let was_captured = self.captured;
         let hwnd = self.input_window.0;
-        let point = match msg.message {
+        let lp = msg.lParam.0;
+        let mut point = POINT {
+            x: lp as i16 as i32,
+            y: (lp >> 16) as i16 as i32,
+        };
+        let input = match msg.message {
             WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP => {
-                let l = msg.lParam.0;
-                let mut p = POINT {
-                    x: l as i16 as i32,
-                    y: (l >> 16) as i16 as i32,
-                };
-                // SAFETY: These three messages carry signed input-window client coordinates.
+                // SAFETY: These messages carry signed client coordinates.
                 unsafe {
-                    ClientToScreen(hwnd, &mut p).ok()?;
+                    ClientToScreen(hwnd, &mut point).ok()?;
                 }
-                p
+                let p = self.display.point(point);
+                match msg.message {
+                    WM_MOUSEMOVE => {
+                        if !self.test && !self.captured {
+                            // SAFETY: Ignore stale move messages after occlusion.
+                            if unsafe { WindowFromPoint(point) } != hwnd {
+                                self.tracking_leave = false;
+                                self.stage.handle(Input::Leave, now);
+                                return Ok(());
+                            }
+                            if !self.tracking_leave {
+                                let mut track = TRACKMOUSEEVENT {
+                                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                                    dwFlags: TME_LEAVE,
+                                    hwndTrack: hwnd,
+                                    ..Default::default()
+                                };
+                                // SAFETY: Request a single leave message for the live input window.
+                                unsafe {
+                                    TrackMouseEvent(&mut track)?;
+                                }
+                                self.tracking_leave = true;
+                            }
+                        }
+                        Input::Move(p)
+                    }
+                    WM_LBUTTONDOWN => {
+                        if self.stage.hit_test(p).is_some() {
+                            if !self.test {
+                                // SAFETY: Capture only an accepted press, on its own UI thread.
+                                unsafe {
+                                    SetCapture(hwnd);
+                                }
+                            }
+                            self.captured = true;
+                        }
+                        Input::Down(p)
+                    }
+                    _ => {
+                        self.release_capture()?;
+                        Input::Up(p)
+                    }
+                }
             }
             WM_MOUSELEAVE => {
                 self.tracking_leave = false;
-                if self.island.presentation() == Presentation::Compact {
-                    self.island.pointer_move(f32::INFINITY, f32::INFINITY, now);
-                    return Ok(());
-                }
-                let mut p = POINT::default();
-                // SAFETY: The cursor is sampled only in response to the leave notification.
-                if unsafe { GetCursorPos(&mut p) }.is_err() {
-                    self.island.pointer_move(f32::INFINITY, f32::INFINITY, now);
-                    return Ok(());
-                }
-                p
+                Input::Leave
             }
-            hook::MOVE => {
-                let Some(p) = self.hook.as_ref().and_then(|hook| hook.take_move(msg)) else {
-                    return Ok(());
-                };
-                if self.test || self.island.presentation() != Presentation::Expanded {
-                    return Ok(());
-                }
-                p
-            }
-            hook::DOWN if !self.test && self.island.presentation() == Presentation::Expanded => {
-                let Some(point) = self.hook.as_ref().and_then(|hook| hook.take_down(msg)) else {
-                    return Ok(());
-                };
-                point
-            }
-            crate::smoke::OUTSIDE_DOWN
-                if self.test && self.island.presentation() == Presentation::Expanded =>
-            {
-                POINT {
-                    x: msg.wParam.0 as i32,
-                    y: msg.lParam.0 as i32,
-                }
-            }
+            WM_MOUSEWHEEL => Input::Wheel {
+                point: self.display.point(point),
+                delta: (msg.wParam.0 >> 16) as i16 as i32,
+            },
             CANCEL_PRESS => {
-                self.island.cancel_press();
-                return Ok(());
+                // Ignore the acknowledgment of our own ReleaseCapture, or an old
+                // loss already followed by a new capture on this HWND.
+                if !self.captured {
+                    return Ok(());
+                }
+                // SAFETY: GetCapture queries this UI thread's capture owner.
+                if msg.wParam.0 == WM_CAPTURECHANGED as usize && unsafe { GetCapture() } == hwnd {
+                    return Ok(());
+                }
+                self.release_capture()?;
+                Input::CaptureLost
             }
+            hook::MOVE if !self.test => {
+                let Some(p) = self.hook.as_ref().and_then(|h| h.take_move(msg)) else {
+                    return Ok(());
+                };
+                Input::Move(self.display.point(p))
+            }
+            hook::DOWN if !self.test => {
+                let Some(p) = self.hook.as_ref().and_then(|h| h.take_down(msg)) else {
+                    return Ok(());
+                };
+                if self.stage.hit_test(self.display.point(p)).is_some() {
+                    return Ok(());
+                }
+                Input::OutsideDown
+            }
+            crate::smoke::OUTSIDE_DOWN if self.test => Input::OutsideDown,
             _ => return Ok(()),
         };
-        if !self.test {
-            self.region.pointer = Some(point);
-            if msg.message == hook::MOVE && !self.island.is_settled() {
-                self.region.update(
-                    &self.input_window,
-                    self.display,
-                    &self.scene,
-                    self.island.presentation(),
-                    false,
-                )?;
-            }
+        self.stage.handle(input, now);
+        if was_captured && !self.captured {
+            self.region
+                .update(&self.input_window, self.display, self.stage.frame())?;
         }
-        let (x, y) = self.display.point(point, &self.scene);
-        match msg.message {
-            WM_MOUSEMOVE => {
-                if !self.test {
-                    // SAFETY: The client coordinates were converted to a physical screen point.
-                    if self.island.presentation() == Presentation::Compact
-                        && unsafe { WindowFromPoint(point) } != hwnd
-                    {
-                        self.tracking_leave = false;
-                        self.island.pointer_move(f32::INFINITY, f32::INFINITY, now);
-                        return Ok(());
-                    }
-                    if !self.tracking_leave {
-                        let mut track = TRACKMOUSEEVENT {
-                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                            dwFlags: TME_LEAVE,
-                            hwndTrack: hwnd,
-                            ..Default::default()
-                        };
-                        // SAFETY: Register once per entry on this visible input HWND.
-                        unsafe {
-                            TrackMouseEvent(&mut track)?;
-                        }
-                        self.tracking_leave = true;
-                    }
-                }
-                if msg.wParam.0 & 1 == 0 {
-                    self.island.cancel_press();
-                }
-                self.island.pointer_move(x, y, now);
+        if msg.message == WM_MOUSELEAVE
+            && !self.test
+            && self.stage.arbiter().decision().expanded.is_some()
+        {
+            let mut cursor = POINT::default();
+            // SAFETY: GetCursorPos writes the current screen point. Preserve the
+            // expanded leave margin even if the hook move preceded WM_MOUSELEAVE.
+            unsafe {
+                GetCursorPos(&mut cursor)?;
             }
-            WM_MOUSELEAVE | hook::MOVE => self.island.pointer_move(x, y, now),
-            WM_LBUTTONDOWN => {
-                self.island.pointer_down(x, y);
-                if !self.test {
-                    // SAFETY: The visible HWND receiving this real press belongs to this thread.
-                    unsafe {
-                        SetCapture(hwnd);
-                    }
-                }
+            let p = self.display.point(cursor);
+            if self.stage.hit_test(p).is_none() {
+                self.stage.handle(Input::Move(p), now);
             }
-            WM_LBUTTONUP => {
-                self.island.pointer_up(x, y, now);
-                // SAFETY: Never release capture owned by a different window.
-                unsafe {
-                    if GetCapture() == hwnd {
-                        ReleaseCapture()?;
-                    }
-                }
-            }
-            hook::DOWN | crate::smoke::OUTSIDE_DOWN => {
-                let blob = self.island.blob();
-                if blob.sdf_distance(x, y - TOP_MARGIN - blob.height * 0.5) > 0.0 {
-                    self.island.outside_down();
-                }
-            }
-            _ => {}
         }
         Ok(())
     }
 
-    fn synchronize_hook(&mut self) -> Result<(), Error> {
-        match (self.island.presentation(), self.hook.is_some()) {
-            (Presentation::Expanded, false) => {
-                self.hook = Some(hook::OutsideHook::start(self.input_window.0)?)
+    fn release_capture(&mut self) -> Result<(), Error> {
+        self.captured = false;
+        // SAFETY: Do not release another window's capture.
+        unsafe {
+            if GetCapture() == self.input_window.0 {
+                ReleaseCapture()?;
             }
-            (Presentation::Compact, true) => self.hook = None,
-            _ => {}
         }
         Ok(())
     }
 
-    fn sample_display(&mut self, first_tick: bool) {
-        let Some(renderer) = &self.renderer else {
-            return;
+    fn draw(&mut self, overlay: bool) -> Result<(), Error> {
+        let _span = tracing::trace_span!("frame").entered();
+
+        let renderer = match &mut self.renderer {
+            Some(r) => r,
+            slot @ None => slot.insert(Renderer::new(
+                self.render_window.0,
+                self.display.scale,
+                self.layouts.clone(),
+                self.test,
+            )?),
         };
-        if first_tick || self.burst_start.is_none() {
+        let show =
+            !self.stage.frame().blobs.is_empty() || self.render_visible && !self.stage.is_settled();
+        let reveal = show && !self.visible;
+        if show && !self.render_visible {
+            self.render_window.visible(true);
+            self.render_visible = true;
+        }
+        renderer.draw(&self.stage, overlay.then_some(&self.stats))?;
+        if !self.captured {
+            self.region
+                .update(&self.input_window, self.display, self.stage.frame())?;
+        }
+        if reveal && !self.test {
+            self.input_window.visible(true);
+        }
+        if !show && self.visible {
+            self.release_capture()?;
+            self.input_window.visible(false);
+        }
+        if !show && self.render_visible {
+            self.render_window.visible(false);
+            self.render_visible = false;
+        }
+        self.visible = show;
+        self.redraw = false;
+        self.stats.frame += 1;
+        Ok(())
+    }
+
+    fn sample_display(&mut self) {
+        let Some(r) = &self.renderer else { return };
+        let Some((chain, submitted)) = r.submitted().ok().flatten() else {
+            self.burst = None;
             self.displayed = None;
-            self.burst_start = renderer.submitted().ok();
-        }
-        let Some(start) = self.burst_start else {
-            self.stats.displayed = None;
             return;
         };
-        match renderer.frame_statistics() {
-            Ok(Some(s)) if (1..1 << 31).contains(&s.PresentCount.wrapping_sub(start)) => {
-                let sample = (s.PresentCount, s.PresentRefreshCount);
-                if let Some(previous) = self.displayed.replace(sample) {
-                    record_display(&mut self.stats.displayed, previous, sample);
+        if self.burst.is_none_or(|(i, _)| i != chain) {
+            self.burst = Some((chain, submitted));
+            self.displayed = None;
+        }
+        let (_, start) = self.burst.expect("current burst has a swap chain");
+        match r.statistics() {
+            Ok(Some((_, s))) if (1..1 << 31).contains(&s.PresentCount.wrapping_sub(start)) => {
+                let current = (s.PresentCount, s.PresentRefreshCount);
+                if let Some(previous) = self.displayed.replace(current) {
+                    record_display(&mut self.stats.displayed, previous, current);
                 }
             }
-            Err(error) => {
+            Err(e) => {
                 self.displayed = None;
-                if error.code() != DXGI_ERROR_FRAME_STATISTICS_DISJOINT {
+                if e.code() != DXGI_ERROR_FRAME_STATISTICS_DISJOINT {
                     self.stats.displayed = None;
                 }
             }
             _ => {}
         }
-    }
-
-    fn draw(&mut self, overlay: bool, capture: bool) -> Result<Option<crate::Pixels>, Error> {
-        let _span = tracing::trace_span!("frame").entered();
-        let settled = self.island.is_settled();
-        self.scene = self.display.scene(self.island.blob(), settled);
-        let renderer = match &mut self.renderer {
-            Some(renderer) => renderer,
-            slot @ None => slot.insert(Renderer::new(
-                self.render_window.0,
-                self.display.width(),
-                self.display.height(),
-            )?),
-        };
-        self.stats.frame += 1;
-        let pixels = renderer
-            .draw(&self.scene, overlay.then_some(&self.stats), capture)
-            .inspect_err(|_| self.stats.frame -= 1)?;
-        self.region.update(
-            &self.input_window,
-            self.display,
-            &self.scene,
-            self.island.presentation(),
-            settled,
-        )?;
-        self.dirty = false;
-        Ok(pixels)
     }
 }
 
@@ -372,7 +401,6 @@ fn record_display(
     if (p == 0 && r == 0) || p >= 1 << 31 || r >= 1 << 31 {
         return;
     }
-    // A sample spanning several presents can hide offsetting repeats and skips in between.
     let total = total.get_or_insert_default();
     total.presents += u64::from(p);
     total.refreshes += u64::from(r);
@@ -380,15 +408,22 @@ fn record_display(
     total.skipped += u64::from(p.saturating_sub(r));
 }
 
-fn wait_for_messages(timeout: Option<Duration>) -> Result<(), Error> {
+fn wait(wake: &OwnedHandle, timeout: Option<Duration>) -> Result<(), Error> {
     let ms = timeout.map_or(INFINITE, |d| {
         d.as_nanos()
             .div_ceil(1_000_000)
             .min(u128::from(INFINITE - 1)) as u32
     });
-    // SAFETY: There are no external handles. MWMO_INPUTAVAILABLE also observes already queued input.
-    if unsafe { MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE) }
-        == WAIT_FAILED
+    // SAFETY: The shared event stays live across this wait. A producer sets it
+    // after enqueueing input, so entering the idle wait cannot lose a snapshot.
+    if unsafe {
+        MsgWaitForMultipleObjectsEx(
+            Some(&[HANDLE(wake.as_raw_handle())]),
+            ms,
+            QS_ALLINPUT,
+            MWMO_INPUTAVAILABLE,
+        )
+    } == WAIT_FAILED
     {
         return Err(windows::core::Error::from_thread().into());
     }
@@ -398,37 +433,54 @@ fn wait_for_messages(timeout: Option<Duration>) -> Result<(), Error> {
 #[cfg(test)]
 mod tests;
 
-pub fn run(options: Options) -> Result<(), Error> {
+pub fn run<F: FnMut(StageEvent)>(
+    options: Options,
+    connect: impl FnOnce(InputSender) -> Result<F, Error>,
+) -> Result<(), Error> {
     let _desktop = init_desktop()?;
-    let probe = options.smoke.map(Probe::new);
-    let app = App::new(probe.is_some())?;
-    run_loop(app, probe, options.stats)
-}
-
-fn run_loop(mut app: App, mut probe: Option<Probe>, stats: bool) -> Result<(), Error> {
+    let mut probe = options.smoke.map(Probe::new);
+    let mut app = App::new(probe.is_some())?;
+    let (out, receiver, wake) = mailbox::channel()?;
+    let mut events = connect(out)?;
+    // On every exit unblock producers before the event sink joins its workers.
+    let rx = receiver;
     let start = Instant::now();
-    let mut last_tick = None;
+    let mut previous = None;
+    let mut offscreen = false;
     loop {
-        if !app.messages(start)? {
+        if !app.messages(&rx, start, &mut events)? {
             break;
         }
-        let mut moving = !app.island.is_settled();
-        if moving || app.renderer.is_none() {
-            let previous = last_tick.unwrap_or_else(Instant::now);
-            // SAFETY: The Win11 compositor clock paces active springs; no kernel handles are passed.
+        if !app.render_visible
+            && !app.stage.is_settled()
+            && (!app.stage.arbiter().hidden() || app.stage.arbiter().decision().expanded.is_some())
+        {
+            app.render_window.visible(true);
+            app.render_visible = true;
+        }
+        if !app.stage.is_settled() || (app.renderer.is_none() || app.redraw) && app.visible {
+            // SAFETY: Wait only while an animation or device rebuild is active.
             let status = unsafe { DCompositionWaitForCompositorClock(None, INFINITE) };
             if status == STATUS_GRAPHICS_PRESENT_OCCLUDED.0 as u32 {
                 if probe.is_some() {
-                    return Err(Error::Check("display is off during desktop smoke test"));
+                    if !offscreen {
+                        println!("capture clock: compositor occluded; paced GPU readback");
+                        offscreen = true;
+                    }
+                    std::thread::sleep(Duration::from_secs_f64(1. / f64::from(app.display.hz)));
+                } else {
+                    previous = None;
+                    wait(
+                        &wake,
+                        app.stage
+                            .next_deadline()
+                            .map(|t| t.saturating_sub(start.elapsed())),
+                    )?;
+                    continue;
                 }
-                wait_for_messages(None)?;
-                last_tick = None;
-                continue;
-            }
-            if status == WAIT_FAILED.0 {
+            } else if status == WAIT_FAILED.0 {
                 return Err(windows::core::Error::from_thread().into());
-            }
-            if status != 0
+            } else if status != 0
                 && !matches!(
                     NTSTATUS(status as i32),
                     STATUS_GRAPHICS_PRESENT_UNOCCLUDED | STATUS_GRAPHICS_PRESENT_MODE_CHANGED
@@ -439,93 +491,80 @@ fn run_loop(mut app: App, mut probe: Option<Probe>, stats: bool) -> Result<(), E
                 )
                 .into());
             }
-            if !app.messages(start)? {
+            if !app.messages(&rx, start, &mut events)? {
                 break;
             }
-            moving = !app.island.is_settled();
-            let now = Instant::now();
-            let elapsed = now.duration_since(previous);
-            let dt = elapsed.as_secs_f32();
-            if moving && (stats || probe.is_some()) {
-                app.sample_display(last_tick.is_none());
-            }
-            if moving && last_tick.is_some() && dt > 0.0 {
-                app.stats.ticks += 1;
-                app.stats.active_time += elapsed;
-                app.stats.interval_ms = dt * 1000.0;
-                app.stats.fps = 1.0 / dt;
-                app.stats.dropped += (dt * app.display.hz as f32).round().max(1.0) as u64 - 1;
-            }
-            app.island.advance(dt);
-            last_tick = moving.then_some(now);
-        } else {
-            last_tick = None;
         }
-        if moving || app.dirty {
-            let settled = app.island.is_settled() && app.island.next_deadline().is_none();
-            let capture = settled && probe.as_ref().is_some_and(Probe::captures);
-            let overlay = stats || (capture && probe.as_ref().is_some_and(Probe::expanded_stats));
-            let pixels = match app.draw(overlay, capture) {
+        let now = Instant::now();
+        let elapsed = previous.map_or(Duration::ZERO, |last| now.duration_since(last));
+        let moving = !app.stage.is_settled();
+        if moving && (options.stats || probe.is_some()) {
+            app.sample_display();
+        }
+        if moving && !elapsed.is_zero() {
+            let dt = elapsed.as_secs_f32();
+            app.stats.interval_ms = dt * 1000.;
+            app.stats.fps = 1. / dt;
+            app.stats.ticks += 1;
+            app.stats.active_time += elapsed;
+            app.stats.dropped += (dt * app.display.hz as f32).round().max(1.) as u64 - 1;
+        }
+        let changed = app.stage.advance(elapsed.as_secs_f32(), start.elapsed());
+        app.stage.drain_events().for_each(&mut events);
+        if changed || app.renderer.is_none() || app.redraw {
+            match app.draw(options.stats) {
                 Err(Error::Windows(e))
                     if matches!(
                         e.code(),
                         DXGI_ERROR_DEVICE_REMOVED
-                            | DXGI_ERROR_DEVICE_RESET
                             | DXGI_ERROR_DEVICE_HUNG
+                            | DXGI_ERROR_DEVICE_RESET
                             | D2DERR_RECREATE_TARGET
                             | DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
                     ) =>
                 {
-                    // Retry on the next compositor signal; the old device owns no scene state.
-                    app.invalidate_device();
+                    app.renderer = None;
+                    app.burst = None;
+                    app.displayed = None;
                     continue;
                 }
                 result => result?,
-            };
-            if capture && let Some(probe) = &mut probe {
-                match app
-                    .renderer
-                    .as_ref()
-                    .expect("rendered current frame")
-                    .frame_statistics()
-                {
-                    Ok(Some(s)) => println!(
-                        "DXGI displayed_present={} present_vblank={}",
-                        s.PresentCount, s.PresentRefreshCount
-                    ),
-                    Ok(None) | Err(_) => println!("DXGI display sample unavailable"),
-                }
-                probe.frame(
-                    pixels.ok_or(Error::Check("renderer omitted requested frame"))?,
-                    &app.scene,
-                    &app.island,
-                    app.input_window.0,
-                    &app.stats,
-                    start.elapsed(),
-                )?;
-                last_tick = None;
-                continue;
             }
         }
-        if app.island.is_settled() {
-            last_tick = None;
-            if let Some(probe) = &mut probe
-                && probe.finished(app.stats.frame, start.elapsed())?
-            {
-                break;
-            }
+        if let Some(p) = &mut probe
+            && p.observe(Sample {
+                stage: &app.stage,
+                renderer: app
+                    .renderer
+                    .as_ref()
+                    .expect("successful draw initialized renderer"),
+                display: app.display,
+                input: app.input_window.0,
+                stats: &app.stats,
+                now: start.elapsed(),
+            })?
+        {
+            break;
+        }
+        previous = Some(now);
+        if app.stage.is_settled() {
+            previous = None;
+            app.burst = None;
+            app.displayed = None;
             let deadline = app
-                .island
+                .stage
                 .next_deadline()
                 .into_iter()
                 .chain(probe.as_ref().and_then(Probe::deadline))
                 .min();
-            wait_for_messages(deadline.map(|t| t.saturating_sub(start.elapsed())))?;
+            wait(&wake, deadline.map(|t| t.saturating_sub(start.elapsed())))?;
         }
     }
+    drop(rx);
     drop(app);
-    if let Some(probe) = probe {
-        probe.export()?;
+    drop(events);
+    if let Some(p) = probe {
+        p.export()?;
     }
     Ok(())
 }

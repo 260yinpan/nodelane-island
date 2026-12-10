@@ -29,3 +29,48 @@ Expanded-S/M/L 的固定宽度与三档高度保持不变；`Expanded-XL` 由 [A
 - Alert 永远出现在 Dock，不可拖动。全局同一时刻最多一个展开体：展开任一 Blob 会收起其他 Blob；Alert 与用户展开态的先后由 [ADR-0008](0008-display-model-channels-attached-expansion.md) 的展开层仲裁决定。
 - `WH_MOUSE_LL` 仍只在存在 Expanded 时安装。拖动依靠 capture，不需要全局钩子。
 - Phase 1 增加一项 spike：在显示器尺寸的渲染窗口上测量簇交换链的创建、分桶 `ResizeBuffers` 与 visual 偏移提交开销。另测 16 个 Detached Blob 同时运动时 UI 线程 p99 是否仍低于 2 ms。数据回填本 ADR。
+
+## Phase 1 实测（2026-12-11）
+
+Windows 11 Pro x64 Build 28000.2704，Ryzen 7 5800X（8 核 16 线程），AMD Radeon RX 6900 XT（驱动 32.0.21030.2001），Cargo 1.95.0，release 构建。主显示器为 5120×1440、96 DPI、120 Hz。渲染窗口覆盖 5120×1440，输入窗口覆盖 5120×1392 工作区。
+
+`--cluster-spike` 通过 `Input::Restore` 恢复 16 个带文本与 Ring 的 Detached Blob。等待飞行结束后，交替改变工作区上边界 12 次。每帧通过真实 HWND 分发消息、推进 Stage、更新簇的 visual 或交换链并同步输入窗 HRGN。只有 16 个中心都比上一帧移动的样本进入 p99。帧区间从合成器等待返回后开始，到输入区域更新结束。
+
+UI 线程 CPU 时间使用 ETW 的 QPC 时钟，将帧区间内该线程被切出的时间扣除。使用管理员 PowerShell 可同时取得 CPU 时间和墙钟耗时。普通权限无法启用内核调度事件时，命令报告墙钟上界。若 ETW 丢失事件，测量报错。[ETW CSwitch](https://learn.microsoft.com/en-us/windows/win32/etw/cswitch)
+
+| 测量项 | 样本 | p50（µs） | p99（µs） |
+|---|---:|---:|---:|
+| 16 个 Detached Blob 同时运动，UI 线程 CPU | 840 | 603.4 | 1118.0 |
+| 同一批帧，墙钟耗时 | 840 | 672.4 | 1362.0 |
+| 消息分发与 Stage | 840 | 21.2 | 124.8 |
+| 渲染与合成提交 | 840 | 51.0 | 368.0 |
+| 输入区域更新 | 840 | 587.3 | 1005.4 |
+| 创建三缓冲交换链、visual 并绑定内容 | 17 | 444.6 | 2691.2 |
+| 跨 64 物理像素分桶的 `ResizeBuffers` | 120 | 404.2 | 670.9 |
+| 一帧的全部 visual 偏移调用与一次 `Commit` | 1410 | 39.6 | 67.9 |
+
+创建、调整分桶与偏移的计数含初次从 Dock 飞往 Placement 的阶段。调整分桶单独计时 DXGI 调用。拆分沿用池中的交换链，缩小延迟至静止。静止后以 `MsgWaitForMultipleObjectsEx` 阻塞，观测 1005 ms，帧数和 Present 增量均为 0。工作区变化期间共有 888 个运动帧，16 个 Detached Blob 的交换链 Present 增量为 0，Dock 提交了 156 次。
+
+资源稳定性用例独立运行。55 轮预热后再做 50 轮拖出与融合，共 8050 次 Present。每轮均验证 Placement 的产生和清除。前后两次采样均在融合静止、GPU 与合成提交完成后取得。
+
+| 资源 | 预热后 | 50 轮后 |
+|---|---:|---:|
+| 交换链及 visual 对数 | 2 | 2（COM 身份相同） |
+| 物理像素分桶 | 192×128、320×128 | 192×128、320×128 |
+| 进程句柄 / GDI / USER 对象 | 1081 / 6 / 15 | 1081 / 6 / 15 |
+| DXGI 本地显存（字节） | 14,090,240 | 14,090,240 |
+| DXGI 非本地显存（字节） | 3,747,840 | 3,747,840 |
+
+完整桌面演示收于三个 Detached Blob 和 Idle Dock。另一次 600007 ms 的空闲观测中，帧计数保持 2449，Present 增量为 0，按单核折算的进程 CPU 占用为 0.0000%。
+
+本次合成器时钟报告 `STATUS_GRAPHICS_PRESENT_OCCLUDED`。诊断程序按显示器报告的刷新率推进，每次绘制和读回均使用上述硬件。物理显示的丢帧数须在 DWM 提供递增的 displayed / refresh 计数时核验。帧统计覆盖层在缺少该计数时标记 `est. miss`。[合成器时钟返回值](https://learn.microsoft.com/en-us/windows/win32/api/dcomp/nf-dcomp-dcompositionwaitforcompositorclock)
+
+在工作区根目录执行以下命令可复测。
+
+```powershell
+cargo run --release -p island -- --cluster-spike
+cargo run --release -p island -- --dump-frames target/phase1-frames
+cargo run --release -p island -- --stats --dump-frames target/phase1-stats
+cargo run --release -p island -- --self-test --idle-seconds 600
+cargo test -p island-win --lib render::tests::fifty_detach_fuse_cycles_reuse_gpu_pool_and_windows_handles -- --ignored --exact --test-threads=1 --nocapture
+```

@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+island-core = { path = "../island-core" }
+toml = "0.8"
+serde = { version = "1", features = ["derive"] }
+tracing = "0.1"
 anyhow = "1"
 island-win = { path = "../island-win" }
 island-script = { path = "../island-script" }

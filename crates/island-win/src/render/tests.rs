@@ -1,236 +1,1117 @@
 use super::*;
-use crate::native::Window;
-use std::time::{Duration, Instant};
+use crate::native::{Apartment, Window, init_desktop};
+use island_core::{
+    activity::{ActivityId, ActivitySnapshot, ActivityViews, HostCommand, Placement},
+    geometry::{Point, Viewport},
+    layout::Paint,
+    scene::{Anchor, BlobId, SceneBlob},
+    stage::Input,
+    view::{CanvasOp, Color, Rect, TextStyle, View},
+};
 use windows::{
-    Win32::{Foundation::COLORREF, Graphics::Dwm::DwmFlush, UI::WindowsAndMessaging::*},
+    Win32::{
+        Foundation::RECT,
+        Graphics::{DirectWrite::*, Dwm::DwmFlush, Dxgi::Common::*},
+        UI::WindowsAndMessaging::{WS_EX_LAYERED, WS_EX_TRANSPARENT},
+    },
     core::w,
 };
 
-fn pixel(frame: &Pixels, x: u32, y: u32) -> &[u8] {
-    let offset = ((y * frame.width + x) * 4) as usize;
-    &frame.bgra[offset..offset + 4]
+struct Desktop {
+    gpu: Renderer,
+    stage: Stage<TextLayouts>,
+    window: Window,
+    _apartment: Apartment,
+    scale: f32,
+    extent: (u32, u32),
+    now: Duration,
 }
 
-fn window(width: i32, height: i32, style: WINDOW_EX_STYLE) -> Result<Window> {
-    // SAFETY: STATIC is a system class; the test thread owns the HWND until Window drops.
-    Ok(Window(unsafe {
-        CreateWindowExW(
-            WS_EX_NOREDIRECTIONBITMAP | style,
-            w!("STATIC"),
-            None,
-            WS_POPUP,
-            0,
-            0,
-            width,
-            height,
-            None,
-            None,
-            None,
-            None,
-        )?
-    }))
-}
-
-#[test]
-#[ignore = "requires a visible Windows desktop with DXGI frame statistics support"]
-fn visible_chain_reports_advancing_present_and_refresh_counts() -> Result<()> {
-    let window = window(
-        320,
-        92,
-        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-    )?;
-    // SAFETY: This HWND has WS_EX_LAYERED and is still owned by this thread.
-    unsafe { SetLayeredWindowAttributes(window.0, COLORREF(0), 255, LWA_ALPHA)? };
-    let mut renderer = Renderer::new(window.0, 320, 92)?;
-    let mut scene = Scene {
-        center_x: 160.0,
-        top: 8.0,
-        width: 216.0,
-        height: 34.0,
-        radius: 17.0,
-        exponent: 2.0,
-        hover: 0.0,
-        morph: 0.0,
-        dpi_scale: 1.0,
-    };
-    let (mut first, mut last) = (None, None);
-    window.show()?;
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        scene.hover = 1.0 - scene.hover;
-        renderer.draw(&scene, None, false)?;
-        // SAFETY: Allow DWM to display this visible chain before sampling its counters.
-        unsafe { DwmFlush()? };
-        match renderer.frame_statistics() {
-            Ok(Some(sample)) => {
-                let baseline = first.get_or_insert(sample);
-                last = Some(sample);
-                if sample.PresentCount != baseline.PresentCount
-                    && sample.PresentRefreshCount != baseline.PresentRefreshCount
-                    && sample.SyncQPCTime > baseline.SyncQPCTime
-                {
-                    break;
-                }
-            }
-            Ok(None) => {}
-            Err(e) if e.code() == DXGI_ERROR_FRAME_STATISTICS_DISJOINT => {
-                (first, last) = (None, None)
-            }
-            Err(e) => return Err(e),
-        }
+impl Desktop {
+    fn new(scale: f32, reduced: bool) -> Result<Self> {
+        let apartment = init_desktop()?;
+        let area = Rect::new(0., 0., 952., 512.);
+        let extent = ((area.width * scale) as u32, (area.height * scale) as u32);
+        let window = Window::new(
+            w!("Island readback"),
+            WS_EX_LAYERED | WS_EX_TRANSPARENT,
+            RECT {
+                right: extent.0 as i32,
+                bottom: extent.1 as i32,
+                ..Default::default()
+            },
+        )?;
+        let layouts = TextLayouts::new()?;
+        let gpu = Renderer::new(window.0, scale, layouts.clone(), true)?;
+        let stage = Stage::new(
+            Viewport {
+                monitor: area,
+                work: area,
+            },
+            reduced,
+            layouts,
+        );
+        Ok(Self {
+            gpu,
+            stage,
+            window,
+            _apartment: apartment,
+            scale,
+            extent,
+            now: Duration::ZERO,
+        })
     }
-    let first = first.expect("driver supplied a displayed frame");
-    let last = last.unwrap();
-    assert!(last.PresentCount.wrapping_sub(first.PresentCount) > 0);
-    assert!(
-        last.PresentRefreshCount
-            .wrapping_sub(first.PresentRefreshCount)
-            > 0
-    );
-    assert!(last.SyncQPCTime > first.SyncQPCTime);
-    let submitted = renderer.submitted()?;
-    println!(
-        "DXGI submitted={submitted} displayed={}..{} refresh={}..{}",
-        first.PresentCount, last.PresentCount, first.PresentRefreshCount, last.PresentRefreshCount
-    );
-    Ok(())
+    fn input(&mut self, input: Input) {
+        self.stage.handle(input, self.now);
+    }
+    fn activity(&mut self, name: &str, priority: u8, views: ActivityViews) -> ActivityId {
+        let id = ActivityId::new("test", name);
+        self.input(Input::Command(HostCommand::Upsert(Box::new(
+            ActivitySnapshot {
+                id: id.clone(),
+                channel: "default".into(),
+                priority,
+                accent: None,
+                views,
+            },
+        ))));
+        id
+    }
+    fn advance(&mut self, dt: Duration) -> bool {
+        self.now += dt;
+        self.stage.expire(self.now);
+        self.stage.advance(dt.as_secs_f32(), self.now)
+    }
+    fn settle(&mut self) {
+        for _ in 0..400 {
+            self.advance(Duration::from_millis(7));
+            if self.stage.is_settled() && self.stage.next_deadline().is_none() {
+                return;
+            }
+        }
+        panic!("Stage did not settle");
+    }
+    fn blob(&self, id: BlobId) -> &SceneBlob {
+        self.stage
+            .frame()
+            .blobs
+            .iter()
+            .find(|b| b.id == id)
+            .unwrap()
+    }
+    fn open(&mut self) {
+        let p = self.blob(BlobId::Anchor(Anchor::Primary)).contour.center;
+        self.input(Input::Down(p));
+        self.input(Input::Up(p));
+    }
+    fn capture(&mut self, stats: Option<&Stats>) -> Result<Pixels> {
+        self.gpu.draw(&self.stage, stats)?;
+        self.gpu.capture(self.extent)
+    }
+    fn pixel(&self, image: &Pixels, p: Point) -> [u8; 4] {
+        pixel(
+            image,
+            (p.x * self.scale).floor() as i32,
+            (p.y * self.scale).floor() as i32,
+        )
+    }
+}
+
+fn pixel(image: &Pixels, x: i32, y: i32) -> [u8; 4] {
+    let x = u32::try_from(x - image.left).unwrap();
+    let y = u32::try_from(y - image.top).unwrap();
+    assert!(x < image.width && y < image.height);
+    let i = ((y * image.width + x) * 4) as usize;
+    image.bgra[i..i + 4].try_into().unwrap()
 }
 
 #[test]
-#[ignore = "requires a Windows desktop with hardware D3D11 and DirectComposition"]
-fn flip_chain_readback_preserves_physical_hairline_and_masks_content() -> Result<()> {
-    // An odd width exercises RowPitch padding on readback.
-    let (width, height) = (953, 400);
-    let window = window(width, height, WINDOW_EX_STYLE(0))?;
-    let mut renderer = Renderer::new(window.0, width as u32, height as u32)?;
-    // SAFETY: The test owns this live composition swap chain.
-    let desc = unsafe { renderer.chain.GetDesc1()? };
-    assert_eq!(desc.BufferCount, 3);
-    assert!(matches!(
-        desc.SwapEffect,
-        DXGI_SWAP_EFFECT_FLIP_DISCARD | DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL
-    ));
-    assert!(renderer.content.is_none());
-    let mut first_view = None;
-    for scale in [1.0, 1.5, 2.0] {
-        let scene = Scene {
-            center_x: 476.0,
-            top: 8.0 * scale,
-            width: 216.0 * scale,
-            height: 34.0 * scale,
-            radius: 17.0 * scale,
-            exponent: 2.0,
-            hover: 0.0,
-            morph: 0.0,
-            dpi_scale: scale,
-        };
-        let frame = renderer.draw(&scene, None, true)?.unwrap();
+fn directwrite_numeric_cells_match_the_cached_shaped_run_and_baseline() -> Result<()> {
+    let _apartment = Apartment::init()?;
+    let layouts = TextLayouts::new()?;
+    for style in [TextStyle::Caption, TextStyle::Metric, TextStyle::Kpi] {
+        let run = "08:19";
+        let metrics = style.metrics();
+        let (layout, measured) = layouts.layout(run, text::Face::Text(style), f32::MAX, 1)?;
+        assert_eq!(layouts.measure(run, style, f32::MAX, 1), measured);
         assert_eq!(
-            renderer.content.as_ref().map(|c| &c.view),
-            first_view.as_ref()
+            layouts.layout(run, text::Face::Text(style), f32::MAX, 1)?.0,
+            layout
         );
-        assert_eq!((frame.width, frame.height), (width as u32, height as u32));
-        assert_eq!(frame.bgra.len(), (width * height * 4) as usize);
-        let x = scene.center_x as u32;
-        let top = scene.top as u32;
-        let bottom = (scene.top + scene.height) as u32;
-        assert_eq!(pixel(&frame, 0, 0), [0; 4]);
-        assert!((44..=46).contains(&pixel(&frame, x, top)[0]));
-        assert_eq!(pixel(&frame, x, top + 1), [0, 0, 0, 255]);
-        assert!((20..=22).contains(&pixel(&frame, x, bottom - 1)[0]));
-        assert!(pixel(&frame, x, bottom + 1)[3] > pixel(&frame, x, bottom + 6)[3]);
-
-        let stats = Stats {
-            frame: 42,
-            interval_ms: 6.94,
-            fps: 144.0,
-            dropped: 1,
-            displayed: Some(Default::default()),
-            ..Default::default()
-        };
-        let overlay = renderer.draw(&scene, Some(&stats), true)?.unwrap();
-        let view = &renderer.content.as_ref().unwrap().view;
-        assert_eq!(view, first_view.get_or_insert_with(|| view.clone()));
-        let mut bound = [None];
-        // SAFETY: The output slot receives the shader view currently bound to t0.
-        unsafe { renderer.context.PSGetShaderResources(0, Some(&mut bound)) };
-        assert!(bound[0].is_none());
-        assert!(overlay.bgra.chunks_exact(4).any(|p| p[0] > 128));
-        for (plain, ink) in frame.bgra.chunks_exact(4).zip(overlay.bgra.chunks_exact(4)) {
-            assert_eq!(plain[3], ink[3]);
-            if plain[3] < 255 {
-                assert_eq!(plain, ink);
-            }
+        let cells = layouts.measure_cells(run, style, f32::MAX).unwrap();
+        assert_eq!(cells.len(), 5);
+        let mut glyphs = [DWRITE_CLUSTER_METRICS::default(); 5];
+        let mut lines = [DWRITE_LINE_METRICS::default()];
+        let mut count = 0;
+        let (mut leading, mut trailing, mut minimum) = (0., 0., 0.);
+        // SAFETY: All outputs have room for this five-cluster single-line run.
+        unsafe {
+            layout.GetClusterMetrics(Some(&mut glyphs), &mut count)?;
+            assert_eq!(count, 5);
+            layout.GetLineMetrics(Some(&mut lines), &mut count)?;
+            layout.GetCharacterSpacing(0, &mut leading, &mut trailing, &mut minimum, None)?;
         }
-        assert_eq!(renderer.draw(&scene, None, true)?.unwrap().bgra, frame.bgra);
-        assert!(renderer.draw(&scene, None, false)?.is_none());
-
-        // The same glyphs now straddle the SDF: only the pixel shader can clip them.
-        let narrow = Scene {
-            width: scene.height,
-            ..scene
-        };
-        let clipped = renderer.draw(&narrow, Some(&stats), true)?.unwrap();
-        let outside = (narrow.center_x + narrow.width * 0.5 + 1.0).ceil() as u32;
-        let mut visible_before_clipping = 0;
-        for y in top..bottom {
-            for x in outside..(scene.center_x + scene.width * 0.5) as u32 {
-                if pixel(&overlay, x, y)[0] > 128 {
-                    assert_eq!(pixel(&clipped, x, y)[0], 0);
-                    visible_before_clipping += 1;
-                }
-            }
+        assert_eq!(count, 1);
+        assert!((leading + trailing - metrics.tracking * metrics.size).abs() < 0.001);
+        assert!((lines[0].height - metrics.line_height).abs() < 0.01);
+        assert!(
+            lines[0].baseline > metrics.line_height * 0.5
+                && lines[0].baseline < metrics.line_height
+        );
+        let mut offset = 0.;
+        for ((x, width), glyph) in cells.iter().zip(glyphs) {
+            assert!((x - offset).abs() < 0.01);
+            assert!((width - glyph.width).abs() < 0.01);
+            offset += glyph.width;
         }
-        assert!(visible_before_clipping > 0);
+        assert!((offset - measured.width).abs() < 0.01);
+        for i in [1, 3, 4] {
+            assert!((cells[0].1 - cells[i].1).abs() < 0.01);
+        }
+        assert!(
+            layouts
+                .measure_cells(run, style, measured.width - 1.)
+                .is_none()
+        );
+    }
+    assert!(
+        layouts
+            .measure_cells("0\n8", TextStyle::Kpi, 200.)
+            .is_none()
+    );
+    layouts.check()
+}
+
+#[test]
+fn dpi_changes_reuse_the_compact_chain_and_keep_the_stroke_one_physical_pixel() -> Result<()> {
+    let mut d = Desktop::new(1., false)?;
+    d.activity("first", 1, ActivityViews::default());
+    let mut identity = None;
+    let mut old_target = None;
+    let mut first_frame = None;
+    for scale in [1., 1.5, 1., 2., 1.] {
+        if d.scale != scale {
+            d.gpu.set_scale(scale);
+            d.scale = scale;
+            let area = Rect::new(0., 0., d.extent.0 as f32 / scale, d.extent.1 as f32 / scale);
+            d.input(Input::Viewport(Viewport {
+                monitor: area,
+                work: area,
+            }));
+        }
+        d.settle();
+        let image = d.capture(None)?;
+        let c = &d.stage.frame().clusters[0];
+        let s = &d.gpu.pool[d.gpu.order[0]];
+        let target = &s.buffers.as_ref().unwrap().layers.targets[0];
+        let pair = (s.chain.clone(), s.visual.clone());
+        assert_eq!(&pair, identity.get_or_insert_with(|| pair.clone()));
+        if let Some(previous) = old_target.replace(target.clone()) {
+            assert_ne!(&previous, target);
+        }
+        let mut dpi = (0., 0.);
+        // SAFETY: The fixture owns this composition swap chain and its device.
+        let desc = unsafe {
+            target.GetDpi(&mut dpi.0, &mut dpi.1);
+            s.chain.GetDesc1()?
+        };
+        assert_eq!(dpi, (scale * 96., scale * 96.));
+        assert_eq!((desc.Width, desc.Height), s.size);
+        assert_eq!(desc.BufferCount, 3);
+        assert!(matches!(
+            desc.SwapEffect,
+            DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL | DXGI_SWAP_EFFECT_FLIP_DISCARD
+        ));
+        assert_eq!(desc.AlphaMode, DXGI_ALPHA_MODE_PREMULTIPLIED);
+        assert_eq!(desc.Format, DXGI_FORMAT_B8G8R8A8_UNORM);
+        assert_eq!(s.size, c.bucket(scale));
+        assert!(s.size.0.is_multiple_of(64) && s.size.1.is_multiple_of(64));
+        let x = (d.extent.0 / 2) as i32;
+        let top = (8. * scale) as i32;
+        let bottom = (42. * scale) as i32;
+        assert!((44..=47).contains(&pixel(&image, x, top)[0]));
+        assert_eq!(pixel(&image, x, top + 1), [0, 0, 0, 255]);
+        assert!((20..=22).contains(&pixel(&image, x, bottom - 1)[0]));
+        assert!(pixel(&image, x, bottom + 1)[3] > pixel(&image, x, bottom + 6)[3]);
+        if scale == 1. {
+            assert_eq!(
+                &image.bgra,
+                first_frame.get_or_insert_with(|| image.bgra.clone())
+            );
+        }
     }
     Ok(())
 }
 
 #[test]
-#[ignore = "requires a Windows desktop with hardware D3D11 and DirectComposition"]
-fn expanded_shadow_follows_gaussian_falloff_through_both_offsets() -> Result<()> {
-    let window = window(714, 300, WINDOW_EX_STYLE(0))?;
-    let mut renderer = Renderer::new(window.0, 714, 300)?;
-    let scene = Scene {
-        center_x: 357.0,
-        top: 12.0,
-        width: 570.0,
-        height: 216.0,
-        radius: 57.0,
-        exponent: 3.6,
-        hover: 0.0,
-        morph: 1.0,
-        dpi_scale: 1.5,
+fn expanded_shadow_matches_both_gaussian_layers_after_rebuilding_the_pipeline() -> Result<()> {
+    let mut old = None;
+    for _ in 0..2 {
+        let mut d = Desktop::new(1.5, false)?;
+        d.activity("first", 1, ActivityViews::default());
+        d.settle();
+        d.open();
+        d.settle();
+        let r = d.blob(BlobId::Expanded(Anchor::Primary)).contour.rect();
+        assert_eq!(r.height, 144.);
+        let image = d.capture(None)?;
+        let bottom = (r.bottom() * d.scale).round() as i32;
+        let x = (r.midpoint().x * d.scale).round() as i32;
+        for (dy, expected) in [
+            (0, 111),
+            (3, 96),
+            (12, 61),
+            (15, 55),
+            (19, 48),
+            (42, 14),
+            (55, 4),
+            (66, 0),
+        ] {
+            let alpha = pixel(&image, x, bottom + dy)[3];
+            assert!(
+                alpha.abs_diff(expected) <= 2,
+                "offset {dy}, alpha {alpha}, expected {expected}"
+            );
+        }
+        if let Some(bytes) = &old {
+            assert_eq!(&image.bgra, bytes);
+        }
+        old = Some(image.bgra);
+    }
+    Ok(())
+}
+
+fn read_first_layer(d: &Desktop) -> Result<Pixels> {
+    let surface = &d.gpu.pool[d.gpu.order[0]];
+    let origin = surface.offset.unwrap();
+    let view = &surface.buffers.as_ref().unwrap().layers.view;
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+    // SAFETY: The staging copy owns its storage. Read subresource zero using
+    // the driver's RowPitch and unmap before releasing its last reference.
+    unsafe {
+        let source: ID3D11Texture2D = view.GetResource()?.cast()?;
+        source.GetDesc(&mut desc);
+        desc.BindFlags = 0;
+        desc.MiscFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        desc.Usage = D3D11_USAGE_STAGING;
+        let copy = created(|out| d.gpu.device.CreateTexture2D(&desc, None, Some(out)))?;
+        d.gpu.context.CopyResource(&copy, &source);
+        d.gpu
+            .context
+            .Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+        let mut bgra = Vec::with_capacity((desc.Width * desc.Height * 4) as usize);
+        for y in 0..desc.Height {
+            let row = map.pData.cast::<u8>().add((y * map.RowPitch) as usize);
+            bgra.extend_from_slice(slice::from_raw_parts(row, desc.Width as usize * 4));
+        }
+        d.gpu.context.Unmap(&copy, 0);
+        Ok(Pixels {
+            left: origin.0.round() as i32,
+            top: origin.1.round() as i32,
+            width: desc.Width,
+            height: desc.Height,
+            bgra,
+        })
+    }
+}
+
+#[test]
+fn sdf_discards_stats_ink_painted_outside_the_idle_blob() -> Result<()> {
+    let mut d = Desktop::new(1., false)?;
+    d.input(Input::IdleVisible(true));
+    d.settle();
+    let stats = Stats {
+        frame: 123456789,
+        interval_ms: 6.94,
+        fps: 144.,
+        dropped: 1,
+        ..Default::default()
     };
-    let frame = renderer.draw(&scene, None, true)?.unwrap();
-    // Exact half-plane Gaussian integrals truncated at ±2σ, sampled at pixel centers.
-    for (y, expected) in [
-        (228, 111),
-        (231, 96),
-        (240, 61),
-        (243, 55),
-        (247, 48),
-        (270, 14),
-        (283, 4),
-    ] {
-        let alpha = pixel(&frame, 357, y)[3];
+    let frame = d.capture(Some(&stats))?;
+    let contour = d.blob(BlobId::Anchor(Anchor::Primary)).contour;
+    let layer = read_first_layer(&d)?;
+    let mut bound = [None];
+    // SAFETY: One output slot receives the shader view currently bound to t0.
+    unsafe {
+        d.gpu.context.PSGetShaderResources(0, Some(&mut bound));
+    }
+    assert!(bound[0].is_none());
+    let mut unmasked = 0;
+    let mut masked = 0;
+    for y in frame.top..frame.top + frame.height as i32 {
+        for x in frame.left..frame.left + frame.width as i32 {
+            let bgra = pixel(&layer, x, y);
+            if bgra[0] <= 80 {
+                continue;
+            }
+            let sdf = contour.sdf(Point::new(x as f32 + 0.5, y as f32 + 0.5));
+            let out = pixel(&frame, x, y);
+            if sdf > 1. {
+                assert_eq!(&out[..3], &[0; 3]);
+                masked += 1;
+            } else if sdf < -2. {
+                assert!(out[0].abs_diff(bgra[0]) <= 1);
+                unmasked += 1;
+            }
+        }
+    }
+    assert!(
+        masked > 10 && unmasked > 10,
+        "raw glyph pixels inside={unmasked} outside={masked}"
+    );
+    Ok(())
+}
+
+#[test]
+fn attached_expansion_couples_its_anchor_and_reduced_motion_paints_in_z_order() -> Result<()> {
+    let red = View::canvas(
+        24.,
+        16.,
+        vec![CanvasOp::Rect {
+            rect: Rect::new(0., 0., 24., 16.),
+            corner: 0.,
+            color: Color::rgb(0xff0000),
+        }],
+    );
+    for reduced in [false, true] {
+        let mut d = Desktop::new(1., reduced)?;
+        d.activity(
+            "first",
+            1,
+            ActivityViews {
+                compact_leading: Some(red.clone()),
+                ..Default::default()
+            },
+        );
+        d.settle();
+        let original = d.capture(None)?;
+        let mut ink = None;
+        d.stage.draw_commands(|c| {
+            if matches!(c.paint, Paint::Canvas(_)) {
+                ink = Some(c.rect.midpoint());
+            }
+        });
+        let ink = ink.unwrap();
+        assert_eq!(d.pixel(&original, ink), [0, 0, 255, 255]);
+        d.open();
+        d.advance(Duration::from_millis(1));
+        if reduced {
+            let upper = d.blob(BlobId::Expanded(Anchor::Primary)).contour;
+            assert!(upper.sdf(ink) < -2.);
+            let image = d.capture(None)?;
+            assert_eq!(
+                d.pixel(&image, ink),
+                [0, 0, 0, 255],
+                "upper opaque body covers lower Canvas"
+            );
+        }
+        d.settle();
+        let image = d.capture(None)?;
+        let a = d.blob(BlobId::Anchor(Anchor::Primary)).contour;
+        let b = d.blob(BlobId::Expanded(Anchor::Primary)).contour;
+        let gap = Point::new(a.center.x, (a.rect().bottom() + b.rect().y) * 0.5);
+        assert!(a.sdf(gap) > 0. && b.sdf(gap) > 0.);
+        let cluster = &d.stage.frame().clusters[0];
+        assert_eq!(cluster.blobs().len(), 2);
+        let alpha = d.pixel(&image, gap)[3];
+        if reduced {
+            assert!(cluster.couplings().is_empty() && alpha < 230);
+        } else {
+            assert!(cluster.couplings().iter().any(|e| e.k > 0.) && alpha > 245);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_static_cluster_skips_present_while_another_cluster_animates() -> Result<()> {
+    let mut d = Desktop::new(1., false)?;
+    let id = ActivityId::new("test", "parked");
+    d.input(Input::Restore(id.clone(), Placement::clamped(0.22, 0.75)));
+    d.activity("parked", 1, ActivityViews::default());
+    d.activity("dock", 2, ActivityViews::default());
+    d.settle();
+    d.capture(None)?;
+    let parked = BlobId::Anchor(Anchor::Detached(id));
+    let index = d
+        .gpu
+        .pool
+        .iter()
+        .position(|s| s.members.contains(&parked))
+        .unwrap();
+    assert_eq!(d.gpu.order.len(), 2);
+    let baseline = d.gpu.pool[index].presents;
+    let total = d.gpu.presents;
+    let primary = *d.gpu.order.iter().find(|i| **i != index).unwrap();
+    let initial = d.gpu.pool[primary].size;
+    d.open();
+    for _ in 0..180 {
+        if d.advance(Duration::from_millis(7)) {
+            d.gpu.draw(&d.stage, None)?;
+        }
+    }
+    let expanded = d.gpu.pool[primary].size;
+    assert!(expanded.0 > initial.0 && expanded.1 > initial.1);
+    assert_eq!(d.gpu.pool[index].presents, baseline);
+    assert!(d.gpu.presents > total);
+    d.input(Input::OutsideDown);
+    let mut deferred = false;
+    for _ in 0..180 {
+        if !d.advance(Duration::from_millis(7)) {
+            continue;
+        }
+        d.gpu.draw(&d.stage, None)?;
+        let ci = d.gpu.order.iter().position(|&i| i == primary).unwrap();
+        let c = &d.stage.frame().clusters[ci];
+        if !c.settled && c.bucket(1.).1 < expanded.1 {
+            assert!(d.gpu.pool[primary].size.1 >= expanded.1);
+            deferred = true;
+        }
+    }
+    assert!(deferred && d.stage.is_settled());
+    assert_eq!(d.gpu.pool[primary].size, initial);
+    assert_eq!(d.gpu.pool[index].presents, baseline);
+    let before = d.gpu.presents;
+    for _ in 0..5 {
+        assert!(!d.advance(Duration::from_millis(100)));
+        d.gpu.draw(&d.stage, None)?;
+    }
+    assert_eq!(d.gpu.presents, before);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an unoccluded desktop exposing DXGI display statistics"]
+fn visible_chain_reports_advancing_present_and_refresh_counts() -> Result<()> {
+    let mut d = Desktop::new(1., false)?;
+    d.activity("first", 1, ActivityViews::default());
+    d.settle();
+    d.window.visible(true);
+    d.open();
+    let mut first = None;
+    let until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < until {
+        d.advance(Duration::from_millis(7));
+        d.gpu.draw(&d.stage, Some(&Stats::default()))?;
+        // SAFETY: Wait for one visible DWM composition before comparing its counters.
+        unsafe { DwmFlush()? };
+        match d.gpu.statistics() {
+            Ok(Some((_, s))) => {
+                let base = first.get_or_insert(s);
+                if s.PresentCount > base.PresentCount
+                    && s.PresentRefreshCount > base.PresentRefreshCount
+                    && s.SyncQPCTime > base.SyncQPCTime
+                {
+                    return Ok(());
+                }
+            }
+            Err(e) if e.code() == DXGI_ERROR_FRAME_STATISTICS_DISJOINT => first = None,
+            Err(e) => return Err(e),
+            Ok(None) => {}
+        }
+    }
+    panic!("driver did not report displayed and refreshed frames");
+}
+
+#[test]
+fn blurred_replacement_keeps_title_ink_through_the_crossfade() -> Result<()> {
+    use island_core::view::ContentTransition;
+    let mut d = Desktop::new(1.5, false)?;
+    let title = |name| ActivityViews {
+        compact_leading: Some(
+            View::text_with(
+                name,
+                TextStyle::Subtitle,
+                Some(Color::TEXT_PRIMARY),
+                Some(ContentTransition::Blur),
+            )
+            .key("title"),
+        ),
+        ..Default::default()
+    };
+    d.activity("first", 1, title("08:08"));
+    d.settle();
+    d.capture(None)?;
+    d.activity("first", 1, title("00:00"));
+    for ms in [16, 24, 40] {
+        d.advance(Duration::from_millis(ms));
+        let image = d.capture(None)?;
+        let mut regions = Vec::new();
+        d.stage.draw_commands(|c| {
+            if matches!(c.paint, Paint::Text(_)) && c.blur > 0.05 && c.opacity > 0.1 {
+                regions.push(c.rect);
+            }
+        });
+        assert!(!regions.is_empty(), "expected an active blur sample");
+        let brightest = regions
+            .iter()
+            .flat_map(|r| {
+                let x = (r.x * d.scale).ceil() as i32..(r.right() * d.scale).floor() as i32;
+                let y = (r.y * d.scale).ceil() as i32..(r.bottom() * d.scale).floor() as i32;
+                x.flat_map(move |x| y.clone().map(move |y| (x, y)))
+            })
+            .map(|(x, y)| pixel(&image, x, y)[0])
+            .max()
+            .unwrap();
         assert!(
-            alpha.abs_diff(expected) <= 1,
-            "y={y}: alpha={alpha}, expected {expected}"
+            brightest > 15,
+            "title disappeared during blur, brightest={brightest} at {ms} ms"
         );
     }
-    for y in 294..300 {
-        assert_eq!(pixel(&frame, 357, y), [0; 4]);
-    }
-    let stats = Stats::default();
-    let overlay = renderer.draw(&scene, Some(&stats), true)?.unwrap();
-    drop(renderer);
-    let mut rebuilt = Renderer::new(window.0, 714, 300)?;
-    assert_eq!(rebuilt.draw(&scene, None, true)?.unwrap().bgra, frame.bgra);
-    assert!(rebuilt.content.is_none());
-    assert_eq!(
-        rebuilt.draw(&scene, Some(&stats), true)?.unwrap().bgra,
-        overlay.bgra
+    Ok(())
+}
+
+#[test]
+fn rigid_detached_translation_changes_only_the_visual_offset() -> Result<()> {
+    let mut d = Desktop::new(1., false)?;
+    let id = ActivityId::new("test", "parked");
+    d.input(Input::Restore(id.clone(), Placement::clamped(0.25, 0.65)));
+    d.activity(
+        "parked",
+        1,
+        ActivityViews {
+            compact_leading: Some(View::text("17", TextStyle::Metric)),
+            ..Default::default()
+        },
     );
+    d.settle();
+    d.capture(None)?;
+    let blob = BlobId::Anchor(Anchor::Detached(id.clone()));
+    let idx = d
+        .gpu
+        .pool
+        .iter()
+        .position(|s| s.members.contains(&blob))
+        .unwrap();
+    let start = d.blob(blob).contour.center;
+    d.input(Input::Restore(id, Placement::clamped(0.47, 0.75)));
+    d.advance(Duration::from_millis(7));
+    d.gpu.draw(&d.stage, None)?;
+    let baseline = d.gpu.pool[idx].presents;
+    let old = d.gpu.pool[idx].offset.unwrap();
+    for _ in 0..12 {
+        d.advance(Duration::from_millis(7));
+        d.gpu.draw(&d.stage, None)?;
+    }
+    let s = &d.gpu.pool[idx];
+    assert!(
+        start.x
+            < d.stage
+                .frame()
+                .blobs
+                .iter()
+                .find(|b| matches!(&b.id, BlobId::Anchor(Anchor::Detached(_))))
+                .unwrap()
+                .contour
+                .center
+                .x
+                - 20.
+    );
+    let new = s.offset.unwrap();
+    assert!(new.0 > old.0 + 20.);
+    assert_eq!(
+        s.presents, baseline,
+        "rigid translation must only commit DComp offsets"
+    );
+    Ok(())
+}
+
+fn paint_first_layer(
+    d: &mut Desktop,
+    mut select: impl FnMut(&mut island_core::DrawCommand<'_>) -> bool,
+) -> Result<Pixels> {
+    let surface = &d.gpu.pool[d.gpu.order[0]];
+    let origin = surface.offset.unwrap();
+    let layers = &surface.buffers.as_ref().unwrap().layers;
+    let mut result = Ok(());
+    // SAFETY: The test paints selected DrawCommands from Stage into its own
+    // offscreen target and unbinds it before mapping the D3D11 staging copy.
+    unsafe {
+        let painter = &mut d.gpu.painter;
+        painter.dc.SetTarget(&layers.targets[0]);
+        painter.dc.BeginDraw();
+        painter.dc.Clear(None);
+        d.stage.draw_commands(|mut c| {
+            if result.is_ok() && select(&mut c) {
+                result = painter.command(c, (origin.0 / d.scale, origin.1 / d.scale), layers, 0);
+            }
+        });
+        painter.dc.EndDraw(None, None)?;
+        painter.dc.SetTarget(None);
+    }
+    result?;
+    read_first_layer(d)
+}
+
+fn digit_layer(d: &mut Desktop, which: usize, mask: bool) -> Result<(Pixels, Rect)> {
+    let mut index = 0;
+    let mut window = None;
+    let image = paint_first_layer(d, |c| {
+        let Some(w) = c.digit_window else {
+            return false;
+        };
+        let selected = index == which;
+        index += 1;
+        if selected {
+            window = Some(w);
+            if !mask {
+                c.digit_window = None;
+            }
+        }
+        selected
+    })?;
+    Ok((image, window.expect("rolling glyph")))
+}
+
+#[test]
+fn gaussian_blur_preserves_the_centroid_of_fixed_white_geometry() -> Result<()> {
+    fn centroid(p: &Pixels) -> (f64, f64) {
+        let (mut weight, mut x, mut y) = (0., 0., 0.);
+        for (i, px) in p.bgra.chunks_exact(4).enumerate() {
+            let mass = f64::from(px[3]);
+            weight += mass;
+            x += ((i % p.width as usize) as f64 + 0.5) * mass;
+            y += ((i / p.width as usize) as f64 + 0.5) * mass;
+        }
+        assert!(weight > 10000., "white rectangle has no ink");
+        (x / weight, y / weight)
+    }
+    for scale in [1., 1.5, 2.] {
+        let mut d = Desktop::new(scale, false)?;
+        let shape = View::canvas(
+            32.,
+            24.,
+            vec![CanvasOp::Rect {
+                rect: Rect::new(7., 5., 18., 14.),
+                corner: 0.,
+                color: Color::TEXT_PRIMARY,
+            }],
+        );
+        d.activity(
+            "first",
+            1,
+            ActivityViews {
+                compact_leading: Some(shape),
+                ..Default::default()
+            },
+        );
+        d.settle();
+        d.capture(None)?;
+        let plain = paint_first_layer(&mut d, |c| matches!(c.paint, Paint::Canvas(_)))?;
+        let (x, y) = centroid(&plain);
+        for sigma in [1., 2., 4.] {
+            let blurred = paint_first_layer(&mut d, |c| {
+                c.blur = sigma;
+                matches!(c.paint, Paint::Canvas(_))
+            })?;
+            let (bx, by) = centroid(&blurred);
+            assert!(
+                (x - bx).abs() <= 1. && (y - by).abs() <= 1.,
+                "scale={scale}, sigma={sigma}, centroid=({x:.2},{y:.2})->({bx:.2},{by:.2})"
+            );
+            assert!(
+                blurred
+                    .bgra
+                    .chunks_exact(4)
+                    .zip(plain.bgra.chunks_exact(4))
+                    .any(|(soft, hard)| soft[3] > 10 && hard[3] == 0),
+                "Gaussian blur should spread beyond the source"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn numeric_glyphs_fade_through_four_dip_at_both_window_edges() -> Result<()> {
+    use island_core::view::ContentTransition;
+    let mut d = Desktop::new(1.5, false)?;
+    let digits = |s| ActivityViews {
+        compact_leading: Some(
+            View::text_with(
+                s,
+                TextStyle::Kpi,
+                Some(Color::TEXT_PRIMARY),
+                Some(ContentTransition::Numeric),
+            )
+            .key("left"),
+        ),
+        ..Default::default()
+    };
+    d.activity("first", 1, digits("0"));
+    d.settle();
+    d.capture(None)?;
+    d.activity("first", 1, digits("8"));
+    let mut covered = [0; 3];
+    for ms in [25, 20, 20, 25, 25] {
+        d.advance(Duration::from_millis(ms));
+        d.capture(None)?;
+        let mut count = 0;
+        d.stage
+            .draw_commands(|c| count += usize::from(c.digit_window.is_some()));
+        for i in 0..count {
+            let (reference, w) = digit_layer(&mut d, i, false)?;
+            let (masked, _) = digit_layer(&mut d, i, true)?;
+            for y in (w.y * d.scale).ceil() as i32 - 3..(w.bottom() * d.scale).floor() as i32 + 3 {
+                for x in (w.x * d.scale).ceil() as i32 + 1..(w.right() * d.scale).floor() as i32 - 1
+                {
+                    let alpha = pixel(&reference, x, y)[3];
+                    if alpha < 20 {
+                        continue;
+                    }
+                    let py = (y as f32 + 0.5) / d.scale;
+                    let gradient = |y: f32| ((y - w.y).min(w.bottom() - y) / 4.).clamp(0., 1.);
+                    let gain = gradient(py);
+                    // The opacity brush is filtered at the target's physical DPI.
+                    let aa = 0.5 / d.scale;
+                    let ends = [gradient(py - aa), gradient(py + aa)];
+                    let lo = (f32::from(alpha) * ends[0].min(ends[1])).floor() as u8;
+                    let hi = (f32::from(alpha) * ends[0].max(ends[1])).ceil() as u8;
+                    let actual = pixel(&masked, x, y)[3];
+                    assert!(
+                        (lo.saturating_sub(2)..=hi.saturating_add(2)).contains(&actual),
+                        "x={x}, y={py}, window={w:?}, base={alpha}, gain={gain}, actual={actual}, expected={lo}..{hi}"
+                    );
+                    if (0.15..0.85).contains(&gain) {
+                        covered[usize::from(py > w.midpoint().y)] += 1;
+                    }
+                    if gain == 1. {
+                        covered[2] += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        covered.into_iter().all(|n| n > 5),
+        "upper/lower/middle={covered:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn three_blob_liquid_bridge_matches_hit_region_and_shader_at_the_same_pixel() -> Result<()> {
+    use crate::{native::Display, region::InputRegion};
+    use island_core::geometry::smooth_min;
+    use windows::Win32::Graphics::Gdi::{
+        CreateRectRgn, DeleteObject, GetWindowRgn, PtInRegion, RGN_ERROR,
+    };
+
+    let mut d = Desktop::new(2., false)?;
+    for (id, priority) in [("first", 3), ("second", 2), ("third", 1)] {
+        d.activity(id, priority, ActivityViews::default());
+    }
+    d.settle();
+    let a = d.blob(BlobId::Anchor(Anchor::Primary)).contour;
+    let b = d.blob(BlobId::Anchor(Anchor::Minimal)).contour;
+    let gap_x = (a.rect().right() + b.rect().x) * 0.5;
+    d.input(Input::Down(a.center));
+    d.input(Input::Move(Point::new(gap_x, a.center.y + 33.)));
+    d.settle();
+    let image = d.capture(None)?;
+    let frame = d.stage.frame();
+    let c = &frame.clusters[0];
+    assert!(
+        c.settled && c.blobs().len() == 3,
+        "expected a settled three-Blob drag cluster"
+    );
+    let [e1, e2] = c.couplings() else {
+        panic!("expected two positive links: {:?}", c.couplings())
+    };
+    let third = [e2.a, e2.b]
+        .into_iter()
+        .find(|&i| i != e1.a && i != e1.b)
+        .expect("links must connect all three Blobs");
+
+    // Sample the physical pixel just below the gap, where both two-Blob
+    // bridges stop short and the connected three-Blob fold fills the gap.
+    let px = (gap_x * d.scale) as i32 - 4;
+    let py = ((a.center.y + 4.) * d.scale) as i32;
+    let p = Point::new((px as f32 + 0.5) / d.scale, (py as f32 + 0.5) / d.scale);
+    let dist = |slot: u8| frame.blobs[c.blobs()[slot as usize]].contour.sdf(p);
+    let first = smooth_min(dist(e1.a), dist(e1.b), e1.k);
+    let pair = first.min(smooth_min(dist(e2.a), dist(e2.b), e2.k));
+    let combined = smooth_min(first, dist(third), e2.k);
+    assert!(
+        pair > 0.8 && combined < -2.,
+        "pair={pair}, folded={combined}"
+    );
+    let rect = RECT {
+        right: d.extent.0 as i32,
+        bottom: d.extent.1 as i32,
+        ..Default::default()
+    };
+    let display = Display {
+        rect,
+        work: rect,
+        scale: d.scale,
+        hz: 144,
+    };
+    let input = Window::new(w!("Island liquid bridge HRGN"), Default::default(), rect)?;
+    InputRegion::default().update(&input, display, frame)?;
+    // SAFETY: GetWindowRgn returns an independent copy into the owned HRGN.
+    // Read our pixel's membership before deleting that copy.
+    let in_region = unsafe {
+        let copy = CreateRectRgn(0, 0, 0, 0);
+        assert!(!copy.is_invalid());
+        let result = GetWindowRgn(input.0, copy);
+        let hit = PtInRegion(copy, px, py).as_bool();
+        let _ = DeleteObject(copy.into());
+        assert_ne!(result, RGN_ERROR);
+        hit
+    };
+    let alpha = pixel(&image, px, py)[3];
+    let hit = d.stage.hit_test(p).is_some();
+    assert!(
+        hit && in_region && alpha >= 250,
+        "sample {p:?}, pair={pair:.3}, folded={combined:.3}, hit={hit}, HRGN={in_region}, alpha={alpha}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "run this test alone to isolate process-wide GPU and handle counters"]
+fn fifty_detach_fuse_cycles_reuse_gpu_pool_and_windows_handles() -> Result<()> {
+    use crate::{native::Display, region::InputRegion};
+    use island_core::stage::StageEvent;
+    use windows::Win32::System::Threading::{
+        GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources, GetProcessHandleCount,
+    };
+
+    fn settle_on_desktop(
+        d: &mut Desktop,
+        input: &Window,
+        display: Display,
+        region: &mut InputRegion,
+    ) -> Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, WM_QUIT,
+        };
+        for _ in 0..240 {
+            let mut msg = MSG::default();
+            // SAFETY: Service messages on the owning STA just as in the production
+            // frame loop, including COM and compositor callbacks during a long run.
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    assert_ne!(msg.message, WM_QUIT);
+                    DispatchMessageW(&msg);
+                }
+            }
+            if d.advance(Duration::from_nanos(1_000_000_000 / 60)) {
+                d.gpu.draw(&d.stage, None)?;
+                if !d.stage.capturing() {
+                    region.update(input, display, d.stage.frame())?;
+                }
+            }
+            if d.stage.is_settled() && d.stage.next_deadline().is_none() {
+                return Ok(());
+            }
+        }
+        panic!("Stage did not settle during drag cycle");
+    }
+
+    #[derive(Debug)]
+    struct Usage {
+        process: u32,
+        gdi: u32,
+        user: u32,
+        local: Option<u64>,
+        nonlocal: Option<u64>,
+    }
+    fn usage(gpu: &Renderer, fence: &ID3D11Query) -> Result<Usage> {
+        // SAFETY: Finish this test's D3D queue and DComp commit before querying
+        // the current process and node zero of the same DXGI adapter.
+        unsafe {
+            gpu.context.End(fence);
+            gpu.context.Flush();
+            let start = Instant::now();
+            let mut done = 0_u32;
+            while done == 0 {
+                gpu.context.GetData(
+                    fence,
+                    Some((&raw mut done).cast()),
+                    size_of_val(&done) as u32,
+                    0,
+                )?;
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "diagnostic GPU fence timed out"
+                );
+                if done == 0 {
+                    std::thread::yield_now();
+                }
+            }
+            gpu.composition.WaitForCommitCompletion()?;
+            DwmFlush()?;
+            windows::Win32::Graphics::Gdi::GdiFlush().ok()?;
+            let process = GetCurrentProcess();
+            let adapter = gpu
+                .device
+                .cast::<IDXGIDevice>()?
+                .GetAdapter()?
+                .cast::<IDXGIAdapter3>()?;
+            let used = |segment| {
+                let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                adapter
+                    .QueryVideoMemoryInfo(0, segment, &mut info)
+                    .ok()
+                    .map(|()| info.CurrentUsage)
+            };
+            let local = used(DXGI_MEMORY_SEGMENT_GROUP_LOCAL);
+            let nonlocal = used(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL);
+            drop(adapter);
+            let gdi = GetGuiResources(process, GR_GDIOBJECTS);
+            let user = GetGuiResources(process, GR_USEROBJECTS);
+            let mut handles = 0;
+            GetProcessHandleCount(process, &mut handles)?;
+            Ok(Usage {
+                process: handles,
+                gdi,
+                user,
+                local,
+                nonlocal,
+            })
+        }
+    }
+
+    let mut d = Desktop::new(1., false)?;
+    d.gpu.capture = false;
+    let rect = RECT {
+        right: d.extent.0 as i32,
+        bottom: d.extent.1 as i32,
+        ..Default::default()
+    };
+    let display = Display {
+        rect,
+        work: rect,
+        scale: d.scale,
+        hz: 60,
+    };
+    let input = Window::new(
+        w!("Island HRGN resource stability"),
+        Default::default(),
+        rect,
+    )?;
+    let mut region = InputRegion::default();
+    let id = d.activity(
+        "first",
+        1,
+        ActivityViews {
+            compact_leading: Some(View::text("17", TextStyle::Metric)),
+            ..Default::default()
+        },
+    );
+    let lifted = BlobId::Anchor(Anchor::Detached(id.clone()));
+    // SAFETY: This event query uses the fixture's device and immediate context.
+    let fence = unsafe {
+        created(|out| {
+            d.gpu.device.CreateQuery(
+                &D3D11_QUERY_DESC {
+                    Query: D3D11_QUERY_EVENT,
+                    ..Default::default()
+                },
+                Some(out),
+            )
+        })?
+    };
+    let landing = Point::new(260., 260.);
+    let dock = display.viewport().dock();
+    settle_on_desktop(&mut d, &input, display, &mut region)?;
+    let cycle = |d: &mut Desktop, region: &mut InputRegion| -> Result<()> {
+        for (start, end, park) in [
+            (
+                d.blob(BlobId::Anchor(Anchor::Primary)).contour.center,
+                landing,
+                true,
+            ),
+            (landing, dock, false),
+        ] {
+            d.input(Input::Down(start));
+            d.input(Input::Move(end));
+            assert!(d.stage.capturing());
+            settle_on_desktop(d, &input, display, region)?;
+            d.input(Input::Up(end));
+            settle_on_desktop(d, &input, display, region)?;
+            assert!(!d.stage.capturing());
+            assert_eq!(d.stage.frame().blobs.iter().any(|b| b.id == lifted), park);
+            assert_eq!(d.gpu.order.len(), if park { 2 } else { 1 });
+            assert!(d.stage.drain_events().any(
+                |e| matches!(e,StageEvent::Placement(ref o,p) if o==&id && p.is_some()==park)
+            ));
+        }
+        Ok(())
+    };
+    let pool = |gpu: &Renderer| -> Result<Vec<_>> {
+        gpu.pool
+            .iter()
+            .map(|s| {
+                let buffers = s
+                    .buffers
+                    .as_ref()
+                    .expect("warmed surface has render resources");
+                assert!(buffers.readback.is_none());
+                // SAFETY: The surface owns the swap chain and its current description.
+                let desc = unsafe { s.chain.GetDesc1()? };
+                assert_eq!((desc.Width, desc.Height), s.size);
+                Ok((
+                    s.chain.as_raw() as usize,
+                    s.visual.as_raw() as usize,
+                    s.size,
+                    desc.BufferCount,
+                    buffers.layers.targets.len(),
+                ))
+            })
+            .collect()
+    };
+
+    const CYCLES: usize = 50;
+    // Exercise a full workload before opening the measurement window. The
+    // Windows graphics runtime initializes background workers during long runs.
+    for _ in 0..5 + CYCLES {
+        cycle(&mut d, &mut region)?;
+    }
+    let initial = pool(&d.gpu)?;
+    // Querying DXGI memory for the first time may start a driver worker.
+    // Initialize the counters themselves before measuring any deltas.
+    let _ = usage(&d.gpu, &fence)?;
+    let before = usage(&d.gpu, &fence)?;
+    let first = d.gpu.presents;
+    for _ in 0..CYCLES {
+        cycle(&mut d, &mut region)?;
+    }
+    let after = usage(&d.gpu, &fence)?;
+    let final_pool = pool(&d.gpu)?;
+    let buckets: Vec<_> = final_pool
+        .iter()
+        .map(|&(_, _, size, buffers, targets)| (size, buffers, targets))
+        .collect();
+    println!(
+        "50 detach/fuse cycles, presents={}, (bucket, swap buffers, D2D layers)={buckets:?}, before={before:?} after={after:?}",
+        d.gpu.presents - first
+    );
+    assert_eq!(
+        initial, final_pool,
+        "swap-chain and visual identities, buffer capacities and layer counts"
+    );
+    assert_eq!(final_pool.len(), 2);
+    assert!(before.gdi > 0 && before.user > 0);
+    assert!(
+        after.process <= before.process && after.gdi <= before.gdi && after.user <= before.user,
+        "before={before:?} after={after:?}"
+    );
+    for (first, last) in [
+        (before.local, after.local),
+        (before.nonlocal, after.nonlocal),
+    ] {
+        assert_eq!(first.is_some(), last.is_some(), "DXGI segment availability");
+        if let (Some(first), Some(last)) = (first, last) {
+            assert!(
+                last <= first,
+                "DXGI segment use in bytes: {first} -> {last}"
+            );
+        }
+    }
     Ok(())
 }

@@ -1,0 +1,298 @@
+use super::{Layers, created};
+use island_core::{
+    scene::{BlobId, Cluster, Frame, MAX_CLUSTER_BLOBS},
+    view::Rect,
+};
+use std::time::{Duration, Instant};
+use windows::{
+    Win32::{
+        Foundation::E_INVALIDARG,
+        Graphics::{
+            Direct2D::ID2D1DeviceContext,
+            Direct3D11::*,
+            DirectComposition::*,
+            Dxgi::{Common::*, *},
+        },
+    },
+    core::Result,
+};
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) struct Blob {
+    center: [f32; 2],
+    half: [f32; 2],
+    radius: f32,
+    exponent: f32,
+    opacity: f32,
+    pub group: u32,
+    stroke: [f32; 4],
+    bottom: f32,
+    key: [f32; 3],
+    contact: [f32; 3],
+    pad: f32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Edge {
+    a: u32,
+    b: u32,
+    k: f32,
+    group: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) struct Constants {
+    count: u32,
+    pub groups: u32,
+    links: u32,
+    pad: u32,
+    pub blobs: [Blob; MAX_CLUSTER_BLOBS],
+    edges: [Edge; MAX_CLUSTER_BLOBS - 1],
+}
+const _: () = assert!(size_of::<Constants>() == 16 + 8 * 80 + 7 * 16);
+
+impl Constants {
+    pub fn from_cluster(frame: &Frame, c: &Cluster, scale: f32, offset: (f32, f32)) -> Self {
+        let mut result = Self {
+            count: c.blobs().len() as u32,
+            ..Default::default()
+        };
+        // Name each connected component by its highest Z slot, then number in paint order.
+        let mut roots = std::array::from_fn::<_, MAX_CLUSTER_BLOBS, _>(|i| i);
+        for e in c.folds() {
+            let (a, b) = (roots[e.a as usize], roots[e.b as usize]);
+            for r in &mut roots {
+                if *r == a || *r == b {
+                    *r = a.max(b);
+                }
+            }
+        }
+        for i in 0..c.blobs().len() {
+            if roots[i] != i {
+                continue;
+            }
+            for (j, &root) in roots.iter().enumerate() {
+                if root == i {
+                    result.blobs[j].group = result.groups;
+                }
+            }
+            result.groups += 1;
+        }
+        for (slot, &i) in c.blobs().iter().enumerate() {
+            let b = &frame.blobs[i];
+            let contour = b.contour;
+            let shape = contour.blob;
+            let half = [shape.width * scale * 0.5, shape.height * scale * 0.5];
+            let snap = |v: f32| if c.settled { v.round() } else { v };
+            let center = [
+                snap(contour.center.x * scale) - offset.0,
+                snap((contour.center.y - shape.height * 0.5) * scale) - offset.1 + half[1],
+            ];
+            let shadow =
+                |s: island_core::scene::Shadow| [s.offset_y * scale, s.sigma * scale, s.opacity];
+            result.blobs[slot] = Blob {
+                center,
+                half,
+                radius: shape.radius * scale,
+                exponent: shape.exponent,
+                opacity: b.opacity,
+                group: result.blobs[slot].group,
+                stroke: [
+                    f32::from(b.stroke.r) / 255.,
+                    f32::from(b.stroke.g) / 255.,
+                    f32::from(b.stroke.b) / 255.,
+                    b.stroke_alpha.0,
+                ],
+                bottom: b.stroke_alpha.1,
+                key: shadow(b.shadows.key),
+                contact: shadow(b.shadows.contact),
+                pad: 0.,
+            };
+        }
+        for (slot, e) in result.edges.iter_mut().zip(c.folds()) {
+            result.links += 1;
+            *slot = Edge {
+                a: e.a.into(),
+                b: e.b.into(),
+                k: e.k * scale,
+                group: result.blobs[e.a as usize].group,
+            };
+        }
+        result
+    }
+
+    // Float cancellation from (world - visual origin) can change the final
+    // mantissa bits on a rigid translation. Compare only local centers with tolerance.
+    pub fn same_raster(mut self, other: &Self) -> bool {
+        for (a, b) in self.blobs.iter_mut().zip(&other.blobs) {
+            if (a.center[0] - b.center[0]).abs() > 0.001
+                || (a.center[1] - b.center[1]).abs() > 0.001
+            {
+                return false;
+            }
+            a.center = b.center;
+        }
+        self == *other
+    }
+}
+
+pub(super) struct Buffers {
+    pub back: ID3D11Texture2D,
+    pub output: ID3D11RenderTargetView,
+    pub layers: Layers,
+    pub readback: Option<ID3D11Texture2D>,
+}
+pub(super) struct Surface {
+    pub visual: IDCompositionVisual,
+    pub chain: IDXGISwapChain1,
+    pub size: (u32, u32),
+    pub offset: Option<(f32, f32)>,
+    pub members: Vec<BlobId>,
+    pub revisions: [u64; MAX_CLUSTER_BLOBS],
+    pub last: Option<Constants>,
+    pub buffers: Option<Buffers>,
+    pub presents: u64,
+}
+
+pub(super) fn offset(bounds: Rect, reference: Rect, scale: f32, settled: bool) -> (f32, f32) {
+    // Keep the reference Blob's local center X and top Y on physical pixels.
+    // Its fractional world translation is carried solely by the visual.
+    let x = reference.center().0 * scale - ((reference.center().0 - bounds.x) * scale).round();
+    let y = reference.y * scale - ((reference.y - bounds.y) * scale).round();
+    if settled {
+        (x.round(), y.round())
+    } else {
+        (x, y)
+    }
+}
+
+impl Surface {
+    pub fn new(
+        factory: &IDXGIFactory2,
+        device: &ID3D11Device,
+        composition: &IDCompositionDevice,
+        size: (u32, u32),
+    ) -> Result<Self> {
+        // SAFETY: The chain, visual and device share the UI thread and adapter.
+        unsafe {
+            let mut desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: size.0,
+                Height: size.1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 3,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                ..Default::default()
+            };
+            let chain = match factory.CreateSwapChainForComposition(device, &desc, None) {
+                Err(e)
+                    if matches!(
+                        e.code(),
+                        DXGI_ERROR_INVALID_CALL | DXGI_ERROR_UNSUPPORTED | E_INVALIDARG
+                    ) =>
+                {
+                    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+                    factory.CreateSwapChainForComposition(device, &desc, None)?
+                }
+                result => result?,
+            };
+            let visual = composition.CreateVisual()?;
+            visual.SetContent(&chain)?;
+            Ok(Self {
+                visual,
+                chain,
+                size,
+                offset: None,
+                members: Vec::with_capacity(MAX_CLUSTER_BLOBS),
+                revisions: [0; MAX_CLUSTER_BLOBS],
+                last: None,
+                buffers: None,
+                presents: 0,
+            })
+        }
+    }
+
+    pub fn resize(
+        &mut self,
+        context: &ID3D11DeviceContext,
+        want: (u32, u32),
+        settled: bool,
+    ) -> Result<Option<Duration>> {
+        let size = if settled {
+            want
+        } else {
+            (self.size.0.max(want.0), self.size.1.max(want.1))
+        };
+        if self.size == size {
+            return Ok(None);
+        }
+        // SAFETY: Release all direct and context-held references to the old back
+        // buffer before resizing. The DComp visual keeps its chain throughout.
+        unsafe {
+            context.OMSetRenderTargets(None, None);
+            self.buffers = None;
+            let start = Instant::now();
+            self.chain.ResizeBuffers(
+                0,
+                size.0,
+                size.1,
+                DXGI_FORMAT_UNKNOWN,
+                DXGI_SWAP_CHAIN_FLAG(0),
+            )?;
+            let elapsed = start.elapsed();
+            self.size = size;
+            self.last = None;
+            Ok(Some(elapsed))
+        }
+    }
+
+    pub fn prepare(
+        &mut self,
+        device: &ID3D11Device,
+        dc: &ID2D1DeviceContext,
+        groups: u32,
+        scale: f32,
+        capture: bool,
+    ) -> Result<&Buffers> {
+        if self
+            .buffers
+            .as_ref()
+            .is_none_or(|b| b.layers.targets.len() < groups as usize)
+        {
+            // SAFETY: Buffer zero and the RTV belong to the current bucket. Only
+            // diagnostic renderers allocate a CPU-readable copy before each flip.
+            unsafe {
+                let back: ID3D11Texture2D = self.chain.GetBuffer(0)?;
+                let output = created(|out| device.CreateRenderTargetView(&back, None, Some(out)))?;
+                let layers = Layers::new(device, dc, self.size, groups, scale)?;
+                let readback = if capture {
+                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                    back.GetDesc(&mut desc);
+                    desc.Usage = D3D11_USAGE_STAGING;
+                    desc.BindFlags = 0;
+                    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                    desc.MiscFlags = 0;
+                    Some(created(|out| {
+                        device.CreateTexture2D(&desc, None, Some(out))
+                    })?)
+                } else {
+                    None
+                };
+                self.buffers = Some(Buffers {
+                    back,
+                    output,
+                    layers,
+                    readback,
+                });
+            }
+        }
+        Ok(self.buffers.as_ref().expect("initialized cluster buffers"))
+    }
+}

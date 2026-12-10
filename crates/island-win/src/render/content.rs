@@ -1,67 +1,96 @@
-use super::{Scene, Stats, created};
+use super::{
+    Stats, created,
+    text::{Face, TextLayouts},
+};
+use island_core::{
+    DrawCommand,
+    layout::Paint,
+    view::{CanvasOp, Color, DecodedImage, Rect, Size, TextStyle, symbol_glyph},
+};
 use std::{
-    cell::OnceCell,
+    collections::HashMap,
     io::{Cursor, Write},
+    mem::ManuallyDrop,
+    sync::{Arc, Weak},
 };
 use windows::{
-    Win32::Graphics::{
-        Direct2D::{Common::*, *},
-        Direct3D11::*,
-        DirectWrite::*,
-        Dxgi::{DXGI_SWAP_CHAIN_DESC1, IDXGIDevice, IDXGISurface},
+    Win32::{
+        Foundation::E_INVALIDARG,
+        Graphics::{
+            Direct2D::{Common::*, *},
+            Direct3D11::*,
+            Dxgi::{Common::*, IDXGIDevice, IDXGIResource1},
+        },
     },
-    core::{Interface, Result, w},
+    core::{Interface, Result},
 };
-use windows_numerics::Vector2;
+use windows_numerics::{Matrix3x2, Vector2};
 
-const CAPTION_SIZE: f32 = 11.0;
-const LINE_HEIGHT: f32 = 14.0;
-const PRIMARY: D2D1_COLOR_F = D2D1_COLOR_F {
-    r: 1.0,
-    g: 1.0,
-    b: 1.0,
-    a: 1.0,
-};
-const SECONDARY: D2D1_COLOR_F = D2D1_COLOR_F {
-    r: 235.0 / 255.0,
-    g: 235.0 / 255.0,
-    b: 245.0 / 255.0,
-    a: 184.0 / 255.0,
-};
-
-struct Glyph {
-    layout: IDWriteTextLayout1,
-    advance: f32,
+fn color(c: Color, opacity: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: f32::from(c.r) / 255.,
+        g: f32::from(c.g) / 255.,
+        b: f32::from(c.b) / 255.,
+        a: f32::from(c.a) / 255. * opacity,
+    }
+}
+fn rect(r: Rect) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: r.x,
+        top: r.y,
+        right: r.right(),
+        bottom: r.bottom(),
+    }
+}
+fn rounded(r: Rect, radius: f32) -> D2D1_ROUNDED_RECT {
+    D2D1_ROUNDED_RECT {
+        rect: rect(r),
+        radiusX: radius,
+        radiusY: radius,
+    }
+}
+fn props(scale: f32, options: D2D1_BITMAP_OPTIONS) -> D2D1_BITMAP_PROPERTIES1 {
+    D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: scale * 96.,
+        dpiY: scale * 96.,
+        bitmapOptions: options,
+        ..Default::default()
+    }
 }
 
-pub(super) struct Content {
-    pub(super) view: ID3D11ShaderResourceView,
-    context: ID2D1DeviceContext,
-    write: IDWriteFactory6,
-    format: IDWriteTextFormat3,
-    tabular: IDWriteTypography,
-    glyphs: [OnceCell<Glyph>; 128],
-    brush: ID2D1SolidColorBrush,
+pub(super) struct Layers {
+    pub view: ID3D11ShaderResourceView,
+    pub targets: Vec<ID2D1Bitmap1>,
+    scratch: ID2D1Bitmap1,
 }
 
-impl Content {
-    pub(super) fn new(
+impl Layers {
+    pub fn new(
         device: &ID3D11Device,
-        dxgi: &IDXGIDevice,
-        desc: &DXGI_SWAP_CHAIN_DESC1,
+        dc: &ID2D1DeviceContext,
+        (width, height): (u32, u32),
+        count: u32,
+        scale: f32,
     ) -> Result<Self> {
-        // SAFETY: D2D and D3D share the same DXGI device and BGRA texture.
-        // SetTarget retains the bitmap; the shader view retains the same texture.
+        // SAFETY: Each array slice is a distinct target of the same DXGI device.
+        // The D3D view is unbound while D2D writes, including when a pooled chain resizes.
         unsafe {
             let texture = created(|out| {
                 device.CreateTexture2D(
                     &D3D11_TEXTURE2D_DESC {
-                        Width: desc.Width,
-                        Height: desc.Height,
+                        Width: width,
+                        Height: height,
                         MipLevels: 1,
-                        ArraySize: 1,
-                        Format: desc.Format,
-                        SampleDesc: desc.SampleDesc,
+                        ArraySize: count,
+                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
                         BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
                         ..Default::default()
                     },
@@ -69,147 +98,553 @@ impl Content {
                     Some(out),
                 )
             })?;
-            let view = created(|out| device.CreateShaderResourceView(&texture, None, Some(out)))?;
-            let surface: IDXGISurface = texture.cast()?;
-            let context = D2D1CreateDevice(dxgi, None)?
-                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
-            let bitmap = context.CreateBitmapFromDxgiSurface(
-                &surface,
-                Some(&D2D1_BITMAP_PROPERTIES1 {
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: desc.Format,
-                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                    },
-                    bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-                    dpiX: 96.0,
-                    dpiY: 96.0,
-                    ..Default::default()
-                }),
-            )?;
-            context.SetTarget(&bitmap);
-            context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            let brush = context.CreateSolidColorBrush(&PRIMARY, None)?;
-            let write: IDWriteFactory6 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let format = write.CreateTextFormat(
-                w!("Segoe UI Variable"),
-                None,
-                &[
-                    DWRITE_FONT_AXIS_VALUE {
-                        axisTag: DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE,
-                        value: CAPTION_SIZE,
-                    },
-                    DWRITE_FONT_AXIS_VALUE {
-                        axisTag: DWRITE_FONT_AXIS_TAG_WEIGHT,
-                        value: 500.0,
-                    },
-                ],
-                CAPTION_SIZE,
-                w!("en-US"),
-            )?;
-            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-            let tabular = write.CreateTypography()?;
-            tabular.AddFontFeature(DWRITE_FONT_FEATURE {
-                nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
-                parameter: 1,
+            let view = created(|out| {
+                device.CreateShaderResourceView(
+                    &texture,
+                    Some(&D3D11_SHADER_RESOURCE_VIEW_DESC {
+                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        ViewDimension:
+                            windows::Win32::Graphics::Direct3D::D3D_SRV_DIMENSION_TEXTURE2DARRAY,
+                        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Texture2DArray: D3D11_TEX2D_ARRAY_SRV {
+                                MipLevels: 1,
+                                ArraySize: count,
+                                ..Default::default()
+                            },
+                        },
+                    }),
+                    Some(out),
+                )
             })?;
+            let resource: IDXGIResource1 = texture.cast()?;
+            let targets = (0..count)
+                .map(|i| {
+                    dc.CreateBitmapFromDxgiSurface(
+                        &resource.CreateSubresourceSurface(i)?,
+                        Some(&props(
+                            scale,
+                            D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                        )),
+                    )
+                })
+                .collect::<Result<_>>()?;
+            let scratch = dc.CreateBitmap(
+                D2D_SIZE_U { width, height },
+                None,
+                0,
+                &props(scale, D2D1_BITMAP_OPTIONS_TARGET),
+            )?;
             Ok(Self {
                 view,
-                context,
-                write,
-                format,
-                tabular,
-                glyphs: [const { OnceCell::new() }; 128],
-                brush,
+                targets,
+                scratch,
+            })
+        }
+    }
+}
+
+struct CachedPath {
+    points: Weak<[(f32, f32)]>,
+    geometry: ID2D1PathGeometry,
+}
+
+struct CachedImage {
+    source: Weak<DecodedImage>,
+    bitmap: ID2D1Bitmap1,
+}
+
+pub(super) struct Painter {
+    pub dc: ID2D1DeviceContext,
+    solid: ID2D1SolidColorBrush,
+    image: ID2D1BitmapBrush1,
+    images: HashMap<(u64, u32, u32), CachedImage>,
+    paths: HashMap<(usize, bool, bool), CachedPath>,
+    semicircle: ID2D1Geometry,
+    ring_layer: ID2D1Layer,
+    blur: ID2D1Effect,
+    fade: [ID2D1LinearGradientBrush; 2],
+    layouts: TextLayouts,
+}
+
+impl Painter {
+    pub fn new(dxgi: &IDXGIDevice, layouts: TextLayouts, scale: f32) -> Result<Self> {
+        // SAFETY: Resources share the UI thread's D2D device context.
+        unsafe {
+            let dc = D2D1CreateDevice(dxgi, None)?
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            dc.SetDpi(96. * scale, 96. * scale);
+            dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let solid = dc.CreateSolidColorBrush(&color(Color::TEXT_PRIMARY, 1.), None)?;
+            let image = dc.CreateBitmapBrush(
+                None,
+                Some(&D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                    interpolationMode: D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                    ..Default::default()
+                }),
+                None,
+            )?;
+            let semicircle = dc
+                .GetFactory()?
+                .CreateRectangleGeometry(&D2D_RECT_F {
+                    left: -1.,
+                    top: -1.,
+                    right: 1.,
+                    bottom: 0.,
+                })?
+                .cast()?;
+            let ring_layer = dc.CreateLayer(None)?;
+            let blur = dc.CreateEffect(&CLSID_D2D1GaussianBlur)?;
+            let stops = dc.CreateGradientStopCollection(
+                &[0., 1.].map(|t| D2D1_GRADIENT_STOP {
+                    position: t,
+                    color: color(Color::TEXT_PRIMARY, t),
+                }),
+                D2D1_COLOR_SPACE_SRGB,
+                D2D1_COLOR_SPACE_SRGB,
+                D2D1_BUFFER_PRECISION_8BPC_UNORM,
+                D2D1_EXTEND_MODE_CLAMP,
+                D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
+            )?;
+            let brush = || {
+                dc.CreateLinearGradientBrush(
+                    &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                        startPoint: Vector2::zero(),
+                        endPoint: Vector2::new(0., 4.),
+                    },
+                    None,
+                    &stops,
+                )
+            };
+            Ok(Self {
+                solid,
+                image,
+                images: HashMap::new(),
+                paths: HashMap::new(),
+                semicircle,
+                ring_layer,
+                blur,
+                fade: [brush()?, brush()?],
+                dc,
+                layouts,
             })
         }
     }
 
-    fn glyph(&self, ascii: u8) -> Result<&Glyph> {
-        let slot = &self.glyphs[usize::from(ascii)];
-        if let Some(glyph) = slot.get() {
-            return Ok(glyph);
-        }
-        // SAFETY: Each diagnostic glyph is one ASCII code unit; the typography range
-        // covers exactly that unit. DirectWrite metrics and cached layouts are in DIPs.
-        unsafe {
-            let layout: IDWriteTextLayout1 = self
-                .write
-                .CreateTextLayout(&[u16::from(ascii)], &self.format, LINE_HEIGHT, LINE_HEIGHT)?
-                .cast()?;
-            let range = DWRITE_TEXT_RANGE {
-                startPosition: 0,
-                length: 1,
+    fn ink(&self, c: Color, alpha: f32) -> &ID2D1SolidColorBrush {
+        // SAFETY: Draw calls snapshot the brush properties on this context.
+        unsafe { self.solid.SetColor(&color(c, alpha)) }
+        &self.solid
+    }
+
+    fn prepare_image(&mut self, src: &Arc<DecodedImage>) -> Result<()> {
+        let key = (src.source_hash, src.width, src.height);
+        if !self.images.contains_key(&key) {
+            self.images.retain(|_, i| i.source.strong_count() > 0);
+            let pitch = src.width.checked_mul(4).ok_or(E_INVALIDARG)?;
+            if pitch == 0
+                || src.height == 0
+                || (pitch as usize).checked_mul(src.height as usize) != Some(src.bgra.len())
+            {
+                return Err(E_INVALIDARG.into());
+            }
+            // SAFETY: The validated premultiplied BGRA slice spans pitch × height bytes.
+            let bitmap = unsafe {
+                self.dc.CreateBitmap(
+                    D2D_SIZE_U {
+                        width: src.width,
+                        height: src.height,
+                    },
+                    Some(src.bgra.as_ptr().cast()),
+                    pitch,
+                    &props(1., D2D1_BITMAP_OPTIONS_NONE),
+                )?
             };
-            layout.SetTypography(&self.tabular, range)?;
-            let spacing = CAPTION_SIZE * 0.02;
-            layout.SetCharacterSpacing(spacing * 0.5, spacing * 0.5, 0.0, range)?;
-            let mut metrics = DWRITE_TEXT_METRICS::default();
-            layout.GetMetrics(&mut metrics)?;
-            Ok(slot.get_or_init(|| Glyph {
-                layout,
-                advance: metrics.widthIncludingTrailingWhitespace,
-            }))
+            self.images.insert(
+                key,
+                CachedImage {
+                    source: Arc::downgrade(src),
+                    bitmap,
+                },
+            );
+        }
+        // SAFETY: The bitmap brush retains the cached bitmap for this draw.
+        unsafe {
+            self.image.SetBitmap(&self.images[&key].bitmap);
+        }
+        Ok(())
+    }
+
+    fn primitive(&mut self, c: &DrawCommand<'_>, r: Rect) -> Result<()> {
+        // SAFETY: All geometry is local to the current cluster target; transforms are
+        // reset on every primitive. The context retains resources until EndDraw.
+        unsafe {
+            let dc = self.dc.clone();
+            dc.SetTransform(&Matrix3x2::identity());
+            match c.paint {
+                Paint::Text(run) => {
+                    let mut utf8 = [0; 4];
+                    let (s, width) = match c.glyph {
+                        Some(ch) => (&*ch.encode_utf8(&mut utf8), f32::MAX),
+                        None => (run.text.content.as_ref(), c.layout_size.width),
+                    };
+                    let (layout, size) = self.layouts.layout(
+                        s,
+                        Face::Text(run.text.style),
+                        width,
+                        run.text.lines,
+                    )?;
+                    let x = if c.glyph.is_some() {
+                        r.x
+                    } else {
+                        r.center().0 - c.layout_size.width * c.scale * 0.5
+                    };
+                    let y = r.center().1 - c.scale * size.height * 0.5;
+                    dc.SetTransform(
+                        &(Matrix3x2::scale(c.scale, c.scale) * Matrix3x2::translation(x, y)),
+                    );
+                    let default = match run.text.style {
+                        TextStyle::Subtitle => Color::TEXT_SECONDARY,
+                        TextStyle::Caption => Color::TEXT_TERTIARY,
+                        _ => Color::TEXT_PRIMARY,
+                    };
+                    dc.DrawTextLayout(
+                        Vector2::zero(),
+                        &layout,
+                        self.ink(run.text.color.unwrap_or(default), c.opacity),
+                        D2D1_DRAW_TEXT_OPTIONS_NO_SNAP | D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+                }
+                Paint::Symbol(s) => {
+                    let mut utf8 = [0; 4];
+                    let nominal = s.size.unwrap_or(16.);
+                    let (layout, ink) = self.layouts.layout(
+                        symbol_glyph(&s.name).encode_utf8(&mut utf8),
+                        Face::Icon(nominal),
+                        f32::MAX,
+                        1,
+                    )?;
+                    let scale = r.width.min(r.height) / nominal;
+                    dc.SetTransform(
+                        &(Matrix3x2::scale(scale, scale)
+                            * Matrix3x2::translation(
+                                r.center().0 - ink.width * scale * 0.5,
+                                r.center().1 - ink.height * scale * 0.5,
+                            )),
+                    );
+                    dc.DrawTextLayout(
+                        Vector2::zero(),
+                        &layout,
+                        self.ink(s.color.unwrap_or(Color::TEXT_PRIMARY), c.opacity),
+                        D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
+                    );
+                }
+                Paint::Image(source) => {
+                    self.prepare_image(source)?;
+                    self.image.SetTransform(
+                        &(Matrix3x2::scale(
+                            r.width / source.width as f32,
+                            r.height / source.height as f32,
+                        ) * Matrix3x2::translation(r.x, r.y)),
+                    );
+                    self.image.SetOpacity(c.opacity);
+                    self.dc
+                        .FillRoundedRectangle(&rounded(r, c.radius), &self.image);
+                }
+                Paint::Button => {
+                    let t = c.button_feedback;
+                    let (from, to, f) = if t <= 1. {
+                        (Color::SURFACE_SUBTLE, Color::SURFACE_HOVER, t)
+                    } else {
+                        (Color::SURFACE_HOVER, Color::SURFACE_PRESSED, t - 1.)
+                    };
+                    let alpha =
+                        (f32::from(from.a) + (f32::from(to.a) - f32::from(from.a)) * f) / 255.;
+                    dc.FillRoundedRectangle(
+                        &rounded(r, c.radius),
+                        self.ink(Color::TEXT_PRIMARY, alpha * c.opacity),
+                    );
+                }
+                Paint::Progress(p) => {
+                    dc.FillRoundedRectangle(
+                        &rounded(r, c.radius),
+                        self.ink(Color::SURFACE_SUBTLE, c.opacity),
+                    );
+                    let width = r.width * c.progress.unwrap_or(p.value);
+                    if width > 0. {
+                        dc.FillRoundedRectangle(
+                            &rounded(Rect { width, ..r }, c.radius.min(width * 0.5)),
+                            self.ink(p.color.unwrap_or(c.accent), c.opacity),
+                        );
+                    }
+                }
+                Paint::Ring(p) => {
+                    let side = r.height.min(r.width);
+                    let stroke = 2. * c.scale;
+                    let radius = ((side - stroke) * 0.5).max(0.);
+                    let (x, y) = r.center();
+                    let ellipse = D2D1_ELLIPSE {
+                        point: Vector2::new(x, y),
+                        radiusX: radius,
+                        radiusY: radius,
+                    };
+                    dc.DrawEllipse(
+                        &ellipse,
+                        self.ink(Color::SURFACE_SUBTLE, c.opacity),
+                        stroke,
+                        None,
+                    );
+                    let value = c.progress.unwrap_or(p.value);
+                    let brush = self.ink(p.color.unwrap_or(c.accent), c.opacity);
+                    if value >= 1. {
+                        dc.DrawEllipse(&ellipse, brush, stroke, None);
+                    } else if value > 0. && radius > 0. {
+                        // A clockwise sweep is the intersection of two half planes up
+                        // to 180°, then their union. Rotate one reusable geometry mask.
+                        let right = Rect::new(x, r.y, r.width * 0.5, r.height);
+                        let half = if value > 0.5 {
+                            dc.PushAxisAlignedClip(&rect(right), D2D1_ANTIALIAS_MODE_ALIASED);
+                            dc.DrawEllipse(&ellipse, brush, stroke, None);
+                            dc.PopAxisAlignedClip();
+                            Rect { x: r.x, ..right }
+                        } else {
+                            right
+                        };
+                        let mut mask = D2D1_LAYER_PARAMETERS1 {
+                            contentBounds: rect(half),
+                            geometricMask: ManuallyDrop::new(Some(self.semicircle.clone())),
+                            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                            maskTransform: Matrix3x2::scale(side, side)
+                                * Matrix3x2::rotation(value * 360. - 90.)
+                                * Matrix3x2::translation(x, y),
+                            opacity: 1.,
+                            ..Default::default()
+                        };
+                        dc.PushLayer(&mask, &self.ring_layer);
+                        ManuallyDrop::drop(&mut mask.geometricMask);
+                        dc.DrawEllipse(&ellipse, brush, stroke, None);
+                        dc.PopLayer();
+                    }
+                }
+                Paint::Canvas(canvas) if canvas.width > 0. && canvas.height > 0. => {
+                    dc.SetTransform(
+                        &(Matrix3x2::scale(r.width / canvas.width, r.height / canvas.height)
+                            * Matrix3x2::translation(r.x, r.y)),
+                    );
+                    dc.PushAxisAlignedClip(
+                        &rect(Rect::new(0., 0., canvas.width, canvas.height)),
+                        D2D1_ANTIALIAS_MODE_ALIASED,
+                    );
+                    let result = self.canvas(&canvas.ops, c.opacity);
+                    dc.PopAxisAlignedClip();
+                    result?;
+                }
+                Paint::Canvas(_) => {}
+            }
+            Ok(())
         }
     }
 
-    pub(super) fn draw(&self, scene: &Scene, stats: &Stats) -> Result<()> {
-        let mut ascii = Cursor::new([0u8; 192]);
-        let expanded = scene.morph >= 0.5;
-        if expanded {
-            write!(
-                ascii,
-                "{:.2} ms    {:.0} fps\nframe {}    ",
-                stats.interval_ms, stats.fps, stats.frame
-            )
-        } else {
-            write!(
-                ascii,
-                "#{} {:.2}ms {:.0}fps  ",
-                stats.frame, stats.interval_ms, stats.fps
-            )
-        }
-        .expect("frame and two f32 metrics fit in 192 ASCII bytes");
-        match stats.displayed {
-            Some(c) if expanded => write!(ascii, "miss >={}    skip >={}", c.misses, c.skipped),
-            Some(c) => write!(ascii, "m>={} s>={}", c.misses, c.skipped),
-            None => write!(ascii, "est. miss {}", stats.dropped),
-        }
-        .expect("the two u64 display counters fit in the remaining caption buffer");
-        let len = ascii.position() as usize;
-        let mut glyphs = [None; 192];
-        for (slot, &byte) in glyphs[..len].iter_mut().zip(ascii.get_ref()) {
-            if byte != b'\n' {
-                *slot = Some(self.glyph(byte)?);
-            }
-        }
-        let scale = scene.dpi_scale;
-        let lines = if expanded { 2.0 } else { 1.0 };
-        let mut y = (scene.top + scene.height * 0.5) / scale - lines * LINE_HEIGHT * 0.5;
-        // SAFETY: The D3D shader view was unbound after its last draw. All text and
-        // resource references remain valid through EndDraw on the owning UI thread.
+    fn canvas(&mut self, ops: &[CanvasOp], alpha: f32) -> Result<()> {
+        let dc = &self.dc;
+        let point = |(x, y)| Vector2::new(x, y);
+        // SAFETY: Canvas coordinates are local DIP, with an active clip at the recorded extent.
         unsafe {
-            self.context.SetDpi(96.0 * scale, 96.0 * scale);
-            self.context.BeginDraw();
-            self.context.Clear(None);
-            for (index, line) in glyphs[..len].split(Option::is_none).enumerate() {
-                self.brush
-                    .SetColor(if index == 0 { &PRIMARY } else { &SECONDARY });
-                let runs = line.iter().flatten();
-                let width: f32 = runs.clone().map(|g| g.advance).sum();
-                let mut x = scene.center_x / scale - width * 0.5;
-                for glyph in runs {
-                    self.context.DrawTextLayout(
-                        Vector2::new(x, y),
-                        &glyph.layout,
-                        &self.brush,
-                        D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
-                    );
-                    x += glyph.advance;
+            for op in ops {
+                match op {
+                    CanvasOp::Line {
+                        from,
+                        to,
+                        width,
+                        color,
+                    } => dc.DrawLine(
+                        point(*from),
+                        point(*to),
+                        self.ink(*color, alpha),
+                        *width,
+                        None,
+                    ),
+                    CanvasOp::Rect {
+                        rect,
+                        corner,
+                        color,
+                    } => dc.FillRoundedRectangle(&rounded(*rect, *corner), self.ink(*color, alpha)),
+                    CanvasOp::Path {
+                        points,
+                        width,
+                        closed,
+                        fill,
+                        color,
+                    } => {
+                        if let Some((first, tail)) = points.split_first() {
+                            let key = (points.as_ptr() as usize, *closed, *fill);
+                            if !self.paths.contains_key(&key) {
+                                self.paths.retain(|_, p| p.points.strong_count() > 0);
+                                let geometry = dc.GetFactory()?.CreatePathGeometry()?;
+                                let sink = geometry.Open()?;
+                                sink.BeginFigure(
+                                    point(*first),
+                                    if *fill {
+                                        D2D1_FIGURE_BEGIN_FILLED
+                                    } else {
+                                        D2D1_FIGURE_BEGIN_HOLLOW
+                                    },
+                                );
+                                for &p in tail {
+                                    sink.AddLine(point(p));
+                                }
+                                sink.EndFigure(if *closed {
+                                    D2D1_FIGURE_END_CLOSED
+                                } else {
+                                    D2D1_FIGURE_END_OPEN
+                                });
+                                sink.Close()?;
+                                self.paths.insert(
+                                    key,
+                                    CachedPath {
+                                        points: Arc::downgrade(points),
+                                        geometry,
+                                    },
+                                );
+                            }
+                            let geometry = &self.paths[&key].geometry;
+                            let brush = self.ink(*color, alpha);
+                            if *fill {
+                                dc.FillGeometry(geometry, brush, None)
+                            } else {
+                                dc.DrawGeometry(geometry, brush, *width, None)
+                            }
+                        }
+                    }
                 }
-                y += LINE_HEIGHT;
             }
-            self.context.EndDraw(None, None)
+            Ok(())
         }
+    }
+
+    pub fn command(
+        &mut self,
+        c: DrawCommand<'_>,
+        origin: (f32, f32),
+        layers: &Layers,
+        index: usize,
+    ) -> Result<()> {
+        let local = |r: Rect| Rect {
+            x: r.x - origin.0,
+            y: r.y - origin.1,
+            ..r
+        };
+        let r = local(c.rect);
+        let target = &layers.targets[index];
+        // SAFETY: The scratch bitmap is a source only after switching back to the
+        // content target. Blur is applied before the fixed screen-space digit mask.
+        unsafe {
+            if c.blur > 0. {
+                self.dc.SetTarget(&layers.scratch);
+                self.dc.Clear(None);
+                let result = self.primitive(&c, r);
+                // Finish the scratch draw before Gaussian Blur samples this bitmap.
+                self.dc.Flush(None, None)?;
+                self.dc.SetTarget(target);
+                result?;
+                self.blur.SetInput(0, &layers.scratch, true);
+                self.blur.SetValue(
+                    D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
+                    D2D1_PROPERTY_TYPE_FLOAT,
+                    &c.blur.to_ne_bytes(),
+                )?;
+            }
+            self.dc.SetTransform(&Matrix3x2::identity());
+            let mask = c.digit_window.map(local);
+            if let Some(w) = mask {
+                for (brush, start, end) in [
+                    (&self.fade[0], w.y, w.y + 4.),
+                    (&self.fade[1], w.bottom(), w.bottom() - 4.),
+                ] {
+                    brush.SetStartPoint(Vector2::new(0., start));
+                    brush.SetEndPoint(Vector2::new(0., end));
+                    let mut parameters = D2D1_LAYER_PARAMETERS1 {
+                        contentBounds: rect(w),
+                        maskTransform: Matrix3x2::identity(),
+                        opacity: 1.,
+                        opacityBrush: ManuallyDrop::new(Some(brush.cast()?)),
+                        ..Default::default()
+                    };
+                    self.dc.PushLayer(&parameters, None);
+                    ManuallyDrop::drop(&mut parameters.opacityBrush);
+                }
+            }
+            let result = if c.blur > 0. {
+                let output = self.blur.GetOutput()?;
+                self.dc.PushAxisAlignedClip(
+                    &rect(r.outset(3. * c.blur + 1.)),
+                    D2D1_ANTIALIAS_MODE_ALIASED,
+                );
+                self.dc.DrawImage(
+                    &output,
+                    None,
+                    None,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                );
+                self.dc.PopAxisAlignedClip();
+                // Submit the effect before the next command clears its shared input bitmap.
+                self.dc.Flush(None, None)?;
+                self.blur.SetInput(0, None, true);
+                Ok(())
+            } else {
+                self.primitive(&c, r)
+            };
+            if mask.is_some() {
+                self.dc.PopLayer();
+                self.dc.PopLayer();
+            }
+            result
+        }
+    }
+
+    pub fn stats(&self, r: Rect, stats: &Stats) -> Result<()> {
+        let mut buf = Cursor::new([0u8; 192]);
+        write!(
+            buf,
+            "#{}  {:.1}ms  {:.0}fps  ",
+            stats.frame, stats.interval_ms, stats.fps
+        )
+        .expect("bounded diagnostic caption");
+        if let Some(c) = stats.displayed {
+            write!(buf, "m≥{} s≥{}", c.misses, c.skipped)
+        } else {
+            write!(buf, "est. miss {}", stats.dropped)
+        }
+        .expect("bounded counters");
+        let s = std::str::from_utf8(&buf.get_ref()[..buf.position() as usize])
+            .expect("formatted UTF-8");
+        let height = TextStyle::Caption.metrics().line_height;
+        // SAFETY: The caption is drawn into the same SDF-masked cluster target.
+        unsafe {
+            self.dc.SetTransform(&Matrix3x2::identity());
+            let y = r.bottom() - height;
+            self.dc.FillRectangle(
+                &rect(Rect::new(r.x, y, r.width, height)),
+                self.ink(Color::ISLAND_BG, 1.),
+            );
+            let mut x = r.x + 12.;
+            for ch in s.chars() {
+                let mut glyph = [0; 4];
+                let (layout, Size { width, .. }) = self.layouts.layout(
+                    ch.encode_utf8(&mut glyph),
+                    Face::Text(TextStyle::Caption),
+                    f32::MAX,
+                    1,
+                )?;
+                self.dc.DrawTextLayout(
+                    Vector2::new(x, y),
+                    &layout,
+                    self.ink(Color::TEXT_SECONDARY, 1.),
+                    D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
+                );
+                x += width;
+            }
+        }
+        Ok(())
     }
 }

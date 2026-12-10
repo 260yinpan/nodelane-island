@@ -1,5 +1,8 @@
 #![windows_subsystem = "windows"]
 
+mod demo;
+mod placement;
+
 use anyhow::{Result, bail};
 use island_win::{Options, Smoke};
 use std::{env, path::PathBuf, time::Duration};
@@ -30,6 +33,7 @@ fn main() -> Result<()> {
                 smoke.idle = Duration::from_secs(seconds.into());
                 test = true;
             }
+            Some("--cluster-spike") => return Ok(island_win::cluster_spike()?),
             Some("--hit-test-spike") => spike = true,
             Some("--spike-backdrop") => {
                 let owner = args
@@ -39,7 +43,7 @@ fn main() -> Result<()> {
                 return Ok(island_win::spike_backdrop(owner)?);
             }
             _ => bail!(
-                "usage: island [--stats] [--self-test] [--dump-frames DIR] [--idle-seconds N] | --hit-test-spike"
+                "usage: island [--stats] [--self-test] [--dump-frames DIR] [--idle-seconds N] | --hit-test-spike | --cluster-spike"
             ),
         }
     }
@@ -55,7 +59,7 @@ fn main() -> Result<()> {
             println!("lua51.dll: {vm}");
         }
         options.smoke = test.then_some(smoke);
-        island_win::run(options)?;
+        island_win::run(options, |out| demo::connect(out, test))?;
     }
     Ok(())
 }

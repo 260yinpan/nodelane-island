@@ -520,7 +520,17 @@ impl<M: TextMeasurer> Stage<M> {
         self.last_dual = dual;
         let mut plans = Vec::new();
         for target in &targets {
+            let ink_changed = !self.last_targets.iter().any(|old| {
+                old.id == target.id
+                    && old.owner == target.owner
+                    && old.accent == target.accent
+                    && old.layout == target.layout
+            });
             self.apply_target(target, dock_shape);
+            if ink_changed {
+                let b = self.body_mut(&target.id).expect("target has a Body");
+                b.content_revision = b.content_revision.wrapping_add(1);
+            }
             if !self.last_targets.iter().any(|old| old == target) {
                 self.body_mut(&target.id).expect("target has a Body").dirty = true;
             }

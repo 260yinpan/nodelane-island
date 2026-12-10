@@ -87,6 +87,8 @@ pub struct SceneBlob {
     /// Top/bottom opacity of the physical 1px inset stroke.
     pub stroke_alpha: (f32, f32),
     pub interactive: bool,
+    /// Changes when local View content needs repainting, independent of Blob translation.
+    pub content_revision: u64,
     pub z: (u8, u64),
 }
 
@@ -132,6 +134,7 @@ pub(crate) struct Body {
     pub dock_motion: DockMotion,
     pub in_expansion: bool,
     pub dirty: bool,
+    pub content_revision: u64,
     bridges: [Bridge; 2],
 }
 
@@ -159,6 +162,7 @@ impl Body {
             dock_motion: DockMotion::Resting,
             in_expansion: false,
             dirty: true,
+            content_revision: 0,
             bridges: [Bridge::default(); 2],
         }
     }
@@ -244,6 +248,7 @@ impl Body {
                 (mix(0.18, 0.24, hover), mix(0.08, 0.12, hover))
             },
             z: self.z,
+            content_revision: self.content_revision,
             interactive: self.presence == Presence::Live && self.hidden.target != 0.,
         })
     }
@@ -428,17 +433,66 @@ pub struct Cluster {
     nlinks: usize,
 }
 impl Cluster {
-    fn neighbors(&self, i: usize) -> impl Iterator<Item = (usize, f32)> + '_ {
-        self.couplings().iter().filter_map(move |c| {
-            let [a, b] = [c.a, c.b].map(|slot| self.indices[usize::from(slot)]);
-            if a == i {
-                Some((b, c.k))
-            } else if b == i {
-                Some((a, c.k))
-            } else {
-                None
+    /// Evaluate these positive-k folds in order. Each operation combines the fields
+    /// at slots a and b and stores the result at b, the component's higher Z slot.
+    pub fn folds(&self) -> impl Iterator<Item = Coupling> + '_ {
+        let mut roots = std::array::from_fn::<_, MAX_CLUSTER_BLOBS, _>(|i| i as u8);
+        self.couplings().iter().filter_map(move |edge| {
+            let left = roots[usize::from(edge.a)];
+            let right = roots[usize::from(edge.b)];
+            if left == right {
+                return None;
             }
+            let (a, b) = (left.min(right), left.max(right));
+            for root in &mut roots {
+                if *root == a {
+                    *root = b;
+                }
+            }
+            Some(Coupling { a, b, k: edge.k })
         })
+    }
+
+    /// Resolve the highest interactive Blob at p, including liquid bridges.
+    pub fn hit<'a>(&self, blobs: &'a [SceneBlob], p: Point) -> Option<&'a SceneBlob> {
+        if self.nlinks == 0 {
+            return self
+                .blobs()
+                .iter()
+                .rev()
+                .map(|&i| &blobs[i])
+                .find(|b| b.interactive && b.contour.sdf(p) <= 0.);
+        }
+        let mut fields = [0.; MAX_CLUSTER_BLOBS];
+        let mut nearest = [0; MAX_CLUSTER_BLOBS];
+        let mut inside = [None; MAX_CLUSTER_BLOBS];
+        let mut roots = 0u8;
+        for (slot, &i) in self.blobs().iter().enumerate() {
+            let b = &blobs[i];
+            fields[slot] = b.contour.sdf(p);
+            nearest[slot] = slot;
+            inside[slot] = (b.interactive && fields[slot] <= 0.).then_some(slot);
+            roots |= 1 << slot;
+        }
+        let raw = fields;
+        for fold in self.folds() {
+            let (a, b) = (usize::from(fold.a), usize::from(fold.b));
+            fields[b] = smooth_min(fields[a], fields[b], fold.k);
+            roots &= !(1 << a);
+            inside[b] = inside[b].max(inside[a]);
+            if raw[nearest[a]] < raw[nearest[b]] {
+                nearest[b] = nearest[a];
+            }
+        }
+        for slot in (0..self.count).rev() {
+            if roots & (1 << slot) != 0 && fields[slot] <= 0. {
+                let b = &blobs[self.indices[inside[slot].unwrap_or(nearest[slot])]];
+                if b.interactive {
+                    return Some(b);
+                }
+            }
+        }
+        None
     }
     pub fn blobs(&self) -> &[usize] {
         &self.indices[..self.count]
@@ -625,22 +679,9 @@ impl Frame {
 
     /// Liquid bridges participate in input with the same polynomial as the renderer.
     pub fn hit(&self, p: Point) -> Option<&SceneBlob> {
-        self.blobs.iter().enumerate().rev().find_map(|(i, b)| {
-            if !b.interactive {
-                return None;
-            }
-            let d = b.contour.sdf(p);
-            if d <= 0. {
-                return Some(b);
-            }
-            self.clusters
-                .iter()
-                .find(|c| c.blobs().contains(&i))?
-                .neighbors(i)
-                .find_map(|(j, k)| {
-                    let other_d = self.blobs[j].contour.sdf(p);
-                    (d <= other_d && smooth_min(d, other_d, k) <= 0.).then_some(b)
-                })
-        })
+        self.clusters
+            .iter()
+            .rev()
+            .find_map(|c| c.hit(&self.blobs, p))
     }
 }

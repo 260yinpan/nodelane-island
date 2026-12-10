@@ -1,13 +1,24 @@
 mod content;
+mod surface;
 #[cfg(test)]
 mod tests;
+mod text;
 
-use super::{Pixels, Scene, Stats};
-use content::Content;
-use std::slice;
+use super::{Pixels, Stats};
+use content::{Layers, Painter};
+use island_core::{
+    Stage, TextMeasurer,
+    scene::{Frame, MAX_CLUSTER_BLOBS},
+};
+use std::{
+    slice,
+    time::{Duration, Instant},
+};
+use surface::{Constants, Surface, offset};
+pub(crate) use text::TextLayouts;
 use windows::{
     Win32::{
-        Foundation::{E_INVALIDARG, E_POINTER, HWND},
+        Foundation::{E_POINTER, HWND},
         Graphics::{
             Direct3D::{
                 D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0,
@@ -15,7 +26,7 @@ use windows::{
             },
             Direct3D11::*,
             DirectComposition::*,
-            Dxgi::{Common::*, *},
+            Dxgi::*,
         },
     },
     core::{Error, Interface, Result},
@@ -27,50 +38,39 @@ fn created<T>(create: impl FnOnce(&mut Option<T>) -> Result<()>) -> Result<T> {
     object.ok_or_else(|| Error::from(E_POINTER))
 }
 
-// Three 16-byte registers, in the order of the HLSL cbuffer.
-#[repr(C)]
-struct Constants {
-    center: [f32; 2],
-    half_size: [f32; 2],
-    radius: f32,
-    exponent: f32,
-    hover: f32,
-    morph: f32,
-    dpi_scale: f32,
-    has_content: u32,
-    padding: [f32; 2],
+#[derive(Default)]
+pub(crate) struct Measurements {
+    pub creates: Vec<Duration>,
+    pub resizes: Vec<Duration>,
+    pub offsets: Vec<Duration>,
 }
-
-const _: () = assert!(size_of::<Constants>() == 48);
 
 pub(crate) struct Renderer {
     _target: IDCompositionTarget,
+    root: IDCompositionVisual,
     composition: IDCompositionDevice,
-    chain: IDXGISwapChain1,
+    factory: IDXGIFactory2,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    back: ID3D11Texture2D,
-    output: ID3D11RenderTargetView,
     vertex: ID3D11VertexShader,
     pixel: ID3D11PixelShader,
     constants: ID3D11Buffer,
-    viewport: D3D11_VIEWPORT,
-    content: Option<Box<Content>>,
+    painter: Painter,
+    layouts: TextLayouts,
+    scale: f32,
+    capture: bool,
+    pool: Vec<Surface>,
+    order: Vec<usize>,
+    next: Vec<usize>,
+    pub measurements: Option<Measurements>,
+    pub presents: u64,
+    stats_chain: Option<usize>,
 }
 
 impl Renderer {
-    pub(crate) fn is_valid(&self) -> Result<bool> {
-        // SAFETY: Called on the DComp owner thread in response to its WM_PAINT notification.
-        unsafe {
-            self.composition
-                .CheckDeviceState()
-                .map(|state| state.as_bool())
-        }
-    }
-
-    pub(crate) fn new(hwnd: HWND, width: u32, height: u32) -> Result<Self> {
-        // SAFETY: The UI thread owns the live HWND. All output slots are writable and
-        // every surface, view and visual is created from this device or its DXGI adapter.
+    pub fn new(hwnd: HWND, scale: f32, layouts: TextLayouts, capture: bool) -> Result<Self> {
+        // SAFETY: The live HWND, immediate context, D2D device and composition
+        // tree are confined to the UI apartment. All outputs are initialized by COM.
         unsafe {
             let device = created(|out| {
                 D3D11CreateDevice(
@@ -87,43 +87,12 @@ impl Renderer {
             })?;
             let context = device.GetImmediateContext()?;
             let dxgi: IDXGIDevice = device.cast()?;
-            let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: width,
-                Height: height,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 3,
-                Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-                ..Default::default()
-            };
-            let chain = match factory.CreateSwapChainForComposition(&device, &desc, None) {
-                Err(e)
-                    if matches!(
-                        e.code(),
-                        DXGI_ERROR_INVALID_CALL | DXGI_ERROR_UNSUPPORTED | E_INVALIDARG
-                    ) =>
-                {
-                    tracing::warn!(hresult = ?e.code(), "FLIP_DISCARD rejected; trying FLIP_SEQUENTIAL");
-                    factory.CreateSwapChainForComposition(
-                        &device,
-                        &DXGI_SWAP_CHAIN_DESC1 {
-                            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                            ..desc
-                        },
-                        None,
-                    )?
-                }
-                result => result?,
-            };
-            let back: ID3D11Texture2D = chain.GetBuffer(0)?;
-            let output = created(|out| device.CreateRenderTargetView(&back, None, Some(out)))?;
+            let factory = dxgi.GetAdapter()?.GetParent()?;
+            let composition: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
+            let target = composition.CreateTargetForHwnd(hwnd, true)?;
+            let root = composition.CreateVisual()?;
+            target.SetRoot(&root)?;
+            composition.Commit()?;
             let vertex = created(|out| {
                 device.CreateVertexShader(
                     include_bytes!(concat!(env!("OUT_DIR"), "/blob.vs.cso")),
@@ -149,79 +118,294 @@ impl Renderer {
                     Some(out),
                 )
             })?;
-            let viewport = D3D11_VIEWPORT {
-                Width: width as f32,
-                Height: height as f32,
-                MaxDepth: 1.0,
-                ..Default::default()
-            };
-            let composition: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
-            let target = composition.CreateTargetForHwnd(hwnd, true)?;
-            let visual = composition.CreateVisual()?;
-            visual.SetContent(&chain)?;
-            target.SetRoot(&visual)?;
-            composition.Commit()?;
+            let painter = Painter::new(&dxgi, layouts.clone(), scale)?;
             Ok(Self {
                 _target: target,
+                root,
                 composition,
-                chain,
+                factory,
                 device,
                 context,
-                back,
-                output,
                 vertex,
                 pixel,
                 constants,
-                viewport,
-                content: None,
+                painter,
+                layouts,
+                scale,
+                capture,
+                pool: Vec::new(),
+                order: Vec::new(),
+                next: Vec::new(),
+                measurements: None,
+                presents: 0,
+                stats_chain: None,
             })
         }
     }
 
-    pub(crate) fn draw(
-        &mut self,
-        scene: &Scene,
-        stats: Option<&Stats>,
-        capture: bool,
-    ) -> Result<Option<Pixels>> {
-        let view = if let Some(stats) = stats {
-            let content = match &mut self.content {
-                Some(content) => content,
-                slot @ None => {
-                    // SAFETY: The live swap chain describes the format and dimensions for its overlay.
-                    let desc = unsafe { self.chain.GetDesc1()? };
-                    slot.insert(Box::new(Content::new(
-                        &self.device,
-                        &self.device.cast()?,
-                        &desc,
-                    )?))
-                }
-            };
-            content.draw(scene, stats)?;
-            Some(content.view.clone())
-        } else {
-            None
-        };
-        let half = [scene.width * 0.5, scene.height * 0.5];
-        let constants = Constants {
-            center: [scene.center_x, scene.top + half[1]],
-            half_size: half,
-            radius: scene.radius.min(half[0]).min(half[1]),
-            exponent: scene.exponent,
-            hover: scene.hover.clamp(0.0, 1.0),
-            morph: scene.morph.clamp(0.0, 1.0),
-            dpi_scale: scene.dpi_scale,
-            has_content: u32::from(view.is_some()),
-            padding: [0.0; 2],
-        };
-        // SAFETY: This immediate context is confined to the UI thread. The constant
-        // buffer exactly fits the initialized value; the offscreen D2D draw has ended.
+    pub fn set_scale(&mut self, scale: f32) {
+        self.scale = scale;
+        // SAFETY: No draw is open while handling WM_DPICHANGED. Only the D2D
+        // bitmap targets embed the old DPI. Keep the device, chains and visuals.
         unsafe {
+            self.painter.dc.SetDpi(96. * scale, 96. * scale);
+            self.context.OMSetRenderTargets(None, None);
+        }
+        for surface in &mut self.pool {
+            surface.buffers = None;
+            surface.last = None;
+        }
+    }
+
+    pub fn is_valid(&self) -> Result<bool> {
+        // SAFETY: Query the owning composition device after WM_PAINT.
+        unsafe { self.composition.CheckDeviceState().map(|v| v.as_bool()) }
+    }
+
+    fn assign(&mut self, frame: &Frame) -> Result<()> {
+        self.next.clear();
+        if self.order.len() == frame.clusters.len()
+            && self.order.iter().zip(&frame.clusters).all(|(&i, c)| {
+                self.pool[i]
+                    .members
+                    .iter()
+                    .eq(c.blobs().iter().map(|&j| &frame.blobs[j].id))
+            })
+        {
+            self.next.extend_from_slice(&self.order);
+            return Ok(());
+        }
+        self.next.resize(frame.clusters.len(), usize::MAX);
+        // Reserve continuing surfaces first. A merged cluster inherits the larger
+        // of its old chains, and unrelated clusters cannot take a continuing chain.
+        for (ci, c) in frame.clusters.iter().enumerate().rev() {
+            let candidate = self
+                .order
+                .iter()
+                .copied()
+                .filter(|i| {
+                    !self.next.contains(i)
+                        && c.blobs()
+                            .iter()
+                            .any(|&j| self.pool[*i].members.contains(&frame.blobs[j].id))
+                })
+                .max_by_key(|&i| {
+                    let (w, h) = self.pool[i].size;
+                    u64::from(w) * u64::from(h)
+                });
+            if let Some(i) = candidate {
+                self.next[ci] = i;
+            }
+        }
+        for (ci, c) in frame.clusters.iter().enumerate() {
+            if self.next[ci] != usize::MAX {
+                continue;
+            }
+            let size = c.bucket(self.scale);
+            let i = if let Some(i) = (0..self.pool.len())
+                .filter(|i| !self.next.contains(i))
+                .min_by_key(|&i| {
+                    let (w, h) = self.pool[i].size;
+                    (
+                        w < size.0 || h < size.1,
+                        u64::from(w.abs_diff(size.0)) + u64::from(h.abs_diff(size.1)),
+                    )
+                }) {
+                i
+            } else {
+                let t = Instant::now();
+                self.pool.push(Surface::new(
+                    &self.factory,
+                    &self.device,
+                    &self.composition,
+                    size,
+                )?);
+                if let Some(m) = &mut self.measurements {
+                    m.creates.push(t.elapsed());
+                }
+                self.pool.len() - 1
+            };
+            self.next[ci] = i;
+        }
+        Ok(())
+    }
+
+    pub fn draw<M: TextMeasurer>(&mut self, stage: &Stage<M>, stats: Option<&Stats>) -> Result<()> {
+        let frame = stage.frame();
+        self.layouts.check()?;
+        self.layouts.next_frame();
+        self.assign(frame)?;
+        let reordered = self.next != self.order;
+        let mut changed = reordered;
+        let mut submitted = None;
+        let mut offset_time = Duration::ZERO;
+        // SAFETY: Visual offsets and ordering are batched into one composition
+        // commit. Surfaces removed from the tree stay owned by the swap-chain pool.
+        unsafe {
+            if reordered {
+                self.root.RemoveAllVisuals()?;
+                for &i in &self.next {
+                    self.root.AddVisual(&self.pool[i].visual, true, None)?;
+                }
+                for &i in &self.order {
+                    if !self.next.contains(&i) {
+                        self.pool[i].last = None;
+                        self.pool[i].members.clear();
+                    }
+                }
+            }
+            for (ci, c) in frame.clusters.iter().enumerate() {
+                let i = self.next[ci];
+                let s = &mut self.pool[i];
+                let same = s
+                    .members
+                    .iter()
+                    .eq(c.blobs().iter().map(|&j| &frame.blobs[j].id));
+                if same && s.last.is_some() && !c.dirty && c.settled {
+                    continue;
+                }
+                let origin = offset(
+                    c.bounds,
+                    frame.blobs[c.blobs()[0]].contour.rect(),
+                    self.scale,
+                    c.settled,
+                );
+                if s.offset != Some(origin) {
+                    let t = self.measurements.as_ref().map(|_| Instant::now());
+                    s.visual.SetOffsetX2(origin.0)?;
+                    s.visual.SetOffsetY2(origin.1)?;
+                    if let Some(t) = t {
+                        offset_time += t.elapsed();
+                    }
+                    s.offset = Some(origin);
+                    changed = true;
+                }
+                if let Some(elapsed) = s.resize(&self.context, c.bucket(self.scale), c.settled)?
+                    && let Some(m) = &mut self.measurements
+                {
+                    m.resizes.push(elapsed);
+                }
+                let constants = Constants::from_cluster(frame, c, self.scale, origin);
+                let mut revisions = [0; MAX_CLUSTER_BLOBS];
+                for (slot, &j) in c.blobs().iter().enumerate() {
+                    revisions[slot] = frame.blobs[j].content_revision;
+                }
+                let overlay = stats.filter(|_| {
+                    c.blobs().iter().any(|&j| {
+                        matches!(
+                            frame.blobs[j].id,
+                            island_core::scene::BlobId::Anchor(island_core::scene::Anchor::Primary)
+                                | island_core::scene::BlobId::Expanded(
+                                    island_core::scene::Anchor::Primary
+                                )
+                        )
+                    })
+                });
+                if same
+                    && s.revisions == revisions
+                    && overlay.is_none()
+                    && s.last
+                        .as_ref()
+                        .is_some_and(|last| constants.same_raster(last))
+                {
+                    continue;
+                }
+                if !same {
+                    s.members.clear();
+                    s.members
+                        .extend(c.blobs().iter().map(|&j| frame.blobs[j].id.clone()));
+                }
+                s.revisions = revisions;
+                s.last = Some(constants);
+                self.paint(stage, ci, i, &constants, overlay)?;
+                if submitted.is_none() || self.stats_chain == Some(i) {
+                    submitted = Some(i);
+                }
+            }
+            if changed {
+                let t = self.measurements.as_ref().map(|_| Instant::now());
+                self.composition.Commit()?;
+                if let (Some(m), Some(t)) = (&mut self.measurements, t)
+                    && !reordered
+                    && !offset_time.is_zero()
+                {
+                    m.offsets.push(offset_time + t.elapsed());
+                }
+            }
+        }
+        self.stats_chain = submitted;
+        std::mem::swap(&mut self.next, &mut self.order);
+        Ok(())
+    }
+
+    fn paint<M: TextMeasurer>(
+        &mut self,
+        stage: &Stage<M>,
+        ci: usize,
+        i: usize,
+        constants: &Constants,
+        stats: Option<&Stats>,
+    ) -> Result<()> {
+        let s = &mut self.pool[i];
+        let c = &stage.frame().clusters[ci];
+        let size = s.size;
+        let offset = s.offset.expect("cluster has a visual offset");
+        let origin = (offset.0 / self.scale, offset.1 / self.scale);
+        let buffers = s.prepare(
+            &self.device,
+            &self.painter.dc,
+            constants.groups,
+            self.scale,
+            self.capture,
+        )?;
+        let layers = &buffers.layers;
+        // SAFETY: Every BeginDraw is paired with EndDraw before binding the SRV.
+        // Diagnostic copies precede the flip. No back-buffer references escape paint.
+        unsafe {
+            for group in 0..constants.groups as usize {
+                self.painter.dc.SetTarget(&layers.targets[group]);
+                self.painter.dc.BeginDraw();
+                self.painter.dc.Clear(None);
+                let mut result = Ok(());
+                stage.draw_cluster(c, |cmd| {
+                    let slot = c
+                        .blobs()
+                        .iter()
+                        .position(|&j| stage.frame().blobs[j].id == *cmd.blob)
+                        .expect("command belongs to cluster");
+                    if result.is_ok()
+                        && (constants.blobs[slot].group as usize == group || cmd.migrating)
+                    {
+                        result = self.painter.command(cmd, origin, layers, group);
+                    }
+                });
+                if let Some(stats) = stats
+                    && result.is_ok()
+                    && let Some((slot, &j)) =
+                        c.blobs().iter().enumerate().max_by(|(_, a), (_, b)| {
+                            stage.frame().blobs[**a]
+                                .contour
+                                .blob
+                                .width
+                                .total_cmp(&stage.frame().blobs[**b].contour.blob.width)
+                        })
+                    && constants.blobs[slot].group as usize == group
+                {
+                    let mut r = stage.frame().blobs[j].contour.rect();
+                    r.x -= origin.0;
+                    r.y -= origin.1;
+                    result = self.painter.stats(r, stats);
+                }
+                let end = self.painter.dc.EndDraw(None, None);
+                self.painter.dc.SetTarget(None);
+                end?;
+                result?;
+            }
             self.context.UpdateSubresource(
                 &self.constants,
                 0,
                 None,
-                (&raw const constants).cast(),
+                (constants as *const Constants).cast(),
                 0,
                 0,
             );
@@ -231,76 +415,135 @@ impl Renderer {
             self.context.PSSetShader(&self.pixel, None);
             self.context
                 .PSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
+            self.context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                Width: size.0 as f32,
+                Height: size.1 as f32,
+                MaxDepth: 1.,
+                ..Default::default()
+            }]));
             self.context
-                .RSSetViewports(Some(slice::from_ref(&self.viewport)));
+                .OMSetRenderTargets(Some(&[Some(buffers.output.clone())]), None);
             self.context
-                .OMSetRenderTargets(Some(&[Some(self.output.clone())]), None);
-            if view.is_some() {
-                self.context
-                    .PSSetShaderResources(0, Some(slice::from_ref(&view)));
-            }
+                .PSSetShaderResources(0, Some(&[Some(layers.view.clone())]));
             self.context.Draw(3, 0);
-            if view.is_some() {
-                self.context.PSSetShaderResources(0, Some(&[None]));
+            self.context.PSSetShaderResources(0, Some(&[None]));
+            if let Some(staging) = &buffers.readback {
+                self.context.CopyResource(staging, &buffers.back);
             }
+            s.chain.Present(1, DXGI_PRESENT(0)).ok()?;
+            s.presents += 1;
+            self.presents += 1;
         }
-        let staging = capture.then(|| self.stage_back_buffer()).transpose()?;
-        // SAFETY: The committed visual retains the swap chain. Any readback copy precedes this flip.
-        unsafe { self.chain.Present(1, DXGI_PRESENT(0)).ok()? };
-        staging.map(|texture| self.pixels(&texture)).transpose()
+        Ok(())
     }
 
-    pub(crate) fn submitted(&self) -> Result<u32> {
-        // SAFETY: The live flip chain belongs to this render thread.
-        unsafe { self.chain.GetLastPresentCount() }
+    pub fn cluster_presents(&self) -> impl Iterator<Item = (&[island_core::scene::BlobId], u64)> {
+        self.order
+            .iter()
+            .map(|&i| (self.pool[i].members.as_slice(), self.pool[i].presents))
     }
 
-    /// A new chain can return S_OK before its first display. A disjoint HRESULT
-    /// tells the caller to start a new baseline.
-    pub(crate) fn frame_statistics(&self) -> Result<Option<DXGI_FRAME_STATISTICS>> {
+    pub fn submitted(&self) -> Result<Option<(usize, u32)>> {
+        let Some(i) = self.stats_chain else {
+            return Ok(None);
+        };
+        // SAFETY: The selected chain was presented by this UI thread.
+        unsafe { Ok(Some((i, self.pool[i].chain.GetLastPresentCount()?))) }
+    }
+
+    pub fn statistics(&self) -> Result<Option<(usize, DXGI_FRAME_STATISTICS)>> {
+        let Some(i) = self.stats_chain else {
+            return Ok(None);
+        };
         let mut sample = DXGI_FRAME_STATISTICS::default();
-        // SAFETY: The UI thread owns the live flip chain and a writable output structure.
-        unsafe { self.chain.GetFrameStatistics(&mut sample)? };
-        Ok((sample.SyncQPCTime != 0).then_some(sample))
-    }
-
-    fn stage_back_buffer(&self) -> Result<ID3D11Texture2D> {
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        // SAFETY: The staging resource matches the actual back buffer's dimensions,
-        // subresources and format, on the same D3D11 device.
+        // SAFETY: GetFrameStatistics writes into a live, initialized output slot.
         unsafe {
-            self.back.GetDesc(&mut desc);
-            desc.Usage = D3D11_USAGE_STAGING;
-            desc.BindFlags = 0;
-            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-            desc.MiscFlags = 0;
-            let texture = created(|out| self.device.CreateTexture2D(&desc, None, Some(out)))?;
-            self.context.CopyResource(&texture, &self.back);
-            Ok(texture)
+            self.pool[i].chain.GetFrameStatistics(&mut sample)?;
         }
+        Ok((sample.SyncQPCTime != 0).then_some((i, sample)))
     }
 
-    fn pixels(&self, texture: &ID3D11Texture2D) -> Result<Pixels> {
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        // SAFETY: Map synchronizes the staging copy. For each of Height rows only
-        // Width * 4 initialized BGRA bytes are read. No slice survives Unmap.
-        unsafe {
-            texture.GetDesc(&mut desc);
-            let row = desc.Width as usize * 4;
-            let mut bgra = Vec::with_capacity(row * desc.Height as usize);
-            self.context
-                .Map(texture, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-            for y in 0..desc.Height as usize {
-                let start = mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize);
-                bgra.extend_from_slice(slice::from_raw_parts(start, row));
+    pub fn adapter(&self) -> Result<String> {
+        // SAFETY: The DXGI adapter description contains a fixed UTF-16 name.
+        let name = unsafe {
+            self.device
+                .cast::<IDXGIDevice>()?
+                .GetAdapter()?
+                .GetDesc()?
+                .Description
+        };
+        Ok(String::from_utf16_lossy(
+            &name[..name.iter().position(|&c| c == 0).unwrap_or(name.len())],
+        ))
+    }
+
+    pub fn capture(&self, monitor: (u32, u32)) -> Result<Pixels> {
+        let mut bounds = (monitor.0 as i32, monitor.1 as i32, 0, 0);
+        for &i in &self.order {
+            let s = &self.pool[i];
+            let (x, y) = s.offset.expect("visible surface has offset");
+            bounds = (
+                bounds.0.min(x.round() as i32),
+                bounds.1.min(y.round() as i32),
+                bounds.2.max(x.round() as i32 + s.size.0 as i32),
+                bounds.3.max(y.round() as i32 + s.size.1 as i32),
+            );
+        }
+        let (left, top, right, bottom) = (
+            bounds.0.max(0),
+            bounds.1.max(0),
+            bounds.2.min(monitor.0 as i32),
+            bounds.3.min(monitor.1 as i32),
+        );
+        let width = (right - left).max(1) as u32;
+        let height = (bottom - top).max(1) as u32;
+        let mut pixels = Pixels {
+            left,
+            top,
+            width,
+            height,
+            bgra: vec![0; (width as usize) * (height as usize) * 4],
+        };
+        for &i in &self.order {
+            let s = &self.pool[i];
+            let texture = s
+                .buffers
+                .as_ref()
+                .and_then(|b| b.readback.as_ref())
+                .ok_or(E_POINTER)?;
+            let (x, y) = s.offset.expect("visible surface has offset");
+            let (x, y) = (x.round() as i32 - left, y.round() as i32 - top);
+            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+            // SAFETY: Map synchronizes the diagnostic staging copy. Only visible
+            // initialized BGRA pixels of each row are read, respecting RowPitch.
+            unsafe {
+                self.context
+                    .Map(texture, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+                for row in (-y).max(0)..(height as i32 - y).min(s.size.1 as i32) {
+                    let x0 = (-x).max(0);
+                    let x1 = (width as i32 - x).min(s.size.0 as i32);
+                    if x1 <= x0 {
+                        continue;
+                    }
+                    let n = (x1 - x0) as usize * 4;
+                    let ptr = map
+                        .pData
+                        .cast::<u8>()
+                        .add(row as usize * map.RowPitch as usize + x0 as usize * 4);
+                    let start = (((row + y) as u32 * width + (x + x0) as u32) * 4) as usize;
+                    for (dst, src) in pixels.bgra[start..start + n]
+                        .chunks_exact_mut(4)
+                        .zip(slice::from_raw_parts(ptr, n).chunks_exact(4))
+                    {
+                        let remaining = 255 - u16::from(src[3]);
+                        for (d, &v) in dst.iter_mut().zip(src) {
+                            *d = v.saturating_add(((u16::from(*d) * remaining + 127) / 255) as u8);
+                        }
+                    }
+                }
+                self.context.Unmap(texture, 0);
             }
-            self.context.Unmap(texture, 0);
-            Ok(Pixels {
-                width: desc.Width,
-                height: desc.Height,
-                bgra,
-            })
         }
+        Ok(pixels)
     }
 }

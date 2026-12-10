@@ -279,8 +279,14 @@ impl<M: TextMeasurer> Stage<M> {
                 self.sync(false);
             }
             Input::Viewport(viewport) => {
+                if self.viewport.monitor.y != viewport.monitor.y {
+                    // The top bleed can change even when every target stays in place.
+                    for body in &mut self.bodies {
+                        body.dirty = true;
+                    }
+                    self.dirty = true;
+                }
                 self.viewport = viewport;
-                self.last_targets.clear();
                 self.cache.clear();
                 self.update_parking(&[]);
                 self.sync(false);
@@ -518,7 +524,11 @@ impl<M: TextMeasurer> Stage<M> {
             return false;
         }
         for b in &mut self.bodies {
-            b.dirty |= !b.settled() || !self.content.blob_settled(&b.id, self.now);
+            let content_moving = !self.content.blob_settled(&b.id, self.now);
+            if content_moving {
+                b.content_revision = b.content_revision.wrapping_add(1);
+            }
+            b.dirty |= !b.settled() || content_moving;
             b.advance(dt, self.reduced, self.now);
         }
         self.content

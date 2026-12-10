@@ -1,7 +1,12 @@
 mod app;
+mod cluster_spike;
 mod hook;
+mod mailbox;
 mod native;
+mod region;
 mod render;
+pub use cluster_spike::cluster_spike;
+pub use mailbox::InputSender;
 mod smoke;
 mod spike;
 
@@ -40,19 +45,6 @@ pub enum Error {
     Check(&'static str),
 }
 
-#[derive(Clone, Copy, PartialEq)]
-struct Scene {
-    center_x: f32,
-    top: f32,
-    width: f32,
-    height: f32,
-    radius: f32,
-    exponent: f32,
-    hover: f32,
-    morph: f32,
-    dpi_scale: f32,
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct DisplayCounts {
     presents: u64,
@@ -73,6 +65,8 @@ struct Stats {
 }
 
 struct Pixels {
+    left: i32,
+    top: i32,
     width: u32,
     height: u32,
     bgra: Vec<u8>,

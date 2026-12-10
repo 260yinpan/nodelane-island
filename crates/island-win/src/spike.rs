@@ -1,5 +1,10 @@
-use crate::{Error, Scene, native::*, render::Renderer};
-use island_core::Island;
+use crate::{
+    Error,
+    native::*,
+    region::InputRegion,
+    render::{Renderer, TextLayouts},
+};
+use island_core::{Stage, activity::*, stage::Input, view::Rect};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     process::{Child, Command, Stdio},
@@ -86,7 +91,19 @@ fn white_backdrop(rect: RECT) -> windows::core::Result<Window> {
 #[doc(hidden)]
 pub fn spike_backdrop(owner_thread: u32) -> Result<(), Error> {
     let _desktop = init_desktop()?;
-    let backdrop = white_backdrop(Display::primary()?.rect)?;
+    let display = Display::primary()?;
+    let area = island_core::geometry::bleed_bounds(display.viewport().dock_zone(), 0.);
+    let top = display.screen(island_core::geometry::Point::new(area.x, area.y));
+    let end = display.screen(island_core::geometry::Point::new(
+        area.right(),
+        area.bottom(),
+    ));
+    let backdrop = white_backdrop(RECT {
+        left: top.x,
+        top: top.y,
+        right: end.x,
+        bottom: end.y,
+    })?;
     // SAFETY: The window belongs to this process. Store a thread ID, never a pointer.
     unsafe {
         SetWindowLongPtrW(backdrop.0, GWLP_USERDATA, owner_thread as isize);
@@ -217,14 +234,14 @@ fn desktop_gray(p: POINT) -> Result<u8, Error> {
     }
 }
 
-fn clip_render(window: &Window, s: &Scene) -> windows::core::Result<()> {
+fn clip_render(window: &Window, r: Rect) -> windows::core::Result<()> {
     // SAFETY: The region is in render HWND client pixels. Ownership transfers on success.
     unsafe {
         let r = CreateRectRgn(
-            (s.center_x - s.width / 2.0).floor() as i32,
-            s.top.floor() as i32,
-            (s.center_x + s.width / 2.0).ceil() as i32,
-            (s.top + s.height).ceil() as i32,
+            r.x.floor() as i32,
+            r.y.floor() as i32,
+            r.right().ceil() as i32,
+            r.bottom().ceil() as i32,
         );
         if r.is_invalid() {
             return Err(windows::core::Error::from_thread());
@@ -284,27 +301,52 @@ pub fn hit_test_spike() -> Result<(), Error> {
             Some(Window::new(
                 w!("Island hit test input"),
                 WINDOW_EX_STYLE(0),
-                display.rect,
+                display.work,
             )?)
         } else {
             None
         };
-        let mut region = InputRegion::new(display);
-        let mut renderer = Renderer::new(render.0, display.width(), display.height())?;
-        let mut island = Island::new(display.monitor_width, false);
-        let set_region = |region: &mut InputRegion, s: &Scene, island: &Island| match &input {
-            Some(window) => region.update(
-                window,
-                display,
-                s,
-                island.presentation(),
-                island.is_settled(),
-            ),
-            None => clip_render(&render, s).map(|()| true),
+        let mut region = InputRegion::default();
+        let layouts = TextLayouts::new()?;
+        let mut renderer = Renderer::new(render.0, display.scale, layouts.clone(), false)?;
+        let mut stage = Stage::new(display.viewport(), false, layouts);
+        stage.handle(
+            Input::Command(HostCommand::Upsert(Box::new(ActivitySnapshot {
+                id: ActivityId::new("spike", "sample"),
+                channel: "default".into(),
+                priority: 1,
+                accent: None,
+                views: ActivityViews::default(),
+            }))),
+            Duration::ZERO,
+        );
+        let mut now = Duration::from_secs(1);
+        for _ in 0..240 {
+            now += Duration::from_millis(8);
+            stage.advance(0.008, now);
+        }
+        let rect = |stage: &Stage<TextLayouts>| {
+            let r = stage
+                .frame()
+                .blobs
+                .iter()
+                .map(|b| b.contour.rect())
+                .reduce(Rect::union)
+                .expect("visible fixture");
+            Rect::new(
+                r.x * display.scale,
+                r.y * display.scale,
+                r.width * display.scale,
+                r.height * display.scale,
+            )
         };
-        let compact = display.scene(island.blob(), true);
-        set_region(&mut region, &compact, &island)?;
-        renderer.draw(&compact, None, false)?;
+        let set_region = |region: &mut InputRegion, stage: &Stage<TextLayouts>| match &input {
+            Some(w) => region.update(w, display, stage.frame()),
+            None => clip_render(&render, rect(stage)).map(|()| true),
+        };
+        let compact = rect(&stage);
+        set_region(&mut region, &stage)?;
+        renderer.draw(&stage, None)?;
         render.show()?;
         if let Some(input) = &input {
             input.show()?;
@@ -318,14 +360,14 @@ pub fn hit_test_spike() -> Result<(), Error> {
             x: display.rect.left + x.round() as i32,
             y: display.rect.top + y.round() as i32,
         };
-        let center = point(compact.center_x, compact.top + compact.height / 2.0);
+        let center = point(compact.center().0, compact.y + compact.height / 2.0);
         let corner = point(
-            compact.center_x - compact.width / 2.0 + 1.0,
-            compact.top + 1.0,
+            compact.center().0 - compact.width / 2.0 + 1.0,
+            compact.y + 1.0,
         );
         let shadow = point(
-            compact.center_x,
-            compact.top + compact.height + 3.0 * display.scale,
+            compact.center().0,
+            compact.y + compact.height + 3.0 * display.scale,
         );
         let expected = input.as_ref().unwrap_or(&render).0;
         // SAFETY: USER32 hit-tests physical screen points, without injecting a real mouse click.
@@ -355,20 +397,22 @@ pub fn hit_test_spike() -> Result<(), Error> {
         }
         println!("{label}: tagged_button_ups=3/3 backdrop_pid={pid} focus_after_clicks=unchanged");
 
-        island.pointer_down(0.0, 25.0);
-        island.pointer_up(0.0, 25.0, Duration::ZERO);
+        let p = display.viewport().dock();
+        stage.handle(Input::Down(p), now);
+        stage.handle(Input::Up(p), now);
         let mut updates = [0.0_f64; 60];
         let mut fences = [0.0_f64; 60];
         let mut region_writes = 0;
         for i in 0..updates.len() {
             if i == updates.len() / 2 {
-                island.outside_down();
+                stage.handle(Input::OutsideDown, now);
             }
-            island.advance(1.0 / display.hz as f32);
-            let scene = display.scene(island.blob(), island.is_settled());
-            renderer.draw(&scene, None, false)?;
+            let dt = 1. / display.hz as f32;
+            now += Duration::from_secs_f32(dt);
+            stage.advance(dt, now);
+            renderer.draw(&stage, None)?;
             let t = Instant::now();
-            region_writes += u32::from(set_region(&mut region, &scene, &island)?);
+            region_writes += u32::from(set_region(&mut region, &stage)?);
             updates[i] = t.elapsed().as_secs_f64() * 1e6;
             let t = Instant::now();
             // SAFETY: A fence in the measurement tool includes DWM processing for this update.

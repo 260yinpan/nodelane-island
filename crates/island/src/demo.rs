@@ -1,0 +1,576 @@
+//! Phase 1 snapshots. This producer uses the same commands and click identities as a plugin.
+use crate::placement::Store;
+use island_core::{
+    activity::*,
+    arbiter::{ChannelOverride, Owner, PluginPolicy},
+    layout::{Identity, NodeId},
+    stage::{Input, StageEvent},
+    view::*,
+};
+use island_win::{Error, InputSender};
+use std::{
+    hash::{DefaultHasher, Hash, Hasher},
+    sync::{
+        Arc,
+        mpsc::{self, RecvTimeoutError},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+const PLUGIN: &str = "phase1";
+const SESSION: u32 = 25 * 60;
+const TRACKS: [(&str, &str); 3] = [
+    ("Night Ferry", "Hana Mori"),
+    ("Low Tide", "North Sound"),
+    ("Afterglow", "Sora Vale"),
+];
+
+fn id(name: &str) -> ActivityId {
+    ActivityId::new(PLUGIN, name)
+}
+fn symbol(name: &str, c: Color) -> View {
+    View::symbol_with(name, Some(16.), Some(c))
+}
+fn action(key: &str, child: View) -> View {
+    View::button(child).key(key)
+}
+fn label_action(key: &str, label: &str) -> View {
+    action(
+        key,
+        View::text(label, TextStyle::Label).padding(Insets::xy(12., 0.)),
+    )
+}
+fn titles(title: &str, subtitle: &str) -> View {
+    View::new(ViewKind::VStack(Stack {
+        spacing: 2.,
+        align: Align::Start,
+        children: vec![
+            View::text_with(title, TextStyle::Title, None, Some(ContentTransition::Blur))
+                .key("title"),
+            View::text(subtitle, TextStyle::Subtitle).key("subtitle"),
+        ],
+    }))
+}
+fn snapshot(name: &str, priority: u8, views: ActivityViews, accent: Color) -> Input {
+    Input::Command(HostCommand::Upsert(Box::new(ActivitySnapshot {
+        id: id(name),
+        channel: name.into(),
+        priority,
+        accent: Some(accent),
+        views,
+    })))
+}
+
+struct Cover {
+    small: Arc<DecodedImage>,
+    large: Arc<DecodedImage>,
+}
+fn cover(track: usize) -> Cover {
+    let palette = [
+        [(13., 38., 61.), (243., 149., 104.)],
+        [(16., 47., 52.), (102., 216., 182.)],
+        [(39., 25., 64.), (213., 155., 239.)],
+    ][track];
+    let sample = |x: f32, y: f32| {
+        let horizon = 0.54 + (x * 5. + track as f32).sin() * 0.08;
+        let sun = (x - 0.66).hypot(y - 0.36) < 0.16;
+        let t = if sun {
+            1.
+        } else if y < horizon {
+            0.15 + y * 0.9
+        } else {
+            (1. - y) * 0.27 + 0.09 * (y * 56. + x * 3.).sin()
+        };
+        let [(r, g, b), (r1, g1, b1)] = palette;
+        [
+            (b + (b1 - b) * t) as u8,
+            (g + (g1 - g) * t) as u8,
+            (r + (r1 - r) * t) as u8,
+            255,
+        ]
+    };
+    let pixels = |side: u32| {
+        (0..side * side)
+            .flat_map(|i| {
+                sample(
+                    ((i % side) as f32 + 0.5) / side as f32,
+                    ((i / side) as f32 + 0.5) / side as f32,
+                )
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    };
+    let large = pixels(112);
+    let mut hash = DefaultHasher::new();
+    large.hash(&mut hash);
+    let make = |width, bgra| {
+        Arc::new(DecodedImage {
+            width,
+            height: width,
+            source_hash: hash.finish(),
+            bgra,
+        })
+    };
+    Cover {
+        small: make(40, pixels(40)),
+        large: make(112, large),
+    }
+}
+fn spectrum(playing: bool, track: usize) -> View {
+    let heights = [6., 14., 10., 20., 12., 16., 8.];
+    let bars = (0..heights.len())
+        .map(|i| {
+            let h = if playing {
+                heights[(i + track) % heights.len()]
+            } else {
+                4.
+            };
+            CanvasOp::Rect {
+                rect: Rect::new(i as f32 * 4., (22. - h) * 0.5, 2., h),
+                corner: 1.,
+                color: Color::SEMANTIC_POSITIVE,
+            }
+        })
+        .collect::<Vec<_>>();
+    View::canvas(28., 22., bars).key("spectrum")
+}
+
+struct Demo {
+    covers: [Cover; 3],
+    track: usize,
+    playing: bool,
+    details: bool,
+    left: u32,
+    tick: Option<Instant>,
+    solo: bool,
+    hidden_alert: Option<Instant>,
+    reveal: Option<Instant>,
+    hidden: bool,
+}
+impl Demo {
+    fn new() -> Self {
+        Self {
+            covers: std::array::from_fn(cover),
+            track: 0,
+            playing: true,
+            details: false,
+            left: SESSION,
+            tick: None,
+            solo: false,
+            hidden_alert: None,
+            reveal: None,
+            hidden: false,
+        }
+    }
+
+    fn music(&self) -> Input {
+        let c = &self.covers[self.track];
+        let (title, artist) = TRACKS[self.track];
+        let controls = View::hstack(
+            10.,
+            vec![
+                View::spacer(0.),
+                action("previous", View::symbol("Previous")),
+                action(
+                    "play",
+                    View::symbol(if self.playing { "Pause" } else { "Play" }),
+                ),
+                action("next", View::symbol("Next")),
+                View::spacer(0.),
+            ],
+        );
+        let bottom = if self.details {
+            View::vstack(12., vec![View::progress(0.38, None), controls])
+        } else {
+            controls
+        };
+        snapshot(
+            "music",
+            90,
+            ActivityViews {
+                compact_leading: Some(View::hstack(
+                    6.,
+                    vec![
+                        View::image(c.small.clone(), None, None),
+                        View::text_with(
+                            title,
+                            TextStyle::Label,
+                            None,
+                            Some(ContentTransition::Blur),
+                        )
+                        .key("title"),
+                    ],
+                )),
+                compact_trailing: Some(spectrum(self.playing, self.track)),
+                minimal: Some(View::symbol("Music")),
+                expanded: ExpandedViews {
+                    size: if self.details {
+                        ExpandedSize::L
+                    } else {
+                        ExpandedSize::M
+                    },
+                    leading: Some(View::image(c.large.clone(), None, None)),
+                    center: Some(titles(title, artist)),
+                    trailing: Some(action("details", spectrum(self.playing, self.track))),
+                    bottom: Some(bottom),
+                },
+            },
+            Color::SEMANTIC_POSITIVE,
+        )
+    }
+    fn timer(&self) -> Input {
+        let label = format!("{:02}:{:02}", self.left / 60, self.left % 60);
+        let time = |style| {
+            View::text_with(&label, style, None, Some(ContentTransition::Numeric)).key("left")
+        };
+        let ring = || {
+            View::ring(
+                1. - self.left as f32 / SESSION as f32,
+                Some(Color::SEMANTIC_WARNING),
+            )
+            .key("ring")
+        };
+        let timer = || symbol("Timer", Color::SEMANTIC_WARNING);
+        snapshot(
+            "timer",
+            70,
+            ActivityViews {
+                compact_leading: Some(timer()),
+                compact_trailing: Some(time(TextStyle::Metric)),
+                minimal: Some(View::zstack(Align::Center, vec![ring(), timer()])),
+                expanded: ExpandedViews {
+                    leading: Some(View::zstack(Align::Center, vec![ring(), timer()])),
+                    center: Some(time(TextStyle::Kpi)),
+                    trailing: Some(View::text("专注", TextStyle::Caption)),
+                    bottom: Some(View::hstack(
+                        10.,
+                        vec![
+                            label_action(
+                                "clock",
+                                if self.tick.is_none() {
+                                    "开始"
+                                } else {
+                                    "暂停"
+                                },
+                            ),
+                            label_action("reset", "重置"),
+                            label_action(
+                                "solo",
+                                if self.solo {
+                                    "全部活动"
+                                } else {
+                                    "单个活动"
+                                },
+                            ),
+                        ],
+                    )),
+                    ..Default::default()
+                },
+            },
+            Color::SEMANTIC_WARNING,
+        )
+    }
+    fn download(&self) -> Input {
+        snapshot(
+            "download",
+            50,
+            ActivityViews {
+                compact_leading: Some(View::ring(0.64, None)),
+                compact_trailing: Some(View::text("64%", TextStyle::Metric).key("percent")),
+                minimal: Some(View::symbol("Download")),
+                expanded: ExpandedViews {
+                    leading: Some(View::symbol("Download")),
+                    center: Some(titles("离线地图", "正在下载 · 12.8 MB/s")),
+                    trailing: Some(View::text("64%", TextStyle::Metric).key("percent")),
+                    bottom: Some(View::progress(0.64, None)),
+                    ..Default::default()
+                },
+            },
+            Color::ACCENT_DEFAULT,
+        )
+    }
+    fn battery(&self) -> Input {
+        snapshot(
+            "level",
+            20,
+            ActivityViews {
+                compact_leading: Some(symbol("Battery", Color::SEMANTIC_POSITIVE)),
+                compact_trailing: Some(View::text("72%", TextStyle::Metric)),
+                minimal: Some(View::symbol("Battery")),
+                expanded: ExpandedViews {
+                    size: ExpandedSize::L,
+                    leading: Some(symbol("Battery", Color::SEMANTIC_POSITIVE)),
+                    center: Some(titles("电池", "72% · 演示控制")),
+                    trailing: None,
+                    bottom: Some(View::vstack(
+                        8.,
+                        vec![
+                            View::hstack(
+                                10.,
+                                vec![
+                                    label_action("charging", "充电"),
+                                    label_action("low", "低电量"),
+                                    label_action("critical", "电量告急"),
+                                ],
+                            ),
+                            View::hstack(
+                                10.,
+                                vec![
+                                    label_action("fullscreen", "模拟全屏"),
+                                    label_action("idle", "空闲"),
+                                    label_action("all", "全部活动"),
+                                ],
+                            ),
+                        ],
+                    )),
+                },
+            },
+            Color::SEMANTIC_POSITIVE,
+        )
+    }
+    fn alert(&self, channel: &str) -> Input {
+        let (name, title, detail, accent) = match channel {
+            "charging" => (
+                "BatteryCharging",
+                "已连接电源",
+                "正在充电",
+                Color::SEMANTIC_POSITIVE,
+            ),
+            "low" => (
+                "BatteryLow",
+                "电量偏低",
+                "剩余 12%",
+                Color::SEMANTIC_WARNING,
+            ),
+            _ => (
+                "Warning",
+                "电量告急",
+                "剩余 3% · 请连接电源",
+                Color::SEMANTIC_DESTRUCTIVE,
+            ),
+        };
+        let mut a = AlertSnapshot::new(
+            id(channel),
+            ActivityViews {
+                compact_leading: Some(symbol(name, accent)),
+                compact_trailing: Some(View::text(title, TextStyle::Label)),
+                expanded: ExpandedViews {
+                    size: ExpandedSize::S,
+                    leading: Some(symbol(name, accent)),
+                    center: Some(titles(title, detail)),
+                    trailing: Some(action("dismiss", View::symbol("Check"))),
+                    bottom: (channel == "critical").then(|| View::progress(0.03, Some(accent))),
+                },
+                ..Default::default()
+            },
+        );
+        a.channel = channel.into();
+        a.accent = Some(accent);
+        Input::Command(HostCommand::Alert(Box::new(a)))
+    }
+
+    fn publish(&self, out: &InputSender) -> Result<(), Error> {
+        let mut p = PluginPolicy::default();
+        for name in ["music", "timer", "download", "level"] {
+            p.channels.insert(
+                name.into(),
+                ChannelPolicy::Activity {
+                    resident: if name == "level" {
+                        Residency::OnDemand
+                    } else {
+                        Residency::Always
+                    },
+                },
+            );
+        }
+        for (name, level) in [
+            ("charging", InterruptionLevel::Peek),
+            ("low", InterruptionLevel::Banner),
+            ("critical", InterruptionLevel::Prominent),
+        ] {
+            p.channels.insert(
+                name.into(),
+                ChannelPolicy::Alert {
+                    level,
+                    enabled: true,
+                },
+            );
+        }
+        p.overrides.insert(
+            "critical".into(),
+            ChannelOverride {
+                break_fullscreen: Some(true),
+                ..Default::default()
+            },
+        );
+        for input in [
+            Input::Configure(PLUGIN.into(), p),
+            self.music(),
+            self.timer(),
+            self.download(),
+            self.battery(),
+        ] {
+            out.send(input)?;
+        }
+        Ok(())
+    }
+    fn event(&mut self, out: &InputSender, event: StageEvent) -> Result<(), Error> {
+        if self.hidden
+            && matches!(&event,StageEvent::AlertEnded(id,_) if id.id.as_ref()=="critical")
+        {
+            self.reveal = Some(Instant::now() + PEEK_DURATION);
+        }
+        let StageEvent::Click {
+            owner: Owner::Activity(owner),
+            node: NodeId::Stable(Identity::Key(key)),
+            ..
+        } = event
+        else {
+            return Ok(());
+        };
+        if owner.plugin.as_ref() != PLUGIN {
+            return Ok(());
+        }
+        match (owner.id.as_ref(), key.0.as_ref()) {
+            ("music", key) => {
+                match key {
+                    "previous" => self.track = (self.track + 2) % 3,
+                    "next" => self.track = (self.track + 1) % 3,
+                    "play" => self.playing = !self.playing,
+                    "details" => self.details = !self.details,
+                    _ => return Ok(()),
+                }
+                out.send(self.music())?;
+            }
+            ("timer", "solo") => {
+                self.solo = !self.solo;
+                out.send(Input::OutsideDown)?;
+                if self.solo {
+                    for name in ["music", "download"] {
+                        out.send(Input::Command(HostCommand::End(id(name))))?;
+                    }
+                } else {
+                    out.send(self.music())?;
+                    out.send(self.download())?;
+                }
+                out.send(self.timer())?;
+            }
+            ("timer", "reset") => {
+                self.left = SESSION;
+                self.tick = None;
+                out.send(self.timer())?;
+            }
+            ("timer", "clock") => {
+                if self.tick.take().is_none() {
+                    if self.left == 0 {
+                        self.left = SESSION;
+                    }
+                    self.tick = Some(Instant::now() + Duration::from_secs(1));
+                }
+                out.send(self.timer())?;
+            }
+            ("level", key @ ("charging" | "low" | "critical")) => {
+                out.send(Input::OutsideDown)?;
+                out.send(self.alert(key))?;
+            }
+            ("level", "fullscreen") => {
+                self.hidden = true;
+                out.send(Input::Fullscreen(true))?;
+                self.hidden_alert = Some(Instant::now() + PEEK_DURATION);
+            }
+            ("level", "idle") => {
+                out.send(Input::OutsideDown)?;
+                self.tick = None;
+                for name in ["music", "timer", "download"] {
+                    out.send(Input::Command(HostCommand::End(id(name))))?;
+                }
+            }
+            ("level", "all") => {
+                self.solo = false;
+                out.send(Input::OutsideDown)?;
+                self.publish(out)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    fn expire(&mut self, out: &InputSender, now: Instant) -> Result<(), Error> {
+        if let Some(at) = self.tick
+            && at <= now
+        {
+            let seconds = (now.duration_since(at).as_secs() + 1).min(u64::from(self.left));
+            self.left -= seconds as u32;
+            self.tick = (self.left > 0).then(|| at + Duration::from_secs(seconds));
+            out.send(self.timer())?;
+        }
+        if self.hidden_alert.is_some_and(|at| at <= now) {
+            self.hidden_alert = None;
+            out.send(self.alert("critical"))?;
+        }
+        if self.reveal.is_some_and(|at| at <= now) {
+            self.reveal = None;
+            self.hidden = false;
+            out.send(Input::Fullscreen(false))?;
+        }
+        Ok(())
+    }
+}
+
+pub fn connect(out: InputSender, fixture: bool) -> Result<impl FnMut(StageEvent), Error> {
+    let (store, loaded) = if fixture {
+        (None, None)
+    } else {
+        let (s, r) = Store::start(out.clone())?;
+        (Some(s), Some(r))
+    };
+    let (send, rx) = mpsc::sync_channel(64);
+    thread::Builder::new()
+        .name("Island demo".into())
+        .spawn(move || {
+            if let Some(loaded) = loaded {
+                let _ = loaded.recv();
+            }
+            let result = (|| -> Result<(), Error> {
+                let mut demo = Demo::new();
+                demo.publish(&out)?;
+                loop {
+                    demo.expire(&out, Instant::now())?;
+                    let next = [demo.tick, demo.hidden_alert, demo.reveal]
+                        .into_iter()
+                        .flatten()
+                        .min();
+                    let event = match next {
+                        Some(t) => {
+                            match rx.recv_timeout(t.saturating_duration_since(Instant::now())) {
+                                Ok(e) => e,
+                                Err(RecvTimeoutError::Timeout) => continue,
+                                Err(RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                        None => match rx.recv() {
+                            Ok(e) => e,
+                            Err(_) => break,
+                        },
+                    };
+                    demo.event(&out, event)?;
+                }
+                Ok(())
+            })();
+            if let Err(e) = result {
+                tracing::warn!(%e,"demo producer stopped");
+            }
+        })?;
+    Ok(move |event| match event {
+        StageEvent::Placement(id, p) => {
+            if let Some(store) = &store {
+                store.update(id, p);
+            }
+        }
+        other => {
+            if let Err(e) = send.try_send(other) {
+                tracing::warn!(%e,"demo event queue unavailable");
+            }
+        }
+    })
+}

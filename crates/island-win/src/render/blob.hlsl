@@ -1,61 +1,93 @@
-cbuffer Scene : register(b0) {
-    float2 center;
-    float2 half_size;
-    float radius;
-    float exponent;
-    float hover;
-    float morph;
-    float dpi_scale;
-    uint has_content;
-    float2 padding;
+struct Blob {
+    float2 center, half_size;
+    float radius, exponent, opacity;
+    uint layer;
+    float4 stroke;               // RGB and top alpha
+    float bottom, key_y, key_sigma, key_alpha;
+    float contact_y, contact_sigma, contact_alpha, pad;
 };
-
-Texture2D<float4> content : register(t0);
+struct Coupling { uint a, b; float k; uint layer; };
+cbuffer Scene : register(b0) {
+    uint count, groups, links, pad;
+    Blob blobs[8];
+    Coupling edges[7];
+};
+Texture2DArray<float4> content : register(t0);
 
 float4 vertex(uint id : SV_VertexID) : SV_Position {
     float2 uv = float2((id << 1) & 2, id & 2);
     return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
 }
-
-float distance_px(float2 p) {
-    float2 q = abs(p) - (half_size - radius);
-    float2 corner = max(q, 0);
-    float arc = exponent == 2.0 ? length(corner)
-        : pow(dot(pow(corner, exponent), float2(1, 1)), 1.0 / exponent);
-    float raw = arc + min(max(q.x, q.y), 0.0) - radius;
-    return raw / max(length(float2(ddx(raw), ddy(raw))), 1e-4);
+// (implicit distance, analytic gradient in physical pixel coordinates).
+float3 contour(float2 p, Blob b) {
+    float2 q = abs(p) - (b.half_size - b.radius);
+    float2 c = max(q, 0);
+    float2 direction = sign(p);
+    if (max(c.x,c.y) == 0) {
+        return q.x > q.y ? float3(q.x - b.radius, direction.x, 0)
+                         : float3(q.y - b.radius, 0, direction.y);
+    }
+    float n=b.exponent;
+    float arc = n==2 ? length(c) : pow(dot(pow(c,n),float2(1,1)),1/n);
+    float2 normal = n==2 ? c/arc : pow(abs(c/arc),n-1);
+    return float3(arc-b.radius, normal*direction);
 }
-
-float coverage(float d) {
-    return 1.0 - smoothstep(-0.5, 0.5, d);
-}
-
-// Tanh approximation to the normal survival function, 0.5 * erfc(x / sqrt(2)).
-float gaussian_tail(float x) {
-    return rcp(1.0 + exp(1.59576912 * x * (1.0 + 0.044715 * x * x)));
-}
-
-float shadow(float2 p, float offset, float sigma) {
-    float d = distance_px(p - float2(0, offset * dpi_scale));
-    float x = clamp(d / (sigma * dpi_scale), -2.0, 2.0);
-    // Integral of the Gaussian truncated at the specified blur radius (2σ).
+float distance_px(float3 field) { return field.x / max(length(field.yz),1e-4); }
+float coverage(float d) { return 1.0 - smoothstep(-0.5, 0.5, d); }
+float gaussian_tail(float x) { return rcp(1.0 + exp(1.59576912 * x * (1.0 + 0.044715 * x * x))); }
+float shadow(float3 d, float sigma) {
     float tail = gaussian_tail(2.0);
-    return saturate((gaussian_tail(x) - tail) / (1.0 - 2.0 * tail));
+    return saturate((gaussian_tail(clamp(distance_px(d)/sigma,-2,2))-tail)/(1.0-2.0*tail));
+}
+float3 bridge(float3 a, float3 b, float k) {
+    float h = saturate(0.5 + 0.5*(b.x-a.x)/k);
+    float3 field = lerp(b,a,h);
+    field.x -= k*h*(1-h);
+    return field;
 }
 
 float4 pixel(float4 position : SV_Position) : SV_Target {
-    float2 p = position.xy - center;
-    float d = distance_px(p);
-    float fill = coverage(d);
-    float rim = fill - coverage(d + 1.0);
-    float y = saturate(0.5 + p.y / (2.0 * half_size.y));
-    float stroke = lerp(lerp(46, 20, y), lerp(61, 31, y), hover) / 255.0;
-
-    float key = shadow(p, lerp(4, 12, morph), lerp(7, 16, morph)) * lerp(71, 102, morph) / 255.0;
-    float contact = shadow(p, lerp(1, 2, morph), lerp(1.5, 3, morph)) * lerp(51, 64, morph) / 255.0;
-    float shadow_alpha = key + contact * (1.0 - key);
-
-    float4 ink = has_content ? content.Load(int3(position.xy, 0)) : float4(0, 0, 0, 0);
-    float3 rgb = ink.rgb * fill + (1.0 - ink.a) * rim * stroke;
-    return float4(rgb, fill + (1.0 - fill) * shadow_alpha);
+    float3 distances[8];
+    float4 result = 0;
+    [loop] for (uint group=0; group<groups; ++group) {
+        float nearest=1e20, opacity=0, base=0, shade=0;
+        float3 stroke=0, field=0;
+        [loop] for (uint i=0; i<count; ++i) {
+            Blob b = blobs[i];
+            if (b.layer != group) continue;
+            float2 p = position.xy - b.center;
+            float3 d = contour(p,b);
+            distances[i] = d;
+            float individual = coverage(distance_px(d))*b.opacity;
+            base = individual + base*(1-individual);
+            float key = shadow(contour(p-float2(0,b.key_y),b),b.key_sigma)*b.key_alpha;
+            float contact = shadow(contour(p-float2(0,b.contact_y),b),b.contact_sigma)*b.contact_alpha;
+            float s = (key + (1-key)*contact)*b.opacity;
+            shade = s + shade*(1-s);
+            if (d.x <= nearest) {
+                nearest = d.x;
+                field = d;
+                float t = saturate(0.5 + p.y / max(2*b.half_size.y,1e-4));
+                stroke = b.stroke.rgb * lerp(b.stroke.a,b.bottom,t) * b.opacity;
+                opacity = b.opacity;
+            }
+        }
+        [loop] for (uint j=0; j<links; ++j) {
+            Coupling e = edges[j];
+            if (e.layer == group) {
+                field = bridge(distances[e.a],distances[e.b],e.k);
+                distances[e.b] = field;
+            }
+        }
+        float d = distance_px(field);
+        float cover = coverage(d);
+        float rim = cover-coverage(d+1);
+        float4 ink = content.Load(int4(position.xy,group,0));
+        float fill = max(base,cover*opacity);
+        float alpha = fill + (1-fill)*shade;
+        // Content carries its own animated opacity (including anchor absorption).
+        float4 layer = float4(ink.rgb*cover + stroke*rim*(1-ink.a), max(ink.a*cover,alpha));
+        result = layer + result*(1-layer.a);
+    }
+    return result;
 }

@@ -1,0 +1,266 @@
+use island_core::{
+    TextMeasurer,
+    view::{Size, TextStyle},
+};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+};
+use windows::{
+    Win32::Graphics::DirectWrite::*,
+    core::{Interface, PCWSTR, Result, w},
+};
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Face {
+    Text(TextStyle),
+    Icon(f32),
+}
+
+struct Entry {
+    face: Face,
+    width: f32,
+    lines: u8,
+    layout: IDWriteTextLayout1,
+    size: Size,
+    used: u64,
+}
+
+struct Cache {
+    factory: IDWriteFactory6,
+    fallback: IDWriteFontFallback,
+    tabular: IDWriteTypography,
+    runs: RefCell<HashMap<Box<str>, Vec<Entry>>>,
+    generation: Cell<u64>,
+    error: RefCell<Option<windows::core::Error>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct TextLayouts(Rc<Cache>);
+
+impl TextLayouts {
+    pub fn new() -> Result<Self> {
+        // SAFETY: The UI apartment owns the factory. All mappings and family names
+        // remain live until DirectWrite has copied them into the fallback builder.
+        unsafe {
+            let factory: IDWriteFactory6 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let builder = factory.CreateFontFallbackBuilder()?;
+            let ranges = [
+                (0x2e80, 0x9fff),
+                (0xf900, 0xfaff),
+                (0xff00, 0xffef),
+                (0x20000, 0x323af),
+            ]
+            .map(|(first, last)| DWRITE_UNICODE_RANGE { first, last });
+            builder.AddMapping(
+                &ranges,
+                &[w!("Microsoft YaHei UI").0],
+                None,
+                PCWSTR::null(),
+                w!("Segoe UI Variable"),
+                1.,
+            )?;
+            builder.AddMappings(&factory.GetSystemFontFallback()?)?;
+            let tabular = factory.CreateTypography()?;
+            tabular.AddFontFeature(DWRITE_FONT_FEATURE {
+                nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+                parameter: 1,
+            })?;
+            Ok(Self(Rc::new(Cache {
+                factory,
+                fallback: builder.CreateFontFallback()?,
+                tabular,
+                runs: RefCell::default(),
+                generation: Cell::default(),
+                error: RefCell::default(),
+            })))
+        }
+    }
+
+    pub fn check(&self) -> Result<()> {
+        self.0.error.take().map_or(Ok(()), Err)
+    }
+
+    // Retain layouts used by active animations. A clock tick alone never wakes the UI.
+    pub fn next_frame(&self) {
+        let frame = self.0.generation.get() + 1;
+        self.0.generation.set(frame);
+        if frame.is_multiple_of(256) {
+            self.0.runs.borrow_mut().retain(|_, entries| {
+                entries.retain(|e| frame - e.used <= 256);
+                !entries.is_empty()
+            });
+        }
+    }
+
+    pub(super) fn layout(
+        &self,
+        text: &str,
+        face: Face,
+        width: f32,
+        lines: u8,
+    ) -> Result<(IDWriteTextLayout1, Size)> {
+        // DirectWrite imposes a finite layout extent. An unconstrained natural-width
+        // query need only cover the UTF-16 run at its largest nominal advance.
+        let size = match face {
+            Face::Text(s) => s.metrics().size,
+            Face::Icon(s) => s,
+        };
+        let width = width.clamp(0., (text.len().max(1) as f32 + 1.) * size * 4.);
+        let lines = lines.max(1);
+        let used = self.0.generation.get();
+        let mut cache = self.0.runs.borrow_mut();
+        if let Some(e) = cache.get_mut(text).and_then(|es| {
+            es.iter_mut()
+                .find(|e| e.face == face && e.width == width && e.lines == lines)
+        }) {
+            e.used = used;
+            return Ok((e.layout.clone(), e.size));
+        }
+        let utf16: Vec<_> = text.encode_utf16().collect();
+        let range = DWRITE_TEXT_RANGE {
+            startPosition: 0,
+            length: utf16.len() as u32,
+        };
+        let (family, weight, optical, height, tracking, tabular) = match face {
+            Face::Text(style) => {
+                let m = style.metrics();
+                (
+                    w!("Segoe UI Variable"),
+                    m.weight,
+                    m.optical_size,
+                    m.line_height,
+                    m.tracking,
+                    m.tabular,
+                )
+            }
+            Face::Icon(size) => (w!("Segoe Fluent Icons"), 400, size, size, 0., false),
+        };
+        // SAFETY: All indices are UTF-16 offsets in this run. The format, trimming
+        // sign and shaping attributes belong to the same DirectWrite factory.
+        unsafe {
+            let factory = &self.0.factory;
+            let format = factory.CreateTextFormat(
+                family,
+                None,
+                &[
+                    DWRITE_FONT_AXIS_VALUE {
+                        axisTag: DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE,
+                        value: optical,
+                    },
+                    DWRITE_FONT_AXIS_VALUE {
+                        axisTag: DWRITE_FONT_AXIS_TAG_WEIGHT,
+                        value: f32::from(weight),
+                    },
+                ],
+                size,
+                w!("en-US"),
+            )?;
+            format.SetFontFallback(&self.0.fallback)?;
+            format.SetWordWrapping(if lines == 1 {
+                DWRITE_WORD_WRAPPING_NO_WRAP
+            } else {
+                DWRITE_WORD_WRAPPING_WRAP
+            })?;
+            let base: IDWriteTextFormat = format.cast()?;
+            // Derive the baseline from the selected font, centering its natural line
+            // in the specified line height (also applies to Fluent icon glyphs).
+            let sample = factory.CreateTextLayout(&[0x48], &base, size * 4., size * 4.)?;
+            let mut natural = [DWRITE_LINE_METRICS::default()];
+            let mut count = 0;
+            sample.GetLineMetrics(Some(&mut natural), &mut count)?;
+            base.SetLineSpacing(
+                DWRITE_LINE_SPACING_METHOD_UNIFORM,
+                height,
+                natural[0].baseline + (height - natural[0].height) * 0.5,
+            )?;
+            format.SetTrimming(
+                &DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    ..Default::default()
+                },
+                &factory.CreateEllipsisTrimmingSign(&format)?,
+            )?;
+            let layout: IDWriteTextLayout1 = factory
+                .CreateTextLayout(&utf16, &format, width, height * f32::from(lines))?
+                .cast()?;
+            if !utf16.is_empty() {
+                if tabular {
+                    layout.SetTypography(&self.0.tabular, range)?;
+                }
+                let spacing = size * tracking * 0.5;
+                layout.SetCharacterSpacing(spacing, spacing, 0., range)?;
+            }
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut metrics)?;
+            let measured = Size::new(
+                metrics.widthIncludingTrailingWhitespace.min(width),
+                metrics.height.min(height * f32::from(lines)),
+            );
+            let entry = Entry {
+                face,
+                width,
+                lines,
+                layout: layout.clone(),
+                size: measured,
+                used,
+            };
+            if let Some(entries) = cache.get_mut(text) {
+                entries.push(entry);
+            } else {
+                cache.insert(text.into(), vec![entry]);
+            }
+            Ok((layout, measured))
+        }
+    }
+
+    fn cells(&self, text: &str, style: TextStyle, width: f32) -> Result<Option<Vec<(f32, f32)>>> {
+        if text.contains(['\r', '\n']) {
+            return Ok(None);
+        }
+        let (layout, _) = self.layout(text, Face::Text(style), width, 1)?;
+        let mut result = Vec::with_capacity(text.chars().count());
+        let mut pos = 0;
+        for ch in text.chars() {
+            let (mut x, mut y, mut hit) = Default::default();
+            // SAFETY: pos is the leading UTF-16 offset of a scalar in this layout.
+            unsafe {
+                layout.HitTestTextPosition(pos, false, &mut x, &mut y, &mut hit)?;
+            }
+            // Complex clusters must be painted as a shaped run, never split a ligature.
+            if hit.isTrimmed.as_bool()
+                || hit.length != ch.len_utf16() as u32
+                || hit.bidiLevel != 0
+                || x + hit.width > width
+            {
+                return Ok(None);
+            }
+            result.push((x, hit.width));
+            pos += hit.length;
+        }
+        Ok(Some(result))
+    }
+}
+
+impl TextMeasurer for TextLayouts {
+    fn measure(&self, text: &str, style: TextStyle, max_width: f32, lines: u8) -> Size {
+        self.layout(text, Face::Text(style), max_width, lines)
+            .map(|(_, s)| s)
+            .unwrap_or_else(|e| {
+                self.0.error.replace(Some(e));
+                Size::default()
+            })
+    }
+    fn measure_cells(
+        &self,
+        text: &str,
+        style: TextStyle,
+        max_width: f32,
+    ) -> Option<Vec<(f32, f32)>> {
+        self.cells(text, style, max_width).unwrap_or_else(|e| {
+            self.0.error.replace(Some(e));
+            None
+        })
+    }
+}
