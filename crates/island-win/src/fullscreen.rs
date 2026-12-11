@@ -58,8 +58,9 @@ fn shell_class(class: &[u16]) -> bool {
 
 struct Foreground {
     pid: u32,
-    monitor: HMONITOR,
     style: WINDOW_STYLE,
+    ex_style: WINDOW_EX_STYLE,
+    layered_attributes: Option<(LAYERED_WINDOW_ATTRIBUTES_FLAGS, u8)>,
     shell: bool,
     cloaked: bool,
     frame: RECT,
@@ -77,11 +78,12 @@ impl Foreground {
             || self.pid == std::process::id()
             || self.shell
             || self.cloaked
+            || self.ex_style.contains(WS_EX_LAYERED | WS_EX_TRANSPARENT)
+            || matches!(self.layered_attributes, Some((flags, 0)) if flags.contains(LWA_ALPHA))
             || !self.style.contains(WS_VISIBLE)
             || self.style.contains(WS_MINIMIZE)
             || self.style.contains(WS_CHILD)
             || target.is_invalid()
-            || self.monitor != target
             || !covers(self.frame, bounds)
         {
             return false;
@@ -108,20 +110,30 @@ fn observe(hwnd: HWND, bounds: RECT) -> bool {
         let mut pid = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         let target = MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL);
-        let foreground = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
         if pid == 0
             || pid == std::process::id()
-            || foreground != target
             || target.is_invalid()
             || GetWindowInfo(hwnd, &mut window).is_err()
-            || !covers(window.rcWindow, bounds)
         {
+            return false;
+        }
+        let mut frame = RECT::default();
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut frame).cast(),
+            size_of::<RECT>() as u32,
+        )
+        .is_err()
+        {
+            frame = window.rcWindow;
+        }
+        if !covers(frame, bounds) {
             return false;
         }
         let mut class = [0; 256];
         let len = GetClassNameW(hwnd, &mut class) as usize;
         let mut cloaked = 0u32;
-        let mut frame = RECT::default();
         if len == 0
             || DwmGetWindowAttribute(
                 hwnd,
@@ -133,20 +145,19 @@ fn observe(hwnd: HWND, bounds: RECT) -> bool {
         {
             return false;
         }
-        if DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            (&raw mut frame).cast(),
-            size_of::<RECT>() as u32,
-        )
-        .is_err()
-        {
-            frame = window.rcWindow;
-        }
         Foreground {
             pid,
-            monitor: foreground,
             style: window.dwStyle,
+            ex_style: window.dwExStyle,
+            layered_attributes: if window.dwExStyle.contains(WS_EX_LAYERED) {
+                let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS::default();
+                let mut alpha = 0;
+                GetLayeredWindowAttributes(hwnd, None, Some(&raw mut alpha), Some(&raw mut flags))
+                    .ok()
+                    .map(|()| (flags, alpha))
+            } else {
+                None
+            },
             shell: hwnd == GetDesktopWindow()
                 || hwnd == GetShellWindow()
                 || shell_class(&class[..len]),
@@ -421,16 +432,99 @@ mod tests {
     };
     const TARGET: HMONITOR = HMONITOR(std::ptr::without_provenance_mut(1));
     const OTHER: HMONITOR = HMONITOR(std::ptr::without_provenance_mut(2));
+    const PRIMARY: RECT = RECT {
+        left: 0,
+        top: 0,
+        right: 3840,
+        bottom: 2160,
+    };
 
     fn borderless() -> Foreground {
         Foreground {
             pid: u32::MAX,
-            monitor: TARGET,
             style: WS_VISIBLE | WS_POPUP,
+            ex_style: WINDOW_EX_STYLE::default(),
+            layered_attributes: None,
             shell: false,
             cloaked: false,
             frame: BOUNDS,
             client: BOUNDS,
+        }
+    }
+
+    #[test]
+    fn a_spanning_window_covers_each_monitor_independently_in_physical_pixels() {
+        let desktop = RECT {
+            left: BOUNDS.left,
+            top: BOUNDS.top,
+            ..PRIMARY
+        };
+        let spanning = Foreground {
+            frame: desktop,
+            client: desktop,
+            ..borderless()
+        };
+        assert!(spanning.fullscreen(TARGET, BOUNDS, None));
+        assert!(spanning.fullscreen(OTHER, PRIMARY, None));
+        for (bounds, target, other_bounds, other_target) in [
+            (BOUNDS, TARGET, PRIMARY, OTHER),
+            (PRIMARY, OTHER, BOUNDS, TARGET),
+        ] {
+            let single = Foreground {
+                frame: bounds,
+                client: bounds,
+                ..borderless()
+            };
+            let exclusive = Some(QUNS_RUNNING_D3D_FULL_SCREEN);
+            assert!(single.fullscreen(target, bounds, exclusive));
+            assert!(!single.fullscreen(other_target, other_bounds, exclusive));
+        }
+        let partial = RECT { top: 0, ..desktop };
+        let partial = Foreground {
+            frame: partial,
+            client: partial,
+            ..borderless()
+        };
+        assert!(!partial.fullscreen(TARGET, BOUNDS, Some(QUNS_BUSY)));
+        assert!(partial.fullscreen(OTHER, PRIMARY, None));
+        let partial_client = Foreground {
+            frame: desktop,
+            ..partial
+        };
+        assert!(!partial_client.fullscreen(TARGET, BOUNDS, None));
+        assert!(partial_client.fullscreen(TARGET, BOUNDS, Some(QUNS_BUSY)));
+        assert!(!spanning.fullscreen(HMONITOR::default(), PRIMARY, Some(QUNS_BUSY)));
+    }
+
+    #[test]
+    fn transparent_overlays_are_excluded_without_rejecting_visible_layered_windows() {
+        for (ex_style, layered_attributes, visible) in [
+            (WS_EX_LAYERED | WS_EX_TRANSPARENT, None, false),
+            (
+                WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                Some((LWA_ALPHA, 255)),
+                false,
+            ),
+            (WS_EX_LAYERED, Some((LWA_ALPHA, 0)), false),
+            (WS_EX_LAYERED, Some((LWA_ALPHA | LWA_COLORKEY, 0)), false),
+            (WS_EX_LAYERED, Some((LWA_COLORKEY, 0)), true),
+            (WS_EX_LAYERED, Some((LWA_ALPHA, 1)), true),
+            (WS_EX_LAYERED, Some((LWA_ALPHA, 255)), true),
+            (WS_EX_LAYERED, None, true),
+            (WS_EX_TRANSPARENT, None, true),
+        ] {
+            let window = Foreground {
+                ex_style,
+                layered_attributes,
+                ..borderless()
+            };
+            for shell in [None, Some(QUNS_RUNNING_D3D_FULL_SCREEN)] {
+                assert_eq!(
+                    window.fullscreen(TARGET, BOUNDS, shell),
+                    visible,
+                    "style={ex_style:?} attributes={layered_attributes:?} shell={shell:?}"
+                );
+            }
         }
     }
 
@@ -494,7 +588,7 @@ mod tests {
                 QUNS_BUSY,
             ] {
                 assert!(window.fullscreen(TARGET, BOUNDS, Some(state)));
-                assert!(!window.fullscreen(OTHER, BOUNDS, Some(state)));
+                assert!(!window.fullscreen(OTHER, PRIMARY, Some(state)));
             }
         }
     }
@@ -514,12 +608,7 @@ mod tests {
             QUNS_BUSY,
         ] {
             assert!(window.fullscreen(TARGET, BOUNDS, Some(state)));
-            assert!(!window.fullscreen(OTHER, BOUNDS, Some(state)));
-            let other = Foreground {
-                monitor: OTHER,
-                ..window
-            };
-            assert!(!other.fullscreen(TARGET, BOUNDS, Some(state)));
+            assert!(!window.fullscreen(OTHER, PRIMARY, Some(state)));
         }
         for state in [
             None,

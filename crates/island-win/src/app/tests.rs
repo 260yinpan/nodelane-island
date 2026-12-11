@@ -5,10 +5,10 @@ use super::*;
 use island_core::{
     TextMeasurer,
     activity::{
-        ActivityId, ActivitySnapshot, ActivityViews, ChannelPolicy, DetachedGroup, HostCommand,
-        Placement, Residency,
+        ActivityId, ActivitySnapshot, ActivityViews, AlertEndReason, AlertSnapshot, ChannelPolicy,
+        DEFAULT_ALERT_CHANNEL, DetachedGroup, HostCommand, InterruptionLevel, Placement, Residency,
     },
-    arbiter::{Owner, PluginPolicy},
+    arbiter::{ChannelOverride, Owner, PluginPolicy},
     geometry::Point,
     layout::Monospace,
     scene::{Anchor, BlobId},
@@ -875,6 +875,16 @@ fn hidden_empty_startup_waits_for_visible_content_before_creating_a_device() -> 
     Ok(())
 }
 
+fn visible_windows(app: &App) -> (bool, bool) {
+    // SAFETY: App owns both HWNDs on this test thread.
+    unsafe {
+        (
+            IsWindowVisible(app.render_window.0).as_bool(),
+            IsWindowVisible(app.input_window.0).as_bool(),
+        )
+    }
+}
+
 #[test]
 fn an_occluded_fullscreen_transition_sleeps_both_hwnds_and_wakes_before_the_first_frame()
 -> Result<(), Error> {
@@ -890,16 +900,7 @@ fn an_occluded_fullscreen_transition_sleeps_both_hwnds_and_wakes_before_the_firs
     let hit = |app: &App| {
         OwnedRegion::from_window(app.input_window.0).contains(app.display.screen(dock), app.display)
     };
-    let visible = |app: &App| {
-        // SAFETY: These HWNDs live on this test thread for the whole transition.
-        unsafe {
-            (
-                IsWindowVisible(app.render_window.0).as_bool(),
-                IsWindowVisible(app.input_window.0).as_bool(),
-            )
-        }
-    };
-    assert_eq!(visible(&app), (true, true));
+    assert_eq!(visible_windows(&app), (true, true));
     assert!(hit(&app));
     app.stage.handle(Input::Fullscreen(true), now);
     assert!(!app.settle_occluded_hidden());
@@ -908,7 +909,7 @@ fn an_occluded_fullscreen_transition_sleeps_both_hwnds_and_wakes_before_the_firs
     assert!(!app.stage.is_settled());
     assert!(app.settle_occluded_hidden());
     app.draw(false, now)?;
-    assert_eq!(visible(&app), (false, false));
+    assert_eq!(visible_windows(&app), (false, false));
     assert!(app.stage.is_settled() && app.stage.frame().blobs.is_empty());
     assert!(!hit(&app));
     assert!(app.input_deadline().is_none());
@@ -927,7 +928,7 @@ fn an_occluded_fullscreen_transition_sleeps_both_hwnds_and_wakes_before_the_firs
     // SAFETY: Only inspect the calling UI thread's active HWND around SW_SHOWNA.
     let active = unsafe { GetActiveWindow() };
     app.set_windows_visible(true)?;
-    assert_eq!(visible(&app), (true, true));
+    assert_eq!(visible_windows(&app), (true, true));
     assert!(
         !hit(&app),
         "a stale input contour became clickable before the first frame"
@@ -941,6 +942,102 @@ fn an_occluded_fullscreen_transition_sleeps_both_hwnds_and_wakes_before_the_firs
     settle(&mut app.stage, &mut now);
     app.draw(false, now)?;
     assert!(hit(&app) && app.renderer.as_ref().unwrap().presents > presents);
+    CURSOR.set(None);
+    Ok(())
+}
+
+#[test]
+fn fullscreen_alert_wakes_both_windows_and_hides_them_after_timeout_or_first_frame_dismissal()
+-> Result<(), Error> {
+    let _desktop = init_desktop()?;
+    let mut app = App::new(false)?;
+    CURSOR.set(Some(None));
+    let mut now = Duration::ZERO;
+    let mut policy = PluginPolicy::default();
+    policy.overrides.insert(
+        DEFAULT_ALERT_CHANNEL.into(),
+        ChannelOverride {
+            level: Some(InterruptionLevel::Prominent),
+            break_fullscreen: Some(true),
+            ..Default::default()
+        },
+    );
+    app.stage
+        .handle(Input::Configure("test".into(), policy), now);
+    app.stage.handle(Input::Fullscreen(true), now);
+    settle(&mut app.stage, &mut now);
+    app.draw(false, now)?;
+
+    let frame = |app: &mut App, dt: Duration, now| -> Result<bool, Error> {
+        let changed = app.advance(dt.as_secs_f32(), now)?;
+        if app.needs_draw(changed) {
+            app.draw(false, now)?;
+        }
+        Ok(changed)
+    };
+    let counts = |app: &App| {
+        (
+            app.stats.frame,
+            app.renderer.as_ref().map_or(0, |r| r.presents),
+        )
+    };
+    for dismiss_immediately in [false, true] {
+        assert!(app.stage.concealed() && app.stage.is_settled());
+        assert_eq!(visible_windows(&app), (false, false));
+        let before = counts(&app);
+        let id = ActivityId::new("test", "urgent");
+        let alert = AlertSnapshot::new(id.clone(), ActivityViews::default());
+        app.stage
+            .handle(Input::Command(HostCommand::Alert(Box::new(alert))), now);
+        assert!(app.needs_windows());
+        app.set_windows_visible(true)?;
+        assert_eq!(visible_windows(&app), (true, true));
+        frame(&mut app, Duration::ZERO, now)?;
+        assert!(app.stage.frame().blobs.is_empty());
+        assert!(!app.redraw);
+        assert_eq!(counts(&app), before);
+
+        if dismiss_immediately {
+            app.stage
+                .handle(Input::Command(HostCommand::Dismiss(id)), now);
+            assert!(!frame(&mut app, Duration::ZERO, now)?);
+            assert_eq!(counts(&app), before);
+        } else {
+            let dt = Duration::from_millis(16);
+            now += dt;
+            frame(&mut app, dt, now)?;
+            assert!(
+                app.stage
+                    .frame()
+                    .blobs
+                    .iter()
+                    .any(|b| b.id == BlobId::Expanded(Anchor::Dock))
+            );
+            assert_eq!(visible_windows(&app), (true, true));
+            assert!(counts(&app).1 > before.1);
+            now = app.stage.next_deadline().unwrap();
+            app.stage.expire(now);
+            assert_eq!(
+                app.stage.drain_events().collect::<Vec<_>>(),
+                [StageEvent::AlertEnded(id, 0, AlertEndReason::Timeout)]
+            );
+            assert!(
+                app.needs_windows(),
+                "the visible Alert still has an exit transition"
+            );
+            for _ in 0..120 {
+                now += dt;
+                frame(&mut app, dt, now)?;
+                if app.stage.is_settled() {
+                    break;
+                }
+            }
+        }
+        assert!(app.stage.concealed() && app.stage.is_settled());
+        assert_eq!(visible_windows(&app), (false, false));
+        assert!(!app.needs_draw(false));
+        assert!(app.input_deadline().is_none());
+    }
     CURSOR.set(None);
     Ok(())
 }

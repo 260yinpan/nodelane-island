@@ -486,6 +486,10 @@ impl<M: TextMeasurer> Stage<M> {
                     b.presence = Presence::Retiring;
                 }
             }
+            // A reveal cancelled at dt = 0 has no remaining tick to retire its Expanded.
+            if self.bodies.iter().all(|b| b.hidden.is_settled()) {
+                self.discard_expansion();
+            }
             self.rebuild_frame();
             self.collect_notices();
             return;
@@ -602,5 +606,34 @@ impl<M: TextMeasurer> Stage<M> {
         self.track_pointer();
         self.feedback();
         self.collect_notices();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concealing_a_zero_delta_reveal_discards_the_expanded_body_before_idle() {
+        let bounds = Rect::new(0., 0., 1920., 1080.);
+        let viewport = Viewport {
+            monitor: bounds,
+            work: bounds,
+        };
+        let mut stage = Stage::new(viewport, false, layout::Monospace);
+        let now = Duration::ZERO;
+        stage.handle(Input::Hidden(true), now);
+        stage.settle_occluded_hidden();
+        stage.handle(Input::Hidden(false), now);
+        let alert = AlertSnapshot::new(ActivityId::new("test", "banner"), ActivityViews::default());
+        stage.handle(Input::Command(HostCommand::Alert(Box::new(alert))), now);
+        stage.advance(0., now);
+        let id = BlobId::Expanded(Anchor::Dock);
+        assert!(stage.body(&id).is_some() && stage.frame().blobs.is_empty());
+
+        stage.handle(Input::Hidden(true), now);
+        assert!(stage.is_settled() && stage.next_deadline().is_none());
+        assert!(stage.body(&id).is_none());
+        assert!(!stage.advance(0., now));
     }
 }

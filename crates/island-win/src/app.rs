@@ -499,6 +499,14 @@ impl App {
         }
     }
 
+    fn needs_draw(&self, changed: bool) -> bool {
+        // A reveal can be dismissed after SW_SHOWNA but before the first visible Blob.
+        changed
+            || self.redraw
+            || self.needs_windows() != self.windows_visible
+            || self.renderer.is_none() && !self.stage.frame().blobs.is_empty()
+    }
+
     fn set_windows_visible(&mut self, visible: bool) -> Result<(), Error> {
         if self.windows_visible == visible {
             return Ok(());
@@ -764,7 +772,7 @@ fn run_app<F: FnMut(StageEvent)>(
         }
         let changed = app.advance(elapsed.as_secs_f32(), start.elapsed())?;
         dispatch(&mut app.stage);
-        if changed || app.redraw || app.renderer.is_none() && !app.stage.frame().blobs.is_empty() {
+        if app.needs_draw(changed) {
             match app.draw(options.stats, start.elapsed()) {
                 Err(Error::Windows(e)) if device_loss(&e) => {
                     app.discard_renderer();

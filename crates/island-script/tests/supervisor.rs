@@ -9,9 +9,12 @@ mod grace;
 mod native_fixture;
 
 use island_core::{
+    Stage,
     activity::{HostCommand, InterruptionLevel, Presentation, Residency},
+    geometry::Viewport,
+    layout::Monospace,
     stage::{Input, ReducedMotionPolicy},
-    view::ViewKind,
+    view::{Rect, ViewKind},
 };
 use island_script::{PluginEvent, PluginRouter, RuntimePaths, Supervisor};
 use std::{
@@ -111,19 +114,7 @@ impl Runtime {
     }
 
     fn until(&self, predicate: impl Fn(&Input) -> bool) -> Vec<Input> {
-        let end = Instant::now() + Duration::from_secs(6);
-        let mut seen = Vec::new();
-        loop {
-            let input = self
-                .rx
-                .recv_timeout(end.saturating_duration_since(Instant::now()))
-                .unwrap_or_else(|e| panic!("waiting for Stage input: {e}; received {seen:?}"));
-            let done = predicate(&input);
-            seen.push(input);
-            if done {
-                return seen;
-            }
-        }
+        receive_until(&self.rx, predicate)
     }
 
     fn post(&self, id: &str, event: &str) {
@@ -134,6 +125,24 @@ impl Runtime {
                 payload: None
             }
         ));
+    }
+}
+
+fn receive_until<T: std::fmt::Debug>(
+    rx: &mpsc::Receiver<T>,
+    predicate: impl Fn(&T) -> bool,
+) -> Vec<T> {
+    let end = Instant::now() + 6 * SECOND;
+    let mut seen = Vec::new();
+    loop {
+        let event = rx
+            .recv_timeout(end.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|e| panic!("waiting for event: {e}; received {seen:?}"));
+        let done = predicate(&event);
+        seen.push(event);
+        if done {
+            return seen;
+        }
     }
 }
 
@@ -306,20 +315,7 @@ fn startup_reports_an_unusable_state_directory_to_its_caller() {
     assert!(unsafe { Supervisor::start(paths, PluginRouter::default(), |_| true) }.is_err());
 }
 
-#[test]
-fn display_policies_reach_the_stage_on_startup_edits_and_config_removal() {
-    use ReducedMotionPolicy::{Full, Reduced, System};
-    use island_core::{Stage, geometry::Viewport, layout::Monospace, view::Rect};
-    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
-    let root = Temp::new();
-    let config = root.0.join("config");
-    write_entry(
-        &config.join("plugins"),
-        "sample.lua",
-        "sample",
-        "island.activity {priority=12}",
-    );
-    let rt = Runtime::open(&root.0);
+fn fullscreen_stage() -> Stage<Monospace> {
     let monitor = Rect::new(0., 0., 1920., 1080.);
     let mut stage = Stage::new(
         Viewport {
@@ -330,19 +326,45 @@ fn display_policies_reach_the_stage_on_startup_edits_and_config_removal() {
         Monospace,
     );
     stage.handle(Input::Fullscreen(true), Duration::ZERO);
-    let mut apply = |inputs: Vec<Input>, hidden: bool| {
-        let mut motion = None;
-        let mut hide = None;
-        for input in inputs {
-            match input {
-                Input::ReducedMotionPolicy(policy) => motion = Some(policy),
-                Input::FullscreenHide(enabled) => hide = Some(enabled),
-                _ => {}
-            }
-            stage.handle(input, SECOND);
+    stage
+}
+
+fn apply_display_inputs(
+    stage: &mut Stage<Monospace>,
+    inputs: Vec<Input>,
+    now: Duration,
+) -> (Option<ReducedMotionPolicy>, Option<bool>) {
+    let mut motion = None;
+    let mut hide = None;
+    for input in inputs {
+        match input {
+            Input::ReducedMotionPolicy(policy) => motion = Some(policy),
+            Input::FullscreenHide(enabled) => hide = Some(enabled),
+            _ => {}
         }
+        stage.handle(input, now);
+    }
+    (motion, hide)
+}
+
+#[test]
+fn display_policies_reach_the_stage_on_startup_edits_and_config_removal() {
+    use ReducedMotionPolicy::{Full, Reduced, System};
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Temp::new();
+    let config = root.0.join("config");
+    write_entry(
+        &config.join("plugins"),
+        "sample.lua",
+        "sample",
+        "island.activity {priority=12}",
+    );
+    let rt = Runtime::open(&root.0);
+    let mut stage = fullscreen_stage();
+    let mut apply = |inputs: Vec<Input>, hidden: bool| {
+        let policies = apply_display_inputs(&mut stage, inputs, SECOND);
         assert_eq!(stage.arbiter().hidden(), hidden);
-        (motion, hide)
+        policies
     };
     assert_eq!(
         apply(rt.until(|i| upsert(i, "sample", 12)), true),
@@ -356,6 +378,135 @@ fn display_policies_reach_the_stage_on_startup_edits_and_config_removal() {
     assert_eq!(apply(rescan(), false), (Some(Full), None));
     fs::remove_file(&file).unwrap();
     assert_eq!(apply(rescan(), true), (Some(System), Some(true)));
+}
+
+// Rejected discovery has no Stage output. Observe its diagnostic on the
+// coordinator thread; the global tracing subscriber is isolated in the child.
+fn config_rejections() -> mpsc::Receiver<String> {
+    use tracing::{Event, Level, Metadata, Subscriber, field::Field, span};
+    struct Rejections(mpsc::Sender<String>);
+    impl Subscriber for Rejections {
+        fn enabled(&self, m: &Metadata<'_>) -> bool {
+            m.is_event() && m.level() == &Level::WARN && m.target() == "island_script::supervisor"
+        }
+        fn event(&self, event: &Event<'_>) {
+            event.record(&mut |field: &Field, value: &dyn std::fmt::Debug| {
+                if field.name() == "error" {
+                    let _ = self.0.send(format!("{value:?}"));
+                }
+            });
+        }
+        fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+            unreachable!()
+        }
+        fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+        fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+        fn enter(&self, _: &span::Id) {}
+        fn exit(&self, _: &span::Id) {}
+    }
+    let (tx, rx) = mpsc::channel();
+    tracing::subscriber::set_global_default(Rejections(tx)).unwrap();
+    rx
+}
+
+#[test]
+fn invalid_display_edits_keep_both_policies_and_removing_just_the_keys_restores_defaults() {
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Temp::new();
+    assert_eq!(run_child(&root.0, "invalid-display-edits"), 0);
+}
+
+fn check_invalid_display_edits(root: &Path) {
+    use ReducedMotionPolicy::{Reduced, System};
+    let errors = config_rejections();
+    let config = root.join("config");
+    let file = config.join("config.toml");
+    let diagnostic_path = file.display().to_string();
+    write_entry(
+        &config.join("plugins"),
+        "sample.lua",
+        "sample",
+        "island.activity {priority=12}",
+    );
+    let policies = "reduced_motion = 'reduced'\nfullscreen_hide = false\n";
+    let settings = |priority| format!("[plugins.sample]\npriority = {priority}\n");
+    let mut other = settings(40);
+    fs::write(&file, format!("{policies}{other}")).unwrap();
+    let rt = Runtime::open(root);
+    let mut stage = fullscreen_stage();
+    let mut now = SECOND;
+    let initial = rt.until(|i| upsert(i, "sample", 12));
+    assert_eq!(
+        apply_display_inputs(&mut stage, initial, now),
+        (Some(Reduced), Some(false))
+    );
+    assert!(!stage.arbiter().hidden());
+    let dock = stage.frame().blobs[0].id;
+    stage.handle(Input::Move(stage.frame().blobs[0].contour.center), now);
+    let reduced_hover = |stage: &Stage<Monospace>| {
+        let mut bright = false;
+        stage.segment_surfaces(&dock, |_, alpha| bright |= alpha > 0.);
+        bright
+    };
+
+    let configured = |priority| {
+        rt.until(|i| match i {
+            Input::Configure(id, p) => id.as_ref() == "sample" && p.priority == Some(priority),
+            _ => false,
+        })
+    };
+    for (bad, marker, revision) in [
+        (
+            "reduced_motion = 'invalid-motion'\nfullscreen_hide = true",
+            "invalid-motion",
+            41,
+        ),
+        (
+            "reduced_motion = 'full'\nfullscreen_hide = 'invalid-hide'",
+            "invalid-hide",
+            42,
+        ),
+    ] {
+        fs::write(&file, format!("{bad}\n{other}")).unwrap();
+        receive_until(&errors, |error| {
+            error.contains(&diagnostic_path) && error.contains(marker)
+        });
+        // A new plugin priority acknowledges the repair after every control of
+        // the rejected scan. Reapplying either display policy would be visible here.
+        other = settings(revision);
+        fs::write(&file, format!("{policies}{other}")).unwrap();
+        now += SECOND;
+        assert_eq!(
+            apply_display_inputs(&mut stage, configured(revision), now),
+            (None, None)
+        );
+        assert!(!stage.arbiter().hidden(), "fullscreen Dock after {marker}");
+        stage.advance(0.016, now);
+        assert!(reduced_hover(&stage), "single-Segment hover after {marker}");
+    }
+
+    fs::write(&file, &other).unwrap();
+    let mut inputs = rt.until(|i| matches!(i, Input::FullscreenHide(true)));
+    inputs.extend(configured(42));
+    now += SECOND;
+    assert_eq!(
+        apply_display_inputs(&mut stage, inputs, now),
+        (Some(System), Some(true))
+    );
+    assert!(stage.arbiter().hidden());
+    stage.handle(Input::Fullscreen(false), now);
+    now += SECOND;
+    stage.expire(now);
+    stage.handle(Input::Move(stage.frame().blobs[0].contour.center), now);
+    now += SECOND;
+    stage.advance(0.016, now);
+    assert!(!reduced_hover(&stage));
+    stage.handle(Input::ReducedMotion(true), now);
+    stage.advance(0.016, now + Duration::from_millis(16));
+    assert!(
+        reduced_hover(&stage),
+        "System follows the new Windows setting"
+    );
 }
 
 #[test]
@@ -452,6 +603,9 @@ fn child_entry() {
         return;
     };
     let root = PathBuf::from(std::env::var_os("ISLAND_SUPERVISOR_ROOT").unwrap());
+    if case == "invalid-display-edits" {
+        return check_invalid_display_edits(&root);
+    }
     // SAFETY: This disposable child owns its process-wide Windows error-dialog policy.
     unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
     let rt = Runtime::open(&root);
