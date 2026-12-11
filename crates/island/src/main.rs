@@ -1,10 +1,14 @@
 #![windows_subsystem = "windows"]
+#![forbid(unsafe_code)]
 
+mod autostart;
 mod demo;
 mod logging;
 mod placement;
 mod plugins;
+mod single_instance;
 mod smoke;
+mod tray;
 
 use anyhow::{Result, bail};
 use island_win::{DesktopProbe, Options};
@@ -23,6 +27,12 @@ fn main() -> Result<()> {
             Some("--stats") => options.stats = true,
             Some("--demo") => demo = true,
             Some("--self-test") => test = true,
+            Some("--self-test-plugins") => {
+                let root = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("missing plugin fixture directory"))?;
+                return plugins::self_test(std::path::Path::new(&root));
+            }
             Some("--dump-frames") => {
                 smoke.directory =
                     Some(PathBuf::from(args.next().ok_or_else(|| {

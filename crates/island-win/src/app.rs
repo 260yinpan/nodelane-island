@@ -12,7 +12,6 @@ use island_core::{
 };
 use std::{
     os::windows::io::{AsRawHandle, OwnedHandle},
-    sync::mpsc::Receiver,
     time::{Duration, Instant},
 };
 use windows::{
@@ -161,15 +160,18 @@ impl App {
 
     fn messages(
         &mut self,
-        rx: &Receiver<Input>,
+        rx: &mailbox::InputReceiver,
         start: Instant,
         dispatch: &mut impl FnMut(&mut Stage<TextLayouts>),
     ) -> Result<bool, Error> {
-        for input in rx.try_iter() {
+        for input in rx.queue.try_iter().take_while(|_| !rx.quitting()) {
             let now = start.elapsed();
             self.check_cursor_deadline(now)?;
             self.stage.handle(input, now);
             self.sync_hook()?;
+        }
+        if rx.quitting() {
+            return Ok(false);
         }
         let mut msg = MSG::default();
         // SAFETY: PeekMessage initializes the MSG and dispatch is on its owning thread.
@@ -207,7 +209,7 @@ impl App {
         self.stage.expire(now);
         dispatch(&mut self.stage);
         self.sync_hook()?;
-        Ok(true)
+        Ok(!rx.quitting())
     }
 
     fn discard_renderer(&mut self) {
@@ -635,7 +637,7 @@ fn run_app<F: FnMut(StageEvent)>(
     connect: impl FnOnce(InputSender) -> Result<F, Error>,
 ) -> Result<(), Error> {
     let mut probe = options.probe;
-    let (out, receiver, wake) = mailbox::channel()?;
+    let (out, receiver) = mailbox::channel()?;
     let mut events = connect(out)?;
     // On every exit unblock producers before the event sink joins its workers.
     let rx = receiver;
@@ -664,7 +666,7 @@ fn run_app<F: FnMut(StageEvent)>(
             let input = app
                 .input_deadline()
                 .map(|t| t.saturating_sub(start.elapsed()));
-            wait(&wake, Some(input.map_or(delay, |d| d.min(delay))))?;
+            wait(rx.event(), Some(input.map_or(delay, |d| d.min(delay))))?;
             continue;
         }
         let has_blobs = !app.stage.frame().blobs.is_empty();
@@ -685,7 +687,7 @@ fn run_app<F: FnMut(StageEvent)>(
                 } else {
                     previous = None;
                     wait(
-                        &wake,
+                        rx.event(),
                         app.input_deadline()
                             .map(|t| t.saturating_sub(start.elapsed())),
                     )?;
@@ -758,7 +760,10 @@ fn run_app<F: FnMut(StageEvent)>(
                 .into_iter()
                 .chain(probe.as_ref().and_then(|p| p.deadline()))
                 .min();
-            wait(&wake, deadline.map(|t| t.saturating_sub(start.elapsed())))?;
+            wait(
+                rx.event(),
+                deadline.map(|t| t.saturating_sub(start.elapsed())),
+            )?;
         }
     }
     drop(rx);

@@ -4,6 +4,7 @@ use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     sync::{
         Arc,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
 };
@@ -19,7 +20,20 @@ use windows::{
 #[derive(Clone)]
 pub struct InputSender {
     queue: SyncSender<Input>,
-    wake: Arc<OwnedHandle>,
+    wake: Arc<Wake>,
+}
+
+struct Wake {
+    event: OwnedHandle,
+    quitting: AtomicBool,
+}
+
+impl Wake {
+    fn signal(&self) -> Result<(), Error> {
+        // SAFETY: The shared event stays live for the duration of SetEvent.
+        unsafe { SetEvent(HANDLE(self.event.as_raw_handle()))? };
+        Ok(())
+    }
 }
 
 impl InputSender {
@@ -27,18 +41,39 @@ impl InputSender {
         self.queue
             .send(input)
             .map_err(|_| Error::Check("UI input queue closed"))?;
-        // SAFETY: The shared event remains live until the last producer and UI drop it.
-        unsafe {
-            SetEvent(HANDLE(self.wake.as_raw_handle()))?;
-        }
-        Ok(())
+        self.wake.signal()
+    }
+
+    /// Wake this UI loop and request orderly shutdown, even if the input queue is full.
+    pub fn quit(&self) -> Result<(), Error> {
+        self.wake.quitting.store(true, Ordering::Release);
+        self.wake.signal()
     }
 }
 
-pub(crate) fn channel() -> Result<(InputSender, Receiver<Input>, Arc<OwnedHandle>), Error> {
+pub(crate) struct InputReceiver {
+    pub queue: Receiver<Input>,
+    wake: Arc<Wake>,
+}
+
+impl InputReceiver {
+    pub fn quitting(&self) -> bool {
+        self.wake.quitting.load(Ordering::Acquire)
+    }
+
+    pub fn event(&self) -> &OwnedHandle {
+        &self.wake.event
+    }
+}
+
+pub(crate) fn channel() -> Result<(InputSender, InputReceiver), Error> {
     // SAFETY: CreateEvent returns a fresh owned auto-reset event, closed once by OwnedHandle.
-    let wake = Arc::new(unsafe {
+    let event = unsafe {
         OwnedHandle::from_raw_handle(CreateEventW(None, false, false, PCWSTR::null())?.0)
+    };
+    let wake = Arc::new(Wake {
+        event,
+        quitting: AtomicBool::new(false),
     });
     let (queue, rx) = mpsc::sync_channel(64);
     Ok((
@@ -46,7 +81,6 @@ pub(crate) fn channel() -> Result<(InputSender, Receiver<Input>, Arc<OwnedHandle
             queue,
             wake: wake.clone(),
         },
-        rx,
-        wake,
+        InputReceiver { queue: rx, wake },
     ))
 }
