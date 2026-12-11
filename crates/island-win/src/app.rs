@@ -7,6 +7,7 @@ use crate::{
 };
 use island_core::{
     Stage,
+    arbiter::Owner,
     stage::{Gesture, Input, StageEvent},
 };
 use std::{
@@ -29,6 +30,17 @@ use windows::{
 };
 
 pub(crate) const CANCEL_PRESS: u32 = WM_APP + 4;
+const CURSOR_RECHECK: Duration = Duration::from_millis(50);
+
+fn cursor_position() -> Option<POINT> {
+    #[cfg(test)]
+    if let Some(sample) = tests::cursor_override() {
+        return sample;
+    }
+    let mut point = POINT::default();
+    // SAFETY: USER32 writes a screen point when this thread can read the input desktop.
+    unsafe { GetCursorPos(&mut point) }.ok().map(|()| point)
+}
 
 struct App {
     hook: Option<hook::OutsideHook>,
@@ -46,6 +58,7 @@ struct App {
     redraw: bool,
     captured: Option<Gesture>,
     tracking_leave: bool,
+    cursor_checked: Duration,
     stats: Stats,
     burst: Option<(usize, u32)>,
     displayed: Option<(u32, u32)>,
@@ -83,6 +96,7 @@ impl App {
             redraw: true,
             captured: None,
             tracking_leave: false,
+            cursor_checked: Duration::ZERO,
             stats: Stats::default(),
             burst: None,
             displayed: None,
@@ -152,7 +166,10 @@ impl App {
         events: &mut impl FnMut(StageEvent),
     ) -> Result<bool, Error> {
         for input in rx.try_iter() {
-            self.stage.handle(input, start.elapsed());
+            let now = start.elapsed();
+            self.check_cursor_deadline(now)?;
+            self.stage.handle(input, now);
+            self.sync_hook()?;
         }
         let mut msg = MSG::default();
         // SAFETY: PeekMessage initializes the MSG and dispatch is on its owning thread.
@@ -160,9 +177,11 @@ impl App {
             if msg.message == WM_QUIT {
                 return Ok(false);
             }
+            let now = start.elapsed();
+            self.check_cursor_deadline(now)?;
             if msg.hwnd == self.render_window.0 {
                 if msg.message == ENVIRONMENT
-                    && let Err(error) = self.environment(&msg, start.elapsed())
+                    && let Err(error) = self.environment(&msg, now)
                 {
                     tracing::warn!(%error, "display transition deferred");
                 }
@@ -176,14 +195,16 @@ impl App {
                 }
             }
             if msg.hwnd == self.input_window.0 {
-                self.pointer_message(&msg, start.elapsed())?;
+                self.pointer_message(&msg, now)?;
             }
             // SAFETY: MSG came from this thread's queue.
             unsafe {
                 DispatchMessageW(&msg);
             }
         }
-        self.stage.expire(start.elapsed());
+        let now = start.elapsed();
+        self.check_cursor_deadline(now)?;
+        self.stage.expire(now);
         self.stage.drain_events().for_each(events);
         self.sync_hook()?;
         Ok(true)
@@ -207,6 +228,97 @@ impl App {
         Ok(())
     }
 
+    fn user_expanded(&self) -> bool {
+        matches!(
+            self.stage.arbiter().decision().expanded,
+            Some(Owner::Activity(_))
+        )
+    }
+
+    fn cursor_deadline(&self) -> Option<Duration> {
+        if self.test || self.captured.is_some() || !self.user_expanded() {
+            return None;
+        }
+        // A pending collapse gets one final position check at its own deadline.
+        // Outside the input region, neither a window move nor a hook move is guaranteed.
+        self.stage.collapse_deadline().or_else(|| {
+            (!self.tracking_leave).then_some(self.cursor_checked.saturating_add(CURSOR_RECHECK))
+        })
+    }
+
+    fn input_deadline(&self) -> Option<Duration> {
+        self.stage
+            .next_deadline()
+            .into_iter()
+            .chain(self.cursor_deadline())
+            .min()
+    }
+
+    fn check_cursor_deadline(&mut self, now: Duration) -> Result<(), Error> {
+        if self.cursor_deadline().is_some_and(|at| at <= now) {
+            self.sync_cursor(now)?;
+            self.stage.expire(now);
+            self.sync_hook()?;
+        }
+        Ok(())
+    }
+
+    fn track_leave(&mut self, inside: bool) -> Result<(), Error> {
+        if inside || self.tracking_leave {
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: if inside {
+                    TME_LEAVE
+                } else {
+                    TME_CANCEL | TME_LEAVE
+                },
+                hwndTrack: self.input_window.0,
+                ..Default::default()
+            };
+            // SAFETY: Register or cancel one leave notification on this thread's live HWND.
+            unsafe { TrackMouseEvent(&mut track)? };
+        }
+        self.tracking_leave = inside;
+        Ok(())
+    }
+
+    fn sync_cursor(&mut self, now: Duration) -> Result<(), Error> {
+        if self.test || self.captured.is_some() {
+            return Ok(());
+        }
+        self.cursor_checked = now;
+        let screen = cursor_position();
+        let inside = screen.is_some_and(|p| self.input_at(p));
+        self.track_leave(inside)?;
+        let point = screen.map(|p| self.display.point(p)).filter(|&p| {
+            // If another HWND covers the Island, do not restore hover through it.
+            inside || self.user_expanded() && self.stage.frame().hit(p).is_none()
+        });
+        self.stage.sample_pointer(point, now);
+        Ok(())
+    }
+
+    fn input_at(&self, screen: POINT) -> bool {
+        // SAFETY: WindowFromPoint only queries the topmost input window at this screen pixel.
+        unsafe { WindowFromPoint(screen) == self.input_window.0 }
+    }
+
+    fn pointer_motion(&mut self, screen: POINT, now: Duration) -> Result<(), Error> {
+        let p = self.display.point(screen);
+        if !self.test && self.captured.is_none() {
+            let inside = self.input_at(screen);
+            if !inside && self.stage.frame().hit(p).is_some() {
+                // A covering HWND can receive the mouse while the global hook still reports moves.
+                return self.sync_cursor(now);
+            }
+            if inside != self.tracking_leave {
+                self.track_leave(inside)?;
+            }
+        }
+        self.stage.handle(Input::Move(p), now);
+        self.sync_hook()
+    }
+
     fn pointer_message(&mut self, msg: &MSG, now: Duration) -> Result<(), Error> {
         let was_captured = self.captured.is_some();
         let hwnd = self.input_window.0;
@@ -223,30 +335,7 @@ impl App {
                 }
                 let p = self.display.point(point);
                 match msg.message {
-                    WM_MOUSEMOVE => {
-                        if !self.test && self.captured.is_none() {
-                            // SAFETY: Ignore stale move messages after occlusion.
-                            if unsafe { WindowFromPoint(point) } != hwnd {
-                                self.tracking_leave = false;
-                                self.stage.handle(Input::Leave, now);
-                                return Ok(());
-                            }
-                            if !self.tracking_leave {
-                                let mut track = TRACKMOUSEEVENT {
-                                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                                    dwFlags: TME_LEAVE,
-                                    hwndTrack: hwnd,
-                                    ..Default::default()
-                                };
-                                // SAFETY: Request a single leave message for the live input window.
-                                unsafe {
-                                    TrackMouseEvent(&mut track)?;
-                                }
-                                self.tracking_leave = true;
-                            }
-                        }
-                        Input::Move(p)
-                    }
+                    WM_MOUSEMOVE => return self.pointer_motion(point, now),
                     WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
                         if self.captured.is_some() {
                             return Ok(());
@@ -286,6 +375,9 @@ impl App {
             }
             WM_MOUSELEAVE => {
                 self.tracking_leave = false;
+                if !self.test {
+                    return self.sync_cursor(now);
+                }
                 Input::Leave
             }
             WM_MOUSEWHEEL => Input::Wheel {
@@ -309,13 +401,13 @@ impl App {
                 let Some(p) = self.hook.as_ref().and_then(|h| h.take_move(msg)) else {
                     return Ok(());
                 };
-                Input::Move(self.display.point(p))
+                return self.pointer_motion(p, now);
             }
             hook::DOWN if !self.test => {
                 let Some(p) = self.hook.as_ref().and_then(|h| h.take_down(msg)) else {
                     return Ok(());
                 };
-                if self.stage.hit_test(self.display.point(p)).is_some() {
+                if self.input_at(p) && self.stage.hit_test(self.display.point(p)).is_some() {
                     return Ok(());
                 }
                 Input::OutsideDown
@@ -333,34 +425,23 @@ impl App {
             probe::REDUCED_MOTION if self.test => Input::ReducedMotion(msg.wParam.0 != 0),
             _ => return Ok(()),
         };
+        let outside_down = matches!(input, Input::OutsideDown);
         self.stage.handle(input, now);
+        if outside_down {
+            // A single interaction can queue both a button down and a WinEvent.
+            // Retire this activation even if closing immediately reveals a queued Alert.
+            self.hook = None;
+        }
         if was_captured && self.captured.is_none() {
             self.region
                 .update(&self.input_window, self.display, self.stage.frame())?;
+            self.sync_cursor(now)?;
         }
-        if msg.message == WM_MOUSELEAVE
-            && !self.test
-            && self.stage.arbiter().decision().expanded.is_some()
-        {
-            let mut cursor = POINT::default();
-            // SAFETY: GetCursorPos writes the current screen point. Preserve the
-            // expanded leave margin even if the hook move preceded WM_MOUSELEAVE.
-            let position = unsafe { GetCursorPos(&mut cursor) }.map(|()| cursor);
-            self.leave_cursor(now, position);
-        }
-        Ok(())
-    }
-
-    fn leave_cursor(&mut self, now: Duration, cursor: windows::core::Result<POINT>) {
-        if let Ok(point) = cursor {
-            let p = self.display.point(point);
-            if self.stage.hit_test(p).is_none() {
-                self.stage.handle(Input::Move(p), now);
-            }
-        }
+        self.sync_hook()
     }
 
     fn advance(&mut self, dt: f32, now: Duration) -> Result<bool, Error> {
+        self.check_cursor_deadline(now)?;
         let changed = self.stage.advance(dt, now);
         self.sync_hook()?;
         Ok(changed)
@@ -382,7 +463,7 @@ impl App {
         !self.stage.is_settled() && (!arbiter.hidden() || arbiter.decision().expanded.is_some())
     }
 
-    fn draw(&mut self, overlay: bool) -> Result<(), Error> {
+    fn draw(&mut self, overlay: bool, now: Duration) -> Result<(), Error> {
         let _span = tracing::trace_span!("frame").entered();
 
         let has_blobs = !self.stage.frame().blobs.is_empty();
@@ -404,16 +485,19 @@ impl App {
         if let Some(renderer) = &mut self.renderer {
             renderer.draw(&self.stage, overlay.then_some(&self.stats))?;
         }
-        if self.captured.is_none() {
-            self.region
+        let region_changed = self.captured.is_none()
+            && self
+                .region
                 .update(&self.input_window, self.display, self.stage.frame())?;
-        }
         if reveal && !self.test {
             self.input_window.visible(true);
         }
         if !show && self.visible {
             self.release_capture()?;
             self.input_window.visible(false);
+        }
+        if region_changed || show != self.visible {
+            self.sync_cursor(now)?;
         }
         if !show_render && self.render_visible {
             self.render_window.visible(false);
@@ -500,15 +584,17 @@ fn wait(wake: &OwnedHandle, timeout: Option<Duration>) -> Result<(), Error> {
     });
     // SAFETY: The shared event stays live across this wait. A producer sets it
     // after enqueueing input, so entering the idle wait cannot lose a snapshot.
-    if unsafe {
+    let status = unsafe {
         MsgWaitForMultipleObjectsEx(
             Some(&[HANDLE(wake.as_raw_handle())]),
             ms,
             QS_ALLINPUT,
             MWMO_INPUTAVAILABLE,
         )
-    } == WAIT_FAILED
-    {
+    };
+    #[cfg(test)]
+    tests::record_wait(timeout, status);
+    if status == WAIT_FAILED {
         return Err(windows::core::Error::from_thread().into());
     }
     Ok(())
@@ -522,8 +608,15 @@ pub fn run<F: FnMut(StageEvent)>(
     connect: impl FnOnce(InputSender) -> Result<F, Error>,
 ) -> Result<(), Error> {
     let _desktop = init_desktop()?;
+    run_app(App::new(options.probe.is_some())?, options, connect)
+}
+
+fn run_app<F: FnMut(StageEvent)>(
+    mut app: App,
+    options: Options<'_>,
+    connect: impl FnOnce(InputSender) -> Result<F, Error>,
+) -> Result<(), Error> {
     let mut probe = options.probe;
-    let mut app = App::new(probe.is_some())?;
     let (out, receiver, wake) = mailbox::channel()?;
     let mut events = connect(out)?;
     // On every exit unblock producers before the event sink joins its workers.
@@ -541,7 +634,10 @@ pub fn run<F: FnMut(StageEvent)>(
         } else if let Some(deadline) = retry.deadline
             && let Some(delay) = deadline.checked_duration_since(Instant::now())
         {
-            wait(&wake, Some(delay))?;
+            let input = app
+                .input_deadline()
+                .map(|t| t.saturating_sub(start.elapsed()));
+            wait(&wake, Some(input.map_or(delay, |d| d.min(delay))))?;
             continue;
         }
         let has_blobs = !app.stage.frame().blobs.is_empty();
@@ -563,8 +659,7 @@ pub fn run<F: FnMut(StageEvent)>(
                     previous = None;
                     wait(
                         &wake,
-                        app.stage
-                            .next_deadline()
+                        app.input_deadline()
                             .map(|t| t.saturating_sub(start.elapsed())),
                     )?;
                     continue;
@@ -596,14 +691,12 @@ pub fn run<F: FnMut(StageEvent)>(
             let dt = elapsed.as_secs_f32();
             app.stats.interval_ms = dt * 1000.;
             app.stats.fps = 1. / dt;
-            app.stats.ticks += 1;
-            app.stats.active_time += elapsed;
             app.stats.dropped += (dt * app.display.hz as f32).round().max(1.) as u64 - 1;
         }
         let changed = app.advance(elapsed.as_secs_f32(), start.elapsed())?;
         app.stage.drain_events().for_each(&mut events);
         if changed || app.redraw || app.renderer.is_none() && !app.stage.frame().blobs.is_empty() {
-            match app.draw(options.stats) {
+            match app.draw(options.stats, start.elapsed()) {
                 Err(Error::Windows(e)) if device_loss(&e) => {
                     app.discard_renderer();
                     retry.fail(
@@ -634,8 +727,7 @@ pub fn run<F: FnMut(StageEvent)>(
             app.burst = None;
             app.displayed = None;
             let deadline = app
-                .stage
-                .next_deadline()
+                .input_deadline()
                 .into_iter()
                 .chain(probe.as_ref().and_then(|p| p.deadline()))
                 .min();

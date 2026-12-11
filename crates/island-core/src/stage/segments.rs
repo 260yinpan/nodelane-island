@@ -371,7 +371,7 @@ impl<M: TextMeasurer> Stage<M> {
             .filter(|h| {
                 self.hover_at.is_none()
                     && self.drag.is_none()
-                    && self.blocked_hover.is_none_or(|(id, _)| id != h.blob)
+                    && self.stationary_click.is_none_or(|(id, _)| id != h.blob)
                     && !matches!(h.owner, Some(Owner::Overflow(_)))
                     && matches!(h.blob, BlobId::Anchor(_))
             })

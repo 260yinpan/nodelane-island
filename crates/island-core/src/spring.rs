@@ -219,6 +219,37 @@ mod tests {
     }
 
     #[test]
+    fn named_presets_match_the_specified_period_and_damping_ratio() {
+        for (preset, response, damping) in [
+            (SpringPreset::MORPH_ELASTIC, 0.46, 0.74),
+            (SpringPreset::MORPH_EXPAND, 0.42, 0.78),
+            (SpringPreset::MORPH_RETARGET, 0.38, 0.82),
+            (SpringPreset::MORPH_MERGE, 0.36, 0.86),
+            (SpringPreset::MORPH_COLLAPSE, 0.34, 0.88),
+            (SpringPreset::DIGIT, 0.30, 0.90),
+            (SpringPreset::CONTENT, 0.28, 1.00),
+            (SpringPreset::MICRO, 0.22, 0.85),
+            (SpringPreset::DRAG, 0.10, 1.00),
+            (SpringPreset::HIDDEN_REVEAL, 0.40, 0.86),
+            (SpringPreset::BLUR_EXIT, 0.20, 1.00),
+            (SpringPreset::CONTENT_EXIT, 0.18, 1.00),
+            (SpringPreset::EXPAND_FADEOUT, 0.16, 1.00),
+            (SpringPreset::PRESS, 0.16, 0.90),
+            (SpringPreset::BUTTON_PRESS, 0.14, 0.92),
+            (SpringPreset::IDLE_PULSE, 0.26, 0.65),
+            (SpringPreset::WHEEL, 0.28, 0.85),
+            (SpringPreset::REDUCED_MORPH, 0.12, 1.00),
+            (SpringPreset::REDUCED_CONTENT, 0.10, 1.00),
+            (SpringPreset::REDUCED_MICRO, 0.08, 1.00),
+        ] {
+            assert_eq!(
+                (preset.response, preset.damping_fraction),
+                (response, damping)
+            );
+        }
+    }
+
+    #[test]
     fn closed_forms_match_known_position_and_velocity_in_all_three_regimes() {
         let t = 0.8_f64;
         let check = |damping, time, position, velocity| {

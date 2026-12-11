@@ -189,13 +189,13 @@ pub struct Stage<M> {
     pressed: Option<Press>,
     drag: Option<Drag>,
     collapse_at: Option<Duration>,
-    entered_expanded: bool,
     fullscreen_at: Option<(Duration, bool)>,
     wheel_delta: i64,
     dirty: bool,
     last_targets: Vec<Target>,
     focus: HashMap<Anchor, ActivityId>,
-    blocked_hover: Option<(BlobId, Point)>,
+    /// The clicked Segment can move out from under a stationary pointer.
+    stationary_click: Option<(BlobId, Point)>,
     departing: Option<Anchor>,
     density_hover: Option<(BlobId, Owner)>,
     peek_origin: Option<PeekOrigin>,
@@ -225,13 +225,12 @@ impl<M: TextMeasurer> Stage<M> {
             pressed: None,
             drag: None,
             collapse_at: None,
-            entered_expanded: false,
             fullscreen_at: None,
             wheel_delta: 0,
             dirty: true,
             last_targets: Vec::new(),
             focus: HashMap::new(),
-            blocked_hover: None,
+            stationary_click: None,
             departing: None,
             density_hover: None,
             peek_origin: None,
@@ -367,15 +366,7 @@ impl<M: TextMeasurer> Stage<M> {
                 self.idle_visible = visible;
                 self.sync(None);
             }
-            Input::Move(p) => {
-                if self
-                    .blocked_hover
-                    .is_some_and(|(_, origin)| origin.distance(p) >= 2.)
-                {
-                    self.blocked_hover = None;
-                }
-                self.pointer_move(p);
-            }
+            Input::Move(p) => self.pointer_move(p),
             Input::Leave => self.leave(),
             Input::Down(p, gesture) => {
                 self.pointer_move(p);
@@ -434,7 +425,7 @@ impl<M: TextMeasurer> Stage<M> {
         }
         if hidden {
             self.release(false);
-            self.blocked_hover = None;
+            self.stationary_click = None;
             self.hover = None;
             self.hover_at = None;
             self.collapse_at = None;
@@ -445,6 +436,7 @@ impl<M: TextMeasurer> Stage<M> {
     }
     fn close(&mut self) {
         self.pressed = None;
+        self.stationary_click = None;
         self.collapse_at = None;
         self.arbiter.close(self.now);
         self.sync(None);
@@ -482,6 +474,24 @@ impl<M: TextMeasurer> Stage<M> {
         .into_iter()
         .flatten()
         .min()
+    }
+
+    /// One-shot leave deadline for the user's expanded Activity.
+    pub fn collapse_deadline(&self) -> Option<Duration> {
+        self.collapse_at
+    }
+
+    /// Reconcile window ownership and the current pointer before expiring a leave
+    /// deadline. The pointer may have returned while the host was asleep.
+    pub fn sample_pointer(&mut self, point: Option<Point>, now: Duration) {
+        if self.cursor != point {
+            if self.collapse_at.is_some()
+                && point.is_some_and(|p| self.within_expanded(p) || self.at_stationary_click(p))
+            {
+                self.collapse_at = None;
+            }
+            self.handle(point.map_or(Input::Leave, Input::Move), now);
+        }
     }
 
     pub fn expire(&mut self, now: Duration) {

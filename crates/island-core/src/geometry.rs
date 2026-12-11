@@ -1,10 +1,38 @@
 //! SDF geometry in screen DIP. A level set of the specified rounded rectangle is the
 //! Minkowski sum of its inner rectangle and an L-n ball (or an inset rectangle below -r).
 use crate::{
-    Blob, TOP_MARGIN,
     activity::Placement,
     view::{Rect, Size},
 };
+
+pub const TOP_MARGIN: f32 = 8.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Blob {
+    pub width: f32,
+    pub height: f32,
+    pub radius: f32,
+    pub exponent: f32,
+}
+
+impl Blob {
+    /// Raw SDF used by the shader. Both coordinates are relative to the Blob center.
+    pub fn sdf_distance(&self, x: f32, y: f32) -> f32 {
+        if !x.is_finite() || !y.is_finite() {
+            return f32::INFINITY;
+        }
+        let qx = x.abs() - (self.width * 0.5 - self.radius);
+        let qy = y.abs() - (self.height * 0.5 - self.radius);
+        let distance = if qx <= 0.0 || qy <= 0.0 {
+            qx.max(qy)
+        } else if self.exponent == 2.0 {
+            qx.hypot(qy)
+        } else {
+            (qx.powf(self.exponent) + qy.powf(self.exponent)).powf(self.exponent.recip())
+        };
+        distance - self.radius
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Point {
@@ -87,10 +115,6 @@ impl Viewport {
         )
     }
 
-    pub fn expanded_rect(self, anchor: Rect, size: Size, absorbed: bool) -> Rect {
-        self.attached_rect(anchor, anchor.midpoint().x, size, absorbed)
-    }
-
     pub fn attached_rect(self, anchor: Rect, cx: f32, size: Size, absorbed: bool) -> Rect {
         let overlap = 34.0f32.min(anchor.width).min(size.width);
         let x = (cx - size.width * 0.5)
@@ -133,8 +157,6 @@ impl Contour {
                 height: rect.height,
                 radius: radius.clamp(0., 0.5 * rect.width.min(rect.height)),
                 exponent,
-                hover: 0.,
-                morph: 0.,
             },
         }
     }

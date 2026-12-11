@@ -1,9 +1,15 @@
 use island_core::{
+    Stage,
     activity::{
         ActivityId, ActivitySnapshot, ActivityViews, AlertEndReason, AlertSnapshot, ChannelId,
-        ChannelPolicy, DEFAULT_ALERT_TTL, HostCommand, InterruptionLevel, Residency,
+        ChannelPolicy, DEFAULT_ALERT_TTL, DetachedGroup, HostCommand, InterruptionLevel, Placement,
+        Residency,
     },
     arbiter::{Arbiter, ChannelOverride, Notice, Owner, PluginPolicy},
+    geometry::Viewport,
+    layout::Monospace,
+    stage::{Gesture, Input},
+    view::Rect,
 };
 use std::time::Duration;
 
@@ -122,6 +128,17 @@ fn implicit_channels_wrong_kind_and_independent_defaults_resolve_before_display(
 
 #[test]
 fn temporary_activity_reenters_and_can_detach_while_wheel_cooldown_never_wakes_host() {
+    let work = Rect::new(0., 0., 800., 600.);
+    let viewport = Viewport {
+        monitor: work,
+        work,
+    };
+    let dock = viewport.dock();
+    let mut stage = Stage::new(viewport, true, Monospace);
+    let wheel = Input::Wheel {
+        point: dock,
+        delta: 120,
+    };
     let mut p = PluginPolicy::default();
     p.channels.insert(
         "manual".into(),
@@ -129,40 +146,55 @@ fn temporary_activity_reenters_and_can_detach_while_wheel_cooldown_never_wakes_h
             resident: Residency::OnDemand,
         },
     );
-    let mut arbiter = Arbiter::default();
-    arbiter.configure("test".into(), p, ms(0));
+    stage.handle(Input::Configure("test".into(), p), ms(0));
     for a in ["a", "b"] {
-        arbiter.command(activity(id(a), "manual", 1), ms(0));
+        stage.handle(Input::Command(activity(id(a), "manual", 1)), ms(0));
     }
-    assert!(arbiter.decision().dock.is_empty());
-    arbiter.click_idle(ms(0));
-    assert_eq!(arbiter.decision().dock, [Owner::Activity(id("b"))]);
-    arbiter.rotate(false, ms(10));
-    assert_eq!(arbiter.decision().dock, [Owner::Activity(id("a"))]);
-    arbiter.rotate(false, ms(149));
-    assert_eq!(arbiter.decision().dock, [Owner::Activity(id("a"))]);
-    assert_eq!(arbiter.next_deadline(), None);
-    arbiter.rotate(false, ms(150));
-    assert!(arbiter.decision().dock.is_empty());
-    arbiter.command(activity(id("resident"), "default", 10), ms(200));
-    arbiter.rotate(false, ms(290));
+    assert!(stage.arbiter().decision().dock.is_empty());
+    stage.handle(Input::Down(dock, Gesture::Left), ms(0));
+    stage.handle(Input::Up(dock), ms(0));
+    assert_eq!(stage.arbiter().decision().dock, [Owner::Activity(id("b"))]);
+    stage.handle(wheel.clone(), ms(10));
+    assert_eq!(stage.arbiter().decision().dock, [Owner::Activity(id("a"))]);
+    stage.handle(wheel.clone(), ms(149));
+    assert_eq!(stage.arbiter().decision().dock, [Owner::Activity(id("a"))]);
+    assert_eq!(stage.arbiter().next_deadline(), None);
+    stage.handle(wheel.clone(), ms(150));
+    assert!(stage.arbiter().decision().dock.is_empty());
+    stage.handle(
+        Input::Command(activity(id("resident"), "default", 10)),
+        ms(200),
+    );
+    stage.handle(wheel.clone(), ms(290));
     assert_eq!(
-        arbiter.decision().dock,
+        stage.arbiter().decision().dock,
         [id("resident"), id("b")].map(Owner::Activity)
     );
-    arbiter.dock_hover(false, ms(300));
-    arbiter.dock_hover(false, ms(500));
-    assert_eq!(arbiter.next_deadline(), Some(ms(3300)));
-    arbiter.dock_hover(true, ms(3299));
-    assert_eq!(arbiter.next_deadline(), None);
-    arbiter.dock_hover(false, ms(4000));
-    arbiter.expire(ms(7000));
-    assert_eq!(arbiter.decision().dock, [Owner::Activity(id("resident"))]);
-    arbiter.rotate(false, ms(7001));
-    arbiter.set_detached(&id("b"), true, ms(7002));
-    assert_eq!(arbiter.detached().count(), 1);
-    assert_eq!(arbiter.decision().dock, [Owner::Activity(id("resident"))]);
-    assert_eq!(arbiter.next_deadline(), None);
+    stage.handle(Input::Leave, ms(300));
+    stage.handle(Input::Leave, ms(500));
+    assert_eq!(stage.arbiter().next_deadline(), Some(ms(3300)));
+    stage.handle(Input::Move(dock), ms(3299));
+    assert_eq!(stage.arbiter().next_deadline(), None);
+    stage.handle(Input::Leave, ms(4000));
+    stage.expire(ms(7000));
+    assert_eq!(
+        stage.arbiter().decision().dock,
+        [Owner::Activity(id("resident"))]
+    );
+    stage.handle(wheel, ms(7001));
+    stage.handle(
+        Input::Restore(DetachedGroup {
+            members: vec![id("b")],
+            placement: Placement::clamped(0.25, 0.75),
+        }),
+        ms(7002),
+    );
+    assert_eq!(stage.arbiter().detached().count(), 1);
+    assert_eq!(
+        stage.arbiter().decision().dock,
+        [Owner::Activity(id("resident"))]
+    );
+    assert_eq!(stage.arbiter().next_deadline(), None);
 }
 
 #[test]

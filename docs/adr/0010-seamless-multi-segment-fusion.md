@@ -28,7 +28,7 @@
   - 展开体与其锚点同簇；与目标 Blob（Dock 或任意 Detached Blob）保持液桥连接的拖动/飞行 Blob 临时并入目标簇（每簇最多 8 个 SDF Blob）。静止的簇不提交，空闲仍为零帧。
 - **着色器**：耦合对在深重叠（`g ≤ -24 DIP`）使用零宽并集边 `min(d1, d2)`，跨过 `-24 DIP` 平滑过渡到二次 `smooth-min`，描边与透明度沿同一插值权重连续混合；无连接边的重叠 Blob 按 Z 序分层绘制。
 - **输入**：输入窗 `HRGN` 为全部活跃 Blob 区域的并集；拖动期间持有 `SetCapture`（兼容左键与右键拖动），`WM_CAPTURECHANGED` 视为在当前位置松手。
-- **持久化**：`%LOCALAPPDATA%\Island\state\placement.toml` 按 Detached Blob 记录归一化中心 `(fx, fy)` 与其内部**有序 `ActivityId` 列表**，由后台持久化线程原子读写（兼容旧单条格式并自愈损坏文件）。
+- **持久化**：`%LOCALAPPDATA%\Island\state\placement.toml` 按 Detached Blob 记录归一化中心 `(fx, fy)` 与其内部**有序 `ActivityId` 列表**。后台持久化线程原子保存分组。启动时若文件内容无效，线程将文件原子替换为空表。
 
 ## Considered Options
 

@@ -1,3 +1,6 @@
+mod collapse;
+mod win_events;
+
 use super::*;
 use island_core::{
     TextMeasurer,
@@ -11,6 +14,7 @@ use island_core::{
     scene::{Anchor, BlobId},
     view::{TextStyle, View},
 };
+use std::cell::Cell;
 use windows::{
     Win32::Graphics::Gdi::{
         CreateRectRgn, DeleteObject, EnumDisplayMonitors, EqualRgn, GetWindowRgn, HDC, HRGN,
@@ -18,6 +22,33 @@ use windows::{
     },
     core::BOOL,
 };
+
+thread_local! {
+    static CURSOR: Cell<Option<Option<POINT>>> = const { Cell::new(None) };
+    static WAITS: Cell<Waits> = const { Cell::new(Waits { infinite: 0, finite: 0, timeouts: 0 }) };
+}
+
+pub(super) fn cursor_override() -> Option<Option<POINT>> {
+    CURSOR.get()
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Waits {
+    infinite: u64,
+    finite: u64,
+    timeouts: u64,
+}
+
+pub(super) fn record_wait(timeout: Option<Duration>, status: WAIT_EVENT) {
+    let mut waits = WAITS.get();
+    if timeout.is_none() {
+        waits.infinite += 1;
+    } else {
+        waits.finite += 1;
+    }
+    waits.timeouts += u64::from(status == WAIT_TIMEOUT);
+    WAITS.set(waits);
+}
 
 #[test]
 fn display_intervals_track_both_sides_of_a_balanced_burst() {
@@ -80,12 +111,12 @@ fn settle(stage: &mut Stage<impl TextMeasurer>, now: &mut Duration) {
 
 struct OwnedRegion(HRGN);
 impl OwnedRegion {
-    fn from_window(w: &Window) -> Self {
+    fn from_window(hwnd: HWND) -> Self {
         // SAFETY: GetWindowRgn copies the live HWND's region into our independent HRGN.
         unsafe {
             let copy = CreateRectRgn(0, 0, 0, 0);
             assert!(!copy.is_invalid());
-            assert_ne!(GetWindowRgn(w.0, copy), RGN_ERROR);
+            assert_ne!(GetWindowRgn(hwnd, copy), RGN_ERROR);
             Self(copy)
         }
     }
@@ -150,7 +181,7 @@ fn work_area_region_matches_all_settled_contours_and_every_liquid_bridge_row() -
         let frame = stage.frame();
         assert!(region.update(&window, display, frame)?);
         assert!(!region.update(&window, display, frame)?);
-        let installed = OwnedRegion::from_window(&window);
+        let installed = OwnedRegion::from_window(window.0);
         for b in frame.blobs.iter().filter(|b| b.interactive) {
             let bounds = b.contour.rect();
             assert!(installed.contains(display.screen(b.contour.center), display));
@@ -339,16 +370,16 @@ fn capture_holds_region_until_release_or_cancel_then_installs_detached_placement
         let mut now = Duration::ZERO;
         app.stage.handle(activity("first", 1), now);
         settle(&mut app.stage, &mut now);
-        app.draw(false)?;
-        let before = OwnedRegion::from_window(&app.input_window);
+        app.draw(false, now)?;
+        let before = OwnedRegion::from_window(app.input_window.0);
         let start = app.stage.frame().blobs[0].contour.center;
         let landing = app.display.viewport().restore(Placement::clamped(0.3, 0.6));
         app.pointer_message(&mouse(&app, WM_LBUTTONDOWN, start), now)?;
         app.pointer_message(&mouse(&app, WM_MOUSEMOVE, landing), now)?;
         settle(&mut app.stage, &mut now);
         assert!(app.captured.is_some() && app.stage.capturing());
-        app.draw(false)?;
-        let during = OwnedRegion::from_window(&app.input_window);
+        app.draw(false, now)?;
+        let during = OwnedRegion::from_window(app.input_window.0);
         // SAFETY: These two independent HRGN copies outlive the comparison.
         assert!(unsafe { EqualRgn(before.0, during.0) }.as_bool());
         if let Some(reason) = cancel {
@@ -389,8 +420,8 @@ fn capture_holds_region_until_release_or_cancel_then_installs_detached_placement
             .expect("drag release reports Placement");
         assert!((placement.fx - 0.3).abs() < 0.01 && (placement.fy - 0.6).abs() < 0.01);
         settle(&mut app.stage, &mut now);
-        app.draw(false)?;
-        let after = OwnedRegion::from_window(&app.input_window);
+        app.draw(false, now)?;
+        let after = OwnedRegion::from_window(app.input_window.0);
         assert!(after.contains(app.display.screen(landing), app.display));
         assert!(!before.contains(app.display.screen(landing), app.display));
     }
@@ -563,7 +594,7 @@ fn edge_parked_group_keeps_every_segment_inside_the_input_window_during_density_
     )?;
     let mut region = InputRegion::default();
     region.update(&window, display, stage.frame())?;
-    let installed = OwnedRegion::from_window(&window);
+    let installed = OwnedRegion::from_window(window.0);
     for segment in stage.segments(&blob) {
         assert!(installed.contains(display.screen(segment.rect.midpoint()), display));
     }
@@ -602,7 +633,7 @@ fn render_and_input_window_bounds_styles_and_hidden_visibility() -> Result<(), E
     for hidden in [false, true, false] {
         app.stage.handle(Input::Hidden(hidden), now);
         settle(&mut app.stage, &mut now);
-        app.draw(false)?;
+        app.draw(false, now)?;
         // SAFETY: Query visibility of the HWND owned by the fixture.
         assert_eq!(
             unsafe { IsWindowVisible(app.render_window.0) }.as_bool(),
@@ -620,9 +651,10 @@ fn covered_window_releases_hover_and_rearms_leave_tracking() -> Result<(), Error
     let mut now = Duration::ZERO;
     app.stage.handle(activity("first", 1), now);
     settle(&mut app.stage, &mut now);
-    app.draw(false)?;
+    app.draw(false, now)?;
     let p = app.stage.frame().blobs[0].contour.center;
     let moved = mouse(&app, WM_MOUSEMOVE, p);
+    CURSOR.set(Some(Some(app.display.screen(p))));
     app.pointer_message(&moved, now)?;
     assert!(app.tracking_leave && app.stage.next_deadline().is_some());
     let cover = Window::new(w!("Island occlusion"), WINDOW_EX_STYLE(0), app.display.rect)?;
@@ -632,6 +664,7 @@ fn covered_window_releases_hover_and_rearms_leave_tracking() -> Result<(), Error
     drop(cover);
     app.pointer_message(&moved, now)?;
     assert!(app.tracking_leave);
+    CURSOR.set(Some(None));
     app.pointer_message(&mouse(&app, WM_MOUSELEAVE, p), now)?;
     assert!(!app.tracking_leave && app.stage.next_deadline().is_none());
     app.pointer_message(&mouse(&app, WM_LBUTTONDOWN, p), now)?;
@@ -640,6 +673,7 @@ fn covered_window_releases_hover_and_rearms_leave_tracking() -> Result<(), Error
     app.pointer_message(&mouse(&app, WM_LBUTTONUP, p), now)?;
     // SAFETY: Inspect capture after releasing this fixture's HWND.
     assert_ne!(unsafe { GetCapture() }, app.input_window.0);
+    CURSOR.set(None);
     Ok(())
 }
 
@@ -655,7 +689,7 @@ fn work_area_change_keeps_the_renderer_and_moves_the_input_window() -> Result<()
     let mut now = Duration::ZERO;
     app.stage.handle(Input::Viewport(previous.viewport()), now);
     settle(&mut app.stage, &mut now);
-    app.draw(false)?;
+    app.draw(false, now)?;
     let presents = app.renderer.as_ref().unwrap().presents;
     assert!(presents > 0);
     app.environment(
@@ -711,7 +745,7 @@ fn dpi_monitor_change_moves_full_monitor_render_and_work_area_input() -> Result<
     assert!(monitors.len() >= 2);
     let mut now = Duration::ZERO;
     settle(&mut app.stage, &mut now);
-    app.draw(false)?;
+    app.draw(false, now)?;
     let presents = app.renderer.as_ref().unwrap().presents;
     assert!(presents > 0);
     for monitor in monitors {
@@ -742,7 +776,7 @@ fn dpi_monitor_change_moves_full_monitor_render_and_work_area_input() -> Result<
 #[test]
 fn inaccessible_cursor_after_expanded_leave_preserves_the_collapse_deadline() -> Result<(), Error> {
     let _com = init_desktop()?;
-    let mut app = App::new(true)?;
+    let mut app = App::new(false)?;
     let mut now = Duration::ZERO;
     app.stage.handle(activity("first", 1), now);
     settle(&mut app.stage, &mut now);
@@ -759,14 +793,16 @@ fn inaccessible_cursor_after_expanded_leave_preserves_the_collapse_deadline() ->
         .unwrap()
         .contour
         .center;
-    app.pointer_message(&mouse(&app, WM_MOUSEMOVE, expanded), now)?;
+    app.stage.handle(Input::Move(expanded), now);
     app.tracking_leave = true;
+    CURSOR.set(Some(None));
     app.pointer_message(&mouse(&app, WM_MOUSELEAVE, expanded), now)?;
-    app.leave_cursor(now, Err(windows::core::Error::from(E_ACCESSDENIED)));
     assert!(!app.tracking_leave);
-    let deadline = app.stage.next_deadline().expect("Leave armed collapse");
-    app.stage.expire(deadline);
+    let deadline = now + Duration::from_millis(450);
+    assert_eq!(app.input_deadline(), Some(deadline));
+    app.check_cursor_deadline(deadline)?;
     assert!(app.stage.arbiter().decision().expanded.is_none());
+    CURSOR.set(None);
     Ok(())
 }
 
@@ -778,17 +814,17 @@ fn hidden_empty_startup_waits_for_visible_content_before_creating_a_device() -> 
     app.stage.handle(Input::Hidden(true), now);
     settle(&mut app.stage, &mut now);
     assert!(app.stage.frame().blobs.is_empty());
-    app.draw(false)?;
+    app.draw(false, now)?;
     assert!(app.renderer.is_none());
     // SAFETY: The app retains this live render HWND through its Hidden state.
     assert!(!unsafe { IsWindowVisible(app.render_window.0) }.as_bool());
     app.stage.handle(Input::Hidden(false), now);
     app.advance(0., now)?;
     assert!(app.stage.frame().blobs.is_empty());
-    app.draw(false)?;
+    app.draw(false, now)?;
     assert!(app.render_visible && !app.visible);
     settle(&mut app.stage, &mut now);
-    app.draw(false)?;
+    app.draw(false, now)?;
     assert!(app.renderer.as_ref().unwrap().presents > 0);
     Ok(())
 }

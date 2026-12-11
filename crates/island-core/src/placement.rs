@@ -168,18 +168,11 @@ fn closest(p: Position, work: Rect, obstacles: &[Obstacle]) -> Option<Position> 
     best
 }
 
-/// None means the work area has no feasible resting place. Callers can keep the
+/// Project the center so the capsule clears the Dock attraction zone and stationary capsules.
+/// The caller includes the attraction margin in `dock_zone`.
+/// `None` means the work area has no feasible resting place. Callers can keep the
 /// Activity in the Dock and retry its saved Placement on the next topology change.
-pub fn clamp_placement(
-    viewport: Viewport,
-    wanted: Point,
-    size: Size,
-    stationary: &[Rect],
-) -> Option<Point> {
-    clamp_outside(viewport, viewport.dock_zone(), wanted, size, stationary)
-}
-
-pub(crate) fn clamp_outside(
+pub fn clamp_outside(
     viewport: Viewport,
     dock_zone: Rect,
     wanted: Point,

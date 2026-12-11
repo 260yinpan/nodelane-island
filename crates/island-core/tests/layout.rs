@@ -20,7 +20,11 @@ fn image(source_hash: u64, side: u32, corner: f32) -> View {
         source_hash,
         bgra: vec![0; (side * side * 4) as usize].into_boxed_slice(),
     });
-    View::image(pixels, Some(Size::new(side as f32, side as f32)), corner)
+    View::image(
+        pixels,
+        Some(Size::new(side as f32, side as f32)),
+        Some(corner),
+    )
 }
 
 fn slot(layout: &Layout, slot: Slot) -> &Primitive {

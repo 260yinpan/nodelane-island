@@ -253,11 +253,7 @@ impl Arbiter {
     pub fn command(&mut self, command: HostCommand, now: Duration) {
         self.expire(now);
         match command {
-            HostCommand::Upsert(snapshot) => {
-                self.upsert(snapshot);
-                self.reconcile(now);
-                return;
-            }
+            HostCommand::Upsert(snapshot) => self.upsert(snapshot),
             HostCommand::End(id) => {
                 self.activities.remove(&id);
             }
@@ -548,12 +544,6 @@ impl Arbiter {
         self.reconcile(now);
     }
 
-    pub fn set_detached(&mut self, id: &ActivityId, detached: bool, now: Duration) {
-        self.expire(now);
-        self.park(id, detached);
-        self.reconcile(now);
-    }
-
     pub(crate) fn park(&mut self, id: &ActivityId, detached: bool) {
         if let Some(a) = self.activities.get_mut(id) {
             a.detached = detached;
@@ -568,10 +558,6 @@ impl Arbiter {
             .collect();
         ranked.sort_unstable_by_key(|a| std::cmp::Reverse((a.priority, a.arrival)));
         ranked
-    }
-
-    pub fn rotate(&mut self, reverse: bool, now: Duration) {
-        self.rotate_seat(Anchor::Dock, Vec::new(), None, reverse, now);
     }
 
     pub(crate) fn rotate_seat(

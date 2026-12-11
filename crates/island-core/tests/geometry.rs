@@ -9,7 +9,7 @@ use island_core::{
         smooth_min, stretch,
     },
     layout::Monospace,
-    placement::clamp_placement,
+    placement::clamp_outside,
     scene::{Anchor, BlobId, SceneBlob},
     stage::{Gesture, Input, StageEvent},
     view::{Rect, Size, TextStyle, View},
@@ -26,6 +26,29 @@ fn shape(x: f32, y: f32, width: f32, height: f32, radius: f32, exponent: f32) ->
         radius,
         exponent,
     )
+}
+
+#[test]
+fn compact_and_expanded_sdfs_match_the_straight_edges_and_all_four_corners() {
+    for (width, height, radius, exponent) in [(216., 34., 17., 2.), (380., 144., 38., 3.6)] {
+        let contour = shape(300., 90., width, height, radius, exponent);
+        let distance = |x, y| contour.sdf(Point::new(300. + x, 90. + y));
+        assert_eq!(distance(0., 0.), -height / 2.);
+        assert_eq!(distance(0., -height / 2.), 0.);
+        assert_eq!(distance(width / 2. + 3., 0.), 3.);
+        assert!(distance(width / 2., height / 2.) > 0.);
+        assert_eq!(distance(f32::NAN, 0.), f32::INFINITY);
+        assert_eq!(distance(0., f32::INFINITY), f32::INFINITY);
+
+        let diagonal = radius / 2.0_f32.powf(exponent.recip());
+        let x = width / 2. - radius + diagonal;
+        let y = height / 2. - radius + diagonal;
+        for (sx, sy) in [(1., 1.), (-1., 1.), (1., -1.), (-1., -1.)] {
+            assert!(distance(sx * x, sy * y).abs() < 0.001);
+            assert!(distance(sx * (x - 0.1), sy * y) < 0.);
+            assert!(distance(sx * (x + 0.1), sy * y) > 0.);
+        }
+    }
 }
 
 #[test]
@@ -158,12 +181,21 @@ fn placement_projects_the_entire_capsule_out_of_the_dock_and_into_the_work_area(
         (Point::new(-20., -30.), Point::new(92., 25.)),
         (Point::new(900., 700.), Point::new(708., 575.)),
         (Point::new(400., 59.), Point::new(400., 75.)),
+        (Point::new(600., 59.), Point::new(600., 59.)),
         (Point::new(200., 300.), Point::new(200., 300.)),
     ] {
-        assert_eq!(clamp_placement(v, input, size, &[]), Some(expected));
+        assert_eq!(
+            clamp_outside(v, v.dock_zone(), input, size, &[]),
+            Some(expected)
+        );
     }
+    let wide_dock_zone = Rect::around(v.dock(), Size::new(400., 34.)).outset(16.);
     assert_eq!(
-        clamp_placement(v, v.dock(), Size::new(800., 34.), &[]),
+        clamp_outside(v, wide_dock_zone, Point::new(600., 59.), size, &[]),
+        Some(Point::new(600., 75.))
+    );
+    assert_eq!(
+        clamp_outside(v, v.dock_zone(), v.dock(), Size::new(800., 34.), &[]),
         None
     );
     let v = Viewport {
@@ -177,13 +209,14 @@ fn placement_projects_the_entire_capsule_out_of_the_dock_and_into_the_work_area(
 
 #[test]
 fn placement_uses_the_nearest_feasible_intersection_of_two_rounded_boundaries() {
+    let v = viewport();
     let size = Size::new(168., 34.);
     let wanted = Point::new(400., 300.);
     let obstacles = [240., 560.].map(|x| Rect::around(Point::new(x, 300.), size));
     // The forbidden center regions have 134 DIP half-spines and 50 DIP end caps.
     // Their intersecting arcs are the nearest points satisfying both constraints.
     for order in [obstacles, [obstacles[1], obstacles[0]]] {
-        let result = clamp_placement(viewport(), wanted, size, &order).unwrap();
+        let result = clamp_outside(v, v.dock_zone(), wanted, size, &order).unwrap();
         near(result.x, 400.);
         near(
             result.distance(wanted),
@@ -199,7 +232,7 @@ fn placement_uses_the_nearest_feasible_intersection_of_two_rounded_boundaries() 
             );
         }
         assert_eq!(
-            clamp_placement(viewport(), result, size, &order),
+            clamp_outside(v, v.dock_zone(), result, size, &order),
             Some(result)
         );
     }
@@ -210,18 +243,22 @@ fn attachment_flips_clamps_and_keeps_absorbed_top_edges() {
     let v = viewport();
     let size = Size::new(380., 144.);
     assert_eq!(
-        v.expanded_rect(Rect::new(0., 8., 34., 34.), size, false),
+        v.attached_rect(Rect::new(0., 8., 34., 34.), 17., size, false),
         Rect::new(8., 48., 380., 144.)
     );
     assert_eq!(
-        v.expanded_rect(Rect::new(748., 510., 34., 34.), size, false),
+        v.attached_rect(Rect::new(748., 510., 34., 34.), 765., size, false),
         Rect::new(412., 360., 380., 144.)
     );
+    let parked = Rect::new(300., 240., 100., 34.);
     assert_eq!(
-        v.expanded_rect(Rect::new(300., 240., 100., 34.), size, true),
+        v.attached_rect(parked, parked.midpoint().x, size, true),
         Rect::new(160., 240., 380., 144.)
     );
-    let parked = Rect::new(300., 240., 100., 34.);
+    assert_eq!(
+        v.attached_rect(parked, 380., size, false),
+        Rect::new(190., 280., 380., 144.)
+    );
     let dock = Rect::new(300., 8., 100., 34.);
     assert_eq!(bleed_bounds(parked, 0.), parked.outset(48.));
     assert_eq!(bleed_bounds(dock, 0.), Rect::new(252., 0., 196., 90.));
@@ -428,7 +465,7 @@ fn two_rounded_obstacles_keep_their_nearest_intersection_at_4k_coordinates() {
         let height = (50. * 50. - half * half).sqrt();
         let expected = Point::new(middle.x + height * y / half, middle.y - height * x / half);
         let wanted = Point::new(middle.x, middle.y - 0.5);
-        let actual = clamp_placement(v, wanted, size, &obstacles).unwrap();
+        let actual = clamp_outside(v, v.dock_zone(), wanted, size, &obstacles).unwrap();
         near(actual.distance(expected), 0.);
         for obstacle in obstacles {
             near(

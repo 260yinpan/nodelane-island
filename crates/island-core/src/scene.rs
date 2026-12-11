@@ -229,14 +229,11 @@ impl Body {
             self.geom.width.value.max(0.) * sx,
             self.geom.height.value.max(0.) * sy,
         );
-        let mut c = Contour::new(
+        Contour::new(
             Rect::around(center, size),
             (self.geom.radius.value * sy).max(0.),
             self.exponent.value.max(2.),
-        );
-        c.blob.morph = (self.shadow.value - 1.).clamp(0., 1.);
-        c.blob.hover = self.outline.value.clamp(0., 1.);
-        c
+        )
     }
 
     pub fn transform_velocity(&self, reduced: bool) -> (Point, f32, f32) {

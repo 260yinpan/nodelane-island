@@ -1,3 +1,4 @@
+use crate::Error;
 use std::{
     cell::OnceCell,
     sync::{
@@ -10,15 +11,28 @@ use std::{
 use windows::{
     Win32::{
         Foundation::*,
-        System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
-        UI::WindowsAndMessaging::*,
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            Threading::{GetCurrentProcessId, GetCurrentThreadId},
+        },
+        UI::{
+            Accessibility::{HWINEVENTHOOK, SetWinEventHook},
+            WindowsAndMessaging::*,
+        },
     },
-    core::Result,
+    core::Owned,
 };
 
 pub(crate) const MOVE: u32 = WM_APP + 2;
 pub(crate) const DOWN: u32 = WM_APP + 3;
 const _: () = assert!(isize::BITS == 64, "hook DOWN requires a 64-bit LPARAM");
+const INTERACTION_EVENTS: [u32; 5] = [
+    EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_CAPTURESTART,
+    EVENT_SYSTEM_MOVESIZESTART,
+    EVENT_SYSTEM_MENUSTART,
+    EVENT_SYSTEM_MENUPOPUPSTART,
+];
 
 thread_local! {
     static DESTINATION: OnceCell<(HWND, Arc<HookMessages>)> = const { OnceCell::new() };
@@ -35,6 +49,48 @@ fn unpack_point(packed: u64) -> POINT {
     }
 }
 
+enum HookInput {
+    Move(POINT),
+    Down(POINT),
+}
+
+impl HookInput {
+    fn from_mouse(key: u32, point: POINT) -> Option<Self> {
+        match key {
+            WM_MOUSEMOVE => Some(Self::Move(point)),
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+                Some(Self::Down(point))
+            }
+            _ => None,
+        }
+    }
+
+    fn from_external_window(hwnd: HWND, cursor: impl FnOnce() -> Option<POINT>) -> Option<Self> {
+        let mut owner = 0;
+        // SAFETY: USER32 validates the opaque HWND and writes to our local PID. SKIPOWNPROCESS
+        // filters the event producer, but an external producer can name an Island HWND.
+        let external = unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut owner)) != 0 && owner != GetCurrentProcessId()
+        };
+        if external {
+            cursor().map(Self::Down)
+        } else {
+            None
+        }
+    }
+
+    fn post(self) {
+        DESTINATION.with(|destination| {
+            if let Some((window, messages)) = destination.get() {
+                messages.forward(self, |msg, w, l| {
+                    // SAFETY: The UI retains the HWND until unhook and all payloads are integers.
+                    unsafe { PostMessageW(Some(*window), msg, w, l) }.is_ok()
+                });
+            }
+        });
+    }
+}
+
 struct HookMessages {
     activation: usize,
     latest_move: AtomicU64,
@@ -42,11 +98,11 @@ struct HookMessages {
 }
 
 impl HookMessages {
-    fn new() -> std::result::Result<Self, crate::Error> {
+    fn new() -> Result<Self, Error> {
         static NEXT_ACTIVATION: AtomicUsize = AtomicUsize::new(1);
         let activation = NEXT_ACTIVATION
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map_err(|_| crate::Error::Check("mouse hook activation IDs exhausted"))?;
+            .map_err(|_| Error::Check("outside hook activation IDs exhausted"))?;
         Ok(Self {
             activation,
             latest_move: AtomicU64::new(0),
@@ -54,9 +110,9 @@ impl HookMessages {
         })
     }
 
-    fn forward(&self, key: u32, point: POINT, post: impl FnOnce(u32, WPARAM, LPARAM) -> bool) {
-        match key {
-            WM_MOUSEMOVE => {
+    fn forward(&self, input: HookInput, post: impl FnOnce(u32, WPARAM, LPARAM) -> bool) {
+        match input {
+            HookInput::Move(point) => {
                 self.latest_move.store(pack_point(point), Ordering::Relaxed);
                 if !self.pending.swap(true, Ordering::AcqRel)
                     && !post(MOVE, WPARAM(self.activation), LPARAM(0))
@@ -64,14 +120,13 @@ impl HookMessages {
                     self.pending.store(false, Ordering::Relaxed);
                 }
             }
-            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+            HookInput::Down(point) => {
                 post(
                     DOWN,
                     WPARAM(self.activation),
                     LPARAM(pack_point(point) as isize),
                 );
             }
-            _ => {}
         }
     }
 
@@ -98,19 +153,76 @@ impl HookMessages {
 
 unsafe extern "system" fn mouse(code: i32, key: WPARAM, data: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
-        DESTINATION.with(|destination| {
-            if let Some((window, messages)) = destination.get() {
-                // SAFETY: USER32 supplies a live MSLLHOOKSTRUCT for the duration of HC_ACTION.
-                let point = unsafe { (*(data.0 as *const MSLLHOOKSTRUCT)).pt };
-                messages.forward(key.0 as u32, point, |msg, w, l| {
-                    // SAFETY: The UI retains the HWND until unhook and all payloads are integers.
-                    unsafe { PostMessageW(Some(*window), msg, w, l) }.is_ok()
-                });
-            }
-        });
+        // SAFETY: USER32 supplies a live MSLLHOOKSTRUCT for the duration of HC_ACTION.
+        let point = unsafe { (*(data.0 as *const MSLLHOOKSTRUCT)).pt };
+        if let Some(input) = HookInput::from_mouse(key.0 as u32, point) {
+            input.post();
+        }
     }
     // SAFETY: Forward the original hook arguments for this synchronous invocation.
     unsafe { CallNextHookEx(None, code, key, data) }
+}
+
+unsafe extern "system" fn window_interaction(
+    _: HWINEVENTHOOK,
+    _: u32,
+    hwnd: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    // A system interaction can arrive while WH_MOUSE_LL is silent. The UI hit-tests
+    // the current cursor position through the same DOWN path as a mouse button.
+    let input = HookInput::from_external_window(hwnd, || {
+        let mut point = POINT::default();
+        // SAFETY: The output is local and used only after a successful screen-coordinate read.
+        unsafe { GetCursorPos(&mut point) }.ok()?;
+        Some(point)
+    });
+    if let Some(input) = input {
+        input.post();
+    }
+}
+
+fn run_hook_thread(ready: &mpsc::SyncSender<Result<u32, Error>>) -> Result<(), Error> {
+    // SAFETY: This thread owns the queue and both callbacks run on it. Each successful
+    // registration has a unique Owned guard dropped on this thread, including on setup errors.
+    unsafe {
+        let mut msg = MSG::default();
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+        let module = GetModuleHandleW(None)?;
+        let _mouse = Owned::new(SetWindowsHookExW(
+            WH_MOUSE_LL,
+            Some(mouse),
+            Some(module.into()),
+            0,
+        )?);
+        let mut events = Vec::with_capacity(INTERACTION_EVENTS.len());
+        for event in INTERACTION_EVENTS {
+            let hook = SetWinEventHook(
+                event,
+                event,
+                None,
+                Some(window_interaction),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            );
+            if hook.is_invalid() {
+                return Err(Error::Check(
+                    "SetWinEventHook failed for outside interaction",
+                ));
+            }
+            events.push(Owned::new(hook));
+        }
+        if ready.send(Ok(GetCurrentThreadId())).is_ok() {
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) struct OutsideHook {
@@ -120,7 +232,7 @@ pub(crate) struct OutsideHook {
 }
 
 impl OutsideHook {
-    pub fn start(window: HWND) -> std::result::Result<Self, crate::Error> {
+    pub fn start(window: HWND) -> Result<Self, Error> {
         let target = window.0 as usize;
         let messages = Arc::new(HookMessages::new()?);
         let sender = Arc::clone(&messages);
@@ -131,34 +243,15 @@ impl OutsideHook {
                 DESTINATION.with(|destination| {
                     destination.get_or_init(|| (HWND(target as *mut _), sender));
                 });
-                // SAFETY: The installing thread owns the message queue and hook. The UI retains
-                // the destination HWND until this thread has removed the hook and exited.
-                unsafe {
-                    let mut msg = MSG::default();
-                    let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
-                    let hook = GetModuleHandleW(None).and_then(|module| {
-                        SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), Some(module.into()), 0)
-                    });
-                    match hook {
-                        Ok(hook) => {
-                            if ready.send(Ok(GetCurrentThreadId())).is_ok() {
-                                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-                                    DispatchMessageW(&msg);
-                                }
-                            }
-                            let _ = UnhookWindowsHookEx(hook);
-                        }
-                        Err(error) => {
-                            let _ = ready.send(Err(error));
-                        }
-                    }
+                if let Err(error) = run_hook_thread(&ready) {
+                    let _ = ready.send(Err(error));
                 }
             })?;
-        let id: Result<u32> = rx
+        let id = rx
             .recv()
-            .map_err(|_| crate::Error::Check("mouse hook thread exited during setup"))?;
+            .map_err(|_| Error::Check("outside hook thread exited during setup"))??;
         Ok(Self {
-            id: id?,
+            id,
             messages,
             thread: Some(thread),
         })
@@ -190,10 +283,12 @@ impl Drop for OutsideHook {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native::{Window, init_desktop};
+    use windows::core::w;
 
-    fn posted(messages: &HookMessages, key: u32, point: POINT) -> Option<MSG> {
+    fn posted_input(messages: &HookMessages, input: HookInput) -> Option<MSG> {
         let mut posted = None;
-        messages.forward(key, point, |message, w, l| {
+        messages.forward(input, |message, w, l| {
             posted = Some(MSG {
                 message,
                 wParam: w,
@@ -203,6 +298,46 @@ mod tests {
             true
         });
         posted
+    }
+
+    fn posted(messages: &HookMessages, key: u32, point: POINT) -> Option<MSG> {
+        posted_input(messages, HookInput::from_mouse(key, point)?)
+    }
+
+    #[test]
+    fn own_and_invalid_event_windows_never_sample_the_cursor() -> Result<(), Error> {
+        let _desktop = init_desktop()?;
+        let window = Window::new(w!("Island hook test"), WINDOW_EX_STYLE(0), RECT::default())?;
+        let hwnd = window.0;
+        let check = |hwnd| {
+            assert!(
+                HookInput::from_external_window(hwnd, || panic!("unexpected cursor read"))
+                    .is_none()
+            );
+        };
+        check(HWND::default());
+        check(hwnd);
+        drop(window);
+        check(hwnd);
+        Ok(())
+    }
+
+    #[test]
+    fn external_window_samples_each_down_independently_of_mouse_moves() {
+        // SAFETY: USER32 owns the desktop HWND. The test only queries its process ID.
+        let desktop = unsafe { GetDesktopWindow() };
+        let messages = HookMessages::new().unwrap();
+        let next = HookMessages::new().unwrap();
+        let last_move = POINT { x: 42, y: 17 };
+        let wake = posted(&messages, WM_MOUSEMOVE, last_move).unwrap();
+        for point in [POINT { x: -80_000, y: 9 }, POINT { x: 7, y: -90_000 }] {
+            let input = HookInput::from_external_window(desktop, || Some(point)).unwrap();
+            let down = posted_input(&messages, input).unwrap();
+            assert_eq!(messages.take_down(&down), Some(point));
+            assert_eq!(next.take_down(&down), None);
+        }
+        assert!(HookInput::from_external_window(desktop, || None).is_none());
+        assert_eq!(messages.take_move(&wake), Some(last_move));
     }
 
     #[test]
@@ -234,7 +369,7 @@ mod tests {
     fn failed_move_post_allows_the_next_move_to_retry() {
         let messages = HookMessages::new().unwrap();
         let mut attempts = 0;
-        messages.forward(WM_MOUSEMOVE, POINT::default(), |_, _, _| {
+        messages.forward(HookInput::Move(POINT::default()), |_, _, _| {
             attempts += 1;
             false
         });
@@ -287,7 +422,7 @@ mod tests {
             let publisher = &messages;
             scope.spawn(move || {
                 for x in 1..=10_000 {
-                    publisher.forward(WM_MOUSEMOVE, POINT { x, y: -x }, |_, id, _| {
+                    publisher.forward(HookInput::Move(POINT { x, y: -x }), |_, id, _| {
                         send.send(id.0).is_ok()
                     });
                 }

@@ -642,13 +642,16 @@ fn leave_cancels_pending_hover_clears_active_hover_and_starts_dock_return() {
     h.input(Input::Leave);
     assert_eq!(h.stage.next_deadline(), None);
     h.ticks(180);
-    near(h.blob(&BlobId::Anchor(Anchor::Dock)).contour.blob.hover, 0.);
+    let stroke = |h: &Host| h.blob(&BlobId::Anchor(Anchor::Dock)).stroke_alpha;
+    assert_eq!(stroke(&h), (0.18, 0.08));
     h.input(Input::Move(p));
     h.ticks(180);
-    near(h.blob(&BlobId::Anchor(Anchor::Dock)).contour.blob.hover, 1.);
+    let (top, bottom) = stroke(&h);
+    near(top, 0.24);
+    near(bottom, 0.12);
     h.input(Input::Leave);
     h.ticks(180);
-    near(h.blob(&BlobId::Anchor(Anchor::Dock)).contour.blob.hover, 0.);
+    assert_eq!(stroke(&h), (0.18, 0.08));
     h.input(Input::Configure("test".into(), manual_policy()));
     let mut a = snapshot("manual", 1);
     a.channel = "manual".into();
@@ -698,6 +701,98 @@ fn leave_resumes_banner_stay_and_starts_exact_user_collapse_only_once() {
         Some(Owner::Activity(id("live")))
     );
     advance_by(&mut h, Duration::from_millis(1));
+    assert!(h.stage.arbiter().decision().expanded.is_none());
+}
+
+#[test]
+fn a_shrinking_anchor_preserves_the_click_until_two_dip_of_pointer_motion() {
+    for switch in [false, true] {
+        let mut h = Host::new(false);
+        let mut first = snapshot("first", 2);
+        let tile = View::canvas(128., 18., vec![]).key("tile");
+        first.views.compact_leading = Some(tile.clone());
+        first.views.expanded.center = Some(tile);
+        if switch {
+            first.channel = "manual".into();
+            h.input(Input::Configure("test".into(), manual_policy()));
+        }
+        let mut second = snapshot("second", 1);
+        second.views.compact_leading = Some(View::progress(0.5, None));
+        h.upsert(first);
+        h.upsert(second);
+        h.ticks(180);
+        if switch {
+            wheel(&mut h);
+            h.ticks(180);
+            h.click(h.segment_center("second"));
+            h.ticks(180);
+        }
+        let slot = h.segment("first").rect;
+        let click = Point::new(slot.x + 8., slot.midpoint().y);
+        h.click(click);
+        h.ticks(180);
+        near(h.segment("first").rect.width, 0.);
+        for blob in &h.stage.frame().blobs {
+            assert!(!blob.contour.rect().outset(12.).contains(click.x, click.y));
+        }
+        // If the leave sample was unavailable, the final sample can still confirm the click.
+        h.input(Input::Leave);
+        h.now = h.stage.collapse_deadline().unwrap();
+        h.stage
+            .sample_pointer(Some(Point::new(click.x - 1.99, click.y)), h.now);
+        assert_eq!(h.stage.collapse_deadline(), None);
+        // A stationary reader also keeps the Dock's on-demand Segment past its 3 s return.
+        assert_eq!(h.ticks(450), 0);
+        assert_eq!(
+            h.stage.arbiter().decision().expanded,
+            Some(Owner::Activity(id("first")))
+        );
+        h.input(Input::Move(Point::new(click.x - 2., click.y)));
+        let due = h.now + Duration::from_millis(450);
+        assert_eq!(h.stage.collapse_deadline(), Some(due));
+        h.stage.expire(due - Duration::from_millis(1));
+        assert!(h.stage.arbiter().decision().expanded.is_some());
+        h.stage.expire(due);
+        assert!(h.stage.arbiter().decision().expanded.is_none());
+    }
+}
+
+#[test]
+fn reentering_a_closed_dock_at_the_click_position_restores_segment_hover() {
+    let mut h = Host::new(false);
+    h.upsert(snapshot("first", 2));
+    h.upsert(snapshot("second", 1));
+    h.ticks(180);
+    h.click(h.segment_center("first"));
+    h.ticks(180);
+    let click = h.segment_center("first");
+    h.click(click);
+    h.ticks(180);
+    assert!(h.stage.arbiter().decision().expanded.is_none());
+    near(h.segment("first").surface_alpha, 0.);
+    h.input(Input::Leave);
+    h.input(Input::Move(click));
+    h.ticks(180);
+    near(h.segment("first").surface_alpha, 41. / 255.);
+}
+
+#[test]
+fn returning_to_the_leave_margin_in_the_last_cursor_sample_cancels_collapse() {
+    let mut h = Host::new(true);
+    h.upsert(snapshot("first", 1));
+    h.ticks(180);
+    h.click(h.center(Anchor::Dock));
+    h.ticks(180);
+    let rect = h.blob(&BlobId::Expanded(Anchor::Dock)).contour.rect();
+    let x = rect.midpoint().x;
+    h.input(Input::Move(Point::new(x, rect.bottom() + 13.)));
+    let due = h.stage.collapse_deadline().unwrap();
+    h.stage
+        .sample_pointer(Some(Point::new(x, rect.bottom() + 12.)), due);
+    h.stage.expire(due);
+    assert!(h.stage.arbiter().decision().expanded.is_some());
+    assert_eq!(h.stage.collapse_deadline(), None);
+    h.stage.handle(Input::OutsideDown, due);
     assert!(h.stage.arbiter().decision().expanded.is_none());
 }
 

@@ -805,7 +805,7 @@ fn an_external_migration_starts_at_the_sibling_outside_the_migrating_container()
         source_hash: 42,
         bgra: vec![0; 4].into_boxed_slice(),
     });
-    let image = |side| View::image(pixels.clone(), Some(Size::new(side, side)), 6.);
+    let image = |side| View::image(pixels.clone(), Some(Size::new(side, side)), Some(6.));
     let group = || View::hstack(6., vec![image(20.), View::symbol("Play")]);
     h.input(snapshot(
         "a",

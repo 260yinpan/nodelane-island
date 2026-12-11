@@ -545,15 +545,11 @@ impl View {
         }))
     }
 
-    pub fn image(
-        source: Arc<DecodedImage>,
-        size: Option<Size>,
-        corner: impl Into<Option<f32>>,
-    ) -> Self {
+    pub fn image(source: Arc<DecodedImage>, size: Option<Size>, corner: Option<f32>) -> Self {
         Self::new(ViewKind::Image(Image {
             source,
             size,
-            corner: corner.into(),
+            corner,
         }))
     }
 

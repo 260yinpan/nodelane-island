@@ -443,7 +443,6 @@ impl<M: TextMeasurer> Stage<M> {
             self.last_targets.clear();
             self.collapse_at = None;
             self.hover_at = None;
-            self.entered_expanded = false;
             self.content.retain_hidden_owners(&self.arbiter);
             for b in &mut self.bodies {
                 b.hidden.target = 0.;
@@ -499,7 +498,6 @@ impl<M: TextMeasurer> Stage<M> {
                 .then_some(anchor)
             });
             self.collapse_at = None;
-            self.entered_expanded = false;
         }
         let peek = |targets: &[Target]| {
             targets

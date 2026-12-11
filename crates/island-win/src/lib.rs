@@ -8,8 +8,6 @@ mod region;
 mod render;
 mod spike;
 
-use std::time::Duration;
-
 pub use app::run;
 pub use cluster_spike::cluster_spike;
 pub use mailbox::InputSender;
@@ -47,8 +45,6 @@ pub struct Stats {
     pub fps: f32,
     pub dropped: u64,
     pub displayed: Option<DisplayCounts>,
-    pub ticks: u64,
-    pub active_time: Duration,
 }
 
 pub struct Pixels {

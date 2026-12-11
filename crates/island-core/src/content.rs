@@ -41,14 +41,6 @@ pub struct DrawCommand<'a> {
     pub digit_window: Option<Rect>,
 }
 
-impl DrawCommand<'_> {
-    /// Vertical edge mask at a screen-space ordinate, including during a rolling reversal.
-    pub fn digit_opacity(&self, y: f32) -> f32 {
-        self.digit_window
-            .map_or(1., |r| ((y - r.y).min(r.bottom() - y) / 4.).clamp(0., 1.))
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Effect {
     Activity,

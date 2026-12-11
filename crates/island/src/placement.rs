@@ -20,19 +20,10 @@ struct FileState {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(untagged)]
-enum Entry {
-    Group {
-        members: Vec<Member>,
-        fx: f32,
-        fy: f32,
-    },
-    Single {
-        plugin: String,
-        id: String,
-        fx: f32,
-        fy: f32,
-    },
+struct Entry {
+    members: Vec<Member>,
+    fx: f32,
+    fy: f32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -52,11 +43,7 @@ fn load(path: &Path) -> io::Result<Vec<DetachedGroup>> {
     state
         .placement
         .into_iter()
-        .map(|entry| {
-            let (members, fx, fy) = match entry {
-                Entry::Group { members, fx, fy } => (members, fx, fy),
-                Entry::Single { plugin, id, fx, fy } => (vec![Member { plugin, id }], fx, fy),
-            };
+        .map(|Entry { members, fx, fy }| {
             let members: Vec<_> = members
                 .into_iter()
                 .map(|m| ActivityId::new(&m.plugin, &m.id))
@@ -87,7 +74,7 @@ fn save(path: &Path, groups: &[DetachedGroup]) -> io::Result<()> {
     let state = FileState {
         placement: groups
             .iter()
-            .map(|g| Entry::Group {
+            .map(|g| Entry {
                 members: g
                     .members
                     .iter()
@@ -145,6 +132,11 @@ impl Store {
                 let result = (|| -> Result<(), Error> {
                     let positions = load(&path).unwrap_or_else(|error| {
                         tracing::warn!(%error, path = %path.display(), "loading Placement, starting with an empty table");
+                        if error.kind() == io::ErrorKind::InvalidData
+                            && let Err(error) = save(&path, &[])
+                        {
+                            tracing::error!(%error, path = %path.display(), "replacing invalid Placement");
+                        }
                         Vec::new()
                     });
                     for group in positions {
@@ -201,26 +193,60 @@ mod tests {
             std::env::temp_dir().join(format!("Island-group-placement-{}", std::process::id()));
         fs::create_dir_all(&dir)?;
         let path = dir.join("placement.toml");
-        fs::write(&path, "[[unclosed")?;
-        let (store, ready) = Store::open(path.clone(), |_| panic!("corrupt state restored"))?;
-        ready.recv().map_err(io::Error::other)?;
-        let group = DetachedGroup {
-            members: vec![
-                ActivityId::new("a.b", "引号 \""),
-                ActivityId::new("another", "one"),
-            ],
-            placement: Placement::clamped(0.73, 0.51),
+        let groups = vec![
+            DetachedGroup {
+                members: vec![
+                    ActivityId::new("a.b", "引号 \""),
+                    ActivityId::new("another", "one"),
+                ],
+                placement: Placement::clamped(0.73, 0.51),
+            },
+            DetachedGroup {
+                members: vec![ActivityId::new("a.b", "one")],
+                placement: Placement::clamped(0.25, 0.75),
+            },
+        ];
+        let recover = || -> io::Result<Store> {
+            assert_eq!(load(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
+            let (store, ready) = Store::open(path.clone(), |_| panic!("invalid state restored"))?;
+            ready.recv().map_err(io::Error::other)?;
+            assert!(path.is_file());
+            assert!(load(&path)?.is_empty());
+            Ok(store)
         };
+        let mut duplicate = groups[1].clone();
+        duplicate.members.push(duplicate.members[0].clone());
+        for invalid in [vec![duplicate], vec![groups[1].clone(); 2]] {
+            save(&path, &invalid)?;
+            drop(recover()?);
+        }
+        fs::write(
+            &path,
+            "[[placement]]\nplugin='demo'\nid='old'\nfx=0.25\nfy=0.75\n",
+        )?;
+        drop(recover()?);
+        fs::write(&path, "[[unclosed")?;
+        let store = recover()?;
         store.update(vec![]);
-        store.update(vec![group.clone()]);
+        store.update(groups.clone());
         drop(store);
+
+        // A locked file must retain its groups for the next restart.
+        let locked = File::open(&path)?;
+        locked.lock()?;
+        assert_ne!(load(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        let (store, ready) = Store::open(path.clone(), |_| panic!("locked file restored"))?;
+        ready.recv().map_err(io::Error::other)?;
+        drop(store);
+        drop(locked);
+
         let (tx, rx) = mpsc::channel();
         let (store, ready) = Store::open(path.clone(), move |g| {
             tx.send(g)
                 .map_err(|_| Error::Check("restore receiver closed"))
         })?;
         ready.recv().map_err(io::Error::other)?;
-        assert_eq!(rx.try_recv().unwrap(), group);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), groups);
         store.update(vec![]);
         drop(store);
         assert!(load(&path)?.is_empty());
@@ -231,31 +257,5 @@ mod tests {
         );
         fs::remove_file(path)?;
         fs::remove_dir(dir)
-    }
-
-    #[test]
-    fn legacy_single_entry_upgrades_and_duplicate_members_are_invalid() -> io::Result<()> {
-        let path = std::env::temp_dir().join(format!(
-            "Island-legacy-placement-{}.toml",
-            std::process::id()
-        ));
-        fs::write(
-            &path,
-            "[[placement]]\nplugin='demo'\nid='old'\nfx=0.25\nfy=0.75\n",
-        )?;
-        let groups = load(&path)?;
-        assert_eq!(
-            groups,
-            vec![DetachedGroup {
-                members: vec![ActivityId::new("demo", "old")],
-                placement: Placement::clamped(0.25, 0.75)
-            }]
-        );
-        save(&path, &groups)?;
-        assert!(fs::read_to_string(&path)?.contains("members"));
-        assert_eq!(load(&path)?, groups);
-        save(&path, &[groups[0].clone(), groups[0].clone()])?;
-        assert_eq!(load(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
-        fs::remove_file(path)
     }
 }

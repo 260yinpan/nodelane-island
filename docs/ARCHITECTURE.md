@@ -100,7 +100,8 @@ GPU 设备丢失（`DXGI_ERROR_DEVICE_REMOVED/RESET/HUNG`）时整条管线重�
   - **方案 B：单窗口 `SetWindowRgn`**。按活跃 Blob 包围盒更新窗口区域（spike 需实测 Win11 下 `SetWindowRgn` 是否裁切 DComp 48 DIP 阴影出血区，以及形变期更新频率的 DWM 同步开销）。
 - Phase 0 采用方案 A。独立输入窗静止时按 SDF 像素扫描线设置精确区域。展开中分段调整内接矩形包围盒，轮廓越过指针时同步，弹簧静止后安装最终轮廓。对照数据与复测命令见 [ADR-0006](adr/0006-split-render-and-input-windows.md)。
 - `Hidden` 态：收起弹簧静止后直接 `ShowWindow(SW_HIDE)`，唤醒前 `ShowWindow(SW_SHOWNA)`。
-- “点击外部立即收起”：仅在 Expanded 期间安装 `WH_MOUSE_LL`。专用线程以原子单槽合并移动消息，按键按下逐个投递，收起后立即卸载。
+- Expanded 打开时，专用线程安装 `WH_MOUSE_LL` 并订阅外部窗口的前台激活、捕获开始、菜单及弹出菜单打开、移动或调整大小开始事件。移动消息合并，按键和外部 WinEvent 逐个投递。UI 线程按当帧轮廓判定命中，同时核对该点是否被其他窗口遮挡。收起时一并卸载钩子。
+- 输入窗释放捕获、区域变化或收到 `WM_MOUSELEAVE` 后，核对当前光标并更新 `TME_LEAVE`。用户展开的 Activity 失去输入窗跟踪、又没有收起倒计时时，消息等待每 `50 ms` 复核一次光标，覆盖 UIPI 下低级钩子无回调的外圈。越出容错框后只等待 `450 ms` 收起期限，到期复核一次。重新进入输入窗即恢复事件驱动。复核本身不请求渲染帧。
 - 键盘导航、自绘右键弹窗与高对比度系统色映射统一归入 Phase 4：平时窗口永不激活（`MA_NOACTIVATE`），绝不抢前台焦点。
 - Per-Monitor-V2 DPI；处理 `WM_DPICHANGED`、`WM_DISPLAYCHANGE`、显示器热插拔、`TaskbarCreated`（Explorer 重启）、睡眠唤醒。
 - **事件驱动全屏检测**（零轮询）：通过 `SetWinEventHook`（`EVENT_SYSTEM_FOREGROUND`、`EVENT_OBJECT_LOCATIONCHANGE`）与 AppBar 通知 `ABN_FULLSCREENAPP` 触发检查，事件到达时判定前台窗口是否完全覆盖目标显示器并核对 `SHQueryUserNotificationState`。

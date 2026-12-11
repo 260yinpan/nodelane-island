@@ -49,7 +49,7 @@ impl<M: TextMeasurer> Stage<M> {
         let hovered = self.hover.as_ref().filter(|h| {
             self.hover_at.is_none()
                 && self.drag.is_none()
-                && self.blocked_hover.is_none_or(|(id, _)| id != h.blob)
+                && self.stationary_click.is_none_or(|(id, _)| id != h.blob)
         });
         let pressed = self
             .pressed
@@ -147,11 +147,13 @@ impl<M: TextMeasurer> Stage<M> {
             press.clickable = false;
         }
         let within = self.within_expanded(p);
+        let user_expanded = matches!(self.arbiter.decision().expanded, Some(Owner::Activity(_)));
+        let reading = within || user_expanded && self.stationary_click.is_some();
         let dock_expansion = self.bodies.iter().any(|b| {
             matches!(b.id, BlobId::Expanded(Anchor::Dock)) && b.presence == Presence::Live
         });
         self.arbiter.dock_hover(
-            hit.as_ref().is_some_and(|h| h.blob.dock()) || dock_expansion && within,
+            hit.as_ref().is_some_and(|h| h.blob.dock()) || dock_expansion && reading,
             self.now,
         );
         self.arbiter.banner_hover(
@@ -160,11 +162,10 @@ impl<M: TextMeasurer> Stage<M> {
             }),
             self.now,
         );
-        if matches!(self.arbiter.decision().expanded, Some(Owner::Activity(_))) {
-            if within {
-                self.entered_expanded = true;
+        if user_expanded {
+            if reading {
                 self.collapse_at = None;
-            } else if self.entered_expanded {
+            } else {
                 self.collapse_at
                     .get_or_insert(self.now.saturating_add(COLLAPSE_DELAY));
             }
@@ -192,16 +193,24 @@ impl<M: TextMeasurer> Stage<M> {
         }
         self.arbiter.dock_hover(false, self.now);
         self.arbiter.banner_hover(false, self.now);
-        if self.entered_expanded
-            && matches!(self.arbiter.decision().expanded, Some(Owner::Activity(_)))
-        {
+        if matches!(self.arbiter.decision().expanded, Some(Owner::Activity(_))) {
             self.collapse_at
                 .get_or_insert(self.now.saturating_add(COLLAPSE_DELAY));
+        } else {
+            self.stationary_click = None;
         }
         self.feedback();
     }
 
+    pub(super) fn at_stationary_click(&self, p: Point) -> bool {
+        self.stationary_click
+            .is_some_and(|(_, origin)| origin.distance(p) < 2.)
+    }
+
     pub(super) fn pointer_move(&mut self, p: Point) {
+        if !self.at_stationary_click(p) {
+            self.stationary_click = None;
+        }
         self.cursor = Some(p);
         if let Some(d) = &self.drag {
             let id = d.id;
@@ -429,7 +438,8 @@ impl<M: TextMeasurer> Stage<M> {
             && click
             && press.clickable
             && press.gesture != Gesture::Right
-            && let Some(hit) = self.cursor.and_then(|p| self.hit_test(p))
+            && let Some(p) = self.cursor
+            && let Some(hit) = self.hit_test(p)
             && hit == press.hit
         {
             if let (Some(owner), Some((node, path))) = (&hit.owner, hit.button) {
@@ -446,16 +456,21 @@ impl<M: TextMeasurer> Stage<M> {
                     Some(Owner::Activity(id)) => {
                         let before = self.arbiter.decision().expanded.clone();
                         self.arbiter.click_activity(&id, self.now);
-                        if self.arbiter.decision().expanded != before
-                            && let Some(body) = self.body_mut(&hit.blob)
-                            && body.segments.len() > 1
-                        {
-                            for s in &mut body.segments {
-                                s.feedback.snap(0.);
+                        if self.arbiter.decision().expanded != before {
+                            let opened = matches!(
+                                self.arbiter.decision().expanded,
+                                Some(Owner::Activity(_))
+                            );
+                            let multi = self.body_mut(&hit.blob).filter(|b| b.segments.len() > 1);
+                            let keep_click = opened || multi.is_some();
+                            if let Some(body) = multi {
+                                for s in &mut body.segments {
+                                    s.feedback.snap(0.);
+                                }
+                                body.content_revision = body.content_revision.wrapping_add(1);
+                                body.dirty = true;
                             }
-                            body.content_revision = body.content_revision.wrapping_add(1);
-                            body.dirty = true;
-                            self.blocked_hover = self.cursor.map(|p| (hit.blob, p));
+                            self.stationary_click = keep_click.then_some((hit.blob, p));
                         }
                     }
                     Some(Owner::Alert(id)) => {
