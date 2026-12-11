@@ -132,20 +132,30 @@ fn plugin_loads_the_shipped_libraries_in_place_without_writing_loader_files()
         assert(require("island.utf8").len("灵动岛") == 3)
         assert(type(require("island.http").get) == "function")
         assert(type(require("island.process").run) == "function")
+        assert(type(require("island.media").current) == "function")
+        assert(type(require("island.power").status) == "function")
+        assert(type(require("island.devices").list) == "function")
         island.activity {id="ready"}
     "#,
     );
     let spec = discover(&f.0)?.plugins.remove(0);
     let mut host = PluginHost::new(&lib)?;
-    // SAFETY: The entry calls the three workspace DLLs. The invalid image cannot execute.
+    // SAFETY: The entry calls the six workspace DLLs. The invalid image cannot execute.
     unsafe { host.load(spec, Some(&shadow)) }?;
     ready(&host, "ready");
-    for name in ["utf8.dll", "http.dll", "process.dll"] {
+    for name in [
+        "utf8.dll",
+        "http.dll",
+        "process.dll",
+        "media.dll",
+        "power.dll",
+        "devices.dll",
+    ] {
         let path = shipped.join(name).canonicalize()?;
         assert_eq!(module_filename(&path).canonicalize()?, path);
     }
     assert_eq!(lib.read_dir()?.count(), 2);
-    assert_eq!(shipped.read_dir()?.count(), 3);
+    assert_eq!(shipped.read_dir()?.count(), 6);
     assert_eq!(shadow.read_dir()?.count(), 0);
     assert_eq!(host.unload("shipped"), UnloadResult::Exited);
     fs::remove_dir_all(lib)?;
