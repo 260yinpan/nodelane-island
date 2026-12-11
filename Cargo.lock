@@ -98,12 +98,30 @@ name = "island-core"
 version = "0.1.0"
 
 [[package]]
+name = "island-http"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
+name = "island-process"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "island-script"
 version = "0.1.0"
 dependencies = [
  "island-core",
  "mlua",
 ]
+
+[[package]]
+name = "island-utf8"
+version = "0.1.0"
 
 [[package]]
 name = "island-win"

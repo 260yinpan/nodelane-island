@@ -1,6 +1,6 @@
-# 插件 API（草案 v1）
+# 插件 API（内核 API 1，原生 ABI 2）
 
-> 状态：**设计草案**。Phase 2 落地后，函数签名的唯一真相源是 `sdk/lua/island.d.lua`，本文档只保留概念、约定与示例。术语见 [GLOSSARY.md](../GLOSSARY.md)。
+> Phase 2 公开 SDK 契约已落地。插件可见的 Lua 函数签名以 [sdk/lua/island.d.lua](../sdk/lua/island.d.lua) 为唯一真相源。原生 ABI 见 [sdk/include/island.h](../sdk/include/island.h)，术语见 [GLOSSARY.md](../GLOSSARY.md)。
 
 ## 设计原则
 
@@ -15,9 +15,13 @@
 
 ```
 %APPDATA%\Island\plugins\
-  .luarc.json              宿主生成，指向 .island/island.d.lua → VS Code + Lua 扩展零配置补全
+  .luarc.json              宿主生成，LuaLS 的 workspace.library 指向 .island 目录
   .island\
     island.d.lua           宿主释放并在每次版本更新时覆盖的类型定义
+    island/
+      http.d.lua           require 的类型入口，引用 island.d.lua 中的签名
+      process.d.lua
+      utf8.d.lua
   pomodoro.lua             单文件插件
   cpu-meter\               目录插件
     init.lua
@@ -158,8 +162,8 @@ local ui = island.ui
 | `ui.image(src, { size=, corner= })` | `src`：插件内相对路径、`{ bytes = s }`、`{ hicon = ptr }`（官方库以字节串交付封面，用 `{ bytes = s }` 传入）；均在插件线程即时通过 WIC 解码拷贝（`HICON` 调用后插件可立即释放） |
 | `ui.symbol(name, { size=, color= })` | `Segoe Fluent Icons` 图标：传宿主内置语义名（完整枚举见 `island.d.lua`）或单字符 UTF-8 码位 |
 | `ui.progress(v, { color= })` / `ui.ring(v, { color= })` | 线性 / 环形进度，`v ∈ [0,1]` |
-| `ui.canvas(w, h, function(g) ... end)` | 自定义绘制：`g:line` `g:rect` `g:path` `g:fill`；用于波形、频谱 |
-| `ui.button(child, on_click)` | 可点击区域；宿主按节点 `key`（或树路径）仅保留**最新一棵 View** 的回调表，点击到达插件线程时回调最新 `on_click`（回调内请读 `act.state` 而非捕获旧 `s`） |
+| `ui.canvas(w, h, draw, opts?)` | 插件线程调用 `draw(g)` 记录本地 DIP 绘制指令。使用 `g:line(x1, y1, x2, y2, opts?)` 画线、`g:rect(x, y, w, h, opts?)` 填充圆角矩形、`g:path(points, opts?)` 描边、`g:fill(points, opts?)` 填充。点列为 `{ {x=0, y=0}, ... }`，指令可指定 `color`，描边可指定 `width`，矩形可指定 `corner`，路径可指定 `closed` |
+| `ui.button(child, on_click, opts?)` | 接受通用选项与可选的 `accent`。宿主按节点 `key`（或树路径）保留最新一棵 View 的回调表，点击到达插件线程时回调最新 `on_click`。回调内通过 `act.state` 读取当前状态 |
 
 所有构造器都接受通用选项：`key`（稳定身份，用于过渡匹配与跨 Presentation 迁移）、`padding`、`frame = { w=, h= }`、`opacity`。尺寸单位为 DIP；颜色为 `#RRGGBB` / `#RRGGBBAA`。对黑底对比度不足 4.5:1 的强调色会被宿主自动提亮。
 
@@ -172,13 +176,13 @@ local ui = island.ui
 | `island.activity` / `island.alert` / `island.ui` | 发布与内容，见上文 |
 | `island.after(ms, fn)` / `island.every(ms, fn)` | 定时器，返回可 `:cancel()` 的句柄 |
 | `island.wait(handle, fn)` | 在插件线程消息泵上注册可等待 Win32 内核句柄（如 `RegNotifyChangeKeyValue` 事件），触发时回调 `fn`，返回可 `:cancel()` 句柄 |
-| `island.on(event, fn)` | 订阅：`settings`、`unload`、`presentation`、库或原生模块投递的自定义事件 |
+| `island.on(event, fn)` | 订阅 `settings`、`unload`、`presentation`、库或原生模块投递的自定义事件，返回可 `:cancel()` 的句柄 |
 | `island.log.debug/info/warn/error(...)` | 写入宿主日志（带插件 id）；`print` 等同 `info` |
 | `island.settings` | 合并用户覆盖后的设置表 |
 | `island.native(path)` | 返回该 DLL 在当代表影子目录中的绝对路径供 `ffi.load` 使用（同目录附属 DLL 一并位于影子目录，允许边运行边重编译） |
 | `island.native_api()` / `island.native_handle()` | 传给原生模块的 `IslandApi*` 与插件句柄，见下文 |
 
-业务能力由随宿主分发的**官方库**提供，用 `require` 加载，各自独立版本化，并且只用公开契约实现：
+业务能力由**官方库**提供，用 `require` 加载，各自独立版本化，并且只用公开契约实现。Phase 2 提供前三个标准库，后续阶段补齐媒体、电源和设备等官方原生库。
 
 | 官方库 | 用途 |
 |---|---|
@@ -188,6 +192,15 @@ local ui = island.ui
 | `require "island.media"` | 正在播放：标题、艺术家、封面、进度、播放控制、变更事件 |
 | `require "island.power"` | 电量、充电状态、变更事件 |
 | `require "island.devices"` | 蓝牙/音频设备连接与断开事件 |
+
+### Phase 2 标准库
+
+`cargo build -p island-utf8 -p island-http -p island-process` 在当前 profile 下生成 `island_utf8.dll`、`island_http.dll`、`island_process.dll`。分发时将这三个 Lua C 模块分别安装为宿主目录下的 `lib/island/{utf8,http,process}.dll`，由 `package.cpath` 中的 `lib/?.dll` 加载。
+
+- `island.utf8` 提供 Lua 5.3 的 `charpattern`、`char`、`codes`、`codepoint`、`len` 和 `offset`。位置从第一个字节起按 1 计数，负数从末尾倒数。区间按字符的起始字节选取。`len` 遇到非法编码时返回 `nil, 首个出错字节的位置`。
+- `island.http.request { url=..., method=..., headers=..., body=..., timeout_ms=... }` 同步访问 HTTP 或 HTTPS。默认方法为 `GET`，整次请求（含响应体读取）的默认超时为 10000 ms。`get(url, opts?)` 和 `post(url, body?, opts?)` 接受相同的请求头和超时选项。请求体和响应体均为字节串。收到响应即返回 `{ status, body, headers }`，包括 4xx、5xx。响应头以小写名称索引，同名取最后一个值。网络失败返回 `nil, err`，参数类型错误触发 Lua 错误。
+- `island.process.run(cmd, opts?)` 无窗口启动进程。传入 `{ prog, arg1, ... }` 时每项作为一个原样参数。传入字符串时按 Windows 命令行解析。需要 shell 内置命令时显式运行 `cmd.exe`。可设置 `cwd`、覆盖继承环境的 `env`、字节串 `stdin` 与 `timeout_ms`（默认 10000）。结果为 `{ ok, code, stdout, stderr }`，后两项保留原始字节，`ok` 表示退出码为零。超时终止本次调用的进程树并返回 `nil, "timeout"`，其他启动或 I/O 错误返回 `nil, err`。
+- `island.process.spawn(cmd, opts?)` 接受相同的命令、工作目录、环境和标准输入。创建子进程后即返回 `{ pid = ... }`，启动失败返回 `nil, err`。`http` 和 `process.run` 在插件线程上成对调用 ABI 2 的 `busy_begin` / `busy_end`，覆盖等待期间的成功与失败路径。
 
 ## 调用 C / C++
 
@@ -214,26 +227,15 @@ island.log.info("battery", st.BatteryLifePercent)
 
 ### 2. Lua C 模块
 
-`require "foo"` 自动从当代表影子目录加载 `foo.dll`（导出 `luaopen_foo`）。模块必须基于 Lua 5.1 / LuaJIT 2.1 头文件编译、使用动态 UCRT（`/MD`）并链接宿主 SDK 提供的 **`lua51.lib`**（运行时绑定宿主同一份 `lua51.dll`），严禁静态内嵌另一份 Lua。
+`require "foo"` 自动从当代表影子目录加载 `foo.dll`（导出 `luaopen_foo`）。模块基于 Lua 5.1 / LuaJIT 2.1 头文件编译，使用动态 UCRT（`/MD`），链接 **`sdk/lib/lua51.lib`**。构建 `island-script` 时会同步这份导入库，运行时绑定宿主同一份 `lua51.dll`。
 
 ### 3. 原生线程回调宿主：`island.h`
 
 原生代码**不能**在自己的线程里调用 Lua 或 FFI 回调（会破坏 VM）。需要异步通知时，用宿主提供的线程安全投递：
 
-```c
-// sdk/include/island.h（草案）
-#define ISLAND_ABI_VERSION 2
-typedef uint64_t IslandPlugin;               // 带代次的句柄，插件卸载后失效但不悬垂
-typedef struct IslandApi {
-  uint32_t abi_version;
-  uint32_t size;                              // sizeof(IslandApi)；只追加字段
-  int  (*post)(IslandPlugin, const char* event, const char* payload, size_t len); // 任意线程；0 = 成功
-  void (*log)(IslandPlugin, int level, const char* msg_utf8);
-  // ABI 2：阻塞等待期间暂停该插件线程的 CPU 看门狗（须在插件线程上成对调用，可嵌套）
-  void (*busy_begin)(IslandPlugin);
-  void (*busy_end)(IslandPlugin);
-} IslandApi;
-```
+包含 `island.h`，通过 `native_api()` 取得指向 `IslandApi` 的 lightuserdata，通过 `native_handle()` 取得可由 Lua number 精确表示的带代次 `uint64_t` 句柄。插件卸载后旧句柄失效。访问 ABI 2 字段前须确认 `api->abi_version >= 2 && api->size >= sizeof(IslandApi)`。后续版本只追加字段。
+
+任意线程都可调用 `api->post(plugin, event, payload, len)`。宿主在返回前复制数据，返回 0 表示成功，负数表示失败。`payload == NULL && len == 0` 向 `island.on(event, fn)` 传 `nil`，非空指针传指定长度的字节串（包括长度为 0 的空串）。`api->log` 的 UTF-8 消息按 `ISLAND_LOG_DEBUG/INFO/WARN/ERROR`（0、1、2、3）分级。`busy_begin` 与 `busy_end` 必须在插件线程配对，可嵌套。
 
 ```lua
 ffi.cdef [[ void meter_start(const void* api, uint64_t plugin); void meter_stop(void); ]]
@@ -244,6 +246,8 @@ island.on("unload", function() meter.meter_stop() end)   -- 必须在卸载前�
 ```
 
 ## 完整示例：番茄钟
+
+以下源码同步收录于 [pomodoro.lua](../sdk/examples/pomodoro.lua)。另有直接读取 Win32 电源状态的 [FFI 示例](../sdk/examples/power_ffi.lua)，以及通过后台线程投递事件、卸载时等待线程结束的 [Native Module 示例](../sdk/examples/native_counter/init.lua)。在 x64 Native Tools 命令行按 [counter.c](../sdk/examples/native_counter/counter.c) 首行说明构建 DLL 后，把整个 `native_counter` 目录复制到插件目录即可运行。
 
 ```lua
 --[[
@@ -271,7 +275,8 @@ local total = cfg.minutes * 60
 
 local function mmss(s) return string.format("%02d:%02d", math.floor(s / 60), s % 60) end
 
-local act = island.activity {
+local act
+act = island.activity {
   channel  = "timer",
   priority = 60,
   state = { left = total, paused = false },
