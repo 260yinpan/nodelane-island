@@ -83,8 +83,10 @@ struct Readings {
 impl Readings {
     fn battery(&self) -> Battery {
         match self.battery {
-            // The Lua contract tests bit 7 even for Win32's all-bits-set unknown flag.
-            _ if self.system.BatteryFlag & 128 != 0 => Battery::NotPresent,
+            // Win32 uses an all-bits-set sentinel when the battery flag is unknown.
+            _ if self.system.BatteryFlag != u8::MAX && self.system.BatteryFlag & 128 != 0 => {
+                Battery::NotPresent
+            }
             BatteryStatus::NotPresent => Battery::NotPresent,
             BatteryStatus::Discharging => Battery::Discharging,
             BatteryStatus::Charging => Battery::Charging,
@@ -189,8 +191,9 @@ mod tests {
     fn absent_battery_suppresses_stale_charge_and_estimates_from_both_sources() {
         for (battery, flag) in [
             (BatteryStatus::Charging, 128),
-            (BatteryStatus::Discharging, 255),
+            (BatteryStatus::Discharging, 128 | 1),
             (BatteryStatus::NotPresent, 1),
+            (BatteryStatus::NotPresent, u8::MAX),
         ] {
             let mut raw = discharging();
             raw.battery = battery;
@@ -201,6 +204,17 @@ mod tests {
                 (Battery::NotPresent, None, None)
             );
         }
+    }
+
+    #[test]
+    fn unknown_win32_battery_flag_preserves_winrt_discharge_readings() {
+        let mut raw = discharging();
+        raw.system.BatteryFlag = u8::MAX;
+        let s = raw.normalize();
+        assert_eq!(
+            (s.battery, s.percent, s.remaining_seconds),
+            (Battery::Discharging, Some(75), Some(60))
+        );
     }
 
     #[test]

@@ -75,7 +75,7 @@ const MISSING_API: &str = r##"
     missing(power.watch())
     missing(power.watch(nil))
     missing(power.watch("custom.power"))
-    for _, event in ipairs({"", false, 7, "a\0b"}) do
+    for _, event in ipairs({"", false, 7, "a\0b", "\xff"}) do
         assert(not pcall(power.watch, event), "missing API masked invalid event " .. tostring(event))
     end
 "##;
@@ -123,7 +123,8 @@ fn standalone_status_and_missing_api() -> Result {
         end
 
         -- Compare facts that Win32 alone can establish across the snapshot.
-        if bit.band(before.BatteryFlag, after.BatteryFlag, 128) ~= 0 then
+        if before.BatteryFlag ~= 255 and after.BatteryFlag ~= 255
+            and bit.band(before.BatteryFlag, after.BatteryFlag, 128) ~= 0 then
             assert(not s.has_battery, "Win32 reports no battery")
         end
         if before.ACLineStatus == 1 and after.ACLineStatus == 1 then
@@ -243,6 +244,10 @@ fn require_rejects_each_invalid_host_with_an_abi_2_error() -> Result {
         invalid.set(*case, address(api))?;
     }
     invalid.set("null pointer", LightUserData(std::ptr::null_mut()))?;
+    invalid.set(
+        "misaligned pointer",
+        LightUserData(address(&API).0.wrapping_byte_add(1)),
+    )?;
     lua.globals().set("invalid", invalid)?;
     lua.load(r#"
         local name, good = "island.power", island
@@ -263,6 +268,9 @@ fn require_rejects_each_invalid_host_with_an_abi_2_error() -> Result {
         reject("missing native_handle", {native_api=good.native_api})
         reject("non-function native_api", {native_api=good.native_api(), native_handle=good.native_handle})
         reject("non-function native_handle", {native_api=good.native_api, native_handle=1})
+        local function raises() error("accessor failed") end
+        reject("native_api error", {native_api=raises, native_handle=good.native_handle})
+        reject("native_handle error", {native_api=good.native_api, native_handle=raises})
         for label, api in pairs(invalid) do bad_api(label, api) end
         bad_api("nil API", nil)
         bad_api("FFI pointer", require("ffi").cast("void*", good.native_api()))
@@ -287,7 +295,7 @@ fn watch_validates_event_names_and_anchors_each_subscription_until_cancel() -> R
     lua.load(
         r#"
         local power = require "island.power"
-        for _, event in ipairs({false, true, 42, {}, function() end, "", "\0", "prefix\0suffix"}) do
+        for _, event in ipairs({false, true, 42, {}, function() end, "", "\0", "prefix\0suffix", "\xff"}) do
             assert(not pcall(power.watch, event), "accepted event " .. tostring(event))
         end
         local weak = setmetatable({}, {__mode="v"})
@@ -299,6 +307,9 @@ fn watch_validates_event_names_and_anchors_each_subscription_until_cancel() -> R
         end
         local function cancel_twice(slot)
             local sub = assert(weak[slot], "active subscription was collected")
+            assert(getmetatable(sub) == false)
+            assert(not pcall(sub.cancel))
+            assert(not pcall(sub.cancel, {}))
             sub:cancel()
             sub:cancel()
         end
@@ -308,7 +319,7 @@ fn watch_validates_event_names_and_anchors_each_subscription_until_cancel() -> R
             assert(weak[slot] == nil, "cancelled subscription is still anchored")
         end
         subscribe(1)
-        subscribe(2, "custom.power")
+        subscribe(2, "custom.电源")
         collect()
         check_cancelled(1)
         check_cancelled(2)

@@ -133,7 +133,7 @@ impl Subscription {
 
         let mut sub = Self {
             manager,
-            tokens: Vec::with_capacity(4),
+            tokens: Vec::with_capacity(5),
             _worker: worker,
             _apartment: apartment,
         };
@@ -159,6 +159,10 @@ impl Subscription {
                 api.EnergySaverStatusChanged,
                 api.RemoveEnergySaverStatusChanged,
             ),
+            (
+                api.RemainingDischargeTimeChanged,
+                api.RemoveRemainingDischargeTimeChanged,
+            ),
         ] {
             let mut token = 0;
             // SAFETY: Each add receives an EventHandler<IInspectable> proxy valid in the
@@ -166,7 +170,7 @@ impl Subscription {
             unsafe { add(self.manager.0.as_raw(), proxy.as_raw(), &mut token).ok()? };
             self.tokens.push((remove, token));
         }
-        // A transition between the initial snapshot and the fourth registration also counts.
+        // A transition between the initial snapshot and the final registration also counts.
         proxy.Invoke(None, None)
     }
 }

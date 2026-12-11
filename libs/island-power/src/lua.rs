@@ -187,7 +187,8 @@ impl Lua {
                     if len == 0 {
                         return None;
                     }
-                    CString::new(slice::from_raw_parts(data, len)).ok()
+                    let bytes = slice::from_raw_parts(data, len);
+                    CString::new(std::str::from_utf8(bytes).ok()?).ok()
                 }
                 _ => None,
             }
@@ -256,7 +257,7 @@ const _: () = assert!(align_of::<Option<Active>>() <= 8 && align_of::<Option<Hos
 
 extern "C-unwind" fn watch(lua: Lua) -> c_int {
     let Some(event) = lua.event() else {
-        return lua.error(c"watch expects a nonempty event string without NUL bytes");
+        return lua.error(c"watch expects a nonempty UTF-8 event string without NUL bytes");
     };
     let Some(host) = lua.host() else {
         return lua.failure("missing Island native API");
@@ -384,12 +385,11 @@ mod tests {
             percent: Some(75),
             plugged: false,
             saver: false,
-            remaining_seconds: Some(60),
+            remaining_seconds: None,
         };
         let after = Snapshot {
             battery: Battery::Charging,
             plugged: true,
-            remaining_seconds: None,
             ..before
         };
         let name = c"custom.power";
@@ -401,6 +401,12 @@ mod tests {
         }
         assert_eq!(posts.len(), 2, "one rejection and one successful delivery");
         notify(before);
-        assert_eq!(posts, vec![(name.to_bytes().to_vec(), true, 0); 3]);
+        let estimated = Snapshot {
+            remaining_seconds: Some(60),
+            ..before
+        };
+        notify(estimated);
+        notify(estimated);
+        assert_eq!(posts, vec![(name.to_bytes().to_vec(), true, 0); 4]);
     }
 }
