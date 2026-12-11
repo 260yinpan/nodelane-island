@@ -1,5 +1,5 @@
 //! Event-driven fullscreen observations for the Island's current monitor.
-use crate::{Error, native::Window};
+use crate::{Error, monitor::external_window, native::Window};
 use std::{
     cell::OnceCell,
     ffi::c_void,
@@ -44,25 +44,10 @@ fn covers(window: RECT, monitor: RECT) -> bool {
         && window.bottom >= monitor.bottom
 }
 
-fn shell_class(class: &[u16]) -> bool {
-    [
-        "Progman",
-        "WorkerW",
-        "Shell_TrayWnd",
-        "Shell_SecondaryTrayWnd",
-        "MultitaskingViewFrame",
-    ]
-    .iter()
-    .any(|name| class.iter().copied().eq(name.encode_utf16()))
-}
-
 struct Foreground {
-    pid: u32,
     style: WINDOW_STYLE,
     ex_style: WINDOW_EX_STYLE,
     layered_attributes: Option<(LAYERED_WINDOW_ATTRIBUTES_FLAGS, u8)>,
-    shell: bool,
-    cloaked: bool,
     frame: RECT,
     client: RECT,
 }
@@ -74,15 +59,8 @@ impl Foreground {
         bounds: RECT,
         state: Option<QUERY_USER_NOTIFICATION_STATE>,
     ) -> bool {
-        if self.pid == 0
-            || self.pid == std::process::id()
-            || self.shell
-            || self.cloaked
-            || self.ex_style.contains(WS_EX_LAYERED | WS_EX_TRANSPARENT)
+        if self.ex_style.contains(WS_EX_LAYERED | WS_EX_TRANSPARENT)
             || matches!(self.layered_attributes, Some((flags, 0)) if flags.contains(LWA_ALPHA))
-            || !self.style.contains(WS_VISIBLE)
-            || self.style.contains(WS_MINIMIZE)
-            || self.style.contains(WS_CHILD)
             || target.is_invalid()
             || !covers(self.frame, bounds)
         {
@@ -100,21 +78,14 @@ impl Foreground {
 }
 
 fn observe(hwnd: HWND, bounds: RECT) -> bool {
-    let mut window = WINDOWINFO {
-        cbSize: size_of::<WINDOWINFO>() as u32,
-        ..Default::default()
+    let Some(window) = external_window(hwnd) else {
+        return false;
     };
     // SAFETY: All queries use caller-owned buffers on the PMv2 UI thread.
     // A disappearing foreground HWND can fail any individual query.
     unsafe {
-        let mut pid = 0;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
         let target = MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL);
-        if pid == 0
-            || pid == std::process::id()
-            || target.is_invalid()
-            || GetWindowInfo(hwnd, &mut window).is_err()
-        {
+        if target.is_invalid() {
             return false;
         }
         let mut frame = RECT::default();
@@ -131,22 +102,7 @@ fn observe(hwnd: HWND, bounds: RECT) -> bool {
         if !covers(frame, bounds) {
             return false;
         }
-        let mut class = [0; 256];
-        let len = GetClassNameW(hwnd, &mut class) as usize;
-        let mut cloaked = 0u32;
-        if len == 0
-            || DwmGetWindowAttribute(
-                hwnd,
-                DWMWA_CLOAKED,
-                (&raw mut cloaked).cast(),
-                size_of::<u32>() as u32,
-            )
-            .is_err()
-        {
-            return false;
-        }
         Foreground {
-            pid,
             style: window.dwStyle,
             ex_style: window.dwExStyle,
             layered_attributes: if window.dwExStyle.contains(WS_EX_LAYERED) {
@@ -158,10 +114,6 @@ fn observe(hwnd: HWND, bounds: RECT) -> bool {
             } else {
                 None
             },
-            shell: hwnd == GetDesktopWindow()
-                || hwnd == GetShellWindow()
-                || shell_class(&class[..len]),
-            cloaked: cloaked != 0,
             frame,
             client: window.rcClient,
         }
@@ -348,6 +300,8 @@ pub(super) struct FullscreenMonitor {
     fullscreen: bool,
     id: u32,
     thread: Option<thread::JoinHandle<()>>,
+    #[cfg(test)]
+    pub(super) sampled_bounds: Option<RECT>,
 }
 
 impl FullscreenMonitor {
@@ -377,6 +331,8 @@ impl FullscreenMonitor {
             fullscreen: false,
             id,
             thread: Some(thread),
+            #[cfg(test)]
+            sampled_bounds: None,
         })
     }
 
@@ -393,6 +349,10 @@ impl FullscreenMonitor {
     }
 
     pub fn sample(&mut self, bounds: RECT) -> Option<bool> {
+        #[cfg(test)]
+        {
+            self.sampled_bounds = Some(bounds);
+        }
         // SAFETY: This HWND is queried by USER32/DWM and never dereferenced.
         let hwnd = unsafe { GetForegroundWindow() };
         // Publish before reading visibility and geometry so invalidation during
@@ -441,12 +401,9 @@ mod tests {
 
     fn borderless() -> Foreground {
         Foreground {
-            pid: u32::MAX,
             style: WS_VISIBLE | WS_POPUP,
             ex_style: WINDOW_EX_STYLE::default(),
             layered_attributes: None,
-            shell: false,
-            cloaked: false,
             frame: BOUNDS,
             client: BOUNDS,
         }
@@ -619,51 +576,6 @@ mod tests {
         ] {
             assert!(!window.fullscreen(TARGET, BOUNDS, state));
         }
-    }
-
-    #[test]
-    fn island_shell_hidden_minimized_cloaked_and_child_windows_cannot_hide_the_island() {
-        let window = borderless();
-        for excluded in [
-            Foreground {
-                pid: std::process::id(),
-                ..window
-            },
-            Foreground { pid: 0, ..window },
-            Foreground {
-                shell: true,
-                ..window
-            },
-            Foreground {
-                cloaked: true,
-                ..window
-            },
-            Foreground {
-                style: WS_POPUP,
-                ..window
-            },
-            Foreground {
-                style: WS_VISIBLE | WS_MINIMIZE,
-                ..window
-            },
-            Foreground {
-                style: WS_VISIBLE | WS_CHILD,
-                ..window
-            },
-        ] {
-            assert!(!excluded.fullscreen(TARGET, BOUNDS, Some(QUNS_RUNNING_D3D_FULL_SCREEN)));
-        }
-        for class in [
-            "Progman",
-            "WorkerW",
-            "Shell_TrayWnd",
-            "Shell_SecondaryTrayWnd",
-        ] {
-            assert!(shell_class(&class.encode_utf16().collect::<Vec<_>>()));
-        }
-        assert!(!shell_class(
-            &"CabinetWClass".encode_utf16().collect::<Vec<_>>()
-        ));
     }
 
     #[test]

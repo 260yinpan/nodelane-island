@@ -194,6 +194,31 @@ fn place(hwnd: HWND, center: Option<POINT>) -> Result<(), Error> {
     Ok(())
 }
 
+#[test]
+fn monitor_observation_accepts_a_visible_external_root_and_rejects_hidden_and_own_windows()
+-> Result<(), Error> {
+    let _desktop = init_desktop()?;
+    let window = Window::new(
+        w!("Island monitor test"),
+        WINDOW_EX_STYLE(0),
+        RECT::default(),
+    )?;
+    let source = Source::start(window.0)?;
+    assert!(crate::monitor::external_window(source.window).is_none());
+    // Keep the fixture offscreen and leave the user's foreground window active.
+    let offscreen = POINT {
+        x: -30000,
+        y: -30000,
+    };
+    place(source.window, Some(offscreen))?;
+    assert!(crate::monitor::external_window(source.window).is_some());
+    place(window.0, Some(offscreen))?;
+    assert!(crate::monitor::external_window(window.0).is_none());
+    place(source.window, None)?;
+    assert!(crate::monitor::external_window(source.window).is_none());
+    Ok(())
+}
+
 fn cursor() -> Result<POINT, Error> {
     let mut p = POINT::default();
     // SAFETY: The explicit serial test runs on the readable input desktop.
@@ -264,7 +289,7 @@ fn open_left(app: &mut App, now: &mut Duration) -> Result<Point, Error> {
     app.stage.handle(Input::Up(clicked), *now);
     settle(&mut app.stage, now);
     assert!(app.stage.segments(&dock).next().unwrap().rect.width.abs() < 0.01);
-    app.sync_hook()?;
+    app.sync_hook(*now)?;
     Ok(clicked)
 }
 
@@ -369,7 +394,7 @@ fn check_activity(app: &mut App, near: &Source, now: &mut Duration) -> Result<()
             );
             app.stage.handle(Input::OutsideDown, *now);
             assert_eq!(ended(app), [(id, AlertEndReason::User)]);
-            app.sync_hook()?;
+            app.sync_hook(*now)?;
         }
         eprintln!("Activity event={event} protected=3 outside=closed");
     }
@@ -491,7 +516,7 @@ fn check_alerts(
                 .arbiter()
                 .next_deadline()
                 .expect("active Alert has a deadline");
-            app.sync_hook()?;
+            app.sync_hook(*now)?;
             let work = app.display.viewport().work;
             let at = align(app, near, Point::new(work.midpoint().x, work.bottom() - 8.))?;
             assert!(app.stage.hit_test(app.display.point(at)).is_none());
@@ -534,7 +559,7 @@ fn check_prominent_filters(
         .arbiter()
         .next_deadline()
         .expect("prominent has a deadline");
-    app.sync_hook()?;
+    app.sync_hook(*now)?;
     let work = app.display.viewport().work;
     let outside = Point::new(work.midpoint().x, work.bottom() - 8.);
     let at = align(app, near, outside)?;

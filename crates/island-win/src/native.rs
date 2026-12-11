@@ -1,6 +1,6 @@
 use island_core::{
     geometry::{Point, Viewport},
-    view::Rect,
+    view::{Color, HighContrastPalette, Rect},
 };
 use std::{marker::PhantomData, mem::size_of};
 use windows::{
@@ -11,7 +11,11 @@ use windows::{
             Com::*, LibraryLoader::GetModuleHandleW, Power::*, RemoteDesktop::*,
             SystemServices::GUID_SESSION_DISPLAY_STATUS,
         },
-        UI::{HiDpi::*, WindowsAndMessaging::*},
+        UI::{
+            Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
+            HiDpi::*,
+            WindowsAndMessaging::*,
+        },
     },
     core::{Error, PCWSTR, Result, w},
 };
@@ -91,21 +95,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 }
                 LRESULT(0)
             }
-            WM_DPICHANGED => {
-                let monitor = if l.0 == 0 {
-                    MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
-                } else {
-                    MonitorFromRect(l.0 as *const RECT, MONITOR_DEFAULTTONEAREST)
-                };
-                let _ = PostMessageW(
-                    Some(hwnd),
-                    ENVIRONMENT,
-                    WPARAM(msg as usize),
-                    LPARAM(monitor.0 as isize),
-                );
-                LRESULT(0)
-            }
-            WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_POWERBROADCAST | WM_WTSSESSION_CHANGE => {
+            WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_SYSCOLORCHANGE
+            | WM_POWERBROADCAST | WM_WTSSESSION_CHANGE => {
+                // DPI suggestions and broadcast payloads expire here. The UI queries its target.
                 let _ = PostMessageW(Some(hwnd), ENVIRONMENT, WPARAM(msg as usize), LPARAM(0));
                 LRESULT(0)
             }
@@ -248,8 +240,7 @@ pub(crate) struct Display {
 
 impl Display {
     pub fn primary() -> Result<Self> {
-        // SAFETY: The origin is on the primary monitor in physical desktop coordinates.
-        Self::on(unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) })
+        Self::on(primary_monitor())
     }
 
     pub fn on(monitor: HMONITOR) -> Result<Self> {
@@ -320,6 +311,56 @@ impl Display {
         }
     }
 }
+
+pub(crate) fn primary_monitor() -> HMONITOR {
+    // SAFETY: The screen origin is on the primary monitor on this PMv2 thread.
+    unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) }
+}
+
+pub(crate) fn monitor_attached(monitor: HMONITOR) -> bool {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: USER32 checks the handle and writes only to the sized stack buffer.
+    unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool()
+}
+
+pub(crate) fn high_contrast() -> Result<Option<HighContrastPalette>> {
+    let mut settings = HIGHCONTRASTW {
+        cbSize: size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: Both sizes describe this writable HIGHCONTRASTW. Only its flags are read.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            settings.cbSize,
+            Some((&raw mut settings).cast()),
+            Default::default(),
+        )?;
+    }
+    Ok(settings.dwFlags.contains(HCF_HIGHCONTRASTON).then(|| {
+        // SAFETY: system_palette requests only the six documented system color indices.
+        system_palette(|index| unsafe { GetSysColor(index) })
+    }))
+}
+
+pub(super) fn system_palette(read: impl Fn(SYS_COLOR_INDEX) -> u32) -> HighContrastPalette {
+    let color = |index| {
+        let [r, g, b, _] = read(index).to_le_bytes();
+        Color { r, g, b, a: 255 }
+    };
+    HighContrastPalette {
+        window: color(COLOR_WINDOW),
+        window_text: color(COLOR_WINDOWTEXT),
+        gray_text: color(COLOR_GRAYTEXT),
+        highlight: color(COLOR_HIGHLIGHT),
+        highlight_text: color(COLOR_HIGHLIGHTTEXT),
+        button_text: color(COLOR_BTNTEXT),
+    }
+}
+
 pub(crate) fn reduced_motion() -> Result<bool> {
     let mut animations = windows::core::BOOL::default();
     // SAFETY: SPI_GETCLIENTAREAANIMATION writes a BOOL to the provided pointer.

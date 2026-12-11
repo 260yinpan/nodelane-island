@@ -3,21 +3,36 @@ use crate::DesktopProbe;
 use island_core::view::Rect;
 use std::{panic::resume_unwind, sync::mpsc, thread};
 use windows::{
-    Win32::System::{StationsAndDesktops::*, Threading::GetCurrentThreadId},
+    Win32::{
+        System::{StationsAndDesktops::*, Threading::GetCurrentThreadId},
+        UI::Accessibility::NotifyWinEvent,
+    },
     core::{HSTRING, Owned, PCWSTR},
 };
 
 const COLLAPSE_DELAY: Duration = Duration::from_millis(450);
 const SCRIPTED_MOUSE: usize = 1 << 24;
+const OBSERVE: u32 = WM_APP + 61;
+
+thread_local! {
+    static OBSERVATION_READY: Cell<bool> = const { Cell::new(false) };
+    static REMOVED_MESSAGES: Cell<u64> = const { Cell::new(0) };
+}
 
 // A private desktop has real HWNDs and regions but no hardware cursor. Deliver only the
-// specified window messages and suppress low-level input even if the hook thread inherited
-// the process desktop. USER32 can also post leaves for its own, unrelated cursor position.
+// specified window messages. USER32 can post leaves for its own, unrelated cursor position.
 unsafe extern "system" fn private_mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && w.0 == PM_REMOVE.0 as usize {
         // SAFETY: WH_GETMESSAGE supplies a writable MSG until this callback returns.
         let msg = unsafe { &mut *(l.0 as *mut MSG) };
+        REMOVED_MESSAGES.set(REMOVED_MESSAGES.get() + 1);
         match msg.message {
+            OBSERVE if msg.hwnd.is_invalid() => OBSERVATION_READY.set(true),
+            WM_INPUT => {
+                // SAFETY: Forward USER32's raw packet for cleanup before filtering it out.
+                unsafe { DefWindowProcW(msg.hwnd, WM_INPUT, msg.wParam, msg.lParam) };
+                msg.message = WM_NULL;
+            }
             WM_MOUSEMOVE | WM_MOUSELEAVE if msg.wParam.0 == SCRIPTED_MOUSE => {
                 msg.wParam = WPARAM(0)
             }
@@ -43,7 +58,9 @@ struct Probe {
 
 impl DesktopProbe for Probe {
     fn observe(&mut self, sample: Sample<'_>) -> Result<bool, Error> {
-        if self.pending.is_none() {
+        // Begin each observation only after its wake was removed. An already
+        // running frame can otherwise consume the request before its message.
+        if self.pending.is_none() && OBSERVATION_READY.replace(false) {
             self.pending = self.requests.try_recv().ok();
         }
         if self
@@ -86,7 +103,7 @@ impl Desktop {
             }))
             .unwrap();
         // SAFETY: The UI's queue exists until the production loop exits.
-        unsafe { PostThreadMessageW(self.ui, WM_NULL, WPARAM(0), LPARAM(0)) }.unwrap();
+        unsafe { PostThreadMessageW(self.ui, OBSERVE, WPARAM(0), LPARAM(0)) }.unwrap();
         answer
             .recv_timeout(Duration::from_secs(10))
             .expect("production loop did not reach the requested state")
@@ -243,30 +260,130 @@ fn is_open(s: &Sample<'_>) -> bool {
         == Some(Owner::Activity(ActivityId::new("region", "first")))
 }
 
-fn idle_second(desktop: &Desktop, expanded: bool) {
-    let snapshot = |s: &Sample<'_>| (s.now, s.stats.frame, s.presents(), WAITS.get());
-    let (start, frames, presents, before) =
-        desktop.until(move |s| (is_open(s) == expanded && settled(s)).then(|| snapshot(s)));
+fn idle_second(desktop: &Desktop, expanded: bool) -> (u64, u64) {
+    let snapshot = |s: &Sample<'_>| {
+        (
+            s.now,
+            s.stats.frame,
+            s.presents(),
+            WAITS.get(),
+            REMOVED_MESSAGES.get(),
+        )
+    };
+    // Inputs can be drained during animation while their auto-reset event is still signaled.
+    // Consume a known no-op input's wake before starting the idle measurement.
+    let input = desktop.input.clone();
+    let mailbox = desktop.until(move |s| {
+        (is_open(s) == expanded && settled(s)).then(|| {
+            let before = WAITS.get().mailbox_wakes;
+            input
+                .send(Input::HighContrast(s.stage.frame().high_contrast))
+                .unwrap();
+            before
+        })
+    });
+    let (start, frames, presents, before, messages) = desktop
+        .until(move |s| (WAITS.get().mailbox_wakes > mailbox && settled(s)).then(|| snapshot(s)));
     thread::sleep(Duration::from_secs(1));
-    let (end, frames_after, presents_after, after) = desktop.read(move |s| {
+    let (end, frames_after, presents_after, after, messages_after) = desktop.read(move |s| {
         assert_eq!(is_open(s), expanded);
         snapshot(s)
     });
     assert!(end - start >= Duration::from_secs(1));
+    let infinite = after.infinite - before.infinite;
     assert!(
-        after.infinite > before.infinite,
+        infinite > 0,
         "no production wait completed: {before:?} -> {after:?}"
     );
+    assert_eq!(
+        after.queue_wakes - before.queue_wakes,
+        infinite,
+        "unexpected mailbox wake"
+    );
+    // USER32 can also signal its queue for system work with no MSG to remove.
+    // The only actual message in the interval must be the controller's final OBSERVE.
+    assert_eq!(messages_after - messages, 1, "unexpected idle UI message");
     assert_eq!(
         (after.finite, after.timeouts),
         (before.finite, before.timeouts)
     );
     assert_eq!((frames_after, presents_after), (frames, presents));
     eprintln!(
-        "expanded={expanded} idle_ms={} frames={frames}->{frames_after} presents={presents}->{presents_after} infinite_waits={} finite_waits=0 timeouts=0",
+        "expanded={expanded} idle_ms={} frames={frames}->{frames_after} presents={presents}->{presents_after} controller_wakes=1 empty_user32_wakes={} finite_waits=0 timeouts=0",
         (end - start).as_millis(),
-        after.infinite - before.infinite
+        infinite - 1
     );
+    (frames, presents)
+}
+
+fn check_background_window_locations(desktop: &Desktop) {
+    let (window, before) = desktop.read(|s| (s.input.0 as usize, WAITS.get()));
+    let ui = desktop.ui;
+    thread::spawn(move || {
+        // SAFETY: This fresh producer joins the private desktop while its UI and HWND are live.
+        unsafe { SetThreadDesktop(GetThreadDesktop(ui).unwrap()).unwrap() };
+        for _ in 0..8 {
+            // SAFETY: Send ordinary window movement in this process on the private desktop.
+            unsafe {
+                NotifyWinEvent(
+                    EVENT_OBJECT_LOCATIONCHANGE,
+                    HWND(window as *mut _),
+                    OBJID_WINDOW.0,
+                    CHILDID_SELF as i32,
+                );
+            }
+            // Space the notifications so a UI-owned OUTOFCONTEXT hook would wake the idle pump.
+            thread::sleep(Duration::from_millis(8));
+        }
+    })
+    .join()
+    .unwrap();
+    let after = desktop.read(|_| WAITS.get());
+    assert_eq!(after.finite, before.finite);
+    assert_eq!(
+        after.infinite,
+        before.infinite + 1,
+        "background window movement woke the UI"
+    );
+    assert_eq!(after.queue_wakes, before.queue_wakes + 1);
+}
+
+#[test]
+fn cursor_monitor_winevent_in_the_reading_margin_cancels_reentry_and_has_zero_idle_wakes()
+-> Result<(), Error> {
+    let _device = super::monitor::raw_mouse();
+    on_desktop(
+        vec![
+            Input::MonitorPolicy(MonitorPolicy::Cursor),
+            activity("first", 1),
+        ],
+        |desktop| {
+            click_first(desktop);
+            let (margin, outside) = desktop.until(|s| {
+                (is_open(s) && settled(s)).then(|| {
+                    let r = contour(s, BlobId::Expanded(Anchor::Dock));
+                    let margin = Point::new(r.midpoint().x, r.bottom() + 6.);
+                    assert!(!in_region(s, margin));
+                    mouse_message(s, WM_MOUSELEAVE, margin);
+                    (margin, Point::new(margin.x, r.bottom() + 13.))
+                })
+            });
+            let first = cross_margin(desktop, outside, Some(margin), CursorMove::WinEvent);
+            // Reentry must cancel the deadline before expiry, without entering the HWND.
+            desktop.until(move |s| {
+                assert!(is_open(s));
+                assert!(
+                    s.now < first.deadline,
+                    "reentry was only sampled at the timeout"
+                );
+                s.stage.collapse_deadline().is_none().then_some(())
+            });
+            idle_second(desktop, true);
+            check_background_window_locations(desktop);
+            let next = cross_margin(desktop, outside, None, CursorMove::WinEvent);
+            await_collapse(desktop, next);
+        },
+    )
 }
 
 #[test]
@@ -290,22 +407,7 @@ fn fullscreen_settles_hides_both_windows_and_has_no_idle_frame_or_wake() -> Resu
                 assert_eq!(visible(s), (false, false));
             })
         });
-        let snapshot = |s: &Sample<'_>| (s.now, s.stats.frame, s.presents(), WAITS.get());
-        let (start, frames, presents, before) = desktop.read(snapshot);
-        thread::sleep(Duration::from_secs(1));
-        let (end, frames_after, presents_after, after) = desktop.read(snapshot);
-        assert!(end - start >= Duration::from_secs(1));
-        assert_eq!((frames_after, presents_after), (frames, presents));
-        // The controller posts one WM_NULL to take the second snapshot.
-        assert_eq!(after.infinite, before.infinite + 1);
-        assert_eq!(
-            (after.finite, after.timeouts),
-            (before.finite, before.timeouts)
-        );
-        eprintln!(
-            "Hidden idle_ms={} frames={frames}->{frames_after} presents={presents}->{presents_after} unsolicited_wakes=0",
-            (end - start).as_millis()
-        );
+        let (frames, presents) = idle_second(desktop, false);
         desktop.input.send(Input::Fullscreen(false)).unwrap();
         desktop.until(move |s| {
             (!s.stage.concealed() && settled(s)).then(|| {
@@ -324,31 +426,58 @@ struct Countdown {
     missed_periods: u64,
 }
 
-// Change only the sampled screen point, with no hook or window mouse message. A real timeout
-// must notice it and arm the 450 ms deadline while the production probe has no deadline.
-fn cross_margin(desktop: &Desktop, outside: Point, return_to: Option<Point>) -> Countdown {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CursorMove {
+    Silent,
+    WinEvent,
+}
+
+impl CursorMove {
+    fn send(self, s: &Sample<'_>, point: Point) {
+        set_cursor(s, point);
+        if self == Self::WinEvent {
+            // SAFETY: Notify the real hook for the private desktop's system cursor.
+            // Only the fixture's sampled point changes; no hardware input is injected.
+            unsafe {
+                NotifyWinEvent(
+                    EVENT_OBJECT_LOCATIONCHANGE,
+                    s.input,
+                    OBJID_CURSOR.0,
+                    CHILDID_SELF as i32,
+                )
+            };
+        }
+    }
+}
+
+fn cross_margin(
+    desktop: &Desktop,
+    outside: Point,
+    return_to: Option<Point>,
+    movement: CursorMove,
+) -> Countdown {
     let mut moved = None;
     desktop.until(move |s| {
         assert!(is_open(s));
         let Some((at, timeouts)) = moved else {
             assert!(s.stage.collapse_deadline().is_none());
-            set_cursor(s, outside);
+            movement.send(s, outside);
             moved = Some((s.now, WAITS.get().timeouts));
             return None;
         };
         let deadline = s.stage.collapse_deadline()?;
-        assert!(
+        assert_eq!(
             WAITS.get().timeouts > timeouts,
-            "no production timeout observed the silent move"
+            movement == CursorMove::Silent
         );
         assert!(deadline >= at + COLLAPSE_DELAY && deadline <= s.now + COLLAPSE_DELAY);
         assert!(s.stage.is_settled(), "measure from the settled Expanded");
         if let Some(p) = return_to {
             assert!(s.now < deadline && !in_region(s, p));
-            set_cursor(s, p);
+            movement.send(s, p);
         }
         eprintln!(
-            "silent_exit_ms={} collapse_remaining_ms={}",
+            "{movement:?}_exit_ms={} collapse_remaining_ms={}",
             (s.now - at).as_millis(),
             deadline.saturating_sub(s.now).as_millis()
         );
@@ -438,12 +567,12 @@ fn silent_exit_from_the_input_region_rechecks_the_margin_and_cancels_on_return()
             );
             Some(())
         });
-        let old = cross_margin(desktop, outside, Some(return_to));
+        let old = cross_margin(desktop, outside, Some(return_to), CursorMove::Silent);
         desktop.until(move |s| {
             assert!(is_open(s), "return to the margin failed to cancel collapse");
             (s.now >= old.deadline && s.stage.collapse_deadline().is_none()).then_some(())
         });
-        let next = cross_margin(desktop, outside, None);
+        let next = cross_margin(desktop, outside, None, CursorMove::Silent);
         await_collapse(desktop, next);
         idle_second(desktop, false);
     })
@@ -452,6 +581,17 @@ fn silent_exit_from_the_input_region_rechecks_the_margin_and_cancels_on_return()
 #[test]
 fn fully_migrated_left_segment_keeps_a_stationary_click_then_collapses_on_a_silent_move()
 -> Result<(), Error> {
+    stationary_click(MonitorPolicy::Primary, CursorMove::Silent)
+}
+
+#[test]
+fn cursor_monitor_winevent_observes_exit_from_a_migrated_segments_original_click()
+-> Result<(), Error> {
+    let _device = super::monitor::raw_mouse();
+    stationary_click(MonitorPolicy::Cursor, CursorMove::WinEvent)
+}
+
+fn stationary_click(policy: MonitorPolicy, movement: CursorMove) -> Result<(), Error> {
     let mut first = activity("first", 2);
     let Input::Command(HostCommand::Upsert(a)) = &mut first else {
         unreachable!()
@@ -461,40 +601,43 @@ fn fully_migrated_left_segment_keeps_a_stationary_click_then_collapses_on_a_sile
         .key("element");
     a.views.compact_leading = Some(element.clone());
     a.views.expanded.center = Some(element);
-    on_desktop(vec![first, activity("second", 1)], |desktop| {
-        let click = click_first(desktop);
-        let start = desktop.until(move |s| {
-            if !is_open(s) || !settled(s) {
-                return None;
-            }
-            let dock = BlobId::Anchor(Anchor::Dock);
-            let mut segments = s.stage.segments(&dock);
-            assert!(segments.next().unwrap().rect.width.abs() < 0.01);
-            assert!(segments.next().unwrap().rect.width > 0.);
-            assert!(
-                !in_region(s, click),
-                "the input region must shrink past the original click"
-            );
-            assert!(click.x < contour(s, dock).x - 12.);
-            assert!(click.y < contour(s, BlobId::Expanded(Anchor::Dock)).y - 12.);
-            Some((s.now, s.stats.frame, s.presents()))
-        });
-        thread::sleep(Duration::from_secs(1));
-        desktop.read(move |s| {
-            assert!(is_open(s) && s.stage.collapse_deadline().is_none());
-            assert!(s.now - start.0 >= Duration::from_secs(1));
-            assert_eq!((s.stats.frame, s.presents()), (start.1, start.2));
-            eprintln!(
-                "left_segment stationary_ms={} outside_hrgn=true frames={}->{} presents={}->{}",
-                (s.now - start.0).as_millis(),
-                start.1,
-                s.stats.frame,
-                start.2,
-                s.presents()
-            );
-        });
-        let outside = Point::new(click.x - 24., click.y);
-        let deadline = cross_margin(desktop, outside, None);
-        await_collapse(desktop, deadline);
-    })
+    on_desktop(
+        vec![Input::MonitorPolicy(policy), first, activity("second", 1)],
+        |desktop| {
+            let click = click_first(desktop);
+            let start = desktop.until(move |s| {
+                if !is_open(s) || !settled(s) {
+                    return None;
+                }
+                let dock = BlobId::Anchor(Anchor::Dock);
+                let mut segments = s.stage.segments(&dock);
+                assert!(segments.next().unwrap().rect.width.abs() < 0.01);
+                assert!(segments.next().unwrap().rect.width > 0.);
+                assert!(
+                    !in_region(s, click),
+                    "the input region must shrink past the original click"
+                );
+                assert!(click.x < contour(s, dock).x - 12.);
+                assert!(click.y < contour(s, BlobId::Expanded(Anchor::Dock)).y - 12.);
+                Some((s.now, s.stats.frame, s.presents()))
+            });
+            thread::sleep(Duration::from_secs(1));
+            desktop.read(move |s| {
+                assert!(is_open(s) && s.stage.collapse_deadline().is_none());
+                assert!(s.now - start.0 >= Duration::from_secs(1));
+                assert_eq!((s.stats.frame, s.presents()), (start.1, start.2));
+                eprintln!(
+                    "left_segment stationary_ms={} outside_hrgn=true frames={}->{} presents={}->{}",
+                    (s.now - start.0).as_millis(),
+                    start.1,
+                    s.stats.frame,
+                    start.2,
+                    s.presents()
+                );
+            });
+            let outside = Point::new(click.x - 24., click.y);
+            let deadline = cross_margin(desktop, outside, None, movement);
+            await_collapse(desktop, deadline);
+        },
+    )
 }

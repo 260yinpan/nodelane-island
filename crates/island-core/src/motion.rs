@@ -88,6 +88,9 @@ impl BoxMotion {
             Size::new(self.width.target, self.height.target),
         )
     }
+    pub fn snap_to_target(&mut self) {
+        *self = Self::new(self.target_rect(), self.radius.target);
+    }
     pub fn hold_horizontal(&mut self, hold: bool) {
         if hold {
             self.held_x.get_or_insert((self.x.value, self.width.value));

@@ -6,7 +6,7 @@ use crate::{
     geometry::Point,
     layout::{Layout, NodeId, Paint, Primitive, Slot, ViewPath},
     motion::{AxisTransform, BoxMotion, scaled, translated},
-    scene::{Anchor, BlobId, Body, Presence},
+    scene::{Anchor, BlobId, Body, Presence, set_feedback},
     spring::{Limits, Spring},
     view::{Color, ContentTransition, Rect, Size},
 };
@@ -35,6 +35,8 @@ pub struct DrawCommand<'a> {
     pub progress: Option<f32>,
     /// Animated Button background, 0 = subtle, 1 = hover, 2 = pressed.
     pub button_feedback: f32,
+    /// High Contrast paints Highlight under this Button or its foreground ink.
+    pub highlighted: bool,
     pub interactive: bool,
     /// This element is being handed between its anchor and attached expansion.
     pub migrating: bool,
@@ -283,6 +285,19 @@ pub(crate) struct Content {
 }
 
 impl Content {
+    pub fn move_to_monitor(&mut self, bodies: &[Body]) {
+        for track in &mut self.tracks {
+            track.geom.snap_to_target();
+            // Frozen source and destination centers belong to the previous monitor.
+            track.fixed_center = None;
+            if let Some(next) = &mut track.handoff
+                && let Some(body) = bodies.iter().find(|b| b.id == next.blob)
+            {
+                next.center = body.geom.center();
+            }
+        }
+    }
+
     pub fn discard_expansion(&mut self) {
         self.tracks.retain(|t| {
             !matches!(t.blob, BlobId::Expanded(_))
@@ -597,10 +612,10 @@ impl Content {
             .filter(|(_, t)| t.migrating && t.live)
             .filter_map(|(i, t)| {
                 let body = bodies.iter().find(|b| b.id == t.blob)?;
-                Some((i, body, self.draw_geometry(t, body, false)))
+                Some((i, body, self.sample(t, body, false)))
             })
             .collect();
-        for (i, body, (rect, scale)) in samples {
+        for (i, body, (rect, scale, _)) in samples {
             let t = &mut self.tracks[i];
             t.handoff = Some(Box::new(Handoff {
                 blob: t.blob,
@@ -687,6 +702,7 @@ impl Content {
         hover: Option<(&BlobId, &Owner, &NodeId)>,
         press: Option<(&BlobId, &Owner, &NodeId)>,
         reduced: bool,
+        mut surface_changed: impl FnMut(BlobId),
     ) {
         for t in self
             .tracks
@@ -694,13 +710,16 @@ impl Content {
             .filter(|t| matches!(t.item.paint, Paint::Button(_)))
         {
             let id = Some((&t.blob, &t.owner, &t.item.id));
-            t.feedback.target = if t.live && id == press {
+            let level = if t.live && id == press {
                 2.
             } else if t.live && id == hover {
                 1.
             } else {
                 0.
             };
+            if set_feedback(&mut t.feedback, level) {
+                surface_changed(t.blob);
+            }
             t.button_scale.target = if t.feedback.target == 2. && !reduced {
                 0.94
             } else {
@@ -820,8 +839,8 @@ impl Content {
             .retain(|t| t.live || t.alpha.value != 0. || !t.alpha.is_settled());
     }
 
-    /// Screen-space ink bounds and uniform style scale, before the cluster mask.
-    fn draw_geometry(&self, t: &Track, body: &Body, reduced: bool) -> (Rect, f32) {
+    /// Screen-space ink bounds, uniform style scale and the surface behind the ink.
+    fn sample(&self, t: &Track, body: &Body, reduced: bool) -> (Rect, f32, bool) {
         let center = t.center(body, reduced);
         let (_, sx, sy) = body.transform(reduced);
         let local = t.geom.rect();
@@ -832,6 +851,9 @@ impl Content {
             local.height * sy,
         );
         let mut ancestor = t.item.parent_button.as_ref();
+        // Each Button paints its own surface, including a resting Button inside
+        // a highlighted Segment. Its descendants inherit the nearest Button.
+        let mut button = matches!(t.item.paint, Paint::Button(_)).then_some(t.feedback.target > 0.);
         let mut inherited_scale = 1.;
         while let Some(parent) = ancestor
             && let Some(b) = self
@@ -846,20 +868,21 @@ impl Content {
                 b.button_scale.value,
             );
             inherited_scale *= b.button_scale.value;
+            button.get_or_insert(b.feedback.target > 0.);
             ancestor = b.item.parent_button.as_ref();
         }
-        if let Some(segment) = body
-            .segments
-            .iter()
-            .find(|s| s.owner == t.owner && s.scale.value != 1.)
-        {
+        let segment = body.segments.iter().find(|s| s.owner == t.owner);
+        if let Some(segment) = segment.filter(|s| s.scale.value != 1.) {
             let pivot = body.segment(segment, reduced).rect.midpoint();
             rect = scaled(rect, pivot, segment.scale.value);
             inherited_scale *= segment.scale.value;
         }
         let scale = t.scale.value * t.button_scale.value;
         let rect = scaled(rect, rect.midpoint(), scale);
-        (rect, scale * sy * inherited_scale)
+        let highlighted = button.unwrap_or_else(|| {
+            body.capsule_highlighted || segment.is_some_and(|s| s.feedback.target > 0.)
+        });
+        (rect, scale * sy * inherited_scale, highlighted)
     }
 
     pub fn draw<'a>(
@@ -875,7 +898,7 @@ impl Content {
             if alpha <= 0. {
                 continue;
             }
-            let (rect, scale) = self.draw_geometry(t, body, reduced);
+            let (rect, scale, highlighted) = self.sample(t, body, reduced);
             let font_size = t.handoff.as_ref().and_then(|h| h.source_font_size);
             let type_ratio = match (&t.item.paint, font_size) {
                 (Paint::Text(run), Some(size)) => size / run.text.style.metrics().size,
@@ -901,6 +924,7 @@ impl Content {
                 progress: matches!(t.item.paint, Paint::Progress(_) | Paint::Ring(_))
                     .then(|| t.progress.value.clamp(0., 1.)),
                 button_feedback: t.feedback.value.clamp(0., 2.),
+                highlighted,
                 interactive: t.live
                     && t.handoff.is_none()
                     && body.presence == Presence::Live

@@ -9,7 +9,7 @@ mod grace;
 mod native_fixture;
 
 use island_core::{
-    Stage,
+    MonitorPolicy, Stage,
     activity::{HostCommand, InterruptionLevel, Presentation, Residency},
     geometry::Viewport,
     layout::Monospace,
@@ -376,22 +376,29 @@ fn apply_display_inputs(
     stage: &mut Stage<Monospace>,
     inputs: Vec<Input>,
     now: Duration,
-) -> (Option<ReducedMotionPolicy>, Option<bool>) {
+) -> (
+    Option<MonitorPolicy>,
+    Option<ReducedMotionPolicy>,
+    Option<bool>,
+) {
+    let mut monitor = None;
     let mut motion = None;
     let mut hide = None;
     for input in inputs {
         match input {
+            Input::MonitorPolicy(policy) => monitor = Some(policy),
             Input::ReducedMotionPolicy(policy) => motion = Some(policy),
             Input::FullscreenHide(enabled) => hide = Some(enabled),
             _ => {}
         }
         stage.handle(input, now);
     }
-    (motion, hide)
+    (monitor, motion, hide)
 }
 
 #[test]
 fn display_policies_reach_the_stage_on_startup_edits_and_config_removal() {
+    use MonitorPolicy::{Cursor, Foreground, Primary};
     use ReducedMotionPolicy::{Full, Reduced, System};
     let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     let root = Temp::new();
@@ -411,16 +418,30 @@ fn display_policies_reach_the_stage_on_startup_edits_and_config_removal() {
     };
     assert_eq!(
         apply(rt.until(|i| upsert(i, "sample", 12)), true),
-        (Some(System), Some(true))
+        (Some(Primary), Some(System), Some(true))
     );
     let file = config.join("config.toml");
     let rescan = || rt.until(|i| matches!(i, Input::Configure(id, _) if &**id == "sample"));
-    fs::write(&file, "reduced_motion = 'reduced'\nfullscreen_hide = false").unwrap();
-    assert_eq!(apply(rescan(), false), (Some(Reduced), Some(false)));
-    fs::write(&file, "reduced_motion = 'full'\nfullscreen_hide = false").unwrap();
-    assert_eq!(apply(rescan(), false), (Some(Full), None));
+    fs::write(
+        &file,
+        "monitor_policy = 'cursor'\nreduced_motion = 'reduced'\nfullscreen_hide = false",
+    )
+    .unwrap();
+    assert_eq!(
+        apply(rescan(), false),
+        (Some(Cursor), Some(Reduced), Some(false))
+    );
+    fs::write(
+        &file,
+        "monitor_policy = 'foreground'\nreduced_motion = 'full'\nfullscreen_hide = false",
+    )
+    .unwrap();
+    assert_eq!(apply(rescan(), false), (Some(Foreground), Some(Full), None));
     fs::remove_file(&file).unwrap();
-    assert_eq!(apply(rescan(), true), (Some(System), Some(true)));
+    assert_eq!(
+        apply(rescan(), true),
+        (Some(Primary), Some(System), Some(true))
+    );
 }
 
 // Rejected discovery has no Stage output. Observe its diagnostic on the
@@ -453,13 +474,14 @@ fn config_rejections() -> mpsc::Receiver<String> {
 }
 
 #[test]
-fn invalid_display_edits_keep_both_policies_and_removing_just_the_keys_restores_defaults() {
+fn invalid_display_edits_keep_the_policies_and_removing_just_the_keys_restores_defaults() {
     let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     let root = Temp::new();
     assert_eq!(run_child(&root.0, "invalid-display-edits"), 0);
 }
 
 fn check_invalid_display_edits(root: &Path) {
+    use MonitorPolicy::{Cursor, Primary};
     use ReducedMotionPolicy::{Reduced, System};
     let errors = config_rejections();
     let config = root.join("config");
@@ -471,7 +493,8 @@ fn check_invalid_display_edits(root: &Path) {
         "sample",
         "island.activity {priority=12}",
     );
-    let policies = "reduced_motion = 'reduced'\nfullscreen_hide = false\n";
+    let policies =
+        "monitor_policy = 'cursor'\nreduced_motion = 'reduced'\nfullscreen_hide = false\n";
     let settings = |priority| format!("[plugins.sample]\npriority = {priority}\n");
     let mut other = settings(40);
     fs::write(&file, format!("{policies}{other}")).unwrap();
@@ -481,7 +504,7 @@ fn check_invalid_display_edits(root: &Path) {
     let initial = rt.until(|i| upsert(i, "sample", 12));
     assert_eq!(
         apply_display_inputs(&mut stage, initial, now),
-        (Some(Reduced), Some(false))
+        (Some(Cursor), Some(Reduced), Some(false))
     );
     assert!(!stage.arbiter().hidden());
     let dock = stage.frame().blobs[0].id;
@@ -509,19 +532,20 @@ fn check_invalid_display_edits(root: &Path) {
             "invalid-hide",
             42,
         ),
+        ("monitor_policy = 'invalid-monitor'", "invalid-monitor", 43),
     ] {
         fs::write(&file, format!("{bad}\n{other}")).unwrap();
         receive_until(&errors, |error| {
             error.contains(&diagnostic_path) && error.contains(marker)
         });
         // A new plugin priority acknowledges the repair after every control of
-        // the rejected scan. Reapplying either display policy would be visible here.
+        // the rejected scan. Reapplying a display policy would be visible here.
         other = settings(revision);
         fs::write(&file, format!("{policies}{other}")).unwrap();
         now += SECOND;
         assert_eq!(
             apply_display_inputs(&mut stage, configured(revision), now),
-            (None, None)
+            (None, None, None)
         );
         assert!(!stage.arbiter().hidden(), "fullscreen Dock after {marker}");
         stage.advance(0.016, now);
@@ -530,11 +554,11 @@ fn check_invalid_display_edits(root: &Path) {
 
     fs::write(&file, &other).unwrap();
     let mut inputs = rt.until(|i| matches!(i, Input::FullscreenHide(true)));
-    inputs.extend(configured(42));
+    inputs.extend(configured(43));
     now += SECOND;
     assert_eq!(
         apply_display_inputs(&mut stage, inputs, now),
-        (Some(System), Some(true))
+        (Some(Primary), Some(System), Some(true))
     );
     assert!(stage.arbiter().hidden());
     stage.handle(Input::Fullscreen(false), now);

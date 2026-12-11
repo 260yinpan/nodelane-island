@@ -76,6 +76,18 @@ pub struct Color {
     pub a: u8,
 }
 
+/// Opaque Windows system colors used when High Contrast is active (§5.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HighContrastPalette {
+    pub window: Color,
+    pub window_text: Color,
+    pub gray_text: Color,
+    /// Focus rings, accents and active control surfaces.
+    pub highlight: Color,
+    pub highlight_text: Color,
+    pub button_text: Color,
+}
+
 impl Color {
     pub const ISLAND_BG: Self = Self::rgba(0x0000_00FF);
     pub const SURFACE_SUBTLE: Self = Self::rgba(0xFFFF_FF1A);

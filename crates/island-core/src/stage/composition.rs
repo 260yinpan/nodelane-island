@@ -87,6 +87,46 @@ impl<M: TextMeasurer> Stage<M> {
         .guarded_accent()
     }
 
+    /// A new monitor has its own coordinate system. Reflow from the saved Placements before
+    /// presenting its first frame. Interpolating from the old coordinates can cross other Blobs
+    /// or leave the work area entirely. Resizing the same monitor keeps its position springs.
+    pub fn move_to_monitor(&mut self, viewport: Viewport, now: Duration) {
+        if self.capturing() || self.pressed.is_some() {
+            // A monitor can be disconnected between button-down and button-up.
+            self.handle(Input::CaptureLost, now);
+        }
+        self.stationary_click = None;
+        self.handle(Input::Leave, now);
+        self.handle(Input::Viewport(viewport), now);
+
+        // Hidden has no visible layout, but its Blobs must also reveal on the new monitor.
+        let hidden_targets = self.concealed().then(|| self.targets());
+        let targets = hidden_targets.as_deref().unwrap_or(&self.last_targets);
+        for body in &mut self.bodies {
+            if let Some(target) = targets.iter().find(|t| t.id == body.id) {
+                body.geom = BoxMotion::new(target.rect, target.radius);
+                // A narrower capsule can fold Segments into +K on this same frame.
+                for segment in &mut body.segments {
+                    if let Some(plan) = target.segments.iter().find(|p| p.owner == segment.owner) {
+                        segment.geom = BoxMotion::new(plan.rect, plan.rect.height * 0.5);
+                    }
+                }
+            } else if body.merge_into.is_some() {
+                // Finish the in-flight handoff to its destination Segment on this monitor.
+                body.geom.snap_to_target();
+            } else {
+                body.opacity.snap(0.);
+            }
+            body.remove_motion_effects();
+            body.content_revision = body.content_revision.wrapping_add(1);
+            body.dirty = true;
+        }
+        self.content.move_to_monitor(&self.bodies);
+        scene::bridges(&mut self.bodies, self.reduced, 0.);
+        self.dirty = true;
+        self.rebuild_frame();
+    }
+
     fn targets(&mut self) -> Vec<Target> {
         let expanded = self.arbiter.decision().expanded.clone().and_then(|owner| {
             let (anchor, tier, stroke) = match &owner {
@@ -377,6 +417,7 @@ impl<M: TextMeasurer> Stage<M> {
             b.dirty |= new_exit;
             if new_exit {
                 b.surface_alpha.target = 0.;
+                b.capsule_highlighted = false;
                 for s in &mut b.segments {
                     s.feedback.target = 0.;
                     s.scale.target = 1.;

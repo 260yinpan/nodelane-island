@@ -46,11 +46,13 @@ pub(super) struct Constants {
     count: u32,
     pub groups: u32,
     links: u32,
-    pad: u32,
+    high_contrast: u32,
+    window: [f32; 3],
+    stroke_width: f32,
     pub blobs: [Blob; MAX_CLUSTER_BLOBS],
     edges: [Edge; MAX_CLUSTER_BLOBS - 1],
 }
-const _: () = assert!(size_of::<Constants>() == 16 + 8 * 80 + 7 * 16);
+const _: () = assert!(size_of::<Constants>() == 32 + 8 * 80 + 7 * 16);
 
 impl Constants {
     pub fn from_cluster(frame: &Frame, c: &Cluster, scale: f32, offset: (f32, f32)) -> Self {
@@ -58,6 +60,11 @@ impl Constants {
             count: c.blobs().len() as u32,
             ..Default::default()
         };
+        if let Some(p) = frame.high_contrast {
+            result.high_contrast = 1;
+            result.window = [p.window.r, p.window.g, p.window.b].map(|v| f32::from(v) / 255.);
+            result.stroke_width = 2. * scale;
+        }
         // An explicit edge joins the silhouettes even when its smoothing width is zero.
         // Name each connected component by its highest Z slot, in paint order.
         let mut roots = std::array::from_fn::<_, MAX_CLUSTER_BLOBS, _>(|i| i);

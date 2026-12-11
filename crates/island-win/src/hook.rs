@@ -28,6 +28,8 @@ pub(crate) const MOVE: u32 = WM_APP + 2;
 pub(crate) const DOWN: u32 = WM_APP + 3;
 pub(crate) const POINTER_INTERACTION: u32 = WM_APP + 9;
 pub(crate) const WINDOW_INTERACTION: u32 = WM_APP + 10;
+const READING_CURSOR: u32 = WM_APP + 16;
+const SET_READING_CURSOR: u32 = WM_APP + 17;
 const _: () = assert!(isize::BITS == 64, "hook points require a 64-bit LPARAM");
 const INTERACTION_EVENTS: [u32; 5] = [
     EVENT_SYSTEM_FOREGROUND,
@@ -58,6 +60,7 @@ enum HookInput {
     Down(POINT),
     PointerInteraction(POINT),
     WindowInteraction(POINT),
+    ReadingCursor,
 }
 
 impl HookInput {
@@ -172,6 +175,7 @@ struct HookMessages {
     activation: usize,
     latest_move: AtomicU64,
     pending: AtomicBool,
+    reading_pending: AtomicBool,
 }
 
 impl HookMessages {
@@ -184,18 +188,28 @@ impl HookMessages {
             activation,
             latest_move: AtomicU64::new(0),
             pending: AtomicBool::new(false),
+            reading_pending: AtomicBool::new(false),
         })
     }
 
     fn forward(&self, input: HookInput, post: impl FnOnce(u32, WPARAM, LPARAM) -> bool) {
+        fn post_once(pending: &AtomicBool, post: impl FnOnce() -> bool) {
+            if !pending.swap(true, Ordering::AcqRel) && !post() {
+                pending.store(false, Ordering::Release);
+            }
+        }
         let (kind, point) = match input {
             HookInput::Move(point) => {
                 self.latest_move.store(pack_point(point), Ordering::Relaxed);
-                if !self.pending.swap(true, Ordering::AcqRel)
-                    && !post(MOVE, WPARAM(self.activation), LPARAM(0))
-                {
-                    self.pending.store(false, Ordering::Relaxed);
-                }
+                post_once(&self.pending, || {
+                    post(MOVE, WPARAM(self.activation), LPARAM(0))
+                });
+                return;
+            }
+            HookInput::ReadingCursor => {
+                post_once(&self.reading_pending, || {
+                    post(READING_CURSOR, WPARAM(self.activation), LPARAM(0))
+                });
                 return;
             }
             HookInput::Down(point) => (DOWN, point),
@@ -222,6 +236,10 @@ impl HookMessages {
             return None;
         }
         Some(unpack_point(self.latest_move.load(Ordering::Relaxed)))
+    }
+
+    fn take_reading_cursor(&self, msg: &MSG) -> bool {
+        self.matches(msg, READING_CURSOR) && self.reading_pending.swap(false, Ordering::Acquire)
     }
 
     fn take_down(&self, msg: &MSG) -> Option<POINT> {
@@ -263,7 +281,50 @@ unsafe extern "system" fn window_interaction(
     }
 }
 
-fn run_hook_thread(ready: &mpsc::SyncSender<Result<u32, Error>>) -> Result<(), Error> {
+unsafe extern "system" fn reading_cursor(
+    _: HWINEVENTHOOK,
+    event: u32,
+    _: HWND,
+    object: i32,
+    child: i32,
+    _: u32,
+    _: u32,
+) {
+    if event == EVENT_OBJECT_LOCATIONCHANGE
+        && object == OBJID_CURSOR.0
+        && child == CHILDID_SELF as i32
+    {
+        HookInput::ReadingCursor.post();
+    }
+}
+
+fn reading_cursor_hook() -> Result<Owned<HWINEVENTHOOK>, Error> {
+    // SAFETY: This static callback runs on the pumping hook thread. The Owned guard
+    // unhooks there. A host process can move the system cursor, so include its events.
+    let hook = unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_LOCATIONCHANGE,
+            None,
+            Some(reading_cursor),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        )
+    };
+    if hook.is_invalid() {
+        return Err(Error::Check(
+            "SetWinEventHook failed for the reading cursor",
+        ));
+    }
+    // SAFETY: The successful registration transfers its unique hook to Owned.
+    Ok(unsafe { Owned::new(hook) })
+}
+
+fn run_hook_thread(
+    ready: &mpsc::SyncSender<Result<u32, Error>>,
+    reading_ack: &mpsc::SyncSender<Result<(), Error>>,
+) -> Result<(), Error> {
     // SAFETY: This thread owns the queue and both callbacks run on it. Each successful
     // registration has a unique Owned guard dropped on this thread, including on setup errors.
     unsafe {
@@ -295,9 +356,20 @@ fn run_hook_thread(ready: &mpsc::SyncSender<Result<u32, Error>>) -> Result<(), E
             events.push(Owned::new(hook));
         }
         if ready.send(Ok(GetCurrentThreadId())).is_ok() {
+            let mut reading = None;
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-                DispatchMessageW(&msg);
+                if msg.hwnd.is_invalid() && msg.message == SET_READING_CURSOR {
+                    let next = if msg.wParam.0 == 0 {
+                        Ok(None)
+                    } else {
+                        reading_cursor_hook().map(Some)
+                    };
+                    let _ = reading_ack.send(next.map(|hook| reading = hook));
+                } else {
+                    DispatchMessageW(&msg);
+                }
             }
+            drop(reading);
         }
     }
     Ok(())
@@ -306,6 +378,8 @@ fn run_hook_thread(ready: &mpsc::SyncSender<Result<u32, Error>>) -> Result<(), E
 pub(crate) struct OutsideHook {
     id: u32,
     messages: Arc<HookMessages>,
+    reading: bool,
+    reading_ack: mpsc::Receiver<Result<(), Error>>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -315,13 +389,29 @@ impl OutsideHook {
         let messages = Arc::new(HookMessages::new()?);
         let sender = Arc::clone(&messages);
         let (ready, rx) = mpsc::sync_channel(1);
+        let (ack, reading_ack) = mpsc::sync_channel(1);
+        #[cfg(test)]
+        // SAFETY: The test UI owns its desktop until the hook thread has joined.
+        let desktop = unsafe {
+            windows::Win32::System::StationsAndDesktops::GetThreadDesktop(GetCurrentThreadId())?.0
+                as usize
+        };
         let thread = thread::Builder::new()
             .name("Island outside click".into())
             .spawn(move || {
+                #[cfg(test)]
+                {
+                    use windows::Win32::System::StationsAndDesktops::{HDESK, SetThreadDesktop};
+                    // SAFETY: Attach this fresh thread to the fixture's UI desktop before creating a queue.
+                    if let Err(error) = unsafe { SetThreadDesktop(HDESK(desktop as *mut _)) } {
+                        let _ = ready.send(Err(error.into()));
+                        return;
+                    }
+                }
                 DESTINATION.with(|destination| {
                     destination.get_or_init(|| (HWND(target as *mut _), sender));
                 });
-                if let Err(error) = run_hook_thread(&ready) {
+                if let Err(error) = run_hook_thread(&ready, &ack) {
                     let _ = ready.send(Err(error));
                 }
             })?;
@@ -331,8 +421,35 @@ impl OutsideHook {
         Ok(Self {
             id,
             messages,
+            reading: false,
+            reading_ack,
             thread: Some(thread),
         })
+    }
+
+    pub fn reading_cursor(&self) -> bool {
+        self.reading
+    }
+
+    pub fn set_reading_cursor(&mut self, enabled: bool) -> Result<(), Error> {
+        // SAFETY: start confirmed this dedicated queue. Only the UI requests changes.
+        unsafe {
+            PostThreadMessageW(
+                self.id,
+                SET_READING_CURSOR,
+                WPARAM(usize::from(enabled)),
+                LPARAM(0),
+            )?
+        };
+        self.reading_ack
+            .recv()
+            .map_err(|_| Error::Check("outside hook thread exited during cursor registration"))??;
+        self.reading = enabled;
+        Ok(())
+    }
+
+    pub fn take_reading_cursor(&self, msg: &MSG) -> bool {
+        self.messages.take_reading_cursor(msg) && self.reading
     }
 
     /// Consumes this installation's MOVE and returns the latest signed screen coordinates.
@@ -368,6 +485,66 @@ mod tests {
     use super::*;
     use crate::native::{Window, init_desktop};
     use windows::core::w;
+
+    #[test]
+    fn reading_cursor_events_accept_only_cursor_self_and_coalesce_until_consumption()
+    -> Result<(), Error> {
+        let _desktop = init_desktop()?;
+        let window = Window::new(
+            w!("Island reading cursor"),
+            WINDOW_EX_STYLE(0),
+            RECT::default(),
+        )?;
+        let messages = Arc::new(HookMessages::new()?);
+        DESTINATION.with(|dest| assert!(dest.set((window.0, Arc::clone(&messages))).is_ok()));
+        let send = |event, object, child| {
+            // SAFETY: Only scalar MSAA identities are supplied. The system cursor needs no source HWND.
+            unsafe {
+                reading_cursor(
+                    HWINEVENTHOOK::default(),
+                    event,
+                    HWND::default(),
+                    object,
+                    child,
+                    0,
+                    0,
+                )
+            };
+        };
+        let take = || {
+            let mut msg = MSG::default();
+            // SAFETY: Drain only this fixture's private notification on its live destination HWND.
+            unsafe {
+                PeekMessageW(
+                    &mut msg,
+                    Some(window.0),
+                    READING_CURSOR,
+                    READING_CURSOR,
+                    PM_REMOVE,
+                )
+            }
+            .as_bool()
+            .then_some(msg)
+        };
+        send(EVENT_OBJECT_SHOW, OBJID_CURSOR.0, 0);
+        send(EVENT_OBJECT_LOCATIONCHANGE, OBJID_CARET.0, 0);
+        send(EVENT_OBJECT_LOCATIONCHANGE, OBJID_CURSOR.0, 1);
+        assert!(take().is_none());
+        for _ in 0..2 {
+            for _ in 0..8 {
+                send(
+                    EVENT_OBJECT_LOCATIONCHANGE,
+                    OBJID_CURSOR.0,
+                    CHILDID_SELF as i32,
+                );
+            }
+            let msg = take().expect("cursor motion posted a recheck");
+            assert!(take().is_none());
+            assert!(messages.take_reading_cursor(&msg));
+            assert!(!messages.take_reading_cursor(&msg));
+        }
+        Ok(())
+    }
 
     fn posted_input(messages: &HookMessages, input: HookInput) -> Option<MSG> {
         let mut posted = None;

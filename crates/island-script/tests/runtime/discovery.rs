@@ -187,6 +187,7 @@ island.activity { id = "original" }
         f.dir.join("config.toml"),
         r#"
 idle_visible = false
+monitor_policy = "primary"
 reduced_motion = "system"
 [plugins.p--2]
 enabled = true
@@ -207,6 +208,7 @@ extra = true
 
     let mut found = discover(&f.dir).unwrap();
     assert_eq!(found.idle_visible, Some(false));
+    assert_eq!(found.monitor_policy, island_core::MonitorPolicy::Primary);
     assert_eq!(
         found.reduced_motion,
         island_core::ReducedMotionPolicy::System
@@ -405,6 +407,7 @@ fn malformed_global_configuration_reports_its_path() {
     let path = f.dir.join("config.toml");
     for invalid in [
         "plugin_dirs = [",
+        "monitor_policy = 1",
         "reduced_motion = 'auto'",
         "fullscreen_hide = 'false'",
     ] {

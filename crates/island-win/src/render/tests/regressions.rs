@@ -844,6 +844,7 @@ fn bridge_blends_prominent_stroke_and_opacity_with_the_same_smooth_min_weight() 
     d.capture(None)?;
     let base = d.stage.frame();
     let mut frame = Frame {
+        high_contrast: base.high_contrast,
         blobs: base.blobs.clone(),
         clusters: base.clusters.clone(),
     };

@@ -291,6 +291,147 @@ fn saved_placement_restores_after_end_fullscreen_and_work_area_change() {
 }
 
 #[test]
+fn switching_monitors_reflows_detached_groups_before_the_first_frame() {
+    let next = Viewport {
+        monitor: Rect::new(0., 0., 640., 400.),
+        work: Rect::new(48., 0., 592., 360.),
+    };
+    for hidden in [false, true] {
+        let mut h = Host::new(false);
+        // Well-separated on the original monitor, these Placements collide on the smaller one.
+        for (i, name) in ["a", "b", "c"].into_iter().enumerate() {
+            h.input(restore(
+                id(name),
+                Placement::clamped(0.68 + i as f32 * 0.15, 0.98),
+            ));
+            h.upsert(snapshot(name, 1));
+        }
+        h.ticks(360);
+        let original: Vec<_> = h.detached().map(|b| (b.id, b.contour.center)).collect();
+        assert_eq!(original.len(), 3);
+        if hidden {
+            h.input(Input::Hidden(true));
+            h.ticks(240);
+        }
+        h.stage.move_to_monitor(next, h.now);
+        if hidden {
+            h.input(Input::Hidden(false));
+            h.tick();
+        }
+        for _ in 0..180 {
+            let blobs: Vec<_> = h.detached().map(|b| b.contour).collect();
+            assert_eq!(blobs.len(), 3);
+            for (i, &blob) in blobs.iter().enumerate() {
+                let r = blob.rect();
+                assert!(
+                    r.x >= next.work.x && r.right() <= next.work.right(),
+                    "{r:?}"
+                );
+                assert!(
+                    r.y >= next.work.y && r.bottom() <= next.work.bottom(),
+                    "{r:?}"
+                );
+                assert!(
+                    blobs[..i]
+                        .iter()
+                        .all(|&other| contour_gap(blob, other) >= 15.99)
+                );
+            }
+            h.tick();
+        }
+        assert!(h.stage.is_settled());
+        h.stage.move_to_monitor(viewport(), h.now);
+        for (id, center) in original {
+            assert_eq!(h.blob(&id).contour.center, center);
+        }
+        assert!(h.stage.drain_events().next().is_none());
+    }
+}
+
+#[test]
+fn switching_monitors_updates_segment_hit_rects_before_the_first_frame() {
+    let mut h = Host::new(false);
+    let dock = BlobId::Anchor(Anchor::Dock);
+    for (rank, name) in ["a", "b", "c", "d", "e", "f"].into_iter().enumerate() {
+        let mut activity = snapshot(name, rank as u8);
+        activity.views.compact_leading = Some(
+            View::button(View::text(name, TextStyle::Label))
+                .key("open")
+                .frame(Some(100.), None),
+        );
+        h.upsert(activity);
+    }
+    h.ticks(240);
+    let slots = |h: &Host| {
+        h.stage
+            .segments(&dock)
+            .map(|s| (s.owner.clone(), s.kind, s.rect))
+            .collect::<Vec<_>>()
+    };
+    let wide = slots(&h);
+    assert_eq!(wide.len(), 6);
+    let screen = Rect::new(0., 0., 232., 480.);
+    h.stage.move_to_monitor(
+        Viewport {
+            monitor: screen,
+            work: screen,
+        },
+        h.now,
+    );
+    let narrow = slots(&h);
+    assert_eq!(narrow.len(), 2);
+    assert_eq!(narrow[1].1, SegmentKind::Overflow(5));
+    let capsule = h.blob(&dock).contour.rect();
+    assert!(
+        narrow
+            .iter()
+            .all(|(_, _, r)| r.x >= capsule.x && r.right() <= capsule.right())
+    );
+    let (owner, _, slot) = &narrow[0];
+    let mut button = None;
+    h.stage.draw_commands(|cmd| {
+        if cmd.owner == owner && matches!(cmd.paint, Paint::Button(_)) {
+            button = Some(cmd.rect.midpoint());
+        }
+    });
+    let center = button.expect("button in surviving Compact Segment");
+    assert!(slot.contains(center.x, center.y));
+    h.ticks(240);
+    assert_eq!(slots(&h), narrow);
+    h.stage.move_to_monitor(viewport(), h.now);
+    assert_eq!(slots(&h), wide);
+}
+
+#[test]
+fn a_monitor_disconnect_ends_capture_in_the_original_coordinate_system() {
+    let mut h = Host::new(true);
+    h.upsert(snapshot("a", 1));
+    h.ticks(180);
+    let destination = Point::new(1250., 750.);
+    h.begin_drag(Anchor::Dock, destination);
+    h.ticks(240);
+
+    let work = Rect::new(0., 0., 640., 400.);
+    let next = Viewport {
+        monitor: work,
+        work,
+    };
+    let saved = viewport().placement(destination);
+    h.stage.move_to_monitor(next, h.now);
+    assert!(!h.stage.capturing());
+    assert_eq!(
+        h.stage.drain_events().collect::<Vec<_>>(),
+        [StageEvent::Placements(vec![DetachedGroup {
+            members: vec![id("a")],
+            placement: saved
+        }])]
+    );
+    near(h.center(h.anchor("a")).distance(next.restore(saved)), 0.);
+    h.input(Input::Up(next.dock()));
+    assert!(h.stage.drain_events().next().is_none());
+}
+
+#[test]
 fn alert_and_expanded_anchor_cannot_be_dragged_and_clicking_a_banner_button_ends_it() {
     let mut h = Host::new(false);
     let mut p = PluginPolicy::default();

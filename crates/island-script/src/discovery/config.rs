@@ -1,5 +1,6 @@
 use super::{PluginSpec, ReadError};
 use island_core::{
+    MonitorPolicy,
     activity::{
         ChannelPolicy, DEFAULT_ACTIVITY_CHANNEL, DEFAULT_ALERT_CHANNEL, HOST_ALERT_CHANNEL,
         InterruptionLevel, Residency,
@@ -21,6 +22,8 @@ pub(super) struct Config {
     #[serde(default)]
     pub plugin_dirs: Vec<PathBuf>,
     pub idle_visible: Option<bool>,
+    #[serde(default, with = "MonitorSelection")]
+    pub monitor_policy: MonitorPolicy,
     #[serde(default, with = "MotionPolicy")]
     pub reduced_motion: ReducedMotionPolicy,
     pub fullscreen_hide: Option<bool>,
@@ -30,6 +33,14 @@ pub(super) struct Config {
 }
 
 // Keep the config spelling in the TOML layer and island-core free of Serde.
+#[derive(Deserialize)]
+#[serde(remote = "MonitorPolicy", rename_all = "lowercase")]
+enum MonitorSelection {
+    Primary,
+    Cursor,
+    Foreground,
+}
+
 #[derive(Deserialize)]
 #[serde(remote = "ReducedMotionPolicy", rename_all = "lowercase")]
 enum MotionPolicy {
