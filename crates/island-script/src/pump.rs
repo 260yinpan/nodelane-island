@@ -45,10 +45,17 @@ impl Drop for Apartment {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ErrorAlert {
+    None,
+    Recoverable,
+    Disabled,
+}
+
 pub(crate) struct Worker {
     state: Arc<GenerationState>,
     out: Sender,
-    alerted: Cell<bool>,
+    error_alert: Cell<ErrorAlert>,
 }
 
 impl Worker {
@@ -56,7 +63,7 @@ impl Worker {
         Self {
             state,
             out,
-            alerted: Cell::new(false),
+            error_alert: Cell::new(ErrorAlert::None),
         }
     }
 
@@ -165,19 +172,22 @@ impl Worker {
         let message = error.to_string();
         let plugin = &self.state.plugin;
         tracing::error!(plugin = %plugin, "{message}");
-        let fatal = message.contains("C++ exception");
-        if fatal {
+        if message.contains("C++ exception") {
             self.out.retire();
+            if self.error_alert.replace(ErrorAlert::Disabled) != ErrorAlert::Disabled {
+                self.out.send(host_banner(
+                    plugin,
+                    &format!("已停用本代插件 {plugin}。{message}"),
+                ));
+            }
+            return Flow::Break(());
         }
-        if !self.alerted.replace(true) {
+        if self.error_alert.get() == ErrorAlert::None {
+            self.error_alert.set(ErrorAlert::Recoverable);
             self.out
                 .send(host_banner(plugin, &format!("{plugin}: {message}")));
         }
-        if fatal {
-            Flow::Break(())
-        } else {
-            Flow::Continue(())
-        }
+        Flow::Continue(())
     }
 
     fn call(&self, f: impl FnOnce() -> mlua::Result<()>) -> Flow {
@@ -338,9 +348,9 @@ impl Pump<'_> {
             PluginEvent::Click { owner, node, path } => self
                 .worker
                 .call(|| self.publications.click(&owner, &node, &path)),
-            PluginEvent::AlertEnded(id, reason) => {
-                self.worker.call(|| self.publications.ended(&id, reason))
-            }
+            PluginEvent::AlertEnded(id, revision, reason) => self
+                .worker
+                .call(|| self.publications.ended(&id, revision, reason)),
             PluginEvent::Unload => Flow::Break(()),
         })
     }

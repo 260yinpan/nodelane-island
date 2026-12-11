@@ -1,48 +1,18 @@
-use super::support::{Fixture, build_test_dll, next};
+use super::support::{Fixture, Gate, build_test_dll, next};
 use island_core::{
-    activity::{ActivityId, HostCommand, Presentation},
+    activity::{ActivityId, AlertSnapshot, HOST_ALERT_CHANNEL, HostCommand, Presentation},
     view::ViewKind,
 };
 use island_script::{ISLAND_API, PluginEvent, PluginHost, SettingsUpdate, UnloadResult, discover};
 use std::{
-    ffi::CStr,
-    fs,
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    ptr,
-    sync::atomic::Ordering,
-    thread,
+    ffi::CStr, fs, os::windows::io::AsRawHandle, ptr, sync::atomic::Ordering, thread,
     time::Duration,
 };
 use windows::Win32::{
     Foundation::{HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM},
-    System::Threading::{CreateEventW, SetEvent, WaitForSingleObject},
+    System::Threading::{SetEvent, WaitForSingleObject},
     UI::WindowsAndMessaging::{PostMessageW, WM_APP},
 };
-
-struct Gate(OwnedHandle);
-
-impl Gate {
-    fn new() -> Self {
-        // SAFETY: CreateEventW returns a new owned, unnamed auto-reset event.
-        Self(unsafe {
-            OwnedHandle::from_raw_handle(CreateEventW(None, false, false, None).unwrap().0)
-        })
-    }
-    fn raw(&self) -> usize {
-        self.0.as_raw_handle() as usize
-    }
-    fn open(&self) {
-        // SAFETY: The fixture keeps this event alive until both sides are done.
-        unsafe { SetEvent(HANDLE(self.0.as_raw_handle())) }.unwrap();
-    }
-    fn wait(&self) {
-        // SAFETY: This event remains owned by self for the entire bounded wait.
-        assert_eq!(
-            unsafe { WaitForSingleObject(HANDLE(self.0.as_raw_handle()), 5000) },
-            WAIT_OBJECT_0
-        );
-    }
-}
 
 const SETUP: &str = r#"
     local ffi = require "ffi"
@@ -147,7 +117,39 @@ fn native_posts_and_a_registered_win32_event_wake_the_plugin_thread() {
 }
 
 #[test]
-fn a_message_only_plugin_window_receives_dispatch_on_its_own_thread() {
+fn a_signaled_manual_reset_wait_yields_to_another_handle_and_unload() {
+    let second = Gate::new();
+    let unloaded = Gate::new();
+    let f = Fixture::new();
+    plugin(
+        &f,
+        &format!(
+            r#"
+        local hot = ffi.C.CreateEventW(nil,1,1,nil)
+        assert(hot ~= nil)
+        local ack = "first"
+        island.wait(hot, function()
+            if ack then publish(ack); ack = nil end
+        end)
+        assert(ffi.C.CloseHandle(hot) ~= 0) -- island.wait retains its signaled duplicate
+        island.wait({second}, function() ack = "first after second" end)
+        island.on("unload", function() signal({unloaded}) end)
+    "#,
+            second = second.raw(),
+            unloaded = unloaded.raw(),
+        ),
+    );
+    let mut host = f.start();
+    assert_eq!(text(&host), "first");
+    second.open();
+    assert_eq!(text(&host), "first after second");
+    assert!(host.send("test", PluginEvent::Unload));
+    unloaded.wait();
+    assert_eq!(host.unload("test"), UnloadResult::Exited);
+}
+
+#[test]
+fn a_continuously_refilled_win32_queue_yields_to_a_timer_and_the_inbox() {
     let f = Fixture::new();
     plugin(
         &f,
@@ -163,17 +165,29 @@ fn a_message_only_plugin_window_receives_dispatch_on_its_own_thread() {
             void* CreateWindowExA(unsigned long,const char*,const char*,unsigned long,
                 int,int,int,int,void*,void*,void*,void*);
             intptr_t DefWindowProcA(void*,unsigned int,uintptr_t,intptr_t);
+            int PostMessageA(void*,unsigned int,uintptr_t,intptr_t);
             int DestroyWindow(void*);
         ]]
         local user = ffi.load("user32")
         local owner = ffi.C.GetCurrentThreadId()
         local className = "IslandRuntimeTest"..island.native_handle()
         local instance = ffi.C.GetModuleHandleA(nil)
+        local received = false
+        island.on("ping", function() received = true end)
         local proc = ffi.cast("WndProc", function(hwnd, msg, w, l)
             local ok, result = pcall(function()
                 if msg == 0x8001 then
                     assert(ffi.C.GetCurrentThreadId() == owner)
-                    publish("dispatched "..tonumber(w)); return 0
+                    if received then
+                        publish("inbox")
+                    else
+                        -- Queue the successor before returning, including on the first dispatch.
+                        assert(user.PostMessageA(hwnd,msg,0,0) ~= 0)
+                        if w ~= 0 then
+                            island.after(0, function() publish("timer "..tonumber(w)) end)
+                        end
+                    end
+                    return 0
                 end
                 return user.DefWindowProcA(hwnd,msg,w,l)
             end)
@@ -202,7 +216,9 @@ fn a_message_only_plugin_window_receives_dispatch_on_its_own_thread() {
     let hwnd = HWND(text(&host).parse::<usize>().unwrap() as *mut _);
     // SAFETY: This is our plugin's live message-only window. No pointer payload crosses threads.
     unsafe { PostMessageW(Some(hwnd), WM_APP + 1, WPARAM(42), LPARAM(0)) }.unwrap();
-    assert_eq!(text(&host), "dispatched 42");
+    assert_eq!(text(&host), "timer 42");
+    assert!(custom(&host, "ping", None));
+    assert_eq!(text(&host), "inbox");
     assert_eq!(host.unload("test"), UnloadResult::Exited);
 }
 
@@ -264,6 +280,44 @@ fn both_mailboxes_coalesce_and_the_outbox_event_tracks_readiness() {
     present("other", None);
     assert!(custom(&host, "flush", None));
     assert_eq!(text(&host), "main=compact,other=nil");
+}
+
+#[test]
+fn reload_delivers_a_pending_finish_before_the_successors_upsert() {
+    let f = Fixture::new();
+    let finished = Gate::new();
+    plugin(
+        &f,
+        &format!(
+            r#"
+        local a = island.activity {{id = "finished"}}
+        island.activity {{id = "kept"}}
+        island.on("finish", function()
+            a:finish()
+            island.activity {{id = "never-shown"}}:finish()
+            signal({})
+        end)
+    "#,
+            finished.raw()
+        ),
+    );
+    let mut host = f.start();
+    for id in ["finished", "kept"] {
+        assert!(matches!(next(&host), HostCommand::Upsert(a) if &*a.id.id == id));
+    }
+    assert!(custom(&host, "finish", None));
+    finished.wait();
+    f.plugin("test", "island.activity {id = 'finished'}");
+    let successor = discover(&f.dir).unwrap().plugins.pop().unwrap();
+    // SAFETY: The successor is the trusted single-Activity script written above.
+    let previous = unsafe { host.reload(successor, None) }.unwrap();
+    assert_eq!(previous, UnloadResult::Exited);
+    assert_eq!(
+        next(&host),
+        HostCommand::End(ActivityId::new("test", "finished"))
+    );
+    assert!(matches!(next(&host), HostCommand::Upsert(a) if &*a.id.id == "finished"));
+    assert!(host.try_recv().is_none());
 }
 
 #[test]
@@ -522,7 +576,16 @@ fn unloading_releases_a_producer_waiting_for_outbox_space() {
 }
 
 #[test]
-fn a_fatal_callback_retires_only_its_generation() {
+fn a_fatal_callback_after_a_lua_error_reports_and_retires_only_its_generation() {
+    fn banner_text(alert: &AlertSnapshot) -> &str {
+        assert_eq!(alert.id, ActivityId::new(HOST_ALERT_CHANNEL, "test"));
+        assert_eq!(&*alert.channel, HOST_ALERT_CHANNEL);
+        let ViewKind::Text(text) = &alert.views.expanded.center.as_ref().unwrap().kind else {
+            panic!("expected a text banner")
+        };
+        &text.content
+    }
+
     let done = Gate::new();
     let f = Fixture::new();
     let dir = f.dir.join("plugins");
@@ -537,8 +600,11 @@ fn a_fatal_callback_retires_only_its_generation() {
         &f,
         &format!(
             r#"
+        island.on("fail",function() error("recoverable callback") end)
         island.on("fault",function() require "fault" end)
         island.on("fault",function() publish("should never run") end)
+        island.on("unload",function() error("cleanup failed") end)
+        island.on("unload",function() error("secondary cleanup C++ exception") end)
         island.on("unload",function() signal({}) end)
         publish("ready")
     "#,
@@ -549,28 +615,48 @@ fn a_fatal_callback_retires_only_its_generation() {
         "healthy",
         "island.on('ping',function() island.activity {} end)",
     );
-    let mut host = f.start();
-    assert_eq!(text(&host), "ready");
-    let old = host.generation("test").unwrap();
-    assert!(custom(&host, "fault", None));
-    done.wait();
-    assert_eq!(host.unload("test"), UnloadResult::Exited);
-    assert!(!old.is_active());
-    let commands = host.drain();
-    assert_eq!(commands.len(), 2, "{commands:?}");
-    assert!(commands.contains(&HostCommand::End(ActivityId::new("test", "main"))));
-    assert!(commands.iter().any(|c| matches!(c, HostCommand::Alert(a)
-        if &*a.channel == "host" && &*a.id.plugin == "host"
-        && matches!(&a.views.expanded.center.as_ref().unwrap().kind, ViewKind::Text(t) if t.content.contains("C++ exception")))));
-    assert!(post(old.handle, c"fault", None) < 0);
-    assert!(host.send(
-        "healthy",
-        PluginEvent::Custom {
-            name: "ping".into(),
-            payload: None
+    for prior_lua_error in [true, false] {
+        let mut host = f.start();
+        assert_eq!(text(&host), "ready");
+        let old = host.generation("test").unwrap();
+        if prior_lua_error {
+            assert!(custom(&host, "fail", None));
+            let HostCommand::Alert(error) = next(&host) else {
+                panic!("expected the recoverable error Alert")
+            };
+            assert!(banner_text(&error).contains("recoverable callback"));
+            assert!(old.is_active());
         }
-    ));
-    assert!(matches!(next(&host), HostCommand::Upsert(s) if &*s.id.plugin == "healthy"));
+        assert!(custom(&host, "fault", None));
+        done.wait();
+        assert!(!old.is_active());
+        assert!(post(old.handle, c"fault", None) < 0);
+        assert_eq!(host.unload("test"), UnloadResult::Exited);
+        let commands = host.drain();
+        assert_eq!(commands.len(), 2, "{commands:?}");
+        assert!(commands.contains(&HostCommand::End(ActivityId::new("test", "main"))));
+        let fatal = commands
+            .iter()
+            .find_map(|c| match c {
+                HostCommand::Alert(a) => Some(banner_text(a)),
+                _ => None,
+            })
+            .expect("fatal host Alert");
+        assert!(
+            fatal.contains("已停用") && fatal.contains("C++ exception"),
+            "{fatal}"
+        );
+        assert!(!fatal.contains("secondary cleanup"), "{fatal}");
+        assert!(host.send(
+            "healthy",
+            PluginEvent::Custom {
+                name: "ping".into(),
+                payload: None
+            }
+        ));
+        assert!(matches!(next(&host), HostCommand::Upsert(s) if &*s.id.plugin == "healthy"));
+        assert_eq!(host.unload("healthy"), UnloadResult::Exited);
+    }
 }
 
 #[test]

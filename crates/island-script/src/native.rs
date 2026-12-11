@@ -289,17 +289,35 @@ pub(crate) struct Modules {
 
 struct Module {
     library: Owned<HMODULE>,
-    context: Rc<Assembly>,
-    alias: String,
+    shadow: Option<(Rc<Assembly>, String)>,
 }
 
 impl Modules {
-    fn load(&self, path: &Path, native_root: &Path) -> mlua::Result<Rc<Module>> {
+    fn load(&self, source: &Path, native_root: &Path, lib_dir: &Path) -> mlua::Result<Rc<Module>> {
         // Windows resolves the caller's casing to the same file for require and ffi.load.
-        let path = fs::canonicalize(path)?;
+        let path = fs::canonicalize(source)?;
         if let Some(module) = self.loaded.borrow().get(&path) {
             return Ok(module.clone());
         }
+        // A shipped DLL can be reached through a junction in lib_dir or a custom cpath.
+        let shipped = std::path::absolute(source)?.starts_with(lib_dir)
+            || lib_dir
+                .canonicalize()
+                .is_ok_and(|lib| path.starts_with(lib));
+        let module = if shipped {
+            Module {
+                library: load_library(&path)?,
+                shadow: None,
+            }
+        } else {
+            self.load_shadow(&path, native_root)?
+        };
+        let module = Rc::new(module);
+        self.loaded.borrow_mut().insert(path, module.clone());
+        Ok(module)
+    }
+
+    fn load_shadow(&self, path: &Path, native_root: &Path) -> mlua::Result<Module> {
         let dir = path
             .parent()
             .ok_or_else(|| io::Error::other("missing Native Module directory"))?;
@@ -323,24 +341,21 @@ impl Modules {
                 "Native Module filename is not Unicode",
             )
         })?;
-        let wide = HSTRING::from(binding.path.as_path());
+        let library = context.with(|| load_library(&binding.path))?;
         let alias = binding.alias.clone();
-        let library = context.with(|| {
-            // SAFETY: The trusted plugin requested this module. The absolute W path is terminated
-            // and LoadLibraryExW transfers a reference. Static imports use the active assembly.
-            unsafe {
-                LoadLibraryExW(&wide, None, LOAD_WITH_ALTERED_SEARCH_PATH).map(|h| Owned::new(h))
-            }
-            .map_err(|e| mlua::Error::runtime(format!("loading {}: {e}", path.display())))
-        })?;
-        let module = Rc::new(Module {
+        Ok(Module {
             library,
-            context,
-            alias,
-        });
-        self.loaded.borrow_mut().insert(path, module.clone());
-        Ok(module)
+            shadow: Some((context, alias)),
+        })
     }
+}
+
+fn load_library(path: &Path) -> mlua::Result<Owned<HMODULE>> {
+    let wide = HSTRING::from(path);
+    // SAFETY: The module is trusted and its absolute UTF-16 path is terminated.
+    // A successful load transfers one reference to the caller, held through lua_close.
+    unsafe { LoadLibraryExW(&wide, None, LOAD_WITH_ALTERED_SEARCH_PATH).map(|h| Owned::new(h)) }
+        .map_err(|e| mlua::Error::runtime(format!("loading {}: {e}", path.display())))
 }
 
 // LOAD_WITH_ALTERED_SEARCH_PATH finds siblings in a clean process, but Windows can reuse
@@ -384,113 +399,80 @@ impl Drop for AssemblyFiles {
 
 impl AssemblyFiles {
     fn create(dir: &Path, native_root: &Path) -> io::Result<(Self, File, String)> {
+        use io::ErrorKind::{AlreadyExists, NotFound, PermissionDenied, ReadOnlyFilesystem};
         static SERIAL: AtomicU64 = AtomicU64::new(0);
-        let read_only = |e: &io::Error| {
-            matches!(
-                e.kind(),
-                io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
-            )
-        };
         loop {
             let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
             let name = format!("Island.Native.{}.{serial}", std::process::id());
-            if dir.starts_with(native_root) {
+            let local = if dir.starts_with(native_root) {
                 let manifest = dir.join(format!(".{name}.manifest"));
-                match File::create_new(&manifest) {
-                    Ok(file) => {
-                        return Ok((
-                            Self {
-                                manifest,
-                                private_dir: None,
-                                aliases: Vec::new(),
-                            },
-                            file,
-                            name,
-                        ));
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                    Err(e) if read_only(&e) => {}
-                    Err(e) => return Err(e),
+                File::create_new(&manifest).map(|file| {
+                    (
+                        Self {
+                            manifest,
+                            private_dir: None,
+                            aliases: Vec::new(),
+                        },
+                        file,
+                    )
+                })
+            } else {
+                // A custom package.cpath can point outside the generation.
+                Self::private(native_root.join(format!(".{name}")))
+            };
+            let storage = local.or_else(|e| match e.kind() {
+                // PluginHost also accepts a read-only or absent native root.
+                PermissionDenied | ReadOnlyFilesystem | NotFound => {
+                    Self::private(std::env::temp_dir().join(&name))
                 }
-            }
-            // Metadata for official libraries also belongs to the calling generation.
-            // Only low-level hosts with a read-only or missing native root need system temp.
-            let mut private = native_root.join(format!(".{name}"));
-            let mut created = fs::create_dir(&private);
-            if let Err(e) = &created
-                && (read_only(e) || e.kind() == io::ErrorKind::NotFound)
-            {
-                private = std::env::temp_dir().join(&name);
-                created = fs::create_dir(&private);
-            }
-            match created {
-                Ok(()) => {
-                    let files = Self {
-                        manifest: private.join("assembly.manifest"),
-                        private_dir: Some(private),
-                        aliases: Vec::new(),
-                    };
-                    let file = File::create_new(&files.manifest)?;
-                    return Ok((files, file, name));
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                _ => Err(e),
+            });
+            match storage {
+                Ok((files, file)) => return Ok((files, file, name)),
+                Err(e) if e.kind() == AlreadyExists => continue,
                 Err(e) => return Err(e),
             }
         }
     }
 
-    fn link_or_copy(&mut self, source: &Path, dest: &Path, image: &mut PathBuf) -> io::Result<()> {
-        // A hard link preserves the loaded image identity. A read-only caller on another
-        // volume or a filesystem without hard links gets a single backing copy for both loaders.
-        match fs::hard_link(source, dest) {
-            Ok(()) => self.aliases.push(dest.to_owned()),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
-            Err(_) => {
-                let mut input = File::open(source)?;
-                let mut output = File::create_new(dest)?;
-                self.aliases.push(dest.to_owned());
-                io::copy(&mut input, &mut output)?;
-                *image = dest.to_owned();
-            }
-        }
-        Ok(())
+    fn private(dir: PathBuf) -> io::Result<(Self, File)> {
+        fs::create_dir(&dir)?;
+        let files = Self {
+            manifest: dir.join("assembly.manifest"),
+            private_dir: Some(dir),
+            aliases: Vec::new(),
+        };
+        let file = File::create_new(&files.manifest)?;
+        Ok((files, file))
     }
 
-    fn bind(
-        &mut self,
-        file: &mut File,
-        source: PathBuf,
-        filename: &str,
-        alias: String,
-    ) -> io::Result<Binding> {
-        let mut image = source.clone();
-        let contains_percent = |p: &Path| p.as_os_str().as_encoded_bytes().contains(&b'%');
-        // A writable generation is the base of its own manifest. Both the main image
-        // and its imported siblings retain paths under that root for crash attribution.
-        let relative = self.private_dir.is_none() || contains_percent(&source);
-        let local = if let Some(temp) = &self.private_dir
-            && relative
-        {
-            // SxS expands %VAR% in loadFrom. Relative file entries are always literal.
-            let local = temp.join(filename);
-            self.link_or_copy(&source, &local, &mut image)?;
-            local
-        } else {
-            source
-        };
-        // Static imports of lua51.dll must bind to the VM's own DLL.
-        if !filename.eq_ignore_ascii_case("lua51.dll") {
-            write_binding(file, filename, (!relative).then_some(local.as_path()))?;
+    fn bind(&mut self, file: &mut File, name: &str, source: PathBuf) -> io::Result<PathBuf> {
+        let local = self.manifest.with_file_name(name);
+        if source == local {
+            write_binding(file, name, None)?;
+            return Ok(source);
         }
-        if alias != filename {
-            if contains_percent(&local) {
-                self.link_or_copy(&local, &local.with_file_name(&alias), &mut image)?;
-                write_binding(file, &alias, None)?;
-            } else {
-                write_binding(file, &alias, Some(&local))?;
+        if !source.as_os_str().as_encoded_bytes().contains(&b'%') {
+            write_binding(file, name, Some(&source))?;
+            return Ok(source);
+        }
+        // SxS expands %VAR% in loadFrom. Bind a literal filename beside the manifest.
+        write_binding(file, name, None)?;
+        match fs::hard_link(&source, &local) {
+            Ok(()) => {
+                self.aliases.push(local);
+                Ok(source)
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
+            Err(_) => {
+                // Across volumes or without hard links, require and FFI need the same backing copy.
+                let mut input = File::open(source)?;
+                let mut output = File::create_new(&local)?;
+                self.aliases.push(local.clone());
+                io::copy(&mut input, &mut output)?;
+                Ok(local)
             }
         }
-        Ok(Binding { path: image, alias })
     }
 }
 
@@ -528,8 +510,15 @@ impl Assembly {
                 }
                 alias
             };
-            let binding = storage.bind(&mut file, dir.join(leaf), filename, alias)?;
-            files.insert(leaf.as_os_str().to_owned(), binding);
+            let mut path = dir.join(leaf);
+            // Static imports of lua51.dll must bind to the VM's own DLL.
+            if !vm_dll {
+                path = storage.bind(&mut file, filename, path)?;
+            }
+            if alias != filename {
+                path = storage.bind(&mut file, &alias, path)?;
+            }
+            files.insert(leaf.as_os_str().to_owned(), Binding { path, alias });
         }
         file.write_all(b"</assembly>")?;
         drop(file);
@@ -604,6 +593,7 @@ pub(crate) fn install_loaders(
     let native_dir = dir.to_owned();
     let canonical_dir = fs::canonicalize(dir).unwrap_or_else(|_| native_dir.clone());
     let ffi_root = canonical_dir.clone();
+    let ffi_lib_dir = lib_dir.to_owned();
     let ffi_modules = modules.clone();
     ffi.set(
         "load",
@@ -616,9 +606,11 @@ pub(crate) fn install_loaders(
                     || path.is_absolute()
                         && fs::canonicalize(path).is_ok_and(|p| p.starts_with(&ffi_root))
                 {
-                    let module = ffi_modules.load(path, &ffi_root)?;
-                    args[0] = Value::String(lua.create_string(&module.alias)?);
-                    return module.context.with(|| load.call::<Value>(args));
+                    let module = ffi_modules.load(path, &ffi_root, &ffi_lib_dir)?;
+                    if let Some((context, alias)) = &module.shadow {
+                        args[0] = Value::String(lua.create_string(alias)?);
+                        return context.with(|| load.call::<Value>(args));
+                    }
                 }
             }
             load.call(args)
@@ -631,7 +623,8 @@ pub(crate) fn install_loaders(
         let package = package.clone();
         let modules = modules.clone();
         let native_root = canonical_dir.clone();
-        let roots = [dir.to_owned(), lib_dir.to_owned()];
+        let native_dir = dir.to_owned();
+        let lib_dir = lib_dir.to_owned();
         let default_cpath = default_cpath.clone();
         loaders.raw_set(
             index,
@@ -655,8 +648,8 @@ pub(crate) fn install_loaders(
                 let path = if cpath.as_ref() == default_cpath {
                     // The host knows both roots, including literal ';' or a verbatim path prefix.
                     let filename = format!("{search}.dll");
-                    roots
-                        .iter()
+                    [&native_dir, &lib_dir]
+                        .into_iter()
                         .map(|dir| dir.join(&filename))
                         .find(|p| p.is_file())
                 } else {
@@ -668,7 +661,7 @@ pub(crate) fn install_loaders(
                 let Some(path) = path else {
                     return original.call(name);
                 };
-                let module = modules.load(&path, &native_root)?;
+                let module = modules.load(&path, &native_root, &lib_dir)?;
                 // Lua 5.1 strips the prefix through the first '-' and translates dots to underscores.
                 let suffix = module_name
                     .split_once('-')
@@ -691,7 +684,10 @@ pub(crate) fn install_loaders(
                 let bytecode = CString::new(format!("luaJIT_BC_{suffix}")).into_lua_err()?;
                 // SAFETY: The cached library and the NUL-terminated export name are both live.
                 if unsafe { GetProcAddress(*module.library, PCSTR(bytecode.as_ptr().cast())) }.is_some() {
-                    return module.context.with(|| original.call(name));
+                    return match &module.shadow {
+                        Some((context, _)) => context.with(|| original.call(name)),
+                        None => original.call(name),
+                    };
                 }
                 let path = path.display();
                 if root {
@@ -786,22 +782,16 @@ mod tests {
             "Island alias cleanup {}-{nonce}",
             std::process::id()
         ));
-        fs::create_dir(&dir)?;
-        let manifest = dir.join("assembly.manifest");
+        let (files, manifest) = AssemblyFiles::private(dir.clone())?;
+        drop(manifest);
         let lock = fs::File::options()
-            .create_new(true)
             .write(true)
             .share_mode(FILE_SHARE_READ.0)
-            .open(&manifest)?;
+            .open(&files.manifest)?;
         assert_eq!(
-            fs::remove_file(&manifest).unwrap_err().raw_os_error(),
+            fs::remove_file(&files.manifest).unwrap_err().raw_os_error(),
             Some(32)
         );
-        let files = AssemblyFiles {
-            manifest,
-            private_dir: Some(dir.clone()),
-            aliases: Vec::new(),
-        };
         thread::scope(|scope| {
             scope.spawn(move || {
                 thread::sleep(Duration::from_millis(60));

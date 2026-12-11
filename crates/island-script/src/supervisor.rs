@@ -6,7 +6,7 @@ use crate::{
     discovery::discover_watching,
     mailbox::Retirement,
     shadow,
-    watch::{Changes, Notifications, Wake, WatchSet},
+    watch::{Change, Changes, Notifications, Wake, WatchSet},
 };
 use island_core::stage::Input;
 use std::{
@@ -241,6 +241,7 @@ fn supervise(
         session,
         changes,
         watches: WatchSet::default(),
+        deferred: Changes::default(),
         generation: 0,
         idle_visible: None,
     };
@@ -259,6 +260,8 @@ struct Coordinator {
     paths: RuntimePaths,
     watches: WatchSet,
     changes: Arc<Notifications>,
+    // A failed discovery keeps the last configuration and all edits since it was read.
+    deferred: Changes,
     generation: u64,
     idle_visible: Option<bool>,
 }
@@ -271,7 +274,7 @@ impl Coordinator {
         self.watches.update(
             &config,
             &[config.join("plugins")],
-            &Changes::default(),
+            &self.deferred,
             &self.changes,
         )?;
         let _ = armed.send(());
@@ -284,7 +287,7 @@ impl Coordinator {
                     &format!("Safe Mode 已停用插件 {id}"),
                 )));
         }
-        self.rescan(&Changes::default(), true);
+        self.rescan(true);
         let mut healthy = self
             .session
             .initializing
@@ -300,15 +303,19 @@ impl Coordinator {
                     self.session.healthy()?;
                     healthy = None;
                 }
-                Wake::Saved(changes) => self.rescan(&changes, false),
+                Wake::Saved(changes) => {
+                    self.deferred.merge(changes);
+                    self.rescan(false);
+                }
             }
         }
     }
 
-    fn rescan(&mut self, edits: &Changes, startup: bool) {
+    fn rescan(&mut self, startup: bool) {
         let config = &self.paths.config_dir;
         let result = discover_watching(config, |dirs| {
-            self.watches.update(config, dirs, edits, &self.changes)
+            self.watches
+                .update(config, dirs, &self.deferred, &self.changes)
         });
         let found = match result {
             Ok(found) => found,
@@ -317,14 +324,14 @@ impl Coordinator {
                 return;
             }
         };
+        let edits = std::mem::take(&mut self.deferred);
         let idle = found.idle_visible.unwrap_or(true);
         if self.idle_visible != Some(idle) {
             self.host.out.control(Input::IdleVisible(idle));
             self.idle_visible = Some(idle);
         }
         let config_changed = startup
-            || edits.overflow
-            || edits.paths.iter().any(|p| {
+            || edits.affects(|p, _| {
                 p.parent() == Some(config)
                     && p.file_name()
                         .is_some_and(|n| n.eq_ignore_ascii_case("config.toml"))
@@ -351,7 +358,7 @@ impl Coordinator {
                 spec.policy.enabled = false;
             }
             let id = spec.id.clone();
-            if let Err(error) = self.apply(spec, edits, config_changed, startup) {
+            if let Err(error) = self.apply(spec, &edits, config_changed, startup) {
                 tracing::warn!(plugin = %id, %error, "updating plugin generation");
             }
         }
@@ -479,20 +486,25 @@ fn touched(spec: &PluginSpec, edits: &Changes) -> bool {
         .source
         .parent()
         .expect("discovered entry has a directory");
-    edits.overflow
-        || edits.paths.iter().any(|path| {
-            spec.source.starts_with(path)
-                || if spec.directory_plugin {
-                    path.starts_with(dir)
-                        && (path.extension().is_none()
-                            || path.extension().is_some_and(|e| {
-                                e.eq_ignore_ascii_case("lua") || e.eq_ignore_ascii_case("dll")
-                            }))
-                } else {
-                    path.parent() == Some(dir)
-                        && path
-                            .extension()
-                            .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+    edits.affects(|path, change| {
+        // Writes below a watched directory also change its own timestamp.
+        if path == spec.source || change == Change::Entry && spec.source.starts_with(path) {
+            return true;
+        }
+        if spec.directory_plugin {
+            path.starts_with(dir)
+                && match path.extension() {
+                    Some(ext) => ext.eq_ignore_ascii_case("lua") || ext.eq_ignore_ascii_case("dll"),
+                    None => change == Change::Entry,
                 }
-        })
+        } else {
+            path.parent() == Some(dir)
+                && path
+                    .file_name()
+                    .is_some_and(|n| !n.as_encoded_bytes().starts_with(b"."))
+                && path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+        }
+    })
 }

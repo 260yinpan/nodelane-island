@@ -1,14 +1,16 @@
 use super::support::*;
 use island_core::{
+    Stage,
     activity::{
         ActivityId, ActivitySnapshot, ActivityViews, AlertEndReason, AlertSnapshot, ChannelPolicy,
         DEFAULT_ACTIVITY_CHANNEL, DEFAULT_ALERT_CHANNEL, DEFAULT_ALERT_TTL, ExpandedSize,
         HOST_ALERT_CHANNEL, HostCommand, Presentation,
     },
     arbiter::Owner,
+    geometry::Viewport,
     layout::{self, Monospace, NodeId, Slot},
-    stage::StageEvent,
-    view::{Color, View, ViewKind},
+    stage::{Input, StageEvent},
+    view::{Color, Rect, View, ViewKind},
 };
 use island_script::{PluginEvent, PluginHost, UnloadResult, discover};
 use std::{fs, path::Path, time::Duration};
@@ -299,6 +301,7 @@ fn alert_view_tables_publish_and_update_in_place_and_replacement_retires_old_han
     assert!(host.route(click.clone()));
     let patched = alert(&host);
     assert_eq!(patched.id, first.id);
+    assert!(first.revision > 0 && patched.revision > first.revision);
     assert_eq!(text(&patched.views.expanded.center), "patched");
     assert_eq!(patched.duration, Some(Duration::from_millis(2500)));
     assert_eq!(patched.ttl, Duration::from_millis(9250));
@@ -306,6 +309,7 @@ fn alert_view_tables_publish_and_update_in_place_and_replacement_retires_old_han
     assert!(host.route(click.clone()));
     let replacement = alert(&host);
     assert_eq!(replacement.id, first.id);
+    assert!(replacement.revision > patched.revision);
     assert_eq!(text(&replacement.views.expanded.center), "replacement");
     assert_eq!(
         (&*replacement.channel, replacement.duration, replacement.ttl),
@@ -316,6 +320,7 @@ fn alert_view_tables_publish_and_update_in_place_and_replacement_retires_old_han
     host.route(click);
     host.route(StageEvent::AlertEnded(
         first.id.clone(),
+        replacement.revision,
         AlertEndReason::User,
     ));
     assert!(host.send(
@@ -324,6 +329,125 @@ fn alert_view_tables_publish_and_update_in_place_and_replacement_retires_old_han
     ));
     assert_eq!(activity(&host).id, ActivityId::new("messages", "ack"));
     assert!(host.try_recv().is_none());
+}
+
+#[test]
+fn named_alert_survives_an_end_already_in_the_inbox() {
+    fn stage_event(stage: &mut Stage<Monospace>) -> StageEvent {
+        let mut events = stage.drain_events();
+        let event = events.next().expect("Stage ended the Alert");
+        assert!(events.next().is_none(), "one end per Alert");
+        event
+    }
+
+    let f = Fixture::new();
+    let resume = Gate::new();
+    f.plugin(
+        "messages",
+        &r#"
+        local ui, ffi = island.ui, require "ffi"
+        ffi.cdef [[unsigned long WaitForSingleObject(void*, unsigned long);]]
+        local current
+        local function publish()
+            current = island.alert {
+                id = "low", duration = 1,
+                view = {expanded = {bottom = ui.button(ui.text("OK"), function()
+                    island.activity {id = "clicked"}
+                end)}},
+                on_end = function(reason) island.activity {id = reason} end,
+            }
+        end
+        island.on("publish", publish)
+        island.on("refresh", function() current:update {} end)
+        island.on("dismiss", function() current:dismiss() end)
+        island.alert {id = "low", on_end = function() error("stale callback") end}
+        assert(ffi.C.WaitForSingleObject(ffi.cast("void*", GATE), 5000) == 0)
+        publish()
+    "#
+        .replace("GATE", &resume.raw().to_string()),
+    );
+    let host = f.start();
+    let send = |name: &str| {
+        assert!(host.send(
+            "messages",
+            PluginEvent::Custom {
+                name: name.into(),
+                payload: None,
+            }
+        ))
+    };
+    let screen = Rect::new(0., 0., 1280., 720.);
+    let mut stage = Stage::new(
+        Viewport {
+            monitor: screen,
+            work: screen,
+        },
+        true,
+        Monospace,
+    );
+    let now = Duration::ZERO;
+    stage.handle(Input::Hidden(true), now);
+    let first = alert(&host);
+    let id = first.id.clone();
+    let revision = first.revision;
+    stage.handle(Input::Command(HostCommand::Alert(Box::new(first))), now);
+    let stale = stage_event(&mut stage);
+    assert_eq!(
+        stale,
+        StageEvent::AlertEnded(id.clone(), revision, AlertEndReason::Suppressed)
+    );
+    assert!(host.route(stale));
+    // Lua republishes the id before its top-level script returns to the pump.
+    resume.open();
+    let second = alert(&host);
+    let click = button(Owner::Alert(id.clone()), &second.views, 0);
+    stage.handle(Input::Hidden(false), now);
+    stage.handle(Input::Command(HostCommand::Alert(Box::new(second))), now);
+    assert!(host.route(click));
+    assert_eq!(activity(&host).id, ActivityId::new("messages", "clicked"));
+
+    send("refresh");
+    let updated = alert(&host);
+    let revision = updated.revision;
+    stage.handle(Input::Command(HostCommand::Alert(Box::new(updated))), now);
+    stage.advance(1., Duration::from_secs(1));
+    let timeout = stage_event(&mut stage);
+    assert_eq!(
+        timeout,
+        StageEvent::AlertEnded(id.clone(), revision, AlertEndReason::Timeout)
+    );
+    assert!(host.route(timeout.clone()));
+    assert_eq!(activity(&host).id, ActivityId::new("messages", "timeout"));
+
+    send("publish");
+    assert_eq!(alert(&host).id, id);
+    assert!(host.route(timeout));
+    send("dismiss");
+    assert_eq!(next(&host), HostCommand::Dismiss(id));
+    assert!(host.try_recv().is_none());
+}
+
+#[test]
+fn delayed_end_from_a_retired_vm_keeps_the_successors_published_alert() {
+    let f = Fixture::new();
+    f.plugin("messages", "island.alert {id = 'low'}");
+    let mut host = f.start();
+    let first = alert(&host);
+    let spec = host.plugins()[0].clone();
+    // SAFETY: Reload uses the same trusted fixture as the first VM.
+    let previous = unsafe { host.reload(spec, None) }.unwrap();
+    assert_eq!(previous, UnloadResult::Exited);
+    assert_eq!(next(&host), HostCommand::Dismiss(first.id.clone()));
+    let second = alert(&host);
+    assert_eq!(second.id, first.id);
+    assert!(second.revision > first.revision);
+    assert!(host.route(StageEvent::AlertEnded(
+        first.id,
+        first.revision,
+        AlertEndReason::Timeout
+    )));
+    assert_eq!(host.unload("messages"), UnloadResult::Exited);
+    assert_eq!(host.drain(), [HostCommand::Dismiss(second.id)]);
 }
 
 #[test]
@@ -348,20 +472,18 @@ fn each_alert_reports_its_end_reason_once_to_the_latest_callback() {
     );
     let host = f.start();
     // A consumer may see both snapshots for an id before the mailbox can coalesce them.
-    let mut ids = Vec::new();
+    let mut published = std::collections::BTreeMap::new();
     loop {
         match next(&host) {
             HostCommand::Alert(a) => {
                 assert_eq!((a.duration, a.ttl), (Some(Duration::ZERO), Duration::ZERO));
-                if !ids.contains(&a.id) {
-                    ids.push(a.id);
-                }
+                published.insert(a.id, a.revision);
             }
             HostCommand::Upsert(a) if &*a.id.id == "ready" => break,
             other => panic!("unexpected startup command {other:?}"),
         }
     }
-    assert_eq!(ids.len(), 5, "anonymous Alert ids must be distinct");
+    assert_eq!(published.len(), 5, "anonymous Alert ids must be distinct");
     let reasons = [
         (AlertEndReason::Timeout, "timeout"),
         (AlertEndReason::User, "user"),
@@ -369,8 +491,8 @@ fn each_alert_reports_its_end_reason_once_to_the_latest_callback() {
         (AlertEndReason::Suppressed, "suppressed"),
         (AlertEndReason::Expired, "expired"),
     ];
-    for (id, (reason, expected)) in ids.into_iter().zip(reasons) {
-        let ended = StageEvent::AlertEnded(id, reason);
+    for ((id, revision), (reason, expected)) in published.into_iter().zip(reasons) {
+        let ended = StageEvent::AlertEnded(id, revision, reason);
         assert!(host.route(ended.clone()));
         assert_eq!(activity(&host).id, ActivityId::new("reasons", expected));
         host.route(ended);

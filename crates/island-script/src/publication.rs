@@ -1,6 +1,6 @@
 //! Activity and Alert state owned by a single plugin thread.
 use crate::{
-    mailbox::Sender,
+    mailbox::{Sender, next_alert_revision},
     ui::{self, Buttons},
 };
 use island_core::{
@@ -15,7 +15,7 @@ use island_core::{
 use mlua::{Error, Function, Lua, Result, Table, UserData, UserDataFields, UserDataMethods, Value};
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry},
     rc::{Rc, Weak},
     sync::Arc,
     time::Duration,
@@ -198,6 +198,7 @@ enum AlertView {
 
 #[derive(Clone)]
 struct Alert {
+    revision: u64,
     channel: Arc<str>,
     duration: Option<Duration>,
     ttl: Duration,
@@ -209,6 +210,7 @@ struct Alert {
 impl Default for Alert {
     fn default() -> Self {
         Self {
+            revision: 0,
             channel: DEFAULT_ALERT_CHANNEL.into(),
             duration: None,
             ttl: DEFAULT_ALERT_TTL,
@@ -241,14 +243,16 @@ impl Alert {
         Ok(self)
     }
 
-    fn snapshot(&self, id: &AlertId) -> Result<(HostCommand, Buttons)> {
+    fn snapshot(&mut self, id: &AlertId) -> Result<(HostCommand, Buttons)> {
         let (views, buttons) = match &self.view {
             Some(AlertView::Function(view)) => ui::views(view.call(())?)?,
             Some(AlertView::Table(table)) => ui::views(table.clone())?,
             None => Default::default(),
         };
+        self.revision = next_alert_revision();
         let snapshot = AlertSnapshot {
             id: id.clone(),
+            revision: self.revision,
             channel: self.channel.clone(),
             duration: self.duration,
             ttl: self.ttl,
@@ -263,7 +267,7 @@ impl UserData for Handle<Alert> {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("update", |_, this, patch: Table| {
             if let Some(alert) = this.spec() {
-                let alert = alert.patch(patch)?;
+                let mut alert = alert.patch(patch)?;
                 let snapshot = alert.snapshot(&this.id)?;
                 this.update(alert, snapshot);
             }
@@ -294,13 +298,17 @@ impl Publications {
         Ok(())
     }
 
-    pub(crate) fn ended(&self, id: &AlertId, reason: AlertEndReason) -> Result<()> {
-        let on_end = self
-            .alerts
-            .live
-            .borrow_mut()
-            .remove(id)
-            .and_then(|live| live.borrow().spec.on_end.clone());
+    pub(crate) fn ended(&self, id: &AlertId, revision: u64, reason: AlertEndReason) -> Result<()> {
+        let on_end = {
+            let mut alerts = self.alerts.live.borrow_mut();
+            let Entry::Occupied(entry) = alerts.entry(id.clone()) else {
+                return Ok(());
+            };
+            if entry.get().borrow().spec.revision != revision {
+                return Ok(());
+            }
+            entry.remove().borrow().spec.on_end.clone()
+        };
         if let Some(on_end) = on_end {
             on_end.call::<()>(match reason {
                 AlertEndReason::Timeout => "timeout",
@@ -362,7 +370,7 @@ pub(crate) fn install(
                     }
                 },
             };
-            let alert = Alert::default().patch(spec)?;
+            let mut alert = Alert::default().patch(spec)?;
             let snapshot = alert.snapshot(&id)?;
             Ok(registry.insert(id, alert, snapshot))
         })?,

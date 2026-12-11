@@ -5,13 +5,15 @@ mod files;
 mod fs_retry;
 #[path = "common/native_fixture.rs"]
 mod native_fixture;
+#[path = "shadow/official_libs.rs"]
+mod official_libs;
 use files::Files;
 use island_core::activity::HostCommand;
 use island_script::{PluginEvent, PluginHost, UnloadResult, discover};
 use std::{
     ffi::OsString,
     fs,
-    os::windows::ffi::OsStringExt,
+    os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     process::Command,
     sync::atomic::Ordering,
@@ -19,7 +21,7 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{HANDLE, WAIT_OBJECT_0},
+        Foundation::{HANDLE, MAX_PATH, WAIT_OBJECT_0},
         System::{
             LibraryLoader::{GetModuleFileNameW, GetModuleHandleW},
             Threading::{
@@ -109,6 +111,47 @@ fn install(dir: &Path) {
     fs::copy(dir.join(DEP), dir.join(UNUSED)).unwrap();
 }
 
+#[test]
+fn plugin_loads_the_shipped_libraries_in_place_without_writing_loader_files()
+-> Result<(), Box<dyn std::error::Error>> {
+    let f = Files::new();
+    let lib = f.0.join("lib");
+    let shipped = lib.join("island");
+    fs::create_dir_all(&shipped)?;
+    for (name, source) in official_libs::artifacts() {
+        fs::copy(source, shipped.join(format!("{name}.dll")))?;
+    }
+    fs::write(lib.join("broken.dll"), b"incomplete image")?;
+    let shadow = f.0.join("shadow/shipped/1");
+    fs::create_dir_all(&shadow)?;
+    f.entry(
+        Path::new("shipped.lua"),
+        "shipped",
+        r#"
+        assert(not pcall(require, "broken"))
+        assert(require("island.utf8").len("灵动岛") == 3)
+        assert(type(require("island.http").get) == "function")
+        assert(type(require("island.process").run) == "function")
+        island.activity {id="ready"}
+    "#,
+    );
+    let spec = discover(&f.0)?.plugins.remove(0);
+    let mut host = PluginHost::new(&lib)?;
+    // SAFETY: The entry calls the three workspace DLLs. The invalid image cannot execute.
+    unsafe { host.load(spec, Some(&shadow)) }?;
+    ready(&host, "ready");
+    for name in ["utf8.dll", "http.dll", "process.dll"] {
+        let path = shipped.join(name).canonicalize()?;
+        assert_eq!(module_filename(&path).canonicalize()?, path);
+    }
+    assert_eq!(lib.read_dir()?.count(), 2);
+    assert_eq!(shipped.read_dir()?.count(), 3);
+    assert_eq!(shadow.read_dir()?.count(), 0);
+    assert_eq!(host.unload("shipped"), UnloadResult::Exited);
+    fs::remove_dir_all(lib)?;
+    Ok(())
+}
+
 // Set ISLAND_TEST_SHADOW_PARENT to a writable parent on another volume to test that layout.
 fn alternate_volume(f: &Files) -> Option<Files> {
     std::env::var_os("ISLAND_TEST_SHADOW_PARENT").map(|parent| {
@@ -125,8 +168,14 @@ fn require_and_ffi_bind_unicode_siblings_while_an_abandoned_generation_is_still_
     let mut spec = discover(&f.0).unwrap().plugins.remove(0);
     let alternate = alternate_volume(&f);
     let base = alternate.as_ref().unwrap_or(&f);
-    let first = base.0.join("shadow/native/1");
-    let second = base.0.join("shadow/native/2");
+    let component = "long-parent-".repeat(10);
+    let shadow = base
+        .0
+        .join(&component)
+        .join(&component)
+        .join("shadow/native");
+    let first = shadow.join("1");
+    let second = shadow.join("2");
     for dir in [&first, &second] {
         install(dir);
     }
@@ -170,6 +219,12 @@ fn require_and_ffi_bind_unicode_siblings_while_an_abandoned_generation_is_still_
         for file in [MAIN, DEP] {
             let original = dir.join(file).canonicalize().unwrap();
             let reported = module_filename(&original);
+            let units = reported.as_os_str().encode_wide().count();
+            eprintln!("Loaded {file} from a path of {units} UTF-16 code units");
+            assert!(
+                units > MAX_PATH as usize,
+                "loaded path has {units} UTF-16 units: {reported:?}"
+            );
             assert!(
                 reported.starts_with(dir) || reported.starts_with(dir.canonicalize().unwrap()),
                 "GetModuleFileNameW returned {reported:?} outside {dir:?}"
@@ -240,18 +295,26 @@ fn a_read_only_native_directory_loads_without_installing_loader_files_beside_it(
 fn an_abrupt_process_exit_leaves_loader_files_in_the_generation() {
     const TEST: &str = "an_abrupt_process_exit_leaves_loader_files_in_the_generation";
     const CHILD_ROOT: &str = "ISLAND_SHADOW_EXIT_TEST_ROOT";
+    const GENERATION: &str = "影子 🐚 & %TEMP%;/shadow/disposable/1";
     if let Some(root) = std::env::var_os(CHILD_ROOT) {
         let root = Path::new(&root);
         let spec = discover(root).unwrap().plugins.remove(0);
-        let mut host = PluginHost::new(&root.join("lib")).unwrap();
-        let generation = root.join("shadow/disposable/1");
+        let shipped = root.join("lib");
+        let mut host = PluginHost::new(&shipped).unwrap();
+        let generation = root.join(GENERATION);
         // SAFETY: The parent installed this test's own module and entry.
         unsafe { host.load(spec, Some(&generation)) }.unwrap();
         ready(&host, "ready");
+        for name in ["shipped-island_native_fixture.dll", "island_native_dep.dll"] {
+            let path = shipped.join(name).canonicalize().unwrap();
+            assert_eq!(module_filename(&path).canonicalize().unwrap(), path);
+        }
         // Exit without running VM or loader destructors, as after a native crash.
         std::process::exit(0);
     }
-    let f = Files::new();
+    // Windows splits its altered DLL search path on ';' when resolving a private import.
+    // The plugin's SxS bindings still resolve literal semicolons in its generation.
+    let f = Files::in_temp("Island installed libraries");
     let alternate = alternate_volume(&f);
     let base = alternate.as_ref().unwrap_or(&f);
     base.entry(
@@ -266,7 +329,7 @@ fn an_abrupt_process_exit_leaves_loader_files_in_the_generation() {
         island.activity {id="ready"}
     "#,
     );
-    let generation = base.0.join("shadow/disposable/1");
+    let generation = base.0.join(GENERATION);
     install(&generation);
     let shipped = base.0.join("lib");
     native_fixture::install(&shipped).unwrap();
@@ -292,6 +355,8 @@ fn an_abrupt_process_exit_leaves_loader_files_in_the_generation() {
     );
     assert_eq!(system_temp.read_dir().unwrap().count(), 0);
     assert_eq!(shipped.read_dir().unwrap().count(), 2);
+    // Only the plugin DLLs in 原生 need a generation manifest.
+    assert_eq!(generation.read_dir().unwrap().count(), 1);
     fs::remove_dir_all(&generation).expect("one directory removes the abandoned loader artifacts");
     assert!(!generation.exists());
 }

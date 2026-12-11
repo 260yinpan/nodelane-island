@@ -247,7 +247,11 @@ fn dock_alerts_keep_a_short_resident_in_full_compact_and_prominent_does_not_rest
         assert!(h.stage.arbiter().decision().expanded.is_none());
         assert_eq!(
             h.stage.drain_events().collect::<Vec<_>>(),
-            [StageEvent::AlertEnded(id("incoming"), AlertEndReason::User)]
+            [StageEvent::AlertEnded(
+                id("incoming"),
+                0,
+                AlertEndReason::User
+            )]
         );
     }
 }
@@ -284,7 +288,7 @@ fn clicking_another_blob_queues_the_banner_with_remaining_stay_then_its_anchor_d
     );
     assert_eq!(
         h.stage.drain_events().collect::<Vec<_>>(),
-        [StageEvent::AlertEnded(id("first"), AlertEndReason::User)]
+        [StageEvent::AlertEnded(id("first"), 0, AlertEndReason::User)]
     );
 }
 

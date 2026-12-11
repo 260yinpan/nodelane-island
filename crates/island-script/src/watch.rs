@@ -30,20 +30,59 @@ use windows::Win32::{
 };
 
 const DEBOUNCE: Duration = Duration::from_millis(150);
+const MAX_PATHS: usize = 4096;
 
-#[derive(Default)]
-pub(crate) struct Changes {
-    pub paths: BTreeSet<PathBuf>,
-    pub overflow: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Change {
+    /// Size or last-write time, including the timestamp on a file's parent directory.
+    Modified,
+    /// An entry was added, removed or renamed, or its watch was lost.
+    Entry,
+}
+
+pub(crate) enum Changes {
+    Paths(BTreeMap<PathBuf, Change>),
+    Overflow,
+}
+
+impl Default for Changes {
+    fn default() -> Self {
+        Self::Paths(BTreeMap::new())
+    }
 }
 
 impl Changes {
-    fn insert(&mut self, path: PathBuf) {
-        if self.paths.len() >= 4096 {
-            self.overflow = true;
-            self.paths.clear();
-        } else if !self.overflow {
-            self.paths.insert(path);
+    fn insert(&mut self, path: PathBuf, change: Change) {
+        if let Self::Paths(paths) = self {
+            // A later timestamp write must not hide replacement of a watched directory.
+            if change == Change::Entry {
+                paths.insert(path, change);
+            } else {
+                paths.entry(path).or_insert(change);
+            }
+            if paths.len() > MAX_PATHS {
+                *self = Self::Overflow;
+            }
+        }
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        match (&mut *self, other) {
+            (Self::Paths(paths), incoming) if paths.is_empty() => *self = incoming,
+            (Self::Paths(_), Self::Paths(paths)) => {
+                for (path, change) in paths {
+                    self.insert(path, change);
+                }
+            }
+            _ => *self = Self::Overflow,
+        }
+    }
+
+    /// Once the path list overflows, every watched path may have changed.
+    pub fn affects(&self, mut matches: impl FnMut(&Path, Change) -> bool) -> bool {
+        match self {
+            Self::Paths(paths) => paths.iter().any(|(path, &change)| matches(path, change)),
+            Self::Overflow => true,
         }
     }
 }
@@ -79,14 +118,11 @@ impl Notifications {
     }
 
     fn changed(&self, changes: Changes) {
-        if changes.paths.is_empty() && !changes.overflow {
+        if matches!(&changes, Changes::Paths(paths) if paths.is_empty()) {
             return;
         }
         let mut p = self.pending.lock().expect("file notifications");
-        p.changes.overflow |= changes.overflow;
-        for path in changes.paths {
-            p.changes.insert(path);
-        }
+        p.changes.merge(changes);
         let now = Instant::now();
         let first = *p.first_edit.get_or_insert(now);
         // Use the trailing edge for a normal save; continuous writes in an unrelated
@@ -100,10 +136,7 @@ impl Notifications {
     }
 
     pub fn changed_path(&self, path: PathBuf) {
-        self.changed(Changes {
-            paths: BTreeSet::from([path]),
-            ..Changes::default()
-        });
+        self.changed(Changes::Paths(BTreeMap::from([(path, Change::Entry)])));
     }
 
     pub fn wait(&self, healthy: Option<Instant>) -> Wake {
@@ -141,13 +174,13 @@ struct Interest {
 }
 
 impl Interest {
-    fn accepts(&self, path: &Path, modified: bool) -> bool {
+    fn accepts(&self, path: &Path, change: Change) -> bool {
         if self.subtree {
             path.components()
                 .next()
                 .is_some_and(|c| !c.as_os_str().as_encoded_bytes().starts_with(b"."))
         } else {
-            (!modified || path.as_os_str().eq_ignore_ascii_case("config.toml"))
+            (change == Change::Entry || path.as_os_str().eq_ignore_ascii_case("config.toml"))
                 && self
                     .entries
                     .iter()
@@ -190,22 +223,25 @@ impl WatchSet {
                     .insert(first.as_os_str().to_owned());
             }
         }
-        self.0.retain(|path, watch| {
-            watch.worker.as_ref().is_some_and(|w| !w.is_finished())
-                && plan.get(path) == Some(&watch.interest)
-                && !edits.paths.iter().any(|edit| path.starts_with(edit))
-        });
+        self.0.retain(|path, _| plan.contains_key(path));
         for (path, interest) in plan {
-            if let std::collections::btree_map::Entry::Vacant(entry) = self.0.entry(path.clone()) {
-                match Watch::start(&path, interest, notifications.clone()) {
-                    Ok(watch) => {
-                        entry.insert(watch);
-                    }
-                    Err(error) if path != config => {
-                        tracing::warn!(path = %path.display(), %error, "watching plugin directory")
-                    }
-                    Err(error) => return Err(error),
+            if self.0.get(&path).is_some_and(|watch| {
+                watch.worker.as_ref().is_some_and(|w| !w.is_finished())
+                    && watch.interest == interest
+                    && !edits.affects(|edit, kind| kind == Change::Entry && path.starts_with(edit))
+            }) {
+                continue;
+            }
+            // An overflow can require rearming even the config watch. Keep the old
+            // registration until its replacement is listening for concurrent saves.
+            match Watch::start(&path, interest, notifications.clone()) {
+                Ok(watch) => {
+                    self.0.insert(path, watch);
                 }
+                Err(error) if path != config => {
+                    tracing::warn!(path = %path.display(), %error, "watching plugin directory")
+                }
+                Err(error) => return Err(error),
             }
         }
         Ok(())
@@ -349,8 +385,13 @@ fn parse_changes(root: &Path, interest: &Interest, mut bytes: &[u8]) -> Changes 
             .map(|u| u16::from_le_bytes([u[0], u[1]]))
             .collect();
         let relative = PathBuf::from(OsString::from_wide(&units));
-        if interest.accepts(&relative, word(4) == FILE_ACTION_MODIFIED.0 as usize) {
-            changes.insert(root.join(relative));
+        let change = if word(4) == FILE_ACTION_MODIFIED.0 as usize {
+            Change::Modified
+        } else {
+            Change::Entry
+        };
+        if interest.accepts(&relative, change) {
+            changes.insert(root.join(relative), change);
         }
         if next == 0 {
             return changes;
@@ -361,6 +402,51 @@ fn parse_changes(root: &Path, interest: &Interest, mut bytes: &[u8]) -> Changes 
         bytes = rest;
     }
     // Zero bytes means the kernel's change buffer overflowed. Rescan every generation.
-    changes.overflow = true;
-    changes
+    Changes::Overflow
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directory_replacement_survives_timestamp_changes_in_either_batch() {
+        let dir = Path::new("plugins/dev");
+        for (first, next) in [
+            (Change::Entry, Change::Modified),
+            (Change::Modified, Change::Entry),
+        ] {
+            let batch = |change| Changes::Paths(BTreeMap::from([(dir.into(), change)]));
+            let mut edits = batch(first);
+            edits.merge(batch(next));
+            assert!(edits.affects(|path, change| path == dir && change == Change::Entry));
+        }
+    }
+
+    #[test]
+    fn merged_batches_count_distinct_paths_and_keep_overflow_until_consumed() {
+        let batch = |range: std::ops::Range<usize>| {
+            Changes::Paths(
+                range
+                    .map(|i| (PathBuf::from(i.to_string()), Change::Modified))
+                    .collect(),
+            )
+        };
+        let mut edits = batch(0..MAX_PATHS / 2);
+        edits.merge(batch(MAX_PATHS / 2..MAX_PATHS));
+        edits.merge(batch(0..1));
+        assert!(matches!(&edits, Changes::Paths(paths) if paths.len() == MAX_PATHS));
+        edits.merge(batch(MAX_PATHS..MAX_PATHS + 1));
+        edits.merge(batch(0..1));
+        assert!(matches!(std::mem::take(&mut edits), Changes::Overflow));
+        assert!(!edits.affects(|_, _| true));
+
+        edits.merge(batch(0..1));
+        edits.merge(parse_changes(
+            Path::new("plugins"),
+            &Interest::default(),
+            &[],
+        ));
+        assert!(matches!(edits, Changes::Overflow));
+    }
 }

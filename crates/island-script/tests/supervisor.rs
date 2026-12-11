@@ -1,6 +1,10 @@
 //! Exercise the production coordinator, OS notifications, native loader and outbox.
+#[path = "supervisor/dll_edits.rs"]
+mod dll_edits;
 #[path = "../src/fs_retry.rs"]
 mod fs_retry;
+#[path = "supervisor/grace.rs"]
+mod grace;
 #[path = "common/native_fixture.rs"]
 mod native_fixture;
 
@@ -79,6 +83,13 @@ struct Runtime {
 
 impl Runtime {
     fn open(root: &Path) -> Self {
+        Self::with_sink(root, |input, tx| tx.send(input).is_ok())
+    }
+
+    fn with_sink(
+        root: &Path,
+        mut sink: impl FnMut(Input, &mpsc::Sender<Input>) -> bool + Send + 'static,
+    ) -> Self {
         let routes = PluginRouter::default();
         let paths = RuntimePaths {
             config_dir: root.join("config"),
@@ -89,8 +100,9 @@ impl Runtime {
         let (tx, rx) = mpsc::channel();
         // SAFETY: Only the controlled scripts and workspace DLLs in this temporary directory
         // can run. All deliberate faults execute in disposable child processes.
-        let host = unsafe { Supervisor::start(paths, routes.clone(), move |i| tx.send(i).is_ok()) }
-            .unwrap();
+        let host =
+            unsafe { Supervisor::start(paths, routes.clone(), move |input| sink(input, &tx)) }
+                .unwrap();
         Self {
             host: Some(host),
             routes,

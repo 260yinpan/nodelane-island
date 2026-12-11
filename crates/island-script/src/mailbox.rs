@@ -11,12 +11,12 @@ use island_core::{
     view::{TextStyle, View},
 };
 use std::{
-    collections::{HashMap, HashSet, VecDeque, hash_set},
+    collections::{HashMap, VecDeque, hash_map},
     ops::Range,
     os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
     sync::{
         Arc, Condvar, Mutex, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -27,9 +27,18 @@ use windows::Win32::{
 
 const CAPACITY: usize = 256;
 
+/// A Stage reply can arrive after an id has been reused, even in a successor VM.
+pub(crate) fn next_alert_revision() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .expect("exhausted all Alert revisions")
+}
+
 /// Build a banner on the reserved host Channel. Reusing a host-local id updates that Alert.
 pub fn host_banner(id: &str, message: &str) -> HostCommand {
-    HostCommand::Alert(banner_snapshot(id, message))
+    let mut snapshot = banner_snapshot(id, message);
+    snapshot.revision = next_alert_revision();
+    HostCommand::Alert(snapshot)
 }
 
 fn banner_snapshot(id: &str, message: &str) -> Box<AlertSnapshot> {
@@ -221,9 +230,9 @@ struct Outgoing {
     watchdog: VecDeque<WatchdogBanners>,
     order: VecDeque<Subject>,
     pending: HashMap<Subject, (u64, HostCommand)>,
-    // Only identities actually delivered to the host need retracting on unload.
-    published: HashMap<u64, HashSet<Subject>>,
-    retiring: VecDeque<hash_set::IntoIter<Subject>>,
+    // Track only delivered snapshots, with the last revision for Alerts.
+    published: HashMap<u64, HashMap<Subject, u64>>,
+    retiring: VecDeque<hash_map::IntoKeys<Subject, u64>>,
 }
 
 impl Outgoing {
@@ -251,12 +260,15 @@ impl Outgoing {
     fn pop(&mut self) -> Option<HostCommand> {
         if let Some(mut banners) = self.watchdog.pop_front() {
             let episode = banners.episodes.next().expect("nonempty watchdog slot");
-            if banners.episodes.is_empty() {
-                return Some(HostCommand::Alert(banners.last));
-            }
-            let mut snapshot = banners.last.clone();
-            snapshot.id.id = watchdog_id(banners.generation, episode).into();
-            self.watchdog.push_back(banners);
+            let mut snapshot = if banners.episodes.is_empty() {
+                banners.last
+            } else {
+                let mut snapshot = banners.last.clone();
+                snapshot.id.id = watchdog_id(banners.generation, episode).into();
+                self.watchdog.push_back(banners);
+                snapshot
+            };
+            snapshot.revision = next_alert_revision();
             return Some(HostCommand::Alert(snapshot));
         }
         if let Some(owners) = self.retiring.front_mut() {
@@ -273,9 +285,12 @@ impl Outgoing {
             .expect("one command per queued id");
         if !key.is_host() {
             let ids = self.published.entry(generation).or_default();
-            match command {
-                HostCommand::Upsert(_) | HostCommand::Alert(_) => {
-                    ids.insert(key);
+            match &command {
+                HostCommand::Upsert(_) => {
+                    ids.insert(key, 0);
+                }
+                HostCommand::Alert(snapshot) => {
+                    ids.insert(key, snapshot.revision);
                 }
                 _ => {
                     ids.remove(&key);
@@ -400,15 +415,17 @@ impl Outbox {
         commands
     }
 
-    pub fn alert_ended(&self, generation: u64, id: &AlertId) {
+    pub fn alert_ended(&self, generation: u64, id: &AlertId, revision: u64) {
         if let Some(ids) = self
             .queue
             .lock()
             .expect("outbox lock")
             .published
             .get_mut(&generation)
+            && let hash_map::Entry::Occupied(entry) = ids.entry(Subject::Alert(id.clone()))
+            && *entry.get() == revision
         {
-            ids.remove(&Subject::Alert(id.clone()));
+            entry.remove();
         }
     }
 }
@@ -437,10 +454,10 @@ impl Sender {
             self.retire();
             return true;
         }
-        if let PluginEvent::AlertEnded(id, _) = &event
+        if let PluginEvent::AlertEnded(id, revision, _) = &event
             && let Some(out) = self.out.upgrade()
         {
-            out.alert_ended(self.state.handle, id);
+            out.alert_ended(self.state.handle, id, *revision);
         }
         self.state.is_active() && self.state.inbox.push(event)
     }
@@ -560,15 +577,21 @@ impl Sender {
             self.state.stop();
             return;
         }
-        q.discard_generation(self.state.handle, true);
-        if let Some(mut ids) = q.published.remove(&self.state.handle) {
+        let generation = self.state.handle;
+        if let Some(mut ids) = q.published.remove(&generation) {
             if reason == Retirement::Reload {
-                ids.retain(|id| matches!(id, Subject::Alert(_)));
+                // Grace applies to live Activities. Deliver an explicit finish even
+                // when the Stage has not drained it before retirement.
+                ids.retain(|id, _| {
+                    matches!(id, Subject::Alert(_))
+                        || matches!(q.pending.get(id), Some((g, HostCommand::End(_))) if *g == generation)
+                });
             }
             if !ids.is_empty() {
-                q.retiring.push_back(ids.into_iter());
+                q.retiring.push_back(ids.into_keys());
             }
         }
+        q.discard_generation(generation, true);
         if !q.is_empty() {
             signal(&out.ready);
         }

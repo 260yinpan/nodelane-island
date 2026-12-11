@@ -452,7 +452,7 @@ fn ended(app: &mut App) -> Vec<(AlertId, AlertEndReason)> {
     app.stage
         .drain_events()
         .filter_map(|event| match event {
-            StageEvent::AlertEnded(id, reason) => Some((id, reason)),
+            StageEvent::AlertEnded(id, _, reason) => Some((id, reason)),
             _ => None,
         })
         .collect()

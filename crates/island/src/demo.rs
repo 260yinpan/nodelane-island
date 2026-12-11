@@ -475,7 +475,7 @@ impl Demo {
     }
     fn event(&mut self, out: &InputSender, event: StageEvent) -> Result<(), Error> {
         if self.hidden
-            && matches!(&event,StageEvent::AlertEnded(id,_) if id.id.as_ref()=="critical")
+            && matches!(&event,StageEvent::AlertEnded(id,..) if id.id.as_ref()=="critical")
         {
             self.reveal = Some(Instant::now() + PEEK_DURATION);
         }

@@ -66,7 +66,7 @@ pub enum Input {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum StageEvent {
-    AlertEnded(AlertId, AlertEndReason),
+    AlertEnded(AlertId, u64, AlertEndReason),
     UndeclaredChannel(ChannelId),
     Click {
         owner: Owner,
@@ -432,7 +432,9 @@ impl<M: TextMeasurer> Stage<M> {
     fn collect_notices(&mut self) {
         self.events
             .extend(self.arbiter.drain_notices().map(|n| match n {
-                Notice::AlertEnded(id, r) => StageEvent::AlertEnded(id, r),
+                Notice::AlertEnded(id, revision, reason) => {
+                    StageEvent::AlertEnded(id, revision, reason)
+                }
                 Notice::UndeclaredChannel(c) => StageEvent::UndeclaredChannel(c),
             }));
     }

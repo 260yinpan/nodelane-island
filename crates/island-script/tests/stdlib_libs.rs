@@ -1,4 +1,6 @@
 //! Load the shipped modules through LuaJIT's C loader, exactly as a plugin would.
+#[path = "shadow/official_libs.rs"]
+mod official_libs;
 use island_script::trusted_vm;
 use mlua::{LightUserData, Lua, Table};
 use std::{
@@ -9,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        Arc, OnceLock,
+        Arc,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
@@ -43,49 +45,6 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
-}
-
-fn modules() -> &'static Path {
-    static BUILD: OnceLock<PathBuf> = OnceLock::new();
-    BUILD.get_or_init(|| {
-        // cargo test builds test harnesses for cdylibs. Explicitly build their actual
-        // DLL targets, including when this integration test is run alone on a fresh checkout.
-        let exe = std::env::current_exe().unwrap();
-        let target = exe.ancestors().nth(3).unwrap();
-        let triple = "x86_64-pc-windows-msvc";
-        let target = if target.ends_with(triple) {
-            target.parent().unwrap()
-        } else {
-            target
-        };
-        let output = Command::new(env!("CARGO"))
-            .current_dir(root())
-            .args([
-                "build",
-                "--locked",
-                "--lib",
-                "--target",
-                triple,
-                "--target-dir",
-            ])
-            .arg(target)
-            .args([
-                "-p",
-                "island-utf8",
-                "-p",
-                "island-http",
-                "-p",
-                "island-process",
-            ])
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        target.join(triple).join("debug")
-    })
 }
 
 #[repr(C)]
@@ -154,11 +113,8 @@ impl Fixture {
         let dir = TempDir::new()?;
         let lib = dir.0.join("lib/island");
         fs::create_dir_all(&lib)?;
-        for name in ["utf8", "http", "process"] {
-            fs::copy(
-                modules().join(format!("island_{name}.dll")),
-                lib.join(format!("{name}.dll")),
-            )?;
+        for (name, source) in official_libs::artifacts() {
+            fs::copy(source, lib.join(format!("{name}.dll")))?;
         }
         // SAFETY: Only our test chunks, SDK examples, and freshly built modules run here.
         let lua = unsafe { trusted_vm() };

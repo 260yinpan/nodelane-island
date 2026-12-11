@@ -21,12 +21,10 @@ pub(crate) fn run(stats: bool) -> Result<()> {
                 let local = std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA missing")?;
                 let log = Log::start(&PathBuf::from(local).join("Island/logs"))?;
                 let start = || -> Result<_> {
-                    if cfg!(debug_assertions) {
-                        let exe = std::env::current_exe()?;
-                        prepare_development_libs(
-                            exe.parent().context("missing executable directory")?,
-                        )?;
-                    }
+                    let exe = std::env::current_exe()?;
+                    prepare_development_libs(
+                        exe.parent().context("missing executable directory")?,
+                    )?;
                     let (out, loaded) = input.recv()?;
                     loaded.recv()?;
                     let report = out.clone();
@@ -75,6 +73,9 @@ pub(crate) fn run(stats: bool) -> Result<()> {
 }
 
 fn prepare_development_libs(profile: &Path) -> io::Result<()> {
+    if !profile.join("deps").is_dir() {
+        return Ok(());
+    }
     let lib = profile.join("lib/island");
     // cargo test also builds the official libraries with --target, in the
     // corresponding target/<triple>/<profile> output directory.
@@ -92,27 +93,37 @@ fn prepare_development_libs(profile: &Path) -> io::Result<()> {
     for name in ["utf8", "http", "process"] {
         let installed = lib.join(format!("{name}.dll"));
         let managed = lib.join(format!(".cargo-{name}"));
-        if installed.is_file() && !managed.is_file() {
+        let was_managed = managed.is_file();
+        if installed.is_file() && !was_managed {
             continue;
         }
         let file = format!("island_{name}.dll");
-        if let Some(source) = std::iter::once(profile)
+        let Some(source) = std::iter::once(profile)
             .chain(sibling.as_deref())
             .flat_map(|dir| [dir.join(&file), dir.join("deps").join(&file)])
             .find(|p| p.is_file())
-        {
-            if installed.is_file() && fs::read(&installed)? == fs::read(&source)? {
-                continue;
-            }
-            fs::create_dir_all(&lib)?;
-            let temp = installed.with_extension(format!("{}.tmp", std::process::id()));
-            fs::write(managed, [])?;
-            let update = fs::copy(source, &temp).and_then(|_| fs::rename(&temp, installed));
-            if update.is_err() {
-                let _ = fs::remove_file(&temp);
-            }
-            update?;
+        else {
+            continue;
+        };
+        if installed.is_file() && fs::read(&installed)? == fs::read(&source)? {
+            continue;
         }
+        fs::create_dir_all(&lib)?;
+        let temp = installed.with_extension(format!("{}.tmp", std::process::id()));
+        fs::copy(source, &temp)
+            .and_then(|_| {
+                if !was_managed {
+                    fs::File::create_new(&managed)?;
+                }
+                let publish = fs::rename(&temp, installed);
+                if publish.is_err() && !was_managed {
+                    fs::remove_file(managed)?;
+                }
+                publish
+            })
+            .inspect_err(|_| {
+                let _ = fs::remove_file(&temp);
+            })?;
     }
     Ok(())
 }
@@ -122,27 +133,89 @@ mod tests {
     use super::*;
 
     #[test]
-    fn debug_host_finds_both_cargo_layouts_and_keeps_installed_libraries() -> io::Result<()> {
+    fn cargo_libraries_follow_the_executable_profile_and_keep_unmanaged_files() -> io::Result<()> {
         let root =
             std::env::temp_dir().join(format!("Island development libs {}", std::process::id()));
-        let profile = root.join("debug");
-        let explicit = root.join("x86_64-pc-windows-msvc/debug");
-        fs::create_dir_all(&explicit)?;
-        fs::create_dir_all(profile.join("deps"))?;
-        fs::create_dir_all(profile.join("lib/island"))?;
-        fs::write(profile.join("island_process.dll"), b"process")?;
-        fs::write(explicit.join("island_utf8.dll"), b"utf8")?;
-        fs::write(profile.join("deps/island_http.dll"), b"http")?;
-        fs::write(profile.join("lib/island/http.dll"), b"installed")?;
-        prepare_development_libs(&profile)?;
-        let lib = profile.join("lib/island");
-        assert_eq!(fs::read(lib.join("process.dll"))?, b"process");
-        assert_eq!(fs::read(lib.join("utf8.dll"))?, b"utf8");
-        assert_eq!(fs::read(lib.join("http.dll"))?, b"installed");
-        fs::write(profile.join("island_process.dll"), b"rebuilt")?;
-        prepare_development_libs(&profile)?;
-        assert_eq!(fs::read(lib.join("process.dll"))?, b"rebuilt");
-        assert_eq!(fs::read(lib.join("http.dll"))?, b"installed");
+        for name in ["debug", "release"] {
+            let implicit = root.join(name);
+            let explicit = root.join("x86_64-pc-windows-msvc").join(name);
+            fs::create_dir_all(implicit.join("deps"))?;
+            fs::create_dir_all(explicit.join("deps"))?;
+            fs::write(implicit.join("deps/island_process.dll"), b"process")?;
+            fs::write(explicit.join("island_utf8.dll"), name)?;
+            fs::write(explicit.join("deps/island_http.dll"), b"http")?;
+            for profile in [&implicit, &explicit] {
+                let lib = profile.join("lib/island");
+                fs::create_dir_all(&lib)?;
+                fs::write(lib.join("http.dll"), b"installed")?;
+                prepare_development_libs(profile)?;
+                assert_eq!(fs::read(lib.join("process.dll"))?, b"process");
+                assert_eq!(fs::read_to_string(lib.join("utf8.dll"))?, name);
+                assert!(lib.join(".cargo-process").is_file() && lib.join(".cargo-utf8").is_file());
+                assert_eq!(fs::read(lib.join("http.dll"))?, b"installed");
+                assert!(!lib.join(".cargo-http").exists());
+            }
+            fs::write(implicit.join("deps/island_process.dll"), b"rebuilt")?;
+            prepare_development_libs(&explicit)?;
+            assert_eq!(
+                fs::read(explicit.join("lib/island/process.dll"))?,
+                b"rebuilt"
+            );
+        }
         fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn an_installed_host_ignores_cargo_named_files_without_a_deps_directory() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!("Island distribution {}", std::process::id()));
+        let profile = root.join("release");
+        fs::create_dir_all(&profile)?;
+        for name in ["utf8", "http", "process"] {
+            fs::write(profile.join(format!("island_{name}.dll")), b"unrelated")?;
+        }
+        prepare_development_libs(&profile)?;
+        assert!(!profile.join("lib").exists());
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn a_failed_deployment_preserves_ownership_and_can_be_retried() -> io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let profile =
+            std::env::temp_dir().join(format!("Island failed deployment {}", std::process::id()));
+        fs::create_dir_all(profile.join("deps"))?;
+        prepare_development_libs(&profile)?;
+        assert!(!profile.join("lib").exists());
+        let lib = profile.join("lib/island");
+        let installed = lib.join("utf8.dll");
+        let managed = lib.join(".cargo-utf8");
+        let source = profile.join("island_utf8.dll");
+        fs::write(&source, b"cargo")?;
+        let lock = fs::File::options().read(true).share_mode(0).open(&source)?;
+        assert!(prepare_development_libs(&profile).is_err());
+        assert_eq!(lib.read_dir()?.count(), 0);
+        drop(lock);
+
+        fs::create_dir_all(&managed)?;
+        assert!(prepare_development_libs(&profile).is_err());
+        assert!(!installed.try_exists()?);
+        assert_eq!(lib.read_dir()?.count(), 1);
+        fs::remove_dir(&managed)?;
+        prepare_development_libs(&profile)?;
+        assert!(managed.is_file());
+        assert_eq!(fs::read(&installed)?, b"cargo");
+
+        fs::remove_file(&installed)?;
+        fs::create_dir(&installed)?;
+        assert!(prepare_development_libs(&profile).is_err());
+        assert!(managed.is_file());
+        fs::remove_file(&managed)?;
+        assert!(prepare_development_libs(&profile).is_err());
+        assert_eq!(lib.read_dir()?.count(), 1);
+        fs::remove_dir(&installed)?;
+        fs::write(&installed, b"shipped")?;
+        prepare_development_libs(&profile)?;
+        assert_eq!(fs::read(installed)?, b"shipped");
+        fs::remove_dir_all(profile)
     }
 }

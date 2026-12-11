@@ -8,13 +8,15 @@ pub struct Files(pub PathBuf);
 
 impl Files {
     pub fn new() -> Self {
+        Self::in_temp("Island 影子 🐚 & %TEMP%;")
+    }
+
+    pub fn in_temp(prefix: &str) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         loop {
             let serial = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "Island 影子 🐚 & %TEMP%; {}-{serial}",
-                std::process::id()
-            ));
+            let path =
+                std::env::temp_dir().join(format!("{prefix} {}-{serial}", std::process::id()));
             match fs::create_dir(&path) {
                 Ok(()) => return Self(path),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,

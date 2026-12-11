@@ -44,6 +44,7 @@ fn snapshot(name: &str, priority: u8) -> ActivitySnapshot {
 fn alert(name: &str, channel: &str) -> Input {
     Input::Command(HostCommand::Alert(Box::new(AlertSnapshot {
         id: id(name),
+        revision: 0,
         channel: channel.into(),
         duration: None,
         ttl: DEFAULT_ALERT_TTL,
@@ -322,6 +323,7 @@ fn alert_and_expanded_anchor_cannot_be_dragged_and_clicking_a_banner_button_ends
     h.input(Input::OutsideDown);
     let banner = AlertSnapshot {
         id: id("banner"),
+        revision: 9,
         channel: "alert".into(),
         duration: Some(Duration::from_secs(8)),
         ttl: DEFAULT_ALERT_TTL,
@@ -364,7 +366,7 @@ fn alert_and_expanded_anchor_cannot_be_dragged_and_clicking_a_banner_button_ends
                     children: [].into()
                 },
             },
-            StageEvent::AlertEnded(id("banner"), AlertEndReason::User),
+            StageEvent::AlertEnded(id("banner"), 9, AlertEndReason::User),
         ]
     );
 }
@@ -413,8 +415,8 @@ fn fullscreen_exception_only_reveals_the_permitted_prominent_and_its_anchor() {
     assert_eq!(
         h.stage.drain_events().collect::<Vec<_>>(),
         [
-            StageEvent::AlertEnded(id("suppressed"), AlertEndReason::Suppressed),
-            StageEvent::AlertEnded(id("permitted"), AlertEndReason::User),
+            StageEvent::AlertEnded(id("suppressed"), 0, AlertEndReason::Suppressed),
+            StageEvent::AlertEnded(id("permitted"), 0, AlertEndReason::User),
         ]
     );
 }
@@ -659,8 +661,8 @@ fn outside_click_resumes_the_queue_without_leaving_the_next_banner_hovered() {
     assert_eq!(
         h.stage.drain_events().collect::<Vec<_>>(),
         [
-            StageEvent::AlertEnded(id("first"), AlertEndReason::User),
-            StageEvent::AlertEnded(id("queued"), AlertEndReason::Timeout),
+            StageEvent::AlertEnded(id("first"), 0, AlertEndReason::User),
+            StageEvent::AlertEnded(id("queued"), 0, AlertEndReason::Timeout),
         ]
     );
 }

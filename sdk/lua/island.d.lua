@@ -48,7 +48,7 @@
 
 ---@class IslandViewOptions
 ---@field key? string
----@field padding? number|{ left?: number, top?: number, right?: number, bottom?: number }
+---@field padding? number|{ x?: number, y?: number, [1]?: number, [2]?: number, left?: number, top?: number, right?: number, bottom?: number }
 ---@field frame? { w?: number, h?: number }
 ---@field opacity? number
 
@@ -78,7 +78,7 @@
 ---@class IslandButtonOptions: IslandViewOptions
 ---@field accent? IslandColor
 
----@alias IslandPoint { x: number, y: number }
+---@alias IslandPoint { x: number, y: number }|{ [1]: number, [2]: number }
 ---@alias IslandStroke { color?: IslandColor, width?: number }
 
 ---Commands record geometry in local DIP during view evaluation.
@@ -120,7 +120,7 @@
 ---@field duration? number # Seconds.
 ---@field ttl? number # Maximum queued time in seconds.
 ---@field accent? IslandColor
----@field view? fun(): IslandViews
+---@field view? IslandViews|fun(): IslandViews
 ---@field on_end? fun(reason: AlertEndReason) # Dismiss and unload do not invoke this callback.
 
 ---@class IslandAlert

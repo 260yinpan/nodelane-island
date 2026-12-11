@@ -30,7 +30,7 @@
 ```
 
 - 发现规则：忽略以 `.` 开头的文件与目录；扫描插件目录下的 `*.lua` 文件及含 `init.lua` 的子目录，**必须带有 `==IslandPlugin==` Header 才会被作为插件加载**（无 Header 的文件记 `warn` 日志并跳过）。`config.toml` 的 `plugin_dirs` 可追加开发目录。
-- 插件内 `require` 的 Lua 搜索路径（`package.path`）指向插件自身目录；原生 DLL 搜索路径（`package.cpath`）自动指向该代插件的**影子拷贝目录**（见下文），因此无论是 `require` 还是 `island.native()` 都不会锁住原插件目录中的 `.dll`；其末尾追加宿主 `lib\` 目录以加载官方库，插件目录内同名模块优先。
+- `require` 从插件自身目录查找 Lua 源码（`package.path`）。原生模块的搜索顺序（`package.cpath`）为本代**影子拷贝目录**、宿主 `lib\` 目录。宿主从后者直接加载官方库。通过 `require` 或 `ffi.load(island.native(...))` 加载的插件 DLL 均可在原目录中重新编译。
 
 ## Header
 
@@ -98,8 +98,8 @@ low = 15                   # 插件键：与宿主键隔离，永不冲突
 |---|---|
 | 加载 | 目录插件递归复制全部 `*.dll` 到本代影子目录并保留相对路径。单文件插件只复制同级、文件名不以 `.` 开头的 `*.dll`。插件线程随后在独立 LuaJIT VM 中执行顶层代码，此时 `island.settings` 已就绪 |
 | 设置变更 | 若注册了 `island.on("settings", fn)` 则回调；否则整插件热重载。Channel 策略变更无需插件参与，宿主直接生效 |
-| 热重载 / 卸载 | 回调 `island.on("unload", fn)`（限时 1 s）：热重载时旧 Activity 保留 1 s 宽限期供新一代以同 `id` 无缝接管（超时未重发才结束）；停用/删除插件时其 Activity 与 Alert 立即结束。若旧线程 1 s 内未退出，宿主放弃旧线程并直接启动新一代 |
-| 出错 | 普通 Lua 错误被捕获并记录，插件继续运行；原生代码抛出的 `"C++ exception"` 视为致命错误并停用该代插件 |
+| 热重载 / 卸载 | 宿主调用 `island.on("unload", fn)` 注册的回调，限时 1 s。热重载时，仍活跃的 Activity 有 1 s 宽限期供新一代以同 `id` 接管，到期仍未接管的 Activity 结束。已调用 `act:finish()` 的 Activity 立即结束。停用或删除插件时，其 Activity 与 Alert 全部结束。若旧线程 1 s 内未退出，宿主放弃旧线程并启动新一代 |
+| 出错 | 宿主记录普通 Lua 错误，插件继续运行。原生代码抛出 `"C++ exception"` 时，宿主停用该代插件，并通过一次 Alert 报告首次致命错误 |
 | CPU 看门狗 | 插件线程连续执行 2 秒仍未回到消息泵时，宿主在 `host` Channel 发出一次 banner Alert。原生库在本插件线程上用 `busy_begin` 暂停计时，最外层 `busy_end` 返回后重新计满 2 秒才会告警 |
 | Safe Mode | 重启时，宿主根据上次的原生崩溃记录或未完成的初始化标记，在本次会话停用对应插件，并通过 `host` Channel 告知插件 ID。宿主健康运行 5 秒后清除启动标记 |
 
@@ -128,9 +128,11 @@ local a = island.alert {
   view     = function() return { expanded = { size = "s", center = ui.text("电量不足 20%") } } end,
   on_end   = function(reason) end,  -- "timeout" | "user" | "preempted" | "suppressed" | "expired"（含义见 ADR-0008；dismiss() 与卸载不回传）
 }
-a:update { view = ... }   -- 原地更新
+a:update { view = { expanded = { center = ui.text("电量不足 10%") } } }
 a:dismiss()               -- 主动结束
 ```
+
+Alert 的 `view` 可以直接传表，也可以传返回该表的函数。同一 `id` 再次发布或更新后，按钮和 `on_end` 随最新快照生效。宿主只把当前快照的结束原因交给它的 `on_end`。
 
 `view` 返回的表：
 
@@ -164,10 +166,12 @@ local ui = island.ui
 | `ui.image(src, { size=, corner= })` | `src`：插件内相对路径、`{ bytes = s }`、`{ hicon = ptr }`（官方库以字节串交付封面，用 `{ bytes = s }` 传入）；均在插件线程即时通过 WIC 解码拷贝（`HICON` 调用后插件可立即释放） |
 | `ui.symbol(name, { size=, color= })` | `Segoe Fluent Icons` 图标：传宿主内置语义名（完整枚举见 `island.d.lua`）或单字符 UTF-8 码位 |
 | `ui.progress(v, { color= })` / `ui.ring(v, { color= })` | 线性 / 环形进度，`v ∈ [0,1]` |
-| `ui.canvas(w, h, draw, opts?)` | 插件线程调用 `draw(g)` 记录本地 DIP 绘制指令。使用 `g:line(x1, y1, x2, y2, opts?)` 画线、`g:rect(x, y, w, h, opts?)` 填充圆角矩形、`g:path(points, opts?)` 描边、`g:fill(points, opts?)` 填充。点列为 `{ {x=0, y=0}, ... }`，指令可指定 `color`，描边可指定 `width`，矩形可指定 `corner`，路径可指定 `closed` |
+| `ui.canvas(w, h, draw, opts?)` | 插件线程调用 `draw(g)` 记录本地 DIP 绘制指令。使用 `g:line(x1, y1, x2, y2, opts?)` 画线、`g:rect(x, y, w, h, opts?)` 填充圆角矩形、`g:path(points, opts?)` 描边、`g:fill(points, opts?)` 填充。点列中的每个点可写成 `{x=8, y=4}` 或 `{8, 4}`。指令可指定 `color`，描边可指定 `width`，矩形可指定 `corner`，路径可指定 `closed` |
 | `ui.button(child, on_click, opts?)` | 接受通用选项与可选的 `accent`。宿主按节点 `key`（或树路径）保留最新一棵 View 的回调表，点击到达插件线程时回调最新 `on_click`。回调内通过 `act.state` 读取当前状态 |
 
 所有构造器都接受通用选项：`key`（稳定身份，用于过渡匹配与跨 Presentation 迁移）、`padding`、`frame = { w=, h= }`、`opacity`。尺寸单位为 DIP；颜色为 `#RRGGBB` / `#RRGGBBAA`。对黑底对比度不足 4.5:1 的强调色会被宿主自动提亮。
+
+`padding = 4` 设置四边。`padding = {8, 4}` 和 `padding = {x=8, y=4}` 都将左右设为 8、上下设为 4。表中可用 `left`、`right`、`top`、`bottom` 单独覆盖对应边。
 
 ## 内核 API 与官方库
 

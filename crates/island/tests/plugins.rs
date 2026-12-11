@@ -1,6 +1,9 @@
+#[path = "../../island-script/tests/shadow/official_libs.rs"]
+mod official_libs;
 use std::{
     fs,
     io::{self, BufRead, BufReader},
+    path::Path,
     process::{Command, Stdio},
     sync::mpsc,
     thread,
@@ -12,6 +15,17 @@ fn default_host_delivers_presentations_and_closes_the_plugin_on_its_thread() -> 
     let root = std::env::temp_dir().join(format!("Island desktop plugins {}", std::process::id()));
     let plugins = root.join("roaming/Island/plugins");
     fs::create_dir_all(&plugins)?;
+    // Start from a fresh Cargo output, so an earlier run cannot supply lib/island.
+    let exe = Path::new(env!("CARGO_BIN_EXE_island"));
+    let profile = root.join(exe.parent().unwrap().file_name().unwrap());
+    let deps = profile.join("deps");
+    fs::create_dir_all(&deps)?;
+    assert!(!profile.join("lib").try_exists()?);
+    fs::copy(exe, profile.join("island.exe"))?;
+    fs::copy(exe.with_file_name("lua51.dll"), profile.join("lua51.dll"))?;
+    for (name, source) in official_libs::artifacts() {
+        fs::copy(source, deps.join(format!("island_{name}.dll")))?;
+    }
     let source = plugins.join("desktop.lua");
     let script = r#"--[[
 ==IslandPlugin==
@@ -21,6 +35,9 @@ fn default_host_delivers_presentations_and_closes_the_plugin_on_its_thread() -> 
 @api 1
 ==/IslandPlugin==
 ]]
+assert(require("island.utf8").len("岛") == 1)
+assert(type(require("island.http").get) == "function")
+assert(type(require("island.process").run) == "function")
 local ffi = require "ffi"
 ffi.cdef [[
     void *FindWindowExA(void*, void*, const char*, const char*);
@@ -52,7 +69,7 @@ end)
 island.activity {view=function() return {compact={leading=island.ui.text("Island")}} end}
 "#;
     fs::write(&source, script)?;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_island"))
+    let mut child = Command::new(profile.join("island.exe"))
         .env("APPDATA", root.join("roaming"))
         .env("LOCALAPPDATA", root.join("local"))
         .stdout(Stdio::piped())

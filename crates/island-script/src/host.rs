@@ -48,7 +48,7 @@ pub enum PluginEvent {
         node: NodeId,
         path: ViewPath,
     },
-    AlertEnded(AlertId, AlertEndReason),
+    AlertEnded(AlertId, u64, AlertEndReason),
     Presentation(Arc<str>, Option<Presentation>),
     /// Complete settings after applying the user's overrides to the Header defaults.
     Settings(toml::Table),
@@ -408,9 +408,9 @@ impl PluginRouter {
                 };
                 self.send(&plugin, PluginEvent::Click { owner, node, path })
             }
-            StageEvent::AlertEnded(id, reason) => {
+            StageEvent::AlertEnded(id, revision, reason) => {
                 let plugin = id.plugin.clone();
-                self.send(&plugin, PluginEvent::AlertEnded(id, reason))
+                self.send(&plugin, PluginEvent::AlertEnded(id, revision, reason))
             }
             StageEvent::UndeclaredChannel(id) => {
                 tracing::warn!(plugin = %id.plugin, channel = %id.channel, "undeclared Channel");

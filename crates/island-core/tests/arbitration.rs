@@ -34,6 +34,7 @@ fn activity(id: ActivityId, channel: &str, priority: u8) -> HostCommand {
 fn alert(id: ActivityId, channel: &str) -> HostCommand {
     HostCommand::Alert(Box::new(AlertSnapshot {
         id,
+        revision: 0,
         channel: channel.into(),
         duration: None,
         ttl: DEFAULT_ALERT_TTL,
@@ -43,7 +44,7 @@ fn alert(id: ActivityId, channel: &str) -> HostCommand {
 }
 
 fn notice(name: &str, reason: AlertEndReason) -> Notice {
-    Notice::AlertEnded(id(name), reason)
+    Notice::AlertEnded(id(name), 0, reason)
 }
 
 fn levels(channels: &[(&str, InterruptionLevel)]) -> PluginPolicy {
@@ -240,7 +241,7 @@ fn peek_replaces_in_channel_and_waits_fifo_across_plugin_namespaces() {
         arbiter.drain_notices().collect::<Vec<_>>(),
         [
             notice("replacement", AlertEndReason::Timeout),
-            Notice::AlertEnded(second, AlertEndReason::Timeout),
+            Notice::AlertEnded(second, 0, AlertEndReason::Timeout),
             notice("third", AlertEndReason::Timeout),
         ]
     );

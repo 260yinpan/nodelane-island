@@ -23,8 +23,14 @@ pub struct Decision {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Notice {
-    AlertEnded(AlertId, AlertEndReason),
+    AlertEnded(AlertId, u64, AlertEndReason),
     UndeclaredChannel(ChannelId),
+}
+
+impl Notice {
+    fn ended(snapshot: &AlertSnapshot, reason: AlertEndReason) -> Self {
+        Self::AlertEnded(snapshot.id.clone(), snapshot.revision, reason)
+    }
 }
 
 /// A user setting overrides only the fields it supplies.
@@ -378,10 +384,8 @@ impl Arbiter {
             if let Some(i) = existing {
                 self.alerts.remove(i);
             }
-            self.notices.push(Notice::AlertEnded(
-                snapshot.id.clone(),
-                AlertEndReason::Suppressed,
-            ));
+            self.notices
+                .push(Notice::ended(&snapshot, AlertEndReason::Suppressed));
             return;
         }
         let stay = Stay::Queued(duration(&snapshot, level));
@@ -419,10 +423,8 @@ impl Arbiter {
             })
         {
             let old = std::mem::replace(&mut self.alerts[i], alert);
-            self.notices.push(Notice::AlertEnded(
-                old.snapshot.id.clone(),
-                AlertEndReason::Preempted,
-            ));
+            self.notices
+                .push(Notice::ended(&old.snapshot, AlertEndReason::Preempted));
         } else {
             self.alerts.push(alert);
         }
@@ -481,10 +483,8 @@ impl Arbiter {
             };
             a.breaks_hidden = breaks_hidden;
             if !enabled || self.hidden && !a.breaks_hidden {
-                self.notices.push(Notice::AlertEnded(
-                    a.snapshot.id.clone(),
-                    AlertEndReason::Suppressed,
-                ));
+                self.notices
+                    .push(Notice::ended(&a.snapshot, AlertEndReason::Suppressed));
                 continue;
             }
             let moved = level != a.level || a.channel.as_ref() != name;
@@ -533,10 +533,8 @@ impl Arbiter {
             self.return_at = None;
             self.alerts.retain(|a| {
                 if !a.breaks_hidden {
-                    self.notices.push(Notice::AlertEnded(
-                        a.snapshot.id.clone(),
-                        AlertEndReason::Suppressed,
-                    ));
+                    self.notices
+                        .push(Notice::ended(&a.snapshot, AlertEndReason::Suppressed));
                 }
                 a.breaks_hidden
             });
@@ -713,8 +711,8 @@ impl Arbiter {
 
     pub(crate) fn finish(&mut self, id: &AlertId, reason: AlertEndReason, now: Duration) {
         if let Some(i) = self.alerts.iter().position(|a| &a.snapshot.id == id) {
-            self.alerts.remove(i);
-            self.notices.push(Notice::AlertEnded(id.clone(), reason));
+            let alert = self.alerts.remove(i);
+            self.notices.push(Notice::ended(&alert.snapshot, reason));
         }
         self.reconcile(now);
     }
@@ -744,8 +742,7 @@ impl Arbiter {
                 } else {
                     AlertEndReason::Expired
                 };
-                self.notices
-                    .push(Notice::AlertEnded(a.snapshot.id.clone(), reason));
+                self.notices.push(Notice::ended(&a.snapshot, reason));
                 false
             });
             self.decide(at);
@@ -818,10 +815,8 @@ impl Arbiter {
         }
         self.alerts.retain(|a| {
             if a.level == InterruptionLevel::Banner && !a.active() && a.expires <= now && blocked {
-                self.notices.push(Notice::AlertEnded(
-                    a.snapshot.id.clone(),
-                    AlertEndReason::Expired,
-                ));
+                self.notices
+                    .push(Notice::ended(&a.snapshot, AlertEndReason::Expired));
                 false
             } else {
                 true
@@ -842,10 +837,8 @@ impl Arbiter {
                 if a.level != InterruptionLevel::Peek {
                     return true;
                 }
-                self.notices.push(Notice::AlertEnded(
-                    a.snapshot.id.clone(),
-                    AlertEndReason::Suppressed,
-                ));
+                self.notices
+                    .push(Notice::ended(&a.snapshot, AlertEndReason::Suppressed));
                 false
             });
             None

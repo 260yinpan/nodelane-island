@@ -229,6 +229,8 @@ pub struct ActivitySnapshot {
 #[derive(Clone, Debug, PartialEq)]
 pub struct AlertSnapshot {
     pub id: AlertId,
+    /// Echoed when this publication ends so a later use of the same id stays live.
+    pub revision: u64,
     /// Channel name within the plugin (defaults to `"alert"`). The Channel decides the level.
     pub channel: Arc<str>,
     /// `None` uses the default of the effective level (`peek` is always fixed at 1.5 s).
@@ -246,6 +248,7 @@ impl AlertSnapshot {
     pub fn new(id: AlertId, views: ActivityViews) -> Self {
         Self {
             id,
+            revision: 0,
             channel: DEFAULT_ALERT_CHANNEL.into(),
             duration: None,
             ttl: DEFAULT_ALERT_TTL,
