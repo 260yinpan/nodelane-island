@@ -7,6 +7,7 @@ members = [
     "libs/island-utf8",
     "libs/island-http",
     "libs/island-process",
+    "libs/island-power",
     "crates/island-script/fixtures/native-dep",
     "crates/island-script/fixtures/native-module",
 ]
