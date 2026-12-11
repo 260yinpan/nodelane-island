@@ -265,7 +265,7 @@ impl Renderer {
                     frame
                         .blobs
                         .iter()
-                        .position(|b| b.id == BlobId::Anchor(Anchor::Primary))
+                        .position(|b| b.id == BlobId::Anchor(Anchor::Dock))
                 })
         });
         let mut changed = reordered;
@@ -338,7 +338,7 @@ impl Renderer {
                 if !same {
                     s.members.clear();
                     s.members
-                        .extend(c.blobs().iter().map(|&j| frame.blobs[j].id.clone()));
+                        .extend(c.blobs().iter().map(|&j| frame.blobs[j].id));
                 }
                 self.paint(stage, ci, i, &constants, overlay)?;
                 self.pool[i].revisions = revisions;
@@ -405,6 +405,13 @@ impl Renderer {
                 self.painter.dc.SetTarget(&layers.targets[group]);
                 self.painter.dc.BeginDraw();
                 self.painter.dc.Clear(None);
+                for (slot, &j) in c.blobs().iter().enumerate() {
+                    if constants.blobs[slot].group as usize == group {
+                        stage.segment_surfaces(&stage.frame().blobs[j].id, |rect, alpha| {
+                            self.painter.segment(rect, alpha, origin)
+                        });
+                    }
+                }
                 let mut result = Ok(());
                 stage.draw_cluster(c, |cmd| {
                     if result.is_ok()

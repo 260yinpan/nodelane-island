@@ -282,6 +282,19 @@ impl Painter {
         self.paths.retain(|_, p| p.points.strong_count() > 0);
     }
 
+    pub fn segment(&self, mut r: Rect, alpha: f32, origin: (f32, f32)) {
+        r.x -= origin.0;
+        r.y -= origin.1;
+        // SAFETY: The cluster layer is bound between BeginDraw and EndDraw.
+        unsafe {
+            self.dc.SetTransform(&Matrix3x2::identity());
+            self.dc.FillRoundedRectangle(
+                &rounded(r, r.height * 0.5),
+                self.ink(Color::TEXT_PRIMARY, alpha),
+            );
+        }
+    }
+
     fn primitive(&mut self, c: &DrawCommand<'_>, r: Rect) -> Result<()> {
         // SAFETY: All geometry is local to the current cluster target; transforms are
         // reset on every primitive. The context retains resources until EndDraw.

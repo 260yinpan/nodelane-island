@@ -1,11 +1,13 @@
 use super::*;
 use crate::native::{Apartment, Window, init_desktop};
 use island_core::{
-    activity::{ActivityId, ActivitySnapshot, ActivityViews, HostCommand, Placement},
+    activity::{
+        ActivityId, ActivitySnapshot, ActivityViews, DetachedGroup, HostCommand, Placement,
+    },
     geometry::{Point, Viewport},
     layout::Paint,
     scene::{Anchor, BlobId, SceneBlob},
-    stage::Input,
+    stage::{Gesture, Input},
     view::{CanvasOp, Color, Rect, TextStyle, View},
 };
 use windows::{
@@ -79,6 +81,12 @@ impl Desktop {
         ))));
         id
     }
+    fn restore(&mut self, members: Vec<ActivityId>, fx: f32, fy: f32) {
+        self.input(Input::Restore(DetachedGroup {
+            members,
+            placement: Placement::clamped(fx, fy),
+        }));
+    }
     fn advance(&mut self, dt: Duration) -> bool {
         self.now += dt;
         self.stage.expire(self.now);
@@ -102,8 +110,8 @@ impl Desktop {
             .unwrap()
     }
     fn open(&mut self) {
-        let p = self.blob(BlobId::Anchor(Anchor::Primary)).contour.center;
-        self.input(Input::Down(p));
+        let p = self.blob(BlobId::Anchor(Anchor::Dock)).contour.center;
+        self.input(Input::Down(p, Gesture::Left));
         self.input(Input::Up(p));
     }
     fn capture(&mut self, stats: Option<&Stats>) -> Result<Pixels> {
@@ -254,7 +262,7 @@ fn expanded_shadow_matches_both_gaussian_layers_after_rebuilding_the_pipeline() 
         d.settle();
         d.open();
         d.settle();
-        let r = d.blob(BlobId::Expanded(Anchor::Primary)).contour.rect();
+        let r = d.blob(BlobId::Expanded(Anchor::Dock)).contour.rect();
         assert_eq!(r.height, 144.);
         let image = d.capture(None)?;
         let bottom = (r.bottom() * d.scale).round() as i32;
@@ -284,10 +292,6 @@ fn expanded_shadow_matches_both_gaussian_layers_after_rebuilding_the_pipeline() 
 }
 
 fn read_first_layer(d: &Desktop) -> Result<Pixels> {
-    read_layer(d, 0)
-}
-
-fn read_layer(d: &Desktop, index: u32) -> Result<Pixels> {
     let surface = &d.gpu.pool[d.gpu.order[0]];
     let origin = surface.offset.unwrap();
     let view = &surface.buffers.as_ref().unwrap().layers.view;
@@ -298,7 +302,6 @@ fn read_layer(d: &Desktop, index: u32) -> Result<Pixels> {
     unsafe {
         let source: ID3D11Texture2D = view.GetResource()?.cast()?;
         source.GetDesc(&mut desc);
-        assert!(index < desc.ArraySize);
         desc.BindFlags = 0;
         desc.MiscFlags = 0;
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
@@ -307,13 +310,13 @@ fn read_layer(d: &Desktop, index: u32) -> Result<Pixels> {
         d.gpu.context.CopyResource(&copy, &source);
         d.gpu
             .context
-            .Map(&copy, index, D3D11_MAP_READ, 0, Some(&mut map))?;
+            .Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
         let mut bgra = Vec::with_capacity((desc.Width * desc.Height * 4) as usize);
         for y in 0..desc.Height {
             let row = map.pData.cast::<u8>().add((y * map.RowPitch) as usize);
             bgra.extend_from_slice(slice::from_raw_parts(row, desc.Width as usize * 4));
         }
-        d.gpu.context.Unmap(&copy, index);
+        d.gpu.context.Unmap(&copy, 0);
         Ok(Pixels {
             left: origin.0.round() as i32,
             top: origin.1.round() as i32,
@@ -337,7 +340,7 @@ fn sdf_discards_stats_ink_painted_outside_the_idle_blob() -> Result<()> {
         ..Default::default()
     };
     let frame = d.capture(Some(&stats))?;
-    let contour = d.blob(BlobId::Anchor(Anchor::Primary)).contour;
+    let contour = d.blob(BlobId::Anchor(Anchor::Dock)).contour;
     let layer = read_first_layer(&d)?;
     let mut bound = [None];
     // SAFETY: One output slot receives the shader view currently bound to t0.
@@ -405,7 +408,7 @@ fn attached_expansion_couples_its_anchor_and_reduced_motion_paints_in_z_order() 
         d.open();
         d.advance(Duration::from_millis(1));
         if reduced {
-            let upper = d.blob(BlobId::Expanded(Anchor::Primary)).contour;
+            let upper = d.blob(BlobId::Expanded(Anchor::Dock)).contour;
             assert!(upper.sdf(ink) < -2.);
             let image = d.capture(None)?;
             assert_eq!(
@@ -416,8 +419,8 @@ fn attached_expansion_couples_its_anchor_and_reduced_motion_paints_in_z_order() 
         }
         d.settle();
         let image = d.capture(None)?;
-        let a = d.blob(BlobId::Anchor(Anchor::Primary)).contour;
-        let b = d.blob(BlobId::Expanded(Anchor::Primary)).contour;
+        let a = d.blob(BlobId::Anchor(Anchor::Dock)).contour;
+        let b = d.blob(BlobId::Expanded(Anchor::Dock)).contour;
         let gap = Point::new(a.center.x, (a.rect().bottom() + b.rect().y) * 0.5);
         assert!(a.sdf(gap) > 0. && b.sdf(gap) > 0.);
         let cluster = &d.stage.frame().clusters[0];
@@ -436,12 +439,12 @@ fn attached_expansion_couples_its_anchor_and_reduced_motion_paints_in_z_order() 
 fn a_static_cluster_skips_present_while_another_cluster_animates() -> Result<()> {
     let mut d = Desktop::new(1., false)?;
     let id = ActivityId::new("test", "parked");
-    d.input(Input::Restore(id.clone(), Placement::clamped(0.22, 0.75)));
+    d.restore(vec![id.clone()], 0.22, 0.75);
     d.activity("parked", 1, ActivityViews::default());
     d.activity("dock", 2, ActivityViews::default());
     d.settle();
     d.capture(None)?;
-    let parked = BlobId::Anchor(Anchor::Detached(id));
+    let parked = BlobId::Anchor(d.stage.anchor_for(&id).unwrap());
     let index = d
         .gpu
         .pool
@@ -574,7 +577,7 @@ fn blurred_replacement_keeps_title_ink_through_the_crossfade() -> Result<()> {
 fn rigid_detached_translation_changes_only_the_visual_offset() -> Result<()> {
     let mut d = Desktop::new(1., false)?;
     let id = ActivityId::new("test", "parked");
-    d.input(Input::Restore(id.clone(), Placement::clamped(0.25, 0.65)));
+    d.restore(vec![id.clone()], 0.25, 0.65);
     d.activity(
         "parked",
         1,
@@ -585,7 +588,7 @@ fn rigid_detached_translation_changes_only_the_visual_offset() -> Result<()> {
     );
     d.settle();
     d.capture(None)?;
-    let blob = BlobId::Anchor(Anchor::Detached(id.clone()));
+    let blob = BlobId::Anchor(d.stage.anchor_for(&id).unwrap());
     let idx = d
         .gpu
         .pool
@@ -593,7 +596,7 @@ fn rigid_detached_translation_changes_only_the_visual_offset() -> Result<()> {
         .position(|s| s.members.contains(&blob))
         .unwrap();
     let start = d.blob(blob).contour.center;
-    d.input(Input::Restore(id, Placement::clamped(0.47, 0.75)));
+    d.restore(vec![id], 0.47, 0.75);
     d.advance(Duration::from_millis(7));
     d.gpu.draw(&d.stage, None)?;
     let baseline = d.gpu.pool[idx].presents;
@@ -810,7 +813,8 @@ fn numeric_glyphs_fade_through_four_dip_at_both_window_edges() -> Result<()> {
 }
 
 #[test]
-fn three_blob_liquid_bridge_matches_hit_region_and_shader_at_the_same_pixel() -> Result<()> {
+fn detached_liquid_bridge_matches_hit_region_and_shader_then_fuses_at_the_drop_slot() -> Result<()>
+{
     use crate::{native::Display, region::InputRegion};
     use island_core::geometry::smooth_min;
     use windows::Win32::Graphics::Gdi::{
@@ -818,43 +822,43 @@ fn three_blob_liquid_bridge_matches_hit_region_and_shader_at_the_same_pixel() ->
     };
 
     let mut d = Desktop::new(2., false)?;
-    for (id, priority) in [("first", 3), ("second", 2), ("third", 1)] {
-        d.activity(id, priority, ActivityViews::default());
-    }
+    let left = d.activity("moving", 2, ActivityViews::default());
+    let right = d.activity("parked", 1, ActivityViews::default());
+    d.restore(vec![left.clone()], 0.25, 0.75);
+    d.restore(vec![right.clone()], 0.73, 0.62);
     d.settle();
-    let a = d.blob(BlobId::Anchor(Anchor::Primary)).contour;
-    let b = d.blob(BlobId::Anchor(Anchor::Minimal)).contour;
-    let gap_x = (a.rect().right() + b.rect().x) * 0.5;
-    d.input(Input::Down(a.center));
-    d.input(Input::Move(Point::new(gap_x, a.center.y + 33.)));
+    let moving = BlobId::Anchor(d.stage.anchor_for(&left).unwrap());
+    let target = BlobId::Anchor(d.stage.anchor_for(&right).unwrap());
+    assert_ne!(moving, target);
+    let from = d.blob(moving).contour.center;
+    let parked = d.blob(target).contour.center;
+    let to = Point::new(parked.x - 8., parked.y + 39.);
+    d.input(Input::Down(from, Gesture::Left));
+    d.input(Input::Move(to));
     d.settle();
     let image = d.capture(None)?;
     let frame = d.stage.frame();
-    let c = &frame.clusters[0];
-    assert!(
-        c.settled && c.blobs().len() == 3,
-        "expected a settled three-Blob drag cluster"
-    );
-    let [e1, e2] = c.couplings() else {
-        panic!("expected two positive links: {:?}", c.couplings())
+    let c = frame
+        .clusters
+        .iter()
+        .find(|c| c.blobs().iter().any(|&i| frame.blobs[i].id == target))
+        .unwrap();
+    assert_eq!(c.blobs().len(), 2);
+    let [edge] = c.couplings() else {
+        panic!("only the nearest Detached Blob should share a liquid bridge");
     };
-    let third = [e2.a, e2.b]
-        .into_iter()
-        .find(|&i| i != e1.a && i != e1.b)
-        .expect("links must connect all three Blobs");
-
-    // Sample the physical pixel just below the gap, where both two-Blob
-    // bridges stop short and the connected three-Blob fold fills the gap.
-    let px = (gap_x * d.scale) as i32 - 4;
-    let py = ((a.center.y + 4.) * d.scale) as i32;
+    let linked = [edge.a, edge.b].map(|i| frame.blobs[c.blobs()[usize::from(i)]].id);
+    assert!(linked.contains(&target) && linked.contains(&moving));
+    let a = d.blob(target).contour;
+    let b = d.blob(moving).contour;
+    let px = (parked.x * d.scale) as i32;
+    let py = ((a.rect().bottom() + b.rect().y) * 0.5 * d.scale) as i32;
     let p = Point::new((px as f32 + 0.5) / d.scale, (py as f32 + 0.5) / d.scale);
-    let dist = |slot: u8| frame.blobs[c.blobs()[slot as usize]].contour.sdf(p);
-    let first = smooth_min(dist(e1.a), dist(e1.b), e1.k);
-    let pair = first.min(smooth_min(dist(e2.a), dist(e2.b), e2.k));
-    let combined = smooth_min(first, dist(third), e2.k);
+    let (da, db) = (a.sdf(p), b.sdf(p));
+    let combined = smooth_min(da, db, edge.k);
     assert!(
-        pair > 0.8 && combined < -2.,
-        "pair={pair}, folded={combined}"
+        da > 0. && db > 0. && combined < -1.,
+        "gap=({da},{db}), field={combined}"
     );
     let rect = RECT {
         right: d.extent.0 as i32,
@@ -884,7 +888,31 @@ fn three_blob_liquid_bridge_matches_hit_region_and_shader_at_the_same_pixel() ->
     let hit = d.stage.hit_test(p).is_some();
     assert!(
         hit && in_region && alpha >= 250,
-        "sample {p:?}, pair={pair:.3}, folded={combined:.3}, hit={hit}, HRGN={in_region}, alpha={alpha}"
+        "sample {p:?}, field={combined:.3}, hit={hit}, HRGN={in_region}, alpha={alpha}"
+    );
+    d.input(Input::Up(to));
+    d.settle();
+    let fused = d.capture(None)?;
+    assert_eq!(
+        d.stage.frame().blobs.len(),
+        2,
+        "Idle Dock and one fused Detached Blob"
+    );
+    assert_eq!(d.stage.frame().clusters.len(), 2);
+    let dock = BlobId::Anchor(Anchor::Dock);
+    assert!(d.blob(dock).contour.rect().bottom() < a.rect().y);
+    assert_eq!(d.stage.anchor_for(&left), d.stage.anchor_for(&right));
+    let ids: Vec<_> = d.stage.segments(&target).map(|s| s.owner.clone()).collect();
+    assert_eq!(
+        ids,
+        [
+            island_core::arbiter::Owner::Activity(left),
+            island_core::arbiter::Owner::Activity(right)
+        ]
+    );
+    assert_eq!(
+        d.pixel(&fused, d.blob(target).contour.center),
+        [0, 0, 0, 255]
     );
     Ok(())
 }
@@ -894,8 +922,13 @@ fn three_blob_liquid_bridge_matches_hit_region_and_shader_at_the_same_pixel() ->
 fn fifty_detach_fuse_cycles_reuse_gpu_pool_and_windows_handles() -> Result<()> {
     use crate::{native::Display, region::InputRegion};
     use island_core::stage::StageEvent;
-    use windows::Win32::System::Threading::{
-        GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources, GetProcessHandleCount,
+    use std::time::SystemTime;
+    use windows::Win32::{
+        System::Threading::{
+            GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources,
+            GetProcessHandleCount,
+        },
+        UI::Input::Ime::ImmDisableIME,
     };
 
     fn settle_on_desktop(
@@ -938,6 +971,7 @@ fn fifty_detach_fuse_cycles_reuse_gpu_pool_and_windows_handles() -> Result<()> {
         local: Option<u64>,
         nonlocal: Option<u64>,
     }
+
     fn usage(gpu: &Renderer, fence: &ID3D11Query) -> Result<Usage> {
         // SAFETY: Finish this test's D3D queue and DComp commit before querying
         // the current process and node zero of the same DXGI adapter.
@@ -994,6 +1028,10 @@ fn fifty_detach_fuse_cycles_reuse_gpu_pool_and_windows_handles() -> Result<()> {
         }
     }
 
+    // Win32k recorded a worker's default input context raising USER from 18 to 19
+    // after 164 s, then releasing it on exit. Drag/fuse only uses pointer input.
+    // SAFETY: This test owns its process and has not created an apartment or HWND.
+    unsafe { ImmDisableIME(u32::MAX) }.ok()?;
     let mut d = Desktop::new(1., false)?;
     d.gpu.capture = false;
     let rect = RECT {
@@ -1021,7 +1059,6 @@ fn fifty_detach_fuse_cycles_reuse_gpu_pool_and_windows_handles() -> Result<()> {
             ..Default::default()
         },
     );
-    let lifted = BlobId::Anchor(Anchor::Detached(id.clone()));
     // SAFETY: This event query uses the fixture's device and immediate context.
     let fence = unsafe {
         created(|out| {
@@ -1040,23 +1077,26 @@ fn fifty_detach_fuse_cycles_reuse_gpu_pool_and_windows_handles() -> Result<()> {
     let cycle = |d: &mut Desktop, region: &mut InputRegion| -> Result<()> {
         for (start, end, park) in [
             (
-                d.blob(BlobId::Anchor(Anchor::Primary)).contour.center,
+                d.blob(BlobId::Anchor(Anchor::Dock)).contour.center,
                 landing,
                 true,
             ),
             (landing, dock, false),
         ] {
-            d.input(Input::Down(start));
+            d.input(Input::Down(start, Gesture::Left));
             d.input(Input::Move(end));
             assert!(d.stage.capturing());
             settle_on_desktop(d, &input, display, region)?;
             d.input(Input::Up(end));
             settle_on_desktop(d, &input, display, region)?;
             assert!(!d.stage.capturing());
-            assert_eq!(d.stage.frame().blobs.iter().any(|b| b.id == lifted), park);
+            assert_eq!(
+                matches!(d.stage.anchor_for(&id), Some(Anchor::Detached(_))),
+                park
+            );
             assert_eq!(d.gpu.order.len(), if park { 2 } else { 1 });
             assert!(d.stage.drain_events().any(
-                |e| matches!(e,StageEvent::Placement(ref o,p) if o==&id && p.is_some()==park)
+                |e| matches!(e,StageEvent::Placements(groups) if groups.iter().any(|g| g.members.contains(&id))==park)
             ));
         }
         Ok(())
@@ -1088,10 +1128,13 @@ fn fifty_detach_fuse_cycles_reuse_gpu_pool_and_windows_handles() -> Result<()> {
     let start = Instant::now();
     let sample = |gpu: &Renderer| -> Result<_> {
         let counts = usage(gpu, &fence)?;
-        Ok((start.elapsed(), counts))
+        let unix_ms = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        Ok(((start.elapsed(), unix_ms), counts))
     };
-    // Use the same three checkpoints on every run. A late process-wide USER
-    // allocation was observed around 94 s while the pool and GDI stayed stable.
+    // Compare identical, settled scene and pool states at the three checkpoints.
     for _ in 0..5 + CYCLES {
         cycle(&mut d, &mut region)?;
     }
@@ -1108,8 +1151,13 @@ fn fifty_detach_fuse_cycles_reuse_gpu_pool_and_windows_handles() -> Result<()> {
     }
     let (t155, at155) = sample(&d.gpu)?;
     let pool155 = pool(&d.gpu)?;
-    for (round, elapsed, counts) in [(55, t55, &at55), (105, t105, &at105), (155, t155, &at155)] {
-        println!("cycle={round} elapsed={elapsed:?} usage={counts:?}");
+    for (round, (elapsed, unix_ms), counts) in
+        [(55, t55, &at55), (105, t105, &at105), (155, t155, &at155)]
+    {
+        println!(
+            "cycle={round} elapsed={elapsed:?} unix_ms={unix_ms} pid={} usage={counts:?}",
+            std::process::id()
+        );
     }
     let buckets: Vec<_> = pool155
         .iter()

@@ -5,7 +5,7 @@ use island_core::{
     geometry::{Point, Viewport},
     layout::{Identity, Monospace, NodeId, Paint},
     scene::{Anchor, BlobId},
-    stage::Input,
+    stage::{Gesture, Input},
     view::{Color, ContentTransition as Transition, Rect, Size, TextStyle, View},
 };
 use std::{cell::Cell, rc::Rc, time::Duration};
@@ -98,7 +98,7 @@ impl Host {
         self.stage.draw_commands(|c| {
             if c.node == &NodeId::Stable(Identity::Key(key.into())) {
                 out.push(Sample {
-                    blob: c.blob.clone(),
+                    blob: *c.blob,
                     owner: c.owner.clone(),
                     rect: c.rect,
                     text: match c.paint {
@@ -117,19 +117,19 @@ impl Host {
         });
         out
     }
-    fn primary_center(&self) -> Point {
+    fn dock_center(&self) -> Point {
         self.stage
             .frame()
             .blobs
             .iter()
-            .find(|b| b.id == BlobId::Anchor(Anchor::Primary))
+            .find(|b| b.id == BlobId::Anchor(Anchor::Dock))
             .unwrap()
             .contour
             .center
     }
     fn open(&mut self) {
-        let p = self.primary_center();
-        self.input(Input::Down(p));
+        let p = self.dock_center();
+        self.input(Input::Down(p, Gesture::Left));
         self.input(Input::Up(p));
     }
 }
@@ -295,6 +295,9 @@ fn replacing_an_activity_never_migrates_its_key_to_the_next_activity() {
     let mut h = Host::new(false);
     h.update("first", "same", Transition::Fade);
     h.settle();
+    h.input(Input::Command(HostCommand::End(ActivityId::new(
+        "sample", "first",
+    ))));
     h.update("second", "same", Transition::Fade);
     h.tick(30);
     let first = Owner::Activity(ActivityId::new("sample", "first"));
@@ -329,7 +332,7 @@ fn fade_scales_around_center_and_button_feedback_is_sampled_from_the_same_geomet
     h.input(Input::Move(button.midpoint()));
     h.settle();
     near(h.samples("action")[0].button, 1.);
-    h.input(Input::Down(button.midpoint()));
+    h.input(Input::Down(button.midpoint(), Gesture::Left));
     h.settle();
     let hit = &h.samples("action")[0];
     near(hit.button, 2.);
@@ -409,7 +412,7 @@ fn absorbed_anchor_reappears_under_the_returning_content() {
             assert_eq!(h.samples("bottom")[0].rect, bottom);
         }
         h.settle();
-        assert_eq!(h.samples("value")[0].blob, BlobId::Anchor(Anchor::Primary));
+        assert_eq!(h.samples("value")[0].blob, BlobId::Anchor(Anchor::Dock));
     }
 }
 
@@ -430,6 +433,102 @@ fn immediate_timeout_cannot_leave_a_stale_expanded_blob_after_pointer_reconcilia
             .all(|b| !matches!(b.id, BlobId::Expanded(_)))
     );
     assert_eq!(h.stage.next_deadline(), None);
+}
+
+#[test]
+fn switching_segments_retargets_one_expansion_and_returns_each_key_to_its_activity() {
+    let mut h = Host::new(false);
+    let owner = |id: &str| Owner::Activity(ActivityId::new("sample", id));
+    let dock = BlobId::Anchor(Anchor::Dock);
+    let expanded = BlobId::Expanded(Anchor::Dock);
+    let segment = |h: &Host, name: &str| {
+        h.stage
+            .segments(&dock)
+            .find(|s| *s.owner == owner(name))
+            .unwrap()
+            .rect
+    };
+    let contour = |h: &Host| {
+        h.stage
+            .frame()
+            .blobs
+            .iter()
+            .find(|b| b.id == expanded)
+            .unwrap()
+            .contour
+    };
+    let click = |h: &mut Host, p| {
+        h.input(Input::Down(p, Gesture::Left));
+        h.input(Input::Up(p));
+    };
+    h.update("a", "alpha", Transition::Fade);
+    h.update("b", "beta", Transition::Fade);
+    h.settle();
+    let pressed = segment(&h, "a");
+    click(&mut h, pressed.midpoint());
+    assert_eq!(contour(&h).rect(), pressed);
+    h.settle();
+    assert_eq!(h.stage.frame().blobs.len(), 2);
+    near(
+        contour(&h).rect().y
+            - h.stage
+                .frame()
+                .blobs
+                .iter()
+                .find(|b| b.id == dock)
+                .unwrap()
+                .contour
+                .rect()
+                .bottom(),
+        6.,
+    );
+    near(contour(&h).center.x, segment(&h, "a").midpoint().x);
+    // A newer sibling snapshot reaches its live Compact Slot while the first member stays expanded.
+    h.update("b", "BETA", Transition::Fade);
+    h.settle();
+    let values = h.samples("value");
+    assert_eq!(values.len(), 2);
+    assert!(
+        values
+            .iter()
+            .any(|v| v.owner == owner("b") && v.blob == dock && v.text == "BETA")
+    );
+    assert!(
+        values
+            .iter()
+            .any(|v| v.owner == owner("a") && v.blob == expanded)
+    );
+    let old = contour(&h);
+    let next = segment(&h, "b").midpoint();
+    click(&mut h, next);
+    assert_eq!(contour(&h), old);
+    for v in &values {
+        let current = h
+            .samples("value")
+            .into_iter()
+            .find(|s| s.owner == v.owner)
+            .unwrap();
+        near(current.rect.midpoint().distance(v.rect.midpoint()), 0.);
+    }
+    h.tick(16);
+    let first_step = contour(&h).center.x;
+    h.settle();
+    let dest = contour(&h).center.x;
+    assert!(dest < first_step && first_step < old.center.x);
+    near(dest, segment(&h, "b").midpoint().x);
+    assert_eq!(h.stage.frame().blobs.len(), 2);
+    let current = h.samples("value");
+    assert_eq!(current.len(), 2);
+    assert!(
+        current
+            .iter()
+            .any(|s| s.owner == owner("a") && s.blob == dock && s.text == "alpha")
+    );
+    assert!(
+        current
+            .iter()
+            .any(|s| s.owner == owner("b") && s.blob == expanded && s.text == "BETA")
+    );
 }
 
 #[test]
@@ -504,7 +603,7 @@ fn snapshot(id: &str, priority: u8, accent: Option<Color>, views: ActivityViews)
 }
 
 #[test]
-fn reduced_ordinary_content_follows_the_live_blob_during_hiding_and_dock_separation() {
+fn reduced_ordinary_content_follows_the_live_blob_during_hiding_and_work_area_changes() {
     let mut h = Host::new(true);
     let views = ActivityViews {
         compact_leading: Some(View::symbol("Clock").key("pin")),
@@ -513,19 +612,21 @@ fn reduced_ordinary_content_follows_the_live_blob_during_hiding_and_dock_separat
     h.input(snapshot("primary", 90, None, views));
     h.settle();
     let pin = h.samples("pin")[0].rect.midpoint();
-    let initial = h.primary_center();
+    let initial = h.dock_center();
     for input in [
         Input::Hidden(true),
         Input::Hidden(false),
-        snapshot("other", 10, None, ActivityViews::default()),
-        Input::Command(HostCommand::End(ActivityId::new("sample", "other"))),
+        Input::Viewport(Viewport {
+            monitor: Rect::new(0., 0., 1280., 720.),
+            work: Rect::new(48., 0., 1232., 720.),
+        }),
     ] {
         let starting = h
             .stage
             .frame()
             .blobs
             .iter()
-            .find(|b| b.id == BlobId::Anchor(Anchor::Primary))
+            .find(|b| b.id == BlobId::Anchor(Anchor::Dock))
             .map(|b| b.contour.center);
         h.input(input);
         let mut centers = Vec::new();
@@ -533,7 +634,7 @@ fn reduced_ordinary_content_follows_the_live_blob_during_hiding_and_dock_separat
             h.tick(5);
             for s in h.samples("pin") {
                 let actual = s.rect.midpoint();
-                let center = h.primary_center();
+                let center = h.dock_center();
                 near(actual.x - center.x, pin.x - initial.x);
                 near(actual.y - center.y, pin.y - initial.y);
                 assert_eq!(s.scale, 1.);
@@ -564,9 +665,12 @@ fn reduced_same_key_replacement_tracks_the_moving_blob_in_both_layers() {
     };
     h.input(replace("old"));
     h.settle();
-    let start = h.primary_center();
+    let start = h.dock_center();
     let text = h.samples("value")[0].rect.midpoint();
-    h.input(snapshot("other", 10, None, Default::default()));
+    h.input(Input::Viewport(Viewport {
+        monitor: Rect::new(0., 0., 1280., 720.),
+        work: Rect::new(48., 0., 1232., 720.),
+    }));
     h.tick(8);
     h.input(replace("new"));
     let mut moving = false;
@@ -579,7 +683,7 @@ fn reduced_same_key_replacement_tracks_the_moving_blob_in_both_layers() {
         let layers = h.samples("value");
         assert!(layers.iter().any(|s| s.text == "old"));
         assert!(layers.iter().any(|s| s.text == "new"));
-        let center = h.primary_center();
+        let center = h.dock_center();
         moving |= center.x != start.x;
         hiding |= center.y < start.y;
         for layer in layers {
@@ -637,7 +741,6 @@ fn enabling_reduced_motion_mid_migration_fades_at_interruption_and_destination()
 fn a_formerly_migrating_element_uses_the_retiring_detached_blobs_opacity_and_accent() {
     let mut h = Host::new(false);
     let id = ActivityId::new("sample", "parked");
-    let blob = BlobId::Anchor(Anchor::Detached(id.clone()));
     let accent = Color::rgb(0x102870);
     let views = ActivityViews {
         compact_leading: Some(View::symbol("Clock").key("migrated")),
@@ -648,9 +751,13 @@ fn a_formerly_migrating_element_uses_the_retiring_detached_blobs_opacity_and_acc
         },
         ..Default::default()
     };
-    h.input(Input::Restore(id.clone(), Placement::clamped(0.3, 0.4)));
+    h.input(Input::Restore(DetachedGroup {
+        members: vec![id.clone()],
+        placement: Placement::clamped(0.3, 0.4),
+    }));
     h.input(snapshot("parked", 1, Some(accent), views));
     h.settle();
+    let blob = BlobId::Anchor(h.stage.anchor_for(&id).unwrap());
     let hit = h
         .stage
         .frame()
@@ -660,7 +767,7 @@ fn a_formerly_migrating_element_uses_the_retiring_detached_blobs_opacity_and_acc
         .unwrap()
         .contour
         .center;
-    h.input(Input::Down(hit));
+    h.input(Input::Down(hit, Gesture::Left));
     h.input(Input::Up(hit));
     h.settle();
     assert!(matches!(h.samples("migrated")[0].blob, BlobId::Expanded(_)));

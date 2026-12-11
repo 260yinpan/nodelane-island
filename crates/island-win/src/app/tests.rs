@@ -1,7 +1,11 @@
 use super::*;
 use island_core::{
     TextMeasurer,
-    activity::{ActivityId, ActivitySnapshot, ActivityViews, HostCommand, Placement},
+    activity::{
+        ActivityId, ActivitySnapshot, ActivityViews, ChannelPolicy, DetachedGroup, HostCommand,
+        Placement, Residency,
+    },
+    arbiter::{Owner, PluginPolicy},
     geometry::Point,
     layout::Monospace,
     scene::{Anchor, BlobId},
@@ -125,21 +129,21 @@ fn work_area_region_matches_all_settled_contours_and_every_liquid_bridge_row() -
         let mut stage = Stage::new(display.viewport(), false, Monospace);
         let mut now = Duration::ZERO;
         let parked = ActivityId::new("region", "parked");
-        stage.handle(Input::Restore(parked, Placement::clamped(0.2, 0.7)), now);
+        stage.handle(
+            Input::Restore(DetachedGroup {
+                members: vec![parked],
+                placement: Placement::clamped(0.2, 0.7),
+            }),
+            now,
+        );
         for (id, priority) in [("first", 3), ("second", 2), ("parked", 1)] {
             stage.handle(activity(id, priority), now);
         }
         settle(&mut stage, &mut now);
-        let primary = stage
-            .frame()
-            .blobs
-            .iter()
-            .find(|b| b.id == BlobId::Anchor(Anchor::Primary))
-            .unwrap()
-            .contour
-            .center;
-        stage.handle(Input::Down(primary), now);
-        stage.handle(Input::Up(primary), now);
+        let dock = BlobId::Anchor(Anchor::Dock);
+        let first = stage.segments(&dock).next().unwrap().rect.midpoint();
+        stage.handle(Input::Down(first, Gesture::Left), now);
+        stage.handle(Input::Up(first), now);
         settle(&mut stage, &mut now);
         let window = Window::new(w!("Island input HRGN"), WINDOW_EX_STYLE(0), work)?;
         let mut region = InputRegion::default();
@@ -165,13 +169,13 @@ fn work_area_region_matches_all_settled_contours_and_every_liquid_bridge_row() -
         let anchor = frame
             .blobs
             .iter()
-            .find(|b| b.id == BlobId::Anchor(Anchor::Primary))
+            .find(|b| b.id == BlobId::Anchor(Anchor::Dock))
             .unwrap()
             .contour;
         let expanded = frame
             .blobs
             .iter()
-            .find(|b| b.id == BlobId::Expanded(Anchor::Primary))
+            .find(|b| b.id == BlobId::Expanded(Anchor::Dock))
             .unwrap()
             .contour;
         let x = display.screen(anchor.center).x;
@@ -210,7 +214,6 @@ fn mouse(app: &App, message: u32, p: Point) -> MSG {
 
 #[test]
 fn pointer_messages_hit_the_right_activity_with_a_top_or_left_taskbar() -> Result<(), Error> {
-    use island_core::arbiter::Owner;
     use windows::Win32::Graphics::Gdi::ScreenToClient;
 
     let _desktop = init_desktop()?;
@@ -243,8 +246,23 @@ fn pointer_messages_hit_the_right_activity_with_a_top_or_left_taskbar() -> Resul
         let mut now = Duration::ZERO;
         app.stage
             .handle(Input::Viewport(app.display.viewport()), now);
+        let mut policy = PluginPolicy::default();
+        policy.channels.insert(
+            "manual".into(),
+            ChannelPolicy::Activity {
+                resident: Residency::OnDemand,
+            },
+        );
+        app.stage
+            .handle(Input::Configure("region".into(), policy), now);
         for (id, priority) in [("first", 3), ("second", 2), ("third", 1)] {
-            app.stage.handle(activity(id, priority), now);
+            let mut input = activity(id, priority);
+            if id == "third"
+                && let Input::Command(HostCommand::Upsert(a)) = &mut input
+            {
+                a.channel = "manual".into();
+            }
+            app.stage.handle(input, now);
         }
         settle(&mut app.stage, &mut now);
         let screen = |point: Point| POINT {
@@ -253,40 +271,41 @@ fn pointer_messages_hit_the_right_activity_with_a_top_or_left_taskbar() -> Resul
         };
         let pack =
             |p: POINT| LPARAM((u32::from(p.y as u16) << 16 | u32::from(p.x as u16)) as isize);
-        let center = |app: &App, anchor| {
-            let id = BlobId::Anchor(anchor);
+        let owner = |id| Owner::Activity(ActivityId::new("region", id));
+        let dock = BlobId::Anchor(Anchor::Dock);
+        let center = |name| {
             app.stage
-                .frame()
-                .blobs
-                .iter()
-                .find(|b| b.id == id)
+                .segments(&dock)
+                .find(|s| s.owner == &owner(name))
                 .unwrap()
-                .contour
-                .center
+                .rect
+                .midpoint()
         };
-        let owner = |name| Some(Owner::Activity(ActivityId::new("region", name)));
-        assert_eq!(app.stage.arbiter().decision().primary, owner("first"));
+        assert_eq!(
+            app.stage.arbiter().decision().dock,
+            [owner("first"), owner("second")]
+        );
         app.pointer_message(
             &MSG {
                 hwnd: app.input_window.0,
                 message: WM_MOUSEWHEEL,
                 wParam: WPARAM(120 << 16),
-                lParam: pack(screen(center(&app, Anchor::Primary))),
+                lParam: pack(screen(center("first"))),
                 ..Default::default()
             },
             now,
         )?;
-        assert_eq!(app.stage.arbiter().decision().primary, owner("second"));
-
+        assert_eq!(
+            app.stage.arbiter().decision().dock,
+            [owner("first"), owner("second"), owner("third")]
+        );
         settle(&mut app.stage, &mut now);
-        let minimal = app
+        let third = app
             .stage
-            .arbiter()
-            .decision()
-            .minimal
-            .clone()
-            .expect("visible Minimal");
-        let mut point = screen(center(&app, Anchor::Minimal));
+            .segments(&dock)
+            .find(|s| s.owner == &owner("third"))
+            .unwrap();
+        let mut point = screen(third.rect.midpoint());
         // SAFETY: Convert the absolute point using the actual HWND before delivering a client message.
         unsafe {
             ScreenToClient(app.input_window.0, &mut point).ok()?;
@@ -301,11 +320,11 @@ fn pointer_messages_hit_the_right_activity_with_a_top_or_left_taskbar() -> Resul
                 },
                 now,
             )?;
-            assert_eq!(app.captured, message == WM_LBUTTONDOWN);
+            assert_eq!(app.captured.is_some(), message == WM_LBUTTONDOWN);
         }
         assert_eq!(
             app.stage.arbiter().decision().expanded,
-            Some(Owner::Activity(minimal))
+            Some(owner("third"))
         );
     }
     Ok(())
@@ -327,7 +346,7 @@ fn capture_holds_region_until_release_or_cancel_then_installs_detached_placement
         app.pointer_message(&mouse(&app, WM_LBUTTONDOWN, start), now)?;
         app.pointer_message(&mouse(&app, WM_MOUSEMOVE, landing), now)?;
         settle(&mut app.stage, &mut now);
-        assert!(app.captured && app.stage.capturing());
+        assert!(app.captured.is_some() && app.stage.capturing());
         app.draw(false)?;
         let during = OwnedRegion::from_window(&app.input_window);
         // SAFETY: These two independent HRGN copies outlive the comparison.
@@ -354,13 +373,16 @@ fn capture_holds_region_until_release_or_cancel_then_installs_detached_placement
         } else {
             app.pointer_message(&mouse(&app, WM_LBUTTONUP, landing), now)?;
         }
-        assert!(!app.captured && !app.stage.capturing());
+        assert!(app.captured.is_none() && !app.stage.capturing());
         let placement = app
             .stage
             .drain_events()
             .find_map(|e| match e {
-                StageEvent::Placement(id, Some(p)) if id == ActivityId::new("region", "first") => {
-                    Some(p)
+                StageEvent::Placements(groups)
+                    if groups.len() == 1
+                        && groups[0].members == [ActivityId::new("region", "first")] =>
+                {
+                    Some(groups[0].placement)
                 }
                 _ => None,
             })
@@ -371,6 +393,179 @@ fn capture_holds_region_until_release_or_cancel_then_installs_detached_placement
         let after = OwnedRegion::from_window(&app.input_window);
         assert!(after.contains(app.display.screen(landing), app.display));
         assert!(!before.contains(app.display.screen(landing), app.display));
+    }
+    Ok(())
+}
+
+#[test]
+fn right_drag_and_alt_left_drag_move_the_whole_detached_blob() -> Result<(), Error> {
+    let _desktop = init_desktop()?;
+    for alt in [false, true] {
+        let mut app = App::new(true)?;
+        let mut now = Duration::ZERO;
+        let members: Vec<_> = ["first", "second"]
+            .into_iter()
+            .map(|name| ActivityId::new("region", name))
+            .collect();
+        for id in &members {
+            let Input::Command(HostCommand::Upsert(mut snapshot)) = activity(&id.id, 1) else {
+                unreachable!()
+            };
+            snapshot.views.compact_leading =
+                Some(View::button(View::text("A", TextStyle::Label)).key("action"));
+            app.stage
+                .handle(Input::Command(HostCommand::Upsert(snapshot)), now);
+        }
+        app.stage.handle(
+            Input::Restore(DetachedGroup {
+                members: members.clone(),
+                placement: Placement::clamped(0.25, 0.67),
+            }),
+            now,
+        );
+        settle(&mut app.stage, &mut now);
+        let anchor = app.stage.anchor_for(&members[0]).unwrap();
+        assert!(matches!(anchor, Anchor::Detached(_)));
+        let id = BlobId::Anchor(anchor);
+        let p = app.stage.segments(&id).next().unwrap().rect.midpoint();
+        assert!(app.stage.hit_test(p).unwrap().button.is_some());
+        let landing = app
+            .display
+            .viewport()
+            .restore(Placement::clamped(0.73, 0.69));
+        if !alt {
+            app.pointer_message(&mouse(&app, WM_RBUTTONDOWN, p), now)?;
+            app.pointer_message(&mouse(&app, WM_RBUTTONUP, Point::new(p.x + 2., p.y)), now)?;
+            assert!(app.stage.arbiter().decision().expanded.is_none());
+            assert!(
+                !app.stage
+                    .drain_events()
+                    .any(|e| matches!(e, StageEvent::Placements(_)))
+            );
+        }
+        let (down, up) = if alt {
+            (WM_LBUTTONDOWN, WM_LBUTTONUP)
+        } else {
+            (WM_RBUTTONDOWN, WM_RBUTTONUP)
+        };
+        let mut original = [0u8; 256];
+        // SAFETY: The 256-byte buffer receives only the calling test thread's virtual-key states.
+        unsafe {
+            GetKeyboardState(&mut original)?;
+        }
+        let mut keys = original;
+        keys[usize::from(VK_MENU.0)] = if alt { 0x80 } else { 0 };
+        // SAFETY: Change only this thread's message-queue state while consuming the press.
+        unsafe {
+            SetKeyboardState(&keys)?;
+        }
+        let result = app.pointer_message(&mouse(&app, down, p), now);
+        // SAFETY: Restore the saved thread-local keys before propagating any failure.
+        unsafe {
+            SetKeyboardState(&original)?;
+        }
+        result?;
+        app.pointer_message(&mouse(&app, WM_MOUSEMOVE, landing), now)?;
+        settle(&mut app.stage, &mut now);
+        assert!(app.captured.is_some() && app.stage.capturing());
+        assert_eq!(app.stage.anchor_for(&members[1]), Some(anchor));
+        assert_eq!(app.stage.segments(&id).count(), 2);
+        app.pointer_message(&mouse(&app, up, landing), now)?;
+        settle(&mut app.stage, &mut now);
+        assert!(app.captured.is_none() && !app.stage.capturing());
+        let p = app.stage.segments(&id).next().unwrap().rect.midpoint();
+        assert!(p.distance(landing) < 2.);
+        assert!(app.stage.drain_events().any(|e|matches!(e,StageEvent::Placements(groups) if groups.len()==1 && groups[0].members==members)));
+    }
+    Ok(())
+}
+
+#[test]
+fn edge_parked_group_keeps_every_segment_inside_the_input_window_during_density_changes()
+-> Result<(), Error> {
+    let _desktop = init_desktop()?;
+    let rect = RECT {
+        left: 0,
+        top: 0,
+        right: 952,
+        bottom: 512,
+    };
+    let display = Display {
+        rect,
+        work: rect,
+        scale: 1.,
+        hz: 144,
+    };
+    let viewport = display.viewport();
+    let mut stage = Stage::new(viewport, false, Monospace);
+    let mut now = Duration::ZERO;
+    let mut members = Vec::new();
+    for (name, priority, width) in [
+        ("a", 4, 119.),
+        ("b", 3, 119.),
+        ("c", 2, 44.),
+        ("d", 1, 119.),
+    ] {
+        let id = ActivityId::new("region", name);
+        let mut input = activity(name, priority);
+        let Input::Command(HostCommand::Upsert(a)) = &mut input else {
+            unreachable!()
+        };
+        a.views.compact_leading = Some(View::canvas(width, 16., vec![]));
+        a.views.compact_trailing = Some(View::canvas(width, 16., vec![]));
+        a.views.minimal = Some(View::ring(0.5, None));
+        stage.handle(input, now);
+        members.push(id);
+    }
+    stage.handle(
+        Input::Restore(DetachedGroup {
+            members: members.clone(),
+            placement: Placement::clamped(0., 0.6),
+        }),
+        now,
+    );
+    settle(&mut stage, &mut now);
+    let blob = BlobId::Anchor(stage.anchor_for(&members[0]).unwrap());
+    let last = stage.segments(&blob).last().unwrap();
+    assert_eq!(last.kind, island_core::scene::SegmentKind::Minimal);
+    let rect = |stage: &Stage<Monospace>| {
+        stage
+            .frame()
+            .blobs
+            .iter()
+            .find(|b| b.id == blob)
+            .unwrap()
+            .contour
+            .rect()
+    };
+    let before = rect(&stage);
+    assert!((before.x - 8.).abs() < 0.1);
+    let p = last.rect.midpoint();
+    stage.handle(Input::Move(p), now);
+    settle(&mut stage, &mut now);
+    let after = rect(&stage);
+    assert_eq!(
+        stage.segments(&blob).last().unwrap().kind,
+        island_core::scene::SegmentKind::Compact
+    );
+    assert!(
+        after.width > before.width + 100.,
+        "fixture must widen the group"
+    );
+    assert!(
+        after.x >= viewport.work.x + 8. - 0.05,
+        "{before:?} -> {after:?}"
+    );
+    let window = Window::new(
+        w!("Island widened Detached Blob"),
+        WINDOW_EX_STYLE(0),
+        display.work,
+    )?;
+    let mut region = InputRegion::default();
+    region.update(&window, display, stage.frame())?;
+    let installed = OwnedRegion::from_window(&window);
+    for segment in stage.segments(&blob) {
+        assert!(installed.contains(display.screen(segment.rect.midpoint()), display));
     }
     Ok(())
 }
@@ -552,7 +747,7 @@ fn inaccessible_cursor_after_expanded_leave_preserves_the_collapse_deadline() ->
     app.stage.handle(activity("first", 1), now);
     settle(&mut app.stage, &mut now);
     let anchor = app.stage.frame().blobs[0].contour.center;
-    app.stage.handle(Input::Down(anchor), now);
+    app.stage.handle(Input::Down(anchor, Gesture::Left), now);
     app.stage.handle(Input::Up(anchor), now);
     settle(&mut app.stage, &mut now);
     let expanded = app
@@ -684,7 +879,7 @@ fn advancing_a_collapse_deadline_synchronizes_the_expanded_hook() -> Result<(), 
     app.stage.handle(activity("first", 1), now);
     settle(&mut app.stage, &mut now);
     let p = app.stage.frame().blobs[0].contour.center;
-    app.stage.handle(Input::Down(p), now);
+    app.stage.handle(Input::Down(p, Gesture::Left), now);
     app.stage.handle(Input::Up(p), now);
     assert!(app.hook.is_none());
     app.advance(0., now)?;

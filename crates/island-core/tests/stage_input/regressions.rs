@@ -5,8 +5,8 @@ fn advance_by(h: &mut Host, by: Duration) {
     h.stage.advance(by.as_secs_f32(), h.now);
 }
 
-fn primary_rect(h: &Host) -> Rect {
-    h.blob(&BlobId::Anchor(Anchor::Primary)).contour.rect()
+fn dock_rect(h: &Host) -> Rect {
+    h.blob(&BlobId::Anchor(Anchor::Dock)).contour.rect()
 }
 
 fn coupling(h: &Host, a: &BlobId, b: &BlobId) -> Option<f32> {
@@ -38,7 +38,7 @@ fn element(h: &Host, owner: &ActivityId) -> (BlobId, Rect) {
             && c.node == &NodeId::Stable(Identity::Key("element".into()))
             && c.opacity > 0.
         {
-            elements.push((c.blob.clone(), c.rect));
+            elements.push((*c.blob, c.rect));
         }
     });
     assert_eq!(
@@ -73,117 +73,128 @@ fn compact_waits_twenty_ms_for_idle_and_a_new_activity_cancels_that_shrink() {
     let mut h = Host::new(false);
     h.upsert(snapshot("first", 1));
     h.ticks(180);
-    let original = primary_rect(&h);
+    let original = dock_rect(&h);
     let wait = Duration::from_millis(20);
     h.input(Input::Command(HostCommand::End(id("first"))));
     assert_eq!(h.stage.next_deadline(), Some(h.now + wait));
     advance_by(&mut h, Duration::from_millis(19));
-    assert_eq!(primary_rect(&h), original);
+    assert_eq!(dock_rect(&h), original);
     h.upsert(snapshot("replacement", 1));
     for _ in 0..180 {
         h.tick();
-        assert_eq!(primary_rect(&h), original);
+        assert_eq!(dock_rect(&h), original);
     }
     h.input(Input::Command(HostCommand::End(id("replacement"))));
     assert_eq!(h.stage.next_deadline(), Some(h.now + wait));
     advance_by(&mut h, wait);
-    assert_eq!(primary_rect(&h), original);
+    assert_eq!(dock_rect(&h), original);
     h.tick();
-    assert!(primary_rect(&h).width < original.width);
+    assert!(dock_rect(&h).width < original.width);
     h.ticks(180);
-    assert_eq!(primary_rect(&h).width, 96.);
-    assert_eq!(primary_rect(&h).height, 24.);
+    assert_eq!(dock_rect(&h).width, 96.);
+    assert_eq!(dock_rect(&h).height, 24.);
     assert!(h.stage.is_settled());
     assert_eq!(h.stage.next_deadline(), None);
     assert_eq!(h.ticks(180), 0);
 }
 
 #[test]
-fn expanding_either_dock_anchor_leaves_its_sibling_stationary_and_uncoupled_to_expanded() {
-    for (anchor, sibling) in [
-        (Anchor::Primary, Anchor::Minimal),
-        (Anchor::Minimal, Anchor::Primary),
-    ] {
+fn expansion_collapses_only_the_selected_slot_and_keeps_its_sibling_live() {
+    for (selected, sibling) in [("main", "second"), ("second", "main")] {
         let mut h = Host::new(false);
         h.upsert(keyed_snapshot("main", 2));
         h.upsert(keyed_snapshot("second", 1));
         h.ticks(180);
-        let anchor_id = BlobId::Anchor(anchor.clone());
-        let sibling_id = BlobId::Anchor(sibling);
-        let expanded_id = BlobId::Expanded(anchor.clone());
-        let center = h.center(anchor);
-        let sibling_rect = h.blob(&sibling_id).contour.rect();
-        h.click(center);
+        let anchor = BlobId::Anchor(Anchor::Dock);
+        let panel = BlobId::Expanded(Anchor::Dock);
+        let selected_slot = h.segment(selected).rect;
+        let sibling_slot = h.segment(sibling).rect;
+        h.click(selected_slot.midpoint());
+        assert_eq!(h.blob(&panel).contour.rect(), selected_slot);
         for _ in 0..200 {
             h.tick();
-            assert_eq!(h.blob(&anchor_id).contour.center, center);
-            assert_eq!(h.blob(&sibling_id).contour.rect(), sibling_rect);
-            assert_eq!(
-                coupling(&h, &expanded_id, &sibling_id).unwrap_or_default(),
-                0.
-            );
+            element(&h, &id(selected));
+            assert_eq!(element(&h, &id(sibling)).0, anchor);
         }
-        let circle = h.blob(&anchor_id);
-        assert!(circle.interactive);
-        assert_eq!(circle.opacity, 1.);
+        let dock = h.blob(&anchor);
+        assert!(dock.interactive && dock.opacity == 1.);
         assert_eq!(
-            (
-                circle.contour.blob.width,
-                circle.contour.blob.height,
-                circle.contour.blob.radius
-            ),
-            (34., 34., 17.)
+            (dock.contour.blob.height, dock.contour.blob.radius),
+            (34., 17.)
         );
-        near(
-            contour_gap(circle.contour, h.blob(&expanded_id).contour),
-            6.,
-        );
-        assert_eq!(coupling(&h, &expanded_id, &anchor_id), Some(20.));
+        let collapsed = h.segment(selected).rect;
+        near(collapsed.width, 0.);
+        near(h.segment(sibling).rect.width, sibling_slot.width);
+        near(h.blob(&panel).contour.center.x, collapsed.midpoint().x);
+        near(contour_gap(dock.contour, h.blob(&panel).contour), 6.);
+        assert_eq!(coupling(&h, &panel, &anchor), Some(20.));
+        let mut updated = keyed_snapshot(sibling, 1);
+        updated.views.compact_leading = Some(View::text("b", TextStyle::Label).key("element"));
+        h.upsert(updated);
+        h.ticks(180);
+        let mut latest = false;
+        h.stage.draw_commands(|c| {
+            latest |= c.blob == &anchor
+                && matches!(c.paint,Paint::Text(t) if t.text.content.as_ref()=="b")
+        });
+        assert!(latest);
+        let closed = h.segment_center(selected);
+        h.click(closed);
+        h.ticks(180);
+        assert!(h.stage.arbiter().decision().expanded.is_none());
+        near(h.segment(selected).rect.width, selected_slot.width);
     }
 }
 
 #[test]
-fn switching_anchors_collapses_the_old_blob_and_returns_each_migration_to_its_own_activity() {
-    for destination in [Anchor::Minimal, Anchor::Detached(id("second"))] {
+fn switching_segments_preserves_ink_across_shared_and_distinct_anchors() {
+    for detached in [false, true] {
         let mut h = Host::new(false);
-        let main = id("main");
-        let second = id("second");
-        if matches!(destination, Anchor::Detached(_)) {
-            h.input(Input::Restore(second.clone(), Placement::clamped(0.8, 0.5)));
+        if detached {
+            h.input(restore(id("second"), Placement::clamped(0.8, 0.5)));
         }
         h.upsert(keyed_snapshot("main", 2));
         h.upsert(keyed_snapshot("second", 1));
         h.ticks(240);
-        let compact = element(&h, &main);
-        h.click(h.center(Anchor::Primary));
+        h.click(h.segment_center("main"));
         h.ticks(200);
-        let old = BlobId::Expanded(Anchor::Primary);
-        assert_eq!(element(&h, &main).0, old);
-        let initial_source = h.blob(&old).contour.rect();
-        let new_source = h.blob(&BlobId::Anchor(destination.clone())).contour.rect();
-        let new = BlobId::Expanded(destination);
-        let before_main = element(&h, &main).1.midpoint();
-        let before_second = element(&h, &second).1.midpoint();
-        h.click(new_source.midpoint());
+        let old = BlobId::Expanded(Anchor::Dock);
+        assert_eq!(element(&h, &id("main")).0, old);
+        let before = h.blob(&old).contour.rect();
+        let second_slot = h.segment("second").rect;
+        let panel = BlobId::Expanded(h.anchor("second"));
+        let main_pos = element(&h, &id("main")).1.midpoint();
+        let second_pos = element(&h, &id("second")).1.midpoint();
+        h.click(second_slot.midpoint());
         assert_eq!(
             h.stage.arbiter().decision().expanded,
-            Some(Owner::Activity(second.clone()))
+            Some(Owner::Activity(id("second")))
         );
-        assert_eq!(h.blob(&new).contour.rect(), new_source);
-        assert!(!h.blob(&old).interactive);
-        assert!(element(&h, &main).1.midpoint().distance(before_main) < 0.01);
-        assert!(element(&h, &second).1.midpoint().distance(before_second) < 0.01);
-        h.ticks(3);
-        assert!(h.blob(&old).contour.rect().width < initial_source.width);
-        assert!(h.blob(&new).contour.rect().width > new_source.width);
+        if detached {
+            assert_eq!(h.blob(&panel).contour.rect(), second_slot);
+            assert!(!h.blob(&old).interactive);
+        } else {
+            assert_eq!(old, panel);
+            assert_eq!(h.blob(&panel).contour.rect(), before);
+        }
+        assert!(element(&h, &id("main")).1.midpoint().distance(main_pos) < 0.01);
+        assert!(element(&h, &id("second")).1.midpoint().distance(second_pos) < 0.01);
         for _ in 0..200 {
             h.tick();
-            element(&h, &main);
-            element(&h, &second);
+            element(&h, &id("main"));
+            element(&h, &id("second"));
         }
-        assert!(h.stage.frame().blobs.iter().all(|b| b.id != old));
-        assert_eq!(element(&h, &main), compact);
-        assert_eq!(element(&h, &second).0, new);
+        if detached {
+            assert!(h.stage.frame().blobs.iter().all(|b| b.id != old));
+        } else {
+            near(
+                h.blob(&panel).contour.center.x,
+                h.segment_center("second").x,
+            );
+            assert!(h.blob(&panel).contour.center.x > before.midpoint().x);
+        }
+        assert_eq!(element(&h, &id("main")).0, BlobId::Anchor(Anchor::Dock));
+        assert_eq!(element(&h, &id("second")).0, panel);
     }
 }
 
@@ -195,7 +206,7 @@ fn dock_alerts_keep_a_short_resident_in_full_compact_and_prominent_does_not_rest
         enable_prominent(&mut h);
         h.upsert(keyed_snapshot("short", 1));
         h.ticks(180);
-        let compact = primary_rect(&h);
+        let compact = dock_rect(&h);
         assert_eq!(compact.width, 168.);
         if channel == "urgent" {
             h.click(compact.midpoint());
@@ -205,17 +216,17 @@ fn dock_alerts_keep_a_short_resident_in_full_compact_and_prominent_does_not_rest
                     .frame()
                     .blobs
                     .iter()
-                    .all(|b| b.id != BlobId::Anchor(Anchor::Primary))
+                    .all(|b| b.id != BlobId::Anchor(Anchor::Dock))
             );
         }
         h.input(alert("incoming", channel));
         for _ in 0..180 {
             h.tick();
             if channel == "alert" {
-                assert_eq!(primary_rect(&h), compact);
+                assert_eq!(dock_rect(&h), compact);
             }
         }
-        let anchor = h.blob(&BlobId::Anchor(Anchor::Primary));
+        let anchor = h.blob(&BlobId::Anchor(Anchor::Dock));
         assert_eq!(anchor.contour.rect(), compact);
         assert!(anchor.interactive);
         assert_eq!(anchor.opacity, 1.);
@@ -223,11 +234,11 @@ fn dock_alerts_keep_a_short_resident_in_full_compact_and_prominent_does_not_rest
         near(
             contour_gap(
                 anchor.contour,
-                h.blob(&BlobId::Expanded(Anchor::Primary)).contour,
+                h.blob(&BlobId::Expanded(Anchor::Dock)).contour,
             ),
             6.,
         );
-        h.click(anchor.contour.center);
+        h.input(Input::OutsideDown);
         assert!(h.stage.arbiter().decision().expanded.is_none());
         h.ticks(180);
         assert!(h.stage.arbiter().decision().expanded.is_none());
@@ -248,7 +259,7 @@ fn clicking_another_blob_queues_the_banner_with_remaining_stay_then_its_anchor_d
     h.input(alert("other", "alert"));
     h.ticks(100);
     let remaining = h.stage.arbiter().next_deadline().unwrap() - h.now;
-    h.click(h.center(Anchor::Minimal));
+    h.click(h.segment_center("second"));
     assert_eq!(
         h.stage.arbiter().decision().expanded,
         Some(Owner::Activity(id("second")))
@@ -262,7 +273,8 @@ fn clicking_another_blob_queues_the_banner_with_remaining_stay_then_its_anchor_d
     );
     assert_eq!(h.stage.arbiter().next_deadline(), Some(h.now + remaining));
     h.ticks(100);
-    h.click(h.center(Anchor::Primary));
+    let blank = h.blob(&BlobId::Anchor(Anchor::Dock)).contour.rect();
+    h.click(Point::new(blank.midpoint().x, blank.y + 1.));
     assert_eq!(
         h.stage.arbiter().decision().expanded,
         Some(Owner::Alert(id("other")))
@@ -282,7 +294,7 @@ fn assert_fullscreen_frame(h: &Host, active: &ActivityId) {
         assert!(
             matches!(
                 b.id,
-                BlobId::Anchor(Anchor::Primary) | BlobId::Expanded(Anchor::Primary)
+                BlobId::Anchor(Anchor::Dock) | BlobId::Expanded(Anchor::Dock)
             ),
             "unexpected fullscreen Blob {:?} at {:?}",
             b.id,
@@ -293,10 +305,10 @@ fn assert_fullscreen_frame(h: &Host, active: &ActivityId) {
         }
     }
     h.stage.draw_commands(|cmd| {
-        if *cmd.blob == BlobId::Anchor(Anchor::Primary) {
+        if *cmd.blob == BlobId::Anchor(Anchor::Dock) {
             assert_eq!(*cmd.owner, Owner::Activity(id("main")));
         } else {
-            assert_eq!(*cmd.blob, BlobId::Expanded(Anchor::Primary));
+            assert_eq!(*cmd.blob, BlobId::Expanded(Anchor::Dock));
             assert_eq!(
                 *cmd.owner,
                 Owner::Alert(active.clone()),
@@ -309,21 +321,17 @@ fn assert_fullscreen_frame(h: &Host, active: &ActivityId) {
 
 #[test]
 fn hidden_prominents_expose_only_the_current_content_even_across_an_interrupted_hide() {
-    for originally_open in [
-        None,
-        Some(Anchor::Primary),
-        Some(Anchor::Detached(id("parked"))),
-    ] {
+    for originally_open in [None, Some("main"), Some("parked")] {
         let mut h = Host::new(false);
         enable_prominent(&mut h);
-        h.input(Input::Restore(id("parked"), Placement::clamped(0.75, 0.6)));
+        h.input(restore(id("parked"), Placement::clamped(0.75, 0.6)));
         h.upsert(snapshot("parked", 1));
         h.upsert(snapshot("main", 2));
         h.ticks(240);
         let expires = originally_open.is_none();
-        let queued = originally_open != Some(Anchor::Primary);
+        let queued = originally_open != Some("main");
         if let Some(anchor) = originally_open {
-            h.click(h.center(anchor));
+            h.click(h.segment_center(anchor));
             h.ticks(180);
             h.input(Input::Hidden(true));
             h.tick();
@@ -339,7 +347,7 @@ fn hidden_prominents_expose_only_the_current_content_even_across_an_interrupted_
             h.tick();
             assert_fullscreen_frame(&h, &id("first"));
         }
-        assert_eq!(h.blob(&BlobId::Expanded(Anchor::Primary)).opacity, 1.);
+        assert_eq!(h.blob(&BlobId::Expanded(Anchor::Dock)).opacity, 1.);
         if expires {
             let left = h.stage.arbiter().next_deadline().unwrap() - h.now;
             advance_by(&mut h, left);
@@ -359,7 +367,7 @@ fn hidden_prominents_expose_only_the_current_content_even_across_an_interrupted_
             h.tick();
             assert_fullscreen_frame(&h, &id("second"));
         }
-        assert_eq!(h.blob(&BlobId::Expanded(Anchor::Primary)).opacity, 1.);
+        assert_eq!(h.blob(&BlobId::Expanded(Anchor::Dock)).opacity, 1.);
         h.input(Input::OutsideDown);
         h.ticks(180);
         assert!(h.stage.frame().blobs.is_empty() && h.stage.is_settled());
@@ -375,11 +383,11 @@ fn updating_a_hidden_detached_blob_during_a_settled_prominent_preserves_its_dead
         enable_prominent(&mut h);
         let placement = Placement::clamped(0.25, 0.7);
         let mut parked = snapshot("parked", 1);
-        let detached = BlobId::Anchor(Anchor::Detached(parked.id.clone()));
-        h.input(Input::Restore(parked.id.clone(), placement));
+        h.input(restore(parked.id.clone(), placement));
         h.upsert(parked.clone());
         h.upsert(snapshot("main", 2));
         h.ticks(240);
+        let detached = BlobId::Anchor(h.anchor("parked"));
         let original = h.blob(&detached).contour.center;
         let original_width = h.blob(&detached).contour.blob.width;
         assert_eq!(original, viewport().restore(placement));
@@ -424,7 +432,7 @@ fn updating_a_hidden_detached_blob_during_a_settled_prominent_preserves_its_dead
         assert!(
             h.stage
                 .drain_events()
-                .all(|e| !matches!(e, StageEvent::Placement(_, _)))
+                .all(|e| !matches!(e, StageEvent::Placements(_)))
         );
     }
 }
@@ -441,7 +449,7 @@ fn manual_policy() -> PluginPolicy {
 }
 
 fn wheel(h: &mut Host) {
-    let primary = h.center(Anchor::Primary);
+    let primary = h.center(Anchor::Dock);
     h.input(Input::Wheel {
         point: primary,
         delta: 120,
@@ -460,23 +468,23 @@ fn on_demand_remains_expanded_while_pointer_is_in_expanded_with_or_without_an_ab
         a.channel = "manual".into();
         h.input(Input::Configure("test".into(), manual_policy()));
         h.upsert(a);
-        h.click(h.center(Anchor::Primary));
+        h.click(h.center(Anchor::Dock));
         h.ticks(180);
-        h.click(h.center(Anchor::Primary));
+        h.click(h.center(Anchor::Dock));
         h.ticks(180);
         assert_eq!(
             h.stage
                 .frame()
                 .blobs
                 .iter()
-                .all(|b| b.id != BlobId::Anchor(Anchor::Primary)),
+                .all(|b| b.id != BlobId::Anchor(Anchor::Dock)),
             absorbed
         );
-        let center = h.blob(&BlobId::Expanded(Anchor::Primary)).contour.center;
+        let center = h.blob(&BlobId::Expanded(Anchor::Dock)).contour.center;
         h.input(Input::Move(center));
         h.ticks(600);
         assert_eq!(
-            h.stage.arbiter().decision().primary,
+            h.stage.arbiter().decision().dock.first().cloned(),
             Some(Owner::Activity(id("manual")))
         );
         assert_eq!(
@@ -496,29 +504,24 @@ fn a_second_wheel_notch_releases_the_only_on_demand_activity_to_idle() {
     h.upsert(a);
     wheel(&mut h);
     assert_eq!(
-        h.stage.arbiter().decision().primary,
+        h.stage.arbiter().decision().dock.first().cloned(),
         Some(Owner::Activity(id("manual")))
     );
     h.ticks(26);
     wheel(&mut h);
-    assert!(h.stage.arbiter().decision().primary.is_none());
+    assert!(h.stage.arbiter().decision().dock.is_empty());
     h.ticks(180);
-    near(primary_rect(&h).width, 96.);
+    near(dock_rect(&h).width, 96.);
 }
 
 #[test]
-fn a_higher_priority_always_activity_wins_over_a_wheel_selection_on_arrival_or_policy_change() {
-    for (channel, reconfigure) in [
-        ("default", false),
-        ("manual", false),
-        ("default", true),
-        ("manual", true),
-    ] {
+fn priority_changes_sort_full_dock_members_without_evicting_the_on_demand_segment() {
+    for reconfigure in [false, true] {
         let mut h = Host::new(true);
         h.input(Input::Configure("test".into(), manual_policy()));
         h.upsert(snapshot("initial", 70));
-        let mut second = snapshot("next", 60);
-        second.channel = channel.into();
+        let mut second = snapshot("manual", 60);
+        second.channel = "manual".into();
         h.upsert(second);
         let fresh = ActivityId::new("other", "new");
         let mut candidate = snapshot("new", if reconfigure { 1 } else { 90 });
@@ -528,31 +531,38 @@ fn a_higher_priority_always_activity_wins_over_a_wheel_selection_on_arrival_or_p
         }
         h.ticks(180);
         wheel(&mut h);
-        assert_eq!(
-            h.stage.arbiter().decision().primary,
-            Some(Owner::Activity(id("next")))
+        assert!(
+            h.stage
+                .arbiter()
+                .decision()
+                .dock
+                .contains(&Owner::Activity(id("manual")))
         );
         if reconfigure {
             h.input(Input::Configure(
                 "other".into(),
                 PluginPolicy {
                     priority: Some(90),
-                    ..PluginPolicy::default()
+                    ..Default::default()
                 },
             ));
         } else {
             h.upsert(candidate);
         }
         assert_eq!(
-            h.stage.arbiter().decision().primary,
-            Some(Owner::Activity(fresh))
+            h.stage.arbiter().decision().dock,
+            [
+                Owner::Activity(fresh),
+                Owner::Activity(id("initial")),
+                Owner::Activity(id("manual"))
+            ]
         );
     }
 }
 
-fn drift_click(h: &mut Host, at: Point) {
-    let hit = h.stage.hit_test(at).expect("click starts inside a Blob");
-    h.input(Input::Down(at));
+fn drift_without_click(h: &mut Host, at: Point) {
+    let hit = h.stage.hit_test(at).expect("starts inside Blob");
+    h.input(left_down(at));
     for dx in [2., 4., 5.] {
         let p = Point::new(at.x + dx, at.y);
         assert_eq!(h.stage.hit_test(p).as_ref(), Some(&hit));
@@ -563,7 +573,7 @@ fn drift_click(h: &mut Host, at: Point) {
 }
 
 #[test]
-fn five_dip_pointer_drift_on_ineligible_drag_targets_still_clicks() {
+fn reaching_the_drag_threshold_on_an_ineligible_target_cancels_the_click() {
     let mut h = Host::new(true);
     let mut p = manual_policy();
     p.channels.insert(
@@ -578,14 +588,12 @@ fn five_dip_pointer_drift_on_ineligible_drag_targets_still_clicks() {
     a.channel = "manual".into();
     a.views.expanded.center = Some(View::button(View::symbol("Next")).key("button"));
     h.upsert(a);
-    let idle = h.center(Anchor::Primary);
-    drift_click(&mut h, idle);
-    assert_eq!(
-        h.stage.arbiter().decision().primary,
-        Some(Owner::Activity(id("manual")))
-    );
+    let idle = h.center(Anchor::Dock);
+    drift_without_click(&mut h, idle);
+    assert!(h.stage.arbiter().decision().dock.is_empty());
+    h.click(idle);
     h.ticks(180);
-    h.click(h.center(Anchor::Primary));
+    h.click(h.segment_center("manual"));
     h.ticks(180);
     let mut button = None;
     h.stage.draw_commands(|d| {
@@ -593,27 +601,36 @@ fn five_dip_pointer_drift_on_ineligible_drag_targets_still_clicks() {
             button = Some(d.rect.midpoint());
         }
     });
-    drift_click(&mut h, button.expect("button is visible"));
-    assert!(
-        matches!(h.stage.drain_events().next(),Some(StageEvent::Click{owner:Owner::Activity(owner),..}) if owner==id("manual"))
+    drift_without_click(&mut h, button.unwrap());
+    assert!(h.stage.drain_events().next().is_none());
+    let anchor = h.center(Anchor::Dock);
+    drift_without_click(&mut h, anchor);
+    assert_eq!(
+        h.stage.arbiter().decision().expanded,
+        Some(Owner::Activity(id("manual")))
     );
-    let anchor = h.center(Anchor::Primary);
-    drift_click(&mut h, anchor);
-    assert!(h.stage.arbiter().decision().expanded.is_none());
+    h.input(Input::OutsideDown);
     h.input(alert("peek", "brief"));
     h.ticks(80);
-    let peek = h.center(Anchor::Primary);
-    drift_click(&mut h, peek);
+    let peek = h
+        .stage
+        .segments(&BlobId::Anchor(Anchor::Dock))
+        .find(|s| s.owner == &Owner::Alert(id("peek")))
+        .unwrap()
+        .rect
+        .midpoint();
+    drift_without_click(&mut h, peek);
+    assert!(h.stage.drain_events().next().is_none());
     assert_eq!(
-        h.stage.drain_events().collect::<Vec<_>>(),
-        [StageEvent::AlertEnded(id("peek"), AlertEndReason::User)]
+        h.stage.arbiter().decision().dock.first(),
+        Some(&Owner::Alert(id("peek")))
     );
 }
 
 #[test]
 fn leave_cancels_pending_hover_clears_active_hover_and_starts_dock_return() {
     let mut h = Host::new(false);
-    let p = h.center(Anchor::Primary);
+    let p = h.center(Anchor::Dock);
     h.input(Input::Move(p));
     assert_eq!(
         h.stage.next_deadline(),
@@ -622,33 +639,24 @@ fn leave_cancels_pending_hover_clears_active_hover_and_starts_dock_return() {
     h.input(Input::Leave);
     assert_eq!(h.stage.next_deadline(), None);
     h.ticks(180);
-    near(
-        h.blob(&BlobId::Anchor(Anchor::Primary)).contour.blob.hover,
-        0.,
-    );
+    near(h.blob(&BlobId::Anchor(Anchor::Dock)).contour.blob.hover, 0.);
     h.input(Input::Move(p));
     h.ticks(180);
-    near(
-        h.blob(&BlobId::Anchor(Anchor::Primary)).contour.blob.hover,
-        1.,
-    );
+    near(h.blob(&BlobId::Anchor(Anchor::Dock)).contour.blob.hover, 1.);
     h.input(Input::Leave);
     h.ticks(180);
-    near(
-        h.blob(&BlobId::Anchor(Anchor::Primary)).contour.blob.hover,
-        0.,
-    );
+    near(h.blob(&BlobId::Anchor(Anchor::Dock)).contour.blob.hover, 0.);
     h.input(Input::Configure("test".into(), manual_policy()));
     let mut a = snapshot("manual", 1);
     a.channel = "manual".into();
     h.upsert(a);
-    h.click(h.center(Anchor::Primary));
+    h.click(h.center(Anchor::Dock));
     h.ticks(180);
     h.input(Input::Leave);
     let due = h.now + Duration::from_secs(3);
     assert_eq!(h.stage.next_deadline(), Some(due));
     h.stage.expire(due);
-    assert!(h.stage.arbiter().decision().primary.is_none());
+    assert!(h.stage.arbiter().decision().dock.is_empty());
 }
 
 #[test]
@@ -659,7 +667,7 @@ fn leave_resumes_banner_stay_and_starts_exact_user_collapse_only_once() {
     let start = h.now;
     h.input(alert("banner", "alert"));
     h.ticks(150);
-    let expanded = h.blob(&BlobId::Expanded(Anchor::Primary)).contour.center;
+    let expanded = h.blob(&BlobId::Expanded(Anchor::Dock)).contour.center;
     let remaining = start + Duration::from_secs(3) - h.now;
     h.input(Input::Move(expanded));
     h.ticks(500);
@@ -668,9 +676,9 @@ fn leave_resumes_banner_stay_and_starts_exact_user_collapse_only_once() {
     assert_eq!(h.stage.next_deadline(), Some(h.now + remaining));
     h.input(Input::Command(HostCommand::Dismiss(id("banner"))));
     h.ticks(180);
-    h.click(h.center(Anchor::Primary));
+    h.click(h.center(Anchor::Dock));
     h.ticks(180);
-    let expanded = h.blob(&BlobId::Expanded(Anchor::Primary)).contour.center;
+    let expanded = h.blob(&BlobId::Expanded(Anchor::Dock)).contour.center;
     h.input(Input::Move(expanded));
     h.input(Input::Leave);
     let until = h.now + Duration::from_millis(450);
@@ -698,10 +706,7 @@ fn restoring_a_high_priority_activity_directly_to_its_placement_preserves_the_do
         h.upsert(snapshot("lower", 5));
         let mut parked = snapshot("parked", 100);
         parked.id = ActivityId::new("other", "parked");
-        h.input(Input::Restore(
-            parked.id.clone(),
-            Placement::clamped(0.3, 0.7),
-        ));
+        h.input(restore(parked.id.clone(), Placement::clamped(0.3, 0.7)));
         if enable_existing {
             h.input(Input::Configure(
                 "other".into(),
@@ -714,22 +719,22 @@ fn restoring_a_high_priority_activity_directly_to_its_placement_preserves_the_do
         }
         h.ticks(180);
         wheel(&mut h);
-        let selected = Some(Owner::Activity(id("lower")));
-        assert_eq!(h.stage.arbiter().decision().primary, selected);
+        let selected = [Owner::Activity(id("higher")), Owner::Activity(id("lower"))];
+        assert_eq!(h.stage.arbiter().decision().dock, selected);
         if enable_existing {
             h.input(Input::Configure("other".into(), PluginPolicy::default()));
         } else {
             h.upsert(parked);
         }
-        assert_eq!(h.stage.arbiter().decision().primary, selected);
+        assert_eq!(h.stage.arbiter().decision().dock, selected);
         h.ticks(200);
-        assert_eq!(h.stage.arbiter().decision().primary, selected);
+        assert_eq!(h.stage.arbiter().decision().dock, selected);
         assert_eq!(h.detached().count(), 1);
     }
 }
 
 #[test]
-fn hovering_a_full_width_primary_preserves_the_dock_layout_gap() {
+fn multi_segment_hover_and_press_are_local_and_only_entry_is_debounced() {
     let mut h = Host::new(false);
     let mut wide = snapshot("wide", 2);
     wide.views.compact_leading = Some(View::progress(0.4, None));
@@ -737,18 +742,36 @@ fn hovering_a_full_width_primary_preserves_the_dock_layout_gap() {
     h.upsert(wide);
     h.upsert(snapshot("second", 1));
     h.ticks(180);
-    near(
-        h.blob(&BlobId::Anchor(Anchor::Primary)).contour.blob.width,
-        280.,
+    let dock = dock_rect(&h);
+    let wide = h.segment("wide").rect;
+    let second = h.segment("second").rect;
+    near(wide.x - dock.x, 4.);
+    near(wide.y - dock.y, 4.);
+    near(second.x - wide.right(), 4.);
+    near(dock.right() - second.right(), 4.);
+    near(wide.width, 8. + 132. + 6. + 132. + 8.);
+    near(second.height, 26.);
+    h.input(Input::Move(wide.midpoint()));
+    assert_eq!(
+        h.stage.next_deadline(),
+        Some(h.now + Duration::from_millis(80))
     );
-    h.input(Input::Move(h.center(Anchor::Primary)));
+    h.ticks(10);
+    near(h.segment("wide").surface_alpha, 0.);
     h.ticks(180);
-    let frame = h.stage.frame();
-    let primary = h.blob(&BlobId::Anchor(Anchor::Primary)).contour;
-    let minimal = h.blob(&BlobId::Anchor(Anchor::Minimal)).contour;
-    near(primary.blob.width, 280. * 1.025);
-    assert!(contour_gap(primary, minimal) < 9.5);
-    assert!(frame.clusters.iter().all(|c| c.couplings().is_empty()));
+    near(h.segment("wide").surface_alpha, 41. / 255.);
+    h.input(Input::Move(second.midpoint()));
+    assert_eq!(h.stage.next_deadline(), None);
+    h.tick();
+    assert!(h.segment("second").surface_alpha > 0.);
+    assert!(h.segment("wide").surface_alpha < 41. / 255.);
+    h.input(left_down(second.midpoint()));
+    h.ticks(180);
+    near(h.segment("second").surface_alpha, 56. / 255.);
+    near(h.segment("second").scale, 0.96);
+    near(h.segment("wide").scale, 1.);
+    assert_eq!(dock_rect(&h), dock);
+    assert_eq!(h.stage.frame().blobs.len(), 1);
 }
 
 #[test]
@@ -764,7 +787,7 @@ fn moving_between_expanded_buttons_keeps_only_the_initial_hover_delay() {
     ));
     h.upsert(item);
     h.ticks(180);
-    h.click(h.center(Anchor::Primary));
+    h.click(h.center(Anchor::Dock));
     h.ticks(180);
     h.input(Input::Leave);
     let buttons = |h: &Host| {
@@ -806,8 +829,8 @@ fn deep_overlap_joins_only_the_attached_or_dragged_pair_until_reduced_motion() {
     h.upsert(snapshot("first", 2));
     h.upsert(snapshot("second", 1));
     h.ticks(180);
-    let primary = BlobId::Anchor(Anchor::Primary);
-    let expanded = BlobId::Expanded(Anchor::Primary);
+    let primary = BlobId::Anchor(Anchor::Dock);
+    let expanded = BlobId::Expanded(Anchor::Dock);
     let link = |h: &Host, partner: &BlobId| {
         h.stage.frame().clusters.iter().find_map(|c| {
             c.couplings().iter().find_map(|edge| {
@@ -817,7 +840,7 @@ fn deep_overlap_joins_only_the_attached_or_dragged_pair_until_reduced_motion() {
             })
         })
     };
-    h.click(h.center(Anchor::Primary));
+    h.click(h.segment_center("first"));
     h.tick();
     assert!(contour_gap(h.blob(&primary).contour, h.blob(&expanded).contour) <= -24.);
     assert_eq!(link(&h, &expanded), Some(0.));
@@ -827,13 +850,384 @@ fn deep_overlap_joins_only_the_attached_or_dragged_pair_until_reduced_motion() {
     h.input(Input::OutsideDown);
     h.input(Input::ReducedMotion(false));
     h.ticks(180);
-    let start = h.center(Anchor::Primary);
-    h.begin_drag(Anchor::Primary, Point::new(start.x, start.y + 4.));
+    let start = h.segment_center("first");
+    h.input(left_down(start));
+    h.input(Input::Move(Point::new(start.x, start.y + 4.)));
     h.tick();
-    let lifted = BlobId::Anchor(Anchor::Detached(id("first")));
+    let lifted = BlobId::Anchor(h.anchor("first"));
     assert!(contour_gap(h.blob(&primary).contour, h.blob(&lifted).contour) <= -24.);
     assert_eq!(link(&h, &lifted), Some(0.));
     h.input(Input::ReducedMotion(true));
     h.tick();
     assert_eq!(link(&h, &lifted), None);
+}
+
+fn group(names: &[&str], point: Point) -> DetachedGroup {
+    DetachedGroup {
+        members: names.iter().map(|name| id(name)).collect(),
+        placement: viewport().placement(point),
+    }
+}
+
+fn owners(h: &Host, anchor: Anchor) -> Vec<Owner> {
+    h.stage
+        .segments(&BlobId::Anchor(anchor))
+        .map(|s| s.owner.clone())
+        .collect()
+}
+
+#[test]
+fn desktop_groups_accept_an_ordered_sequence_between_segments_and_tear_it_apart_again() {
+    for gesture in [Gesture::Right, Gesture::AltLeft] {
+        let mut h = Host::new(false);
+        let destination = Point::new(980., 700.);
+        let source = Point::new(440., 350.);
+        h.input(Input::Restore(group(&["a", "b"], destination)));
+        h.input(Input::Restore(group(&["x", "y"], source)));
+        for name in ["y", "b", "a", "x"] {
+            h.upsert(keyed_snapshot(name, 1));
+        }
+        h.ticks(240);
+        let target = h.anchor("a");
+        let moving = h.anchor("x");
+        assert_eq!(h.anchor("y"), moving);
+        assert_eq!(h.anchor("b"), target);
+        let origin = h.segment_center("y");
+        let grab_offset = origin.x - h.center(moving).x;
+        // At rest a vertical gap of 5 DIP is inside the 6.5 DIP coupling threshold.
+        let at = Point::new(destination.x, destination.y - 17. - 17. * 1.04 - 5.);
+        h.input(Input::Down(origin, gesture));
+        h.input(Input::Move(at));
+        h.ticks(240);
+        assert!(h.stage.capturing());
+        assert_eq!(h.detached().count(), 2);
+        near(h.center(moving).x, at.x - grab_offset);
+        let moving_blob = BlobId::Anchor(moving);
+        let target_blob = BlobId::Anchor(target);
+        let k = coupling(&h, &moving_blob, &target_blob).expect("desktop liquid bridge");
+        near(k, 24.);
+        assert_eq!(
+            coupling(&h, &moving_blob, &BlobId::Anchor(Anchor::Dock)),
+            None
+        );
+        let p = element(&h, &id("x")).1.midpoint();
+        h.input(Input::Up(at));
+        near(element(&h, &id("x")).1.midpoint().distance(p), 0.);
+        for _ in 0..180 {
+            h.tick();
+            for name in ["a", "b", "x", "y"] {
+                element(&h, &id(name));
+            }
+        }
+        let saved_group = h
+            .stage
+            .drain_events()
+            .find_map(|e| {
+                if let StageEvent::Placements(mut g) = e {
+                    assert_eq!(g.len(), 1);
+                    g.pop()
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        let expected = ["a", "x", "y", "b"].map(id);
+        assert_eq!(saved_group.members, expected);
+        assert_eq!(saved_group.placement, viewport().placement(destination));
+        assert_eq!(owners(&h, target), expected.map(Owner::Activity));
+        assert_eq!(h.detached().count(), 1);
+        assert_eq!(h.blob(&target_blob).contour.center, destination);
+        assert!(
+            h.stage
+                .frame()
+                .clusters
+                .iter()
+                .all(|c| c.couplings().is_empty())
+        );
+
+        let mut restarted = Host::new(false);
+        restarted.input(Input::Restore(saved_group));
+        for name in ["y", "a", "b", "x"] {
+            restarted.upsert(keyed_snapshot(name, 1));
+        }
+        let restored = restarted.anchor("a");
+        assert_eq!(restarted.detached().count(), 1);
+        near(restarted.center(restored).distance(viewport().dock()), 0.);
+        restarted.ticks(240);
+        assert_eq!(
+            owners(&restarted, restored),
+            ["a", "x", "y", "b"].map(|n| Owner::Activity(id(n)))
+        );
+        assert_eq!(restarted.center(restored), destination);
+
+        // Right click without motion cannot switch expansion or write Placement.
+        restarted.input(Input::Down(restarted.segment_center("x"), Gesture::Right));
+        restarted.input(Input::Up(restarted.segment_center("x")));
+        assert!(restarted.stage.arbiter().decision().expanded.is_none());
+        assert!(restarted.stage.drain_events().next().is_none());
+
+        let from = restarted.segment_center("a");
+        let new_place = Point::new(520., 450.);
+        let ink = element(&restarted, &id("a")).1;
+        restarted.input(left_down(from));
+        restarted.input(Input::Move(Point::new(from.x, from.y + 4.)));
+        assert!(restarted.stage.capturing());
+        let torn = restarted.anchor("a");
+        assert_ne!(torn, restored);
+        assert_eq!(element(&restarted, &id("a")).1, ink);
+        near(restarted.center(torn).distance(from), 0.);
+        assert_eq!(
+            owners(&restarted, restored),
+            ["x", "y", "b"].map(|n| Owner::Activity(id(n)))
+        );
+        restarted.input(Input::Move(new_place));
+        restarted.ticks(240);
+        restarted.input(Input::CaptureLost);
+        restarted.ticks(240);
+        assert_eq!(restarted.detached().count(), 2);
+        let placements = restarted
+            .stage
+            .drain_events()
+            .find_map(|e| {
+                if let StageEvent::Placements(p) = e {
+                    Some(p)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert!(placements.contains(&group(&["a"], new_place)));
+        assert!(placements.contains(&group(&["x", "y", "b"], destination)));
+    }
+}
+
+#[test]
+fn ending_one_member_mid_drag_keeps_the_group_and_restores_that_member_on_republication() {
+    let mut h = Host::new(true);
+    h.input(Input::Restore(group(
+        &["first", "second"],
+        Point::new(800., 500.),
+    )));
+    for name in ["first", "second"] {
+        h.upsert(snapshot(name, 2));
+    }
+    h.ticks(200);
+    let anchor = h.anchor("first");
+    let origin = h.segment_center("first");
+    let target = Point::new(origin.x, origin.y + 120.);
+    h.input(Input::Down(origin, Gesture::Right));
+    h.input(Input::Move(target));
+    h.input(Input::Command(HostCommand::End(id("first"))));
+    assert!(h.stage.capturing());
+    assert_eq!(owners(&h, anchor), [Owner::Activity(id("second"))]);
+    h.ticks(180);
+    h.input(Input::CaptureLost);
+    h.ticks(180);
+    let parked = h.center(anchor);
+    assert!(parked.y > origin.y + 100.);
+    assert!(
+        h.stage.drain_events().any(
+            |e| matches!(e,StageEvent::Placements(g) if g==[group(&["first","second"],parked)])
+        )
+    );
+    h.upsert(snapshot("first", 5));
+    h.ticks(180);
+    assert_eq!(h.anchor("first"), anchor);
+    assert_eq!(
+        owners(&h, anchor),
+        ["first", "second"].map(|n| Owner::Activity(id(n)))
+    );
+}
+
+#[test]
+fn each_wheel_detent_rotates_the_full_overflow_seat_in_both_capsules() {
+    let work = Rect::new(0., 0., 400., 700.);
+    let viewport = Viewport {
+        work,
+        monitor: work,
+    };
+    let names: Vec<_> = (0..12).map(|i| format!("member-{i}")).collect();
+    for detached in [false, true] {
+        let mut h = Host::new(true);
+        h.input(Input::Viewport(viewport));
+        if detached {
+            h.input(Input::Restore(DetachedGroup {
+                members: names.iter().map(|n| id(n)).collect(),
+                placement: Placement::clamped(0.5, 0.8),
+            }));
+        }
+        for (i, name) in names.iter().enumerate() {
+            let mut a = snapshot(name, 100 - i as u8);
+            a.views.compact_leading = Some(View::progress(0.5, None));
+            h.upsert(a);
+        }
+        h.ticks(240);
+        let anchor = h.anchor(&names[0]);
+        let blob = BlobId::Anchor(anchor);
+        let point = h.center(anchor);
+        let budget = if detached {
+            viewport.detached_limit()
+        } else {
+            viewport.dock_limit()
+        };
+        let mut visited = std::collections::HashSet::new();
+        for _ in &names {
+            let slots: Vec<_> = h.stage.segments(&blob).collect();
+            let Some(SegmentKind::Overflow(k)) = slots.last().map(|s| s.kind) else {
+                panic!("expected +K");
+            };
+            assert_eq!(slots.len() - 1 + k, names.len());
+            let full: Vec<_> = slots
+                .iter()
+                .filter(|s| s.kind == SegmentKind::Compact)
+                .collect();
+            assert_eq!(full.len(), 1);
+            assert!(
+                visited.insert(full[0].owner.clone()),
+                "each wheel detent must rotate the full seat"
+            );
+            assert!(h.blob(&blob).contour.rect().width <= budget);
+            // Wheel on the air between Segments avoids pinning a hovered Minimal.
+            h.input(Input::Wheel {
+                point: Point::new(point.x, point.y - 16.),
+                delta: 120,
+            });
+            h.ticks(26);
+        }
+        assert_eq!(visited.len(), names.len());
+    }
+}
+
+#[test]
+fn compact_button_click_and_group_drag_share_the_displacement_threshold() {
+    for gesture in [Gesture::Right, Gesture::AltLeft, Gesture::Left] {
+        let mut h = Host::new(true);
+        h.input(Input::Restore(group(&["a", "b"], Point::new(900., 700.))));
+        let mut a = snapshot("a", 2);
+        a.views.compact_leading = Some(View::button(View::symbol("Play")).key("play"));
+        h.upsert(a);
+        h.upsert(snapshot("b", 1));
+        h.ticks(180);
+        let group = h.anchor("a");
+        let p = h.segment_center("a");
+        assert!(h.stage.hit_test(p).unwrap().button.is_some());
+        h.click(p);
+        assert!(
+            matches!(h.stage.drain_events().next(),Some(StageEvent::Click{owner:Owner::Activity(i),..}) if i==id("a"))
+        );
+        h.input(Input::Down(p, gesture));
+        h.input(Input::Move(Point::new(p.x + 4., p.y)));
+        assert!(
+            h.stage.capturing(),
+            "gesture {gesture:?} over Compact content must drag"
+        );
+        if gesture == Gesture::Left {
+            assert_ne!(h.anchor("a"), group);
+        } else {
+            assert_eq!(h.anchor("a"), group);
+        }
+        assert_eq!(h.anchor("b"), group);
+        assert!(h.stage.drain_events().next().is_none());
+    }
+}
+
+#[test]
+fn two_on_demand_segments_redock_together_and_leave_after_three_seconds() {
+    let mut h = Host::new(true);
+    h.input(Input::Configure("test".into(), manual_policy()));
+    h.input(Input::Restore(group(
+        &["manual-a", "manual-b"],
+        Point::new(900., 650.),
+    )));
+    for name in ["manual-a", "manual-b"] {
+        let mut a = snapshot(name, 1);
+        a.channel = "manual".into();
+        h.upsert(a);
+    }
+    h.upsert(snapshot("first", 3));
+    h.upsert(snapshot("second", 2));
+    h.ticks(240);
+    let from = h.center(h.anchor("manual-b"));
+    let at = h.center(Anchor::Dock);
+    h.input(Input::Down(from, Gesture::Right));
+    h.input(Input::Move(at));
+    h.ticks(180);
+    h.input(Input::Up(at));
+    h.ticks(180);
+    assert_eq!(
+        owners(&h, Anchor::Dock),
+        ["first", "manual-a", "manual-b", "second"].map(|n| Owner::Activity(id(n)))
+    );
+    assert_eq!(h.detached().count(), 0);
+    h.input(Input::Leave);
+    let due = h.now + Duration::from_secs(3);
+    assert_eq!(h.stage.next_deadline(), Some(due));
+    h.stage.expire(due);
+    assert_eq!(
+        owners(&h, Anchor::Dock),
+        ["first", "second"].map(|n| Owner::Activity(id(n)))
+    );
+}
+
+#[test]
+fn a_wider_fused_group_saves_its_clamped_resting_center() {
+    let mut h = Host::new(true);
+    let edge = Point::new(viewport().work.right() - 162., 600.);
+    let source = Point::new(720., 350.);
+    for (name, center) in [("parked", edge), ("moving", source)] {
+        h.input(Input::Restore(group(&[name], center)));
+        let mut a = snapshot(name, 1);
+        a.views.compact_leading = Some(View::progress(0.5, None));
+        a.views.compact_trailing = Some(View::progress(0.5, None));
+        h.upsert(a);
+    }
+    h.ticks(240);
+    let anchor = h.anchor("parked");
+    near(h.center(anchor).x, edge.x);
+    let drop = Point::new(edge.x, edge.y - 40.);
+    h.input(left_down(h.center(h.anchor("moving"))));
+    h.input(Input::Move(drop));
+    h.ticks(180);
+    h.input(Input::Up(drop));
+    h.ticks(180);
+    let actual = h.center(anchor);
+    assert!(actual.x < edge.x);
+    near(
+        h.blob(&BlobId::Anchor(anchor)).contour.rect().right(),
+        viewport().work.right() - 8.,
+    );
+    let event = h.stage.drain_events().next().unwrap();
+    let StageEvent::Placements(groups) = event else {
+        panic!("missing Placement")
+    };
+    assert_eq!(groups.len(), 1);
+    near(viewport().restore(groups[0].placement).distance(actual), 0.);
+}
+
+#[test]
+fn a_drop_preserves_manual_order_while_new_and_reprioritized_activities_take_ranked_seats() {
+    let mut h = Host::new(true);
+    h.input(Input::Restore(group(&["low"], Point::new(800., 400.))));
+    for (name, priority) in [("high", 80), ("middle", 50), ("low", 10)] {
+        h.upsert(snapshot(name, priority));
+    }
+    h.ticks(180);
+    let first = h.segment_center("high");
+    let drop = Point::new(first.x - 4., first.y);
+    h.input(left_down(h.segment_center("low")));
+    h.input(Input::Move(drop));
+    h.ticks(180);
+    h.input(Input::Up(drop));
+    let order = |h: &Host| h.stage.arbiter().decision().dock.clone();
+    let expected = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| Owner::Activity(id(name)))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(order(&h), expected(&["low", "high", "middle"]));
+    h.upsert(snapshot("new", 90));
+    assert_eq!(order(&h), expected(&["new", "low", "high", "middle"]));
+    h.upsert(snapshot("middle", 100));
+    assert_eq!(order(&h), expected(&["middle", "new", "low", "high"]));
 }

@@ -176,6 +176,16 @@ pub fn clamp_placement(
     size: Size,
     stationary: &[Rect],
 ) -> Option<Point> {
+    clamp_outside(viewport, viewport.dock_zone(), wanted, size, stationary)
+}
+
+pub(crate) fn clamp_outside(
+    viewport: Viewport,
+    dock_zone: Rect,
+    wanted: Point,
+    size: Size,
+    stationary: &[Rect],
+) -> Option<Point> {
     let half_x = size.width * 0.5;
     let half_y = size.height * 0.5;
     let work = viewport.work.outset(-8.);
@@ -202,7 +212,7 @@ pub fn clamp_placement(
         )
     };
     let mut obstacles = vec![Obstacle {
-        spine: expand(viewport.dock_zone(), half_x - r, half_y - r),
+        spine: expand(dock_zone, half_x - r, half_y - r),
         radius: r,
     }];
     let outside = closest(inside, allowed, &obstacles)?;

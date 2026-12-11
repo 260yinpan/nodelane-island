@@ -398,7 +398,7 @@ pub fn hit_test_spike() -> Result<(), Error> {
         println!("{label}: tagged_button_ups=3/3 backdrop_pid={pid} focus_after_clicks=unchanged");
 
         let p = display.viewport().dock();
-        stage.handle(Input::Down(p), now);
+        stage.handle(Input::Down(p, island_core::stage::Gesture::Left), now);
         stage.handle(Input::Up(p), now);
         let mut updates = [0.0_f64; 60];
         let mut fences = [0.0_f64; 60];

@@ -27,10 +27,13 @@ fn production_stage_draws_demo_views_restores_detached_activity_and_reaches_zero
     for name in [
         "Compact",
         "Compact-Hover",
+        "Segment-Hover-Slide",
+        "On-Demand",
         "Migration",
         "Expanded-M",
         "Reduced-Motion",
         "Blur",
+        "Segment-Switch",
         "Numeric",
         "Timer-Absorbed",
         "Drag-Bridge",
@@ -43,6 +46,11 @@ fn production_stage_draws_demo_views_restores_detached_activity_and_reaches_zero
         "Prominent-XL",
         "Restored",
         "Fused",
+        "Minimal",
+        "Minimal-Hover",
+        "Desktop-Bridge",
+        "Desktop-Fused",
+        "Group-Move",
         "Three-Detached",
     ] {
         let line = lines
@@ -61,16 +69,19 @@ fn production_stage_draws_demo_views_restores_detached_activity_and_reaches_zero
         let blobs = count(line, "blobs");
         let clusters = count(line, "clusters");
         assert!(count(line, "presents") > 0 && clusters >= 1 && blobs >= clusters);
-        if matches!(name, "Detached" | "Detached-Expanded" | "Restored") {
-            assert!(clusters >= 2 && blobs >= 3, "{line}");
-        }
-        if matches!(name, "Expanded-M" | "Migration" | "Reduced-Motion") {
-            assert!(blobs >= 3, "{line}");
-        }
         match name {
-            "Timer-Absorbed" => assert_eq!((clusters, blobs), (1, 1), "{line}"),
-            "Drag-Bridge" => assert!(blobs > clusters, "{line}"),
-            "Fused" => assert_eq!((clusters, blobs), (1, 2), "{line}"),
+            "Compact" | "Compact-Hover" | "On-Demand" | "Timer-Absorbed" | "Fused" | "Minimal"
+            | "Minimal-Hover" => assert_eq!((clusters, blobs), (1, 1), "{line}"),
+            "Migration" | "Expanded-M" | "Reduced-Motion" | "Segment-Switch" => {
+                assert_eq!((clusters, blobs), (1, 2), "{line}")
+            }
+            "Detached" | "Restored" | "Desktop-Fused" | "Group-Move" => {
+                assert_eq!((clusters, blobs), (2, 2), "{line}")
+            }
+            "Detached-Expanded" | "Desktop-Bridge" => {
+                assert_eq!((clusters, blobs), (2, 3), "{line}")
+            }
+            "Drag-Bridge" => assert_eq!((clusters, blobs), (1, 2), "{line}"),
             "Three-Detached" => assert_eq!((clusters, blobs), (4, 4), "{line}"),
             _ => {}
         }

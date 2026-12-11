@@ -620,9 +620,9 @@ pub fn connect(out: InputSender, fixture: bool) -> Result<impl FnMut(StageEvent)
             }
         })?;
     Ok(move |event| match event {
-        StageEvent::Placement(id, p) => {
+        StageEvent::Placements(groups) => {
             if let Some(store) = &store {
-                store.update(id, p);
+                store.update(groups);
             }
         }
         other => {

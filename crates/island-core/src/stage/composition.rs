@@ -56,14 +56,17 @@ impl<M: TextMeasurer> Stage<M> {
                 alert,
                 &self.measurer,
             ),
-            Form::Compact(dual) => layout::compact(v, width, dual, prune, alert, &self.measurer),
+            Form::Compact(kind, limit) => {
+                layout::compact(v, f32::from_bits(limit), kind, prune, alert, &self.measurer)
+            }
             Form::Minimal => layout::minimal(v, prune, &self.measurer),
+            Form::Overflow(_) => unreachable!("overflow metrics have a count-keyed cache"),
         });
         self.cache.insert(key, layout.clone());
         layout
     }
 
-    fn accent(&self, owner: &Owner) -> Color {
+    pub(super) fn accent(&self, owner: &Owner) -> Color {
         match owner {
             Owner::Activity(id) => self.arbiter.activity(id).and_then(|a| a.accent),
             Owner::Alert(id) => self.arbiter.alert(id).and_then(|(a, _)| a.accent),
@@ -73,122 +76,54 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     fn targets(&mut self) -> Vec<Target> {
-        let d = self.arbiter.decision().clone();
-        let held = self
-            .drag
-            .as_ref()
-            .filter(|d| d.minimal)
-            .map(|d| d.primary_width);
-        let dual = d.minimal.is_some() || held.is_some();
-        let expanded = d.expanded.as_ref().map(|owner| {
-            let (a, t, stroke) = match owner {
+        let expanded = self.arbiter.decision().expanded.clone().and_then(|owner| {
+            let (anchor, tier, stroke) = match &owner {
+                Owner::Activity(id) => (
+                    self.anchor_for(id)?,
+                    self.arbiter.activity(id)?.views.expanded.size.into(),
+                    None,
+                ),
                 Owner::Alert(id) => {
-                    let (a, level) = self.arbiter.alert(id).expect("active Alert");
+                    let (a, level) = self.arbiter.alert(id)?;
                     if level == InterruptionLevel::Prominent {
-                        (Anchor::Primary, ExpandedTier::Xl, Some(self.accent(owner)))
+                        (Anchor::Dock, ExpandedTier::Xl, Some(self.accent(&owner)))
                     } else {
-                        (Anchor::Primary, a.views.expanded.size.into(), None)
+                        (Anchor::Dock, a.views.expanded.size.into(), None)
                     }
                 }
-                Owner::Activity(id) => {
-                    let a = if d.primary.as_ref() == Some(owner) {
-                        Anchor::Primary
-                    } else if d.minimal.as_ref() == Some(id) {
-                        Anchor::Minimal
-                    } else {
-                        Anchor::Detached(id.clone())
-                    };
-                    (
-                        a,
-                        self.arbiter
-                            .activity(id)
-                            .expect("active Activity")
-                            .views
-                            .expanded
-                            .size
-                            .into(),
-                        None,
-                    )
-                }
             };
-            (a, t, stroke, owner.clone())
+            Some((anchor, tier, stroke, owner))
         });
-        let mut anchors = vec![(Anchor::Primary, d.primary.clone(), Form::Compact(dual))];
-        if held.is_none()
-            && let Some(id) = d.minimal
-        {
-            anchors.push((Anchor::Minimal, Some(Owner::Activity(id)), Form::Minimal));
-        }
-        for a in self.arbiter.detached() {
-            if let Some(park) = self.parks.get(&a.id)
-                && park.flight != Flight::Queued
-            {
-                let minimal = self
-                    .drag
-                    .as_ref()
-                    .is_some_and(|d| d.id == a.id && d.minimal);
-                anchors.push((
-                    Anchor::Detached(a.id.clone()),
-                    Some(Owner::Activity(a.id.clone())),
-                    if minimal {
-                        Form::Minimal
-                    } else {
-                        Form::Compact(false)
-                    },
-                ));
-            }
-        }
-        let mut targets = Vec::new();
-        let dock = self.viewport.dock();
-        let mut primary_width = 0.;
-        for (a, owner, form) in anchors {
+        let mut anchors = vec![Anchor::Dock];
+        anchors.extend(
+            self.parks
+                .iter()
+                .filter(|(_, p)| p.flight != Flight::Queued)
+                .map(|(&id, _)| Anchor::Detached(id)),
+        );
+        let mut targets = Vec::with_capacity(anchors.len() + usize::from(expanded.is_some()));
+        for a in anchors {
             let attachment = expanded.as_ref().filter(|(anchor, ..)| *anchor == a);
-            let base = if let Some(o) = &owner {
-                let peer = match o {
-                    Owner::Activity(id) => LayoutPeer::Match(Form::Expanded(
-                        self.arbiter
-                            .activity(id)
-                            .expect("visible Activity")
-                            .views
-                            .expanded
-                            .size
-                            .into(),
-                    )),
-                    Owner::Alert(_) => LayoutPeer::None,
-                };
-                self.layout(o, form, peer)
-            } else {
-                let mut idle = Layout::default();
-                idle.size = Size::new(96., 24.);
-                idle.radius = 12.;
-                Arc::new(idle)
+            let migration = attachment
+                .filter(|(.., o)| matches!(o, Owner::Activity(_)))
+                .map(|(_, t, _, o)| (o, *t));
+            let owners = self.owners(a);
+            let (segments, size) = self.capsule(a, owners, migration);
+            let park = match a {
+                Anchor::Dock => None,
+                Anchor::Detached(id) => Some(&self.parks[&id]),
             };
-            if a == Anchor::Primary {
-                primary_width = held.unwrap_or(base.size.width);
-            }
-            let center = match &a {
-                Anchor::Primary => Point::new(
-                    dock.x - if dual { 22. } else { 0. },
-                    self.viewport.work.y + 8. + base.size.height * 0.5,
-                ),
-                Anchor::Minimal => Point::new(dock.x + primary_width * 0.5 + 5., dock.y),
-                Anchor::Detached(id) => self.parks[id].center,
-            };
-            let migration = attachment.filter(|(_, _, _, expanded_owner)| {
-                matches!(expanded_owner, Owner::Activity(_))
-                    && Some(expanded_owner) == owner.as_ref()
-            });
-            let layout = if let Some((_, tier, _, o)) = migration {
-                self.layout(o, form, LayoutPeer::Omit(*tier))
-            } else {
-                base
-            };
-            let rect = Rect::around(center, layout.size);
-            let park = if let Anchor::Detached(id) = &a {
-                self.parks.get(id)
-            } else {
-                None
-            };
+            let dock = self.viewport.dock();
+            let center = park.map_or(
+                Point::new(dock.x, self.viewport.work.y + 8. + size.height * 0.5),
+                |p| p.center,
+            );
+            let rect = Rect::around(center, size);
+            let absorbed = attachment.is_some()
+                && (segments.is_empty()
+                    || migration.is_some()
+                        && segments.len() == 1
+                        && !segments[0].layout.has_elements());
             let rank = if attachment.is_some() {
                 3
             } else {
@@ -198,147 +133,181 @@ impl<M: TextMeasurer> Stage<M> {
                     _ => 0,
                 }
             };
-            let absorbed = attachment.is_some()
-                && (owner.is_none() || migration.is_some())
-                && !layout.has_elements()
-                && (matches!(a, Anchor::Detached(_)) || !dual);
-            targets.push(Target {
-                id: BlobId::Anchor(a.clone()),
-                owner: owner.clone(),
-                layout,
-                rect,
-                absorbed,
-                anchor: attachment.is_some(),
-                z: (rank, park.map_or(0, |p| p.order)),
-                stroke: None,
-                accent: owner
-                    .as_ref()
-                    .map_or(Color::ACCENT_DEFAULT, |o| self.accent(o)),
-            });
-            if let Some((_, tier, stroke, expanded_owner)) = attachment {
-                let layout = self.layout(
-                    expanded_owner,
-                    Form::Expanded(*tier),
-                    LayoutPeer::Match(form),
-                );
-                let rect = self.viewport.expanded_rect(rect, layout.size, absorbed);
-                targets.push(Target {
+            let z = (rank, park.map_or(0, |p| p.order));
+            let expansion = attachment.map(|(_, tier, stroke, owner)| {
+                let item = segments.iter().find(|p| p.owner == *owner);
+                let local = item.filter(|_| segments.len() > 1).map(|p| p.rect);
+                let origin =
+                    local.map_or(rect, |r| crate::motion::translated(r, center.x, center.y));
+                let cx = origin.midpoint().x;
+                let peer = item.map_or(LayoutPeer::None, |p| LayoutPeer::Match(p.form));
+                let layout = self.layout(owner, Form::Expanded(*tier), peer);
+                let size = layout.size;
+                let radius = layout.radius;
+                let rect = self.viewport.attached_rect(rect, cx, size, absorbed);
+                Target {
                     id: BlobId::Expanded(a),
-                    owner: Some(expanded_owner.clone()),
-                    layout,
+                    radius,
                     rect,
+                    origin: Some(origin),
+                    segments: vec![SegmentPlan {
+                        owner: owner.clone(),
+                        form: Form::Expanded(*tier),
+                        accent: self.accent(owner),
+                        layout,
+                        rect: Rect::around(Point::default(), size),
+                    }],
                     absorbed: false,
                     anchor: false,
                     z: (4, 0),
                     stroke: *stroke,
-                    accent: self.accent(expanded_owner),
-                });
-            }
+                }
+            });
+            targets.push(Target {
+                id: BlobId::Anchor(a),
+                segments,
+                rect,
+                radius: size.height * 0.5,
+                origin: None,
+                absorbed,
+                anchor: attachment.is_some(),
+                z,
+                stroke: None,
+            });
+            targets.extend(expansion);
         }
         targets
     }
 
     fn create_body(&mut self, target: &Target) {
-        let primary = BlobId::Anchor(Anchor::Primary);
-        let anchor = match &target.id {
-            BlobId::Expanded(a) => BlobId::Anchor(a.clone()),
-            _ => primary.clone(),
+        let source = match target.id {
+            BlobId::Expanded(a) => self.body(&BlobId::Anchor(a)),
+            _ => self.body(&BlobId::Anchor(Anchor::Dock)),
         };
-        let source = self.body(&anchor);
-        let mut geom = source.map_or_else(
-            || BoxMotion::new(target.rect, target.layout.radius),
-            |b| b.geom,
+        let rect = match target.id {
+            BlobId::Expanded(_) => source
+                .and_then(|b| {
+                    let owner = &target.segments.first()?.owner;
+                    (b.segments.len() > 1)
+                        .then(|| {
+                            b.segments
+                                .iter()
+                                .find(|s| &s.owner == owner)
+                                .map(|s| b.segment(s, self.reduced).rect)
+                        })
+                        .flatten()
+                })
+                .or_else(|| source.map(|b| b.geom.rect()))
+                .or(target.origin)
+                .unwrap_or(target.rect),
+            BlobId::Anchor(Anchor::Detached(_)) => Rect::around(
+                self.viewport.dock(),
+                Size::new(target.rect.width, target.rect.height),
+            ),
+            _ => target.rect,
+        };
+        let mut body = Body::new(
+            target.id,
+            BoxMotion::new(rect, rect.height.min(rect.width) * 0.5),
+            source.map_or(0., |b| b.shadow.value),
         );
-        match target.id {
-            BlobId::Anchor(Anchor::Minimal) => {
-                let center = Point::new(geom.x.value + geom.width.value * 0.5 - 17., geom.y.value);
-                geom = BoxMotion::new(Rect::around(center, Size::new(34., 34.)), 17.);
-            }
-            BlobId::Anchor(Anchor::Detached(_)) => {
-                geom = BoxMotion::new(
-                    Rect::around(geom.center(), target.layout.size),
-                    target.layout.radius,
-                );
-            }
-            _ => {}
+        if target.id.detached() {
+            body.bridge.target = Some(Anchor::Dock);
+            body.bridge.connected = true;
         }
-        let shadow = source.map_or(0., |b| b.shadow.value);
-        let mut body = Body::new(target.id.clone(), geom, shadow);
         if let Some(source) = source
             && matches!(target.id, BlobId::Expanded(_))
         {
-            body.scale = source.scale;
-            body.scale_x = source.scale_x;
-            body.nudge = source.nudge;
             body.hidden = source.hidden;
+            if source.segments.len() <= 1 {
+                body.scale = source.scale;
+                body.scale_x = source.scale_x;
+                body.nudge = source.nudge;
+            }
         }
         self.bodies.push(body);
     }
 
-    fn apply_target(&mut self, target: &Target, dock_shape: Preset) {
-        let primary = BlobId::Anchor(Anchor::Primary);
+    fn apply_target(&mut self, target: &Target, special: Option<Preset>) {
+        let hidden = self.arbiter.hidden();
+        let shown = (!hidden
+            || self.arbiter.decision().expanded.is_some() && target.id.fullscreen_visible())
+            && (!target.id.dock() || !target.segments.is_empty() || self.idle_visible);
+        let flight = match target.id {
+            BlobId::Anchor(Anchor::Detached(id)) => self.parks.get(&id).map(|p| p.flight),
+            _ => None,
+        };
+        let old = self.last_targets.iter().find(|t| t.id == target.id);
+        let old_count = old.map_or(0, |t| t.segments.len());
+        let old_attachment = old.is_some_and(|t| t.anchor);
+        let changed = old != Some(target);
+        let ink_changed = old.is_none_or(|t| t.segments != target.segments);
         let existed = self.body(&target.id).is_some();
         if !existed {
             self.create_body(target);
         }
-        let hidden = self.arbiter.hidden();
-        let interrupt = self.arbiter.decision().expanded.is_some();
-        let shown = (!hidden
-            || interrupt
-                && matches!(
-                    target.id,
-                    BlobId::Anchor(Anchor::Primary) | BlobId::Expanded(Anchor::Primary)
-                ))
-            && (target.id != primary || target.owner.is_some() || self.idle_visible);
-        let flight = match &target.id {
-            BlobId::Anchor(Anchor::Detached(id)) => self.parks.get(id).map(|p| p.flight),
-            _ => None,
-        };
         let now = self.now;
         let b = self.body_mut(&target.id).expect("target has a Body");
-        let was_anchor = b.in_expansion;
-        let old_presence = b.presence;
-        let old_geom = b.geom.target_rect();
-        let old_owner = b.owner.clone();
-        let geometry_changed =
-            old_geom != target.rect || b.geom.radius.target != target.layout.radius;
         let expanded = matches!(target.id, BlobId::Expanded(_));
+        let count = target.segments.len();
         let shape = if flight == Some(Flight::Restoring) {
             Preset::MORPH_ELASTIC
         } else if expanded {
-            if !existed || old_presence == Presence::Retiring {
+            if !existed || b.presence == Presence::Retiring {
                 Preset::MORPH_EXPAND
             } else {
                 Preset::MORPH_RETARGET
             }
-        } else if target.anchor && !was_anchor {
+        } else if target.anchor && !old_attachment {
             Preset::MORPH_EXPAND
-        } else if was_anchor && !target.anchor {
+        } else if old_attachment && !target.anchor {
             Preset::MORPH_COLLAPSE
-        } else if flight == Some(Flight::Drag) && geometry_changed {
+        } else if let Some(preset) = special {
+            preset
+        } else if count < old_count {
+            Preset::MORPH_MERGE
+        } else if count > old_count || flight == Some(Flight::Drag) {
             Preset::MORPH_ELASTIC
         } else {
-            dock_shape
+            Preset::MORPH_RETARGET
         };
-        if geometry_changed
-            || b.owner != target.owner
-            || old_presence == Presence::Retiring
-            || !existed
-        {
+        if changed || !existed {
             b.shape = shape;
-            b.geom.target(target.rect, target.layout.radius);
+            b.geom.target(target.rect, target.radius);
         }
         b.position = match flight {
             Some(Flight::Drag) => Preset::DRAG,
             Some(Flight::Release) => Preset::MORPH_RETARGET,
             _ => b.shape,
         };
-        if target.id == primary && old_owner.is_some() && target.owner.is_none() && !target.anchor {
+        if target.id.dock() && old_count > 0 && count == 0 && !target.anchor {
             b.wait_shape = Some(now.saturating_add(Duration::from_millis(20)));
-        } else if target.owner.is_some() || target.anchor {
+        } else if count > 0 || target.anchor {
             b.wait_shape = None;
         }
-        b.owner = target.owner.clone();
+        if ink_changed || !existed {
+            b.content_revision = b.content_revision.wrapping_add(1);
+            let mut old = std::mem::take(&mut b.segments);
+            if !expanded {
+                for p in &target.segments {
+                    let mut s = old
+                        .iter()
+                        .position(|s| s.owner == p.owner)
+                        .map(|i| old.swap_remove(i))
+                        .unwrap_or_else(|| SegmentMotion {
+                            owner: p.owner.clone(),
+                            kind: p.form.segment_kind(),
+                            geom: BoxMotion::new(p.rect, p.rect.height * 0.5),
+                            feedback: crate::spring::Spring::new(0.),
+                            scale: crate::spring::Spring::new(1.),
+                        });
+                    s.kind = p.form.segment_kind();
+                    s.geom.target(p.rect, p.rect.height * 0.5);
+                    b.segments.push(s);
+                }
+            }
+        }
+        b.owner = target.segments.first().map(|p| p.owner.clone());
         b.presence = if target.absorbed {
             Presence::Absorbed
         } else {
@@ -347,34 +316,30 @@ impl<M: TextMeasurer> Stage<M> {
         b.opacity.target = if target.absorbed { 0. } else { 1. };
         b.in_expansion = target.anchor || expanded;
         b.hidden.target = if shown { 1. } else { 0. };
-        if !existed && !shown {
+        if !shown && !existed {
             b.hidden.snap(0.);
         }
         b.exponent.target = if expanded { 3.6 } else { 2. };
         b.z = target.z;
         b.stroke = target.stroke;
-        b.dock_motion = match flight {
-            Some(Flight::Restoring | Flight::Drag) => DockMotion::Stretching,
-            Some(Flight::Release) => DockMotion::Flying,
-            _ => DockMotion::Resting,
+        b.bridge_motion = match flight {
+            Some(Flight::Restoring | Flight::Drag) => BridgeMotion::Stretching,
+            Some(Flight::Release) => BridgeMotion::Flying,
+            _ => BridgeMotion::Resting,
         };
         b.shadow.target = if expanded {
             2.
         } else if flight == Some(Flight::Drag) {
             1.5
-        } else if target.owner.is_none() {
+        } else if count == 0 {
             0.
         } else {
             1.
         };
+        b.dirty |= changed || !existed;
     }
 
     fn retire_bodies(&mut self, targets: &[Target]) {
-        let primary = BlobId::Anchor(Anchor::Primary);
-        let primary_target = targets
-            .iter()
-            .find(|t| t.id == primary)
-            .expect("Dock always has a primary position");
         for b in &mut self.bodies {
             if targets.iter().any(|t| t.id == b.id) {
                 continue;
@@ -382,39 +347,60 @@ impl<M: TextMeasurer> Stage<M> {
             let new_exit = b.presence != Presence::Retiring;
             b.presence = Presence::Retiring;
             b.in_expansion = false;
-            b.dock_motion = DockMotion::Resting;
             b.dirty |= new_exit;
+            if new_exit {
+                for s in &mut b.segments {
+                    s.feedback.target = 0.;
+                    s.scale.target = 1.;
+                }
+            }
             b.z.0 = 0;
             b.opacity.target = 0.;
-            match &b.id {
+            b.bridge_motion = BridgeMotion::Resting;
+            match b.id {
                 BlobId::Expanded(a) => {
-                    let anchor = targets
-                        .iter()
-                        .find(|t| t.id == BlobId::Anchor(a.clone()))
-                        .unwrap_or(primary_target);
-                    b.geom.target(anchor.rect, anchor.layout.radius);
+                    if let Some(anchor) = targets.iter().find(|t| t.id == BlobId::Anchor(a)) {
+                        let origin = anchor
+                            .segments
+                            .iter()
+                            .find(|p| Some(&p.owner) == b.owner.as_ref())
+                            .filter(|_| anchor.segments.len() > 1)
+                            .map_or(anchor.rect, |p| {
+                                crate::motion::translated(
+                                    p.rect,
+                                    anchor.rect.midpoint().x,
+                                    anchor.rect.midpoint().y,
+                                )
+                            });
+                        b.geom.target(origin, origin.height * 0.5);
+                    }
                     b.exponent.target = 2.;
                     b.shape = Preset::MORPH_COLLAPSE;
                 }
-                BlobId::Anchor(Anchor::Minimal) => {
-                    let center = Point::new(
-                        primary_target.rect.right() - 17.,
-                        primary_target.rect.midpoint().y,
-                    );
-                    b.geom
-                        .target(Rect::around(center, Size::new(34., 34.)), 17.);
-                    b.shape = Preset::MORPH_MERGE;
-                }
-                BlobId::Anchor(Anchor::Detached(id)) => {
-                    if self.arbiter.enabled(id) && !self.parks.contains_key(id) {
-                        b.dock_motion = DockMotion::Flying;
-                        b.z.0 = 1;
-                        let destination = targets
+                BlobId::Anchor(Anchor::Detached(_)) => {
+                    if let Some(target) = b
+                        .merge_into
+                        .and_then(|a| targets.iter().find(|t| t.id == BlobId::Anchor(a)))
+                    {
+                        let slots = target
+                            .segments
                             .iter()
-                            .find(|t| t.id.dock() && t.owner == b.owner)
-                            .unwrap_or(primary_target);
-                        b.geom.target(destination.rect, destination.layout.radius);
+                            .filter(|p| b.segments.iter().any(|s| s.owner == p.owner))
+                            .map(|p| p.rect)
+                            .reduce(Rect::union);
+                        let dest = slots.map_or(target.rect, |r| {
+                            crate::motion::translated(
+                                r,
+                                target.rect.midpoint().x,
+                                target.rect.midpoint().y,
+                            )
+                        });
+                        b.geom.target(dest, dest.height * 0.5);
                         b.shape = Preset::MORPH_MERGE;
+                        b.bridge_motion = BridgeMotion::Flying;
+                        b.z.0 = 1;
+                        b.opacity.target = 1.;
+                        b.scale.target = 1.;
                     } else if new_exit {
                         b.scale.target = 0.60;
                         b.shape = Preset::CONTENT;
@@ -425,12 +411,17 @@ impl<M: TextMeasurer> Stage<M> {
             b.position = b.shape;
         }
     }
+
     pub(super) fn discard_expansion(&mut self) {
         self.bodies.retain(|b| !matches!(b.id, BlobId::Expanded(_)));
         self.content.discard_expansion();
     }
 
-    pub(super) fn sync(&mut self, wheel: bool) {
+    pub(super) fn sync(&mut self, wheel: Option<Anchor>) {
+        self.sync_content(wheel, false);
+    }
+
+    pub(super) fn sync_content(&mut self, wheel: Option<Anchor>, handoff: bool) {
         self.cache.retain(|k, _| match &k.owner {
             Owner::Activity(id) => self.arbiter.activity(id).is_some(),
             Owner::Alert(id) => self.arbiter.alert(id).is_some(),
@@ -466,7 +457,7 @@ impl<M: TextMeasurer> Stage<M> {
             self.content.fullscreen_alert(self.arbiter.decision());
         }
         let targets = self.targets();
-        if targets == self.last_targets && !wheel {
+        if targets == self.last_targets && wheel.is_none() && !handoff {
             self.feedback();
             self.collect_notices();
             return;
@@ -478,74 +469,81 @@ impl<M: TextMeasurer> Stage<M> {
                 .last_targets
                 .iter()
                 .filter(|t| t.id.fullscreen_visible()));
-        let primary = BlobId::Anchor(Anchor::Primary);
-        let dual = self.arbiter.decision().minimal.is_some()
-            || self.drag.as_ref().is_some_and(|d| d.minimal);
-        let old_expanded = self
-            .bodies
-            .iter()
-            .find(|b| matches!(b.id, BlobId::Expanded(_)) && b.presence == Presence::Live)
-            .map(|b| (b.id.clone(), b.owner.clone()));
-        let new_expanded = targets
-            .iter()
-            .find(|t| matches!(t.id, BlobId::Expanded(_)))
-            .map(|t| (t.id.clone(), t.owner.clone()));
-        if new_expanded != old_expanded {
+        let expansion = |targets: &[Target]| {
+            targets
+                .iter()
+                .find(|t| matches!(t.id, BlobId::Expanded(_)))
+                .map(|t| (t.id, t.segments[0].owner.clone()))
+        };
+        if expansion(&targets) != expansion(&self.last_targets) {
             self.collapse_at = None;
             self.entered_expanded = false;
         }
-        let old_owner = self.body(&primary).and_then(|b| b.owner.as_ref());
-        let new_owner = targets
-            .iter()
-            .find(|t| t.id == primary)
-            .and_then(|t| t.owner.as_ref());
-        let peek = old_owner != new_owner
-            && (matches!(old_owner, Some(Owner::Alert(_)))
-                || matches!(new_owner, Some(Owner::Alert(_))));
-        let dock_shape = if peek || wheel {
-            Preset::MORPH_RETARGET
-        } else if dual != self.last_dual {
-            if dual {
-                Preset::MORPH_ELASTIC
-            } else {
-                Preset::MORPH_MERGE
-            }
-        } else if old_owner.is_none() && new_owner.is_some() {
-            Preset::MORPH_ELASTIC
-        } else if old_owner.is_some() && new_owner.is_none() {
-            Preset::MORPH_MERGE
-        } else {
-            Preset::MORPH_RETARGET
+        let peek = |targets: &[Target]| {
+            targets
+                .iter()
+                .find(|t| t.id.dock())
+                .and_then(|t| t.segments.first())
+                .and_then(|p| match &p.owner {
+                    Owner::Alert(id) => Some(id.clone()),
+                    _ => None,
+                })
         };
-        self.last_dual = dual;
+        let peek = peek(&targets) != peek(&self.last_targets);
         let mut plans = Vec::new();
         for target in &targets {
-            let ink_changed = !self.last_targets.iter().any(|old| {
-                old.id == target.id
-                    && old.owner == target.owner
-                    && old.accent == target.accent
-                    && old.layout == target.layout
-            });
-            self.apply_target(target, dock_shape);
-            if ink_changed {
-                let b = self.body_mut(&target.id).expect("target has a Body");
-                b.content_revision = b.content_revision.wrapping_add(1);
-            }
-            if !self.last_targets.iter().any(|old| old == target) {
-                self.body_mut(&target.id).expect("target has a Body").dirty = true;
-            }
-            if let Some(owner) = &target.owner {
+            let special = if self
+                .bodies
+                .iter()
+                .any(|b| b.merge_into.is_some_and(|a| target.id == BlobId::Anchor(a)))
+            {
+                Some(Preset::MORPH_MERGE)
+            } else if wheel.is_some_and(|a| target.id == BlobId::Anchor(a))
+                || peek && target.id.dock()
+            {
+                Some(Preset::MORPH_RETARGET)
+            } else {
+                None
+            };
+            self.apply_target(target, special);
+        }
+        self.retire_bodies(&targets);
+        for target in &targets {
+            for (i, p) in target.segments.iter().enumerate() {
+                let mut center = p.rect.midpoint();
+                // Keep the outside content inset when the pointed Segment retains black space.
+                let spare = (p.rect.width - p.layout.size.width) * 0.5;
+                if i == 0 {
+                    center.x -= spare;
+                } else if i + 1 == target.segments.len() {
+                    center.x += spare;
+                }
+                let mut blob = target.id;
+                if let Some(flying) = self.bodies.iter().find(|b| {
+                    b.merge_into.is_some_and(|a| target.id == BlobId::Anchor(a))
+                        && b.segments.iter().any(|s| s.owner == p.owner)
+                }) {
+                    // Ink stays on the returning surface until it is coincident with the slot.
+                    blob = flying.id;
+                    center.x += target.rect.midpoint().x - flying.geom.x.target;
+                    center.y += target.rect.midpoint().y - flying.geom.y.target;
+                }
                 plans.push(ContentPlan {
-                    blob: &target.id,
-                    owner,
-                    layout: &target.layout,
-                    accent: target.accent,
+                    blob,
+                    owner: &p.owner,
+                    layout: &p.layout,
+                    center,
+                    accent: p.accent,
                 });
             }
         }
-        self.retire_bodies(&targets);
-        self.content
-            .sync(&plans, &self.bodies, self.now, self.reduced, wheel || peek);
+        self.content.sync(
+            &plans,
+            &self.bodies,
+            self.now,
+            self.reduced,
+            wheel.or(peek.then_some(Anchor::Dock)).map(BlobId::Anchor),
+        );
         self.last_targets = targets;
         scene::bridges(&mut self.bodies, self.reduced, 0.);
         self.rebuild_frame();

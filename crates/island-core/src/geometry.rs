@@ -58,10 +58,21 @@ pub struct Viewport {
 }
 impl Viewport {
     pub fn dock(self) -> Point {
-        Point::new(self.monitor.midpoint().x, self.work.y + TOP_MARGIN + 17.)
+        Point::new(self.work.midpoint().x, self.work.y + TOP_MARGIN + 17.)
     }
+    pub fn dock_limit(self) -> f32 {
+        (self.work.width - 288.)
+            .max(320.)
+            .min((self.work.width - 64.).max(168.))
+    }
+    pub fn detached_limit(self) -> f32 {
+        (self.work.width - 96.)
+            .max(240.)
+            .min((self.work.width - 16.).max(168.))
+    }
+    /// Minimum attraction zone while the Dock is Idle or hidden.
     pub fn dock_zone(self) -> Rect {
-        Rect::around(self.dock(), Size::new(324., 34.)).outset(16.)
+        Rect::around(self.dock(), Size::new(168., 34.)).outset(16.)
     }
     pub fn placement(self, p: Point) -> Placement {
         Placement::clamped(
@@ -77,7 +88,13 @@ impl Viewport {
     }
 
     pub fn expanded_rect(self, anchor: Rect, size: Size, absorbed: bool) -> Rect {
-        let x = anchor.midpoint().x - size.width * 0.5;
+        self.attached_rect(anchor, anchor.midpoint().x, size, absorbed)
+    }
+
+    pub fn attached_rect(self, anchor: Rect, cx: f32, size: Size, absorbed: bool) -> Rect {
+        let overlap = 34.0f32.min(anchor.width).min(size.width);
+        let x = (cx - size.width * 0.5)
+            .clamp(anchor.x + overlap - size.width, anchor.right() - overlap);
         let below = anchor.bottom() + 6.;
         let y = if absorbed {
             anchor.y
@@ -134,7 +151,7 @@ pub fn smooth_min(a: f32, b: f32, k: f32) -> f32 {
     let h = (k - (a - b).abs()).max(0.) / k.max(1e-4);
     a.min(b) - 0.25 * h * h * k.max(0.)
 }
-fn smoothstep(from: f32, to: f32, x: f32) -> f32 {
+pub(crate) fn smoothstep(from: f32, to: f32, x: f32) -> f32 {
     let t = ((x - from) / (to - from)).clamp(0., 1.);
     t * t * (3. - 2. * t)
 }

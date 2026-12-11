@@ -7,7 +7,7 @@ use crate::{
 };
 use island_core::{
     Stage,
-    stage::{Input, StageEvent},
+    stage::{Gesture, Input, StageEvent},
 };
 use std::{
     os::windows::io::{AsRawHandle, OwnedHandle},
@@ -44,7 +44,7 @@ struct App {
     visible: bool,
     render_visible: bool,
     redraw: bool,
-    captured: bool,
+    captured: Option<Gesture>,
     tracking_leave: bool,
     stats: Stats,
     burst: Option<(usize, u32)>,
@@ -81,7 +81,7 @@ impl App {
             visible: false,
             render_visible: false,
             redraw: true,
-            captured: false,
+            captured: None,
             tracking_leave: false,
             stats: Stats::default(),
             burst: None,
@@ -208,7 +208,7 @@ impl App {
     }
 
     fn pointer_message(&mut self, msg: &MSG, now: Duration) -> Result<(), Error> {
-        let was_captured = self.captured;
+        let was_captured = self.captured.is_some();
         let hwnd = self.input_window.0;
         let lp = msg.lParam.0;
         let mut point = POINT {
@@ -216,7 +216,7 @@ impl App {
             y: (lp >> 16) as i16 as i32,
         };
         let input = match msg.message {
-            WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP => {
+            WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP => {
                 // SAFETY: These messages carry signed client coordinates.
                 unsafe {
                     ClientToScreen(hwnd, &mut point).ok()?;
@@ -224,7 +224,7 @@ impl App {
                 let p = self.display.point(point);
                 match msg.message {
                     WM_MOUSEMOVE => {
-                        if !self.test && !self.captured {
+                        if !self.test && self.captured.is_none() {
                             // SAFETY: Ignore stale move messages after occlusion.
                             if unsafe { WindowFromPoint(point) } != hwnd {
                                 self.tracking_leave = false;
@@ -247,7 +247,19 @@ impl App {
                         }
                         Input::Move(p)
                     }
-                    WM_LBUTTONDOWN => {
+                    WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+                        if self.captured.is_some() {
+                            return Ok(());
+                        }
+                        // SAFETY: GetKeyState reads the Alt state for this queued mouse message.
+                        let alt = unsafe { GetKeyState(i32::from(VK_MENU.0)) } < 0;
+                        let gesture = if msg.message == WM_RBUTTONDOWN {
+                            Gesture::Right
+                        } else if alt {
+                            Gesture::AltLeft
+                        } else {
+                            Gesture::Left
+                        };
                         if self.stage.hit_test(p).is_some() {
                             if !self.test {
                                 // SAFETY: Capture only an accepted press, on its own UI thread.
@@ -255,11 +267,18 @@ impl App {
                                     SetCapture(hwnd);
                                 }
                             }
-                            self.captured = true;
+                            self.captured = Some(gesture);
                         }
-                        Input::Down(p)
+                        Input::Down(p, gesture)
                     }
                     _ => {
+                        if !matches!(
+                            (self.captured, msg.message),
+                            (Some(Gesture::Left | Gesture::AltLeft), WM_LBUTTONUP)
+                                | (Some(Gesture::Right), WM_RBUTTONUP)
+                        ) {
+                            return Ok(());
+                        }
                         self.release_capture()?;
                         Input::Up(p)
                     }
@@ -276,7 +295,7 @@ impl App {
             CANCEL_PRESS => {
                 // Ignore the acknowledgment of our own ReleaseCapture, or an old
                 // loss already followed by a new capture on this HWND.
-                if !self.captured {
+                if self.captured.is_none() {
                     return Ok(());
                 }
                 // SAFETY: GetCapture queries this UI thread's capture owner.
@@ -302,11 +321,20 @@ impl App {
                 Input::OutsideDown
             }
             probe::OUTSIDE_DOWN if self.test => Input::OutsideDown,
+            probe::WORK_WIDTH if self.test => {
+                let mut v = self.display.viewport();
+                if msg.wParam.0 > 0 {
+                    let width = (msg.wParam.0 as f32).min(v.work.width);
+                    v.work.x += (v.work.width - width) * 0.5;
+                    v.work.width = width;
+                }
+                Input::Viewport(v)
+            }
             probe::REDUCED_MOTION if self.test => Input::ReducedMotion(msg.wParam.0 != 0),
             _ => return Ok(()),
         };
         self.stage.handle(input, now);
-        if was_captured && !self.captured {
+        if was_captured && self.captured.is_none() {
             self.region
                 .update(&self.input_window, self.display, self.stage.frame())?;
         }
@@ -339,7 +367,7 @@ impl App {
     }
 
     fn release_capture(&mut self) -> Result<(), Error> {
-        self.captured = false;
+        self.captured = None;
         // SAFETY: Do not release another window's capture.
         unsafe {
             if GetCapture() == self.input_window.0 {
@@ -376,7 +404,7 @@ impl App {
         if let Some(renderer) = &mut self.renderer {
             renderer.draw(&self.stage, overlay.then_some(&self.stats))?;
         }
-        if !self.captured {
+        if self.captured.is_none() {
             self.region
                 .update(&self.input_window, self.display, self.stage.frame())?;
         }

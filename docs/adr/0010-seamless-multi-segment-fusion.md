@@ -43,30 +43,37 @@
 - Alert 仍只附着在 Dock，不可拖动；全局同一时刻最多一个展开体（[ADR-0008](0008-display-model-channels-attached-expansion.md)）。
 - `WH_MOUSE_LL` 仍只在存在展开体时安装。
 
-## Phase 1 多簇交换链与 16 Blob 并发运动实测（2026-12-11）
+## Phase 1 多单元融合与 16 个 Detached Blob 并发运动实测（2026-12-11）
 
 Windows 11 Pro x64 Build 28000.2704，Ryzen 7 5800X（8 核 16 线程），AMD Radeon RX 6900 XT（驱动 32.0.21030.2001），Cargo 1.95.0，release 构建。主显示器为 5120×1440、96 DPI、120 Hz。渲染窗口覆盖 5120×1440，输入窗口覆盖 5120×1392 工作区。
 
-`--cluster-spike` 恢复 16 个带文本与 Ring 的 Detached Blob，交替改变工作区上边界 12 次，使用 ETW `CSwitch` 扣除线程切出时间测量真实 UI 线程 CPU 耗时：
+`--cluster-spike` 恢复 16 个带文本与 Ring 的 Detached Blob，交替改变工作区上边界 12 次，使用 ETW `CSwitch` 扣除线程切出时间测量 UI 线程 CPU 耗时。840 个样本均取自 16 个 Detached Blob 同时移动的帧。
 
 | 测量项 | 样本 | p50（µs） | p99（µs） |
 |---|---:|---:|---:|
-| 16 个 Detached Blob 同时运动，UI 线程 CPU | 840 | 611.7 | 1061.9 |
-| 同一批帧，墙钟耗时 | 840 | 681.0 | 1250.4 |
-| 消息分发与 Stage | 840 | 21.5 | 120.7 |
-| 渲染与合成提交 | 840 | 52.1 | 353.6 |
-| 输入区域更新 | 840 | 594.7 | 1006.2 |
-| 创建三缓冲交换链、visual 并绑定内容 | 17 | 430.9 | 1802.0 |
-| 跨 64 物理像素分桶的 `ResizeBuffers` | 113 | 399.2 | 595.8 |
-| 一帧的全部 visual 偏移调用与一次 `Commit` | 1424 | 40.4 | 66.9 |
+| 16 个 Detached Blob 同时运动，UI 线程 CPU | 840 | 584.0 | 1143.0 |
+| 同一批帧，墙钟耗时 | 840 | 650.0 | 1609.1 |
+| 消息分发与 Stage | 840 | 17.1 | 111.6 |
+| 渲染与合成提交 | 840 | 50.8 | 366.3 |
+| 输入区域更新 | 840 | 564.5 | 1259.5 |
+| 创建三缓冲交换链、visual 并绑定内容 | 17 | 412.3 | 2245.6 |
+| 跨 64 物理像素分桶的 `ResizeBuffers` | 132 | 448.5 | 818.9 |
+| 一帧的全部 visual 偏移调用与一次 `Commit` | 1415 | 39.7 | 74.7 |
 
-纯平移运动期间 16 个 Detached Blob 的交换链 `Present` 增量为 `0`；连续 155 轮拖出与融合复用同一组交换链池，最后 50 轮（8000 次 Present）句柄、GDI、USER 对象与显存零增长；连续空闲 `600014 ms` 帧计数与 `Present` 增量均为 `0`，单核折算进程 CPU 为 `0.0000%`。
+运动期间共推进 888 帧，提交 156 次 `Present`。16 条纯平移的 Detached Blob 交换链 `Present` 增量为 0。静止后连续 1009 ms，帧数与 `Present` 增量均为 0。采样期间 DirectComposition 报告 `occluded=true`，DXGI 未返回物理显示帧统计。
 
-复测命令：
+十分钟空闲验证实测 600012 ms，前后均为第 2958 帧，`Present` 增量为 0，单核折算进程 CPU 为 0.0000%。
+
+开启系统输入法时，155 轮撕出与合体中的最后 50 轮提交 7950 次 `Present`，复用同一交换链池。进程句柄由 1071 降至 1069，GDI 对象数保持 5，USER 对象数从 18 增至 19。Win32k `UserHandleOperation` 在这两个采样点之间仅记录到测试进程后台线程新建一个输入法上下文（`HIMC`，类型 17）。该上下文在测试结束时销毁。三个采样点的 HWND 数均为 4。本地显存由 13828096 降至 10420224 字节，非本地显存保持 3747840 字节。
+
+独立的鼠标手势资源测试在创建首个窗口前为该测试进程关闭输入法，沿用相同的 155 轮操作和资源断言。最后 50 轮提交 7950 次 `Present`，两条三缓冲交换链及其 visual 始终复用。Win32k 跟踪显示第 55 至 155 轮之间的 3 个窗口和 2 个输入法上下文身份稳定，退出时全部释放。进程句柄由 1063 降至 1061，GDI 与 USER 对象数均保持 5，本地显存由 13828096 降至 10158080 字节，非本地显存保持 3747840 字节。[ImmDisableIME 调用约定](https://learn.microsoft.com/windows/win32/api/imm/nf-imm-immdisableime)
+
+复测使用以下命令。
 
 ```powershell
 cargo run --release -p island -- --cluster-spike
 cargo run --release -p island -- --dump-frames target/phase1-frames
 cargo run --release -p island -- --stats --dump-frames target/phase1-stats
 cargo run --release -p island -- --self-test --idle-seconds 600
+cargo test --release -p island-win fifty_detach_fuse_cycles_reuse_gpu_pool_and_windows_handles -- --ignored --nocapture --test-threads=1
 ```

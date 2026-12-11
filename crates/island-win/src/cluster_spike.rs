@@ -69,7 +69,13 @@ pub fn cluster_spike() -> Result<(), Error> {
     for (i, id) in ids.iter().enumerate() {
         let fx = (i % 4) as f32 * 0.22 + 0.13;
         let fy = (i / 4) as f32 * 0.15 + 0.20;
-        stage.handle(Input::Restore(id.clone(), Placement::clamped(fx, fy)), now);
+        stage.handle(
+            Input::Restore(DetachedGroup {
+                members: vec![id.clone()],
+                placement: Placement::clamped(fx, fy),
+            }),
+            now,
+        );
         stage.handle(
             Input::Command(HostCommand::Upsert(Box::new(ActivitySnapshot {
                 id: id.clone(),
@@ -105,7 +111,10 @@ pub fn cluster_spike() -> Result<(), Error> {
                 .frame()
                 .blobs
                 .iter()
-                .find(|b| matches!(&b.id,BlobId::Anchor(Anchor::Detached(other)) if id==other))
+                .find(|b| {
+                    b.owner == Some(island_core::arbiter::Owner::Activity(id.clone()))
+                        && matches!(b.id, BlobId::Anchor(Anchor::Detached(_)))
+                })
                 .ok_or(Error::Check("16 Detached Blobs required"))?
                 .contour
                 .center;

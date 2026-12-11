@@ -1,7 +1,7 @@
 //! Activities, Alerts, Channel policies and Placements exchanged between plugin threads and
 //! the UI thread.
 //!
-//! Display rules follow ADR-0007 and ADR-0008: plugins publish intent, users override per Channel,
+//! Display rules follow ADR-0008 and ADR-0010: plugins publish intent, users override per Channel,
 //! and the Arbiter decides what is shown.
 
 use crate::view::{Color, View};
@@ -17,7 +17,7 @@ pub const PROMINENT_MAX_DURATION: Duration = Duration::from_secs(30);
 pub const DEFAULT_ALERT_TTL: Duration = Duration::from_secs(10);
 /// Remaining stay granted when the pointer leaves a paused `banner`.
 pub const HOVER_RESUME_FLOOR: Duration = Duration::from_millis(450);
-/// Time after the pointer leaves the Dock before a temporary `on_demand` Activity yields the primary Blob.
+/// Time after the pointer leaves the Dock before a temporary `on_demand` Activity leaves the Dock.
 pub const ON_DEMAND_LEAVE_DELAY: Duration = Duration::from_millis(3000);
 
 /// Name of the implicit Activity Channel of plugins that declare none (`resident = "always"`).
@@ -78,6 +78,13 @@ impl Placement {
     }
 }
 
+/// One Detached Blob's saved Placement, including members which have not republished yet.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DetachedGroup {
+    pub members: Vec<ActivityId>,
+    pub placement: Placement,
+}
+
 /// How persistently an Activity Channel may occupy the Dock.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Residency {
@@ -94,7 +101,7 @@ pub enum Residency {
 /// Interruption level of an Alert Channel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum InterruptionLevel {
-    /// Borrows the Compact of the primary Blob for 1.5 s.
+    /// Occupies the first Segment of the Dock for 1.5 s.
     Peek,
     /// Attached Expanded Blob in the size tier the plugin chooses.
     #[default]
@@ -194,7 +201,7 @@ pub struct ActivitySnapshot {
     pub id: ActivityId,
     /// Channel name within the plugin (defaults to `"default"`).
     pub channel: Arc<str>,
-    /// From 0 to 100. Higher values win the primary Blob.
+    /// From 0 to 100. Higher values retain the full Compact presentation first.
     pub priority: u8,
     /// Optional plugin accent color (`#RRGGBB`), guarded against black by the host.
     pub accent: Option<Color>,

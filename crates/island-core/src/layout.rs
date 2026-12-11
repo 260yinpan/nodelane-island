@@ -63,6 +63,7 @@ pub enum Slot {
     CompactLeading,
     CompactTrailing,
     Minimal,
+    Overflow,
     Leading,
     Center,
     Trailing,
@@ -724,12 +725,18 @@ fn blank(size: Size, radius: f32) -> Layout {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CompactKind {
+    Single,
+    Segment { first: bool, last: bool },
+}
+
 /// Expanded is supplied only for an anchor of the same Activity. An empty layout here is
 /// meaningful: the caller uses it to decide whether the anchor can be absorbed.
 pub fn compact(
     views: &ActivityViews,
-    monitor_width: f32,
-    dual: bool,
+    max_width: f32,
+    kind: CompactKind,
     anchor: Option<&Layout>,
     peek: bool,
     text: &dyn TextMeasurer,
@@ -766,40 +773,54 @@ pub fn compact(
         .as_ref()
         .or(leading.as_ref())
         .map_or(12., |n| edge_padding(n, false));
+    let (left, right, gap, min, max, height) = match kind {
+        CompactKind::Single => {
+            let min = if anchor.is_some() {
+                34.
+            } else if leading.is_none() && trailing.is_none() {
+                216.
+            } else {
+                168.
+            };
+            (left, right, 20., min, max_width.min(320.), 34.)
+        }
+        CompactKind::Segment { first, last } => (
+            if first && left == 6. { 2. } else { 8. },
+            if last && right == 6. { 2. } else { 8. },
+            6.,
+            26.,
+            max_width,
+            26.,
+        ),
+    };
     let gap = if leading.is_some() && trailing.is_some() {
-        20.
+        gap
     } else {
         0.
-    };
-    let max = (monitor_width - 64.)
-        .max(0.)
-        .min(if dual { 280. } else { 320. });
-    let min = if anchor.is_some() {
-        34.
-    } else if leading.is_none() && trailing.is_none() {
-        216.
-    } else {
-        168.
     };
     let width = (left + lw + gap + rw + right).max(min).min(max);
     let room = (width - left - gap - right).max(0.);
     let slot_w = |w: f32, other: f32| w.min((room - other.min(room * 0.5)).max(0.));
-    let mut out = blank(Size::new(width, 34.), 17.);
+    let mut out = blank(Size::new(width, height), height * 0.5);
     let tw = slot_w(rw, lw);
     m.slot(
         leading,
-        Rect::new(left, 5., slot_w(lw, rw), 24.),
+        Rect::new(left, (height - 24.) * 0.5, slot_w(lw, rw), 24.),
         Align::Start,
         &mut out,
     );
     m.slot(
         trailing,
-        Rect::new(width - right - tw, 5., tw, 24.),
+        Rect::new(width - right - tw, (height - 24.) * 0.5, tw, 24.),
         Align::End,
         &mut out,
     );
     if anchor.is_some() && !out.has_elements() {
-        out.size.width = 34.0f32.min(max);
+        out.size.width = if kind == CompactKind::Single {
+            34.0f32.min(max)
+        } else {
+            0.
+        };
     }
     out
 }
@@ -807,8 +828,23 @@ pub fn compact(
 pub fn minimal(views: &ActivityViews, anchor: Option<&Layout>, text: &dyn TextMeasurer) -> Layout {
     let mut m = Measure::new(text, None, anchor);
     let node = m.root(views.minimal.as_ref(), Slot::Minimal, 22.);
-    let mut out = blank(square(34.), 17.);
-    m.slot(node, Rect::new(6., 6., 22., 22.), Align::Center, &mut out);
+    let mut out = blank(square(26.), 13.);
+    m.slot(node, Rect::new(2., 2., 22., 22.), Align::Center, &mut out);
+    out
+}
+
+pub(crate) fn overflow(count: usize, text: &dyn TextMeasurer) -> Layout {
+    let label = View::text(&format!("+{count}"), crate::view::TextStyle::Metric);
+    let mut m = Measure::new(text, None, None);
+    let node = m.root(Some(&label), Slot::Overflow, 132.);
+    let width = node.as_ref().map_or(0., |n| n.size.width) + 16.;
+    let mut out = blank(Size::new(width.max(26.), 26.), 13.);
+    m.slot(
+        node,
+        Rect::new(0., 0., out.size.width, 26.),
+        Align::Center,
+        &mut out,
+    );
     out
 }
 
@@ -837,7 +873,7 @@ pub fn expanded(
 ) -> Layout {
     let layout = expanded_layout(views, tier, monitor_width, alert, text);
     if layout.has_keyed_media() {
-        let source = compact(views, monitor_width, false, None, alert, text);
+        let source = compact(views, monitor_width, CompactKind::Single, None, alert, text);
         if let Some(scoped) = layout.scoped_to(&source) {
             return scoped;
         }

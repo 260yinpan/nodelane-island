@@ -1,7 +1,9 @@
 use island_core::{
     activity::{ActivityViews, ExpandedTier, ExpandedViews},
     layout::{
-        Layout, Monospace, NodeId, Paint, Primitive, Slot, TextMeasurer, compact, expanded, minimal,
+        CompactKind::{Segment, Single},
+        Layout, Monospace, NodeId, Paint, Primitive, Slot, TextMeasurer, compact, expanded,
+        minimal,
     },
     view::{Align, CanvasOp, Color, DecodedImage, Insets, Rect, Size, TextStyle, View, ViewKind},
 };
@@ -30,31 +32,50 @@ fn slot(layout: &Layout, slot: Slot) -> &Primitive {
 }
 
 #[test]
-fn compact_adapts_to_content_slot_caps_dual_limit_and_narrow_monitor() {
+fn compact_caps_slots_and_uses_the_single_or_shared_spacing_budget() {
     let views = ActivityViews {
         compact_leading: Some(canvas(240., 20.)),
         compact_trailing: Some(canvas(156., 20.)),
         ..ActivityViews::default()
     };
-    for (width, dual, expected_width) in [
-        (1920., false, 308.),
-        (1920., true, 280.),
-        (200., false, 136.),
+    for (budget, kind, expected_width, pad, gap, height) in [
+        (1920., Single, 308., 12., 20., 34.),
+        (
+            1920.,
+            Segment {
+                first: true,
+                last: false,
+            },
+            286.,
+            8.,
+            6.,
+            26.,
+        ),
+        (168., Single, 168., 12., 20., 34.),
     ] {
-        let l = compact(&views, width, dual, None, false, &Monospace);
-        assert_eq!(l.size, Size::new(expected_width, 34.));
+        let l = compact(&views, budget, kind, None, false, &Monospace);
+        assert_eq!(l.size, Size::new(expected_width, height));
         let left = slot(&l, Slot::CompactLeading).rect;
         let right = slot(&l, Slot::CompactTrailing).rect;
         assert!(left.width <= 132. && right.width <= 132.);
-        assert_eq!((left.x, l.size.width - right.right()), (12., 12.));
-        assert!(right.x - left.right() >= 20.);
+        assert_eq!((left.x, l.size.width - right.right()), (pad, pad));
+        assert_eq!(right.x - left.right(), gap);
     }
+    let empty = compact(
+        &ActivityViews::default(),
+        320.,
+        Single,
+        None,
+        false,
+        &Monospace,
+    );
+    assert_eq!(empty.size, Size::new(216., 34.));
     let views = ActivityViews {
         compact_leading: Some(View::symbol("Play")),
         ..ActivityViews::default()
     };
     assert_eq!(
-        compact(&views, 800., false, None, false, &Monospace)
+        compact(&views, 800., Single, None, false, &Monospace)
             .size
             .width,
         168.
@@ -72,19 +93,39 @@ fn minimal_and_compact_use_concentric_insets_for_edge_circles() {
         minimal: Some(View::ring(0.5, None)),
         ..ActivityViews::default()
     };
-    let c = compact(&views, 800., false, None, false, &Monospace);
+    let c = compact(&views, 800., Single, None, false, &Monospace);
     assert_eq!(c.primitives[0].rect, Rect::new(6., 6., 22., 22.));
     assert_eq!((c.primitives[0].radius, c.primitives[2].radius), (11., 11.));
     assert_eq!(c.size.width - c.primitives[2].rect.right(), 6.);
     let m = minimal(&views, None, &Monospace);
-    assert_eq!(m.size, Size::new(34., 34.));
-    assert_eq!(m.primitives[0].rect, Rect::new(6., 6., 22., 22.));
+    for (first, last, left, right) in [
+        (true, false, 2., 8.),
+        (false, false, 8., 8.),
+        (false, true, 8., 2.),
+    ] {
+        let segment = compact(
+            &views,
+            320.,
+            Segment { first, last },
+            None,
+            false,
+            &Monospace,
+        );
+        assert_eq!(segment.radius, 13.);
+        assert_eq!(segment.primitives[0].rect, Rect::new(left, 2., 22., 22.));
+        assert_eq!(
+            segment.size.width - segment.primitives[2].rect.right(),
+            right
+        );
+    }
+    assert_eq!((m.size, m.radius), (Size::new(26., 26.), 13.));
+    assert_eq!(m.primitives[0].rect, Rect::new(2., 2., 22., 22.));
     let views = ActivityViews {
         minimal: Some(View::symbol("Play")),
         ..ActivityViews::default()
     };
     let m = minimal(&views, None, &Monospace);
-    assert_eq!(m.primitives[0].rect, Rect::new(9., 9., 16., 16.));
+    assert_eq!(m.primitives[0].rect, Rect::new(5., 5., 16., 16.));
 }
 
 #[test]
@@ -94,7 +135,7 @@ fn compact_twenty_dip_cover_uses_the_specified_optical_inset() {
         compact_trailing: Some(image(2, 20, 6.)),
         ..ActivityViews::default()
     };
-    let l = compact(&views, 800., false, None, false, &Monospace);
+    let l = compact(&views, 800., Single, None, false, &Monospace);
     for p in &l.primitives {
         assert_eq!((p.radius, p.rect.y), (6., 7.));
     }
@@ -173,7 +214,7 @@ fn multiline_text_wraps_at_its_final_center_slot_width() {
         mid.rect.height,
         2. * TextStyle::Subtitle.metrics().line_height
     );
-    let l = compact(&views, 800., false, None, false, &Monospace);
+    let l = compact(&views, 800., Single, None, false, &Monospace);
     let Paint::Text(run) = &l.primitives[0].paint else {
         panic!("expected text")
     };
@@ -205,7 +246,7 @@ fn stack_alignment_spacer_frame_padding_opacity_and_button_paths_compose() {
         },
         ..ActivityViews::default()
     };
-    let l = compact(&views, 800., false, None, false, &Monospace);
+    let l = compact(&views, 800., Single, None, false, &Monospace);
     let left = &l.primitives[0];
     let btn = l.buttons().next().unwrap();
     assert_eq!(left.rect, Rect::new(14., 9., 16., 16.));
@@ -258,7 +299,7 @@ fn migration_prunes_only_the_first_source_identity_and_reflows_the_anchor() {
         ..ActivityViews::default()
     };
     let destination = expanded(&views, ExpandedTier::M, 800., false, &Monospace);
-    let anchor = compact(&views, 800., true, Some(&destination), false, &Monospace);
+    let anchor = compact(&views, 800., Single, Some(&destination), false, &Monospace);
     assert!(anchor.has_elements());
     assert!(anchor.size.width < 168.);
     assert_eq!(anchor.primitives.len(), 3);
@@ -276,7 +317,20 @@ fn migration_prunes_only_the_first_source_identity_and_reflows_the_anchor() {
         compact_leading: Some(image(11, 22, 11.)),
         ..ActivityViews::default()
     };
-    let empty = compact(&only, 800., false, Some(&destination), false, &Monospace);
+    let empty = compact(&only, 800., Single, Some(&destination), false, &Monospace);
+    let closed = compact(
+        &only,
+        320.,
+        Segment {
+            first: true,
+            last: false,
+        },
+        Some(&destination),
+        false,
+        &Monospace,
+    );
+    assert_eq!(closed.size, Size::new(0., 26.));
+    assert!(!closed.has_elements());
     assert_eq!(empty.size, Size::new(34., 34.));
     assert!(!empty.has_elements());
 }
@@ -292,7 +346,7 @@ fn fallback_for_each_alert_presentation_keeps_action_paths() {
         },
         ..ActivityViews::default()
     };
-    let peek = compact(&views, 800., false, None, true, &Monospace);
+    let peek = compact(&views, 800., Single, None, true, &Monospace);
     assert_eq!(peek.buttons().next().unwrap().path.slot, Slot::Leading);
     assert!(
         matches!(&slot(&peek, Slot::Center).paint, Paint::Text(t) if &*t.text.content == "center")
@@ -331,7 +385,7 @@ fn a_spacer_left_after_migration_has_no_content_to_hold_an_anchor_open() {
         ..ActivityViews::default()
     };
     let destination = expanded(&views, ExpandedTier::S, 800., false, &Monospace);
-    let anchor = compact(&views, 800., true, Some(&destination), false, &Monospace);
+    let anchor = compact(&views, 800., Single, Some(&destination), false, &Monospace);
     assert!(!anchor.has_elements());
     assert_eq!(anchor.size, Size::new(34., 34.));
 }
@@ -348,7 +402,7 @@ fn a_destination_clipped_to_zero_width_keeps_its_element_on_the_anchor() {
     };
     let destination = expanded(&views, ExpandedTier::M, 210., false, &Monospace);
     assert!(!destination.has_elements());
-    let anchor = compact(&views, 210., false, Some(&destination), false, &Monospace);
+    let anchor = compact(&views, 210., Single, Some(&destination), false, &Monospace);
     assert!(
         matches!(&slot(&anchor, Slot::CompactLeading).paint, Paint::Symbol(s) if &*s.name == "Timer")
     );
@@ -383,7 +437,7 @@ fn explicit_keys_precede_image_and_symbol_fallback_and_duplicates_keep_original_
     let dest = expanded(&views, ExpandedTier::M, 800., false, &Monospace);
     assert!(matches!(slot(&dest, Slot::Center).id, NodeId::Stable(_)));
     assert!(matches!(slot(&dest, Slot::Bottom).id, NodeId::Path(_)));
-    let anchor = compact(&views, 800., true, Some(&dest), false, &Monospace);
+    let anchor = compact(&views, 800., Single, Some(&dest), false, &Monospace);
     assert_eq!(anchor.primitives.len(), 3);
     assert!(matches!(anchor.primitives[0].paint, Paint::Image(_)));
     assert!(matches!(anchor.primitives[1].paint, Paint::Symbol(_)));
@@ -440,7 +494,7 @@ fn a_migrating_keyed_container_does_not_consume_its_external_siblings_identities
         ..Default::default()
     };
     let destination = expanded(&views, ExpandedTier::M, 800., false, &Monospace);
-    let anchor = compact(&views, 800., true, Some(&destination), false, &Monospace);
+    let anchor = compact(&views, 800., Single, Some(&destination), false, &Monospace);
     assert_eq!(anchor.primitives.len(), 0);
     assert_eq!(anchor.size.width, 34.);
 }
@@ -459,7 +513,7 @@ fn a_clipped_peer_key_leaves_a_nested_image_eligible_to_migrate_on_its_own() {
     let destination = expanded(&views, ExpandedTier::M, 210., false, &Monospace);
     assert_eq!(destination.primitives.len(), 1);
     assert_eq!(destination.primitives[0].path.slot, Slot::Center);
-    let anchor = compact(&views, 210., false, Some(&destination), false, &Monospace);
+    let anchor = compact(&views, 210., Single, Some(&destination), false, &Monospace);
     assert!(!anchor.has_elements());
 }
 
@@ -551,7 +605,7 @@ fn implicit_image_corners_follow_presentation_and_an_only_ring_has_two_optical_i
         ..Default::default()
     };
     let m = minimal(&views, None, &Monospace);
-    assert_eq!(m.primitives[0].rect, Rect::new(6., 6., 22., 22.));
+    assert_eq!(m.primitives[0].rect, Rect::new(2., 2., 22., 22.));
     assert_eq!(m.primitives[0].radius, 11.);
     for (tier, corner) in [
         (ExpandedTier::S, 14.),
@@ -561,7 +615,7 @@ fn implicit_image_corners_follow_presentation_and_an_only_ring_has_two_optical_i
     ] {
         let destination = expanded(&views, tier, 800., false, &Monospace);
         assert_eq!(destination.primitives[0].radius, corner);
-        let anchor = compact(&views, 800., false, Some(&destination), false, &Monospace);
+        let anchor = compact(&views, 800., Single, Some(&destination), false, &Monospace);
         assert_eq!(anchor.size, Size::new(34., 34.));
         assert_eq!(anchor.primitives[0].rect, Rect::new(6., 6., 22., 22.));
     }

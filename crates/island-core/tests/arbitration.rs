@@ -64,8 +64,10 @@ fn priority_overrides_reorder_the_dock_and_reload_preserves_surviving_arrivals()
         arbiter.command(activity(id, "default", priority), ms(0));
     }
     arbiter.command(activity(a.clone(), "default", 7), ms(1));
-    assert_eq!(arbiter.decision().primary, Some(Owner::Activity(b.clone())));
-    assert_eq!(arbiter.decision().minimal, Some(a.clone()));
+    assert_eq!(
+        arbiter.decision().dock,
+        [b.clone(), a.clone(), other.clone()].map(Owner::Activity)
+    );
     arbiter.configure(
         "other".into(),
         PluginPolicy {
@@ -75,17 +77,16 @@ fn priority_overrides_reorder_the_dock_and_reload_preserves_surviving_arrivals()
         ms(2),
     );
     assert_eq!(
-        arbiter.decision().primary,
-        Some(Owner::Activity(other.clone()))
+        arbiter.decision().dock,
+        [other.clone(), b.clone(), a.clone()].map(Owner::Activity)
     );
-    assert_eq!(arbiter.decision().minimal, Some(b.clone()));
     arbiter.reload("test", ms(5));
     assert_eq!(arbiter.next_deadline(), Some(ms(1005)));
     arbiter.command(activity(a.clone(), "default", 7), ms(1004));
     arbiter.expire(ms(1005));
     assert!(arbiter.activity(&b).is_none());
     assert!(arbiter.activity(&a).is_some());
-    assert_eq!(arbiter.decision().minimal, Some(a));
+    assert_eq!(arbiter.decision().dock, [other, a].map(Owner::Activity));
     assert_eq!(arbiter.next_deadline(), None);
 }
 
@@ -103,7 +104,7 @@ fn implicit_channels_wrong_kind_and_independent_defaults_resolve_before_display(
     arbiter.configure("test".into(), policy, ms(0));
     arbiter.command(activity(id("a"), "headsup", 88), ms(1));
     arbiter.command(alert(id("b"), "unknown"), ms(2));
-    assert!(arbiter.decision().primary.is_none());
+    assert!(arbiter.decision().dock.is_empty());
     assert_eq!(arbiter.decision().expanded, Some(Owner::Alert(id("b"))));
     assert_eq!(arbiter.next_deadline(), Some(ms(3002)));
     assert_eq!(
@@ -133,28 +134,34 @@ fn temporary_activity_reenters_and_can_detach_while_wheel_cooldown_never_wakes_h
     for a in ["a", "b"] {
         arbiter.command(activity(id(a), "manual", 1), ms(0));
     }
-    assert!(arbiter.decision().primary.is_none());
-    arbiter.click_primary(ms(0));
-    assert_eq!(arbiter.decision().primary, Some(Owner::Activity(id("b"))));
+    assert!(arbiter.decision().dock.is_empty());
+    arbiter.click_idle(ms(0));
+    assert_eq!(arbiter.decision().dock, [Owner::Activity(id("b"))]);
     arbiter.rotate(false, ms(10));
-    assert_eq!(arbiter.decision().primary, Some(Owner::Activity(id("a"))));
+    assert_eq!(arbiter.decision().dock, [Owner::Activity(id("a"))]);
     arbiter.rotate(false, ms(149));
-    assert_eq!(arbiter.decision().primary, Some(Owner::Activity(id("a"))));
+    assert_eq!(arbiter.decision().dock, [Owner::Activity(id("a"))]);
     assert_eq!(arbiter.next_deadline(), None);
     arbiter.rotate(false, ms(150));
-    assert_eq!(arbiter.decision().primary, Some(Owner::Activity(id("b"))));
-    arbiter.dock_hover(false, ms(200));
+    assert!(arbiter.decision().dock.is_empty());
+    arbiter.command(activity(id("resident"), "default", 10), ms(200));
+    arbiter.rotate(false, ms(290));
+    assert_eq!(
+        arbiter.decision().dock,
+        [id("resident"), id("b")].map(Owner::Activity)
+    );
+    arbiter.dock_hover(false, ms(300));
     arbiter.dock_hover(false, ms(500));
-    assert_eq!(arbiter.next_deadline(), Some(ms(3200)));
-    arbiter.dock_hover(true, ms(3199));
+    assert_eq!(arbiter.next_deadline(), Some(ms(3300)));
+    arbiter.dock_hover(true, ms(3299));
     assert_eq!(arbiter.next_deadline(), None);
     arbiter.dock_hover(false, ms(4000));
     arbiter.expire(ms(7000));
-    assert!(arbiter.decision().primary.is_none());
-    arbiter.click_primary(ms(7001));
+    assert_eq!(arbiter.decision().dock, [Owner::Activity(id("resident"))]);
+    arbiter.rotate(false, ms(7001));
     arbiter.set_detached(&id("b"), true, ms(7002));
     assert_eq!(arbiter.detached().count(), 1);
-    assert!(arbiter.decision().primary.is_none());
+    assert_eq!(arbiter.decision().dock, [Owner::Activity(id("resident"))]);
     assert_eq!(arbiter.next_deadline(), None);
 }
 
@@ -178,22 +185,25 @@ fn peek_replaces_in_channel_and_waits_fifo_across_plugin_namespaces() {
         [notice("first", AlertEndReason::Preempted)]
     );
     assert_eq!(
-        arbiter.decision().primary,
-        Some(Owner::Alert(id("replacement")))
+        arbiter.decision().dock,
+        [
+            Owner::Alert(id("replacement")),
+            Owner::Activity(id("resident"))
+        ]
     );
     assert_eq!(arbiter.next_deadline(), Some(ms(1540)));
     arbiter.command(alert(id("replacement"), "peek"), ms(500));
-    assert_eq!(arbiter.next_deadline(), Some(ms(1540)));
-    arbiter.expire(ms(1540));
+    assert_eq!(arbiter.next_deadline(), Some(ms(2000)));
+    arbiter.expire(ms(2000));
     assert_eq!(
-        arbiter.decision().primary,
-        Some(Owner::Alert(second.clone()))
+        arbiter.decision().dock,
+        [
+            Owner::Alert(second.clone()),
+            Owner::Activity(id("resident"))
+        ]
     );
-    arbiter.expire(ms(4540));
-    assert_eq!(
-        arbiter.decision().primary,
-        Some(Owner::Activity(id("resident")))
-    );
+    arbiter.expire(ms(5000));
+    assert_eq!(arbiter.decision().dock, [Owner::Activity(id("resident"))]);
     assert_eq!(
         arbiter.drain_notices().collect::<Vec<_>>(),
         [
@@ -202,8 +212,8 @@ fn peek_replaces_in_channel_and_waits_fifo_across_plugin_namespaces() {
             notice("third", AlertEndReason::Timeout),
         ]
     );
-    arbiter.click_primary(ms(4600));
-    arbiter.command(alert(id("hidden-peek"), "peek"), ms(4700));
+    arbiter.click_activity(&id("resident"), ms(5001));
+    arbiter.command(alert(id("hidden-peek"), "peek"), ms(5002));
     assert_eq!(
         arbiter.drain_notices().collect::<Vec<_>>(),
         [notice("hidden-peek", AlertEndReason::Suppressed)]
@@ -363,10 +373,7 @@ fn policy_changes_suppress_live_and_queued_alerts_and_plugin_switch_applies_to_b
     );
     arbiter.configure("test".into(), p.clone(), ms(100));
     assert!(arbiter.decision().expanded.is_none());
-    assert_eq!(
-        arbiter.decision().primary,
-        Some(Owner::Activity(id("resident")))
-    );
+    assert_eq!(arbiter.decision().dock, [Owner::Activity(id("resident"))]);
     assert_eq!(
         arbiter.drain_notices().collect::<Vec<_>>(),
         [
@@ -376,7 +383,7 @@ fn policy_changes_suppress_live_and_queued_alerts_and_plugin_switch_applies_to_b
     );
     p.enabled = false;
     arbiter.configure("test".into(), p, ms(200));
-    assert!(arbiter.decision().primary.is_none());
+    assert!(arbiter.decision().dock.is_empty());
     arbiter.command(alert(id("later"), "alert"), ms(201));
     assert_eq!(
         arbiter.drain_notices().collect::<Vec<_>>(),
@@ -446,7 +453,7 @@ fn changing_a_temporary_channel_to_always_cancels_its_leave_deadline() {
     );
     arbiter.configure("test".into(), policy.clone(), ms(0));
     arbiter.command(activity(id("a"), "manual", 1), ms(0));
-    arbiter.click_primary(ms(10));
+    arbiter.click_idle(ms(10));
     arbiter.dock_hover(false, ms(50));
     assert_eq!(arbiter.next_deadline(), Some(ms(3050)));
     policy.overrides.insert(
@@ -457,7 +464,7 @@ fn changing_a_temporary_channel_to_always_cancels_its_leave_deadline() {
         },
     );
     arbiter.configure("test".into(), policy, ms(100));
-    assert_eq!(arbiter.decision().primary, Some(Owner::Activity(id("a"))));
+    assert_eq!(arbiter.decision().dock, [Owner::Activity(id("a"))]);
     assert_eq!(arbiter.next_deadline(), None);
 }
 

@@ -15,6 +15,154 @@ fn blank_anchor() -> ActivityViews {
 }
 
 #[test]
+fn seamless_segments_paint_one_concentric_surface_and_leave_the_seam_black() -> Result<()> {
+    for scale in [1., 1.25, 1.5, 2., 2.5] {
+        let mut d = Desktop::new(scale, false)?;
+        for (id, priority) in [("left", 2), ("right", 1)] {
+            d.activity(
+                id,
+                priority,
+                ActivityViews {
+                    compact_leading: Some(View::canvas(40., 16., vec![])),
+                    ..Default::default()
+                },
+            );
+        }
+        d.settle();
+        let dock = BlobId::Anchor(Anchor::Dock);
+        let contour = d.blob(dock).contour;
+        let rects: Vec<_> = d.stage.segments(&dock).map(|s| s.rect).collect();
+        assert_eq!(d.stage.frame().blobs.len(), 1);
+        let [left, right] = rects.as_slice() else {
+            panic!("two Segment frames expected")
+        };
+        let outer = contour.rect();
+        assert_eq!(
+            (
+                left.x - outer.x,
+                outer.right() - right.right(),
+                right.x - left.right()
+            ),
+            (4., 4., 4.)
+        );
+        assert_eq!(
+            (
+                left.y - outer.y,
+                outer.bottom() - left.bottom(),
+                left.height
+            ),
+            (4., 4., 26.)
+        );
+        let seam = Point::new(left.right() + 2., left.midpoint().y);
+        let idle = d.capture(None)?;
+        for p in [left.midpoint(), seam, right.midpoint()] {
+            assert_eq!(d.pixel(&idle, p), [0, 0, 0, 255]);
+        }
+        d.input(Input::Move(left.midpoint()));
+        d.advance(Duration::from_millis(79));
+        let pending = d.capture(None)?;
+        assert_eq!(d.pixel(&pending, left.midpoint()), [0, 0, 0, 255]);
+        d.settle();
+        let hover = d.capture(None)?;
+        let inner = Contour::new(*left, 13., 2.);
+        for y in (outer.y * scale).ceil() as i32..(outer.bottom() * scale).floor() as i32 {
+            for x in (outer.x * scale).ceil() as i32..(outer.right() * scale).floor() as i32 {
+                let p = Point::new((x as f32 + 0.5) / scale, (y as f32 + 0.5) / scale);
+                if contour.sdf(p) * scale < -3. && (inner.sdf(p) * scale).abs() > 1.5 {
+                    let expected = if inner.sdf(p) < 0. { 41 } else { 0 };
+                    let px = pixel(&hover, x, y);
+                    assert!(
+                        px[3] == 255 && px[..3].iter().all(|v| v.abs_diff(expected) <= 1),
+                        "scale={scale}, pixel={p:?}, expected={expected}, BGRA={px:?}"
+                    );
+                }
+            }
+        }
+        let surface_span = |image: &Pixels| {
+            let y = (seam.y * scale).floor() as i32;
+            let interior = ((outer.x + 2.) * scale).ceil() as i32
+                ..((outer.right() - 2.) * scale).floor() as i32;
+            let mut lit = interior.filter(|&x| pixel(image, x, y)[0] >= 8);
+            let start = lit.next().expect("a visible hover surface");
+            let mut end = start;
+            for x in lit {
+                assert_eq!(x, end + 1, "two separate highlights at scale={scale}");
+                end = x;
+            }
+            assert!(pixel(image, (start + end) / 2, y)[0].abs_diff(41) <= 1);
+            (start, end)
+        };
+        let initial = surface_span(&hover);
+        let mut previous = initial;
+        d.input(Input::Move(right.midpoint()));
+        for _ in 0..2 {
+            d.advance(Duration::from_millis(16));
+            let span = surface_span(&d.capture(None)?);
+            assert!(span.0 > previous.0 && span.1 > previous.1);
+            assert!(span.0 < (right.x * scale).floor() as i32);
+            assert!((span.1 - span.0).abs_diff(initial.1 - initial.0) <= 1);
+            previous = span;
+        }
+        d.input(Input::Down(right.midpoint(), Gesture::Left));
+        d.settle();
+        let pressed = d.capture(None)?;
+        assert_eq!(d.blob(dock).contour.rect(), outer);
+        assert!((d.stage.segments(&dock).last().unwrap().scale - 0.96).abs() < 1e-5);
+        assert_eq!(d.pixel(&pressed, left.midpoint()), [0, 0, 0, 255]);
+        assert_eq!(d.pixel(&pressed, seam), [0, 0, 0, 255]);
+        assert_eq!(d.pixel(&pressed, right.midpoint()), [56, 56, 56, 255]);
+    }
+    Ok(())
+}
+
+#[test]
+fn identically_keyed_buttons_in_neighboring_segments_receive_independent_feedback() -> Result<()> {
+    let mut d = Desktop::new(1., false)?;
+    let dock = BlobId::Anchor(Anchor::Dock);
+    for name in ["left", "right"] {
+        d.activity(
+            name,
+            1,
+            ActivityViews {
+                compact_leading: Some(View::button(View::canvas(24., 16., vec![])).key("action")),
+                ..Default::default()
+            },
+        );
+    }
+    d.settle();
+    let mut rects = Vec::new();
+    d.stage.draw_commands(|c| {
+        if matches!(c.paint, Paint::Button(_)) {
+            rects.push(c.rect);
+        }
+    });
+    assert_eq!(rects.len(), 2);
+    let p = rects[0].midpoint();
+    let other = rects[1].midpoint();
+    let resting = d.capture(None)?;
+    d.input(Input::Move(p));
+    d.settle();
+    let hovered = d.capture(None)?;
+    assert!(d.pixel(&hovered, p)[0] > d.pixel(&resting, p)[0]);
+    assert_eq!(d.pixel(&hovered, other), d.pixel(&resting, other));
+    d.input(Input::Down(p, Gesture::Left));
+    d.settle();
+    let pressed = d.capture(None)?;
+    assert!(d.pixel(&pressed, p)[0] > d.pixel(&hovered, p)[0]);
+    assert_eq!(d.pixel(&pressed, other), d.pixel(&resting, other));
+    d.input(Input::Up(p));
+    assert!(d.stage.arbiter().decision().expanded.is_none());
+    let clicked = d.stage.hit_test(p).unwrap().owner.unwrap();
+    assert!(
+        d.stage
+            .drain_events()
+            .any(|e| matches!(e,island_core::stage::StageEvent::Click{owner,..} if owner==clicked))
+    );
+    assert_eq!(d.stage.segments(&dock).count(), 2);
+    Ok(())
+}
+
+#[test]
 fn blur_and_digit_primitive_errors_leave_the_context_reusable() -> Result<()> {
     use windows::Win32::{
         Foundation::{D2DERR_RECREATE_TARGET, E_FAIL, E_INVALIDARG},
@@ -138,78 +286,96 @@ fn blur_and_digit_primitive_errors_leave_the_context_reusable() -> Result<()> {
 }
 
 #[test]
-fn migration_from_minimal_never_paints_into_the_separate_primary_layer() -> Result<()> {
+fn migration_draws_one_key_in_the_dock_cluster_and_keeps_other_segments_live() -> Result<()> {
     let mut d = Desktop::new(1., false)?;
-    d.activity("primary", 2, ActivityViews::default());
-    let tile = |side: f32| {
+    let tile = |side: f32, color| {
         View::canvas(
             side,
             side,
             vec![CanvasOp::Rect {
                 rect: Rect::new(0., 0., side, side),
                 corner: 0.,
-                color: Color::rgb(0xff0000),
+                color: Color::rgb(color),
             }],
         )
         .key("tile")
     };
+    let other = d.activity("parked", 1, blank_anchor());
+    d.restore(vec![other.clone()], 0.20, 0.77);
     d.activity(
-        "secondary",
-        1,
+        "resident",
+        3,
         ActivityViews {
-            minimal: Some(tile(12.)),
+            compact_leading: Some(tile(12., 0x00ff00)),
+            ..Default::default()
+        },
+    );
+    let moving = d.activity(
+        "migrating",
+        2,
+        ActivityViews {
+            compact_leading: Some(tile(12., 0xff0000)),
             expanded: ExpandedViews {
-                leading: Some(tile(48.)),
+                leading: Some(tile(48., 0xff0000)),
                 ..Default::default()
             },
             ..Default::default()
         },
     );
     d.settle();
-    let center = d.blob(BlobId::Anchor(Anchor::Minimal)).contour.center;
-    d.input(Input::Down(center));
-    d.input(Input::Up(center));
-    let mut inspected = 0;
+    let dock = BlobId::Anchor(Anchor::Dock);
+    let expanded = BlobId::Expanded(Anchor::Dock);
+    let park = BlobId::Anchor(d.stage.anchor_for(&other).unwrap());
+    let source = d
+        .stage
+        .segments(&dock)
+        .find(|s| *s.owner == island_core::arbiter::Owner::Activity(moving.clone()))
+        .unwrap()
+        .rect
+        .midpoint();
+    d.input(Input::Down(source, Gesture::Left));
+    d.input(Input::Up(source));
+    let mut samples = 0;
     for _ in 0..60 {
         d.advance(Duration::from_millis(7));
-        let mut migrating = false;
-        d.stage
-            .draw_commands(|c| migrating |= c.migrating && matches!(c.paint, Paint::Canvas(_)));
-        if !migrating {
+        let frame = d.capture(None)?;
+        let mut ink = Vec::new();
+        d.stage.draw_commands(|c| {
+            if c.migrating
+                && matches!(c.paint, Paint::Canvas(_))
+                && c.owner == &island_core::arbiter::Owner::Activity(moving.clone())
+            {
+                ink.push(c.rect.midpoint());
+            }
+        });
+        let [p] = ink.as_slice() else {
+            assert!(ink.is_empty(), "duplicate migrating tile");
             continue;
-        }
-        d.gpu.draw(&d.stage, None)?;
-        let c = &d.stage.frame().clusters[0];
-        let slot = |id| {
-            c.blobs()
-                .iter()
-                .position(|&j| d.stage.frame().blobs[j].id == id)
-                .unwrap()
         };
-        let constants = d.gpu.pool[d.gpu.order[0]].last.unwrap();
-        let parent = constants.blobs[slot(BlobId::Anchor(Anchor::Primary))].group;
-        let expanded = constants.blobs[slot(BlobId::Expanded(Anchor::Minimal))].group;
-        if parent == expanded {
-            continue;
+        if [dock, expanded]
+            .iter()
+            .any(|&id| d.blob(id).contour.sdf(*p) < -2.)
+        {
+            let red = d.pixel(&frame, *p);
+            assert!(
+                red[2] > 245 && red[1] < 5 && red[0] < 5,
+                "lost migrating ink at {p:?}: {red:?}"
+            );
+            samples += 1;
         }
-        let red = |p: &Pixels| {
-            p.bgra
-                .chunks_exact(4)
-                .filter(|px| px[2] > 15 && px[1] == 0 && px[0] == 0)
-                .count()
-        };
-        assert!(
-            red(&read_layer(&d, expanded)?) > 10,
-            "migrating Canvas must be present on its own surface layer"
+        let green = d.stage.segments(&dock).next().unwrap().rect.midpoint();
+        assert_eq!(
+            d.pixel(&frame, green),
+            [0, 255, 0, 255],
+            "sibling Segment changed"
         );
         assert_eq!(
-            red(&read_layer(&d, parent)?),
-            0,
-            "unrelated k=0 Primary received the migrating Canvas"
+            d.pixel(&frame, d.blob(park).contour.center),
+            [0, 0, 0, 255],
+            "migrating ink in unrelated cluster"
         );
-        inspected += 1;
     }
-    assert!(inspected >= 2);
+    assert!(samples >= 2);
     Ok(())
 }
 
@@ -222,12 +388,18 @@ fn connected_deep_overlap_has_no_internal_hairline_in_expansion_and_drag() -> Re
             d.activity("second", 1, blank_anchor());
         }
         d.settle();
-        let a = d.blob(BlobId::Anchor(Anchor::Primary)).contour;
+        let first = d
+            .stage
+            .segments(&BlobId::Anchor(Anchor::Dock))
+            .next()
+            .unwrap()
+            .rect
+            .midpoint();
         if expanded {
             d.open();
             d.advance(Duration::from_millis(22));
         } else {
-            d.input(Input::Down(a.center));
+            d.input(Input::Down(first, Gesture::Left));
             d.input(Input::Move(Point::new(480., 25.)));
             d.settle();
         }
@@ -365,10 +537,11 @@ fn settled_clusters_release_excess_idle_surfaces() -> Result<()> {
     for i in 0..8 {
         let name = i.to_string();
         let id = ActivityId::new("test", &name);
-        d.input(Input::Restore(
-            id.clone(),
-            Placement::clamped(0.15 + (i % 3) as f32 * 0.35, 0.28 + (i / 3) as f32 * 0.27),
-        ));
+        d.restore(
+            vec![id.clone()],
+            0.15 + (i % 3) as f32 * 0.35,
+            0.28 + (i / 3) as f32 * 0.27,
+        );
         d.activity(&name, 1, ActivityViews::default());
         ids.push(id);
     }
@@ -392,14 +565,14 @@ fn expanded_stats_stay_inside_the_safe_margin_around_the_bottom_corners() -> Res
         d.activity("first", 1, ActivityViews::default());
         let anchor = if detached {
             let id = d.activity("second", 2, ActivityViews::default());
-            d.input(Input::Restore(id.clone(), Placement::clamped(0.65, 0.48)));
-            Anchor::Detached(id)
+            d.restore(vec![id.clone()], 0.65, 0.48);
+            d.stage.anchor_for(&id).unwrap()
         } else {
-            Anchor::Primary
+            Anchor::Dock
         };
         d.settle();
-        let center = d.blob(BlobId::Anchor(anchor.clone())).contour.center;
-        d.input(Input::Down(center));
+        let center = d.blob(BlobId::Anchor(anchor)).contour.center;
+        d.input(Input::Down(center, Gesture::Left));
         d.input(Input::Up(center));
         d.settle();
         let rect = d.blob(BlobId::Expanded(anchor)).contour.rect();

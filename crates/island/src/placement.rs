@@ -1,9 +1,9 @@
-use island_core::activity::{ActivityId, Placement};
+use island_core::activity::{ActivityId, DetachedGroup, Placement};
 use island_core::stage::Input;
 use island_win::{Error, InputSender};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::HashSet,
     fs::{self, File},
     io::{self, Write},
     path::{Path, PathBuf},
@@ -14,59 +14,90 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-type Changes = BTreeMap<ActivityId, Option<Placement>>;
-type Positions = BTreeMap<ActivityId, Placement>;
-
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct FileState {
-    #[serde(default)]
     placement: Vec<Entry>,
 }
+
 #[derive(Serialize, Deserialize)]
-struct Entry {
-    plugin: String,
-    id: String,
-    fx: f32,
-    fy: f32,
+#[serde(untagged)]
+enum Entry {
+    Group {
+        members: Vec<Member>,
+        fx: f32,
+        fy: f32,
+    },
+    Single {
+        plugin: String,
+        id: String,
+        fx: f32,
+        fy: f32,
+    },
 }
 
-fn load(path: &Path) -> io::Result<Positions> {
+#[derive(Serialize, Deserialize)]
+struct Member {
+    plugin: String,
+    id: String,
+}
+
+fn load(path: &Path) -> io::Result<Vec<DetachedGroup>> {
     let source = match fs::read_to_string(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Positions::new()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         result => result?,
     };
-    let state: FileState = toml::from_str(&source).map_err(io::Error::other)?;
+    let state: FileState =
+        toml::from_str(&source).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let mut seen = HashSet::new();
     state
         .placement
         .into_iter()
         .map(|entry| {
-            if !entry.fx.is_finite() || !entry.fy.is_finite() {
+            let (members, fx, fy) = match entry {
+                Entry::Group { members, fx, fy } => (members, fx, fy),
+                Entry::Single { plugin, id, fx, fy } => (vec![Member { plugin, id }], fx, fy),
+            };
+            let members: Vec<_> = members
+                .into_iter()
+                .map(|m| ActivityId::new(&m.plugin, &m.id))
+                .collect();
+            if !fx.is_finite()
+                || !fy.is_finite()
+                || members.is_empty()
+                || members.iter().any(|id| !seen.insert(id.clone()))
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "nonfinite Placement",
+                    "invalid or duplicate Placement",
                 ));
             }
-            Ok((
-                ActivityId::new(&entry.plugin, &entry.id),
-                Placement::clamped(entry.fx, entry.fy),
-            ))
+            Ok(DetachedGroup {
+                members,
+                placement: Placement::clamped(fx, fy),
+            })
         })
         .collect()
 }
 
-fn save(path: &Path, positions: &Positions) -> io::Result<()> {
+fn save(path: &Path, groups: &[DetachedGroup]) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("Placement has no directory"))?;
     fs::create_dir_all(parent)?;
     let state = FileState {
-        placement: positions
+        placement: groups
             .iter()
-            .map(|(id, p)| Entry {
-                plugin: id.plugin.to_string(),
-                id: id.id.to_string(),
-                fx: p.fx,
-                fy: p.fy,
+            .map(|g| Entry::Group {
+                members: g
+                    .members
+                    .iter()
+                    .map(|id| Member {
+                        plugin: id.plugin.to_string(),
+                        id: id.id.to_string(),
+                    })
+                    .collect(),
+                fx: g.placement.fx,
+                fy: g.placement.fy,
             })
             .collect(),
     };
@@ -86,7 +117,7 @@ fn save(path: &Path, positions: &Positions) -> io::Result<()> {
 }
 
 pub struct Store {
-    pending: Arc<Mutex<Changes>>,
+    pending: Arc<Mutex<Option<Vec<DetachedGroup>>>>,
     wake: Option<SyncSender<()>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -97,54 +128,42 @@ impl Store {
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "LOCALAPPDATA missing"))?,
         )
         .join("Island/state/placement.toml");
-        Self::open(path, move |id, p| out.send(Input::Restore(id, p)))
+        Self::open(path, move |group| out.send(Input::Restore(group)))
     }
 
     fn open(
         path: PathBuf,
-        mut restore: impl FnMut(ActivityId, Placement) -> Result<(), Error> + Send + 'static,
+        mut restore: impl FnMut(DetachedGroup) -> Result<(), Error> + Send + 'static,
     ) -> io::Result<(Self, Receiver<()>)> {
         let (wake, rx) = mpsc::sync_channel(1);
         let (ready, loaded) = mpsc::sync_channel(1);
-        let pending = Arc::new(Mutex::new(Changes::new()));
+        let pending = Arc::new(Mutex::new(None::<Vec<DetachedGroup>>));
         let shared = pending.clone();
         let worker = thread::Builder::new()
             .name("Island Placement".into())
             .spawn(move || {
                 let result = (|| -> Result<(), Error> {
-                    let mut positions = load(&path).unwrap_or_else(|error| {
+                    let positions = load(&path).unwrap_or_else(|error| {
                         tracing::warn!(%error, path = %path.display(), "loading Placement, starting with an empty table");
-                        Positions::new()
+                        Vec::new()
                     });
-                    for (id, &p) in &positions {
-                        restore(id.clone(), p)?;
+                    for group in positions {
+                        restore(group)?;
                     }
                     let _ = ready.send(());
                     while rx.recv().is_ok() {
                         // Never hold the UI-facing lock while serializing or touching the disk.
-                        let changes = std::mem::take(
-                            &mut *shared
-                                .lock()
-                                .expect("Placement worker owns no panicking lock scope"),
-                        );
-                        if changes.is_empty() {
+                        let Some(positions) = shared.lock().expect("short Placement handoff").take() else {
                             continue;
-                        }
-                        for (id, p) in changes {
-                            if let Some(p) = p {
-                                positions.insert(id, p);
-                            } else {
-                                positions.remove(&id);
-                            }
-                        }
+                        };
                         if let Err(e) = save(&path, &positions) {
-                            tracing::error!(%e,"writing Placement");
+                            tracing::error!(%e, "writing Placement");
                         }
                     }
                     Ok(())
                 })();
                 if let Err(e) = result {
-                    tracing::error!(%e,"loading Placement");
+                    tracing::error!(%e, "loading Placement");
                 }
             })?;
         Ok((
@@ -156,11 +175,8 @@ impl Store {
             loaded,
         ))
     }
-    pub fn update(&self, id: ActivityId, p: Option<Placement>) {
-        self.pending
-            .lock()
-            .expect("short Placement handoff")
-            .insert(id, p);
+    pub fn update(&self, groups: Vec<DetachedGroup>) {
+        *self.pending.lock().expect("short Placement handoff") = Some(groups);
         if let Some(wake) = &self.wake {
             let _ = wake.try_send(());
         }
@@ -178,21 +194,37 @@ impl Drop for Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn corrupt_file_recovers_on_the_next_placement() -> io::Result<()> {
+    fn grouped_placement_survives_restart_and_replaces_a_corrupt_file() -> io::Result<()> {
         let dir =
-            std::env::temp_dir().join(format!("Island-corrupt-placement-{}", std::process::id()));
+            std::env::temp_dir().join(format!("Island-group-placement-{}", std::process::id()));
         fs::create_dir_all(&dir)?;
         let path = dir.join("placement.toml");
         fs::write(&path, "[[unclosed")?;
-        let (store, ready) = Store::open(path.clone(), |_, _| panic!("corrupt state restored"))?;
+        let (store, ready) = Store::open(path.clone(), |_| panic!("corrupt state restored"))?;
         ready.recv().map_err(io::Error::other)?;
-        let id = ActivityId::new("fixture", "parked");
-        let p = Placement::clamped(0.2, 0.8);
-        store.update(id.clone(), Some(p));
+        let group = DetachedGroup {
+            members: vec![
+                ActivityId::new("a.b", "引号 \""),
+                ActivityId::new("another", "one"),
+            ],
+            placement: Placement::clamped(0.73, 0.51),
+        };
+        store.update(vec![]);
+        store.update(vec![group.clone()]);
         drop(store);
-        assert_eq!(load(&path)?, Positions::from([(id, p)]));
-        assert!(save(&dir, &Positions::new()).is_err());
+        let (tx, rx) = mpsc::channel();
+        let (store, ready) = Store::open(path.clone(), move |g| {
+            tx.send(g)
+                .map_err(|_| Error::Check("restore receiver closed"))
+        })?;
+        ready.recv().map_err(io::Error::other)?;
+        assert_eq!(rx.try_recv().unwrap(), group);
+        store.update(vec![]);
+        drop(store);
+        assert!(load(&path)?.is_empty());
+        assert!(save(&dir, &[]).is_err());
         assert!(
             !dir.with_extension(format!("{}.tmp", std::process::id()))
                 .exists()
@@ -200,48 +232,30 @@ mod tests {
         fs::remove_file(path)?;
         fs::remove_dir(dir)
     }
-    #[test]
-    fn worker_flushes_latest_placement_and_restores_it_after_restart() -> io::Result<()> {
-        let dir =
-            std::env::temp_dir().join(format!("Island-placement-worker-{}", std::process::id()));
-        let path = dir.join("placement.toml");
-        let id = ActivityId::new("demo", "parked");
-        let other = ActivityId::new("demo", "fused");
-        let latest = Placement::clamped(0.73, 0.51);
-        let (store, loaded) = Store::open(path.clone(), |_, _| Ok(()))?;
-        loaded.recv().map_err(io::Error::other)?;
-        store.update(other.clone(), Some(latest));
-        for i in 0..100 {
-            store.update(id.clone(), Some(Placement::clamped(i as f32 / 100., 0.5)));
-        }
-        store.update(id.clone(), Some(latest));
-        store.update(other, None);
-        drop(store);
-        let (tx, rx) = mpsc::channel();
-        let (store, loaded) = Store::open(path.clone(), move |id, p| {
-            tx.send((id, p))
-                .map_err(|_| Error::Check("test restore receiver closed"))
-        })?;
-        loaded.recv().map_err(io::Error::other)?;
-        drop(store);
-        assert_eq!(rx.into_iter().collect::<Vec<_>>(), vec![(id, latest)]);
-        fs::remove_file(path)?;
-        fs::remove_dir(dir)
-    }
 
     #[test]
-    fn replacement_fusion_and_escaped_identity_round_trip() -> io::Result<()> {
-        let dir =
-            std::env::temp_dir().join(format!("Island-placement-test-{}", std::process::id()));
-        let path = dir.join("placement.toml");
-        let id = ActivityId::new("a.b", "quote \" / 中文");
-        let mut positions = Positions::from([(id.clone(), Placement::clamped(0.25, 0.75))]);
-        save(&path, &positions)?;
-        assert_eq!(load(&path)?, positions);
-        positions.remove(&id);
-        save(&path, &positions)?;
-        assert!(load(&path)?.is_empty());
-        fs::remove_file(path)?;
-        fs::remove_dir(dir)
+    fn legacy_single_entry_upgrades_and_duplicate_members_are_invalid() -> io::Result<()> {
+        let path = std::env::temp_dir().join(format!(
+            "Island-legacy-placement-{}.toml",
+            std::process::id()
+        ));
+        fs::write(
+            &path,
+            "[[placement]]\nplugin='demo'\nid='old'\nfx=0.25\nfy=0.75\n",
+        )?;
+        let groups = load(&path)?;
+        assert_eq!(
+            groups,
+            vec![DetachedGroup {
+                members: vec![ActivityId::new("demo", "old")],
+                placement: Placement::clamped(0.25, 0.75)
+            }]
+        );
+        save(&path, &groups)?;
+        assert!(fs::read_to_string(&path)?.contains("members"));
+        assert_eq!(load(&path)?, groups);
+        save(&path, &[groups[0].clone(), groups[0].clone()])?;
+        assert_eq!(load(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        fs::remove_file(path)
     }
 }

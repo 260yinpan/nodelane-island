@@ -10,9 +10,8 @@ pub enum Owner {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Decision {
-    /// None denotes Idle.
-    pub primary: Option<Owner>,
-    pub minimal: Option<ActivityId>,
+    /// Visible Dock members in horizontal order, before density is applied.
+    pub dock: Vec<Owner>,
     pub expanded: Option<Owner>,
 }
 
@@ -59,12 +58,6 @@ struct Activity {
     grace: Option<Duration>,
 }
 
-impl Activity {
-    fn always_priority(&self) -> Option<u8> {
-        (self.resident == Residency::Always && !self.detached).then_some(self.priority)
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stay {
     Queued(Duration),
@@ -104,12 +97,6 @@ impl Alert {
     }
 }
 
-pub(crate) struct PreviousRank {
-    id: ActivityId,
-    priority: Option<u8>,
-    always: Option<u8>,
-}
-
 #[derive(Default)]
 pub struct Arbiter {
     policies: BTreeMap<Arc<str>, PluginPolicy>,
@@ -117,10 +104,11 @@ pub struct Arbiter {
     // Within a level, storage order is FIFO. A paused banner keeps its position at the head.
     alerts: Vec<Alert>,
     arrival: u64,
-    selected: Option<ActivityId>,
+    on_demand: Vec<ActivityId>,
     return_at: Option<Duration>,
     dock_inside: bool,
     wheel_at: Option<Duration>,
+    dock_order: Vec<ActivityId>,
     user_expanded: Option<ActivityId>,
     hidden: bool,
     notices: Vec<Notice>,
@@ -260,8 +248,8 @@ impl Arbiter {
         self.expire(now);
         match command {
             HostCommand::Upsert(snapshot) => {
-                let previous = self.upsert(snapshot);
-                self.publish(&[previous], now);
+                self.upsert(snapshot);
+                self.reconcile(now);
                 return;
             }
             HostCommand::End(id) => {
@@ -275,7 +263,7 @@ impl Arbiter {
 
     /// Store the snapshot before resolving its saved Placement. The Stage publishes
     /// a single ranking after it knows whether the Activity actually enters the Dock.
-    pub(crate) fn upsert(&mut self, snapshot: Box<ActivitySnapshot>) -> PreviousRank {
+    pub(crate) fn upsert(&mut self, snapshot: Box<ActivitySnapshot>) {
         let Resolved {
             policy, unknown, ..
         } = resolve(
@@ -295,13 +283,10 @@ impl Arbiter {
             .get(&snapshot.id.plugin)
             .and_then(|p| p.priority)
             .unwrap_or(snapshot.priority);
-        let old = self.activities.get(&snapshot.id);
-        let previous = PreviousRank {
-            id: snapshot.id.clone(),
-            priority: old.map(|a| a.priority),
-            always: old.and_then(Activity::always_priority),
-        };
         if let Some(a) = self.activities.get_mut(&snapshot.id) {
+            if priority != a.priority {
+                self.dock_order.retain(|id| *id != snapshot.id);
+            }
             a.snapshot = snapshot;
             a.grace = None;
             a.resident = resident;
@@ -320,25 +305,44 @@ impl Arbiter {
                 },
             );
         }
-        previous
     }
 
-    pub(crate) fn publish(&mut self, changed: &[PreviousRank], now: Duration) {
-        if let Some(selected) = self.selected_priority()
-            && changed.iter().any(|old| {
-                let new = self.activities[&old.id].always_priority();
-                new > Some(selected) && new > old.always
-                    || self.selected.as_ref() == Some(&old.id)
-                        && old.priority > Some(selected)
-                        && self
-                            .activities
-                            .values()
-                            .any(|a| a.always_priority() > Some(selected))
-            })
-        {
-            self.selected = None;
+    pub(crate) fn on_demand(&self) -> &[ActivityId] {
+        &self.on_demand
+    }
+
+    pub(crate) fn priority(&self, owner: &Owner) -> u8 {
+        match owner {
+            Owner::Activity(id) => self.activities[id].priority,
+            Owner::Alert(_) => u8::MAX,
         }
-        self.reconcile(now);
+    }
+
+    pub(crate) fn insert_in_dock(&mut self, members: &[ActivityId], before: Option<&ActivityId>) {
+        self.dock_order = self
+            .decision
+            .dock
+            .iter()
+            .filter_map(|o| match o {
+                Owner::Activity(id) if !members.contains(id) => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        let at = before
+            .and_then(|id| self.dock_order.iter().position(|i| i == id))
+            .unwrap_or(self.dock_order.len());
+        self.dock_order.splice(at..at, members.iter().cloned());
+        for id in members {
+            self.park(id, false);
+            if self
+                .activities
+                .get(id)
+                .is_some_and(|a| a.resident == Residency::OnDemand)
+                && !self.on_demand.contains(id)
+            {
+                self.on_demand.push(id.clone());
+            }
+        }
     }
 
     fn warn(&mut self, id: &ActivityId, channel: &str) {
@@ -382,6 +386,9 @@ impl Arbiter {
         let expires = if let Some(i) = existing {
             let a = &mut self.alerts[i];
             if a.level == level && a.channel == channel {
+                if level == InterruptionLevel::Peek && a.active() {
+                    a.stay = Stay::Until(now.saturating_add(PEEK_DURATION));
+                }
                 a.snapshot = snapshot;
                 a.breaks_hidden = breaks_hidden;
                 return;
@@ -421,29 +428,18 @@ impl Arbiter {
 
     pub fn configure(&mut self, plugin: Arc<str>, policy: PluginPolicy, now: Duration) {
         self.expire(now);
-        let changed = self.apply_policy(plugin, policy);
-        self.publish(&changed, now);
+        self.apply_policy(plugin, policy);
+        self.reconcile(now);
     }
 
-    pub(crate) fn apply_policy(
-        &mut self,
-        plugin: Arc<str>,
-        policy: PluginPolicy,
-    ) -> Vec<PreviousRank> {
+    pub(crate) fn apply_policy(&mut self, plugin: Arc<str>, policy: PluginPolicy) {
         self.policies.insert(plugin.clone(), policy);
-        let mut previous = Vec::new();
+
         for a in self
             .activities
             .values_mut()
             .filter(|a| a.snapshot.id.plugin == plugin)
         {
-            if self.selected.is_some() {
-                previous.push(PreviousRank {
-                    id: a.snapshot.id.clone(),
-                    priority: Some(a.priority),
-                    always: a.always_priority(),
-                });
-            }
             let Resolved { policy, .. } = resolve(
                 &self.policies,
                 &a.snapshot.id,
@@ -453,9 +449,13 @@ impl Arbiter {
             if let ChannelPolicy::Activity { resident } = policy {
                 a.resident = resident;
             }
-            a.priority = self.policies[&plugin]
+            let priority = self.policies[&plugin]
                 .priority
                 .unwrap_or(a.snapshot.priority);
+            if priority != a.priority {
+                self.dock_order.retain(|id| *id != a.snapshot.id);
+                a.priority = priority;
+            }
         }
         let mut changed = Vec::new();
         for mut a in std::mem::take(&mut self.alerts) {
@@ -498,8 +498,6 @@ impl Arbiter {
         for a in changed {
             self.enqueue(a);
         }
-
-        previous
     }
 
     pub fn reload(&mut self, plugin: &str, now: Duration) {
@@ -529,7 +527,7 @@ impl Arbiter {
         self.hidden = hidden;
         if hidden {
             self.user_expanded = None;
-            self.selected = None;
+            self.on_demand.clear();
             self.return_at = None;
             self.alerts.retain(|a| {
                 if !a.breaks_hidden {
@@ -551,13 +549,8 @@ impl Arbiter {
     }
 
     pub(crate) fn park(&mut self, id: &ActivityId, detached: bool) {
-        let selected = self.selected_priority();
         if let Some(a) = self.activities.get_mut(id) {
-            let returning = a.detached && !detached;
             a.detached = detached;
-            if returning && selected.is_some() && a.always_priority() > selected {
-                self.selected = None;
-            }
         }
     }
 
@@ -571,17 +564,10 @@ impl Arbiter {
         ranked
     }
 
-    fn selected_priority(&self) -> Option<u8> {
-        self.activities
-            .get(self.selected.as_ref()?)
-            .map(|a| a.priority)
-    }
-
     pub fn rotate(&mut self, reverse: bool, now: Duration) {
         self.expire(now);
         if self.hidden
             || self.decision.expanded.is_some()
-            || matches!(self.decision.primary, Some(Owner::Alert(_)))
             || self.wheel_at.is_some_and(|at| now < at)
         {
             return;
@@ -591,25 +577,26 @@ impl Arbiter {
     }
 
     fn select_next(&mut self, reverse: bool, now: Duration) {
-        let ranked = self.ranked();
-        if ranked.is_empty() {
-            return;
-        }
-        let current = ranked.iter().position(|a| {
-            self.decision.primary.as_ref() == Some(&Owner::Activity(a.snapshot.id.clone()))
-        });
-        let i = match (current, reverse) {
-            (None, false) => 0,
-            (None, true) => ranked.len() - 1,
-            (Some(i), false) => (i + 1) % ranked.len(),
-            (Some(i), true) => (i + ranked.len() - 1) % ranked.len(),
+        let demand: Vec<_> = self
+            .ranked()
+            .into_iter()
+            .filter(|a| a.resident == Residency::OnDemand)
+            .collect();
+        let n = demand.len() + 1;
+        let current = demand
+            .iter()
+            .position(|a| self.on_demand.contains(&a.snapshot.id))
+            .map_or(0, |i| i + 1);
+        let next = if reverse {
+            (current + n - 1) % n
+        } else {
+            (current + 1) % n
         };
-        let only_on_demand =
-            current.is_some() && ranked.len() == 1 && ranked[i].resident == Residency::OnDemand;
-        let natural = ranked.iter().find(|a| a.resident == Residency::Always);
-        self.selected = (!only_on_demand
-            && natural.is_none_or(|a| a.snapshot.id != ranked[i].snapshot.id))
-        .then(|| ranked[i].snapshot.id.clone());
+        self.on_demand = next
+            .checked_sub(1)
+            .map(|i| demand[i].snapshot.id.clone())
+            .into_iter()
+            .collect();
         self.return_at = None;
         self.dock_inside = true;
         self.reconcile(now);
@@ -622,19 +609,7 @@ impl Arbiter {
     }
 
     fn update_return(&mut self, now: Duration) {
-        let dock_expanded = match &self.decision.expanded {
-            Some(Owner::Activity(id)) => self.activities.get(id).is_some_and(|a| !a.detached),
-            Some(Owner::Alert(_)) => true,
-            None => false,
-        };
-        if !self.dock_inside
-            && !dock_expanded
-            && self
-                .selected
-                .as_ref()
-                .and_then(|id| self.activities.get(id))
-                .is_some_and(|a| a.resident == Residency::OnDemand)
-        {
+        if !self.dock_inside && !self.on_demand.is_empty() {
             self.return_at
                 .get_or_insert(now.saturating_add(ON_DEMAND_LEAVE_DELAY));
         } else {
@@ -659,28 +634,19 @@ impl Arbiter {
         }
     }
 
-    pub fn click_primary(&mut self, now: Duration) {
+    pub fn click_idle(&mut self, now: Duration) {
         self.expire(now);
-        if matches!(self.decision.expanded, Some(Owner::Alert(_))) {
-            self.close(now);
-        } else {
-            match self.decision.primary.clone() {
-                Some(Owner::Activity(id)) => self.click_activity(&id, now),
-                Some(Owner::Alert(id)) => self.finish(&id, AlertEndReason::User, now),
-                None if !self.hidden => self.select_next(false, now),
-                None => {}
+        if !self.hidden && self.decision.dock.is_empty() {
+            if self.decision.expanded.is_some() {
+                self.close(now);
+            } else {
+                self.select_next(false, now);
             }
         }
     }
 
     pub fn click_activity(&mut self, id: &ActivityId, now: Duration) {
         self.expire(now);
-        if self.decision.primary == Some(Owner::Activity(id.clone()))
-            && matches!(self.decision.expanded, Some(Owner::Alert(_)))
-        {
-            self.close(now);
-            return;
-        }
         if self.hidden
             || self
                 .alerts
@@ -693,8 +659,7 @@ impl Arbiter {
             self.close(now);
             return;
         }
-        let visible = self.decision.primary == Some(Owner::Activity(id.clone()))
-            || self.decision.minimal.as_ref() == Some(id)
+        let visible = self.decision.dock.contains(&Owner::Activity(id.clone()))
             || self
                 .activities
                 .get(id)
@@ -737,7 +702,7 @@ impl Arbiter {
             self.activities.retain(|_, a| a.grace != Some(at));
             if self.return_at == Some(at) {
                 self.return_at = None;
-                self.selected = None;
+                self.on_demand.clear();
             }
             self.alerts.retain(|a| {
                 if a.deadline() != Some(at) {
@@ -756,7 +721,7 @@ impl Arbiter {
         }
     }
 
-    fn reconcile(&mut self, now: Duration) {
+    pub(crate) fn reconcile(&mut self, now: Duration) {
         self.decide(now);
         // A just-promoted Alert can have zero remaining stay. Drain this instant
         // before publishing either layer, including cascades of zero-duration Alerts.
@@ -764,33 +729,40 @@ impl Arbiter {
     }
 
     fn decide(&mut self, now: Duration) {
-        let residency = self
-            .selected
-            .as_ref()
-            .and_then(|id| self.activities.get(id))
-            .filter(|a| !a.detached)
-            .map(|a| a.resident);
-        if matches!(residency, None | Some(Residency::Off)) {
-            self.selected = None;
-        }
-        if residency != Some(Residency::OnDemand) {
+        self.on_demand.retain(|id| {
+            self.activities
+                .get(id)
+                .is_some_and(|a| !a.detached && a.resident == Residency::OnDemand)
+        });
+        if self.on_demand.is_empty() {
             self.return_at = None;
         }
-        let ranked = self.ranked();
-        let mut always = ranked
-            .iter()
-            .filter(|a| a.resident == Residency::Always)
-            .map(|a| &a.snapshot.id);
-        let natural = always.clone().next();
-        let resume_ranking = self.selected.as_ref().is_some_and(|id| natural == Some(id));
-        let primary = self.selected.clone().or_else(|| always.next().cloned());
-        let minimal = always.find(|id| Some(*id) != primary.as_ref()).cloned();
-        if resume_ranking {
-            self.selected = None;
+        self.dock_order
+            .retain(|id| self.activities.contains_key(id));
+        let mut members: Vec<_> = self
+            .ranked()
+            .into_iter()
+            .filter(|a| a.resident == Residency::Always || self.on_demand.contains(&a.snapshot.id))
+            .map(|a| a.snapshot.id.clone())
+            .collect();
+        if !self.dock_order.is_empty() {
+            // Keep explicit drops in their relative order. New or reprioritized
+            // Activities still occupy the seats assigned by their effective Priority.
+            let ordered: Vec<_> = self
+                .dock_order
+                .iter()
+                .filter(|id| members.contains(id))
+                .collect();
+            for (slot, id) in members
+                .iter_mut()
+                .filter(|slot| self.dock_order.contains(slot))
+                .zip(ordered)
+            {
+                slot.clone_from(id);
+            }
         }
         self.user_expanded = self.user_expanded.take().filter(|id| {
-            primary.as_ref() == Some(id)
-                || minimal.as_ref() == Some(id)
+            members.contains(id)
                 || self
                     .activities
                     .get(id)
@@ -849,16 +821,15 @@ impl Arbiter {
         } else {
             self.activate_first(InterruptionLevel::Peek, now)
         };
-        self.decision = Decision {
-            primary: if self.hidden && expanded.is_none() {
-                None
-            } else {
-                peek.map(Owner::Alert)
-                    .or_else(|| primary.map(Owner::Activity))
-            },
-            minimal: if self.hidden { None } else { minimal },
-            expanded,
+        let dock = if self.hidden && expanded.is_none() {
+            Vec::new()
+        } else {
+            peek.into_iter()
+                .map(Owner::Alert)
+                .chain(members.into_iter().map(Owner::Activity))
+                .collect()
         };
+        self.decision = Decision { dock, expanded };
         self.update_return(now);
     }
 

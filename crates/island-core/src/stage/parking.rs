@@ -1,118 +1,161 @@
 use super::*;
 
 impl<M: TextMeasurer> Stage<M> {
-    /// Reserve resting footprints for flights as well as parked Blobs, so simultaneous
-    /// restores of colliding Placements cannot settle on top of one another.
-    pub(super) fn update_parking(&mut self, changed_ranks: &[PreviousRank]) {
-        let removed: Vec<_> = self
-            .parks
-            .keys()
-            .filter(|id| !self.arbiter.enabled(id))
-            .cloned()
-            .collect();
-        for id in removed {
-            self.parks.remove(&id);
-            self.arbiter.park(&id, false);
+    pub(super) fn new_group(&mut self) -> GroupId {
+        self.order += 1;
+        GroupId(self.order)
+    }
+
+    pub(super) fn restore_group(&mut self, group: DetachedGroup) {
+        if group.members.is_empty() {
+            return;
         }
+        let key = self
+            .placements
+            .iter()
+            .find(|(_, p)| p.members == group.members)
+            .map(|(&k, _)| k)
+            .unwrap_or_else(|| self.new_group());
+        self.remove_saved_members(&group.members);
+        self.placements.insert(key, group);
+    }
+
+    pub(super) fn remove_saved_members(&mut self, members: &[ActivityId]) {
+        self.placements.retain(|_, group| {
+            group.members.retain(|id| !members.contains(id));
+            !group.members.is_empty()
+        });
+    }
+
+    pub(super) fn dock_zone(&self) -> Rect {
+        self.body(&BlobId::Anchor(Anchor::Dock))
+            .filter(|b| b.owner.is_some() && b.hidden.target > 0.)
+            .map_or_else(
+                || self.viewport.dock_zone(),
+                |b| b.contour(self.reduced).rect().outset(16.),
+            )
+    }
+
+    pub(super) fn update_parking(&mut self) {
         if self
             .drag
             .as_ref()
-            .is_some_and(|d| !self.parks.contains_key(&d.id))
+            .is_some_and(|d| !d.members.iter().any(|id| self.arbiter.enabled(id)))
         {
             self.drag = None;
         }
-        let mut saved: Vec<_> = self
+        if let Some(d) = &self.drag
+            && let Some(p) = self.parks.get_mut(&d.id)
+        {
+            p.members = d
+                .members
+                .iter()
+                .filter(|id| self.arbiter.enabled(id))
+                .cloned()
+                .collect();
+        }
+        let mut groups: Vec<_> = self
             .placements
-            .keys()
-            .filter(|id| self.arbiter.enabled(id))
-            .cloned()
+            .iter()
+            .map(|(&k, g)| {
+                let active: Vec<_> = g
+                    .members
+                    .iter()
+                    .filter(|id| {
+                        self.arbiter.enabled(id)
+                            && self.drag.as_ref().is_none_or(|d| !d.members.contains(id))
+                    })
+                    .cloned()
+                    .collect();
+                (k, g.placement, active)
+            })
+            .filter(|(_, _, m)| !m.is_empty())
             .collect();
-        saved.sort_by_key(|id| self.parks.get(id).map_or(u64::MAX, |p| p.reservation));
+        groups.sort_by_key(|(id, ..)| self.parks.get(id).map_or(u64::MAX, |p| p.reservation));
+        self.parks.retain(|id, _| {
+            self.drag.as_ref().is_some_and(|d| d.id == *id) || groups.iter().any(|(k, ..)| k == id)
+        });
+        let old: Vec<_> = self.arbiter.detached().map(|a| a.id.clone()).collect();
+        for id in old {
+            self.arbiter.park(&id, false);
+        }
+        for id in groups
+            .iter()
+            .flat_map(|(_, _, m)| m)
+            .chain(self.drag.iter().flat_map(|d| &d.members))
+        {
+            self.arbiter.park(id, true);
+        }
+        self.arbiter.reconcile(self.now);
+        let dock = self.owners(Anchor::Dock);
+        let zone = if dock.is_empty() {
+            self.viewport.dock_zone()
+        } else {
+            let (_, size) = self.capsule(Anchor::Dock, dock, None);
+            Rect::around(self.viewport.dock(), size).outset(16.)
+        };
         let mut resting = Vec::new();
         let mut changed = Vec::new();
-        for id in saved {
-            if self.drag.as_ref().is_some_and(|d| d.id == id) {
-                continue;
-            }
-            let size = self
-                .layout(
-                    &Owner::Activity(id.clone()),
-                    Form::Compact(false),
-                    LayoutPeer::None,
-                )
-                .size;
-            let request = (self.viewport, self.placements[&id]);
-            if let Some(park) = self.parks.get(&id)
+        for (key, placement, members) in groups {
+            let owners = members.iter().cloned().map(Owner::Activity).collect();
+            let (_, size) = self.capsule(Anchor::Detached(key), owners, None);
+            let request = (self.viewport, placement);
+            if let Some(park) = self.parks.get_mut(&key)
                 && park.requested == Some(request)
                 && park.size == size
+                && clamp_outside(self.viewport, zone, park.center, size, &resting)
+                    == Some(park.center)
             {
+                park.members = members;
                 resting.push(Rect::around(park.center, size));
             } else {
-                changed.push((id, request, size));
+                changed.push((key, request, members, size));
             }
         }
-        for (id, request, size) in changed {
+        for (key, request, members, size) in changed {
             let wanted = self.viewport.restore(request.1);
-            if let Some(center) = clamp_placement(self.viewport, wanted, size, &resting) {
+            if let Some(center) = clamp_outside(self.viewport, zone, wanted, size, &resting) {
                 resting.push(Rect::around(center, size));
-                if let Some(park) = self.parks.get_mut(&id) {
-                    if park.flight == Flight::Parked && park.center != center {
-                        park.flight = Flight::Release;
-                    }
-                    park.center = center;
-                    park.size = size;
-                    park.requested = Some(request);
-                } else {
-                    self.order += 1;
-                    self.parks.insert(
-                        id.clone(),
-                        Park {
-                            reservation: self.order,
-                            requested: Some(request),
-                            flight: Flight::Queued,
-                            order: self.order,
-                            center,
-                            size,
-                        },
-                    );
+                self.order += 1;
+                let park = self.parks.entry(key).or_insert_with(|| Park {
+                    members: Vec::new(),
+                    size,
+                    center,
+                    requested: None,
+                    flight: Flight::Queued,
+                    reservation: self.order,
+                    order: self.order,
+                });
+                if park.flight == Flight::Parked && center != park.center {
+                    park.flight = Flight::Release;
                 }
-                self.arbiter.park(&id, true);
+                park.center = center;
+                park.size = size;
+                park.requested = Some(request);
+                park.members = members;
             } else {
-                self.parks.remove(&id);
-                self.arbiter.park(&id, false);
+                self.parks.remove(&key);
+                for id in members {
+                    self.arbiter.park(&id, false);
+                }
             }
         }
+        self.focus.retain(|a, _| match a {
+            Anchor::Dock => true,
+            Anchor::Detached(id) => self.parks.contains_key(id),
+        });
         self.start_restores();
-        self.arbiter.publish(changed_ranks, self.now);
+        self.arbiter.reconcile(self.now);
     }
+
     fn start_restores(&mut self) -> bool {
-        if !self.parks.values().any(|p| p.flight == Flight::Queued) {
-            return false;
-        }
-        // Two Dock slots, one drag and one expansion leave four flight slots.
-        // A returning fill and a retracting bridge still occupy their old slot.
         let restoring = self
             .parks
             .values()
             .filter(|p| p.flight == Flight::Restoring)
             .count();
-        let lingering = self
-            .bodies
-            .iter()
-            .filter(|b| {
-                let BlobId::Anchor(Anchor::Detached(id)) = &b.id else {
-                    return false;
-                };
-                !self
-                    .parks
-                    .get(id)
-                    .is_some_and(|p| matches!(p.flight, Flight::Drag | Flight::Restoring))
-                    && (b.coupled_to_dock()
-                        || b.dock_motion == DockMotion::Flying && b.presence == Presence::Retiring)
-            })
-            .count();
         let mut started = false;
-        for _ in restoring + lingering..4 {
+        for _ in restoring..4 {
             let Some(p) = self
                 .parks
                 .values_mut()
@@ -131,28 +174,20 @@ impl<M: TextMeasurer> Stage<M> {
         let mut changed = false;
         if let Some(d) = &mut self.drag
             && d.minimal
+            && self
+                .bodies
+                .iter()
+                .any(|b| b.id == BlobId::Anchor(Anchor::Detached(d.id)) && !b.bridge.connected)
         {
-            let lifted = BlobId::Anchor(Anchor::Detached(d.id.clone()));
-            if let Some(b) = self.bodies.iter().find(|b| b.id == lifted) {
-                let g = self
+            d.minimal = false;
+            changed = true;
+        }
+        for (&id, p) in &mut self.parks {
+            if matches!(p.flight, Flight::Restoring | Flight::Release)
+                && self
                     .bodies
                     .iter()
-                    .filter(|b| b.id.dock() && b.presence == Presence::Live)
-                    .map(|dock| contour_gap(b.contour(self.reduced), dock.contour(self.reduced)))
-                    .fold(f32::INFINITY, f32::min);
-                if g >= 16. {
-                    d.minimal = false;
-                    changed = true;
-                }
-            }
-        }
-        for (id, p) in &mut self.parks {
-            if matches!(p.flight, Flight::Restoring | Flight::Release)
-                && self.bodies.iter().any(|b| {
-                    matches!(&b.id,BlobId::Anchor(Anchor::Detached(k)) if k==id)
-                        && b.presence != Presence::Retiring
-                        && b.geom.settled()
-                })
+                    .any(|b| b.id == BlobId::Anchor(Anchor::Detached(id)) && b.geom.settled())
             {
                 p.flight = Flight::Parked;
                 self.order += 1;
@@ -160,8 +195,24 @@ impl<M: TextMeasurer> Stage<M> {
                 changed = true;
             }
         }
-        if self.start_restores() || changed {
-            self.sync(false);
+        let mut handoff = false;
+        for i in 0..self.bodies.len() {
+            let b = &self.bodies[i];
+            if let Some(a) = b.merge_into
+                && b.geom.settled()
+                && self
+                    .body(&BlobId::Anchor(a))
+                    .is_none_or(|b| b.geom.settled())
+            {
+                let b = &mut self.bodies[i];
+                b.merge_into = None;
+                b.opacity.snap(0.);
+                b.bridge_motion = BridgeMotion::Resting;
+                handoff = true;
+            }
+        }
+        if self.start_restores() || changed || handoff {
+            self.sync_content(None, handoff);
         }
     }
 }

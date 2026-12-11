@@ -3,7 +3,7 @@ use island_core::{
     arbiter::Owner,
     geometry::Point,
     layout::{Identity, NodeId, Paint},
-    scene::{Anchor, BlobId, SceneBlob},
+    scene::{Anchor, BlobId, SceneBlob, Segment, SegmentKind},
     view::{Color, Rect},
 };
 use island_win::{DesktopProbe, Error, Pixels, Sample, export_frames, process_cpu};
@@ -36,9 +36,9 @@ impl DemoFrame<'_> {
     fn blob(&self, id: BlobId) -> Option<&SceneBlob> {
         self.stage().frame().blobs.iter().find(|b| b.id == id)
     }
-    fn primary(&self) -> Result<&SceneBlob, Error> {
-        self.blob(BlobId::Anchor(Anchor::Primary))
-            .ok_or(Error::Check("missing primary Blob"))
+    fn dock(&self) -> Result<&SceneBlob, Error> {
+        self.blob(BlobId::Anchor(Anchor::Dock))
+            .ok_or(Error::Check("missing Dock"))
     }
     fn expanded(&self) -> Option<&SceneBlob> {
         self.stage()
@@ -48,7 +48,7 @@ impl DemoFrame<'_> {
             .find(|b| matches!(b.id, BlobId::Expanded(_)) && b.interactive)
     }
     fn owner(&self) -> Option<&str> {
-        match self.stage().arbiter().decision().primary.as_ref()? {
+        match self.stage().arbiter().decision().dock.first()? {
             Owner::Activity(id) | Owner::Alert(id) => Some(&id.id),
         }
     }
@@ -64,8 +64,23 @@ impl DemoFrame<'_> {
         });
         self.click(p.ok_or(Error::Check("missing demo button"))?)
     }
+    fn segment(&self, name: &str) -> Result<Segment<'_>, Error> {
+        self.stage()
+            .frame()
+            .blobs
+            .iter()
+            .filter(|b| b.interactive)
+            .flat_map(|b| self.stage().segments(&b.id))
+            .find(
+                |s| matches!(s.owner,Owner::Activity(id)|Owner::Alert(id) if id.id.as_ref()==name),
+            )
+            .ok_or(Error::Check("missing visible Segment"))
+    }
+    fn center(&self, name: &str) -> Result<Point, Error> {
+        Ok(self.segment(name)?.rect.midpoint())
+    }
     fn wheel(&self) -> Result<(), Error> {
-        self.wheel_at(self.primary()?.contour.center, 120)
+        self.wheel_at(self.dock()?.contour.center, 120)
     }
     fn detached(&self) -> Option<&SceneBlob> {
         self.stage()
@@ -77,7 +92,7 @@ impl DemoFrame<'_> {
     fn landing(&self) -> Point {
         let v = self.viewport();
         let dock = v.dock();
-        Point::new(dock.x + v.work.width * 0.10, dock.y + v.work.height * 0.25)
+        Point::new(dock.x + v.work.width * 0.20, dock.y + v.work.height * 0.64)
     }
 }
 
@@ -85,13 +100,16 @@ impl DemoFrame<'_> {
 enum Step {
     Compact,
     Hover,
+    HoverSlide,
+    AllResidents,
+    HideDemand,
     Migration,
     Expanded,
     Reduced,
     ResumeMotion,
     Blur,
     Track,
-    TimerOpen,
+
     Timer,
     Digits,
     Reset,
@@ -115,6 +133,12 @@ enum Step {
     Restored,
     Fuse,
     Redock,
+    Narrow,
+    Widen(&'static str, Point),
+    DesktopFused,
+    GroupMove,
+    GroupParked,
+    Split,
     Lift(u8),
     Park(u8),
     Three,
@@ -188,17 +212,42 @@ impl DesktopProbe for Probe {
             Compact
                 if settled
                     && s.owner() == Some("music")
-                    && s.stage().arbiter().decision().minimal.is_some() =>
+                    && s.stage().arbiter().decision().dock.len() == 3
+                    && s.stage().frame().blobs.len() == 1 =>
             {
                 let p = self.save("Compact", &s)?;
                 check_ink(&s, &p, &["image", "text", "canvas", "ring"])?;
                 self.record("Compact", p);
-                s.move_pointer(s.primary()?.contour.center, false)?;
+                s.move_pointer(s.center("music")?, false)?;
                 Hover
             }
-            Hover if settled && s.primary()?.contour.blob.hover > 0.99 => {
+            Hover if settled && s.segment("music")?.surface_alpha > 0.15 => {
                 self.capture("Compact-Hover", &s)?;
-                s.click(s.primary()?.contour.center)?;
+                s.move_pointer(s.center("timer")?, false)?;
+                HoverSlide
+            }
+            HoverSlide if (0.015..0.14).contains(&s.segment("timer")?.surface_alpha) => {
+                let mut surfaces = 0;
+                let mut center = 0.;
+                s.stage().segment_surfaces(&s.dock()?.id, |r, _| {
+                    surfaces += 1;
+                    center = r.midpoint().x;
+                });
+                if surfaces != 1 || !(s.center("music")?.x..s.center("timer")?.x).contains(&center)
+                {
+                    return Err(Error::Check("hover surface did not slide between Segments"));
+                }
+                self.capture("Segment-Hover-Slide", &s)?;
+                s.wheel()?;
+                AllResidents
+            }
+            AllResidents if settled && s.stage().segments(&s.dock()?.id).count() == 4 => {
+                self.capture("On-Demand", &s)?;
+                s.wheel()?;
+                HideDemand
+            }
+            HideDemand if settled && s.stage().segments(&s.dock()?.id).count() == 3 => {
+                s.click(s.center("music")?)?;
                 Migration
             }
             Migration if s.expanded().is_some_and(|b| b.contour.blob.height > 40.) => {
@@ -213,10 +262,11 @@ impl DesktopProbe for Probe {
             }
             Expanded if settled && active("music") => {
                 let p = self.save("Expanded-M", &s)?;
-                let a = s.primary()?.contour;
+                let a = s.dock()?.contour;
                 let b = s.expanded().expect("expanded music").contour;
-                let bridge = Point::new(a.center.x, (a.rect().bottom() + b.rect().y) * 0.5);
-                if (a.blob.width - 34.).abs() > 0.1
+                let bridge = Point::new(b.center.x, (a.rect().bottom() + b.rect().y) * 0.5);
+                if b.center.x != s.center("music")?.x
+                    || s.stage().segments(&s.dock()?.id).count() != 3
                     || a.sdf(bridge) <= 0.
                     || b.sdf(bridge) <= 0.
                     || pixel_at(&p, s.scale(), bridge)[3] < 245
@@ -240,9 +290,9 @@ impl DesktopProbe for Probe {
                         .all(|c| c.couplings().is_empty()) =>
             {
                 let p = self.save("Reduced-Motion", &s)?;
-                let a = s.primary()?.contour;
+                let a = s.dock()?.contour;
                 let b = s.expanded().expect("expanded music").contour;
-                let gap = Point::new(a.center.x, (a.rect().bottom() + b.rect().y) * 0.5);
+                let gap = Point::new(b.center.x, (a.rect().bottom() + b.rect().y) * 0.5);
                 if pixel_at(&p, s.scale(), gap)[3] >= 245 {
                     return Err(Error::Check("Reduced Motion retained the liquid bridge"));
                 }
@@ -311,17 +361,11 @@ impl DesktopProbe for Probe {
                 Track
             }
             Track if settled => {
-                s.outside()?;
-                TimerOpen
-            }
-            TimerOpen if settled && s.expanded().is_none() => {
-                let minimal = s
-                    .blob(BlobId::Anchor(Anchor::Minimal))
-                    .ok_or(Error::Check("missing Minimal"))?;
-                s.click(minimal.contour.center)?;
+                s.click(s.center("timer")?)?;
                 Timer
             }
             Timer if settled && active("timer") => {
+                self.capture("Segment-Switch", &s)?;
                 s.button("clock")?;
                 Digits
             }
@@ -346,13 +390,13 @@ impl DesktopProbe for Probe {
             Solo if settled
                 && !active("timer")
                 && s.owner() == Some("timer")
-                && s.stage().arbiter().decision().minimal.is_none() =>
+                && s.stage().arbiter().decision().dock.len() == 1 =>
             {
-                s.click(s.primary()?.contour.center)?;
+                s.click(s.dock()?.contour.center)?;
                 Absorbed
             }
             Absorbed if settled && active("timer") => {
-                if s.blob(BlobId::Anchor(Anchor::Primary)).is_some()
+                if s.blob(BlobId::Anchor(Anchor::Dock)).is_some()
                     || (s.expanded().expect("timer Expanded").contour.rect().y
                         - s.viewport().work.y
                         - 8.)
@@ -366,19 +410,14 @@ impl DesktopProbe for Probe {
                 Wheel
             }
             Wheel if settled && s.expanded().is_none() => {
-                if s.owner() == Some("download") {
-                    let start = s.primary()?.contour.center;
-                    s.press(start)?;
-                    s.move_pointer(Point::new(start.x, start.y + 40.), true)?;
-                    DragBridge
-                } else {
-                    s.wheel()?;
-                    return Ok(false);
-                }
+                let start = s.center("download")?;
+                s.press(start)?;
+                s.move_pointer(Point::new(s.viewport().dock().x, start.y + 40.), true)?;
+                DragBridge
             }
             DragBridge if settled && s.stage().capturing() => {
                 let frame = s.stage().frame();
-                let a = s.primary()?;
+                let a = s.dock()?;
                 let b = s.detached().ok_or(Error::Check("missing lifted Blob"))?;
                 let linked = frame.clusters.iter().any(|c| {
                     c.couplings().iter().any(|e| {
@@ -434,8 +473,8 @@ impl DesktopProbe for Probe {
                 Level
             }
             Level if settled && s.expanded().is_none() => {
-                if s.owner() == Some("level") {
-                    s.click(s.primary()?.contour.center)?;
+                if let Ok(p) = s.center("level") {
+                    s.click(p)?;
                     Console
                 } else {
                     s.wheel()?;
@@ -452,8 +491,8 @@ impl DesktopProbe for Probe {
                 AfterPeek
             }
             AfterPeek if settled && s.owner() != Some("charging") && s.expanded().is_none() => {
-                if s.owner() == Some("level") {
-                    s.click(s.primary()?.contour.center)?;
+                if let Ok(p) = s.center("level") {
+                    s.click(p)?;
                     BannerConsole
                 } else {
                     s.wheel()?;
@@ -474,8 +513,8 @@ impl DesktopProbe for Probe {
                     s.button("fullscreen")?;
                     Hidden
                 } else if s.expanded().is_none() {
-                    if s.owner() == Some("level") {
-                        s.click(s.primary()?.contour.center)?;
+                    if let Ok(p) = s.center("level") {
+                        s.click(p)?;
                     } else {
                         s.wheel()?;
                     }
@@ -525,21 +564,51 @@ impl DesktopProbe for Probe {
             }
             Redock if settled && s.detached().is_none() && !s.stage().capturing() => {
                 self.capture("Fused", &s)?;
-                s.move_pointer(s.primary()?.contour.center, false)?;
+                s.move_pointer(Point::new(0., 0.), false)?;
+                s.work_width(Some(264))?;
+                Narrow
+            }
+            Narrow
+                if settled
+                    && s.stage()
+                        .segments(&s.dock()?.id)
+                        .any(|x| x.kind == SegmentKind::Minimal) =>
+            {
+                let name = ["timer", "download", "music"]
+                    .into_iter()
+                    .find(|n| s.segment(n).is_ok_and(|x| x.kind == SegmentKind::Minimal))
+                    .ok_or(Error::Check("missing compressed Activity"))?;
+                self.capture("Minimal", &s)?;
+                s.move_pointer(s.center(name)?, false)?;
+                Widen(name, s.center(name)?)
+            }
+            Widen(name, p)
+                if settled
+                    && s.segment(name)?.kind == SegmentKind::Compact
+                    && s.segment(name)?.surface_alpha > 0.15 =>
+            {
+                if !s.stage().hit_test(p).is_some_and(|h| {
+                    h.owner.as_ref()
+                        == Some(s.segment(name).expect("visible hovered Segment").owner)
+                }) {
+                    return Err(Error::Check(
+                        "hovered Segment moved away from stationary pointer",
+                    ));
+                }
+                self.capture("Minimal-Hover", &s)?;
+                s.work_width(None)?;
                 Lift(0)
             }
             Lift(i) if settled => {
-                let expected = ["music", "timer", "download"][i as usize];
-                if s.owner() != Some(expected) {
-                    s.wheel()?;
-                    return Ok(false);
+                let name = ["music", "timer", "download"][usize::from(i)];
+                let mut p = s.landing();
+                if i == 1 {
+                    p.y += 39.;
                 }
-                let v = s.viewport();
-                let p = Point::new(
-                    v.work.x + v.work.width * (0.36 + 0.14 * f32::from(i)),
-                    v.work.y + v.work.height * (0.24 + 0.17 * f32::from(i)),
-                );
-                s.press(s.primary()?.contour.center)?;
+                if i == 2 {
+                    p.x -= s.viewport().work.width * 0.35;
+                }
+                s.press(s.center(name)?)?;
                 s.move_pointer(p, true)?;
                 Park(i)
             }
@@ -551,8 +620,61 @@ impl DesktopProbe for Probe {
                     .iter()
                     .find(|b| b.z.0 == 2)
                     .ok_or(Error::Check("missing lifted Activity"))?;
+                if i == 1 {
+                    let frame = s.stage().frame();
+                    if !frame.clusters.iter().any(|c| {
+                        c.couplings().iter().any(|edge| {
+                            edge.k > 0.
+                                && [edge.a, edge.b].into_iter().all(|slot| {
+                                    matches!(
+                                        frame.blobs[c.blobs()[usize::from(slot)]].id,
+                                        BlobId::Anchor(Anchor::Detached(_))
+                                    )
+                                })
+                        })
+                    }) {
+                        return Err(Error::Check("missing liquid bridge between Detached Blobs"));
+                    }
+                    self.capture("Desktop-Bridge", &s)?;
+                }
                 s.release(drag.contour.center)?;
-                if i == 2 { Three } else { Lift(i + 1) }
+                match i {
+                    0 => Lift(1),
+                    1 => DesktopFused,
+                    _ => Three,
+                }
+            }
+            DesktopFused
+                if settled && !s.stage().capturing() && s.stage().frame().blobs.len() == 2 =>
+            {
+                let group = s.detached().ok_or(Error::Check("missing fused group"))?;
+                if s.stage().segments(&group.id).count() != 2 {
+                    return Err(Error::Check("missing grouped members"));
+                }
+                self.capture("Desktop-Fused", &s)?;
+                let p = group.contour.center;
+                s.right_press(p)?;
+                s.move_pointer(Point::new(p.x, p.y + 80.), true)?;
+                GroupMove
+            }
+            GroupMove if settled && s.stage().capturing() => {
+                let group = s.detached().ok_or(Error::Check("missing moving group"))?;
+                if s.stage().segments(&group.id).count() != 2 {
+                    return Err(Error::Check("right drag split group"));
+                }
+                self.capture("Group-Move", &s)?;
+                s.right_release(group.contour.center)?;
+                GroupParked
+            }
+            GroupParked if settled && !s.stage().capturing() => {
+                let p = s.center("timer")?;
+                s.press(p)?;
+                s.move_pointer(Point::new(p.x, p.y - 200.), true)?;
+                Split
+            }
+            Split if settled && s.stage().capturing() => {
+                s.release(s.center("timer")?)?;
+                Lift(2)
             }
             Three if settled && !s.stage().capturing() && s.owner().is_none() => {
                 if s.stage().frame().clusters.len() != 4

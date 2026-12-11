@@ -129,7 +129,7 @@ impl Track {
     fn new(plan: &ContentPlan<'_>, p: &Primitive, local: Rect, fx: Effect, now: Duration) -> Self {
         let (scale, blur, effect, delay) = fx.values(true);
         Self {
-            blob: plan.blob.clone(),
+            blob: plan.blob,
             owner: plan.owner.clone(),
             accent: plan.accent,
             item: p.clone(),
@@ -268,9 +268,10 @@ impl Track {
 }
 
 pub(crate) struct ContentPlan<'a> {
-    pub blob: &'a BlobId,
+    pub blob: BlobId,
     pub owner: &'a Owner,
     pub layout: &'a Layout,
+    pub center: Point,
     pub accent: Color,
 }
 #[derive(Default)]
@@ -303,11 +304,10 @@ impl Content {
     pub fn fullscreen_alert(&mut self, decision: &Decision) {
         self.tracks.retain(|t| {
             !t.blob.fullscreen_visible()
-                || Some(&t.owner)
-                    == match t.blob {
-                        BlobId::Anchor(_) => decision.primary.as_ref(),
-                        BlobId::Expanded(_) => decision.expanded.as_ref(),
-                    }
+                || match t.blob {
+                    BlobId::Anchor(_) => decision.dock.contains(&t.owner),
+                    BlobId::Expanded(_) => Some(&t.owner) == decision.expanded.as_ref(),
+                }
         });
     }
 
@@ -317,7 +317,7 @@ impl Content {
         bodies: &[Body],
         now: Duration,
         reduced: bool,
-        blur_dock: bool,
+        blur: Option<BlobId>,
     ) {
         let owners: HashSet<_> = self
             .tracks
@@ -332,9 +332,13 @@ impl Content {
         // Moving existing tracks into paint order also preserves stack Z order after keyed reorders.
         let mut next = Vec::new();
         for plan in plans {
-            let (blob, owner, layout) = (plan.blob, plan.owner, plan.layout);
+            let (blob, owner, layout) = (&plan.blob, plan.owner, plan.layout);
             for p in &layout.primitives {
-                let local = translated(p.rect, -layout.size.width * 0.5, -layout.size.height * 0.5);
+                let local = translated(
+                    p.rect,
+                    plan.center.x - layout.size.width * 0.5,
+                    plan.center.y - layout.size.height * 0.5,
+                );
                 let same = |t: &Track| {
                     !t.seen
                         && t.owner == *owner
@@ -354,7 +358,7 @@ impl Content {
                     });
                 let mut fx = if reduced {
                     Effect::Reduced
-                } else if blur_dock && blob.dock() {
+                } else if blur == Some(*blob) {
                     Effect::Blur
                 } else if matches!(blob, BlobId::Expanded(_)) {
                     Effect::Expanded
@@ -415,7 +419,7 @@ impl Content {
                         t.effect = Preset::REDUCED_CONTENT;
                         t.start = None;
                         t.handoff = Some(Box::new(Handoff {
-                            blob: blob.clone(),
+                            blob: *blob,
                             item: p.clone(),
                             local,
                             center: bodies
@@ -497,9 +501,13 @@ impl Content {
                                     t.font_scale.velocity() * ratio,
                                 );
                             }
-                            t.blob = blob.clone();
+                            t.blob = *blob;
                         } else if let Some(body) = bodies.iter().find(|b| b.id == *blob) {
-                            t.morph = body.shape;
+                            t.morph = if body.segments.len() > 1 {
+                                Preset::MORPH_RETARGET
+                            } else {
+                                body.shape
+                            };
                         }
                         if rolling
                             && changed
@@ -541,12 +549,12 @@ impl Content {
             }
             let fx = if reduced {
                 Effect::Reduced
-            } else if blur_dock && t.blob.dock() {
+            } else if blur == Some(t.blob) {
                 Effect::Blur
             } else if matches!(t.blob, BlobId::Expanded(_)) {
                 if plans
                     .iter()
-                    .any(|p| p.blob == &t.blob && p.owner != &t.owner)
+                    .any(|p| p.blob == t.blob && p.owner != &t.owner)
                 {
                     Effect::Blur
                 } else {
@@ -582,7 +590,7 @@ impl Content {
                     let visibility_offset = b.transform(true).0.y - b.geom.y.value;
                     t.fixed_center = Some(Point::new(center.x, center.y - visibility_offset));
                     t.handoff = Some(Box::new(Handoff {
-                        blob: t.blob.clone(),
+                        blob: t.blob,
                         item: t.item.clone(),
                         local: destination,
                         center: b.geom.target_rect().midpoint(),
@@ -617,8 +625,8 @@ impl Content {
     }
     pub fn feedback(
         &mut self,
-        hover: Option<(&BlobId, &NodeId)>,
-        press: Option<(&BlobId, &NodeId)>,
+        hover: Option<(&BlobId, &Owner, &NodeId)>,
+        press: Option<(&BlobId, &Owner, &NodeId)>,
         reduced: bool,
     ) {
         for t in self
@@ -626,7 +634,7 @@ impl Content {
             .iter_mut()
             .filter(|t| matches!(t.item.paint, Paint::Button(_)))
         {
-            let id = Some((&t.blob, &t.item.id));
+            let id = Some((&t.blob, &t.owner, &t.item.id));
             t.feedback.target = if t.live && id == press {
                 2.
             } else if t.live && id == hover {
@@ -714,6 +722,15 @@ impl Content {
                 );
                 inherited_scale *= b.button_scale.value;
                 ancestor = b.item.parent_button.as_ref();
+            }
+            if let Some(segment) = body
+                .segments
+                .iter()
+                .find(|s| s.owner == t.owner && s.scale.value != 1.)
+            {
+                let pivot = body.segment(segment, reduced).rect.midpoint();
+                rect = scaled(rect, pivot, segment.scale.value);
+                inherited_scale *= segment.scale.value;
             }
             let scale = t.scale.value * t.button_scale.value;
             let rect = scaled(rect, rect.midpoint(), scale);

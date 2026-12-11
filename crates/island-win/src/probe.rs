@@ -26,6 +26,7 @@ use windows::{
 
 pub(crate) const OUTSIDE_DOWN: u32 = WM_APP + 6;
 pub(crate) const REDUCED_MOTION: u32 = WM_APP + 7;
+pub(crate) const WORK_WIDTH: u32 = WM_APP + 8;
 
 /// Optional observer of the UI message pump. Diagnostics share the real input and GPU paths.
 pub trait DesktopProbe {
@@ -86,6 +87,20 @@ impl Sample<'_> {
     }
     pub fn press(&self, p: Point) -> Result<(), Error> {
         self.post(WM_LBUTTONDOWN, p, 1)
+    }
+    pub fn right_press(&self, p: Point) -> Result<(), Error> {
+        self.post(WM_RBUTTONDOWN, p, 2)
+    }
+    pub fn right_release(&self, p: Point) -> Result<(), Error> {
+        self.post(WM_RBUTTONUP, p, 0)
+    }
+    /// Exercise narrow work areas on the same monitor and renderer.
+    pub fn work_width(&self, width: Option<u16>) -> Result<(), Error> {
+        self.post(
+            WORK_WIDTH,
+            Point::default(),
+            usize::from(width.unwrap_or(0)),
+        )
     }
     pub fn release(&self, p: Point) -> Result<(), Error> {
         self.post(WM_LBUTTONUP, p, 0)

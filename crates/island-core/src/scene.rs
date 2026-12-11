@@ -1,7 +1,6 @@
 //! Animated Blob contours and their bounded SDF clusters.
 use crate::{
     SpringPreset as Preset,
-    activity::ActivityId,
     arbiter::Owner,
     geometry::*,
     motion::BoxMotion,
@@ -9,18 +8,45 @@ use crate::{
     view::{Color, Rect, Size},
 };
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Anchor {
-    Primary,
-    Minimal,
-    Detached(ActivityId),
+    Dock,
+    Detached(GroupId),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BlobId {
     Anchor(Anchor),
     Expanded(Anchor),
 }
+/// Runtime identity of a capsule, independent of the lifetime or order of its Activities.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct GroupId(pub(crate) u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SegmentKind {
+    Compact,
+    Minimal,
+    Overflow(usize),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Segment<'a> {
+    pub owner: &'a Owner,
+    pub kind: SegmentKind,
+    pub rect: Rect,
+    pub scale: f32,
+    pub surface_alpha: f32,
+}
+
+pub(crate) struct SegmentMotion {
+    pub owner: Owner,
+    pub kind: SegmentKind,
+    pub geom: BoxMotion,
+    pub feedback: Spring,
+    pub scale: Spring,
+}
+
 impl BlobId {
     pub fn anchor(&self) -> &Anchor {
         match self {
@@ -30,11 +56,11 @@ impl BlobId {
     pub(crate) fn fullscreen_visible(&self) -> bool {
         matches!(
             self,
-            Self::Anchor(Anchor::Primary) | Self::Expanded(Anchor::Primary)
+            Self::Anchor(Anchor::Dock) | Self::Expanded(Anchor::Dock)
         )
     }
     pub(crate) fn dock(&self) -> bool {
-        matches!(self, Self::Anchor(Anchor::Primary | Anchor::Minimal))
+        matches!(self, Self::Anchor(Anchor::Dock))
     }
     pub(crate) fn detached(&self) -> bool {
         matches!(self, Self::Anchor(Anchor::Detached(_)))
@@ -98,10 +124,9 @@ pub struct SceneBlob {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct Bridge {
-    connected: bool,
-    // A connected pair admitted to the cluster shares a silhouette even at k=0.
-    joined: bool,
+pub(crate) struct Bridge {
+    pub target: Option<Anchor>,
+    pub connected: bool,
     k: Spring,
 }
 
@@ -113,7 +138,7 @@ pub(crate) enum Presence {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DockMotion {
+pub(crate) enum BridgeMotion {
     Resting,
     Stretching,
     Flying,
@@ -138,11 +163,13 @@ pub(crate) struct Body {
     pub wait_shape: Option<std::time::Duration>,
     pub stroke: Option<Color>,
     pub z: (u8, u64),
-    pub dock_motion: DockMotion,
+    pub bridge_motion: BridgeMotion,
     pub in_expansion: bool,
     pub dirty: bool,
     pub content_revision: u64,
-    bridges: [Bridge; 2],
+    pub bridge: Bridge,
+    pub merge_into: Option<Anchor>,
+    pub segments: Vec<SegmentMotion>,
 }
 
 impl Body {
@@ -166,11 +193,13 @@ impl Body {
             wait_shape: None,
             stroke: None,
             z: (0, 0),
-            dock_motion: DockMotion::Resting,
+            bridge_motion: BridgeMotion::Resting,
             in_expansion: false,
             dirty: true,
             content_revision: 0,
-            bridges: [Bridge::default(); 2],
+            bridge: Bridge::default(),
+            merge_into: None,
+            segments: Vec::new(),
         }
     }
 
@@ -243,7 +272,7 @@ impl Body {
         }
         let hover = self.outline.value.clamp(0., 1.);
         Some(SceneBlob {
-            id: self.id.clone(),
+            id: self.id,
             owner: self.owner.clone(),
             contour: self.contour(reduced),
             opacity,
@@ -284,6 +313,26 @@ impl Body {
         } else {
             self.micro
         };
+        for s in &mut self.segments {
+            let preset = if reduced {
+                Preset::REDUCED_MICRO
+            } else if s.feedback.target == 2. {
+                Preset::PRESS
+            } else {
+                Preset::MICRO
+            };
+            let layout = if reduced {
+                Preset::REDUCED_MORPH
+            } else {
+                Preset::MORPH_RETARGET
+            };
+            if !s.geom.settled() || !s.feedback.is_settled() || !s.scale.is_settled() {
+                self.content_revision = self.content_revision.wrapping_add(1);
+                s.geom.advance(dt, layout, layout);
+                s.feedback.advance(dt, preset, Limits::NORMALIZED);
+                s.scale.advance(dt, preset, Limits::NORMALIZED);
+            }
+        }
         self.outline.advance(dt, micro, Limits::NORMALIZED);
         if reduced {
             self.scale.snap(1.);
@@ -313,7 +362,7 @@ impl Body {
         }
         self.shadow.advance(
             dt,
-            if self.dock_motion == DockMotion::Stretching {
+            if self.bridge_motion == BridgeMotion::Stretching {
                 micro
             } else {
                 shape
@@ -344,14 +393,33 @@ impl Body {
         );
     }
 
-    pub fn connected(&self) -> bool {
-        self.bridges.iter().any(|b| b.connected)
+    pub fn segment<'a>(&self, s: &'a SegmentMotion, reduced: bool) -> Segment<'a> {
+        let (center, sx, sy) = self.transform(reduced);
+        let r = s.geom.rect();
+        let t = s.feedback.value.clamp(0., 2.);
+        let hover = f32::from(Color::SURFACE_HOVER.a);
+        let pressed = f32::from(Color::SURFACE_PRESSED.a);
+        let alpha = if t <= 1. {
+            t * hover
+        } else {
+            mix(hover, pressed, t - 1.)
+        };
+        Segment {
+            owner: &s.owner,
+            kind: s.kind,
+            rect: Rect::new(
+                center.x + r.x * sx,
+                center.y + r.y * sy,
+                r.width * sx,
+                r.height * sy,
+            ),
+            scale: s.scale.value,
+            surface_alpha: alpha / 255.
+                * self.hidden.value.clamp(0., 1.)
+                * self.opacity.value.clamp(0., 1.),
+        }
     }
-    pub fn coupled_to_dock(&self) -> bool {
-        self.bridges
-            .iter()
-            .any(|b| b.joined || b.k.value > 0. || !b.k.is_settled())
-    }
+
     pub fn settled(&self) -> bool {
         (self.wait_shape.is_some() || self.geom.settled() && self.exponent.is_settled())
             && [
@@ -365,59 +433,89 @@ impl Body {
             ]
             .into_iter()
             .all(Spring::is_settled)
-            && self.bridges.iter().all(|b| b.k.is_settled())
+            && self.bridge.k.is_settled()
+            && self
+                .segments
+                .iter()
+                .all(|s| s.geom.settled() && s.scale.is_settled() && s.feedback.is_settled())
     }
 }
 
 pub(crate) fn bridges(bodies: &mut [Body], reduced: bool, dt: f32) {
-    let dock = [Anchor::Primary, Anchor::Minimal].map(|a| {
-        bodies
-            .iter()
-            .find(|b| b.id == BlobId::Anchor(a.clone()) && b.presence == Presence::Live)
-            .map(|b| b.contour(reduced))
-    });
-    // Keep every existing liquid bridge until its spring rests. Two Dock Blobs
-    // and their expansion can appear at any time, so only admit new bridges
-    // in the other five slots. Drag hit testing still uses the contour gap.
-    let occupied = bodies.iter().filter(|b| b.coupled_to_dock()).count();
-    let mut free = (MAX_CLUSTER_BLOBS - 3).saturating_sub(occupied);
-    for body in bodies.iter_mut().filter(|b| b.id.detached()) {
-        let mut admitted = body.coupled_to_dock();
+    for i in 0..bodies.len() {
+        let body = &bodies[i];
+        let old = body.bridge;
+        if body.bridge_motion == BridgeMotion::Resting && old.target.is_none() {
+            continue;
+        }
         let moving = body.contour(reduced);
-        for (bridge, other) in body.bridges.iter_mut().zip(dock) {
-            let Some(other) = other else {
-                bridge.connected = false;
-                bridge.joined = false;
-                bridge.k.snap(0.);
-                continue;
+        let closest = (body.bridge_motion != BridgeMotion::Resting)
+            .then(|| {
+                bodies
+                    .iter()
+                    .filter(|other| {
+                        other.id != body.id
+                            && match body.merge_into {
+                                Some(a) => {
+                                    other.id == BlobId::Anchor(a)
+                                        && other.presence != Presence::Retiring
+                                }
+                                None => other.accepts_drop(),
+                            }
+                    })
+                    .map(|other| {
+                        (
+                            *other.id.anchor(),
+                            contour_gap(moving, other.contour(reduced)),
+                        )
+                    })
+                    .min_by(|(a, ga), (b, gb)| {
+                        ga.total_cmp(gb)
+                            .then_with(|| (Some(*b) == old.target).cmp(&(Some(*a) == old.target)))
+                    })
+            })
+            .flatten();
+        let mut connected = false;
+        let mut width = 0.;
+        let mut target = old.target;
+        if let Some((anchor, gap)) = closest {
+            connected = old.target == Some(anchor) && old.connected;
+            width = match body.bridge_motion {
+                BridgeMotion::Stretching => stretch(gap, &mut connected),
+                BridgeMotion::Flying => {
+                    connected = if connected { gap < 6.5 } else { gap <= 6.5 };
+                    k_meta(gap) * smoothstep(-24., -8., gap)
+                }
+                BridgeMotion::Resting => unreachable!(),
             };
-            let target = match body.dock_motion {
-                DockMotion::Stretching => {
-                    stretch(contour_gap(moving, other), &mut bridge.connected)
-                }
-                DockMotion::Flying => {
-                    let g = contour_gap(moving, other);
-                    bridge.connected = g <= 6.5;
-                    k_meta(g)
-                }
-                DockMotion::Resting => {
-                    bridge.connected = false;
-                    0.
-                }
-            };
-            if reduced {
-                bridge.joined = false;
-                bridge.k.snap(0.);
-            } else {
-                if !admitted && (bridge.connected || target > 0.) && free > 0 {
-                    admitted = true;
-                    free -= 1;
-                }
-                bridge.joined = admitted && bridge.connected;
-                bridge.k.target = if admitted { target } else { 0. };
-                bridge.k.advance(dt, Preset::MICRO, Limits::DIP);
+            if connected || width > 0. {
+                target = Some(anchor);
             }
         }
+        let bridge = &mut bodies[i].bridge;
+        if target != old.target {
+            bridge.k.snap(0.);
+        }
+        bridge.target = target;
+        bridge.connected = connected;
+        if reduced {
+            bridge.k.snap(0.);
+        } else {
+            bridge.k.target = width;
+            bridge.k.advance(dt, Preset::MICRO, Limits::DIP);
+        }
+        if !connected && bridge.k.is_settled() && bridge.k.target == 0. {
+            bridge.target = None;
+        }
+    }
+}
+
+impl Body {
+    pub fn accepts_drop(&self) -> bool {
+        matches!(self.id, BlobId::Anchor(_))
+            && self.presence == Presence::Live
+            && self.bridge_motion == BridgeMotion::Resting
+            && !self.in_expansion
     }
 }
 
@@ -432,6 +530,7 @@ pub struct Coupling {
 
 #[derive(Debug, Clone)]
 pub struct Cluster {
+    anchor: Anchor,
     pub bounds: Rect,
     /// Geometry and offscreen content have no active springs in this cluster.
     pub settled: bool,
@@ -516,8 +615,9 @@ impl Cluster {
             bucket_pixels(self.bounds.height, scale),
         )
     }
-    fn new() -> Self {
+    fn new(anchor: Anchor) -> Self {
         Self {
+            anchor,
             bounds: Rect::default(),
             settled: true,
             dirty: false,
@@ -580,112 +680,84 @@ impl Frame {
         );
         self.blobs.sort_unstable_by_key(|b| b.z);
         self.clusters.clear();
-        self.clusters.push(Cluster::new());
-        let dock = [Anchor::Primary, Anchor::Minimal].map(|a| {
-            self.blobs
-                .iter()
-                .position(|b| b.id == BlobId::Anchor(a.clone()))
-        });
-        for i in dock.into_iter().flatten() {
-            self.clusters[0].push(i);
-        }
-        if let [Some(a), Some(b)] = dock
-            && !reduced
-        {
-            let layout_contour = |i: usize| {
-                let body = bodies
-                    .iter()
-                    .find(|body| body.id == self.blobs[i].id)
-                    .expect("frame Blob has a Body");
-                Contour::new(
-                    body.geom.rect(),
-                    body.geom.radius.value.max(0.),
-                    body.exponent.value.max(2.),
-                )
-            };
-            let k = k_meta(contour_gap(layout_contour(a), layout_contour(b)));
-            if k > 0. {
-                self.clusters[0].couple(a, b, k);
-            }
-        }
-
-        // A new drag can begin while the previous fill is still returning.
-        // Reserve the visible expansion's slot before assigning flights.
-        let attached_to_dock = self.blobs.iter().any(|b| match &b.id {
-            BlobId::Expanded(Anchor::Primary | Anchor::Minimal) => b.interactive,
-            BlobId::Expanded(a @ Anchor::Detached(_)) if b.interactive => bodies
-                .iter()
-                .any(|body| body.id == BlobId::Anchor(a.clone()) && body.coupled_to_dock()),
-            _ => false,
-        });
-        let dock_limit = MAX_CLUSTER_BLOBS - usize::from(attached_to_dock);
-        for (i, b) in self
-            .blobs
-            .iter()
-            .enumerate()
-            .rev()
-            .filter(|(_, b)| b.id.detached())
-        {
-            let body = bodies
-                .iter()
-                .find(|body| body.id == b.id)
-                .expect("frame Blob has a Body");
-            let coupled = body
-                .bridges
-                .iter()
-                .zip(dock)
-                .any(|(bridge, j)| j.is_some() && (bridge.joined || bridge.k.value > 0.));
-            if coupled && self.clusters[0].count < dock_limit {
-                let cluster = &mut self.clusters[0];
+        // Reserve each attachment with its anchor before admitting transient bridges.
+        // An anchor can itself be in flight when an expansion starts.
+        for (i, b) in self.blobs.iter().enumerate() {
+            if let BlobId::Anchor(a) = b.id {
+                let mut cluster = Cluster::new(a);
                 cluster.push(i);
-                for (bridge, j) in body.bridges.iter().zip(dock) {
-                    if let Some(j) = j
-                        && (bridge.joined || bridge.k.value > 0.)
-                    {
-                        cluster.couple(i, j, bridge.k.value);
-                    }
-                }
-            } else {
-                let mut own = Cluster::new();
-                own.push(i);
-                self.clusters.push(own);
+                self.clusters.push(cluster);
             }
         }
-
-        // After a change of anchor the old fill retracts simultaneously. It
-        // can use a spare slot on its old surface after assigning the live expansion.
-        for (i, b) in self.blobs.iter().enumerate().rev() {
-            let BlobId::Expanded(a) = &b.id else {
+        for (i, b) in self.blobs.iter().enumerate() {
+            let BlobId::Expanded(a) = b.id else {
                 continue;
             };
-            let anchor = self
-                .blobs
-                .iter()
-                .position(|b| b.id == BlobId::Anchor(a.clone()));
-            let group = anchor
-                .and_then(|j| self.clusters.iter().position(|c| c.blobs().contains(&j)))
-                .or_else(|| matches!(a, Anchor::Primary | Anchor::Minimal).then_some(0));
-            if let Some(group) = group
-                && self.clusters[group].count < MAX_CLUSTER_BLOBS
-            {
-                let c = &mut self.clusters[group];
+            if let Some(c) = self.clusters.iter_mut().find(|c| c.anchor == a) {
+                let j = c.blobs()[0];
                 c.push(i);
-                if let Some(j) = anchor
-                    && !reduced
-                {
+                if !reduced {
                     c.couple(
-                        i,
                         j,
+                        i,
                         k_attach(contour_gap(b.contour, self.blobs[j].contour)),
                     );
                 }
             } else {
-                let mut own = Cluster::new();
-                own.push(i);
-                self.clusters.push(own);
+                let mut cluster = Cluster::new(a);
+                cluster.push(i);
+                self.clusters.push(cluster);
             }
         }
-        self.clusters.retain(|c| c.count != 0);
+        if !reduced {
+            for (i, b) in self.blobs.iter().enumerate().rev() {
+                let Some(body) = bodies
+                    .iter()
+                    .find(|body| body.id == b.id && body.id.detached())
+                else {
+                    continue;
+                };
+                let bridge = body.bridge;
+                let Some(a) = bridge
+                    .target
+                    .filter(|_| bridge.connected || bridge.k.value > 0.)
+                else {
+                    continue;
+                };
+                let Some(j) = self.blobs.iter().position(|b| b.id == BlobId::Anchor(a)) else {
+                    continue;
+                };
+                let group = |i: usize| {
+                    self.clusters
+                        .iter()
+                        .position(|c| c.blobs().contains(&i))
+                        .expect("every Blob has a cluster")
+                };
+                let from = group(i);
+                let mut to = group(j);
+                if from != to {
+                    if self.clusters[from].count + self.clusters[to].count > MAX_CLUSTER_BLOBS {
+                        continue;
+                    }
+                    let moving = self.clusters.swap_remove(from);
+                    if to == self.clusters.len() {
+                        to = from;
+                    }
+                    let target = &mut self.clusters[to];
+                    for &idx in moving.blobs() {
+                        target.push(idx);
+                    }
+                    for e in moving.couplings() {
+                        target.couple(
+                            moving.indices[e.a as usize],
+                            moving.indices[e.b as usize],
+                            e.k,
+                        );
+                    }
+                }
+                self.clusters[to].couple(i, j, bridge.k.value);
+            }
+        }
         for c in &mut self.clusters {
             let bounds = c
                 .blobs()

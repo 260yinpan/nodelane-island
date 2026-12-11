@@ -3,17 +3,21 @@
 mod composition;
 mod parking;
 mod pointer;
+mod segments;
 
 use crate::{
     COLLAPSE_DELAY, HOVER_DELAY, LEAVE_MARGIN, SpringPreset as Preset,
     activity::*,
-    arbiter::{Arbiter, Notice, Owner, PluginPolicy, PreviousRank},
+    arbiter::{Arbiter, Notice, Owner, PluginPolicy},
     content::{Content, ContentPlan, DrawCommand},
     geometry::{Point, Viewport, contour_gap},
-    layout::{self, Layout, NodeId, Paint, TextMeasurer, ViewPath},
+    layout::{self, CompactKind, Layout, NodeId, Paint, TextMeasurer, ViewPath},
     motion::BoxMotion,
-    placement::clamp_placement,
-    scene::{self, Anchor, BlobId, Body, Cluster, DockMotion, Frame, Presence},
+    placement::clamp_outside,
+    scene::{
+        self, Anchor, BlobId, Body, BridgeMotion, Cluster, Frame, GroupId, Presence, Segment,
+        SegmentKind, SegmentMotion,
+    },
     view::{Color, Rect, Size},
 };
 use std::{
@@ -22,6 +26,13 @@ use std::{
     time::Duration,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gesture {
+    Left,
+    AltLeft,
+    Right,
+}
+
 #[derive(Clone, Debug)]
 pub enum Input {
     Command(HostCommand),
@@ -29,7 +40,7 @@ pub enum Input {
     Reload(Arc<str>),
     Unload(Arc<str>),
     /// A previously persisted Placement, including before the first Upsert.
-    Restore(ActivityId, Placement),
+    Restore(DetachedGroup),
     Viewport(Viewport),
     ReducedMotion(bool),
     /// Confirmed Hidden context (also suitable for manual hiding).
@@ -40,7 +51,7 @@ pub enum Input {
     Move(Point),
     /// The pointer left the input window (WM_MOUSELEAVE).
     Leave,
-    Down(Point),
+    Down(Point, Gesture),
     Up(Point),
     CaptureLost,
     OutsideDown,
@@ -59,13 +70,14 @@ pub enum StageEvent {
         node: NodeId,
         path: ViewPath,
     },
-    Placement(ActivityId, Option<Placement>),
+    Placements(Vec<DetachedGroup>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Form {
-    Compact(bool),
+    Compact(CompactKind, u32),
     Minimal,
+    Overflow(usize),
     Expanded(ExpandedTier),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -91,6 +103,7 @@ enum Flight {
     Drag,
 }
 struct Park {
+    members: Vec<ActivityId>,
     reservation: u64,
     requested: Option<(Viewport, Placement)>,
     flight: Flight,
@@ -101,6 +114,7 @@ struct Park {
 
 #[derive(Clone, Debug)]
 pub struct Hit {
+    pub overflow: bool,
     pub blob: BlobId,
     pub owner: Option<Owner>,
     /// Stable callback identity and its path in the most recent snapshot.
@@ -109,6 +123,7 @@ pub struct Hit {
 impl PartialEq for Hit {
     fn eq(&self, other: &Self) -> bool {
         self.blob == other.blob
+            && self.overflow == other.overflow
             && self.owner == other.owner
             && self.button.as_ref().map(|b| &b.0) == other.button.as_ref().map(|b| &b.0)
     }
@@ -117,26 +132,36 @@ struct Press {
     hit: Hit,
     clickable: bool,
     origin: Point,
-    grab: Point,
+    gesture: Gesture,
 }
 struct Drag {
-    id: ActivityId,
+    id: GroupId,
+    members: Vec<ActivityId>,
     grab: Point,
     minimal: bool,
-    primary_width: f32,
+}
+
+#[derive(PartialEq)]
+struct SegmentPlan {
+    owner: Owner,
+    layout: Arc<Layout>,
+    form: Form,
+    rect: Rect,
+    accent: Color,
 }
 
 #[derive(PartialEq)]
 struct Target {
     id: BlobId,
-    owner: Option<Owner>,
-    layout: Arc<Layout>,
+    segments: Vec<SegmentPlan>,
     rect: Rect,
+    radius: f32,
+    /// Screen-space destination inside the anchor, also used for generation.
+    origin: Option<Rect>,
     absorbed: bool,
     anchor: bool,
     z: (u8, u64),
     stroke: Option<Color>,
-    accent: Color,
 }
 
 pub struct Stage<M> {
@@ -146,8 +171,9 @@ pub struct Stage<M> {
     reduced: bool,
     idle_visible: bool,
     cache: HashMap<LayoutKey, Arc<Layout>>,
-    placements: BTreeMap<ActivityId, Placement>,
-    parks: BTreeMap<ActivityId, Park>,
+    counters: HashMap<usize, Arc<Layout>>,
+    placements: BTreeMap<GroupId, DetachedGroup>,
+    parks: BTreeMap<GroupId, Park>,
     order: u64,
     bodies: Vec<Body>,
     content: Content,
@@ -164,7 +190,10 @@ pub struct Stage<M> {
     wheel_delta: i64,
     dirty: bool,
     last_targets: Vec<Target>,
-    last_dual: bool,
+    focus: HashMap<Anchor, ActivityId>,
+    wheel_at: Option<Duration>,
+    density_hover: Option<(BlobId, Owner)>,
+    hover_width: f32,
     now: Duration,
 }
 
@@ -177,6 +206,7 @@ impl<M: TextMeasurer> Stage<M> {
             reduced: reduced_motion,
             idle_visible: true,
             cache: HashMap::new(),
+            counters: HashMap::new(),
             placements: BTreeMap::new(),
             parks: BTreeMap::new(),
             order: 0,
@@ -195,10 +225,13 @@ impl<M: TextMeasurer> Stage<M> {
             wheel_delta: 0,
             dirty: true,
             last_targets: Vec::new(),
-            last_dual: false,
+            focus: HashMap::new(),
+            wheel_at: None,
+            density_hover: None,
+            hover_width: 0.,
             now: Duration::ZERO,
         };
-        s.sync(false);
+        s.sync(None);
         s
     }
     pub fn arbiter(&self) -> &Arbiter {
@@ -238,6 +271,16 @@ impl<M: TextMeasurer> Stage<M> {
     pub fn handle(&mut self, input: Input, now: Duration) {
         self.expire(now);
         let now = self.now;
+        let pointer_changed = matches!(
+            input,
+            Input::Move(_)
+                | Input::Down(..)
+                | Input::Leave
+                | Input::OutsideDown
+                | Input::CaptureLost
+                | Input::Up(_)
+                | Input::Hidden(_)
+        );
         match input {
             Input::Command(command) => {
                 let owner = match &command {
@@ -251,32 +294,32 @@ impl<M: TextMeasurer> Stage<M> {
                     self.content.forget_owner(&owner);
                 }
                 if let HostCommand::Upsert(snapshot) = command {
-                    let previous = self.arbiter.upsert(snapshot);
-                    self.update_parking(&[previous]);
+                    self.arbiter.upsert(snapshot);
+                    self.update_parking();
                 } else {
                     self.arbiter.command(command, now);
-                    self.update_parking(&[]);
+                    self.update_parking();
                 }
-                self.sync(false);
+                self.sync(None);
             }
             Input::Configure(plugin, p) => {
-                let changed = self.arbiter.apply_policy(plugin, p);
-                self.update_parking(&changed);
-                self.sync(false);
+                self.arbiter.apply_policy(plugin, p);
+                self.update_parking();
+                self.sync(None);
             }
             Input::Unload(plugin) => {
                 self.arbiter.unload(&plugin, now);
-                self.update_parking(&[]);
-                self.sync(false);
+                self.update_parking();
+                self.sync(None);
             }
             Input::Reload(plugin) => {
                 self.arbiter.reload(&plugin, now);
-                self.sync(false);
+                self.sync(None);
             }
-            Input::Restore(id, placement) => {
-                self.placements.insert(id, placement);
-                self.update_parking(&[]);
-                self.sync(false);
+            Input::Restore(group) => {
+                self.restore_group(group);
+                self.update_parking();
+                self.sync(None);
             }
             Input::Viewport(viewport) => {
                 if self.viewport.monitor.y != viewport.monitor.y {
@@ -288,15 +331,15 @@ impl<M: TextMeasurer> Stage<M> {
                 }
                 self.viewport = viewport;
                 self.cache.clear();
-                self.update_parking(&[]);
-                self.sync(false);
+                self.update_parking();
+                self.sync(None);
             }
             Input::ReducedMotion(reduced) => {
                 if self.reduced != reduced {
                     self.reduced = reduced;
                     self.last_targets.clear();
                     self.content.reduce(reduced, &self.bodies);
-                    self.sync(false);
+                    self.sync(None);
                 }
             }
             Input::Hidden(hidden) => {
@@ -316,19 +359,18 @@ impl<M: TextMeasurer> Stage<M> {
                     self.last_targets.clear();
                 }
                 self.idle_visible = visible;
-                self.sync(false);
+                self.sync(None);
             }
             Input::Move(p) => self.pointer_move(p),
             Input::Leave => self.leave(),
-            Input::Down(p) => {
+            Input::Down(p, gesture) => {
                 self.pointer_move(p);
                 if let Some(hit) = self.hit_test(p) {
-                    let c = self.body(&hit.blob).map_or(p, |b| b.geom.center());
                     self.pressed = Some(Press {
                         hit,
                         clickable: true,
                         origin: p,
-                        grab: Point::new(p.x - c.x, p.y - c.y),
+                        gesture,
                     });
                     self.feedback();
                 } else {
@@ -346,24 +388,21 @@ impl<M: TextMeasurer> Stage<M> {
             }
             Input::Wheel { point, delta } => {
                 self.pointer_move(point);
-                if self.drag.is_none() && self.hit_test(point).is_some_and(|h| h.blob.dock()) {
+                if self.drag.is_none()
+                    && let Some(hit) = self.hit_test(point)
+                    && let BlobId::Anchor(anchor) = hit.blob
+                {
                     self.wheel_delta += i64::from(delta);
                     if self.wheel_delta.abs() >= 120 {
                         let reverse = self.wheel_delta < 0;
                         self.wheel_delta %= 120;
-                        let before = self.arbiter.decision().primary.clone();
-                        self.arbiter.rotate(reverse, now);
-                        if before != self.arbiter.decision().primary {
-                            if !self.reduced
-                                && let Some(b) = self.body_mut(&BlobId::Anchor(Anchor::Primary))
-                            {
-                                b.nudge.target = if reverse { -6. } else { 6. };
-                            }
-                            self.sync(true);
-                        }
+                        self.rotate(anchor, reverse);
                     }
                 }
             }
+        }
+        if pointer_changed {
+            self.update_density();
         }
         self.collect_notices();
     }
@@ -387,13 +426,13 @@ impl<M: TextMeasurer> Stage<M> {
             self.pressed = None;
         }
         self.arbiter.set_hidden(hidden, self.now);
-        self.sync(false);
+        self.sync(None);
     }
     fn close(&mut self) {
         self.pressed = None;
         self.collapse_at = None;
         self.arbiter.close(self.now);
-        self.sync(false);
+        self.sync(None);
     }
     fn animation_start(&self) -> Option<Duration> {
         if self.concealed() {
@@ -435,8 +474,8 @@ impl<M: TextMeasurer> Stage<M> {
         let now = self.now;
         if self.arbiter.next_deadline().is_some_and(|at| at <= now) {
             self.arbiter.expire(now);
-            self.update_parking(&[]);
-            self.sync(false);
+            self.update_parking();
+            self.sync(None);
         }
         if let Some((at, full)) = self.fullscreen_at
             && at <= now
@@ -454,6 +493,7 @@ impl<M: TextMeasurer> Stage<M> {
             self.hover_at = None;
             self.track_pointer();
             self.feedback();
+            self.update_density();
         }
     }
 
@@ -540,9 +580,9 @@ impl<M: TextMeasurer> Stage<M> {
         self.content
             .advance(dt, self.now, self.reduced, &self.bodies);
         scene::bridges(&mut self.bodies, self.reduced, dt);
+        self.finish_flights();
         self.bodies
             .retain(|b| b.presence != Presence::Retiring || !b.settled() || b.opacity.value != 0.);
-        self.finish_flights();
         if self.concealed() && self.bodies.iter().all(|b| b.hidden.is_settled()) {
             self.discard_expansion();
         }
@@ -550,8 +590,8 @@ impl<M: TextMeasurer> Stage<M> {
         for b in &mut self.bodies {
             b.dirty = false;
         }
-        self.track_pointer();
         self.dirty = false;
+        self.track_pointer();
         true
     }
 }
