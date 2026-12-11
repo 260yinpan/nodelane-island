@@ -7,10 +7,11 @@ members = [
     "libs/island-utf8",
     "libs/island-http",
     "libs/island-process",
+    "libs/island-media",
     "libs/island-power",
+    "libs/island-devices",
     "crates/island-script/fixtures/native-dep",
     "crates/island-script/fixtures/native-module",
-    "libs/island-devices",
 ]
 resolver = "3"
 

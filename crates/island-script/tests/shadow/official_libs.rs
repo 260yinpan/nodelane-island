@@ -38,6 +38,12 @@ pub fn artifacts() -> impl Iterator<Item = (&'static str, PathBuf)> {
                 "island-http",
                 "-p",
                 "island-process",
+                "-p",
+                "island-media",
+                "-p",
+                "island-power",
+                "-p",
+                "island-devices",
             ])
             .output()
             .unwrap();
@@ -48,7 +54,7 @@ pub fn artifacts() -> impl Iterator<Item = (&'static str, PathBuf)> {
         );
         target.join(TRIPLE).join(name)
     });
-    ["utf8", "http", "process"]
+    ["utf8", "http", "process", "media", "power", "devices"]
         .into_iter()
         .map(|name| (name, dir.join(format!("island_{name}.dll"))))
 }

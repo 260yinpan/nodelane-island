@@ -38,6 +38,9 @@ fn default_host_delivers_presentations_and_closes_the_plugin_on_its_thread() -> 
 assert(require("island.utf8").len("岛") == 1)
 assert(type(require("island.http").get) == "function")
 assert(type(require("island.process").run) == "function")
+assert(type(require("island.media").current) == "function")
+assert(type(require("island.power").status) == "function")
+assert(type(require("island.devices").list) == "function")
 local ffi = require "ffi"
 ffi.cdef [[
     void *FindWindowExA(void*, void*, const char*, const char*);

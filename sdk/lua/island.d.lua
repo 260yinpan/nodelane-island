@@ -264,7 +264,7 @@ function http.post(url, body, opts) end
 ---@field can_seek boolean
 
 ---@class IslandMedia
----@field current fun(): IslandMediaState?, string?
+---@field current fun(): IslandMediaState?, string? # Nil without an error when no session is active.
 ---@field watch fun(event?: string): IslandSubscription?, string? # Posts event (default "island.media") when state changes.
 ---@field play fun(): boolean, string?
 ---@field pause fun(): boolean, string?
