@@ -107,5 +107,17 @@ fn main() -> Result<(), Box<dyn Error>> {
             fs::copy(&source, dest)?;
         }
     }
+    let sdk_lib = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/lib");
+    fs::create_dir_all(&sdk_lib)?;
+    let dest = sdk_lib.join("lua51.lib");
+    println!("cargo::rerun-if-changed={}", dest.display());
+    if !has_contents(&dest, &fs::read(&lib)?)? {
+        // Debug and release can publish to the same SDK while a Native Module links.
+        let staged = sdk_lib.join(format!("lua51-{}.lib", std::process::id()));
+        if let Err(err) = fs::copy(lib, &staged).and_then(|_| fs::rename(&staged, dest)) {
+            let _ = fs::remove_file(staged);
+            return Err(err.into());
+        }
+    }
     Ok(())
 }

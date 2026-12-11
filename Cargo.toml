@@ -1,5 +1,13 @@
 [workspace]
-members = ["crates/island-core", "crates/island-win", "crates/island-script", "crates/island"]
+members = [
+    "crates/island-core",
+    "crates/island-win",
+    "crates/island-script",
+    "crates/island",
+    "libs/island-utf8",
+    "libs/island-http",
+    "libs/island-process",
+]
 resolver = "3"
 
 [workspace.package]
