@@ -46,7 +46,7 @@ fn menu(paused: bool, autostart: bool) -> Vec<NotificationMenuItem> {
             } else {
                 "暂停显示"
             },
-            paused,
+            false,
         ),
         item(AUTOSTART, "开机自动启动", autostart),
         Separator,
@@ -195,7 +195,7 @@ mod tests {
                         } else {
                             "暂停显示"
                         },
-                        paused,
+                        false,
                         false
                     )),
                     Some((AUTOSTART, "开机自动启动", autostart, false)),

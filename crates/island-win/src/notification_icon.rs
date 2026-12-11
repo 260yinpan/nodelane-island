@@ -242,6 +242,7 @@ impl Requests {
         match msg {
             WM_CLOSE => Some(Request::Close),
             WM_ENDSESSION if w.0 != 0 => Some(Request::Close),
+            WM_DPICHANGED => Some(Request::Restore),
             ACTIVATE => Some(Request::Activate),
             WM_CONTEXTMENU => Some(Request::Menu(point(l.0 as usize))),
             CALLBACK if (l.0 >> 16) as u16 == ICON_ID => match u32::from(l.0 as u16) {

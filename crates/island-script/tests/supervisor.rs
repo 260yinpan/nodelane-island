@@ -644,6 +644,14 @@ fn check_recovery(case: &str) {
         rt.routes.generation("fault").is_none(),
         "Safe Mode lasts for this session"
     );
+    let healthy = rt.routes.generation("healthy").unwrap().handle;
+    rt.host.as_ref().unwrap().reload_all();
+    rt.until(|i| upsert(i, "healthy", 31));
+    assert_ne!(rt.routes.generation("healthy").unwrap().handle, healthy);
+    assert!(
+        rt.routes.generation("fault").is_none(),
+        "reloading healthy siblings must preserve Safe Mode"
+    );
     drop(rt);
     let recovered = Runtime::open(&root);
     recovered.until(|i| upsert(i, "fault", 49));

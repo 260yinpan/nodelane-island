@@ -8,6 +8,7 @@ use windows::{
         Graphics::Gdi::*,
         System::{StationsAndDesktops::*, Threading::GetCurrentThreadId},
         UI::{
+            HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::{VK_DOWN, VK_RETURN},
             Shell::*,
         },
@@ -315,6 +316,10 @@ fn wait_for_popup(hwnd: HWND) -> Result<(), Error> {
         WPARAM(0x0040_0040),
         notification(WM_CONTEXTMENU),
     )?;
+    wait_for_menu_tracking(hwnd, true)
+}
+
+fn wait_for_menu_tracking(hwnd: HWND, expected: bool) -> Result<(), Error> {
     // SAFETY: Query the fixture thread by its still-live private HWND.
     let id = unsafe { GetWindowThreadProcessId(hwnd, None) };
     let end = Instant::now() + TIMEOUT;
@@ -325,14 +330,30 @@ fn wait_for_popup(hwnd: HWND) -> Result<(), Error> {
     loop {
         // SAFETY: USER32 writes the state of this process's fixture thread.
         unsafe { GetGUIThreadInfo(id, &mut info)? };
-        if info.hwndMenuOwner == hwnd && info.flags.contains(GUI_INMENUMODE) {
+        let tracking = info.hwndMenuOwner == hwnd && info.flags.contains(GUI_INMENUMODE);
+        if tracking == expected {
             return Ok(());
         }
         assert!(
             Instant::now() < end,
-            "native popup did not enter menu tracking"
+            "native menu tracking did not become {expected}"
         );
         thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn notify_current_dpi(hwnd: HWND) {
+    let suggested = RECT::default();
+    // SAFETY: Send only to the fixture window, synchronously, with a live suggested
+    // RECT and its current DPI on both axes. The desktop's actual scale is untouched.
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd) as usize;
+        SendMessageW(
+            hwnd,
+            WM_DPICHANGED,
+            Some(WPARAM(dpi | (dpi << 16))),
+            Some(LPARAM((&raw const suggested) as isize)),
+        );
     }
 }
 
@@ -476,8 +497,44 @@ fn stop_from_own_callback_releases_the_window_after_returning() -> Result<(), Er
 }
 
 #[test]
+fn dpi_change_restores_the_private_icon_during_menu_tracking() -> Result<(), Error> {
+    assert!(matches!(
+        Requests::default().decode(WM_DPICHANGED, WPARAM(0), LPARAM(0)),
+        Some(Request::Restore)
+    ));
+    on_private_desktop(|desktop| {
+        let (events, received) = mpsc::channel();
+        let icon = private_icon(
+            desktop,
+            || vec![command(7)],
+            move |event| {
+                events.send(event).unwrap();
+            },
+        )?;
+        let hwnd = HWND(icon.activation.target().unwrap() as _);
+        for _ in 0..2 {
+            wait_for_popup(hwnd)?;
+            notify_current_dpi(hwnd);
+            wait_for_menu_tracking(hwnd, false)?;
+            // The outer pump restores the HICON before it delivers this activation.
+            icon.activation.activate()?;
+            assert_eq!(
+                received.recv_timeout(TIMEOUT).unwrap(),
+                NotificationEvent::Activate
+            );
+        }
+        icon.stop()?;
+        assert!(matches!(
+            received.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        Ok(())
+    })
+}
+
+#[test]
 #[ignore = "requires Explorer on the test desktop"]
-fn taskbar_created_restores_only_the_fixture_icon() -> Result<(), Error> {
+fn taskbar_created_and_dpi_changed_reinstall_only_the_fixture_icon() -> Result<(), Error> {
     let (events, received) = mpsc::channel();
     let icon = NotificationIcon::spawn("Registration fixture", Vec::new, move |event| {
         events.send(event).unwrap();
@@ -489,21 +546,27 @@ fn taskbar_created_restores_only_the_fixture_icon() -> Result<(), Error> {
         uID: u32::from(ICON_ID),
         ..Default::default()
     };
-    // SAFETY: Delete just the fixture's registration, then notify only its owner
-    // (no Explorer restart or system-wide broadcast).
-    unsafe {
-        assert!(Shell_NotifyIconW(NIM_DELETE, &data).as_bool());
-        assert!(!Shell_NotifyIconW(NIM_MODIFY, &data).as_bool());
-        let created = RegisterWindowMessageW(w!("TaskbarCreated"));
-        post(hwnd, created, WPARAM(0), LPARAM(0))?;
+    // SAFETY: Register a static broadcast name; all stimuli below address only this HWND.
+    let created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    for message in [created, WM_DPICHANGED] {
+        // SAFETY: Remove only this fixture's registration and verify its absence.
+        unsafe {
+            assert!(Shell_NotifyIconW(NIM_DELETE, &data).as_bool());
+            assert!(!Shell_NotifyIconW(NIM_MODIFY, &data).as_bool());
+        }
+        if message == WM_DPICHANGED {
+            notify_current_dpi(hwnd);
+        } else {
+            post(hwnd, message, WPARAM(0), LPARAM(0))?;
+        }
+        post(hwnd, CALLBACK, WPARAM(0), notification(NIN_KEYSELECT))?;
+        assert_eq!(
+            received.recv_timeout(TIMEOUT).unwrap(),
+            NotificationEvent::Activate
+        );
+        // SAFETY: An empty NIM_MODIFY probes the reinstalled fixture registration.
+        assert!(unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool());
     }
-    post(hwnd, CALLBACK, WPARAM(0), notification(NIN_KEYSELECT))?;
-    assert_eq!(
-        received.recv_timeout(TIMEOUT).unwrap(),
-        NotificationEvent::Activate
-    );
-    // SAFETY: An empty NIM_MODIFY only probes the (HWND, uID) test registration.
-    assert!(unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool());
     icon.stop()?;
     // SAFETY: The same identity should have been removed on stop.
     assert!(!unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool());

@@ -35,31 +35,57 @@ pub(crate) fn self_test(root: &Path) -> Result<()> {
 
 fn run_host(stats: bool, primary: Option<&mut Primary>) -> Result<()> {
     let routes = PluginRouter::default();
-    let plugins = routes.clone();
-    let (connect, input) = mpsc::sync_channel::<(InputSender, mpsc::Receiver<()>)>(1);
-    thread::scope(|scope| {
+    run_services(primary, routes.clone(), |connect| {
+        run_stage(stats, routes, connect)
+    })
+}
+
+type StageConnection = mpsc::SyncSender<(InputSender, mpsc::Receiver<()>)>;
+
+fn run_services(
+    primary: Option<&mut Primary>,
+    plugins: PluginRouter,
+    stage: impl FnOnce(StageConnection) -> Result<(), island_win::Error>,
+) -> Result<()> {
+    let (connect, input): (StageConnection, _) = mpsc::sync_channel(1);
+    // The writer outlives both the UI and its startup thread, including failed connections.
+    let mut log = None;
+    let result = thread::scope(|scope| {
+        let writer = &mut log;
         let startup = thread::Builder::new()
             .name("Island startup".into())
             .spawn_scoped(scope, move || -> Result<_> {
+                let logging = std::env::var_os("LOCALAPPDATA")
+                    .context("LOCALAPPDATA missing")
+                    .and_then(|local| Log::start(&PathBuf::from(local).join("Island/logs")))
+                    .map(|log| *writer = Some(log));
                 let (out, loaded) = input.recv()?;
-                Services::start(primary, plugins, &out, loaded).inspect_err(|_| {
+                logging.inspect_err(|_| {
                     let _ = out.quit();
-                })
+                })?;
+                Ok(Services::start(primary, plugins, &out, loaded))
             })?;
-        let ui = run_stage(stats, routes, connect);
+        let ui = stage(connect);
         let services = startup
             .join()
             .map_err(|_| anyhow::anyhow!("plugin startup panicked"))?;
         let shutdown = services.and_then(Services::shutdown);
         ui?;
         shutdown
-    })
+    });
+    let Some(log) = log else { return result };
+    if let Err(error) = &result {
+        tracing::error!(%error, "Island host stopped");
+    }
+    let flushed = log.finish();
+    result?;
+    Ok(flushed?)
 }
 
 fn run_stage(
     stats: bool,
     routes: PluginRouter,
-    connect: mpsc::SyncSender<(InputSender, mpsc::Receiver<()>)>,
+    connect: StageConnection,
 ) -> Result<(), island_win::Error> {
     let presentation_routes = routes.clone();
     island_win::run(
@@ -88,7 +114,6 @@ fn run_stage(
 struct Services<'a> {
     tray: Result<Option<(Listener<'a>, NotificationIcon)>>,
     runtime: Result<Arc<Supervisor>>,
-    log: Log,
 }
 
 impl<'a> Services<'a> {
@@ -97,9 +122,7 @@ impl<'a> Services<'a> {
         plugins: PluginRouter,
         out: &InputSender,
         loaded: mpsc::Receiver<()>,
-    ) -> Result<Self> {
-        let local = std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA missing")?;
-        let log = Log::start(&PathBuf::from(local).join("Island/logs"))?;
+    ) -> Self {
         let runtime = (|| -> Result<_> {
             let exe = std::env::current_exe()?;
             prepare_development_libs(exe.parent().context("missing executable directory")?)?;
@@ -140,7 +163,7 @@ impl<'a> Services<'a> {
                 tracing::error!(%error, "starting resident controls");
                 let _ = out.quit();
             });
-        Ok(Self { tray, runtime, log })
+        Self { tray, runtime }
     }
 
     fn shutdown(self) -> Result<()> {
@@ -157,10 +180,8 @@ impl<'a> Services<'a> {
                 Arc::into_inner(runtime).context("tray reload callback is still running")?;
             Ok(supervisor.shutdown()?)
         });
-        let log = self.log.finish();
         tray?;
-        runtime?;
-        Ok(log?)
+        runtime
     }
 }
 
@@ -230,6 +251,44 @@ fn prepare_development_libs(profile: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_early_stage_failure_is_logged_and_the_writer_is_closed() -> Result<()> {
+        use std::{env, os::windows::fs::OpenOptionsExt, process::Command};
+        const FIXTURE: &str = "ISLAND_TEST_STARTUP_LOG";
+        const FAILURE: &str = "test UI failed before connecting";
+        if let Some(dir) = env::var_os(FIXTURE) {
+            assert_eq!(env::var_os("LOCALAPPDATA").as_ref(), Some(&dir));
+            let error = run_services(None, PluginRouter::default(), |_| {
+                Err(island_win::Error::Check(FAILURE))
+            })
+            .unwrap_err();
+            assert_eq!(error.to_string(), FAILURE);
+            fs::File::options()
+                .read(true)
+                .share_mode(0)
+                .open(Path::new(&dir).join("Island/logs/island.log"))?;
+            return Ok(());
+        }
+
+        // A fresh process isolates the global tracing subscriber and LOCALAPPDATA.
+        let dir = env::temp_dir().join(format!("Island startup log {}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let child = Command::new(env::current_exe()?)
+            .args([
+                "--exact",
+                "plugins::tests::an_early_stage_failure_is_logged_and_the_writer_is_closed",
+            ])
+            .env(FIXTURE, &dir)
+            .env("LOCALAPPDATA", &dir)
+            .output();
+        let log = fs::read_to_string(dir.join("Island/logs/island.log"));
+        fs::remove_dir_all(dir)?;
+        let child = child?;
+        assert!(child.status.success(), "{child:?}");
+        assert!(log?.contains(FAILURE));
+        Ok(())
+    }
 
     #[test]
     fn cargo_libraries_follow_the_executable_profile_and_keep_unmanaged_files() -> io::Result<()> {

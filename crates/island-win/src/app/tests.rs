@@ -102,6 +102,62 @@ fn quit_wakes_the_idle_ui_loop_and_disconnects_its_producers() -> Result<(), Err
 }
 
 #[test]
+fn quit_returns_while_all_64_ui_input_slots_are_occupied() -> Result<(), Error> {
+    use std::{
+        sync::{Arc, mpsc},
+        thread,
+    };
+
+    const SLOTS: usize = 64;
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    let (ready, started) = mpsc::channel();
+    let (resume, gate) = mpsc::channel();
+    let (done, finished) = mpsc::channel();
+    let ui = thread::spawn(move || {
+        let result = run(Options::default(), |out| {
+            // The pump cannot consume input until connect returns. If the test
+            // times out, dropping resume closes the receiver and frees blocked sends.
+            if ready.send(out).is_err() || gate.recv().is_err() {
+                return Err(Error::Check("test controller exited"));
+            }
+            Ok(|_| {})
+        });
+        let _ = done.send(result);
+    });
+
+    let out = started.recv_timeout(TIMEOUT).expect("UI did not start");
+    let (filled, full) = mpsc::channel();
+    let (returned, quit) = mpsc::channel();
+    let producer = out.clone();
+    let publisher = thread::spawn(move || -> Result<(), Error> {
+        let marker = Arc::<str>::from("full UI queue");
+        for _ in 0..SLOTS {
+            producer.send(Input::Reload(marker.clone()))?;
+        }
+        if filled.send(marker).is_ok() {
+            let _ = returned.send(producer.quit());
+        }
+        Ok(())
+    });
+    let marker = full
+        .recv_timeout(TIMEOUT)
+        .expect("64 inputs did not fit before consumption");
+    assert_eq!(Arc::strong_count(&marker), 1 + SLOTS);
+    quit.recv_timeout(TIMEOUT)
+        .expect("quit blocked on the full UI queue")?;
+    resume.send(()).unwrap();
+    finished
+        .recv_timeout(TIMEOUT)
+        .expect("full UI loop did not exit")?;
+    ui.join().unwrap();
+    publisher.join().unwrap()?;
+    assert_eq!(Arc::strong_count(&marker), 1);
+    assert!(out.send(Input::Hidden(false)).is_err());
+    Ok(())
+}
+
+#[test]
 fn display_intervals_track_both_sides_of_a_balanced_burst() {
     let mut counts = None;
     record_display(&mut counts, (7, 90), (7, 90));
