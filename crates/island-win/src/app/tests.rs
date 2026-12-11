@@ -1,4 +1,5 @@
 mod collapse;
+mod monitor;
 mod win_events;
 
 use super::*;
@@ -25,7 +26,7 @@ use windows::{
 
 thread_local! {
     static CURSOR: Cell<Option<Option<POINT>>> = const { Cell::new(None) };
-    static WAITS: Cell<Waits> = const { Cell::new(Waits { infinite: 0, finite: 0, timeouts: 0 }) };
+    static WAITS: Cell<Waits> = const { Cell::new(Waits { infinite: 0, queue_wakes: 0, mailbox_wakes: 0, finite: 0, timeouts: 0 }) };
 }
 
 pub(super) fn cursor_override() -> Option<Option<POINT>> {
@@ -35,14 +36,19 @@ pub(super) fn cursor_override() -> Option<Option<POINT>> {
 #[derive(Clone, Copy, Debug)]
 struct Waits {
     infinite: u64,
+    queue_wakes: u64,
+    mailbox_wakes: u64,
     finite: u64,
     timeouts: u64,
 }
 
 pub(super) fn record_wait(timeout: Option<Duration>, status: WAIT_EVENT) {
     let mut waits = WAITS.get();
+    waits.mailbox_wakes += u64::from(status == WAIT_OBJECT_0);
     if timeout.is_none() {
         waits.infinite += 1;
+        // The production wait has one mailbox handle, followed by the USER32 queue.
+        waits.queue_wakes += u64::from(status == WAIT_EVENT(WAIT_OBJECT_0.0 + 1));
     } else {
         waits.finite += 1;
     }
@@ -848,7 +854,9 @@ fn dpi_monitor_change_moves_full_monitor_render_and_work_area_input() -> Result<
         )
         .ok()?;
     }
+    let _raw_mouse = monitor::raw_mouse();
     let mut app = App::new(true)?;
+    let (sender, receiver) = mailbox::channel()?;
     assert!(monitors.len() >= 2);
     let mut now = Duration::ZERO;
     settle(&mut app.stage, &mut now);
@@ -857,14 +865,13 @@ fn dpi_monitor_change_moves_full_monitor_render_and_work_area_input() -> Result<
     assert!(presents > 0);
     for monitor in monitors {
         let display = Display::on(monitor)?;
-        app.environment(
-            &MSG {
-                wParam: WPARAM(WM_DPICHANGED as usize),
-                lParam: LPARAM(monitor.0 as isize),
-                ..Default::default()
-            },
-            now,
-        )?;
+        CURSOR.set(Some(Some(POINT {
+            x: display.rect.left,
+            y: display.rect.top,
+        })));
+        sender.send(Input::MonitorPolicy(MonitorPolicy::Primary))?;
+        sender.send(Input::MonitorPolicy(MonitorPolicy::Cursor))?;
+        app.messages(&receiver, Instant::now(), &mut |_| {})?;
         let mut render = RECT::default();
         let mut input = RECT::default();
         // SAFETY: Both windows belong to the current test thread.
@@ -877,11 +884,12 @@ fn dpi_monitor_change_moves_full_monitor_render_and_work_area_input() -> Result<
         assert!(app.display == display);
         assert_eq!(app.renderer.as_ref().unwrap().presents, presents);
     }
+    CURSOR.set(None);
     Ok(())
 }
 
 #[test]
-fn motion_in_the_leave_margin_postpones_the_next_cursor_check() -> Result<(), Error> {
+fn motion_in_the_reading_margin_keeps_primary_idle_without_a_deadline() -> Result<(), Error> {
     let _desktop = init_desktop()?;
     let mut app = App::new(false)?;
     let mut now = Duration::ZERO;
@@ -903,11 +911,11 @@ fn motion_in_the_leave_margin_postpones_the_next_cursor_check() -> Result<(), Er
     let margin = app
         .display
         .screen(Point::new(rect.midpoint().x, rect.bottom() + 6.));
-    assert!(app.input_deadline().unwrap() < now);
+    CURSOR.set(Some(Some(margin)));
+    assert!(app.input_deadline().is_none());
     app.pointer_motion(margin, now)?;
-    let first_check = now + CURSOR_RECHECK;
-    assert_eq!(app.input_deadline(), Some(first_check));
-    now += CURSOR_RECHECK / 2;
+    assert!(app.input_deadline().is_none());
+    now += Duration::from_secs(1);
     app.pointer_motion(
         POINT {
             x: margin.x + 1,
@@ -915,9 +923,9 @@ fn motion_in_the_leave_margin_postpones_the_next_cursor_check() -> Result<(), Er
         },
         now,
     )?;
-    app.check_cursor_deadline(first_check)?;
-    assert_eq!(app.input_deadline(), Some(now + CURSOR_RECHECK));
-    assert!(app.stage.collapse_deadline().is_none());
+    assert!(app.input_deadline().is_none());
+    assert!(app.hook.as_ref().unwrap().reading_cursor());
+    CURSOR.set(None);
     Ok(())
 }
 
@@ -1176,42 +1184,51 @@ fn repeated_device_loss_waits_for_a_future_deadline_and_resets_on_success() {
 }
 
 #[test]
-fn dpi_message_without_suggestion_and_disappearing_monitor_preserve_valid_geometry()
+fn dpi_notifications_refresh_the_target_scale_despite_stale_handles_and_oversized_suggestions()
 -> Result<(), Error> {
-    let _com = init_desktop()?;
+    let _desktop = init_desktop()?;
     let mut app = App::new(true)?;
-    let mut notification = MSG::default();
-    // SAFETY: We deliberately send WM_DPICHANGED without a suggested rectangle,
-    // then collect the resulting monitor notification on the window's own thread.
-    unsafe {
-        SendMessageW(
-            app.render_window.0,
-            WM_DPICHANGED,
-            Some(WPARAM(96 | (96 << 16))),
-            Some(LPARAM(0)),
-        );
-        loop {
-            assert!(
-                PeekMessageW(
-                    &mut notification,
-                    Some(app.render_window.0),
-                    ENVIRONMENT,
-                    ENVIRONMENT,
-                    PM_REMOVE
-                )
-                .as_bool()
+    let target = app.target;
+    let actual = Display::on(target)?;
+    let oversized = RECT {
+        left: -40000,
+        top: -30000,
+        right: 40000,
+        bottom: 30000,
+    };
+    for suggestion in [LPARAM(0), LPARAM((&raw const oversized) as isize)] {
+        app.display.scale = actual.scale + 1.;
+        let mut msg = MSG::default();
+        // SAFETY: Send on the owning thread; the optional suggested RECT lives through the call.
+        unsafe {
+            SendMessageW(
+                app.render_window.0,
+                WM_DPICHANGED,
+                Some(WPARAM(96 | (96 << 16))),
+                Some(suggestion),
             );
-            if notification.wParam.0 == WM_DPICHANGED as usize {
-                break;
+            loop {
+                assert!(
+                    PeekMessageW(
+                        &mut msg,
+                        Some(app.render_window.0),
+                        ENVIRONMENT,
+                        ENVIRONMENT,
+                        PM_REMOVE
+                    )
+                    .as_bool()
+                );
+                if msg.wParam.0 == WM_DPICHANGED as usize {
+                    break;
+                }
             }
         }
+        assert_eq!(msg.lParam, LPARAM(0));
+        app.environment(&msg, Duration::ZERO)?;
+        assert_eq!(app.target, target);
+        assert!(app.display == actual);
     }
-    let original = app.display;
-    app.environment(&notification, Duration::ZERO)?;
-    assert!(app.display == original);
-    let mut former = original;
-    former.work.left += 31;
-    app.display = former;
+    app.display.scale = actual.scale + 1.;
     app.environment(
         &MSG {
             wParam: WPARAM(WM_DPICHANGED as usize),
@@ -1220,9 +1237,10 @@ fn dpi_message_without_suggestion_and_disappearing_monitor_preserve_valid_geomet
         },
         Duration::ZERO,
     )?;
+    assert_eq!(app.target, target);
     assert!(
-        app.display == former,
-        "failed monitor lookup discarded the last working Display"
+        app.display == actual,
+        "old notification hid a real target DPI change"
     );
     Ok(())
 }

@@ -11,6 +11,7 @@ const EVENT_SOURCE: &str = "ISLAND_TEST_EXTERNAL_WINEVENT_SOURCE";
 const READY: u32 = WM_APP + 40;
 const SENT: u32 = WM_APP + 41;
 const EMIT: u32 = WM_APP + 50;
+const THREAD_MESSAGES: HWND = HWND(-1isize as *mut _);
 const EVENTS: [u32; 5] = [
     EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_CAPTURESTART,
@@ -43,7 +44,7 @@ fn receive(hwnd: HWND, first: u32, last: u32) -> MSG {
             MsgWaitForMultipleObjectsEx(
                 None,
                 left.as_millis() as u32 + 1,
-                QS_POSTMESSAGE,
+                QS_POSTMESSAGE | QS_SENDMESSAGE,
                 Default::default(),
             )
         };
@@ -194,6 +195,31 @@ fn place(hwnd: HWND, center: Option<POINT>) -> Result<(), Error> {
     Ok(())
 }
 
+#[test]
+fn monitor_observation_accepts_a_visible_external_root_and_rejects_hidden_and_own_windows()
+-> Result<(), Error> {
+    let _desktop = init_desktop()?;
+    let window = Window::new(
+        w!("Island monitor test"),
+        WINDOW_EX_STYLE(0),
+        RECT::default(),
+    )?;
+    let source = Source::start(window.0)?;
+    assert!(crate::monitor::external_window(source.window).is_none());
+    // Keep the fixture offscreen and leave the user's foreground window active.
+    let offscreen = POINT {
+        x: -30000,
+        y: -30000,
+    };
+    place(source.window, Some(offscreen))?;
+    assert!(crate::monitor::external_window(source.window).is_some());
+    place(window.0, Some(offscreen))?;
+    assert!(crate::monitor::external_window(window.0).is_none());
+    place(source.window, None)?;
+    assert!(crate::monitor::external_window(source.window).is_none());
+    Ok(())
+}
+
 fn cursor() -> Result<POINT, Error> {
     let mut p = POINT::default();
     // SAFETY: The explicit serial test runs on the readable input desktop.
@@ -223,7 +249,7 @@ fn align(app: &mut App, source: &Source, point: Point) -> Result<POINT, Error> {
 
 fn interaction(app: &App, expected: u32, at: POINT) -> MSG {
     loop {
-        let msg = receive(app.input_window.0, hook::DOWN, hook::WINDOW_INTERACTION);
+        let msg = receive(THREAD_MESSAGES, hook::DOWN, hook::WINDOW_INTERACTION);
         if matches!(
             msg.message,
             hook::DOWN | hook::POINTER_INTERACTION | hook::WINDOW_INTERACTION
@@ -236,6 +262,133 @@ fn interaction(app: &App, expected: u32, at: POINT) -> MSG {
             return msg;
         }
     }
+}
+
+fn installed(app: &mut App, now: Duration) -> Result<(), Error> {
+    app.sync_hook(now)?;
+    let hook = app.hook.as_ref().unwrap();
+    while receive(THREAD_MESSAGES, hook::INSTALLED, hook::INSTALLED)
+        .wParam
+        .0
+        != hook.activation()
+    {}
+    assert!(hook.take_cursor_update()?);
+    Ok(())
+}
+
+#[test]
+fn pending_hit_test_allows_reading_changes_collapse_reopen_and_quit() -> Result<(), Error> {
+    use std::sync::mpsc;
+    let _mouse = super::monitor::raw_mouse();
+    let _desktop = init_desktop()?;
+    let mut app = App::new(false)?;
+    let source = Source::start(app.input_window.0)?;
+    let source_id = source.window.0 as usize;
+    let target = app.input_window.0.0 as usize;
+    let (entered, blocked) = mpsc::channel();
+    let (answered, reply) = mpsc::channel();
+    hook::tests::BEFORE_INSTALL.set(Some(Box::new(move || {
+        hook::tests::WINDOW_QUERY.set(Some((
+            source_id,
+            Box::new(move || {
+                entered.send(hook::tests::current_worker()).unwrap();
+                // SAFETY: Only scalar coordinates are sent to the UI. The finite timeout
+                // breaks the original wait cycle if a regression makes the UI join us.
+                let result = unsafe {
+                    SendMessageTimeoutW(
+                        HWND(target as *mut _),
+                        WM_NCHITTEST,
+                        WPARAM(0),
+                        LPARAM(0),
+                        SMTO_BLOCK,
+                        5000,
+                        None,
+                    )
+                };
+                let _ = answered.send(result.0 != 0);
+            }),
+        )));
+    })));
+    let mut now = Duration::ZERO;
+    app.stage.handle(activity("reading", 1), now);
+    settle(&mut app.stage, &mut now);
+    let anchor = app.stage.frame().blobs[0].contour.center;
+    app.stage.handle(Input::Down(anchor, Gesture::Left), now);
+    app.stage.handle(Input::Up(anchor), now);
+    CURSOR.set(Some(None));
+    installed(&mut app, now)?;
+    let retired = app.hook.as_ref().unwrap().activation();
+    assert!(app.hook.as_ref().unwrap().reading_cursor());
+
+    // Do not pump to acknowledge the child. Its real out-of-process capture event
+    // enters the worker callback and issues the synchronous query to this UI.
+    post(
+        source.window,
+        EMIT + EVENT_SYSTEM_CAPTURESTART,
+        OBJID_WINDOW.0 as u32 as usize,
+        source_id as isize,
+    )?;
+    let timeout = Duration::from_secs(5);
+    let old_worker = blocked.recv_timeout(timeout).unwrap();
+    // SAFETY: Observe a pending sent message without dispatching it or borrowing a handle.
+    assert_eq!(
+        unsafe { MsgWaitForMultipleObjectsEx(None, 5000, QS_SENDMESSAGE, MWMO_INPUTAVAILABLE) },
+        WAIT_OBJECT_0
+    );
+    app.tracking_leave = true;
+    app.sync_hook(now)?;
+    assert!(!app.hook.as_ref().unwrap().reading_cursor());
+    app.tracker
+        .set_policy(MonitorPolicy::Cursor, app.render_window.0)?;
+    app.tracking_leave = false;
+    app.sync_hook(now)?;
+    assert!(app.hook.as_ref().unwrap().reading_cursor());
+
+    app.stage.handle(Input::OutsideDown, now);
+    app.sync_hook(now)?;
+    assert!(app.hook.is_none());
+    let (started, starting) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    hook::tests::BEFORE_INSTALL.set(Some(Box::new(move || {
+        started.send(hook::tests::current_worker()).unwrap();
+        let _ = gate.recv_timeout(timeout);
+    })));
+    let alert = push_alert(&mut app, "reopened", DEFAULT_ALERT_CHANNEL, now);
+    app.sync_hook(now)?;
+    let new_worker = starting.recv_timeout(timeout).unwrap();
+    let stale = MSG {
+        message: hook::DOWN,
+        wParam: WPARAM(retired),
+        ..Default::default()
+    };
+    assert!(app.hook.as_ref().unwrap().take_down(&stale).is_none());
+    app.pointer_message(&stale, now)?;
+    assert_eq!(
+        app.stage.arbiter().decision().expanded,
+        Some(Owner::Alert(alert))
+    );
+    assert_eq!(
+        reply.try_recv(),
+        Err(mpsc::TryRecvError::Empty),
+        "UI waited for its own hit test"
+    );
+    // SAFETY: PeekMessage dispatches the UI's pending sent WM_NCHITTEST.
+    unsafe {
+        let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE);
+    }
+    assert!(reply.recv_timeout(timeout).unwrap(), "hit test timed out");
+    hook::tests::assert_exited(old_worker);
+
+    run_app(app, Options::default(), |out| {
+        out.quit()?;
+        Ok(|_| {})
+    })?;
+    release
+        .send(())
+        .expect("quit waited for the installing worker");
+    hook::tests::assert_exited(new_worker);
+    CURSOR.set(None);
+    Ok(())
 }
 
 fn deliver(
@@ -264,7 +417,13 @@ fn open_left(app: &mut App, now: &mut Duration) -> Result<Point, Error> {
     app.stage.handle(Input::Up(clicked), *now);
     settle(&mut app.stage, now);
     assert!(app.stage.segments(&dock).next().unwrap().rect.width.abs() < 0.01);
-    app.sync_hook()?;
+    // The click above is synthetic. Both startup samples must see that same
+    // screen point before align places the fixture under the hardware cursor.
+    let previous = CURSOR.replace(Some(Some(app.display.screen(clicked))));
+    let setup = installed(app, *now).and_then(|()| app.sync_cursor(*now));
+    CURSOR.set(previous);
+    setup?;
+    assert!(app.stage.keeps_user_expansion(clicked));
     Ok(clicked)
 }
 
@@ -369,7 +528,7 @@ fn check_activity(app: &mut App, near: &Source, now: &mut Duration) -> Result<()
             );
             app.stage.handle(Input::OutsideDown, *now);
             assert_eq!(ended(app), [(id, AlertEndReason::User)]);
-            app.sync_hook()?;
+            app.sync_hook(*now)?;
         }
         eprintln!("Activity event={event} protected=3 outside=closed");
     }
@@ -491,7 +650,7 @@ fn check_alerts(
                 .arbiter()
                 .next_deadline()
                 .expect("active Alert has a deadline");
-            app.sync_hook()?;
+            installed(app, *now)?;
             let work = app.display.viewport().work;
             let at = align(app, near, Point::new(work.midpoint().x, work.bottom() - 8.))?;
             assert!(app.stage.hit_test(app.display.point(at)).is_none());
@@ -534,7 +693,7 @@ fn check_prominent_filters(
         .arbiter()
         .next_deadline()
         .expect("prominent has a deadline");
-    app.sync_hook()?;
+    installed(app, *now)?;
     let work = app.display.viewport().work;
     let outside = Point::new(work.midpoint().x, work.bottom() - 8.);
     let at = align(app, near, outside)?;

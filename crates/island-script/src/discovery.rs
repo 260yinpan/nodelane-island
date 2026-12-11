@@ -3,7 +3,7 @@ mod config;
 mod header;
 
 use config::Config;
-use island_core::{arbiter::PluginPolicy, stage::ReducedMotionPolicy};
+use island_core::{MonitorPolicy, arbiter::PluginPolicy, stage::ReducedMotionPolicy};
 use mlua::{IntoLua, Lua, Table, Value};
 use std::{
     collections::{BTreeMap, btree_map::Entry},
@@ -38,6 +38,7 @@ pub struct Discovery {
     /// Includes disabled plugins so their Settings and Channel policies remain available.
     pub plugins: Vec<PluginSpec>,
     pub idle_visible: Option<bool>,
+    pub monitor_policy: MonitorPolicy,
     pub reduced_motion: ReducedMotionPolicy,
     pub fullscreen_hide: bool,
     /// Entry points that could not be read or parsed during this scan.
@@ -114,6 +115,7 @@ pub(crate) fn discover_watching(
     Ok(Discovery {
         plugins: plugins.into_values().collect(),
         idle_visible: config.idle_visible,
+        monitor_policy: config.monitor_policy,
         reduced_motion: config.reduced_motion,
         fullscreen_hide: config.fullscreen_hide.unwrap_or(true),
         rejected,

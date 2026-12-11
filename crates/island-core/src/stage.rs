@@ -21,7 +21,7 @@ use crate::{
         self, Anchor, BlobId, Body, BridgeMotion, Cluster, Frame, GroupId, Presence, Segment,
         SegmentKind, SegmentMotion,
     },
-    view::{Color, Rect, Size},
+    view::{Color, HighContrastPalette, Rect, Size},
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -34,6 +34,15 @@ pub enum Gesture {
     Left,
     AltLeft,
     Right,
+}
+
+/// Selects the single display hosting the Island.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MonitorPolicy {
+    #[default]
+    Primary,
+    Cursor,
+    Foreground,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -62,10 +71,13 @@ pub enum Input {
     Unload(Arc<str>),
     /// A previously persisted Placement, including before the first Upsert.
     Restore(DetachedGroup),
+    /// Consumed by the window host, which sends the resulting Viewport to the Stage.
+    MonitorPolicy(MonitorPolicy),
     Viewport(Viewport),
     /// The current Windows animation setting, retained under either override.
     ReducedMotion(bool),
     ReducedMotionPolicy(ReducedMotionPolicy),
+    HighContrast(Option<HighContrastPalette>),
     /// Manual pause, independent of the desktop fullscreen context.
     Hidden(bool),
     /// Unconfirmed fullscreen edge. Opposite edges inside 150 ms cancel.
@@ -376,6 +388,7 @@ impl<M: TextMeasurer> Stage<M> {
                 self.update_parking();
                 self.sync(None);
             }
+            Input::MonitorPolicy(_) => {}
             Input::Viewport(viewport) => {
                 if self.viewport.monitor.y != viewport.monitor.y {
                     // The top bleed can change even when every target stays in place.
@@ -396,6 +409,16 @@ impl<M: TextMeasurer> Stage<M> {
             Input::ReducedMotionPolicy(policy) => {
                 self.motion_policy = policy;
                 self.set_reduced_motion(policy.effective(self.system_reduced), now);
+            }
+            Input::HighContrast(palette) => {
+                if self.frame.high_contrast != palette {
+                    self.frame.high_contrast = palette;
+                    for body in &mut self.bodies {
+                        body.invalidate_content();
+                    }
+                    self.dirty |= !self.frame.blobs.is_empty();
+                    self.rebuild_frame();
+                }
             }
             Input::Hidden(hidden) => {
                 self.manual_hidden = hidden;

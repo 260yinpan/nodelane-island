@@ -3,22 +3,37 @@ use super::*;
 impl<M: TextMeasurer> Stage<M> {
     /// Live screen-space interaction frames in left-to-right order. The SDF stays on the Blob.
     pub fn segments(&self, blob: &BlobId) -> impl Iterator<Item = Segment<'_>> {
-        self.body(blob)
-            .into_iter()
-            .flat_map(move |b| b.segments.iter().map(move |s| b.segment(s, self.reduced)))
+        self.body(blob).into_iter().flat_map(move |b| {
+            b.segments.iter().map(move |s| {
+                let mut segment = b.segment(s, self.reduced);
+                if self.frame.high_contrast.is_some() {
+                    segment.surface_alpha = f32::from(s.feedback.target > 0.)
+                        * (b.hidden.value * b.opacity.value).clamp(0., 1.);
+                }
+                segment
+            })
+        })
     }
 
     /// Full motion moves one hover surface between Segments. Reduced motion
     /// changes brightness in place so the pressed surface stays under the pointer.
     pub fn segment_surfaces(&self, blob: &BlobId, mut draw: impl FnMut(Rect, f32)) {
-        if self.reduced
+        // Keep Highlight directly under the Segment whose foreground is HighlightText.
+        let high_contrast = self.frame.high_contrast.is_some();
+        if (self.reduced || high_contrast)
             && let Some(b) = self.body(blob)
-            && b.surface_alpha.value > 0.
         {
-            draw(
-                b.contour(true).rect().outset(-4.),
-                b.surface_alpha.value * (b.hidden.value * b.opacity.value).clamp(0., 1.),
-            );
+            let alpha = if high_contrast {
+                f32::from(b.capsule_highlighted)
+            } else {
+                b.surface_alpha.value
+            };
+            if alpha > 0. {
+                draw(
+                    b.contour(self.reduced).rect().outset(-4.),
+                    alpha * (b.hidden.value * b.opacity.value).clamp(0., 1.),
+                );
+            }
         }
         let mut alpha = 0.;
         let mut rect = Rect::default();
@@ -27,7 +42,7 @@ impl<M: TextMeasurer> Stage<M> {
             .filter(|s| s.surface_alpha > 0. && s.rect.width > 0.)
         {
             let r = crate::motion::scaled(s.rect, s.rect.midpoint(), s.scale);
-            if self.reduced {
+            if self.reduced || high_contrast {
                 draw(r, s.surface_alpha);
                 continue;
             }

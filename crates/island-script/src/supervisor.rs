@@ -8,7 +8,10 @@ use crate::{
     shadow,
     watch::{Change, Changes, Notifications, Wake, WatchSet},
 };
-use island_core::stage::{Input, ReducedMotionPolicy};
+use island_core::{
+    MonitorPolicy,
+    stage::{Input, ReducedMotionPolicy},
+};
 use std::{
     fs::{self, File},
     io,
@@ -250,6 +253,7 @@ fn supervise(
         reload_all: false,
         generation: 0,
         idle_visible: None,
+        monitor_policy: None,
         reduced_motion: None,
         fullscreen_hide: None,
     };
@@ -273,6 +277,7 @@ struct Coordinator {
     reload_all: bool,
     generation: u64,
     idle_visible: Option<bool>,
+    monitor_policy: Option<MonitorPolicy>,
     reduced_motion: Option<ReducedMotionPolicy>,
     fullscreen_hide: Option<bool>,
 }
@@ -344,6 +349,12 @@ impl Coordinator {
         if self.idle_visible != Some(idle) {
             self.host.out.control(Input::IdleVisible(idle));
             self.idle_visible = Some(idle);
+        }
+        if self.monitor_policy != Some(found.monitor_policy) {
+            self.host
+                .out
+                .control(Input::MonitorPolicy(found.monitor_policy));
+            self.monitor_policy = Some(found.monitor_policy);
         }
         if self.reduced_motion != Some(found.reduced_motion) {
             self.host

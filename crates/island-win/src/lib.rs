@@ -3,6 +3,7 @@ mod cluster_spike;
 mod fullscreen;
 mod hook;
 mod mailbox;
+mod monitor;
 pub mod named_objects;
 mod native;
 mod notification_icon;

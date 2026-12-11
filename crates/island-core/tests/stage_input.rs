@@ -290,6 +290,227 @@ fn saved_placement_restores_after_end_fullscreen_and_work_area_change() {
     assert!(h.stage.drain_events().next().is_none());
 }
 
+fn small_monitor() -> Viewport {
+    Viewport {
+        monitor: Rect::new(0., 0., 640., 400.),
+        work: Rect::new(48., 0., 592., 360.),
+    }
+}
+
+#[test]
+fn switching_monitors_reflows_detached_groups_before_the_first_frame() {
+    let next = small_monitor();
+    for hidden in [false, true] {
+        let mut h = Host::new(false);
+        // Well-separated on the original monitor, these Placements collide on the smaller one.
+        for (i, name) in ["a", "b", "c"].into_iter().enumerate() {
+            h.input(restore(
+                id(name),
+                Placement::clamped(0.68 + i as f32 * 0.15, 0.98),
+            ));
+            h.upsert(snapshot(name, 1));
+        }
+        h.ticks(360);
+        let original: Vec<_> = h.detached().map(|b| (b.id, b.contour.center)).collect();
+        assert_eq!(original.len(), 3);
+        if hidden {
+            h.input(Input::Hidden(true));
+            h.ticks(240);
+        }
+        h.stage.move_to_monitor(next, h.now);
+        if hidden {
+            h.input(Input::Hidden(false));
+            h.tick();
+        }
+        for _ in 0..180 {
+            let blobs: Vec<_> = h.detached().map(|b| b.contour).collect();
+            assert_eq!(blobs.len(), 3);
+            for (i, &blob) in blobs.iter().enumerate() {
+                let r = blob.rect();
+                assert!(
+                    r.x >= next.work.x && r.right() <= next.work.right(),
+                    "{r:?}"
+                );
+                assert!(
+                    r.y >= next.work.y && r.bottom() <= next.work.bottom(),
+                    "{r:?}"
+                );
+                assert!(
+                    blobs[..i]
+                        .iter()
+                        .all(|&other| contour_gap(blob, other) >= 15.99)
+                );
+            }
+            h.tick();
+        }
+        assert!(h.stage.is_settled());
+        h.stage.move_to_monitor(viewport(), h.now);
+        for (id, center) in original {
+            assert_eq!(h.blob(&id).contour.center, center);
+        }
+        assert!(h.stage.drain_events().next().is_none());
+    }
+}
+
+#[test]
+fn switching_monitors_discards_a_retiring_detached_blob_and_its_animation() {
+    let dock = BlobId::Anchor(Anchor::Dock);
+    for reduced in [true, false] {
+        let mut h = Host::new(reduced);
+        h.input(restore(id("parked"), Placement::clamped(0.9, 0.9)));
+        h.upsert(snapshot("parked", 1));
+        h.ticks(240);
+        let parked = BlobId::Anchor(h.anchor("parked"));
+        h.input(Input::Command(HostCommand::End(id("parked"))));
+        h.tick();
+        assert!(h.blob(&parked).opacity > 0.);
+
+        h.stage.move_to_monitor(small_monitor(), h.now);
+        let frame = h.stage.frame();
+        assert_eq!(frame.blobs.len(), 1);
+        assert_eq!(frame.blobs[0].id, dock);
+        assert_eq!(frame.clusters.len(), 1);
+        assert!(
+            h.stage.is_settled(),
+            "the removed Detached Blob still requests frames"
+        );
+        assert_eq!(h.ticks(120), 1, "only the new viewport needs a frame");
+    }
+}
+
+#[test]
+fn switching_monitors_during_collapse_keeps_the_keyed_destination_only() {
+    let dock = BlobId::Anchor(Anchor::Dock);
+    let expanded = BlobId::Expanded(Anchor::Dock);
+    for reduced in [true, false] {
+        let mut h = Host::new(reduced);
+        let mut activity = snapshot("music", 1);
+        activity.views.compact_leading = Some(View::text("title", TextStyle::Label).key("title"));
+        activity.views.expanded.center = Some(View::text("title", TextStyle::Title).key("title"));
+        activity.views.expanded.trailing = Some(View::text("details", TextStyle::Label));
+        h.upsert(activity);
+        h.ticks(240);
+        h.click(h.segment_center("music"));
+        h.ticks(240);
+        let mut source = Vec::new();
+        h.stage.draw_commands(|c| {
+            if let Paint::Text(run) = c.paint {
+                assert_eq!(c.blob, &expanded);
+                assert_eq!(c.opacity, 1.);
+                source.push(run.text.content.as_ref());
+            }
+        });
+        assert!(source.contains(&"title") && source.contains(&"details"));
+        h.input(Input::OutsideDown);
+        h.tick();
+        assert!(h.blob(&expanded).opacity > 0.);
+
+        h.stage.move_to_monitor(small_monitor(), h.now);
+        let mut title_opacity = None;
+        for _ in 0..180 {
+            let frame = h.stage.frame();
+            assert_eq!(frame.blobs.len(), 1);
+            assert_eq!(frame.blobs[0].id, dock);
+            assert_eq!(frame.clusters.len(), 1);
+            title_opacity = None;
+            h.stage.draw_commands(|c| {
+                if let Paint::Text(run) = c.paint {
+                    assert_eq!(run.text.content.as_ref(), "title");
+                    assert_eq!(c.path.slot, Slot::CompactLeading);
+                    assert!(h.blob(&dock).contour.sdf(c.rect.midpoint()) <= 0.);
+                    assert!(title_opacity.replace(c.opacity).is_none());
+                }
+            });
+            h.tick();
+        }
+        assert_eq!(title_opacity, Some(1.));
+        assert_eq!(h.ticks(120), 0);
+    }
+}
+
+#[test]
+fn switching_monitors_updates_segment_hit_rects_before_the_first_frame() {
+    let mut h = Host::new(false);
+    let dock = BlobId::Anchor(Anchor::Dock);
+    for (rank, name) in ["a", "b", "c", "d", "e", "f"].into_iter().enumerate() {
+        let mut activity = snapshot(name, rank as u8);
+        activity.views.compact_leading = Some(
+            View::button(View::text(name, TextStyle::Label))
+                .key("open")
+                .frame(Some(100.), None),
+        );
+        h.upsert(activity);
+    }
+    h.ticks(240);
+    let slots = |h: &Host| {
+        h.stage
+            .segments(&dock)
+            .map(|s| (s.owner.clone(), s.kind, s.rect))
+            .collect::<Vec<_>>()
+    };
+    let wide = slots(&h);
+    assert_eq!(wide.len(), 6);
+    let screen = Rect::new(0., 0., 232., 480.);
+    h.stage.move_to_monitor(
+        Viewport {
+            monitor: screen,
+            work: screen,
+        },
+        h.now,
+    );
+    let narrow = slots(&h);
+    assert_eq!(narrow.len(), 2);
+    assert_eq!(narrow[1].1, SegmentKind::Overflow(5));
+    let capsule = h.blob(&dock).contour.rect();
+    assert!(
+        narrow
+            .iter()
+            .all(|(_, _, r)| r.x >= capsule.x && r.right() <= capsule.right())
+    );
+    let (owner, _, slot) = &narrow[0];
+    let mut button = None;
+    h.stage.draw_commands(|cmd| {
+        if cmd.owner == owner && matches!(cmd.paint, Paint::Button(_)) {
+            button = Some(cmd.rect.midpoint());
+        }
+    });
+    let center = button.expect("button in surviving Compact Segment");
+    assert!(slot.contains(center.x, center.y));
+    h.ticks(240);
+    assert_eq!(slots(&h), narrow);
+    h.stage.move_to_monitor(viewport(), h.now);
+    assert_eq!(slots(&h), wide);
+}
+
+#[test]
+fn a_monitor_disconnect_ends_capture_in_the_original_coordinate_system() {
+    let mut h = Host::new(true);
+    h.upsert(snapshot("a", 1));
+    h.ticks(180);
+    let destination = Point::new(1250., 750.);
+    h.begin_drag(Anchor::Dock, destination);
+    h.ticks(240);
+
+    let work = Rect::new(0., 0., 640., 400.);
+    let next = Viewport {
+        monitor: work,
+        work,
+    };
+    let saved = viewport().placement(destination);
+    h.stage.move_to_monitor(next, h.now);
+    assert!(!h.stage.capturing());
+    assert_eq!(
+        h.stage.drain_events().collect::<Vec<_>>(),
+        [StageEvent::Placements(vec![DetachedGroup {
+            members: vec![id("a")],
+            placement: saved
+        }])]
+    );
+    near(h.center(h.anchor("a")).distance(next.restore(saved)), 0.);
+    h.input(Input::Up(next.dock()));
+    assert!(h.stage.drain_events().next().is_none());
+}
+
 #[test]
 fn alert_and_expanded_anchor_cannot_be_dragged_and_clicking_a_banner_button_ends_it() {
     let mut h = Host::new(false);

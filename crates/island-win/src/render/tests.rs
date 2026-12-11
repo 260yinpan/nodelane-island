@@ -19,6 +19,7 @@ use windows::{
     core::w,
 };
 
+mod high_contrast;
 mod regressions;
 
 struct Desktop {

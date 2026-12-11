@@ -8,7 +8,9 @@ struct Blob {
 };
 struct Coupling { uint a, b; float k; uint layer; };
 cbuffer Scene : register(b0) {
-    uint count, groups, links, pad;
+    uint count, groups, links, high_contrast;
+    float3 window_rgb;
+    float stroke_width;
     Blob blobs[8];
     Coupling edges[7];
 };
@@ -60,12 +62,15 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
             distances[i] = d;
             float individual = coverage(distance_px(d))*b.opacity;
             base = individual + base*(1-individual);
-            float key = shadow(contour(p-float2(0,b.key_y),b),b.key_sigma)*b.key_alpha;
-            float contact = shadow(contour(p-float2(0,b.contact_y),b),b.contact_sigma)*b.contact_alpha;
-            float s = (key + (1-key)*contact)*b.opacity;
-            shade = s + shade*(1-s);
+            if (!high_contrast) {
+                float key = shadow(contour(p-float2(0,b.key_y),b),b.key_sigma)*b.key_alpha;
+                float contact = shadow(contour(p-float2(0,b.contact_y),b),b.contact_sigma)*b.contact_alpha;
+                float s = (key + (1-key)*contact)*b.opacity;
+                shade = s + shade*(1-s);
+            }
             float t = saturate(0.5 + p.y / max(2*b.half_size.y,1e-4));
-            strokes[i] = b.stroke.rgb * lerp(b.stroke.a,b.bottom,t) * b.opacity;
+            strokes[i] = high_contrast ? b.stroke.rgb
+                                       : b.stroke.rgb * lerp(b.stroke.a,b.bottom,t) * b.opacity;
             opacities[i] = b.opacity;
             if (d.x <= nearest) {
                 nearest = d.x;
@@ -89,13 +94,21 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
         }
         float d = distance_px(field);
         float cover = coverage(d);
-        float rim = cover-coverage(d+1);
-        float4 ink = content.Load(int4(position.xy,group,0));
         float fill = max(base,cover*opacity);
-        float alpha = fill + (1-fill)*shade;
-        // Content carries its own animated opacity (including anchor absorption).
-        float ink_a = ink.a*cover;
-        float4 layer = float4(ink.rgb*cover + stroke*rim*(1-ink_a), ink_a + alpha*(1-ink_a));
+        float4 ink = content.Load(int4(position.xy,group,0));
+        float4 layer;
+        if (high_contrast) {
+            // The rim takes its opacity from the whole connected silhouette.
+            float inner = coverage(d + stroke_width);
+            float4 body = ink + float4(window_rgb,1)*fill*(1-ink.a);
+            layer = body*inner + float4(stroke,1)*fill*(1-inner);
+        } else {
+            float rim = cover-coverage(d+1);
+            float alpha = fill + (1-fill)*shade;
+            // Content carries its own animated opacity (including anchor absorption).
+            float ink_a = ink.a*cover;
+            layer = float4(ink.rgb*cover + stroke*rim*(1-ink_a), ink_a + alpha*(1-ink_a));
+        }
         result = layer + result*(1-layer.a);
     }
     return result;

@@ -161,6 +161,26 @@ impl Renderer {
         }
     }
 
+    /// Remove the old monitor's surfaces before USER32 moves their visible HWND.
+    pub fn detach_visuals(&mut self) -> Result<()> {
+        if self.order.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: Both COM objects belong to the UI thread. A Commit is asynchronous,
+        // so finish this single removal before the HWND can appear on its new monitor.
+        unsafe {
+            self.root.RemoveAllVisuals()?;
+            self.composition.Commit()?;
+            self.composition.WaitForCommitCompletion()?;
+        }
+        for i in self.order.drain(..) {
+            self.pool[i].last = None;
+            self.pool[i].members.clear();
+        }
+        self.stats_chain = None;
+        Ok(())
+    }
+
     pub fn set_scale(&mut self, scale: f32) {
         self.scale = scale;
         // SAFETY: No draw is open while handling WM_DPICHANGED. Only the D2D
@@ -251,6 +271,13 @@ impl Renderer {
     pub fn draw<M: TextMeasurer>(&mut self, stage: &Stage<M>, stats: Option<&Stats>) -> Result<()> {
         let frame = stage.frame();
         self.layouts.check()?;
+        if self.painter.high_contrast != frame.high_contrast {
+            self.painter.high_contrast = frame.high_contrast;
+            // Invalidate every pooled raster, including surfaces currently off the visual tree.
+            for surface in &mut self.pool {
+                surface.last = None;
+            }
+        }
         if self.layouts.next_frame() {
             self.painter.prune_caches();
         }
@@ -407,8 +434,14 @@ impl Renderer {
                 self.painter.dc.Clear(None);
                 for (slot, &j) in c.blobs().iter().enumerate() {
                     if constants.blobs[slot].group as usize == group {
-                        stage.segment_surfaces(&stage.frame().blobs[j].id, |rect, alpha| {
-                            self.painter.segment(rect, alpha, origin)
+                        let id = &stage.frame().blobs[j].id;
+                        let border = stage
+                            .frame()
+                            .high_contrast
+                            .filter(|_| stage.segments(id).nth(1).is_some())
+                            .map(|p| p.button_text);
+                        stage.segment_surfaces(id, |rect, alpha| {
+                            self.painter.segment(rect, alpha, origin, border)
                         });
                     }
                 }

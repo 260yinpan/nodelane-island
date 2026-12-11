@@ -5,7 +5,9 @@ use super::{
 use island_core::{
     DrawCommand,
     layout::Paint,
-    view::{CanvasOp, Color, DecodedImage, Rect, Size, TextStyle, symbol_glyph},
+    view::{
+        CanvasOp, Color, DecodedImage, HighContrastPalette, Rect, Size, TextStyle, symbol_glyph,
+    },
 };
 use std::{
     collections::HashMap,
@@ -34,6 +36,61 @@ fn color(c: Color, opacity: f32) -> D2D1_COLOR_F {
         a: f32::from(c.a) / 255. * opacity,
     }
 }
+
+#[derive(Clone, Copy)]
+enum Ink {
+    Text,
+    Symbol,
+    Progress,
+    Canvas,
+}
+
+impl Ink {
+    fn color(
+        self,
+        source: Color,
+        palette: Option<HighContrastPalette>,
+        highlighted: bool,
+    ) -> Color {
+        let Some(p) = palette else { return source };
+        let accent = if highlighted {
+            p.highlight_text
+        } else {
+            p.highlight
+        };
+        match (self, source) {
+            (_, Color { a: 0, .. }) => source,
+            (_, Color::TEXT_DISABLED | Color::ICON_DISABLED) => p.gray_text,
+            (Self::Text, _)
+            | (
+                Self::Symbol | Self::Canvas,
+                Color::TEXT_PRIMARY | Color::TEXT_SECONDARY | Color::TEXT_TERTIARY,
+            ) => {
+                if highlighted {
+                    p.highlight_text
+                } else {
+                    p.window_text
+                }
+            }
+            (Self::Canvas, Color::ISLAND_BG | Color::SURFACE_SUBTLE) => {
+                if highlighted {
+                    p.highlight
+                } else {
+                    p.window
+                }
+            }
+            (Self::Canvas, Color::SURFACE_HOVER | Color::SURFACE_PRESSED) => p.highlight,
+            // Recorded translucent vector fills (for instance a badge behind a Symbol)
+            // retain their coverage. Colors with a host semantic role above use solid ink.
+            (Self::Canvas, _) => Color {
+                a: source.a,
+                ..accent
+            },
+            _ => accent,
+        }
+    }
+}
+
 fn rect(r: Rect) -> D2D_RECT_F {
     D2D_RECT_F {
         left: r.x,
@@ -155,6 +212,7 @@ struct CachedImage {
 
 pub(super) struct Painter {
     pub dc: ID2D1DeviceContext,
+    pub high_contrast: Option<HighContrastPalette>,
     solid: ID2D1SolidColorBrush,
     image: ID2D1BitmapBrush1,
     images: HashMap<(u64, u32, u32), CachedImage>,
@@ -216,6 +274,7 @@ impl Painter {
                 )
             };
             Ok(Self {
+                high_contrast: None,
                 solid,
                 image,
                 images: HashMap::new(),
@@ -282,20 +341,42 @@ impl Painter {
         self.paths.retain(|_, p| p.points.strong_count() > 0);
     }
 
-    pub fn segment(&self, mut r: Rect, alpha: f32, origin: (f32, f32)) {
-        r.x -= origin.0;
-        r.y -= origin.1;
-        // SAFETY: The cluster layer is bound between BeginDraw and EndDraw.
+    fn surface(&self, r: Rect, radius: f32, fill: Color, border: Option<Color>, alpha: f32) {
+        // SAFETY: Both rounded rectangles use the current DIP transform and live cluster target.
         unsafe {
-            self.dc.SetTransform(&Matrix3x2::identity());
-            self.dc.FillRoundedRectangle(
-                &rounded(r, r.height * 0.5),
-                self.ink(Color::TEXT_PRIMARY, alpha),
-            );
+            self.dc
+                .FillRoundedRectangle(&rounded(r, radius), self.ink(fill, alpha));
+            let width = 1_f32.min(r.width).min(r.height);
+            if let Some(border) = border
+                && width > 0.
+            {
+                // D2D centers its stroke on the geometry. Inset it by half the width.
+                let inset = width * 0.5;
+                self.dc.DrawRoundedRectangle(
+                    &rounded(r.outset(-inset), (radius - inset).max(0.)),
+                    self.ink(border, alpha),
+                    width,
+                    None,
+                );
+            }
         }
     }
 
+    pub fn segment(&self, mut r: Rect, alpha: f32, origin: (f32, f32), border: Option<Color>) {
+        r.x -= origin.0;
+        r.y -= origin.1;
+        // SAFETY: The cluster layer is bound between BeginDraw and EndDraw.
+        unsafe { self.dc.SetTransform(&Matrix3x2::identity()) };
+        let fill = self
+            .high_contrast
+            .map_or(Color::TEXT_PRIMARY, |p| p.highlight);
+        self.surface(r, r.height * 0.5, fill, border, alpha);
+    }
+
     fn primitive(&mut self, c: &DrawCommand<'_>, r: Rect) -> Result<()> {
+        let palette = self.high_contrast;
+        let ink = |role: Ink, source| role.color(source, palette, c.highlighted);
+        let track = palette.map_or(Color::SURFACE_SUBTLE, |p| p.gray_text);
         // SAFETY: All geometry is local to the current cluster target; transforms are
         // reset on every primitive. The context retains resources until EndDraw.
         unsafe {
@@ -334,14 +415,14 @@ impl Painter {
                     dc.DrawTextLayout(
                         Vector2::zero(),
                         &layout,
-                        self.ink(run.text.color.unwrap_or(default), c.opacity),
+                        self.ink(ink(Ink::Text, run.text.color.unwrap_or(default)), c.opacity),
                         D2D1_DRAW_TEXT_OPTIONS_NO_SNAP | D2D1_DRAW_TEXT_OPTIONS_CLIP,
                     );
                 }
                 Paint::Symbol(s) => {
                     let mut utf8 = [0; 4];
                     let nominal = s.size.unwrap_or(16.);
-                    let (layout, ink) = self.layouts.layout(
+                    let (layout, size) = self.layouts.layout(
                         symbol_glyph(&s.name).encode_utf8(&mut utf8),
                         Face::Icon(nominal),
                         f32::MAX,
@@ -351,14 +432,17 @@ impl Painter {
                     dc.SetTransform(
                         &(Matrix3x2::scale(scale, scale)
                             * Matrix3x2::translation(
-                                r.center().0 - ink.width * scale * 0.5,
-                                r.center().1 - ink.height * scale * 0.5,
+                                r.center().0 - size.width * scale * 0.5,
+                                r.center().1 - size.height * scale * 0.5,
                             )),
                     );
                     dc.DrawTextLayout(
                         Vector2::zero(),
                         &layout,
-                        self.ink(s.color.unwrap_or(Color::TEXT_PRIMARY), c.opacity),
+                        self.ink(
+                            ink(Ink::Symbol, s.color.unwrap_or(Color::TEXT_PRIMARY)),
+                            c.opacity,
+                        ),
                         D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
                     );
                 }
@@ -374,6 +458,10 @@ impl Painter {
                     self.dc
                         .FillRoundedRectangle(&rounded(r, c.radius), &self.image);
                     self.image.SetBitmap(None);
+                }
+                Paint::Button(_) if let Some(p) = palette => {
+                    let fill = if c.highlighted { p.highlight } else { p.window };
+                    self.surface(r, c.radius, fill, Some(p.button_text), c.opacity);
                 }
                 Paint::Button(accent) => {
                     let (idle, hover, pressed) = accent.map_or(
@@ -398,15 +486,12 @@ impl Painter {
                     );
                 }
                 Paint::Progress(p) => {
-                    dc.FillRoundedRectangle(
-                        &rounded(r, c.radius),
-                        self.ink(Color::SURFACE_SUBTLE, c.opacity),
-                    );
+                    dc.FillRoundedRectangle(&rounded(r, c.radius), self.ink(track, c.opacity));
                     let width = r.width * c.progress.unwrap_or(p.value);
                     if width > 0. {
                         dc.FillRoundedRectangle(
                             &rounded(Rect { width, ..r }, c.radius.min(width * 0.5)),
-                            self.ink(p.color.unwrap_or(c.accent), c.opacity),
+                            self.ink(ink(Ink::Progress, p.color.unwrap_or(c.accent)), c.opacity),
                         );
                     }
                 }
@@ -424,14 +509,10 @@ impl Painter {
                         radiusX: radius,
                         radiusY: radius,
                     };
-                    dc.DrawEllipse(
-                        &ellipse,
-                        self.ink(Color::SURFACE_SUBTLE, c.opacity),
-                        stroke,
-                        None,
-                    );
+                    dc.DrawEllipse(&ellipse, self.ink(track, c.opacity), stroke, None);
                     let value = c.progress.unwrap_or(p.value);
-                    let brush = self.ink(p.color.unwrap_or(c.accent), c.opacity);
+                    let brush =
+                        self.ink(ink(Ink::Progress, p.color.unwrap_or(c.accent)), c.opacity);
                     if value >= 1. {
                         dc.DrawEllipse(&ellipse, brush, stroke, None);
                     } else if value > 0. && radius > 0. {
@@ -471,7 +552,7 @@ impl Painter {
                         &rect(Rect::new(0., 0., canvas.width, canvas.height)),
                         D2D1_ANTIALIAS_MODE_ALIASED,
                     );
-                    let result = self.canvas(&canvas.ops, c.opacity);
+                    let result = self.canvas(&canvas.ops, c.opacity, c.highlighted);
                     dc.PopAxisAlignedClip();
                     result?;
                 }
@@ -481,8 +562,10 @@ impl Painter {
         }
     }
 
-    fn canvas(&mut self, ops: &[CanvasOp], alpha: f32) -> Result<()> {
+    fn canvas(&mut self, ops: &[CanvasOp], alpha: f32, highlighted: bool) -> Result<()> {
         let dc = &self.dc;
+        let palette = self.high_contrast;
+        let ink = |color| Ink::Canvas.color(color, palette, highlighted);
         let point = |(x, y)| Vector2::new(x, y);
         // SAFETY: Canvas coordinates are local DIP, with an active clip at the recorded extent.
         unsafe {
@@ -496,7 +579,7 @@ impl Painter {
                     } => dc.DrawLine(
                         point(*from),
                         point(*to),
-                        self.ink(*color, alpha),
+                        self.ink(ink(*color), alpha),
                         *width,
                         None,
                     ),
@@ -504,7 +587,10 @@ impl Painter {
                         rect,
                         corner,
                         color,
-                    } => dc.FillRoundedRectangle(&rounded(*rect, *corner), self.ink(*color, alpha)),
+                    } => dc.FillRoundedRectangle(
+                        &rounded(*rect, *corner),
+                        self.ink(ink(*color), alpha),
+                    ),
                     CanvasOp::Path {
                         points,
                         width,
@@ -542,7 +628,7 @@ impl Painter {
                                 });
                             }
                             let geometry = &self.paths[&key].geometry;
-                            let brush = self.ink(*color, alpha);
+                            let brush = self.ink(ink(*color), alpha);
                             if *fill {
                                 dc.FillGeometry(geometry, brush, None)
                             } else {
@@ -670,7 +756,10 @@ impl Painter {
             if !expanded {
                 self.dc.FillRectangle(
                     &rect(Rect::new(r.x, y, r.width, height)),
-                    self.ink(Color::ISLAND_BG, 1.),
+                    self.ink(
+                        self.high_contrast.map_or(Color::ISLAND_BG, |p| p.window),
+                        1.,
+                    ),
                 );
             }
             let mut x = r.x + inset;
@@ -685,7 +774,11 @@ impl Painter {
                 self.dc.DrawTextLayout(
                     Vector2::new(x, y),
                     &layout,
-                    self.ink(Color::TEXT_SECONDARY, 1.),
+                    self.ink(
+                        self.high_contrast
+                            .map_or(Color::TEXT_SECONDARY, |p| p.window_text),
+                        1.,
+                    ),
                     D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
                 );
                 x += width;
@@ -709,5 +802,64 @@ impl Painter {
     pub(super) fn has_blur_input(&self) -> bool {
         // SAFETY: The owning test reads the Gaussian Blur effect's sole input slot.
         unsafe { self.blur.GetInput(0).is_ok() }
+    }
+}
+
+#[cfg(test)]
+mod ink_tests {
+    use super::*;
+
+    #[test]
+    fn system_ink_preserves_disabled_roles_vector_coverage_and_normal_colors() {
+        let p = HighContrastPalette {
+            window: Color::rgb(0x101018),
+            window_text: Color::rgb(0xfff4ef),
+            gray_text: Color::rgb(0x8a9085),
+            highlight: Color::rgb(0xffc010),
+            highlight_text: Color::rgb(0x132006),
+            button_text: Color::rgb(0x80eaff),
+        };
+        let custom = Color::rgb(0x1785cb);
+        let tint = custom.with_alpha(0.2);
+        let clear = custom.with_alpha(0.);
+        for (role, source, resting, highlighted) in [
+            (Ink::Text, custom, p.window_text, p.highlight_text),
+            (
+                Ink::Text,
+                Color::TEXT_SECONDARY,
+                p.window_text,
+                p.highlight_text,
+            ),
+            (Ink::Text, Color::TEXT_DISABLED, p.gray_text, p.gray_text),
+            (Ink::Symbol, Color::ICON_DISABLED, p.gray_text, p.gray_text),
+            (
+                Ink::Symbol,
+                Color::TEXT_TERTIARY,
+                p.window_text,
+                p.highlight_text,
+            ),
+            (Ink::Symbol, custom, p.highlight, p.highlight_text),
+            (Ink::Progress, custom, p.highlight, p.highlight_text),
+            (Ink::Canvas, Color::ISLAND_BG, p.window, p.highlight),
+            (
+                Ink::Canvas,
+                Color::TEXT_PRIMARY,
+                p.window_text,
+                p.highlight_text,
+            ),
+            (Ink::Canvas, Color::ICON_DISABLED, p.gray_text, p.gray_text),
+            (
+                Ink::Canvas,
+                tint,
+                p.highlight.with_alpha(0.2),
+                p.highlight_text.with_alpha(0.2),
+            ),
+            (Ink::Canvas, clear, clear, clear),
+        ] {
+            assert_eq!(role.color(source, None, false), source);
+            assert_eq!(role.color(source, None, true), source);
+            assert_eq!(role.color(source, Some(p), false), resting);
+            assert_eq!(role.color(source, Some(p), true), highlighted);
+        }
     }
 }

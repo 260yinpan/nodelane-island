@@ -1,14 +1,14 @@
 use crate::{
-    DisplayCounts, Error, InputSender, Options, Stats, fullscreen, hook, mailbox,
+    DisplayCounts, Error, InputSender, Options, Stats, fullscreen, hook, mailbox, monitor,
     native::*,
     probe::{self, Sample},
     region::InputRegion,
     render::{Renderer, TextLayouts, device_loss},
 };
 use island_core::{
-    Stage,
+    MonitorPolicy, Stage,
     arbiter::Owner,
-    scene::Frame,
+    scene::{BlobId, Frame},
     stage::{Gesture, Input, StageEvent},
 };
 use std::{
@@ -21,7 +21,7 @@ use windows::{
         Graphics::{
             DirectComposition::DCompositionWaitForCompositorClock,
             Dxgi::*,
-            Gdi::{ClientToScreen, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromWindow},
+            Gdi::{ClientToScreen, HMONITOR},
         },
         System::Threading::INFINITE,
         UI::{Controls::WM_MOUSELEAVE, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
@@ -30,7 +30,6 @@ use windows::{
 };
 
 pub(crate) const CANCEL_PRESS: u32 = WM_APP + 4;
-const CURSOR_RECHECK: Duration = Duration::from_millis(50);
 
 fn cursor_position() -> Option<POINT> {
     #[cfg(test)]
@@ -45,10 +44,12 @@ fn cursor_position() -> Option<POINT> {
 struct App {
     fullscreen: Option<fullscreen::FullscreenMonitor>,
     hook: Option<hook::OutsideHook>,
+    tracker: monitor::Tracker,
     renderer: Option<Renderer>,
     _power: DisplayPower,
     render_window: Window,
     input_window: Window,
+    target: HMONITOR,
     display: Display,
     region: InputRegion,
     stage: Stage<TextLayouts>,
@@ -58,6 +59,7 @@ struct App {
     redraw: bool,
     captured: Option<Gesture>,
     tracking_leave: bool,
+    #[cfg(test)]
     cursor_checked: Duration,
     stats: Stats,
     burst: Option<(usize, u32)>,
@@ -66,7 +68,8 @@ struct App {
 
 impl App {
     fn new(test: bool) -> Result<Self, Error> {
-        let display = Display::primary()?;
+        let target = primary_monitor();
+        let display = Display::on(target)?;
         let render_window = Window::new(
             w!("Island"),
             WS_EX_LAYERED | WS_EX_TRANSPARENT,
@@ -74,19 +77,24 @@ impl App {
         )?;
         let input_window = Window::new(w!("Island input"), WINDOW_EX_STYLE(0), display.work)?;
         let layouts = TextLayouts::new()?;
-        let stage = Stage::new(
+        let mut stage = Stage::new(
             display.viewport(),
             !test && reduced_motion()?,
             layouts.clone(),
         );
+        if !test {
+            stage.handle(Input::HighContrast(high_contrast()?), Duration::ZERO);
+        }
         let power = DisplayPower::subscribe(render_window.0)?;
         Ok(Self {
             fullscreen: None,
             hook: None,
+            tracker: monitor::Tracker::default(),
             renderer: None,
             _power: power,
             render_window,
             input_window,
+            target,
             display,
             region: InputRegion::default(),
             stage,
@@ -96,6 +104,7 @@ impl App {
             redraw: true,
             captured: None,
             tracking_leave: false,
+            #[cfg(test)]
             cursor_checked: Duration::ZERO,
             stats: Stats::default(),
             burst: None,
@@ -103,52 +112,114 @@ impl App {
         })
     }
 
-    fn environment(&mut self, msg: &MSG, now: Duration) -> Result<(), Error> {
-        let display = match msg.wParam.0 as u32 {
-            WM_DPICHANGED => Display::on(HMONITOR(msg.lParam.0 as *mut _)),
-            WM_DISPLAYCHANGE => Display::primary(),
-            // SAFETY: The render HWND remains live during display changes.
-            _ => Display::on(unsafe {
-                MonitorFromWindow(self.render_window.0, MONITOR_DEFAULTTOPRIMARY)
-            }),
-        };
-        let display = match display {
-            Ok(d) => d,
-            Err(error) => {
-                tracing::warn!(%error, "display temporarily unavailable");
-                return Ok(());
+    fn apply_display(
+        &mut self,
+        target: HMONITOR,
+        display: Display,
+        now: Duration,
+    ) -> Result<(), Error> {
+        let moved = target != self.target;
+        let old = self.display;
+        if !moved && old == display {
+            return Ok(());
+        }
+        // Hot-unplug can force a move during a drag. The Stage settles it in the old viewport.
+        if moved && self.captured.is_some() {
+            self.release_capture()?;
+        }
+        if moved && let Some(renderer) = &mut self.renderer {
+            self.redraw = true;
+            if let Err(error) = renderer.detach_visuals() {
+                tracing::warn!(%error, "rebuilding composition after a monitor change");
+                self.discard_renderer();
             }
-        };
-        if display != self.display {
-            let old = self.display;
-            if old.rect != display.rect {
-                self.render_window.position(display.rect)?;
-            }
-            if old.work != display.work {
-                self.input_window.position(display.work)?;
-            }
-            if old.scale != display.scale
-                && let Some(renderer) = &mut self.renderer
-            {
-                renderer.set_scale(display.scale);
-            }
-            self.display = display;
+        }
+        if moved || old.rect != display.rect {
+            self.render_window.position(display.rect)?;
+        }
+        if moved || old.work != display.work {
+            self.input_window.position(display.work)?;
+        }
+        if old.scale != display.scale
+            && let Some(renderer) = &mut self.renderer
+        {
+            renderer.set_scale(display.scale);
+        }
+        self.target = target;
+        self.display = display;
+        if moved {
+            self.stage.move_to_monitor(display.viewport(), now);
+        } else {
             self.stage.handle(Input::Viewport(display.viewport()), now);
-            if old.rect != display.rect || old.work != display.work || old.scale != display.scale {
-                self.region = InputRegion::default();
-                self.redraw = true;
+        }
+        self.burst = None;
+        self.displayed = None;
+        if moved
+            || old.rect != display.rect
+            || old.work != display.work
+            || old.scale != display.scale
+        {
+            self.region = InputRegion::default();
+            self.redraw = true;
+        }
+        if moved {
+            self.sample_fullscreen(now);
+            self.region
+                .update(&self.input_window, display, self.stage.frame())?;
+            self.sync_cursor(now)?;
+        }
+        Ok(())
+    }
+
+    fn sample_fullscreen(&mut self, now: Duration) {
+        if let Some(full) = self
+            .fullscreen
+            .as_mut()
+            .and_then(|w| w.sample(self.display.rect))
+        {
+            self.stage.handle(Input::Fullscreen(full), now);
+        }
+    }
+
+    fn requested_monitor(&mut self, current: Option<HMONITOR>) -> Option<HMONITOR> {
+        let blocked = self.captured.is_some()
+            || self.stage.capturing()
+            || self.stage.arbiter().decision().expanded.is_some();
+        self.tracker.target(
+            current,
+            blocked,
+            || {
+                self.stage
+                    .frame()
+                    .blobs
+                    .iter()
+                    .any(|b| matches!(b.id, BlobId::Expanded(_)))
+            },
+            cursor_position,
+        )
+    }
+
+    fn follow_monitor(&mut self, now: Duration) -> Result<(), Error> {
+        if let Some(target) = self.requested_monitor(Some(self.target))
+            && let Ok(display) = Display::on(target)
+        {
+            self.apply_display(target, display, now)?;
+        }
+        Ok(())
+    }
+
+    fn environment(&mut self, msg: &MSG, now: Duration) -> Result<(), Error> {
+        let reason = msg.wParam.0 as u32;
+        if !self.test && matches!(reason, WM_SETTINGCHANGE | WM_SYSCOLORCHANGE) {
+            match high_contrast() {
+                Ok(palette) => self.stage.handle(Input::HighContrast(palette), now),
+                Err(error) => {
+                    tracing::warn!(%error, "high contrast setting temporarily unavailable")
+                }
             }
-            self.burst = None;
-            self.displayed = None;
-        } else if msg.wParam.0 as u32 == WM_MOVE {
-            let mut rect = RECT::default();
-            // SAFETY: Read physical bounds of the live render HWND.
-            unsafe {
-                GetWindowRect(self.render_window.0, &mut rect)?;
-            }
-            if rect != display.rect {
-                self.render_window.position(display.rect)?;
-            }
+        }
+        if reason == WM_SYSCOLORCHANGE {
+            return Ok(());
         }
         if !self.test {
             match reduced_motion() {
@@ -156,12 +227,42 @@ impl App {
                 Err(error) => tracing::warn!(%error, "animation setting temporarily unavailable"),
             }
         }
-        if let Some(full) = self
-            .fullscreen
-            .as_mut()
-            .and_then(|w| w.sample(self.display.rect))
+        let previous = self.target;
+        let current = Display::on(previous);
+        // A temporarily unavailable mode or DPI does not retire a live HMONITOR.
+        let attached = current.is_ok() || monitor_attached(previous);
+        if self.tracker.policy() == MonitorPolicy::Primary
+            || matches!(
+                reason,
+                WM_DISPLAYCHANGE | WM_WTSSESSION_CHANGE | WM_POWERBROADCAST
+            )
         {
-            self.stage.handle(Input::Fullscreen(full), now);
+            self.tracker.request();
+        }
+        let next = self
+            .requested_monitor(attached.then_some(previous))
+            .and_then(|target| Display::on(target).ok().map(|display| (target, display)));
+        let (target, display) = match next {
+            Some(next) => next,
+            None => (previous, current?),
+        };
+        self.apply_display(target, display, now)?;
+        if previous == target {
+            self.sample_fullscreen(now);
+        }
+        if matches!(reason, WM_MOVE | WM_DISPLAYCHANGE) {
+            // Windows may reposition a popup itself while changing desktop topology.
+            for (window, expected) in [
+                (&self.render_window, display.rect),
+                (&self.input_window, display.work),
+            ] {
+                let mut actual = RECT::default();
+                // SAFETY: Both HWNDs are owned by this PMv2 thread.
+                unsafe { GetWindowRect(window.0, &mut actual)? };
+                if actual != expected {
+                    window.position(expected)?;
+                }
+            }
         }
         Ok(())
     }
@@ -175,12 +276,20 @@ impl App {
         for input in rx.queue.try_iter().take_while(|_| !rx.quitting()) {
             let now = start.elapsed();
             self.check_cursor_deadline(now)?;
-            self.stage.handle(input, now);
-            self.sync_hook()?;
+            if let Input::MonitorPolicy(policy) = input {
+                if let Err(error) = self.tracker.set_policy(policy, self.render_window.0) {
+                    tracing::warn!(%error, "monitor policy subscription failed");
+                }
+            } else {
+                self.stage.handle(input, now);
+            }
+            self.sync_hook(now)?;
+            self.follow_monitor(now)?;
         }
         if rx.quitting() {
             return Ok(false);
         }
+        let mut cursor_moved = false;
         let mut msg = MSG::default();
         // SAFETY: PeekMessage initializes the MSG and dispatch is on its owning thread.
         while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
@@ -197,6 +306,7 @@ impl App {
                 self.stage.handle(Input::Fullscreen(full), now);
             }
             if msg.hwnd == self.render_window.0 {
+                cursor_moved |= self.tracker.message(&msg);
                 if msg.message == ENVIRONMENT
                     && let Err(error) = self.environment(&msg, now)
                 {
@@ -211,7 +321,16 @@ impl App {
                     self.discard_renderer();
                 }
             }
-            if msg.hwnd == self.input_window.0 {
+            if msg.hwnd == self.input_window.0
+                || msg.hwnd.is_invalid()
+                    && matches!(
+                        msg.message,
+                        hook::MOVE
+                            | hook::DOWN
+                            | hook::POINTER_INTERACTION
+                            | hook::WINDOW_INTERACTION
+                    )
+            {
                 self.pointer_message(&msg, now)?;
             }
             // SAFETY: MSG came from this thread's queue.
@@ -220,10 +339,18 @@ impl App {
             }
         }
         let now = start.elapsed();
+        if let Some(hook) = &self.hook {
+            // Only the current activation can contribute a sample or an installation error.
+            cursor_moved |= hook.take_cursor_update()?;
+        }
+        if cursor_moved && self.user_expanded() {
+            self.sync_cursor(now)?;
+        }
         self.check_cursor_deadline(now)?;
         self.stage.expire(now);
+        self.follow_monitor(now)?;
         dispatch(&mut self.stage);
-        self.sync_hook()?;
+        self.sync_hook(now)?;
         Ok(!rx.quitting())
     }
 
@@ -234,15 +361,15 @@ impl App {
         self.redraw = true;
     }
 
-    fn sync_hook(&mut self) -> Result<(), Error> {
+    fn sync_hook(&mut self, now: Duration) -> Result<(), Error> {
         let expanded = self.stage.arbiter().decision().expanded.is_some();
         if expanded && self.hook.is_none() {
-            self.hook = Some(hook::OutsideHook::start(self.input_window.0)?);
+            self.hook = Some(hook::OutsideHook::start()?);
         }
         if !expanded {
             self.hook = None;
         }
-        Ok(())
+        self.sync_reading_cursor(now)
     }
 
     fn user_expanded(&self) -> bool {
@@ -252,30 +379,49 @@ impl App {
         )
     }
 
-    fn cursor_deadline(&self) -> Option<Duration> {
-        if self.test || self.captured.is_some() || !self.user_expanded() {
-            return None;
+    fn needs_reading_cursor(&self) -> bool {
+        !self.test
+            && !self.tracking_leave
+            && self.captured.is_none()
+            && !self.stage.capturing()
+            && self.user_expanded()
+    }
+
+    fn sync_reading_cursor(&mut self, now: Duration) -> Result<(), Error> {
+        let needed = self.needs_reading_cursor();
+        let Some(hook) = &self.hook else {
+            return Ok(());
+        };
+        if needed == hook.reading_cursor() {
+            return Ok(());
         }
-        // A pending collapse gets one final position check at its own deadline.
-        // Outside the input region, neither a window move nor a hook move is guaranteed.
-        self.stage.collapse_deadline().or_else(|| {
-            (!self.tracking_leave).then_some(self.cursor_checked.saturating_add(CURSOR_RECHECK))
-        })
+        hook.set_reading_cursor(needed);
+        if needed {
+            // Publish interest before sampling. Installation supplies one more sample
+            // if the cursor moved before the worker's subscription was live.
+            self.sync_cursor(now)?;
+            if !self.needs_reading_cursor()
+                && let Some(hook) = &self.hook
+            {
+                hook.set_reading_cursor(false);
+            }
+        }
+        Ok(())
     }
 
     fn input_deadline(&self) -> Option<Duration> {
-        self.stage
-            .next_deadline()
-            .into_iter()
-            .chain(self.cursor_deadline())
-            .min()
+        self.stage.next_deadline()
     }
 
     fn check_cursor_deadline(&mut self, now: Duration) -> Result<(), Error> {
-        if self.cursor_deadline().is_some_and(|at| at <= now) {
+        if !self.test
+            && self.captured.is_none()
+            && self.user_expanded()
+            && self.stage.collapse_deadline().is_some_and(|at| at <= now)
+        {
             self.sync_cursor(now)?;
             self.stage.expire(now);
-            self.sync_hook()?;
+            self.sync_hook(now)?;
         }
         Ok(())
     }
@@ -303,7 +449,10 @@ impl App {
         if self.test || self.captured.is_some() {
             return Ok(());
         }
-        self.cursor_checked = now;
+        #[cfg(test)]
+        {
+            self.cursor_checked = now;
+        }
         let screen = cursor_position();
         let inside = screen.is_some_and(|p| self.input_at(p));
         self.track_leave(inside)?;
@@ -323,7 +472,6 @@ impl App {
     fn pointer_motion(&mut self, screen: POINT, now: Duration) -> Result<(), Error> {
         let p = self.display.point(screen);
         if !self.test && self.captured.is_none() {
-            self.cursor_checked = now;
             let inside = self.input_at(screen);
             if !inside && self.stage.frame().hit(p).is_some() {
                 // A covering HWND can receive the mouse while the global hook still reports moves.
@@ -334,7 +482,7 @@ impl App {
             }
         }
         self.stage.handle(Input::Move(p), now);
-        self.sync_hook()
+        self.sync_hook(now)
     }
 
     fn dismisses_expansion(&self, msg: &MSG) -> bool {
@@ -472,13 +620,21 @@ impl App {
                 .update(&self.input_window, self.display, self.stage.frame())?;
             self.sync_cursor(now)?;
         }
-        self.sync_hook()
+        self.follow_monitor(now)?;
+        self.sync_hook(now)
     }
 
     fn advance(&mut self, dt: f32, now: Duration) -> Result<bool, Error> {
         self.check_cursor_deadline(now)?;
-        let changed = self.stage.advance(dt, now);
-        self.sync_hook()?;
+        let mut changed = self.stage.advance(dt, now);
+        let previous = self.target;
+        self.follow_monitor(now)?;
+        self.sync_hook(now)?;
+        if previous != self.target {
+            // The last collapse frame can release a deferred move. Consume its new
+            // geometry in this draw without advancing the springs a second time.
+            changed |= self.stage.advance(0., now);
+        }
         Ok(changed)
     }
 
@@ -566,6 +722,7 @@ impl App {
                 .update(&self.input_window, self.display, self.stage.frame())?;
         if region_changed || visibility_changed {
             self.sync_cursor(now)?;
+            self.sync_reading_cursor(now)?;
         }
         self.redraw = false;
         if has_blobs {

@@ -60,10 +60,17 @@ impl<M: TextMeasurer> Stage<M> {
         fn button(hit: &Hit) -> Option<(&BlobId, &Owner, &NodeId)> {
             Some((&hit.blob, hit.owner.as_ref()?, &hit.button.as_ref()?.0))
         }
+        let high_contrast = self.frame.high_contrast.is_some();
         self.content.feedback(
             hovered.and_then(button),
             pressed.and_then(button),
             self.reduced,
+            |id| {
+                if high_contrast && let Some(b) = self.bodies.iter_mut().find(|b| b.id == id) {
+                    b.invalidate_content();
+                    self.dirty = true;
+                }
+            },
         );
         let anchor_click = self.arbiter.allows_anchor_click();
         for b in self
@@ -95,6 +102,9 @@ impl<M: TextMeasurer> Stage<M> {
             };
             let capsule =
                 !multi && matches!(b.id, BlobId::Anchor(_)) && (!b.in_expansion || self.reduced);
+            let highlighted = capsule && (hover || down);
+            let mut surface_changed = b.capsule_highlighted != highlighted;
+            b.capsule_highlighted = highlighted;
             b.outline.target = f32::from(capsule && (hover || down && self.reduced));
             if self.reduced {
                 b.surface_alpha.target = match (capsule && down, capsule && hover) {
@@ -110,14 +120,19 @@ impl<M: TextMeasurer> Stage<M> {
                     anchor_click && h.blob == b.id && h.owner.as_ref() == Some(&segment.owner)
                 };
                 let down = multi && pressed.is_some_and(hit);
-                segment.feedback.target = if down {
+                let level = if down {
                     2.
                 } else if multi && hovered.is_some_and(hit) {
                     1.
                 } else {
                     0.
                 };
+                surface_changed |= scene::set_feedback(&mut segment.feedback, level);
                 segment.scale.target = if down && !self.reduced { 0.96 } else { 1. };
+            }
+            if high_contrast && surface_changed {
+                b.invalidate_content();
+                self.dirty = true;
             }
         }
     }
