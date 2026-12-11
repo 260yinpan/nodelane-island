@@ -118,7 +118,7 @@ _Avoid_: Mod、扩展、脚本、Widget
 插件源码顶部的元数据注释块（id、名称、版本、默认**Settings**、**Channel** 声明），无需执行插件即可读取。
 
 **Settings（设置）**:
-插件在 **Header** 中声明默认值、用户在配置文件中覆盖的键值对。
+插件在 **Header** 中显式声明类型、约束与默认值、用户在 `config.toml` 或 **Island 插件与偏好** 中覆盖的非敏感配置项（敏感凭据归入宿主本机凭据库）。
 
 **Native Module（原生模块）**:
 插件随附的预编译 DLL，经 LuaJIT FFI 或 Lua C 模块机制加载。

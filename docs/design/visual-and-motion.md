@@ -251,7 +251,7 @@ Phase 1 演示的电池、下载和告急徽标采用主封面的尺寸与圆角
 | **右键菜单** *（Phase 4 延后项）* | Island 任意区 `WM_RBUTTONUP`（位移 `< 4 DIP`），锚定光标下 `6 DIP` | 宿主统一紧凑菜单：底色 `#141416F2`、`1px` 描边 `#FFFFFF1F`、圆角 `12 DIP`、内边距 `4 DIP`、项高 `30 DIP`、宽 `168–220 DIP`、字号 `13 DIP`；最多 `5` 项，禁止嵌套子菜单 | `scale 0.94→1.00` + `opacity 0→1`，`0.20 s / 1.00` |
 | **拖动 (`Drag`)** | 左键拖多单元胶囊内某单元 = 撕出单 Activity；左键拖单单元 Detached Blob 或右键/`Alt`+左键拖任意 Detached Blob = 整条平移（位移均 `≥ 4 DIP`）；输入窗持有 capture，失 capture 视为原地松手 | 拾起 `1.04×` 跟手；与 Dock **或任意静止 Detached Blob** 之间拉出液桥，`g = 12 DIP` 断开脱离，`g ≤ 6.5 DIP` 吸附、松手按落点插槽无缝合为单条连续胶囊；位置与有序成员持久化为 Placement | 见 2.6 |
 | **滚轮 (`Wheel`)** | 每格 `±120 delta`，**`140 ms` 节流**防触控板连跳 | 悬停 Dock 滚轮可唤出/轮换 `on_demand` Activity（以及超宽上限时轮换焦点单元，`blur` 过渡 + `±6 DIP` 横向轻弹，`0.28 s / 0.85`）；`Expanded` 内吞噬滚轮事件不穿透底层窗口 | `0.28 s / 0.85` |
-| **键盘焦点（不抢焦点）** | 窗口常设 `WS_EX_NOACTIVATE \| WS_EX_TOOLWINDOW \| WS_EX_TOPMOST`，响应 `MA_NOACTIVATE` | 所有鼠标点击/播控操作**绝不夺走**前台应用焦点。**（Phase 4 延后项）**全局快捷键 `Win + Alt + I` 临时激活键盘导航：绘制 `2 DIP` 白色焦点环（`#FFFFFFFF`，外偏移 `2 DIP`），支持 `Tab`/`Enter`/`Space`/`←`/`→`，按 `Esc` 立即收起并 `0 ms` 归还先前 `HWND` 焦点 | 焦点环切入 `0.16 s / 1.00` |
+| **键盘焦点（不抢焦点）** | 窗口常设 `WS_EX_NOACTIVATE \| WS_EX_TOOLWINDOW \| WS_EX_TOPMOST`，响应 `MA_NOACTIVATE` | 所有鼠标点击/播控操作**绝不夺走**前台应用焦点。**（Phase 4 延后项）**全局快捷键（默认 `Win + Alt + I`，可在 `Island 插件与偏好` 中改绑或关闭）临时激活键盘导航：绘制 `2 DIP` 白色焦点环（`#FFFFFFFF`，外偏移 `2 DIP`），支持 `Tab`/`Enter`/`Space`/`←`/`→`，按 `Esc` 立即收起并 `0 ms` 归还先前 `HWND` 焦点 | 焦点环切入 `0.16 s / 1.00` |
 
 ---
 
@@ -285,9 +285,9 @@ Phase 1 演示的电池、下载和告急徽标采用主封面的尺寸与圆角
 
 ## 5. 低打扰与可访问性
 
-### 5.1 降低动态效果（Windows“动画效果”关闭）
+### 5.1 降低动态效果（默认跟随 Windows“动画效果”，支持三态覆盖）
 
-监听 `SPI_GETCLIENTAREAANIMATION` 与 `WM_SETTINGCHANGE`（热切换生效），**复用同一套弹簧管线**（不引入独立非弹簧动画路径）：
+监听 `SPI_GETCLIENTAREAANIMATION` 与 `WM_SETTINGCHANGE`（热切换生效），并在 `Island 插件与偏好` 中支持三态策略：**`跟随系统`（默认） / `始终降低动态` / `始终完整动效`**。生效时**复用同一套弹簧管线**（不引入独立非弹簧动画路径）：
 - **形变替代**：所有形变切换为快响应临界阻尼弹簧（`response = 0.12 s, dampingFraction = 1.00`，零回弹），强制 `k_meta = 0`（无液态粘连），禁用全部缩放（`scale = 1.00`）与模糊（`blur = 0 DIP`）。
 - **微交互替代**：悬停与按下禁用缩放（`scale = 1.00`），仅保留描边/底色明度临界阻尼过渡（`response = 0.08 s, dampingFraction = 1.00`）。
 - **内容过渡替代**：`numeric`、`blur`、`fade` 全部降级为临界阻尼纯透明度过渡（`response = 0.10 s, dampingFraction = 1.00`，`blur = 0 DIP`、零位移、零缩放）。

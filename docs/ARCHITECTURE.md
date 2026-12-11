@@ -28,7 +28,7 @@ crates/
                   Lua 表 ↔ View 转换、事件回调、热重载、Safe Mode、island.h ABI
   island-win/     Win32 窗口 · DirectComposition · D3D11/D2D/DirectWrite 渲染 ·
                   输入与命中测试 · 显示器/DPI/全屏检测
-  island/         二进制：组装、托盘、配置、Placement 持久化、单实例、日志
+  island/         二进制：组装、托盘、Island 插件与偏好、配置、Placement 持久化、单实例、日志
 libs/               官方库（Rust cdylib 编译的 Lua C 模块，只用公开契约）：
                     island-http · island-process · island-utf8 · island-media · island-power · …
 sdk/
@@ -79,7 +79,7 @@ flowchart LR
 
 - 平时 UI 线程阻塞在 `MsgWaitForMultipleObjectsEx` 上：等 Win32 消息或插件快照的事件句柄。**没有动画就没有帧。**
 - 有活动弹簧时以 `DCompositionWaitForCompositorClock` 等待合成器节拍，醒来先排空输入消息，再推进闭式解析弹簧、插值布局、绘制并调用 `Present(1, 0)`。所有弹簧静止后退出动画循环。
-- 动画全部由宿主的弹簧完成，而不是 DirectComposition 的关键帧动画：弹簧可被随时打断并从当前速度续接（见 [ADR-0004](adr/0004-host-owns-all-animation.md)）。当系统开启“降低动态效果”（`SPI_GETCLIENTAREAANIMATION == false`）时，复用同一套弹簧管线，切换为快响应临界阻尼预设（`0.12 s / 1.00`、`k_meta = 0`、无缩放与模糊），不引入第二套动画机制。
+- 动画全部由宿主的弹簧完成，而不是 DirectComposition 的关键帧动画：弹簧可被随时打断并从当前速度续接（见 [ADR-0004](adr/0004-host-owns-all-animation.md)）。降低动态效果默认跟随系统 `SPI_GETCLIENTAREAANIMATION`（Phase 4 支持在 `Island 插件与偏好` 中按三态覆盖：`跟随系统` / `始终降低动态` / `始终完整动效`），生效时复用同一套弹簧管线，切换为快响应临界阻尼预设（`0.12 s / 1.00`、`k_meta = 0`、无缩放与模糊），不引入第二套动画机制。
 
 ## 渲染管线
 
@@ -103,7 +103,7 @@ GPU 设备丢失（`DXGI_ERROR_DEVICE_REMOVED/RESET/HUNG`）时整条管线重�
 - Expanded 打开时，专用线程安装 `WH_MOUSE_LL` 并订阅外部 WinEvent。移动消息合并，鼠标按下与窗口交互分别投递，收起时一并卸载钩子。只接受可见外部窗口自身的事件，菜单还可由其菜单或系统菜单对象报告。捕获、移动尺寸和菜单事件的窗口进程必须与光标下根窗口的进程相同。前台激活要求顶层窗口，两者进程不同时再核对当前前台窗口。
 - UI 线程按当帧轮廓和该点的实际窗口判定岛内外。岛外鼠标按下立即收起。用户展开的 Activity 在阅读保护区内会忽略窗口交互，保护区包括锚点与展开体的容错框，以及指针尚未移开时的原点击点。展开中的 Alert 仅响应与光标下进程相关的激活、捕获或移动尺寸，菜单事件保留 Alert 的停留期限。
 - 输入窗释放捕获、区域变化或收到 `WM_MOUSELEAVE` 后，核对当前光标并更新 `TME_LEAVE`。用户展开的 Activity 失去输入窗跟踪、又没有收起倒计时时，消息等待每 `50 ms` 复核一次光标，覆盖 UIPI 下低级钩子无回调的外圈。越出容错框后只等待 `450 ms` 收起期限，到期复核一次。重新进入输入窗即恢复事件驱动。复核本身不请求渲染帧。
-- 键盘导航、自绘右键弹窗与高对比度系统色映射统一归入 Phase 4：平时窗口永不激活（`MA_NOACTIVATE`），绝不抢前台焦点。
+- 键盘导航、自绘右键紧凑菜单与高对比度系统色映射统一归入 Phase 4：平时窗口永不激活（`MA_NOACTIVATE`），绝不抢前台焦点。
 - Per-Monitor-V2 DPI；处理 `WM_DPICHANGED`、`WM_DISPLAYCHANGE`、显示器热插拔、`TaskbarCreated`（Explorer 重启）、睡眠唤醒。
 - **事件驱动全屏检测**（零轮询）：通过 `SetWinEventHook`（`EVENT_SYSTEM_FOREGROUND`、`EVENT_OBJECT_LOCATIONCHANGE`）与 AppBar 通知 `ABN_FULLSCREENAPP` 触发检查，事件到达时判定前台窗口是否完全覆盖目标显示器并核对 `SHQueryUserNotificationState`。
 
@@ -154,7 +154,7 @@ Arbiter 是 core 中的纯函数：`(Activity 集合, Alert 队列, Channel 用�
 | `island.media` | 官方原生库 | `GlobalSystemMediaTransportControlsSessionManager` | 正在播放、封面、进度、控制 |
 | `island.power` | 官方原生库 | `Windows.System.Power` / `GetSystemPowerStatus` | 电量、充电 |
 | `island.devices` | 官方原生库 | `DeviceWatcher`（蓝牙/音频端点） | 连接/断开 |
-| `island.notifications` | 官方原生库 | `UserNotificationListener` | **需要包身份**（sparse package），推迟到 Phase 4 |
+| `island.notifications` | 官方原生库 | `UserNotificationListener` | **需要包身份**（sparse package），推迟到 Phase 5 |
 
 其余一切（麦克风/摄像头占用、CPU、窗口事件、键盘状态……）由插件用 FFI 或原生模块自行实现。内核 crate 不依赖任何业务 WinRT 命名空间。
 
@@ -165,10 +165,11 @@ Arbiter 是 core 中的纯函数：`(Activity 集合, Alert 队列, Channel 用�
 | `%APPDATA%\Island\config.toml` | 全局设置、`[plugins.<id>]`（`enabled`/`priority`）、`[plugins.<id>.channels.<channel>]` Channel 策略覆盖与 `[plugins.<id>.settings]` 设置覆盖、额外插件目录 |
 | `%APPDATA%\Island\plugins\` | 默认插件目录 |
 | `%LOCALAPPDATA%\Island\logs\` | 日志、崩溃记录 |
-| `%LOCALAPPDATA%\Island\state\` | Safe Mode 标记、`placement.toml`（Detached Blob 的 Placement） |
+| `%LOCALAPPDATA%\Island\state\` | Safe Mode 标记、`placement.toml`（Detached Blob 的 Placement）与易变运行态缓存（最近自报 Priority、插件状态缓存） |
 | `%LOCALAPPDATA%\Island\shadow\` | 原生 DLL 影子拷贝 |
+| Windows 凭据库（CredMan / DPAPI） | 宿主 `island.secrets` 按插件 `@id` 隔离托管的敏感凭据（API Key / Token），绝不明文写入 `config.toml` |
 
-配置文件同样被热重载。没有设置界面：编辑 TOML 即生效（托盘菜单提供“打开配置”“打开插件目录”“重载全部”）。
+配置文件同样被热重载。用户既可直接编辑 TOML 立即生效，也可通过按需打开、关窗即毁的 **`Island 插件与偏好`** 窗口管理插件生命周期、健康诊断、类手机式 Channel 打扰策略、Dock 顺位与两层契约 Settings（即时生效、保注释差分写回 `config.toml` 并支持单项 `↺` 复原；详见 [ADR-0011](adr/0011-plugin-preferences-two-tier-contract.md) 与 [preferences-and-plugins.md](design/preferences-and-plugins.md)）。托盘菜单提供“打开插件与偏好”“重载全部插件”“暂停/恢复显示”“打开插件目录”“编辑 config.toml”“退出”。
 
 ## 测试策略
 

@@ -35,4 +35,4 @@
 - ARCHITECTURE「服务」一节改为「官方库」。Phase 3 的交付物变为 workspace 内的 `cdylib` 库加官方插件。
 - 内核 crate 不依赖 `Windows.Media.*`、`Windows.Devices.*`、`Windows.System.Power`。这些依赖只出现在各官方库 crate 中。
 - 媒体封面等图像由库以字节串交给插件，插件线程再经 `ui.image` 解码，UI 线程不变量不受影响。
-- `island.notifications` 仍需要进程具备包身份（sparse package）。它属于官方库，但依赖 Phase 4 的签名与注册。
+- `island.notifications` 仍需要进程具备包身份（sparse package）。它属于官方库，但依赖 Phase 5 的签名与注册。

@@ -9,4 +9,4 @@
 
 ## Consequences
 
-没有设置界面：用户在 `config.toml` 的 `[plugins.<id>]` 中覆盖 Header 里声明的默认 Settings。
+不内置插件代码编辑器、编译器或插件市场，源码仍通过外部编辑器与热重载维护。配置与凭据分层持久化：非敏感偏好仍以 `config.toml` 为唯一文本载体，用户既可直接编辑 `[plugins.<id>]` 覆盖 Header 里声明的默认 Settings 与 Channel 策略，也可通过 Phase 4 的 `Island 插件与偏好` 双向无损管理（详见 [ADR-0011](0011-plugin-preferences-two-tier-contract.md)）。

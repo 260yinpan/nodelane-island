@@ -46,15 +46,21 @@
 
 退出条件：每个官方库与官方插件只用公开契约实现（不得调用宿主内部接口）；内核 crate 的依赖树中不出现 `Windows.Media.*`、`Windows.Devices.*`、`Windows.System.Power`。
 
-## Phase 4 — 打磨与分发
+## Phase 4 — 打磨
 
-- 托盘菜单、开机自启、单实例、事件驱动全屏隐藏、降低动态效果（快响应临界阻尼弹簧）。
-- 延后交互与可访问性：多显示器策略（主屏 / 跟随光标 / 跟随前台窗口）、自绘右键紧凑菜单、全局快捷键 `Win+Alt+I` 键盘焦点环导航、Windows 高对比度系统色映射。
+- 托盘菜单、开机自启、单实例（二次启动前置 `Island 插件与偏好`）、事件驱动全屏隐藏、降低动态效果（三态策略：默认跟随系统 / 始终降低动态 / 始终完整动效，复用快响应临界阻尼弹簧）。
+- 延后交互与可访问性：多显示器策略（主屏 / 跟随光标 / 跟随前台窗口）、自绘右键紧凑菜单、全局快捷键（默认 `Win+Alt+I`，支持可选改绑与冲突检测）键盘焦点环导航、Windows 高对比度系统色映射。
+- `Island 插件与偏好`（[ADR-0011](adr/0011-plugin-preferences-two-tier-contract.md)、[preferences-and-plugins.md](design/preferences-and-plugins.md)）：独立按需 Win11 窗口（呼出即建、关窗即毁）；跨插件类手机式 Channel 打扰治理与全屏穿透白名单、Dock 镜面拖拽 Priority 编排与 Detached Blob 归位、6 种插件运行/健康诊断与 Safe Mode 自愈；两层微内核偏好契约（Header 显式 `==Settings==`/`==Channels==` 声明 + 运行期按需 `island.preferences` / `island.prefs` 声明式高阶页面 + 宿主原生 `island.secrets` 本机加密凭据库 + `island.preview` 运行态真实业务视图预览，不做宿主合成兜底）；即时生效、防抖保注释差分写回与单项 `↺` 复原，并同步 5 个官方插件、`sdk/examples/` 示例与 LuaLS 契约。
+
+退出条件：[qa-checklist.md](qa-checklist.md) 全部通过；通过 `Island 插件与偏好` 与直接编辑 `config.toml` 均能热生效且保持一致；关窗后 Island 空闲仍满足 0 帧与内存预算。
+
+## Phase 5 — 分发
+
 - 分发与信任链：统一动态 UCRT（`/MD`）及 VC++ 运行库检查/随附；便携 zip（`island.exe` + `lua51.dll`）与可选安装器；**代码签名**（降低 `WH_MOUSE_LL` + 动态加载 DLL + 全局热键引发的 SmartScreen / 杀软误报）。
 - 可选：基于已签名证书注册 sparse package 获取包身份，解锁 `island.notifications`。
 
-退出条件：[qa-checklist.md](qa-checklist.md) 全部通过。
+退出条件：便携 zip 与可选安装器在干净 Windows 11 环境中开箱运行、签名校验通过且无缺运行库报错（若启用 sparse package，包身份注册与 `island.notifications` 验证通过）。
 
 ## 暂不做
 
-插件市场、内置设置界面、内置编辑器/编译器、跨平台、Island 内文本输入、插件自定义着色器（候选：信任模型下可开放 HLSL 节点，待核心稳定后评估）。
+插件市场、内置编辑器/编译器、跨平台、Island 内文本输入、插件自定义着色器（候选：信任模型下可开放 HLSL 节点，待核心稳定后评估）。
