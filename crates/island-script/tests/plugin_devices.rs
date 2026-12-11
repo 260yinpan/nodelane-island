@@ -4,9 +4,13 @@
 mod support;
 
 use island_core::{
-    activity::{AlertId, AlertSnapshot, ChannelPolicy, HostCommand, InterruptionLevel},
+    activity::{
+        AlertId, AlertSnapshot, BANNER_DURATION, ChannelPolicy, DEFAULT_ALERT_TTL, HostCommand,
+        InterruptionLevel, PEEK_DURATION, PROMINENT_MAX_DURATION,
+    },
+    arbiter::{Arbiter, ChannelOverride, Owner},
     layout::{self, CompactKind, Layout, Monospace, Paint, Primitive, Slot},
-    view::{CanvasOp, Color, Rect, Size},
+    view::{CanvasOp, Color, Rect, Size, TextStyle},
 };
 use island_script::{PluginEvent, PluginHost, SettingsUpdate, UnloadResult, discover};
 use std::{
@@ -147,6 +151,15 @@ local function record(line)
   assert(file:write(line, "\n"))
   assert(file:close())
 end
+local on, alert = island.on, island.alert
+island.on = function(event, fn)
+  if event == "island.devices" then record("on " .. event) end
+  return on(event, fn)
+end
+island.alert = function(spec)
+  assert(spec.duration == nil and spec.ttl == nil, "expected host Alert timing")
+  return alert(spec)
+end
 local function row(id, online, kind)
   kind = kind or id
   return { id="endpoint/" .. id, kind=kind, name=kind .. " wireless peripheral with a long display name",
@@ -208,7 +221,10 @@ enum Startup {
 
 impl Devices {
     fn new(startup: Startup) -> Self {
-        let files = installation();
+        Self::from_installation(installation(), startup)
+    }
+
+    fn from_installation(files: Fixture, startup: Startup) -> Self {
         let (ready, resume) = (Gate::new(), Gate::new());
         let module = files.dir.join("plugins/island");
         fs::create_dir(&module).unwrap();
@@ -294,12 +310,26 @@ const KINDS: [(&str, &str, &str); 7] = [
     ("unrecognized", "Bluetooth", "蓝牙设备"),
 ];
 
-fn device_id(device: &str) -> AlertId {
-    AlertId::new("devices", &format!("device:endpoint/{device}"))
+#[derive(Clone, Copy)]
+enum Change {
+    Connected,
+    Disconnected,
 }
 
-fn alert<'a>(commands: &'a [HostCommand], device: &str, channel: &str) -> &'a AlertSnapshot {
-    let id = device_id(device);
+use Change::{Connected, Disconnected};
+
+impl Change {
+    fn id(self, device: &str) -> AlertId {
+        let direction = match self {
+            Connected => "on",
+            Disconnected => "off",
+        };
+        AlertId::new("devices", &format!("device:{direction}:endpoint/{device}"))
+    }
+}
+
+fn alert<'a>(commands: &'a [HostCommand], device: &str, change: Change) -> &'a AlertSnapshot {
+    let id = change.id(device);
     let snapshot = commands
         .iter()
         .find_map(|cmd| match cmd {
@@ -307,9 +337,13 @@ fn alert<'a>(commands: &'a [HostCommand], device: &str, channel: &str) -> &'a Al
             _ => None,
         })
         .unwrap_or_else(|| panic!("missing {id:?} in {commands:?}"));
+    let channel = match change {
+        Connected => "connected",
+        Disconnected => "disconnected",
+    };
     assert_eq!(snapshot.channel.as_ref(), channel);
-    assert_eq!(snapshot.duration, Some(Duration::from_secs(3)));
-    assert_eq!(snapshot.ttl, Duration::from_secs(10));
+    assert_eq!(snapshot.duration, None);
+    assert_eq!(snapshot.ttl, DEFAULT_ALERT_TTL);
     snapshot
 }
 
@@ -320,13 +354,15 @@ fn placed(layout: &Layout, slot: Slot) -> impl Iterator<Item = &Primitive> {
         .filter(move |p| p.path.slot == slot)
 }
 
-fn text(layout: &Layout, slot: Slot, expected: &str) -> Option<Color> {
-    placed(layout, slot)
+fn check_text(layout: &Layout, slot: Slot, expected: &str, style: TextStyle, color: Color) -> Rect {
+    let (text, rect) = placed(layout, slot)
         .find_map(|p| match &p.paint {
-            Paint::Text(run) if run.text.content.as_ref() == expected => Some(run.text.color),
+            Paint::Text(run) if run.text.content.as_ref() == expected => Some((&run.text, p.rect)),
             _ => None,
         })
-        .unwrap_or_else(|| panic!("missing {expected:?} in {slot:?}: {layout:?}"))
+        .unwrap_or_else(|| panic!("missing {expected:?} in {slot:?}: {layout:?}"));
+    assert_eq!((text.style, text.color), (style, Some(color)), "{expected}");
+    rect
 }
 
 fn symbol(layout: &Layout, slot: Slot, name: &str) -> Option<Color> {
@@ -377,11 +413,20 @@ fn layouts(a: &AlertSnapshot) -> (Layout, Layout) {
 
 fn check_battery(compact: &Layout, expanded: &Layout, percent: u8, color: Color) {
     let label = format!("{percent}%");
-    assert_eq!(
-        text(compact, Slot::CompactTrailing, &label),
-        Some(Color::SEMANTIC_POSITIVE)
+    check_text(
+        compact,
+        Slot::CompactTrailing,
+        &label,
+        TextStyle::Metric,
+        color,
     );
-    text(expanded, Slot::Trailing, &label);
+    check_text(
+        expanded,
+        Slot::Trailing,
+        &label,
+        TextStyle::Metric,
+        Color::TEXT_PRIMARY,
+    );
     let rings: Vec<_> = placed(expanded, Slot::Trailing)
         .filter_map(|p| match p.paint {
             Paint::Ring(r) => Some((r.value, r.color, p.rect.width, p.rect.height)),
@@ -389,6 +434,21 @@ fn check_battery(compact: &Layout, expanded: &Layout, percent: u8, color: Color)
         })
         .collect();
     assert_eq!(rings, [(f32::from(percent) / 100., Some(color), 22., 22.)]);
+}
+
+fn check_icon(compact: &Layout, expanded: &Layout, name: &str, color: Color, background: Color) {
+    assert_eq!(symbol(compact, Slot::CompactLeading, name), Some(color));
+    assert_eq!(symbol(expanded, Slot::Leading, name), Some(color));
+    let fill = CanvasOp::Rect {
+        rect: Rect::new(0., 0., 52., 52.),
+        corner: 14.,
+        color: background,
+    };
+    assert!(
+        placed(expanded, Slot::Leading)
+            .any(|p| matches!(&p.paint, Paint::Canvas(c) if c.ops.contains(&fill))),
+        "missing badge fill {background:?}"
+    );
 }
 
 #[test]
@@ -400,39 +460,72 @@ fn both_presentations_place_the_device_kind_name_status_and_settled_battery() {
             .join(",")
     };
     for online in [true, false] {
-        let channel = if online { "connected" } else { "disconnected" };
+        let change = if online { Connected } else { Disconnected };
         devices.hold_after_events(|| {
             devices.changed(&format!("s.events = {{{}}}", rows(online)));
             // The event carries no battery. Only the later snapshot has it. A disconnected
             // device may remain in list() with connected=false, or disappear altogether.
             devices.data(&format!("s.rows = {{{}}}", rows(online)));
             devices.data(if online {
-                "s.rows[1].battery = 85; s.rows[2].battery = 15"
+                "s.rows[1].battery = 21; s.rows[2].battery = 20"
             } else {
                 "table.remove(s.rows, 1)"
             });
         });
         devices.resume.open();
         let commands = devices.settled();
-        assert_eq!(commands.len(), KINDS.len(), "{commands:?}");
+        let commands_per_device = if online { 1 } else { 2 };
+        assert_eq!(
+            commands.len(),
+            commands_per_device * KINDS.len(),
+            "{commands:?}"
+        );
         for (id, icon, label) in KINDS {
-            let a = alert(&commands, id, channel);
+            if !online {
+                assert!(commands.contains(&HostCommand::Dismiss(Connected.id(id))));
+            }
+            let a = alert(&commands, id, change);
             let (compact, expanded) = layouts(a);
             let name = format!("{id} wireless peripheral with a long display name");
-            for (l, slot) in [(&compact, Slot::CompactLeading), (&expanded, Slot::Leading)] {
-                symbol(l, slot, icon);
-            }
-            text(&compact, Slot::CompactLeading, &name);
-            text(&expanded, Slot::Center, &name);
+            let (color, background) = if online {
+                (
+                    Color::ACCENT_DEFAULT,
+                    Color::ACCENT_DEFAULT.with_alpha(0.20),
+                )
+            } else {
+                (Color::TEXT_SECONDARY, Color::SURFACE_SUBTLE)
+            };
+            check_icon(&compact, &expanded, icon, color, background);
+            check_text(
+                &compact,
+                Slot::CompactLeading,
+                &name,
+                TextStyle::Label,
+                Color::TEXT_PRIMARY,
+            );
+            let title = check_text(
+                &expanded,
+                Slot::Center,
+                &name,
+                TextStyle::Title,
+                Color::TEXT_PRIMARY,
+            );
             let subtitle = if online {
                 format!("已连接 · {label}")
             } else {
                 format!("{label}已断开连接")
             };
-            text(&expanded, Slot::Center, &subtitle);
+            let subtitle = check_text(
+                &expanded,
+                Slot::Center,
+                &subtitle,
+                TextStyle::Subtitle,
+                Color::TEXT_SECONDARY,
+            );
+            assert_eq!(title.x, subtitle.x, "unaligned Center text for {id}");
             let battery = match (online, id) {
-                (true, "headphones") => Some((85, Color::SEMANTIC_POSITIVE)),
-                (true, "speaker") => Some((15, Color::SEMANTIC_WARNING)),
+                (true, "headphones") => Some((21, Color::SEMANTIC_POSITIVE)),
+                (true, "speaker") => Some((20, Color::SEMANTIC_WARNING)),
                 _ => None,
             };
             if let Some((percent, color)) = battery {
@@ -441,13 +534,22 @@ fn both_presentations_place_the_device_kind_name_status_and_settled_battery() {
                 assert!(
                     !placed(&expanded, Slot::Trailing).any(|p| matches!(p.paint, Paint::Ring(_)))
                 );
-                text(
+                check_text(
                     &compact,
                     Slot::CompactTrailing,
                     if online { "已连接" } else { "已断开" },
+                    TextStyle::Label,
+                    if online {
+                        Color::SEMANTIC_POSITIVE
+                    } else {
+                        Color::TEXT_TERTIARY
+                    },
                 );
                 if online {
-                    symbol(&expanded, Slot::Trailing, "Check");
+                    assert_eq!(
+                        symbol(&expanded, Slot::Trailing, "Check"),
+                        Some(Color::SEMANTIC_POSITIVE)
+                    );
                 }
             }
         }
@@ -455,10 +557,62 @@ fn both_presentations_place_the_device_kind_name_status_and_settled_battery() {
 }
 
 #[test]
+fn arbiter_replaces_a_hovered_banner_with_a_peek_and_honors_the_reconnection_level() {
+    let devices = Devices::new(Startup::Ready);
+    let mut arbiter = Arbiter::default();
+    let mut policy = devices.host.plugins()[0].policy.clone();
+    arbiter.configure("devices".into(), policy.clone(), Duration::ZERO);
+
+    let change = |arbiter: &mut Arbiter, online: bool, now| {
+        devices.changed(&format!(
+            "s.rows = {{row('phone', {online})}}; s.events = s.rows"
+        ));
+        for command in devices.settled() {
+            arbiter.command(command, now);
+        }
+    };
+    let banner = Owner::Alert(Connected.id("phone"));
+    change(&mut arbiter, true, Duration::ZERO);
+    assert_eq!(arbiter.decision().expanded.as_ref(), Some(&banner));
+    assert_eq!(arbiter.next_deadline(), Some(BANNER_DURATION));
+    arbiter.banner_hover(true, Duration::from_secs(1));
+    let now = BANNER_DURATION + Duration::from_secs(1);
+    arbiter.expire(now);
+    assert_eq!(arbiter.decision().expanded.as_ref(), Some(&banner));
+
+    change(&mut arbiter, false, now);
+    assert!(arbiter.alert(&Connected.id("phone")).is_none());
+    assert_eq!(arbiter.decision().expanded, None);
+    assert_eq!(
+        arbiter.decision().dock,
+        [Owner::Alert(Disconnected.id("phone"))]
+    );
+    assert_eq!(arbiter.next_deadline(), Some(now + PEEK_DURATION));
+    assert_eq!(arbiter.drain_notices().next(), None);
+
+    policy.overrides.insert(
+        "connected".into(),
+        ChannelOverride {
+            level: Some(InterruptionLevel::Prominent),
+            ..Default::default()
+        },
+    );
+    arbiter.configure("devices".into(), policy, now);
+    change(&mut arbiter, true, now);
+    assert!(arbiter.alert(&Disconnected.id("phone")).is_none());
+    assert_eq!(arbiter.decision().expanded, Some(banner));
+    assert_eq!(arbiter.next_deadline(), Some(now + PROMINENT_MAX_DURATION));
+    assert_eq!(arbiter.drain_notices().next(), None);
+}
+
+#[test]
 fn bursts_rearm_only_the_same_device_and_idle_does_no_work() {
     let devices = Devices::new(Startup::Ready);
     assert_eq!(devices.settled(), []);
-    assert_eq!(devices.trace(), "list\nwatch island.devices\n");
+    assert_eq!(
+        devices.trace(),
+        "list\non island.devices\nwatch island.devices\n"
+    );
     devices.hold_after_events(|| {
         // Both phones share their kind and display name. Only their endpoint ids differ.
         devices
@@ -469,7 +623,7 @@ fn bursts_rearm_only_the_same_device_and_idle_does_no_work() {
     devices.resume.open();
     let commands = devices.settled();
     assert_eq!(commands.len(), 1, "{commands:?}");
-    alert(&commands, "phone", "connected");
+    alert(&commands, "phone", Connected);
     let trace = devices.trace();
     let count = |call| trace.lines().filter(|line| *line == call).count();
     assert_eq!(count("poll"), 2);
@@ -493,7 +647,7 @@ fn settings_suppress_disconnect_dismiss_the_old_alert_and_recolor_the_next_conne
     let commands = devices.settled();
     assert_eq!(commands.len(), 1);
     assert_eq!(
-        alert(&commands, "headphones", "connected").accent,
+        alert(&commands, "headphones", Connected).accent,
         Some(Color::ACCENT_DEFAULT)
     );
 
@@ -502,7 +656,7 @@ fn settings_suppress_disconnect_dismiss_the_old_alert_and_recolor_the_next_conne
     devices.changed("s.rows = {row('headphones', false)}; s.events = {row('headphones', true)}");
     assert_eq!(
         devices.settled(),
-        [HostCommand::Dismiss(device_id("headphones"))]
+        [HostCommand::Dismiss(Connected.id("headphones"))]
     );
 
     devices.hold_after_events(|| {
@@ -512,23 +666,69 @@ fn settings_suppress_disconnect_dismiss_the_old_alert_and_recolor_the_next_conne
     devices.resume.open();
     let commands = devices.settled();
     assert_eq!(commands.len(), 1);
-    let a = alert(&commands, "headphones", "connected");
-    let accent = Some(Color::rgba(0xFFD6_0AFF));
-    assert_eq!(a.accent, accent);
+    let a = alert(&commands, "headphones", Connected);
+    let accent = Color::rgb(0xFFD60A);
+    assert_eq!(a.accent, Some(accent));
     let (compact, expanded) = layouts(a);
-    assert_eq!(symbol(&compact, Slot::CompactLeading, "Headphones"), accent);
-    assert_eq!(symbol(&expanded, Slot::Leading, "Headphones"), accent);
-    let fill = CanvasOp::Rect {
-        rect: Rect::new(0., 0., 52., 52.),
-        corner: 14.,
-        color: Color::rgba(0xFFD6_0A33),
-    };
-    assert!(
-        placed(&expanded, Slot::Leading)
-            .any(|p| matches!(&p.paint, Paint::Canvas(c) if c.ops.contains(&fill))),
-        "missing 20% accent fill on the recolored badge"
+    check_icon(
+        &compact,
+        &expanded,
+        "Headphones",
+        accent,
+        accent.with_alpha(0.20),
     );
     check_battery(&compact, &expanded, 15, Color::SEMANTIC_WARNING);
+}
+
+#[test]
+fn invalid_accents_warn_once_per_setting_and_dark_accents_color_both_presentations() {
+    let files = installation();
+    fs::write(
+        files.dir.join("config.toml"),
+        "[plugins.devices.settings]\naccent = 42\n",
+    )
+    .unwrap();
+    let mut devices = Devices::from_installation(files, Startup::Ready);
+    assert_eq!(devices.settled(), []);
+    assert_eq!(devices.trace().matches("accent").count(), 1);
+    for (index, (setting, rgb, warnings)) in [
+        (None, Color::ACCENT_DEFAULT, 1),
+        (Some("#12345"), Color::ACCENT_DEFAULT, 2),
+        (Some("#123456zz"), Color::ACCENT_DEFAULT, 3),
+        (Some("#102870"), Color::rgb(0x102870), 3),
+        (Some("#0000ff40"), Color::rgb(0x0000FF), 3),
+        (Some("#000000"), Color::rgb(0x000000), 3),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if let Some(accent) = setting {
+            update_settings(&mut devices.host, accent, true);
+        }
+        let id = index.to_string();
+        devices.changed(&format!(
+            "local dev = row('{id}', true, 'headphones'); table.insert(s.rows, dev); s.events = {{dev}}"
+        ));
+        let commands = devices.settled();
+        assert_eq!(commands.len(), 1, "{commands:?}");
+        let a = alert(&commands, &id, Connected);
+        let accent = a.accent.expect("connected Alert accent");
+        assert_eq!(accent, rgb.guarded_accent());
+        assert!(accent.contrast_on_black() >= 4.5);
+        if rgb.contrast_on_black() < 4.5 {
+            let [r, g, b] = [accent.r, accent.g, accent.b].map(f32::from);
+            assert!((r.min(g).min(b) + r.max(g).max(b)) / 510. >= 0.58);
+        }
+        let (compact, expanded) = layouts(a);
+        check_icon(
+            &compact,
+            &expanded,
+            "Headphones",
+            accent,
+            accent.with_alpha(0.20),
+        );
+        assert_eq!(devices.trace().matches("accent").count(), warnings);
+    }
 }
 
 #[test]
@@ -543,7 +743,10 @@ fn unload_cancels_the_native_watch_and_each_outstanding_timer() {
     assert_eq!(devices.host.unload("devices"), UnloadResult::Exited);
     let trace = devices.trace();
     let (setup, cleanup) = trace.split_once("after 250\nafter 250\n").expect(&trace);
-    assert_eq!(setup, "list\nwatch island.devices\npoll\n");
+    assert_eq!(
+        setup,
+        "list\non island.devices\nwatch island.devices\npoll\n"
+    );
     let mut cancellations: Vec<_> = cleanup.lines().collect();
     cancellations.sort_unstable();
     assert_eq!(
@@ -560,7 +763,7 @@ fn watch_failure_is_reported_and_leaves_the_plugin_quiet() {
     assert_eq!(devices.settled(), []);
     let trace = devices.trace();
     let warning = trace
-        .strip_prefix("list\nwatch island.devices\n")
+        .strip_prefix("list\non island.devices\nwatch island.devices\n")
         .expect(&trace);
     assert_eq!(warning.lines().count(), 1, "{warning}");
     assert!(warning.contains("fixture watch failure"), "{warning}");
@@ -578,7 +781,7 @@ fn a_failed_list_preserves_the_first_real_change_and_last_known_state() {
     );
     let commands = devices.settled();
     assert_eq!(commands.len(), 1);
-    alert(&commands, "phone", "connected");
+    alert(&commands, "phone", Connected);
 
     devices.changed("s.rows = nil; s.events = {row('phone', false)}");
     assert_eq!(devices.settled(), []);
@@ -586,6 +789,34 @@ fn a_failed_list_preserves_the_first_real_change_and_last_known_state() {
 
     devices.changed("s.rows = {}; s.events = {row('phone', false)}");
     let commands = devices.settled();
-    assert_eq!(commands.len(), 1);
-    alert(&commands, "phone", "disconnected");
+    assert_eq!(commands.len(), 2);
+    assert_eq!(commands[0], HostCommand::Dismiss(Connected.id("phone")));
+    alert(&commands, "phone", Disconnected);
+}
+
+#[test]
+fn a_cold_list_failure_discards_guesses_and_rebuilds_the_baseline_around_pending_devices() {
+    let devices = Devices::new(Startup::ListError);
+    devices.changed("s.events = {row('phone', true), row('camera', true), row('speaker', false)}");
+    assert_eq!(devices.settled(), []);
+    assert_eq!(devices.trace().matches("fixture list failure").count(), 4);
+
+    // The phone's failed connection must not consume its first confirmed disconnect.
+    // The microphone still has a pending connection when the phone establishes the baseline.
+    devices.changed(
+        "s.rows = {row('camera', true), row('speaker', false), row('microphone', true)};
+         s.events = {row('phone', false), row('microphone', true)}",
+    );
+    let commands = devices.settled();
+    assert_eq!(commands.len(), 2, "{commands:?}");
+    alert(&commands, "phone", Disconnected);
+    alert(&commands, "microphone", Connected);
+
+    devices.changed(
+        "s.rows = {row('speaker', true)}; s.events = {row('camera', false), row('speaker', true)}",
+    );
+    let commands = devices.settled();
+    assert_eq!(commands.len(), 2, "{commands:?}");
+    alert(&commands, "camera", Disconnected);
+    alert(&commands, "speaker", Connected);
 }
