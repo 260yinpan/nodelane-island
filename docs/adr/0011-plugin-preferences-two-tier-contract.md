@@ -40,4 +40,4 @@ Island 的显示模型围绕 **Channel**、**打扰等级**、**Priority** 与 *
 - 修订 [ADR-0005](0005-plugins-are-files-no-builtin-tooling.md) 的 Consequences：继续坚持“不内置代码编辑器与编译器”，但由 `Island 插件与偏好` 与 `config.toml` 双向无损协同。
 - `island-script` 需在 Phase 4 升级 Header 解析器支持显式 `==Settings==` 与 `==Channels==` 扩展字段、新增 `island.preferences` / `island.prefs` / `island.preview` / `island.secrets` 契约并同提交同步 [island.d.lua](../../sdk/lua/island.d.lua)、[PLUGIN_API.md](../PLUGIN_API.md)、5 个官方插件与 `sdk/examples/` 示例。
 - `island` 二进制负责组装 `Island 插件与偏好` 窗口，隔离于 `island-win`（Island 顶层渲染热路径）与 `island-script`（插件运行时）之间，维持既有单向依赖图不变。
-- `Island 插件与偏好` 窗口自身的底层 UI 渲染技术选型待 Phase 4 实现前另行确立 ADR。
+- `Island 插件与偏好` 窗口自身的底层 UI 渲染技术选型由 [ADR-0012](0012-native-d2d-preferences-window.md) 确立：纯原生 Win32 Mica + D2D/DirectWrite/DirectComposition 自绘 18 个策展构件，并混用原生 Win32 `EDIT` 子窗承接文本输入与只读日志。

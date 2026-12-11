@@ -23,11 +23,11 @@
 crates/
   island-core/    纯逻辑，零 Windows 依赖，任何平台可 cargo test
                   Activity 模型 · Alert 与 Channel 策略 · Arbiter · View 树 · 布局 · 弹簧 ·
-                  场景差分与迁移 · 多 Blob 几何、附着展开与拖动脱离/融合
-  island-script/  mlua + LuaJIT：插件发现、Header 与 Channel 解析、每插件线程、
-                  Lua 表 ↔ View 转换、事件回调、热重载、Safe Mode、island.h ABI
+                  场景差分与迁移 · 多 Blob 几何、附着展开与拖动脱离/融合 · 偏好页面模型与布局
+  island-script/  mlua + LuaJIT：插件发现、Header 显式 Schema 与 Channel 解析、每插件线程、
+                  Lua 表 ↔ View / 偏好页转换、island.secrets、热重载、Safe Mode、island.h ABI
   island-win/     Win32 窗口 · DirectComposition · D3D11/D2D/DirectWrite 渲染 ·
-                  输入与命中测试 · 显示器/DPI/全屏检测
+                  输入与命中测试 · 显示器/DPI/全屏检测 · 原生 Mica 偏好窗口与 EDIT 混合桥接
   island/         二进制：组装、托盘、Island 插件与偏好、配置、Placement 持久化、单实例、日志
 libs/               官方库（Rust cdylib 编译的 Lua C 模块，只用公开契约）：
                     island-http · island-process · island-utf8 · island-media · island-power · …
@@ -169,7 +169,7 @@ Arbiter 是 core 中的纯函数：`(Activity 集合, Alert 队列, Channel 用�
 | `%LOCALAPPDATA%\Island\shadow\` | 原生 DLL 影子拷贝 |
 | Windows 凭据库（CredMan / DPAPI） | 宿主 `island.secrets` 按插件 `@id` 隔离托管的敏感凭据（API Key / Token），绝不明文写入 `config.toml` |
 
-配置文件同样被热重载。用户既可直接编辑 TOML 立即生效，也可通过按需打开、关窗即毁的 **`Island 插件与偏好`** 窗口管理插件生命周期、健康诊断、类手机式 Channel 打扰策略、Dock 顺位与两层契约 Settings（即时生效、保注释差分写回 `config.toml` 并支持单项 `↺` 复原；详见 [ADR-0011](adr/0011-plugin-preferences-two-tier-contract.md) 与 [preferences-and-plugins.md](design/preferences-and-plugins.md)）。托盘菜单提供“打开插件与偏好”“重载全部插件”“暂停/恢复显示”“打开插件目录”“编辑 config.toml”“退出”。
+配置文件同样被热重载。用户既可直接编辑 TOML 立即生效，也可通过按需打开、关窗即毁的 **`Island 插件与偏好`** 窗口管理插件生命周期、健康诊断、类手机式 Channel 打扰策略、Dock 顺位与两层契约 Settings（独立按需线程运行、纯原生 Win32 Mica + D2D/DirectWrite/DComp 自绘与原生 `EDIT` 混合，即时生效、保注释差分写回 `config.toml` 并支持单项 `↺` 复原；详见 [ADR-0011](adr/0011-plugin-preferences-two-tier-contract.md)、[ADR-0012](adr/0012-native-d2d-preferences-window.md) 与 [preferences-and-plugins.md](design/preferences-and-plugins.md)）。托盘菜单提供“打开插件与偏好”“重载全部插件”“暂停/恢复显示”“打开插件目录”“编辑 config.toml”“退出”。
 
 ## 测试策略
 

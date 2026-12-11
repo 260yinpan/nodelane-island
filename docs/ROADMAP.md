@@ -50,7 +50,7 @@
 
 - 托盘菜单、开机自启、单实例（二次启动前置 `Island 插件与偏好`）、事件驱动全屏隐藏、降低动态效果（三态策略：默认跟随系统 / 始终降低动态 / 始终完整动效，复用快响应临界阻尼弹簧）。
 - 延后交互与可访问性：多显示器策略（主屏 / 跟随光标 / 跟随前台窗口）、自绘右键紧凑菜单、全局快捷键（默认 `Win+Alt+I`，支持可选改绑与冲突检测）键盘焦点环导航、Windows 高对比度系统色映射。
-- `Island 插件与偏好`（[ADR-0011](adr/0011-plugin-preferences-two-tier-contract.md)、[preferences-and-plugins.md](design/preferences-and-plugins.md)）：独立按需 Win11 窗口（呼出即建、关窗即毁）；跨插件类手机式 Channel 打扰治理与全屏穿透白名单、Dock 镜面拖拽 Priority 编排与 Detached Blob 归位、6 种插件运行/健康诊断与 Safe Mode 自愈；两层微内核偏好契约（Header 显式 `==Settings==`/`==Channels==` 声明 + 运行期按需 `island.preferences` / `island.prefs` 声明式高阶页面 + 宿主原生 `island.secrets` 本机加密凭据库 + `island.preview` 运行态真实业务视图预览，不做宿主合成兜底）；即时生效、防抖保注释差分写回与单项 `↺` 复原，并同步 5 个官方插件、`sdk/examples/` 示例与 LuaLS 契约。
+- `Island 插件与偏好`（[ADR-0011](adr/0011-plugin-preferences-two-tier-contract.md)、[ADR-0012](adr/0012-native-d2d-preferences-window.md)、[preferences-and-plugins.md](design/preferences-and-plugins.md)）：独立按需 Win11 窗口（纯原生 Win32 Mica + D2D/DirectWrite/DComp 自绘与原生 `EDIT` 混合，呼出即建、关窗即毁）；跨插件类手机式 Channel 打扰治理与全屏穿透白名单、Dock 镜面拖拽 Priority 编排与 Detached Blob 归位、6 种插件运行/健康诊断与 Safe Mode 自愈；两层微内核偏好契约（Header 显式 `==Settings==`/`==Channels==` 声明 + 运行期按需 `island.preferences` / `island.prefs` 声明式高阶页面 + 宿主原生 `island.secrets` 本机加密凭据库 + `island.preview` 运行态真实业务视图预览，不做宿主合成兜底）；即时生效、防抖保注释差分写回与单项 `↺` 复原，并同步 5 个官方插件、`sdk/examples/` 示例与 LuaLS 契约。
 
 退出条件：[qa-checklist.md](qa-checklist.md) 全部通过；通过 `Island 插件与偏好` 与直接编辑 `config.toml` 均能热生效且保持一致；关窗后 Island 空闲仍满足 0 帧与内存预算。
 
