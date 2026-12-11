@@ -19,7 +19,7 @@ pub use content::DrawCommand;
 pub use geometry::{Blob, TOP_MARGIN};
 pub use layout::TextMeasurer;
 pub use spring::SpringPreset;
-pub use stage::Stage;
+pub use stage::{ReducedMotionPolicy, Stage};
 
 use std::time::Duration;
 

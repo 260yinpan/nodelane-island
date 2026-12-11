@@ -63,6 +63,7 @@ impl DesktopProbe for Probe {
 
 struct Desktop {
     ui: u32,
+    input: InputSender,
     requests: mpsc::Sender<Observation>,
 }
 
@@ -162,13 +163,17 @@ fn on_desktop(inputs: Vec<Input>, test: impl FnOnce(&Desktop)) -> Result<(), Err
                     for input in inputs {
                         out.send(input)?;
                     }
-                    ready.send(id).expect("fixture controller is alive");
+                    ready.send((id, out)).expect("fixture controller is alive");
                     Ok(|_| {})
                 },
             )
         });
-        if let Ok(ui) = started.recv() {
-            test(&Desktop { ui, requests });
+        if let Ok((ui, input)) = started.recv() {
+            test(&Desktop {
+                ui,
+                input,
+                requests,
+            });
         }
         ui.join().unwrap_or_else(|panic| resume_unwind(panic))
     })
@@ -262,6 +267,53 @@ fn idle_second(desktop: &Desktop, expanded: bool) {
         (end - start).as_millis(),
         after.infinite - before.infinite
     );
+}
+
+#[test]
+fn fullscreen_settles_hides_both_windows_and_has_no_idle_frame_or_wake() -> Result<(), Error> {
+    on_desktop(vec![activity("first", 1)], |desktop| {
+        let visible = |s: &Sample<'_>| {
+            // SAFETY: The private desktop contains only this fixture's Island.
+            unsafe {
+                let render = FindWindowW(w!("Island.Blob"), w!("Island")).unwrap();
+                (
+                    IsWindowVisible(render).as_bool(),
+                    IsWindowVisible(s.input).as_bool(),
+                )
+            }
+        };
+        desktop.until(move |s| settled(s).then(|| assert_eq!(visible(s), (true, true))));
+        desktop.input.send(Input::Fullscreen(true)).unwrap();
+        desktop.until(move |s| {
+            (s.stage.concealed() && settled(s)).then(|| {
+                assert!(s.stage.frame().blobs.is_empty());
+                assert_eq!(visible(s), (false, false));
+            })
+        });
+        let snapshot = |s: &Sample<'_>| (s.now, s.stats.frame, s.presents(), WAITS.get());
+        let (start, frames, presents, before) = desktop.read(snapshot);
+        thread::sleep(Duration::from_secs(1));
+        let (end, frames_after, presents_after, after) = desktop.read(snapshot);
+        assert!(end - start >= Duration::from_secs(1));
+        assert_eq!((frames_after, presents_after), (frames, presents));
+        // The controller posts one WM_NULL to take the second snapshot.
+        assert_eq!(after.infinite, before.infinite + 1);
+        assert_eq!(
+            (after.finite, after.timeouts),
+            (before.finite, before.timeouts)
+        );
+        eprintln!(
+            "Hidden idle_ms={} frames={frames}->{frames_after} presents={presents}->{presents_after} unsolicited_wakes=0",
+            (end - start).as_millis()
+        );
+        desktop.input.send(Input::Fullscreen(false)).unwrap();
+        desktop.until(move |s| {
+            (!s.stage.concealed() && settled(s)).then(|| {
+                assert_eq!(visible(s), (true, true));
+                assert!(s.stats.frame > frames && s.presents() > presents);
+            })
+        });
+    })
 }
 
 #[derive(Clone, Copy)]

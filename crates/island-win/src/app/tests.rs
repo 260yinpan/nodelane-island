@@ -863,10 +863,85 @@ fn hidden_empty_startup_waits_for_visible_content_before_creating_a_device() -> 
     app.advance(0., now)?;
     assert!(app.stage.frame().blobs.is_empty());
     app.draw(false, now)?;
-    assert!(app.render_visible && !app.visible);
+    assert!(app.windows_visible);
+    // SAFETY: Self-tests show the render HWND and keep hardware input on the desktop.
+    unsafe {
+        assert!(IsWindowVisible(app.render_window.0).as_bool());
+        assert!(!IsWindowVisible(app.input_window.0).as_bool());
+    }
     settle(&mut app.stage, &mut now);
     app.draw(false, now)?;
     assert!(app.renderer.as_ref().unwrap().presents > 0);
+    Ok(())
+}
+
+#[test]
+fn an_occluded_fullscreen_transition_sleeps_both_hwnds_and_wakes_before_the_first_frame()
+-> Result<(), Error> {
+    let _desktop = init_desktop()?;
+    let mut app = App::new(false)?;
+    assert!(app.fullscreen.is_none());
+    CURSOR.set(Some(None));
+    let mut now = Duration::ZERO;
+    app.stage.handle(activity("first", 1), now);
+    settle(&mut app.stage, &mut now);
+    app.draw(false, now)?;
+    let dock = app.stage.frame().blobs[0].contour.center;
+    let hit = |app: &App| {
+        OwnedRegion::from_window(app.input_window.0).contains(app.display.screen(dock), app.display)
+    };
+    let visible = |app: &App| {
+        // SAFETY: These HWNDs live on this test thread for the whole transition.
+        unsafe {
+            (
+                IsWindowVisible(app.render_window.0).as_bool(),
+                IsWindowVisible(app.input_window.0).as_bool(),
+            )
+        }
+    };
+    assert_eq!(visible(&app), (true, true));
+    assert!(hit(&app));
+    app.stage.handle(Input::Fullscreen(true), now);
+    assert!(!app.settle_occluded_hidden());
+    now = app.stage.next_deadline().unwrap();
+    app.stage.expire(now);
+    assert!(!app.stage.is_settled());
+    assert!(app.settle_occluded_hidden());
+    app.draw(false, now)?;
+    assert_eq!(visible(&app), (false, false));
+    assert!(app.stage.is_settled() && app.stage.frame().blobs.is_empty());
+    assert!(!hit(&app));
+    assert!(app.input_deadline().is_none());
+    let presents = app.renderer.as_ref().unwrap().presents;
+    let frames = app.stats.frame;
+    now += Duration::from_secs(1);
+    assert!(!app.advance(1., now)?);
+    assert_eq!(
+        (app.stats.frame, app.renderer.as_ref().unwrap().presents),
+        (frames, presents)
+    );
+    app.stage.handle(Input::Fullscreen(false), now);
+    now = app.stage.next_deadline().unwrap();
+    app.stage.expire(now);
+    assert!(app.needs_windows() && app.stage.frame().blobs.is_empty());
+    // SAFETY: Only inspect the calling UI thread's active HWND around SW_SHOWNA.
+    let active = unsafe { GetActiveWindow() };
+    app.set_windows_visible(true)?;
+    assert_eq!(visible(&app), (true, true));
+    assert!(
+        !hit(&app),
+        "a stale input contour became clickable before the first frame"
+    );
+    // SAFETY: The show requests have completed on this thread.
+    assert_eq!(unsafe { GetActiveWindow() }, active);
+    assert_eq!(
+        (app.stats.frame, app.renderer.as_ref().unwrap().presents),
+        (frames, presents)
+    );
+    settle(&mut app.stage, &mut now);
+    app.draw(false, now)?;
+    assert!(hit(&app) && app.renderer.as_ref().unwrap().presents > presents);
+    CURSOR.set(None);
     Ok(())
 }
 

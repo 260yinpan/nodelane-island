@@ -8,9 +8,18 @@ impl<M: TextMeasurer> Stage<M> {
             .flat_map(move |b| b.segments.iter().map(move |s| b.segment(s, self.reduced)))
     }
 
-    /// A single moving hover surface per capsule. Its center and extent use the
-    /// same spring weights as the redirected feedback, including on interruptions.
+    /// Full motion moves one hover surface between Segments. Reduced motion
+    /// changes brightness in place so the pressed surface stays under the pointer.
     pub fn segment_surfaces(&self, blob: &BlobId, mut draw: impl FnMut(Rect, f32)) {
+        if self.reduced
+            && let Some(b) = self.body(blob)
+            && b.surface_alpha.value > 0.
+        {
+            draw(
+                b.contour(true).rect().outset(-4.),
+                b.surface_alpha.value * (b.hidden.value * b.opacity.value).clamp(0., 1.),
+            );
+        }
         let mut alpha = 0.;
         let mut rect = Rect::default();
         for s in self
@@ -371,6 +380,7 @@ impl<M: TextMeasurer> Stage<M> {
             .filter(|h| {
                 self.hover_at.is_none()
                     && self.drag.is_none()
+                    && self.arbiter.allows_anchor_click()
                     && self.stationary_click.is_none_or(|(id, _)| id != h.blob)
                     && !matches!(h.owner, Some(Owner::Overflow(_)))
                     && matches!(h.blob, BlobId::Anchor(_))

@@ -1,5 +1,5 @@
 use crate::{
-    DisplayCounts, Error, InputSender, Options, Stats, hook, mailbox,
+    DisplayCounts, Error, InputSender, Options, Stats, fullscreen, hook, mailbox,
     native::*,
     probe::{self, Sample},
     region::InputRegion,
@@ -8,6 +8,7 @@ use crate::{
 use island_core::{
     Stage,
     arbiter::Owner,
+    scene::Frame,
     stage::{Gesture, Input, StageEvent},
 };
 use std::{
@@ -43,6 +44,7 @@ fn cursor_position() -> Option<POINT> {
 }
 
 struct App {
+    fullscreen: Option<fullscreen::FullscreenMonitor>,
     hook: Option<hook::OutsideHook>,
     renderer: Option<Renderer>,
     _power: DisplayPower,
@@ -53,8 +55,7 @@ struct App {
     stage: Stage<TextLayouts>,
     layouts: TextLayouts,
     test: bool,
-    visible: bool,
-    render_visible: bool,
+    windows_visible: bool,
     redraw: bool,
     captured: Option<Gesture>,
     tracking_leave: bool,
@@ -81,6 +82,7 @@ impl App {
         );
         let power = DisplayPower::subscribe(render_window.0)?;
         Ok(Self {
+            fullscreen: None,
             hook: None,
             renderer: None,
             _power: power,
@@ -91,8 +93,7 @@ impl App {
             stage,
             layouts,
             test,
-            visible: false,
-            render_visible: false,
+            windows_visible: false,
             redraw: true,
             captured: None,
             tracking_leave: false,
@@ -156,6 +157,13 @@ impl App {
                 Err(error) => tracing::warn!(%error, "animation setting temporarily unavailable"),
             }
         }
+        if let Some(full) = self
+            .fullscreen
+            .as_mut()
+            .and_then(|w| w.sample(self.display.rect))
+        {
+            self.stage.handle(Input::Fullscreen(full), now);
+        }
         Ok(())
     }
 
@@ -179,6 +187,13 @@ impl App {
             }
             let now = start.elapsed();
             self.check_cursor_deadline(now)?;
+            if let Some(full) = self
+                .fullscreen
+                .as_mut()
+                .and_then(|w| w.message(&msg, self.display.rect))
+            {
+                self.stage.handle(Input::Fullscreen(full), now);
+            }
             if msg.hwnd == self.render_window.0 {
                 if msg.message == ENVIRONMENT
                     && let Err(error) = self.environment(&msg, now)
@@ -476,22 +491,54 @@ impl App {
         Ok(())
     }
 
-    fn revealing(&self) -> bool {
-        let arbiter = self.stage.arbiter();
-        !self.stage.is_settled() && (!arbiter.hidden() || arbiter.decision().expanded.is_some())
+    fn needs_windows(&self) -> bool {
+        if self.stage.concealed() {
+            self.windows_visible && !self.stage.is_settled()
+        } else {
+            !self.stage.frame().blobs.is_empty() || !self.stage.is_settled()
+        }
+    }
+
+    fn set_windows_visible(&mut self, visible: bool) -> Result<(), Error> {
+        if self.windows_visible == visible {
+            return Ok(());
+        }
+        if visible {
+            // Before the first compositor tick the input HWND must not consume
+            // the work area or reuse a contour from before an occluded sleep.
+            self.region
+                .update(&self.input_window, self.display, &Frame::default())?;
+            self.render_window.visible(true);
+            if !self.test {
+                self.input_window.visible(true);
+            }
+            self.redraw = true;
+        } else {
+            self.release_capture()?;
+            self.input_window.visible(false);
+            self.render_window.visible(false);
+            self.track_leave(false)?;
+        }
+        self.windows_visible = visible;
+        Ok(())
+    }
+
+    fn settle_occluded_hidden(&mut self) -> bool {
+        if !self.stage.concealed() {
+            return false;
+        }
+        self.stage.settle_occluded_hidden();
+        self.redraw = true;
+        true
     }
 
     fn draw(&mut self, overlay: bool, now: Duration) -> Result<(), Error> {
         let _span = tracing::trace_span!("frame").entered();
 
         let has_blobs = !self.stage.frame().blobs.is_empty();
-        let show = has_blobs || self.visible && !self.stage.is_settled();
-        let show_render = show || self.revealing();
-        let reveal = show && !self.visible;
-        if show_render && !self.render_visible {
-            self.render_window.visible(true);
-            self.render_visible = true;
-        }
+        let show = self.needs_windows();
+        let visibility_changed = show != self.windows_visible;
+        self.set_windows_visible(show)?;
         if self.renderer.is_none() && has_blobs {
             self.renderer = Some(Renderer::new(
                 self.render_window.0,
@@ -507,21 +554,9 @@ impl App {
             && self
                 .region
                 .update(&self.input_window, self.display, self.stage.frame())?;
-        if reveal && !self.test {
-            self.input_window.visible(true);
-        }
-        if !show && self.visible {
-            self.release_capture()?;
-            self.input_window.visible(false);
-        }
-        if region_changed || show != self.visible {
+        if region_changed || visibility_changed {
             self.sync_cursor(now)?;
         }
-        if !show_render && self.render_visible {
-            self.render_window.visible(false);
-            self.render_visible = false;
-        }
-        self.visible = show;
         self.redraw = false;
         if has_blobs {
             self.stats.frame += 1;
@@ -626,7 +661,15 @@ pub fn run<F: FnMut(StageEvent)>(
     connect: impl FnOnce(InputSender) -> Result<F, Error>,
 ) -> Result<(), Error> {
     let _desktop = init_desktop()?;
-    run_app(App::new(options.probe.is_some())?, options, connect)
+    let mut app = App::new(options.probe.is_some())?;
+    if !cfg!(test) && options.probe.is_none() {
+        let mut watcher = fullscreen::FullscreenMonitor::start()?;
+        if let Some(full) = watcher.sample(app.display.rect) {
+            app.stage.handle(Input::Fullscreen(full), Duration::ZERO);
+        }
+        app.fullscreen = Some(watcher);
+    }
+    run_app(app, options, connect)
 }
 
 fn run_app<F: FnMut(StageEvent)>(
@@ -668,13 +711,15 @@ fn run_app<F: FnMut(StageEvent)>(
             continue;
         }
         let has_blobs = !app.stage.frame().blobs.is_empty();
-        if !app.render_visible && (has_blobs || app.revealing()) {
-            app.render_window.visible(true);
-            app.render_visible = true;
+        if app.needs_windows() {
+            app.set_windows_visible(true)?;
         }
         if !app.stage.is_settled() || (app.renderer.is_none() || app.redraw) && has_blobs {
             // SAFETY: Wait only while an animation or device rebuild is active.
             let status = unsafe { DCompositionWaitForCompositorClock(None, INFINITE) };
+            if !app.messages(&rx, start, &mut dispatch)? {
+                break;
+            }
             if status == STATUS_GRAPHICS_PRESENT_OCCLUDED.0 as u32 {
                 if probe.is_some() {
                     if !offscreen {
@@ -682,7 +727,7 @@ fn run_app<F: FnMut(StageEvent)>(
                         offscreen = true;
                     }
                     std::thread::sleep(Duration::from_secs_f64(1. / f64::from(app.display.hz)));
-                } else {
+                } else if !app.settle_occluded_hidden() {
                     previous = None;
                     wait(
                         &wake,
@@ -703,9 +748,6 @@ fn run_app<F: FnMut(StageEvent)>(
                     NTSTATUS(status as i32).to_hresult(),
                 )
                 .into());
-            }
-            if !app.messages(&rx, start, &mut dispatch)? {
-                break;
             }
         }
         let now = Instant::now();

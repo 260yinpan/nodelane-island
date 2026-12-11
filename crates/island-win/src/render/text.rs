@@ -14,8 +14,19 @@ use windows::{
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Face {
-    Text(TextStyle),
+    Text(TextStyle, f32),
     Icon(f32),
+}
+
+impl Face {
+    pub(super) fn text(style: TextStyle) -> Self {
+        Self::Text(style, style.metrics().size)
+    }
+    fn size(self) -> f32 {
+        match self {
+            Self::Text(_, size) | Self::Icon(size) => size,
+        }
+    }
 }
 
 const WIDTH_TOLERANCE: f32 = 1e-3;
@@ -112,7 +123,8 @@ impl TextLayouts {
         }
     }
 
-    fn format(&self, face: Face, wrap: bool, size: f32) -> Result<IDWriteTextFormat3> {
+    fn format(&self, face: Face, wrap: bool) -> Result<IDWriteTextFormat3> {
+        let size = face.size();
         let mut formats = self.0.formats.borrow_mut();
         let used = self.0.generation.get();
         if let Some(hit) = formats
@@ -123,13 +135,13 @@ impl TextLayouts {
             return Ok(hit.format.clone());
         }
         let (family, weight, optical, height, baseline_glyph) = match face {
-            Face::Text(style) => {
+            Face::Text(style, size) => {
                 let m = style.metrics();
                 (
                     w!("Segoe UI Variable"),
                     m.weight,
                     m.optical_size,
-                    m.line_height,
+                    m.line_height * (size / m.size),
                     0x48,
                 )
             }
@@ -200,10 +212,7 @@ impl TextLayouts {
     ) -> Result<(IDWriteTextLayout1, Size)> {
         // DirectWrite imposes a finite layout extent. An unconstrained natural-width
         // query need only cover the UTF-16 run at its largest nominal advance.
-        let size = match face {
-            Face::Text(s) => s.metrics().size,
-            Face::Icon(s) => s,
-        };
+        let size = face.size();
         let width = width.clamp(0., (text.len().max(1) as f32 + 1.) * size * 4.);
         let lines = lines.max(1);
         let used = self.0.generation.get();
@@ -225,13 +234,13 @@ impl TextLayouts {
             length: utf16.len() as u32,
         };
         let (height, tracking, tabular) = match face {
-            Face::Text(s) => {
+            Face::Text(s, size) => {
                 let m = s.metrics();
-                (m.line_height, m.tracking, m.tabular)
+                (m.line_height * (size / m.size), m.tracking, m.tabular)
             }
             Face::Icon(size) => (size, 0., false),
         };
-        let format = self.format(face, lines > 1, size)?;
+        let format = self.format(face, lines > 1)?;
         // SAFETY: The layout copies the UTF-16 slice and uses this factory's format.
         unsafe {
             let factory = &self.0.factory;
@@ -277,7 +286,7 @@ impl TextLayouts {
         if text.contains(['\r', '\n']) {
             return Ok(None);
         }
-        let (layout, _) = self.layout(text, Face::Text(style), width, 1)?;
+        let (layout, _) = self.layout(text, Face::text(style), width, 1)?;
         let mut result = Vec::with_capacity(text.chars().count());
         let mut pos = 0;
         for ch in text.chars() {
@@ -303,7 +312,7 @@ impl TextLayouts {
 
 impl TextMeasurer for TextLayouts {
     fn measure(&self, text: &str, style: TextStyle, max_width: f32, lines: u8) -> Size {
-        self.layout(text, Face::Text(style), max_width, lines)
+        self.layout(text, Face::text(style), max_width, lines)
             .map(|(_, s)| s)
             .unwrap_or_else(|e| {
                 self.0.error.replace(Some(e));
@@ -332,14 +341,14 @@ mod tests {
     fn formats_are_shared_across_content_and_width_but_preserve_wrapping() -> Result<()> {
         let _apartment = Apartment::init()?;
         let layouts = TextLayouts::new()?;
-        let face = Face::Text(TextStyle::Title);
+        let face = Face::text(TextStyle::Title);
         for i in 0..32 {
             layouts.layout(&format!("标题 {i}"), face, 48. + i as f32, 1)?;
         }
-        let first = layouts.format(face, false, TextStyle::Title.metrics().size)?;
+        let first = layouts.format(face, false)?;
         assert_eq!(layouts.0.formats.borrow().len(), 1);
         layouts.layout("换行换行换行", face, 42., 3)?;
-        let wrapped = layouts.format(face, true, TextStyle::Title.metrics().size)?;
+        let wrapped = layouts.format(face, true)?;
         assert_ne!(first, wrapped);
         assert_eq!(layouts.0.formats.borrow().len(), 2);
         // SAFETY: Both cached formats belong to this apartment's DirectWrite factory.

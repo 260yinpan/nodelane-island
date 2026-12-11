@@ -34,6 +34,7 @@ struct Sample {
     rect: Rect,
     alpha: f32,
     scale: f32,
+    font_size: Option<f32>,
     blur: f32,
     glyph: Option<char>,
     window: Option<Rect>,
@@ -107,6 +108,12 @@ impl Host {
                     },
                     alpha: c.opacity,
                     scale: c.scale,
+                    font_size: match c.paint {
+                        Paint::Text(run) => {
+                            Some(c.font_size.unwrap_or(run.text.style.metrics().size) * c.scale)
+                        }
+                        _ => None,
+                    },
                     blur: c.blur,
                     glyph: c.glyph,
                     window: c.digit_window,
@@ -135,6 +142,128 @@ impl Host {
 }
 fn near(a: f32, b: f32) {
     assert!((a - b).abs() < 0.002, "{a} vs {b}");
+}
+
+// Unit step from rest, sampled before the velocity limit.
+fn critical_step(response: f32, seconds: f32) -> f32 {
+    let t = std::f32::consts::TAU * seconds / response;
+    1. - (1. + t) * (-t).exp()
+}
+
+#[test]
+fn reduced_replacements_sample_only_the_content_alpha_spring() {
+    for effect in [Transition::Numeric, Transition::Blur, Transition::Fade] {
+        let mut h = Host::new(true);
+        h.update("a", "11", effect);
+        h.settle();
+        let rect = h.samples("value")[0].rect;
+        h.update("a", "22", effect);
+        h.tick(2);
+        let layers = h.samples("value");
+        assert_eq!(layers.len(), 2);
+        for s in &layers {
+            assert_eq!(s.rect, rect);
+            assert_eq!((s.scale, s.blur, s.glyph, s.window), (1., 0., None, None));
+            let alpha = critical_step(0.10, 0.002);
+            near(s.alpha, if s.text == "22" { alpha } else { 1. - alpha });
+        }
+        h.settle();
+        assert_eq!(h.samples("value")[0].text, "22");
+        assert!(!h.tick(1000));
+    }
+}
+
+#[test]
+fn enabling_reduced_motion_during_a_digit_roll_preserves_both_glyphs_alpha() {
+    let mut h = Host::new(false);
+    h.update("a", "8", Transition::Numeric);
+    h.settle();
+    h.update("a", "9", Transition::Numeric);
+    h.tick(24);
+    let rolling = h.samples("value");
+    assert_eq!(rolling.len(), 2);
+    assert!(rolling.iter().all(|s| s.window.is_some() && s.blur > 0.));
+    h.input(Input::ReducedMotion(true));
+    let fixed = h.samples("value");
+    assert_eq!(fixed.len(), 2);
+    assert_eq!(fixed[0].rect, fixed[1].rect);
+    for (old, new) in rolling.iter().zip(&fixed) {
+        assert_eq!(new.glyph, old.glyph);
+        near(new.alpha, old.alpha);
+        assert_eq!((new.scale, new.blur, new.window), (1., 0., None));
+    }
+    h.tick(12);
+    for s in h.samples("value") {
+        assert_eq!(s.rect, fixed[0].rect);
+        let before = fixed.iter().find(|v| v.glyph == s.glyph).unwrap().alpha;
+        if s.glyph == Some('9') {
+            assert!(s.alpha > before);
+        } else {
+            assert!(s.alpha < before);
+        }
+    }
+    h.settle();
+    assert_eq!(h.samples("value")[0].glyph, None);
+    h.input(Input::ReducedMotion(false));
+    h.update("a", "7", Transition::Numeric);
+    h.tick(8);
+    assert!(
+        h.samples("value")
+            .iter()
+            .all(|s| s.window.is_some() && s.blur > 0.)
+    );
+}
+
+#[test]
+fn switching_an_active_blur_keeps_opacity_and_restores_full_exit_feedback() {
+    let mut h = Host::new(false);
+    h.update("a", "old", Transition::Blur);
+    h.settle();
+    h.update("a", "new", Transition::Blur);
+    h.tick(45);
+    let before = h.samples("value");
+    assert!(before.iter().all(|s| s.blur > 0. && s.scale < 1.));
+    h.input(Input::ReducedMotion(true));
+    for s in h.samples("value") {
+        near(
+            s.alpha,
+            before.iter().find(|old| old.text == s.text).unwrap().alpha,
+        );
+        assert_eq!((s.scale, s.blur), (1., 0.));
+    }
+    h.tick(4);
+    h.input(Input::ReducedMotion(false));
+    h.tick(4);
+    let old = h
+        .samples("value")
+        .into_iter()
+        .find(|s| s.text == "old")
+        .unwrap();
+    assert!(old.blur > 0. && old.scale < 1.);
+    h.settle();
+    assert!(!h.tick(1000));
+}
+
+#[test]
+fn reduced_button_press_uses_the_micro_spring_without_scaling_its_child() {
+    let mut h = Host::new(true);
+    h.update("a", "value", Transition::Fade);
+    h.settle();
+    h.open();
+    h.settle();
+    let button = h.samples("action")[0].rect;
+    h.input(Input::Down(button.midpoint(), Gesture::Left));
+    h.tick(1);
+    let pressed = &h.samples("action")[0];
+    assert_eq!(pressed.rect, button);
+    near(pressed.button, 2. * critical_step(0.08, 0.001));
+    h.stage
+        .draw_commands(|c| assert_eq!((c.scale, c.blur), (1., 0.)));
+    h.input(Input::ReducedMotion(false));
+    h.tick(10);
+    assert!(h.samples("action")[0].rect.width < button.width);
+    h.input(Input::ReducedMotion(true));
+    assert_eq!(h.samples("action")[0].rect, button);
 }
 
 #[test]
@@ -371,7 +500,7 @@ fn reversing_a_blur_before_settle_reuses_the_returning_layer() {
 }
 
 #[test]
-fn absorbed_anchor_reappears_under_the_returning_content() {
+fn fully_migrated_anchor_is_absorbed_only_in_full_motion_and_accepts_returning_content() {
     for reduced in [false, true] {
         let mut h = Host::new(reduced);
         let value = |style| Some(View::text("x", style).key("value"));
@@ -397,7 +526,18 @@ fn absorbed_anchor_reappears_under_the_returning_content() {
         h.settle();
         h.open();
         h.settle();
-        assert_eq!(h.stage.frame().blobs.len(), 1);
+        let blobs = &h.stage.frame().blobs;
+        if reduced {
+            let [anchor, expanded] = blobs.as_slice() else {
+                panic!("reduced motion keeps the empty anchor");
+            };
+            near(
+                expanded.contour.rect().y - anchor.contour.rect().bottom(),
+                6.,
+            );
+        } else {
+            assert_eq!(blobs.len(), 1);
+        }
         let before = h.samples("value")[0].rect;
         let bottom = h.samples("bottom")[0].rect;
         h.input(Input::OutsideDown);
@@ -603,6 +743,217 @@ fn snapshot(id: &str, priority: u8, accent: Option<Color>, views: ActivityViews)
 }
 
 #[test]
+fn unchanged_ink_follows_the_live_slot_when_the_capsule_grows_and_shrinks() {
+    for hot_switch in [false, true] {
+        let mut h = Host::new(!hot_switch);
+        let dock = BlobId::Anchor(Anchor::Dock);
+        let owner = Owner::Activity(ActivityId::new("sample", "stay"));
+        h.input(snapshot(
+            "stay",
+            1,
+            None,
+            ActivityViews {
+                compact_leading: Some(View::symbol("Clock").key("stay")),
+                ..Default::default()
+            },
+        ));
+        h.settle();
+        for growing in [true, false] {
+            let start = h.samples("stay")[0].rect.midpoint();
+            if growing {
+                h.input(snapshot(
+                    "wide",
+                    2,
+                    None,
+                    ActivityViews {
+                        compact_leading: Some(View::progress(0.5, None)),
+                        compact_trailing: Some(View::progress(0.8, None)),
+                        ..Default::default()
+                    },
+                ));
+            } else {
+                h.input(Input::Command(HostCommand::End(ActivityId::new(
+                    "sample", "wide",
+                ))));
+            }
+            assert_eq!(h.samples("stay")[0].rect.midpoint(), start);
+            if hot_switch && growing {
+                h.tick(16);
+                let before = h.samples("stay")[0].rect;
+                h.input(Input::ReducedMotion(true));
+                assert_eq!(h.samples("stay")[0].rect, before);
+            }
+            h.tick(2);
+            let first = h.samples("stay")[0].rect.midpoint();
+            for _ in 0..80 {
+                let s = &h.samples("stay")[0];
+                let body = h.stage.frame().blobs.iter().find(|b| b.id == dock).unwrap();
+                let slot = h.stage.segments(&dock).find(|s| s.owner == &owner).unwrap();
+                let at = s.rect.midpoint();
+                assert!(body.contour.sdf(at) < 0.);
+                assert!(slot.rect.contains(at.x, at.y));
+                assert_eq!((s.alpha, s.scale, s.blur), (1., 1., 0.));
+                h.tick(4);
+            }
+            h.settle();
+            let end = h.samples("stay")[0].rect.midpoint();
+            assert!((end.x - start.x).abs() > 40.);
+            if !hot_switch || !growing {
+                near(
+                    first.x,
+                    start.x + (end.x - start.x) * critical_step(0.12, 0.002),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn reduced_expanded_opens_and_collapses_on_the_shape_spring_at_the_gap() {
+    let mut h = Host::new(true);
+    h.input(snapshot(
+        "stay",
+        1,
+        None,
+        ActivityViews {
+            compact_leading: Some(View::symbol("Clock")),
+            ..Default::default()
+        },
+    ));
+    h.settle();
+    let expansion = |h: &Host| {
+        let b = h
+            .stage
+            .frame()
+            .blobs
+            .iter()
+            .find(|b| b.id == BlobId::Expanded(Anchor::Dock))
+            .unwrap();
+        (b.contour.rect(), b.opacity, b.z)
+    };
+    let anchor = |h: &Host| {
+        let b = h
+            .stage
+            .frame()
+            .blobs
+            .iter()
+            .find(|b| b.id == BlobId::Anchor(Anchor::Dock))
+            .unwrap();
+        (b.contour.rect(), b.z)
+    };
+    h.open();
+    let (small, _, _) = expansion(&h);
+    near(small.y, anchor(&h).0.bottom() + 6.);
+    h.tick(2);
+    let opening = expansion(&h).0;
+    h.settle();
+    let large = expansion(&h).0;
+    let step = critical_step(0.12, 0.002);
+    near(
+        opening.height,
+        small.height + (large.height - small.height) * step,
+    );
+    near(
+        opening.width,
+        small.width + (large.width - small.width) * step,
+    );
+    h.input(Input::OutsideDown);
+    h.tick(2);
+    let (closing, alpha, z) = expansion(&h);
+    assert!(z > anchor(&h).1);
+    near(
+        closing.height,
+        large.height + (small.height - large.height) * step,
+    );
+    near(
+        closing.width,
+        large.width + (small.width - large.width) * step,
+    );
+    near(closing.y, anchor(&h).0.bottom() + 6.);
+    near(alpha, 1. - step);
+    h.open();
+    let resumed = expansion(&h).0;
+    near(resumed.height, closing.height);
+    h.settle();
+    assert_eq!(expansion(&h).0, large);
+    h.input(Input::OutsideDown);
+    h.settle();
+    assert!(!h.tick(1000));
+}
+
+#[test]
+fn reduced_detached_retires_in_place_with_a_shape_fade_and_a_content_fade() {
+    let mut h = Host::new(true);
+    let id = ActivityId::new("sample", "parked");
+    h.input(Input::Restore(DetachedGroup {
+        members: vec![id.clone()],
+        placement: Placement::clamped(0.3, 0.4),
+    }));
+    h.input(snapshot(
+        "parked",
+        1,
+        None,
+        ActivityViews {
+            compact_leading: Some(View::symbol("Clock").key("ink")),
+            ..Default::default()
+        },
+    ));
+    h.settle();
+    let id_blob = BlobId::Anchor(h.stage.anchor_for(&id).unwrap());
+    let blob = |h: &Host| {
+        h.stage
+            .frame()
+            .blobs
+            .iter()
+            .find(|b| b.id == id_blob)
+            .cloned()
+            .unwrap()
+    };
+    let silhouette = blob(&h).contour;
+    let ink = h.samples("ink")[0].rect;
+    h.input(Input::Command(HostCommand::End(id)));
+    h.tick(2);
+    let b = blob(&h);
+    assert_eq!(b.contour, silhouette);
+    near(b.opacity, 1. - critical_step(0.12, 0.002));
+    let s = &h.samples("ink")[0];
+    assert_eq!((s.rect, s.scale, s.blur), (ink, 1., 0.));
+    near(s.alpha, b.opacity * (1. - critical_step(0.10, 0.002)));
+    h.settle();
+    assert!(h.stage.frame().blobs.iter().all(|b| b.id != id_blob));
+    assert!(!h.tick(1000));
+}
+
+#[test]
+fn reducing_motion_clears_full_motion_entry_replacement_and_collapse_delays() {
+    for delay in [60, 50, 40, 20] {
+        let mut h = Host::new(false);
+        h.update("a", "old", Transition::Blur);
+        if delay != 60 {
+            h.settle();
+            match delay {
+                50 => h.open(),
+                40 => h.update("a", "new", Transition::Blur),
+                20 => h.input(Input::Command(HostCommand::End(ActivityId::new(
+                    "sample", "a",
+                )))),
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(
+            h.stage.next_deadline(),
+            Some(Duration::from_millis(h.now + delay))
+        );
+        h.tick(1);
+        h.input(Input::ReducedMotion(true));
+        assert_eq!(h.stage.next_deadline(), None);
+        assert!(h.tick(1));
+        h.settle();
+        assert!(!h.tick(1000));
+    }
+}
+
+#[test]
 fn reduced_ordinary_content_follows_the_live_blob_during_hiding_and_work_area_changes() {
     let mut h = Host::new(true);
     let views = ActivityViews {
@@ -704,7 +1055,10 @@ fn enabling_reduced_motion_mid_migration_fades_at_interruption_and_destination()
     let anchor = h.samples("value")[0].rect.midpoint();
     h.open();
     h.tick(65);
-    let interrupted = h.samples("value")[0].rect.midpoint();
+    let before = h.samples("value");
+    let interrupted = before[0].rect.midpoint();
+    let font_size = before[0].font_size.unwrap();
+    assert!(font_size < TextStyle::Kpi.metrics().size);
     assert!(interrupted.distance(anchor) > 1.);
     h.input(Input::ReducedMotion(true));
     let immediate = h.samples("value");
@@ -717,6 +1071,11 @@ fn enabling_reduced_motion_mid_migration_fades_at_interruption_and_destination()
         assert!(layers.len() <= 1);
         if let Some(s) = layers.first() {
             assert_eq!((s.scale, s.blur), (1., 0.));
+            if s.rect.midpoint().distance(interrupted) < 0.002 {
+                near(s.font_size.unwrap(), font_size);
+            } else {
+                assert_eq!(s.font_size, Some(TextStyle::Kpi.metrics().size));
+            }
             samples.push((s.rect.midpoint(), s.alpha));
         }
     }
@@ -735,6 +1094,118 @@ fn enabling_reduced_motion_mid_migration_fades_at_interruption_and_destination()
         }
     }
     assert!(faded_out && faded_in);
+}
+
+#[test]
+fn a_full_collapse_switched_to_reduced_finishes_its_source_fade_before_releasing_the_blob() {
+    for interrupted_at in [20, 60, 100, 140, 260, 300] {
+        let mut h = Host::new(false);
+        h.update("a", "value", Transition::Fade);
+        h.settle();
+        h.open();
+        h.settle();
+        h.input(Input::OutsideDown);
+        for _ in 0..interrupted_at / 4 {
+            h.tick(4);
+        }
+        let before = h.samples("value").pop().unwrap();
+        h.input(Input::ReducedMotion(true));
+        let mut previous_alpha = before.alpha;
+        for _ in 0..180 {
+            let samples = h.samples("value");
+            if let Some(s) = samples.first()
+                && s.rect.midpoint().distance(before.rect.midpoint()) < 0.002
+            {
+                previous_alpha = s.alpha;
+            } else {
+                assert!(
+                    previous_alpha < 0.001,
+                    "source vanished at alpha={previous_alpha}, interrupted at {interrupted_at} ms"
+                );
+                break;
+            }
+            h.tick(2);
+        }
+        h.settle();
+        assert_eq!(h.samples("value")[0].blob, BlobId::Anchor(Anchor::Dock));
+    }
+}
+
+#[test]
+fn reopening_during_an_interrupted_collapse_keeps_the_fading_text_at_its_presented_size() {
+    let mut h = Host::new(false);
+    h.update("a", "clock", Transition::Fade);
+    h.settle();
+    h.open();
+    h.settle();
+    h.input(Input::OutsideDown);
+    h.tick(44);
+    h.input(Input::ReducedMotion(true));
+    h.tick(16);
+    let source = h.samples("value").pop().unwrap();
+    assert_eq!(source.blob, BlobId::Expanded(Anchor::Dock));
+    assert!(source.font_size.unwrap() > TextStyle::Metric.metrics().size);
+    h.open();
+    let now = h.samples("value");
+    assert_eq!(now.len(), 1);
+    assert_eq!(
+        (now[0].rect, now[0].font_size, now[0].alpha),
+        (source.rect, source.font_size, source.alpha)
+    );
+    h.tick(4);
+    let fading = h.samples("value");
+    assert_eq!(fading.len(), 1);
+    assert_eq!(fading[0].rect, source.rect);
+    assert!(fading[0].alpha < source.alpha);
+    h.settle();
+    let end = h.samples("value").pop().unwrap();
+    assert_eq!(
+        (end.blob, end.font_size, end.alpha),
+        (source.blob, Some(TextStyle::Kpi.metrics().size), 1.)
+    );
+}
+
+#[test]
+fn reversing_the_motion_policy_during_either_half_of_a_handoff_keeps_one_live_element() {
+    for interrupt_arrival in [false, true] {
+        let mut h = Host::new(true);
+        h.update("a", "value", Transition::Fade);
+        h.settle();
+        h.open();
+        let before = (0..100)
+            .find_map(|_| {
+                h.tick(4);
+                let layer = h.samples("value").pop()?;
+                let arriving = matches!(layer.blob, BlobId::Expanded(_));
+                (arriving == interrupt_arrival && (0.2..0.8).contains(&layer.alpha))
+                    .then_some(layer)
+            })
+            .expect("both the source and destination have visible fade samples");
+        h.input(Input::ReducedMotion(false));
+        let full = h.samples("value");
+        assert_eq!(full.len(), 1);
+        near(full[0].rect.midpoint().distance(before.rect.midpoint()), 0.);
+        near(full[0].alpha, before.alpha);
+        h.tick(8);
+        let full = h.samples("value");
+        h.input(Input::ReducedMotion(true));
+        let reduced = h.samples("value");
+        assert_eq!(reduced.len(), 1);
+        near(
+            reduced[0].rect.midpoint().distance(full[0].rect.midpoint()),
+            0.,
+        );
+        near(reduced[0].alpha, full[0].alpha);
+        h.input(Input::OutsideDown);
+        h.settle();
+        let end = h.samples("value");
+        assert_eq!(end.len(), 1);
+        assert_eq!(
+            (end[0].blob, end[0].alpha),
+            (BlobId::Anchor(Anchor::Dock), 1.)
+        );
+        assert!(!h.tick(1000));
+    }
 }
 
 #[test]

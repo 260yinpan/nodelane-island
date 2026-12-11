@@ -154,6 +154,7 @@ pub(crate) struct Body {
     pub scale: Spring,
     pub scale_x: Spring,
     pub outline: Spring,
+    pub surface_alpha: Spring,
     pub shadow: Spring,
     pub opacity: Spring,
     pub hidden: Spring,
@@ -174,6 +175,16 @@ pub(crate) struct Body {
 }
 
 impl Body {
+    pub fn remove_motion_effects(&mut self) {
+        self.scale.snap(1.);
+        self.scale_x.snap(1.);
+        self.nudge.snap(0.);
+        self.bridge.k.snap(0.);
+        for segment in &mut self.segments {
+            segment.scale.snap(1.);
+        }
+    }
+
     pub fn new(id: BlobId, geom: BoxMotion, shadow: f32) -> Self {
         Self {
             id,
@@ -185,6 +196,7 @@ impl Body {
             scale: Spring::new(1.),
             scale_x: Spring::new(1.),
             outline: Spring::new(0.),
+            surface_alpha: Spring::new(0.),
             shadow: Spring::new(shadow),
             opacity: Spring::new(1.),
             hidden: Spring::new(1.),
@@ -277,9 +289,10 @@ impl Body {
 
     pub fn snapshot(&self, reduced: bool) -> Option<SceneBlob> {
         let opacity = (self.opacity.value * self.hidden.value).clamp(0., 1.);
-        // A reappearing absorbed anchor already owns the returning content. Its
-        // fill can still be transparent while the cluster clips that content.
-        if opacity == 0. && (self.hidden.value <= 0. || self.opacity.target == 0.) {
+        // A reappearing anchor or a retiring reduced-motion migration source
+        // can still clip visible ink after its own fill reaches zero.
+        let clips_ink = self.opacity.target > 0. || reduced && self.presence == Presence::Retiring;
+        if opacity == 0. && (self.hidden.value <= 0. || !clips_ink) {
             return None;
         }
         let hover = self.outline.value.clamp(0., 1.);
@@ -301,7 +314,13 @@ impl Body {
         })
     }
 
-    pub fn advance(&mut self, dt: f32, reduced: bool, now: std::time::Duration) {
+    pub fn advance(
+        &mut self,
+        dt: f32,
+        reduced: bool,
+        now: std::time::Duration,
+        fading_ink: Option<Rect>,
+    ) {
         let shape = if reduced {
             Preset::REDUCED_MORPH
         } else {
@@ -312,13 +331,30 @@ impl Body {
         } else {
             self.position
         };
+        let mut clipped = false;
         if self.wait_shape.is_none_or(|at| at <= now) {
             let shape_dt = self
                 .wait_shape
                 .take()
                 .map_or(dt, |at| dt.min(now.saturating_sub(at).as_secs_f32()));
+            let source = fading_ink.map(|ink| {
+                (
+                    ink,
+                    self.geom,
+                    self.exponent,
+                    self.contour(true).ink_distance(ink),
+                )
+            });
             self.geom.advance(shape_dt, shape, position);
             self.exponent.advance(shape_dt, shape, Limits::NORMALIZED);
+            if let Some((ink, geom, exponent, previous)) = source
+                && self.contour(true).ink_distance(ink) > previous.max(0.)
+            {
+                // Keep the last covering contour until the stationary source fades.
+                self.geom = geom;
+                self.exponent = exponent;
+                clipped = true;
+            }
         }
         let micro = if reduced {
             Preset::REDUCED_MICRO
@@ -345,12 +381,13 @@ impl Body {
                 s.scale.advance(dt, preset, Limits::NORMALIZED);
             }
         }
+        if !self.surface_alpha.is_settled() {
+            self.content_revision = self.content_revision.wrapping_add(1);
+            self.surface_alpha
+                .advance(dt, Preset::REDUCED_MICRO, Limits::NORMALIZED);
+        }
         self.outline.advance(dt, micro, Limits::NORMALIZED);
-        if reduced {
-            self.scale.snap(1.);
-            self.scale_x.snap(1.);
-            self.nudge.snap(0.);
-        } else {
+        if !reduced {
             self.scale.advance(
                 dt,
                 if self.presence == Presence::Retiring {
@@ -382,9 +419,13 @@ impl Body {
             Limits::NORMALIZED,
         );
         self.opacity.advance(
-            dt,
+            if clipped && self.presence == Presence::Retiring {
+                0.
+            } else {
+                dt
+            },
             if reduced {
-                Preset::REDUCED_CONTENT
+                Preset::REDUCED_MORPH
             } else if self.presence == Presence::Retiring && self.id.detached() {
                 Preset::CONTENT
             } else {
@@ -440,6 +481,7 @@ impl Body {
                 &self.shadow,
                 &self.opacity,
                 &self.outline,
+                &self.surface_alpha,
                 &self.hidden,
                 &self.nudge,
             ]
@@ -786,5 +828,41 @@ impl Frame {
             .iter()
             .rev()
             .find_map(|c| c.hit(&self.blobs, p))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switching_modes_discards_bridge_width_and_velocity_but_keeps_the_drag_latch() {
+        let capsule = |anchor, y| {
+            Body::new(
+                BlobId::Anchor(anchor),
+                BoxMotion::new(Rect::new(0., y, 168., 34.), 17.),
+                1.,
+            )
+        };
+        let mut bodies = [
+            capsule(Anchor::Dock, 0.),
+            capsule(Anchor::Detached(GroupId(1)), 40.),
+        ];
+        bodies[0].drop_target = true;
+        bodies[1].bridge_motion = BridgeMotion::Stretching;
+        bridges(&mut bodies, false, 0.01);
+        assert!(bodies[1].bridge.k.velocity() > 0.);
+        bodies[1].remove_motion_effects();
+
+        for (gap, attached) in [(10., true), (12., false), (7., false), (6.5, true)] {
+            bodies[1].geom.y.snap(bodies[0].geom.y.value + 34. + gap);
+            bridges(&mut bodies, true, 0.01);
+            let bridge = bodies[1].bridge;
+            assert_eq!(bridge.connected, attached);
+            assert_eq!(bridge.target, attached.then_some(Anchor::Dock));
+            assert_eq!(bridge.k, Spring::new(0.));
+        }
+        bridges(&mut bodies, false, 0.01);
+        assert!(bodies[1].bridge.k.value > 0.);
     }
 }

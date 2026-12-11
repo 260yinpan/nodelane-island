@@ -167,6 +167,17 @@ impl Contour {
         self.blob
             .sdf_distance(p.x - self.center.x, p.y - self.center.y)
     }
+    /// Greatest signed distance over an axis-aligned ink rectangle. The Blob
+    /// is symmetric and its distance increases towards the outermost corner.
+    pub(crate) fn ink_distance(self, ink: Rect) -> f32 {
+        let dx = (ink.x - self.center.x)
+            .abs()
+            .max((ink.right() - self.center.x).abs());
+        let dy = (ink.y - self.center.y)
+            .abs()
+            .max((ink.bottom() - self.center.y).abs());
+        self.blob.sdf_distance(dx, dy)
+    }
 }
 
 pub fn smooth_min(a: f32, b: f32, k: f32) -> f32 {

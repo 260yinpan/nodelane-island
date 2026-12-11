@@ -8,7 +8,7 @@ use crate::{
     shadow,
     watch::{Change, Changes, Notifications, Wake, WatchSet},
 };
-use island_core::stage::Input;
+use island_core::stage::{Input, ReducedMotionPolicy};
 use std::{
     fs::{self, File},
     io,
@@ -244,6 +244,8 @@ fn supervise(
         deferred: Changes::default(),
         generation: 0,
         idle_visible: None,
+        reduced_motion: None,
+        fullscreen_hide: None,
     };
     let result = coordinator.run(armed);
     coordinator.stop();
@@ -264,6 +266,8 @@ struct Coordinator {
     deferred: Changes,
     generation: u64,
     idle_visible: Option<bool>,
+    reduced_motion: Option<ReducedMotionPolicy>,
+    fullscreen_hide: Option<bool>,
 }
 
 impl Coordinator {
@@ -329,6 +333,18 @@ impl Coordinator {
         if self.idle_visible != Some(idle) {
             self.host.out.control(Input::IdleVisible(idle));
             self.idle_visible = Some(idle);
+        }
+        if self.reduced_motion != Some(found.reduced_motion) {
+            self.host
+                .out
+                .control(Input::ReducedMotionPolicy(found.reduced_motion));
+            self.reduced_motion = Some(found.reduced_motion);
+        }
+        if self.fullscreen_hide != Some(found.fullscreen_hide) {
+            self.host
+                .out
+                .control(Input::FullscreenHide(found.fullscreen_hide));
+            self.fullscreen_hide = Some(found.fullscreen_hide);
         }
         let config_changed = startup
             || edits.affects(|p, _| {

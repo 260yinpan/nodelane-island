@@ -15,6 +15,27 @@ fn blank_anchor() -> ActivityViews {
 }
 
 #[test]
+fn reduced_idle_and_compact_press_leave_a_black_rim_inside_the_stroke() -> Result<()> {
+    for occupied in [false, true] {
+        let mut d = Desktop::new(2., true)?;
+        if occupied {
+            d.activity("resident", 1, blank_anchor());
+        }
+        d.settle();
+        let dock = BlobId::Anchor(Anchor::Dock);
+        let rest = d.blob(dock).contour;
+        d.input(Input::Down(rest.center, Gesture::Left));
+        d.settle();
+        let pressed = d.capture(None)?;
+        assert_eq!(d.blob(dock).contour, rest);
+        assert_eq!(d.pixel(&pressed, rest.center), [56, 56, 56, 255]);
+        let rim = Point::new(rest.center.x, rest.rect().y + 2.);
+        assert_eq!(d.pixel(&pressed, rim), [0, 0, 0, 255]);
+    }
+    Ok(())
+}
+
+#[test]
 fn seamless_segments_paint_one_concentric_surface_and_leave_the_seam_black() -> Result<()> {
     for scale in [1., 1.25, 1.5, 2., 2.5] {
         let mut d = Desktop::new(scale, false)?;
@@ -380,6 +401,310 @@ fn migration_draws_one_key_in_the_dock_cluster_and_keeps_other_segments_live() -
 }
 
 #[test]
+fn reduced_migration_is_visible_at_the_two_fixed_endpoints_in_both_directions() -> Result<()> {
+    let mut d = Desktop::new(1., true)?;
+    let tile = |side| {
+        View::canvas(
+            side,
+            side,
+            vec![CanvasOp::Rect {
+                rect: Rect::new(0., 0., side, side),
+                corner: 0.,
+                color: Color::rgb(0xff0000),
+            }],
+        )
+        .key("tile")
+    };
+    d.activity(
+        "only",
+        1,
+        ActivityViews {
+            compact_leading: Some(tile(12.)),
+            expanded: ExpandedViews {
+                center: Some(tile(32.)),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    d.settle();
+    let ink = |d: &Desktop| {
+        let mut sample = None;
+        d.stage.draw_commands(|cmd| {
+            if matches!(cmd.paint, Paint::Canvas(_)) {
+                assert!(
+                    sample
+                        .replace((*cmd.blob, cmd.rect.midpoint(), cmd.opacity))
+                        .is_none()
+                );
+            }
+        });
+        sample
+    };
+    for opening in [true, false] {
+        let (source, start, _) = ink(&d).unwrap();
+        if opening {
+            d.open();
+        } else {
+            d.input(Input::OutsideDown);
+        }
+        let mut end = None;
+        let mut sampled = [false; 2];
+        for _ in 0..48 {
+            d.advance(Duration::from_millis(8));
+            let Some((blob, point, alpha)) = ink(&d) else {
+                continue;
+            };
+            let arriving = blob != source;
+            assert_eq!(
+                point,
+                if arriving {
+                    *end.get_or_insert(point)
+                } else {
+                    start
+                }
+            );
+            let seen = &mut sampled[usize::from(arriving)];
+            if !*seen && (0.2..0.8).contains(&alpha) {
+                let image = d.capture(None)?;
+                let [blue, green, red, _] = d.pixel(&image, point);
+                assert!(
+                    blue < 4 && green < 4 && (f32::from(red) - 255. * alpha).abs() < 8.,
+                    "opening={opening} at {point:?}: red={red} alpha={alpha}"
+                );
+                *seen = true;
+            }
+        }
+        assert_eq!(sampled, [true, true]);
+        d.settle();
+        assert_eq!(Some(ink(&d).unwrap().1), end);
+    }
+    Ok(())
+}
+
+#[test]
+fn reduced_text_replacements_only_change_the_alpha_of_the_two_glyph_runs() -> Result<()> {
+    use island_core::view::ContentTransition::{Blur, Fade, Numeric};
+    for effect in [Numeric, Blur, Fade] {
+        let mut d = Desktop::new(1.5, true)?;
+        let views = |s, color| ActivityViews {
+            compact_leading: Some(
+                View::text_with(s, TextStyle::Metric, Some(Color::rgb(color)), Some(effect))
+                    .key("value"),
+            ),
+            ..Default::default()
+        };
+        d.activity("value", 1, views("88", 0xff0000));
+        d.settle();
+        let before = d.capture(None)?;
+        d.activity("value", 1, views("11", 0x00ff00));
+        d.advance(Duration::from_millis(24));
+        let during = d.capture(None)?;
+        let mut alpha = [0.; 2];
+        d.stage.draw_commands(|c| {
+            if let Paint::Text(run) = c.paint {
+                alpha[usize::from(&*run.text.content == "11")] = c.opacity;
+            }
+        });
+        assert!(alpha.iter().all(|&v| (0.2..0.8).contains(&v)));
+        d.settle();
+        let after = d.capture(None)?;
+        let bounds = |p: &Pixels| (p.left, p.top, p.width, p.height);
+        assert_eq!(bounds(&before), bounds(&during));
+        assert_eq!(bounds(&before), bounds(&after));
+        let mut exclusive = [0; 2];
+        for ((old, mid), new) in before
+            .bgra
+            .chunks_exact(4)
+            .zip(during.bgra.chunks_exact(4))
+            .zip(after.bgra.chunks_exact(4))
+        {
+            let red = old[2].saturating_sub(old[0]);
+            let green = new[1].saturating_sub(new[0]);
+            if red == 0 && green == 0 {
+                assert!(mid[2].abs_diff(mid[0]) <= 1 && mid[1].abs_diff(mid[0]) <= 1);
+            } else if red > 32 && green == 0 {
+                assert!((f32::from(mid[2]) - f32::from(red) * alpha[0]).abs() < 3.);
+                exclusive[0] += 1;
+            } else if green > 32 && red == 0 {
+                assert!((f32::from(mid[1]) - f32::from(green) * alpha[1]).abs() < 3.);
+                exclusive[1] += 1;
+            }
+        }
+        assert!(exclusive.iter().all(|&n| n > 5));
+    }
+    Ok(())
+}
+
+#[test]
+fn reduced_capsule_reflow_keeps_the_surviving_segment_ink_inside_its_mask() -> Result<()> {
+    let mut d = Desktop::new(1., true)?;
+    let side = 12.;
+    let red = View::canvas(
+        side,
+        side,
+        vec![CanvasOp::Rect {
+            rect: Rect::new(0., 0., side, side),
+            corner: 0.,
+            color: Color::rgb(0xff0000),
+        }],
+    )
+    .key("stay");
+    d.activity(
+        "stay",
+        1,
+        ActivityViews {
+            compact_leading: Some(red),
+            ..Default::default()
+        },
+    );
+    d.settle();
+    let dock = BlobId::Anchor(Anchor::Dock);
+    let ink = |d: &Desktop| {
+        let mut at = None;
+        d.stage.draw_commands(|c| {
+            if matches!(c.paint, Paint::Canvas(_)) {
+                at = Some(c.rect.midpoint());
+            }
+        });
+        at.unwrap()
+    };
+    for growing in [true, false] {
+        let start = ink(&d);
+        if growing {
+            d.activity(
+                "wide",
+                2,
+                ActivityViews {
+                    compact_leading: Some(View::progress(0.5, None)),
+                    compact_trailing: Some(View::progress(0.8, None)),
+                    ..Default::default()
+                },
+            );
+        } else {
+            d.input(Input::Command(HostCommand::End(ActivityId::new(
+                "test", "wide",
+            ))));
+        }
+        assert_eq!(ink(&d), start);
+        for ms in [4, 12, 16, 24] {
+            d.advance(Duration::from_millis(ms));
+            let at = ink(&d);
+            assert!(d.blob(dock).contour.sdf(at) < -5.);
+            let image = d.capture(None)?;
+            assert_eq!(d.pixel(&image, at), [0, 0, 255, 255]);
+        }
+        d.settle();
+        assert!(start.distance(ink(&d)) > 40.);
+    }
+    Ok(())
+}
+
+#[test]
+fn interrupting_a_font_migration_keeps_visible_ink_on_the_upper_silhouette() -> Result<()> {
+    fn red_bounds(pixels: &Pixels) -> Option<Rect> {
+        let mut bounds = None::<Rect>;
+        for y in pixels.top..pixels.top + pixels.height as i32 {
+            for x in pixels.left..pixels.left + pixels.width as i32 {
+                let [blue, green, red, _] = pixel(pixels, x, y);
+                if red > 32 && red > green.saturating_add(16) && blue < 12 {
+                    let px = Rect::new(x as f32, y as f32, 1., 1.);
+                    bounds = Some(bounds.map_or(px, |r| r.union(px)));
+                }
+            }
+        }
+        bounds
+    }
+    let mut d = Desktop::new(2., false)?;
+    let text = |style| View::text_with("77", style, Some(Color::rgb(0xff0000)), None).key("clock");
+    d.activity("sibling", 3, blank_anchor());
+    let moving = d.activity(
+        "clock",
+        2,
+        ActivityViews {
+            compact_leading: Some(text(TextStyle::Metric)),
+            expanded: ExpandedViews {
+                center: Some(text(TextStyle::Kpi)),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    d.settle();
+    let dock = BlobId::Anchor(Anchor::Dock);
+    let expanded = BlobId::Expanded(Anchor::Dock);
+    let owner = island_core::arbiter::Owner::Activity(moving);
+    let slot = d
+        .stage
+        .segments(&dock)
+        .find(|s| s.owner == &owner)
+        .unwrap()
+        .rect
+        .midpoint();
+    d.input(Input::Down(slot, Gesture::Left));
+    d.input(Input::Up(slot));
+    d.advance(Duration::from_millis(7));
+    let ink = |d: &Desktop| {
+        let mut ink = None;
+        d.stage.draw_commands(|c| {
+            if c.owner == &owner && matches!(c.paint, Paint::Text(_)) {
+                assert!(
+                    ink.replace((*c.blob, c.rect.midpoint(), c.scale, c.opacity))
+                        .is_none()
+                );
+            }
+        });
+        ink
+    };
+    let (_, at, scale, _) = ink(&d).unwrap();
+    assert!(
+        scale < 0.8
+            && [dock, expanded]
+                .iter()
+                .all(|&id| d.blob(id).contour.sdf(at) < 0.)
+    );
+    let before = d.capture(None)?;
+    let original = red_bounds(&before).unwrap();
+    d.input(Input::ReducedMotion(true));
+    assert_eq!(ink(&d), Some((expanded, at, 1., 1.)));
+    let immediate = d.capture(None)?;
+    let frozen = red_bounds(&immediate).expect("the upper silhouette must show the source");
+    for (old, new) in [
+        (original.x, frozen.x),
+        (original.y, frozen.y),
+        (original.width, frozen.width),
+        (original.height, frozen.height),
+    ] {
+        assert!(
+            (old - new).abs() <= 2.,
+            "interrupted type jumped: {original:?} to {frozen:?}"
+        );
+    }
+    d.advance(Duration::from_millis(24));
+    let faded = d.capture(None)?;
+    let source = red_bounds(&faded)
+        .expect("the source silhouette still clips the font at its frozen position");
+    assert!(source.midpoint().distance(frozen.midpoint()) <= 2.);
+    let mut sampled = false;
+    for _ in 0..120 {
+        d.advance(Duration::from_millis(4));
+        if let Some((_, destination, _, alpha)) = ink(&d)
+            && at.distance(destination) > 2.
+            && (0.2..0.8).contains(&alpha)
+        {
+            let arrived = d.capture(None)?;
+            let shown = red_bounds(&arrived)
+                .expect("the destination ink must be inside its mask as it fades in");
+            assert!(shown.midpoint().distance(source.midpoint()) > 10.);
+            sampled = true;
+            break;
+        }
+    }
+    assert!(sampled);
+    Ok(())
+}
+
+#[test]
 fn connected_deep_overlap_has_no_internal_hairline_in_expansion_and_drag() -> Result<()> {
     for expanded in [false, true] {
         let mut d = Desktop::new(2., false)?;
@@ -443,7 +768,69 @@ fn connected_deep_overlap_has_no_internal_hairline_in_expansion_and_drag() -> Re
             }
         }
         assert!(inside > 3, "fixture must sample the occluded stroke");
+
+        d.input(Input::ReducedMotion(true));
+        let separate = d.capture(None)?;
+        let frame = d.stage.frame();
+        assert!(frame.clusters.iter().all(|c| c.couplings().is_empty()));
+        let [lower, upper] = frame.blobs.as_slice() else {
+            panic!("both overlapping silhouettes survive the switch");
+        };
+        let mut visible_rim = 0;
+        for y in separate.top..separate.top + separate.height as i32 {
+            for x in separate.left..separate.left + separate.width as i32 {
+                let at = Point::new((x as f32 + 0.5) / d.scale, (y as f32 + 0.5) / d.scale);
+                if lower.contour.sdf(at) < -2.
+                    && (-1.0..=0.).contains(&(upper.contour.sdf(at) * d.scale))
+                    && pixel(&separate, x, y)[0] > 4
+                {
+                    visible_rim += 1;
+                }
+            }
+        }
+        assert!(
+            visible_rim > 3,
+            "lost the upper Blob's inset stroke, expanded={expanded}"
+        );
     }
+    Ok(())
+}
+
+#[test]
+fn coincident_top_edges_in_a_short_work_area_show_only_the_upper_accent_stroke() -> Result<()> {
+    use island_core::{
+        activity::{AlertSnapshot, ChannelPolicy, InterruptionLevel},
+        arbiter::PluginPolicy,
+    };
+    let mut d = Desktop::new(2., true)?;
+    d.input(Input::Viewport(Viewport {
+        monitor: Rect::new(0., 0., 952., 512.),
+        work: Rect::new(0., 0., 952., 276.),
+    }));
+    let mut policy = PluginPolicy::default();
+    policy.channels.insert(
+        "urgent".into(),
+        ChannelPolicy::Alert {
+            level: InterruptionLevel::Prominent,
+            enabled: true,
+        },
+    );
+    d.input(Input::Configure("test".into(), policy));
+    let mut alert = AlertSnapshot::new(ActivityId::new("test", "urgent"), ActivityViews::default());
+    alert.channel = "urgent".into();
+    alert.accent = Some(Color::rgb(0xff0000));
+    d.input(Input::Command(HostCommand::Alert(Box::new(alert))));
+    for _ in 0..80 {
+        d.advance(Duration::from_millis(8));
+    }
+    assert!(d.stage.is_settled());
+    let anchor = d.blob(BlobId::Anchor(Anchor::Dock)).contour;
+    let upper = d.blob(BlobId::Expanded(Anchor::Dock)).contour;
+    assert_eq!(anchor.rect().y, upper.rect().y);
+    assert!(d.stage.frame().clusters[0].couplings().is_empty());
+    let image = d.capture(None)?;
+    let [blue, green, red, alpha] = d.pixel(&image, Point::new(anchor.center.x, anchor.rect().y));
+    assert!(blue < 4 && green < 4 && red > 130 && alpha == 255);
     Ok(())
 }
 
@@ -641,10 +1028,10 @@ fn shaped_numeric_width_tolerates_padding_round_trip_and_icons_use_their_glyph_b
             .is_some()
     );
     assert!(layouts.measure_cells(run, style, natural - 0.02).is_none());
-    let (close, _) = layouts.layout(run, text::Face::Text(style), natural - 0.0005, 1)?;
+    let (close, _) = layouts.layout(run, text::Face::text(style), natural - 0.0005, 1)?;
     let mut lines = [DWRITE_LINE_METRICS::default(); 3];
     let mut count = 0;
-    let (zh, size) = layouts.layout("字形换行测试", text::Face::Text(TextStyle::Label), 29., 3)?;
+    let (zh, size) = layouts.layout("字形换行测试", text::Face::text(TextStyle::Label), 29., 3)?;
     let glyph = symbol_glyph("Timer").encode_utf16(&mut [0; 2]).to_vec();
     let (icon, _) = layouts.layout(
         &symbol_glyph("Timer").to_string(),
@@ -706,7 +1093,7 @@ fn chinese_fallback_has_the_same_glyph_ink_as_explicit_yahei_ui() -> Result<()> 
     });
     let (layout, _) = d.gpu.layouts.layout(
         "窗形",
-        text::Face::Text(TextStyle::Subtitle),
+        text::Face::text(TextStyle::Subtitle),
         width.unwrap(),
         1,
     )?;

@@ -15,6 +15,11 @@ fn default_host_delivers_presentations_and_closes_the_plugin_on_its_thread() -> 
     let root = std::env::temp_dir().join(format!("Island desktop plugins {}", std::process::id()));
     let plugins = root.join("roaming/Island/plugins");
     fs::create_dir_all(&plugins)?;
+    // This fixture asserts Compact callbacks from the production host on any desktop.
+    fs::write(
+        root.join("roaming/Island/config.toml"),
+        "fullscreen_hide = false",
+    )?;
     // Start from a fresh Cargo output, so an earlier run cannot supply lib/island.
     let exe = Path::new(env!("CARGO_BIN_EXE_island"));
     let profile = root.join(exe.parent().unwrap().file_name().unwrap());

@@ -310,7 +310,10 @@ impl Painter {
                     };
                     let (layout, size) = self.layouts.layout(
                         s,
-                        Face::Text(run.text.style),
+                        Face::Text(
+                            run.text.style,
+                            c.font_size.unwrap_or(run.text.style.metrics().size),
+                        ),
                         width,
                         run.text.lines,
                     )?;
@@ -675,7 +678,7 @@ impl Painter {
                 let mut glyph = [0; 4];
                 let (layout, Size { width, .. }) = self.layouts.layout(
                     ch.encode_utf8(&mut glyph),
-                    Face::Text(TextStyle::Caption),
+                    Face::text(TextStyle::Caption),
                     f32::MAX,
                     1,
                 )?;

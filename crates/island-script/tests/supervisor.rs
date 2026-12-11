@@ -10,7 +10,7 @@ mod native_fixture;
 
 use island_core::{
     activity::{HostCommand, InterruptionLevel, Presentation, Residency},
-    stage::Input,
+    stage::{Input, ReducedMotionPolicy},
     view::ViewKind,
 };
 use island_script::{PluginEvent, PluginRouter, RuntimePaths, Supervisor};
@@ -304,6 +304,58 @@ fn startup_reports_an_unusable_state_directory_to_its_caller() {
     };
     // SAFETY: All paths belong to this empty fixture. Only initialization is exercised.
     assert!(unsafe { Supervisor::start(paths, PluginRouter::default(), |_| true) }.is_err());
+}
+
+#[test]
+fn display_policies_reach_the_stage_on_startup_edits_and_config_removal() {
+    use ReducedMotionPolicy::{Full, Reduced, System};
+    use island_core::{Stage, geometry::Viewport, layout::Monospace, view::Rect};
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Temp::new();
+    let config = root.0.join("config");
+    write_entry(
+        &config.join("plugins"),
+        "sample.lua",
+        "sample",
+        "island.activity {priority=12}",
+    );
+    let rt = Runtime::open(&root.0);
+    let monitor = Rect::new(0., 0., 1920., 1080.);
+    let mut stage = Stage::new(
+        Viewport {
+            monitor,
+            work: monitor,
+        },
+        false,
+        Monospace,
+    );
+    stage.handle(Input::Fullscreen(true), Duration::ZERO);
+    let mut apply = |inputs: Vec<Input>, hidden: bool| {
+        let mut motion = None;
+        let mut hide = None;
+        for input in inputs {
+            match input {
+                Input::ReducedMotionPolicy(policy) => motion = Some(policy),
+                Input::FullscreenHide(enabled) => hide = Some(enabled),
+                _ => {}
+            }
+            stage.handle(input, SECOND);
+        }
+        assert_eq!(stage.arbiter().hidden(), hidden);
+        (motion, hide)
+    };
+    assert_eq!(
+        apply(rt.until(|i| upsert(i, "sample", 12)), true),
+        (Some(System), Some(true))
+    );
+    let file = config.join("config.toml");
+    let rescan = || rt.until(|i| matches!(i, Input::Configure(id, _) if &**id == "sample"));
+    fs::write(&file, "reduced_motion = 'reduced'\nfullscreen_hide = false").unwrap();
+    assert_eq!(apply(rescan(), false), (Some(Reduced), Some(false)));
+    fs::write(&file, "reduced_motion = 'full'\nfullscreen_hide = false").unwrap();
+    assert_eq!(apply(rescan(), false), (Some(Full), None));
+    fs::remove_file(&file).unwrap();
+    assert_eq!(apply(rescan(), true), (Some(System), Some(true)));
 }
 
 #[test]

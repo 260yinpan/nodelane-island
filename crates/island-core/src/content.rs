@@ -2,7 +2,7 @@
 use crate::{
     SpringPreset as Preset,
     arbiter::{Arbiter, Decision, Owner},
-    digits::Digits,
+    digits::{Digits, TRAVEL},
     geometry::Point,
     layout::{Layout, NodeId, Paint, Primitive, Slot, ViewPath},
     motion::{AxisTransform, BoxMotion, scaled, translated},
@@ -28,12 +28,15 @@ pub struct DrawCommand<'a> {
     pub layout_size: Size,
     pub opacity: f32,
     pub scale: f32,
+    /// Physical type size in DIP retained for the source of an interrupted
+    /// text migration. The source is drawn at unit scale until it fades out.
+    pub font_size: Option<f32>,
     pub blur: f32,
     pub progress: Option<f32>,
     /// Animated Button background, 0 = subtle, 1 = hover, 2 = pressed.
     pub button_feedback: f32,
     pub interactive: bool,
-    /// Allow migrating ink on both silhouettes of its anchor and attached expansion.
+    /// This element is being handed between its anchor and attached expansion.
     pub migrating: bool,
     /// A numeric glyph substitutes for the full run. The vertical mask fades over
     /// the top and bottom 4 DIP inside digit_window.
@@ -47,10 +50,12 @@ enum Effect {
     Expanded,
     Blur,
     Fade,
-    Reduced,
 }
 impl Effect {
-    fn values(self, enter: bool) -> (f32, f32, Preset, u64) {
+    fn values(self, enter: bool, reduced: bool) -> (f32, f32, Preset, u64) {
+        if reduced {
+            return (1., 0., Preset::REDUCED_CONTENT, 0);
+        }
         match (self, enter) {
             (Self::Activity, true) => (0.88, 6., Preset::CONTENT, 60),
             (Self::Activity, false) => (0.90, 4., Preset::CONTENT_EXIT, 0),
@@ -60,7 +65,6 @@ impl Effect {
             (Self::Blur, false) => (0.94, 6., Preset::BLUR_EXIT, 0),
             (Self::Fade, true) => (0.86, 0., Preset::CONTENT, 0),
             (Self::Fade, false) => (0.86, 0., Preset::CONTENT_EXIT, 0),
-            (Self::Reduced, _) => (1., 0., Preset::REDUCED_CONTENT, 0),
         }
     }
 }
@@ -72,6 +76,7 @@ struct Handoff {
     item: Primitive,
     local: Rect,
     center: Point,
+    source_font_size: Option<f32>,
 }
 
 struct Track {
@@ -86,7 +91,7 @@ struct Track {
     blur: Spring, // normalized to the 6 DIP maximum
     font_scale: Spring,
     progress: Spring,
-    effect: Preset,
+    effect: Effect,
     start: Option<Duration>,
     digits: Digits,
     feedback: Spring,
@@ -118,8 +123,15 @@ impl Track {
             Point::new(fixed.x + (live.x - base.x), fixed.y + (live.y - base.y))
         })
     }
-    fn new(plan: &ContentPlan<'_>, p: &Primitive, local: Rect, fx: Effect, now: Duration) -> Self {
-        let (scale, blur, effect, delay) = fx.values(true);
+    fn new(
+        plan: &ContentPlan<'_>,
+        p: &Primitive,
+        local: Rect,
+        effect: Effect,
+        now: Duration,
+        reduced: bool,
+    ) -> Self {
+        let (scale, blur, _, delay) = effect.values(true, reduced);
         Self {
             blob: plan.blob,
             owner: plan.owner.clone(),
@@ -134,7 +146,7 @@ impl Track {
             progress: Spring::new(value(&p.paint)),
             effect,
             start: (delay > 0).then(|| now.saturating_add(Duration::from_millis(delay))),
-            digits: digits(&p.paint, fx == Effect::Reduced),
+            digits: digits(&p.paint, reduced),
             feedback: Spring::new(0.),
             button_scale: Spring::new(1.),
             live: true,
@@ -144,12 +156,15 @@ impl Track {
             migrating: false,
         }
     }
-    fn exit(&mut self, fx: Effect) {
-        let (scale, blur, effect, _) = fx.values(false);
+    fn exit(&mut self, effect: Effect, reduced: bool) {
+        let (scale, blur, _, _) = effect.values(false, reduced);
         self.alpha.target = 0.;
         self.scale.target = scale;
         self.blur.target = blur / 6.;
         self.effect = effect;
+        if reduced {
+            self.geom = BoxMotion::new(self.geom.rect(), self.geom.radius.value);
+        }
         self.start = None;
         self.live = false;
         self.handoff = None;
@@ -168,6 +183,22 @@ impl Track {
         ] {
             from.rebase(s, to);
         }
+    }
+    fn waiting_for_destination(&self, bodies: &[Body]) -> bool {
+        if self.fixed_center.is_none() || self.alpha.value != 0. || self.alpha.target <= 0. {
+            return false;
+        }
+        let Some(body) = bodies
+            .iter()
+            .find(|b| b.id == self.blob && !b.geom.settled())
+        else {
+            return false;
+        };
+        // After a hot switch the same silhouette can cover the frozen source
+        // first, then open around the destination. Start its fade when it fits.
+        let center = self.center(body, true);
+        let rect = translated(self.geom.rect(), center.x, center.y);
+        body.contour(true).ink_distance(rect) > 0.
     }
     fn advance(&mut self, dt: f32, now: Duration, reduced: bool) {
         let morph = if reduced {
@@ -195,7 +226,7 @@ impl Track {
         };
         self.feedback.advance(dt, micro, Limits::NORMALIZED);
         self.button_scale.advance(dt, micro, Limits::NORMALIZED);
-        self.digits.advance(dt);
+        self.digits.advance(dt, reduced);
         if self.start.is_some_and(|at| now < at) {
             return;
         }
@@ -203,8 +234,9 @@ impl Track {
             .start
             .take()
             .map_or(dt, |at| dt.min(now.saturating_sub(at).as_secs_f32()));
+        let preset = self.effect.values(self.live, reduced).2;
         for s in [&mut self.alpha, &mut self.scale, &mut self.blur] {
-            s.advance(dt, self.effect, Limits::NORMALIZED);
+            s.advance(dt, preset, Limits::NORMALIZED);
         }
         if self.alpha.value == 0.
             && self.alpha.is_settled()
@@ -213,6 +245,7 @@ impl Track {
             self.geom = BoxMotion::new(next.local, next.item.radius);
             self.alpha.target = next.item.opacity;
             self.progress.snap(value(&next.item.paint));
+            self.digits.columns.clear();
             self.item = next.item;
             self.blob = next.blob;
             self.fixed_center = Some(next.center);
@@ -290,7 +323,6 @@ impl Content {
         bodies: &[Body],
         now: Duration,
         reduced: bool,
-        departing: Option<Anchor>,
         blur: Option<BlobId>,
     ) {
         let owners: HashSet<_> = self
@@ -330,9 +362,7 @@ impl Content {
                             .iter()
                             .position(|t| same(t) && t.item.paint == p.paint)
                     });
-                let mut fx = if reduced {
-                    Effect::Reduced
-                } else if blur == Some(*blob) {
+                let mut fx = if blur == Some(*blob) {
                     Effect::Blur
                 } else if matches!(blob, BlobId::Expanded(_)) {
                     Effect::Expanded
@@ -365,9 +395,7 @@ impl Content {
                         && (t.item.path.slot == Slot::Minimal) != (p.path.slot == Slot::Minimal);
                     let replacement = changed && !rolling && !progress && !moved || minimal_switch;
                     if replacement {
-                        fx = if reduced {
-                            Effect::Reduced
-                        } else if minimal_switch {
+                        fx = if minimal_switch {
                             Effect::Fade
                         } else if let Paint::Text(run) = &p.paint {
                             if run.text.transition == Some(ContentTransition::Fade) {
@@ -379,40 +407,55 @@ impl Content {
                             Effect::Fade
                         };
                     }
-                    if reduced && (migration || t.handoff.as_ref().is_some_and(|h| h.blob == *blob))
-                    {
-                        let mut t = self.tracks.swap_remove(index);
-                        t.accent = plan.accent;
-                        t.migrating = true;
-                        if t.fixed_center.is_none()
-                            && let Some(body) = bodies.iter().find(|b| b.id == t.blob)
-                        {
-                            t.fixed_center = Some(body.geom.center());
+                    if reduced && (migration || t.handoff.is_some()) {
+                        let center = bodies
+                            .iter()
+                            .find(|b| b.id == *blob)
+                            .expect("migration destination has a Body")
+                            .geom
+                            .target_rect()
+                            .midpoint();
+                        // A reversal can brighten the source again only if it is
+                        // already the requested presentation at the same endpoint.
+                        let returning = !moved
+                            && !changed
+                            && t.geom.rect() == local
+                            && t.fixed_center == Some(center)
+                            && t.handoff
+                                .as_ref()
+                                .is_some_and(|h| h.blob != *blob && h.source_font_size.is_none());
+                        if !returning {
+                            let mut t = self.tracks.swap_remove(index);
+                            t.accent = plan.accent;
+                            t.migrating = true;
+                            if t.fixed_center.is_none()
+                                && let Some(body) = bodies.iter().find(|b| b.id == t.blob)
+                            {
+                                t.fixed_center = Some(body.geom.center());
+                            }
+                            t.geom = BoxMotion::new(t.geom.rect(), t.geom.radius.value);
+                            t.alpha.target = 0.;
+                            t.start = None;
+                            t.handoff = Some(Box::new(Handoff {
+                                blob: *blob,
+                                item: p.clone(),
+                                local,
+                                source_font_size: t
+                                    .handoff
+                                    .as_ref()
+                                    .and_then(|previous| previous.source_font_size),
+                                center,
+                            }));
+                            t.seen = true;
+                            t.live = true;
+                            self.tracks
+                                .retain(|layer| layer.owner != *owner || layer.item.id != p.id);
+                            next.push(t);
+                            continue;
                         }
-                        t.alpha.target = 0.;
-                        t.effect = Preset::REDUCED_CONTENT;
-                        t.start = None;
-                        t.handoff = Some(Box::new(Handoff {
-                            blob: *blob,
-                            item: p.clone(),
-                            local,
-                            center: bodies
-                                .iter()
-                                .find(|b| b.id == *blob)
-                                .expect("migration destination has a Body")
-                                .geom
-                                .target_rect()
-                                .midpoint(),
-                        }));
-                        t.seen = true;
-                        t.live = true;
-                        self.tracks
-                            .retain(|layer| layer.owner != *owner || layer.item.id != p.id);
-                        next.push(t);
-                        continue;
                     }
                     if replacement {
-                        t.exit(fx);
+                        t.exit(fx, reduced);
                         t.fixed_center = None;
                         t.seen = true;
                         // A → B → A reverses the existing A layer at its live velocity.
@@ -428,11 +471,11 @@ impl Content {
                             returning.scale.target = 1.;
                             returning.blur.target = 0.;
                             returning.start = None;
-                            returning.effect = fx.values(true).2;
+                            returning.effect = fx;
                             returning.live = true;
                             next.push(returning);
                         } else {
-                            next.push(Track::new(plan, p, local, fx, now));
+                            next.push(Track::new(plan, p, local, fx, now, reduced));
                         }
                         continue;
                     } else {
@@ -466,7 +509,9 @@ impl Content {
                             } else {
                                 Preset::MORPH_COLLAPSE
                             };
-                            if let (Paint::Text(a), Paint::Text(b)) = (&t.item.paint, &p.paint) {
+                            if !reduced
+                                && let (Paint::Text(a), Paint::Text(b)) = (&t.item.paint, &p.paint)
+                            {
                                 let ratio =
                                     a.text.style.metrics().size / b.text.style.metrics().size;
                                 t.font_scale = Spring::with_velocity(
@@ -492,17 +537,10 @@ impl Content {
                             t.digits = digits(&p.paint, reduced);
                         }
                         t.geom.target(local, p.radius);
-                        if reduced && !departing.is_some_and(|a| *blob == BlobId::Anchor(a)) {
-                            t.geom = BoxMotion::new(local, p.radius);
-                        }
                         t.progress.target = value(&p.paint);
                         t.item = p.clone();
                         if !t.live {
-                            t.effect = if reduced {
-                                Preset::REDUCED_CONTENT
-                            } else {
-                                Preset::CONTENT
-                            };
+                            t.effect = fx;
                             t.start = None;
                         }
                         t.alpha.target = p.opacity;
@@ -514,16 +552,14 @@ impl Content {
                         continue;
                     }
                 }
-                next.push(Track::new(plan, p, local, fx, now));
+                next.push(Track::new(plan, p, local, fx, now, reduced));
             }
         }
         for t in &mut self.tracks {
             if !t.live {
                 continue;
             }
-            let fx = if reduced {
-                Effect::Reduced
-            } else if blur == Some(t.blob) {
+            let fx = if blur == Some(t.blob) {
                 Effect::Blur
             } else if matches!(t.blob, BlobId::Expanded(_)) {
                 if plans
@@ -539,7 +575,7 @@ impl Content {
             } else {
                 Effect::Activity
             };
-            t.exit(fx);
+            t.exit(fx, reduced);
             t.fixed_center = if reduced && matches!(t.blob, BlobId::Expanded(_)) {
                 bodies
                     .iter()
@@ -552,48 +588,97 @@ impl Content {
         self.tracks.append(&mut next);
     }
 
-    pub fn reduce(&mut self, reduced: bool, bodies: &[Body], departing: Option<Anchor>) {
+    fn freeze_migrations(&mut self, bodies: &[Body]) {
+        // Sample all ink before changing any parent Button's coordinate system.
+        let samples: Vec<_> = self
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.migrating && t.live)
+            .filter_map(|(i, t)| {
+                let body = bodies.iter().find(|b| b.id == t.blob)?;
+                Some((i, body, self.draw_geometry(t, body, false)))
+            })
+            .collect();
+        for (i, body, (rect, scale)) in samples {
+            let t = &mut self.tracks[i];
+            t.handoff = Some(Box::new(Handoff {
+                blob: t.blob,
+                item: t.item.clone(),
+                local: t.geom.target_rect(),
+                center: body.geom.target_rect().midpoint(),
+                source_font_size: match &t.item.paint {
+                    Paint::Text(run) => {
+                        Some(run.text.style.metrics().size * t.font_scale.value * scale)
+                    }
+                    _ => None,
+                },
+            }));
+            // After the coupled mask splits, only the top containing Blob is visible.
+            let source = bodies
+                .iter()
+                .filter(|other| {
+                    other.id.anchor() == body.id.anchor()
+                        && other.opacity.value > 0.
+                        && other.contour(true).sdf(rect.midpoint()) <= 0.
+                })
+                .max_by_key(|other| other.z)
+                .unwrap_or(body);
+            let center = source.transform(true).0;
+            t.blob = source.id;
+            t.fixed_center = Some(source.geom.center());
+            t.geom = BoxMotion::new(
+                translated(rect, -center.x, -center.y),
+                t.geom.radius.value * scale,
+            );
+            t.alpha.target = 0.;
+        }
+    }
+
+    pub fn reduce(&mut self, reduced: bool, bodies: &[Body]) {
+        if reduced {
+            self.freeze_migrations(bodies);
+        }
         for t in &mut self.tracks {
             let body = bodies.iter().find(|b| b.id == t.blob);
             if reduced {
-                let destination = t.geom.target_rect();
-                if let Some(b) = body.filter(|_| t.migrating && t.live) {
-                    // Freeze the interrupted screen position for the outgoing half.
-                    // The destination reuses its existing target layout at zero alpha.
-                    let (center, sx, sy) = b.transform(false);
-                    let visibility_offset = b.transform(true).0.y - b.geom.y.value;
-                    t.fixed_center = Some(Point::new(center.x, center.y - visibility_offset));
-                    t.handoff = Some(Box::new(Handoff {
-                        blob: t.blob,
-                        item: t.item.clone(),
-                        local: destination,
-                        center: b.geom.target_rect().midpoint(),
-                    }));
-                    let rect = Rect::around(
-                        Point::new(t.geom.x.value * sx, t.geom.y.value * sy),
-                        Size::new(t.geom.width.value * sx, t.geom.height.value * sy),
-                    );
-                    t.geom = BoxMotion::new(rect, t.geom.radius.value * sy);
-                    t.alpha.target = 0.;
-                } else if !departing.is_some_and(|a| t.blob == BlobId::Anchor(a)) {
-                    t.geom = BoxMotion::new(destination, t.geom.radius.target);
+                if !t.live {
+                    t.geom = BoxMotion::new(t.geom.rect(), t.geom.radius.value);
+                    if let Some(b) = body.filter(|b| {
+                        matches!(b.id, BlobId::Expanded(_)) && b.presence == Presence::Retiring
+                    }) {
+                        t.fixed_center = Some(b.geom.center());
+                    }
                 }
                 t.font_scale.snap(1.);
                 t.scale.snap(1.);
                 t.blur.snap(0.);
                 t.button_scale.snap(1.);
-                t.effect = Preset::REDUCED_CONTENT;
                 t.start = None;
-                t.digits.columns.clear();
+                if t.digits.settled() {
+                    t.digits.columns.clear();
+                }
             } else {
-                t.handoff = None;
+                if let Some(size) = t.handoff.take().and_then(|h| h.source_font_size)
+                    && let Paint::Text(run) = &t.item.paint
+                {
+                    t.font_scale =
+                        Spring::with_velocity(size / run.text.style.metrics().size, 1., 0.);
+                }
                 if let Some(fixed) = t.fixed_center.take()
                     && let Some(b) = body
                 {
                     t.geom.x.value += fixed.x - b.geom.x.value;
                     t.geom.y.value += fixed.y - b.geom.y.value;
                 }
-                t.digits = digits(&t.item.paint, false);
+                if t.digits.columns.is_empty() {
+                    t.digits = digits(&t.item.paint, false);
+                }
+                if !t.live {
+                    let (scale, blur, ..) = t.effect.values(false, false);
+                    t.scale.target = scale;
+                    t.blur.target = blur / 6.;
+                }
             }
         }
     }
@@ -643,6 +728,23 @@ impl Content {
             .all(|t| t.settled() && t.start.is_none_or(|at| now < at))
     }
 
+    /// Screen bounds which the moving source mask still needs to cover.
+    pub fn fading_ink(&self, body: &Body) -> Option<Rect> {
+        self.tracks
+            .iter()
+            .filter(|t| {
+                t.blob == body.id
+                    && t.alpha.value > 0.
+                    && t.fixed_center.is_some()
+                    && (t.handoff.is_some() || !t.live)
+            })
+            .map(|t| {
+                let p = t.center(body, true);
+                translated(t.geom.rect(), p.x, p.y)
+            })
+            .reduce(Rect::union)
+    }
+
     /// Keep the departing ink over its original slot until it clears the row.
     /// A very short work area can place the destination in the row itself.
     pub fn crosses_anchor(&self, source: &Body, dest: &Body, reduced: bool) -> bool {
@@ -684,6 +786,9 @@ impl Content {
                 .map(|b| (a, before, b.axes(reduced)[0]))
         });
         for t in &mut self.tracks {
+            if reduced && t.waiting_for_destination(bodies) {
+                continue;
+            }
             let departing_ink = expanded.filter(|(a, ..)| {
                 !reduced && t.live && t.migrating && t.blob == BlobId::Expanded(*a)
             });
@@ -697,12 +802,16 @@ impl Content {
             if let Some((_, _, after)) = departing_ink {
                 AxisTransform::SCREEN.rebase(&mut t.geom.x, after);
             }
-            if t.handoff.is_none() && departing_ink.is_none() && t.geom.settled() {
-                t.migrating = false;
-                if t.live
-                    && t.fixed_center.is_some()
-                    && bodies.iter().any(|b| b.id == t.blob && b.geom.settled())
-                {
+            if (t.migrating || t.fixed_center.is_some())
+                && t.handoff.is_none()
+                && departing_ink.is_none()
+                && t.geom.settled()
+            {
+                let body_settled = bodies.iter().any(|b| b.id == t.blob && b.geom.settled());
+                if reduced || body_settled {
+                    t.migrating = false;
+                }
+                if t.live && body_settled {
                     t.fixed_center = None;
                 }
             }
@@ -711,54 +820,67 @@ impl Content {
             .retain(|t| t.live || t.alpha.value != 0. || !t.alpha.is_settled());
     }
 
+    /// Screen-space ink bounds and uniform style scale, before the cluster mask.
+    fn draw_geometry(&self, t: &Track, body: &Body, reduced: bool) -> (Rect, f32) {
+        let center = t.center(body, reduced);
+        let (_, sx, sy) = body.transform(reduced);
+        let local = t.geom.rect();
+        let mut rect = Rect::new(
+            center.x + local.x * sx,
+            center.y + local.y * sy,
+            local.width * sx,
+            local.height * sy,
+        );
+        let mut ancestor = t.item.parent_button.as_ref();
+        let mut inherited_scale = 1.;
+        while let Some(parent) = ancestor
+            && let Some(b) = self
+                .tracks
+                .iter()
+                .find(|b| b.blob == t.blob && b.owner == t.owner && b.item.id == *parent && b.live)
+        {
+            let c = b.geom.center();
+            rect = scaled(
+                rect,
+                Point::new(center.x + c.x * sx, center.y + c.y * sy),
+                b.button_scale.value,
+            );
+            inherited_scale *= b.button_scale.value;
+            ancestor = b.item.parent_button.as_ref();
+        }
+        if let Some(segment) = body
+            .segments
+            .iter()
+            .find(|s| s.owner == t.owner && s.scale.value != 1.)
+        {
+            let pivot = body.segment(segment, reduced).rect.midpoint();
+            rect = scaled(rect, pivot, segment.scale.value);
+            inherited_scale *= segment.scale.value;
+        }
+        let scale = t.scale.value * t.button_scale.value;
+        let rect = scaled(rect, rect.midpoint(), scale);
+        (rect, scale * sy * inherited_scale)
+    }
+
     pub fn draw<'a>(
         &'a self,
         body: &'a Body,
         reduced: bool,
         mut draw: impl FnMut(DrawCommand<'a>),
     ) {
-        let (_, sx, sy) = body.transform(reduced);
+        let (_, _, sy) = body.transform(reduced);
         for t in self.tracks.iter().filter(|t| t.blob == body.id) {
-            let center = t.center(body, reduced);
             let fill = if t.migrating { 1. } else { body.opacity.value };
             let alpha = (fill * body.hidden.value * t.alpha.value).clamp(0., 1.);
             if alpha <= 0. {
                 continue;
             }
-            let local = t.geom.rect();
-            let mut rect = Rect::new(
-                center.x + local.x * sx,
-                center.y + local.y * sy,
-                local.width * sx,
-                local.height * sy,
-            );
-            let mut ancestor = t.item.parent_button.as_ref();
-            let mut inherited_scale = 1.;
-            while let Some(parent) = ancestor
-                && let Some(b) = self.tracks.iter().find(|b| {
-                    b.blob == t.blob && b.owner == t.owner && b.item.id == *parent && b.live
-                })
-            {
-                let c = b.geom.center();
-                rect = scaled(
-                    rect,
-                    Point::new(center.x + c.x * sx, center.y + c.y * sy),
-                    b.button_scale.value,
-                );
-                inherited_scale *= b.button_scale.value;
-                ancestor = b.item.parent_button.as_ref();
-            }
-            if let Some(segment) = body
-                .segments
-                .iter()
-                .find(|s| s.owner == t.owner && s.scale.value != 1.)
-            {
-                let pivot = body.segment(segment, reduced).rect.midpoint();
-                rect = scaled(rect, pivot, segment.scale.value);
-                inherited_scale *= segment.scale.value;
-            }
-            let scale = t.scale.value * t.button_scale.value;
-            let rect = scaled(rect, rect.midpoint(), scale);
+            let (rect, scale) = self.draw_geometry(t, body, reduced);
+            let font_size = t.handoff.as_ref().and_then(|h| h.source_font_size);
+            let type_ratio = match (&t.item.paint, font_size) {
+                (Paint::Text(run), Some(size)) => size / run.text.style.metrics().size,
+                _ => 1.,
+            };
             let cmd = DrawCommand {
                 blob: &body.id,
                 owner: &t.owner,
@@ -767,11 +889,15 @@ impl Content {
                 path: &t.item.path,
                 paint: &t.item.paint,
                 rect,
-                radius: t.geom.radius.value * sy * scale * inherited_scale,
+                radius: t.geom.radius.value * scale,
                 opacity: alpha,
-                scale: t.font_scale.value * scale * sy * inherited_scale,
+                scale: t.font_scale.value * scale,
+                font_size,
                 blur: t.blur.value.clamp(0., 1.) * 6.,
-                layout_size: Size::new(t.item.rect.width, t.item.rect.height),
+                layout_size: Size::new(
+                    t.item.rect.width * type_ratio,
+                    t.item.rect.height * type_ratio,
+                ),
                 progress: matches!(t.item.paint, Paint::Progress(_) | Paint::Ring(_))
                     .then(|| t.progress.value.clamp(0., 1.)),
                 button_feedback: t.feedback.value.clamp(0., 2.),
@@ -787,7 +913,7 @@ impl Content {
                 draw(cmd);
                 continue;
             }
-            let cell_scale = cmd.scale;
+            let cell_scale = cmd.scale * type_ratio;
             let left = rect.midpoint().x - t.item.rect.width * cell_scale * 0.5;
             for col in &t.digits.columns {
                 let window = Rect::new(
@@ -798,15 +924,24 @@ impl Content {
                 );
                 for g in [col.back, col.front].into_iter().flatten() {
                     let offset = g.offset.value;
-                    let travel = (offset.abs() / 12.).min(1.);
+                    let travel = (offset.abs() / TRAVEL).min(1.);
                     draw(DrawCommand {
                         glyph: Some(g.ch),
-                        rect: translated(window, 0., offset * sy),
-                        digit_window: (g.ch.is_ascii_digit()
+                        rect: if reduced {
+                            window
+                        } else {
+                            translated(window, 0., offset * sy)
+                        },
+                        digit_window: (!reduced
+                            && g.ch.is_ascii_digit()
                             && (col.back.is_some() || !g.offset.is_settled()))
                         .then_some(window),
                         opacity: cmd.opacity * (1. - travel),
-                        blur: cmd.blur.max(travel * 2.),
+                        blur: if reduced {
+                            0.
+                        } else {
+                            cmd.blur.max(travel * 2.)
+                        },
                         ..cmd.clone()
                     });
                 }

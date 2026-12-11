@@ -268,7 +268,7 @@ pub enum AlertEndReason {
     User,
     /// A `peek` Alert was replaced in place by a new `peek` on the same Channel with a different `id`.
     Preempted,
-    /// Dropped because the Channel is disabled, the Island is Hidden without `break_fullscreen`,
+    /// Dropped because the Channel is disabled, display is paused, fullscreen suppresses the Alert,
     /// or an Expanded Blob already exists when a `peek` arrives.
     Suppressed,
     /// Waited in the queue longer than its `ttl`.
