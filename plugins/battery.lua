@@ -33,9 +33,25 @@ level = "prominent"
 ]]
 
 local power = require "island.power"
-local ui, cfg = island.ui, island.settings
+local ui = island.ui
 local green, orange, red = "#30D158FF", "#FF9F0AFF", "#FF453AFF"
 local primary, secondary, tertiary = "#FFFFFFFF", "#EBEBF5B8", "#EBEBF58A"
+local plugged_idle = "电源供电，未在充电"
+
+local function normalize_settings(raw)
+  local function threshold(key, default)
+    local value = tonumber(raw[key])
+    if value and math.abs(value) < math.huge then
+      return math.max(0, math.min(100, math.floor(value)))
+    end
+    island.log.warn(string.format("电量阈值 %s 无效，使用默认值 %d%%", key, default))
+    return default
+  end
+  local low, critical = threshold("low", 20), threshold("critical", 10)
+  return { low = math.max(low, critical), critical = critical }
+end
+
+local cfg = normalize_settings(island.settings)
 
 local function badge(sym, accent, side, corner, glyph)
   return ui.zstack {
@@ -72,13 +88,29 @@ end
 
 local function level_state(s, estimate)
   local sym, accent, pct_color = level_style(s)
+  local title, sub = "电池供电", estimate or "正在使用电池放电"
+  if s.plugged then
+    title, sub = "电源已接通", plugged_idle
+    if s.status == "discharging" then
+      sub = "供电不足，电池仍在放电"
+    elseif s.percent >= 100 then
+      sub = "电池已充满"
+    elseif s.charging then
+      title, sub = "正在充电", "正在为电池充电"
+    end
+  end
   return {
     pct = s.percent, plugged = s.plugged, saver = s.saver,
     sym = sym, accent = accent, pct_color = pct_color, low = cfg.low, critical = cfg.critical,
-    title = s.charging and "正在充电" or (s.plugged and "电源已接通" or "电池供电"),
-    sub = estimate or (s.plugged and s.percent >= 100 and "电池已充满")
-        or (s.charging and "正在为电池充电" or "正在使用电池放电"),
+    title = title, sub = sub,
   }
+end
+
+local function level_changed(previous, state)
+  for key, value in pairs(state) do
+    if previous[key] ~= value then return true end
+  end
+  return false
 end
 
 local function level_views(s)
@@ -116,16 +148,22 @@ local function alert_compact(sym, title, label_color, pct, accent, key)
   }
 end
 
-local function charging_views(pct)
-  local full = pct >= 100
+local function charging_views(s)
+  local pct = s.percent
+  local label, sub = "已接通", plugged_idle
+  if pct >= 100 then
+    label, sub = "已充满", "电池已充满"
+  elseif s.charging then
+    label, sub = "充电中", "正在充电"
+  end
   return {
-    compact = alert_compact("BatteryCharging", full and "已充满" or "充电中", primary, pct, green, "pct"),
+    compact = alert_compact("BatteryCharging", label, primary, pct, green, "pct"),
     expanded = {
       size = "s",
       leading = badge("BatteryCharging", green, 52, 14, 24),
       center = ui.vstack { spacing = 2, align = "start",
         ui.text("已连接电源", { style = "title", color = primary }),
-        ui.text(full and "电池已充满" or "正在充电", { style = "subtitle", color = secondary }),
+        ui.text(sub, { style = "subtitle", color = secondary }),
       },
       trailing = percentage(pct, "metric", green, "pct"),
     },
@@ -219,20 +257,20 @@ local function refresh()
   local estimate = remaining_time(s.remaining_seconds)
   local state = level_state(s, estimate)
   -- set 只更新 state；强调色改变时以同一 id 接管 Activity。
-  if previous and previous.accent == state.accent then
-    level:set(state)
-  else
+  if not previous or previous.accent ~= state.accent then
     level = island.activity {
       id = "level", channel = "level", priority = 30, accent = state.accent,
       state = state, view = level_views,
     }
+  elseif level_changed(previous, state) then
+    level:set(state)
   end
 
   if s.plugged then
     dismiss("low")
     dismiss("critical")
     if previous and not previous.plugged then
-      publish_alert("charging", charging_views(pct), green)
+      publish_alert("charging", charging_views(s), green)
     end
     return
   end
@@ -246,6 +284,7 @@ local function refresh()
   -- Settings 变更也可能让当前电量重新进入在场 Alert 的区间。
   local changed = not previous or pct ~= previous.pct or cfg.low ~= previous.low or cfg.critical ~= previous.critical
   if pct <= cfg.critical then
+    low_latched = true
     dismiss("low")
     if not critical_latched or (alerts.critical and (changed or state.sub ~= previous.sub)) then
       publish_alert("critical", critical_views(pct, estimate), red)
@@ -259,7 +298,7 @@ end
 
 island.on("island.power", refresh)
 island.on("settings", function(settings)
-  cfg = settings
+  cfg = normalize_settings(settings)
   refresh()
 end)
 local watch, err = power.watch()

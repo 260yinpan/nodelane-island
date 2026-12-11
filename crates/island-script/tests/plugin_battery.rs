@@ -114,6 +114,8 @@ fn unload(host: &mut PluginHost) {
 // the receipt after all preceding callbacks, including ones that publish nothing.
 const POWER: &str = r#"
     local sample = INITIAL_SAMPLE
+    local statuses = { absent = "not_present", dc = "discharging", ac = "charging",
+        idle = "idle", ["ac-discharging"] = "discharging" }
     local watched
     island.on("test.sample", function(value) sample = value end)
     island.on("test.sync", function()
@@ -123,10 +125,10 @@ const POWER: &str = r#"
     return {
         status = function()
             if sample == "error" then return nil, "power status unavailable" end
-            local supply, pct, seconds = sample:match("^(%S+)%s*(%S*)%s*(%S*)$")
-            local present, ac = supply ~= "absent", supply == "ac"
-            return { has_battery = present, plugged = ac, charging = ac, saver = false,
-                status = not present and "not_present" or ac and "charging" or "discharging",
+            local supply, pct, seconds, saver = sample:match("^(%S+)%s*(%S*)%s*(%S*)%s*(%S*)$")
+            local status = assert(statuses[supply], "unknown power sample: " .. sample)
+            return { has_battery = supply ~= "absent", plugged = supply ~= "absent" and supply ~= "dc",
+                status = status, charging = status == "charging", saver = saver == "saver",
                 percent = tonumber(pct), remaining_seconds = tonumber(seconds) }
         end,
         watch = function(event)
@@ -156,8 +158,11 @@ enum Change<'a> {
 use Change::{Alert, Dismiss, EndLevel};
 
 impl Battery {
-    fn start(initial: &str) -> (Self, Vec<HostCommand>) {
-        let files = fixture();
+    fn start(initial: &str, expected: &[Change<'_>]) -> (Self, Vec<HostCommand>) {
+        Self::load(fixture(), initial, expected)
+    }
+
+    fn load(files: Fixture, initial: &str, expected: &[Change<'_>]) -> (Self, Vec<HostCommand>) {
         let island = files.dir.join("plugins/island");
         fs::create_dir(&island).unwrap();
         fs::write(
@@ -169,7 +174,7 @@ impl Battery {
             host: files.start(),
             files,
         };
-        let startup = b.sync(&[]);
+        let startup = b.sync(expected);
         (b, startup)
     }
 
@@ -226,7 +231,22 @@ impl Battery {
         self.sync(&[]);
     }
 
-    fn settings(&mut self, low: i64, critical: i64, changes: &[Change<'_>]) -> Vec<HostCommand> {
+    fn click_dismiss(&self, alert: &AlertSnapshot, expanded: &Layout) {
+        let button = dismiss_button(expanded);
+        assert!(self.host.route(StageEvent::Click {
+            owner: Owner::Alert(alert.id.clone()),
+            node: button.id.clone(),
+            path: button.path.clone(),
+        }));
+        self.sync(&[Dismiss(&alert.channel)]);
+    }
+
+    fn settings(
+        &mut self,
+        low: impl Into<toml::Value>,
+        critical: impl Into<toml::Value>,
+        changes: &[Change<'_>],
+    ) -> Vec<HostCommand> {
         let settings = toml::Table::from_iter([
             ("low".into(), low.into()),
             ("critical".into(), critical.into()),
@@ -275,16 +295,16 @@ fn alert(commands: Vec<HostCommand>, pct: u8) -> AlertSnapshot {
         &format!("{pct}%"),
     );
     // Disable the Compact fallback to require a real Expanded View, even for peek.
-    let panel = layout::expanded(
+    let expanded = layout::expanded(
         &a.views,
         a.views.expanded.size.into(),
         1920.,
         false,
         &Monospace,
     );
-    assert!(panel.has_elements());
+    assert!(expanded.has_elements());
     if a.channel.as_ref() == "low" {
-        text_at(&panel, Slot::Center, &format!("剩余 {pct}%"));
+        text_at(&expanded, Slot::Center, &format!("剩余 {pct}%"));
         assert_eq!(
             (a.duration, a.ttl),
             (Some(BANNER_DURATION), DEFAULT_ALERT_TTL)
@@ -294,10 +314,13 @@ fn alert(commands: Vec<HostCommand>, pct: u8) -> AlertSnapshot {
     a
 }
 
-fn check_level(commands: &[HostCommand]) {
-    let [HostCommand::Upsert(s)] = commands else {
-        panic!("expected only the level Activity, got {commands:?}")
-    };
+fn check_level(commands: &[HostCommand], pct: u8) -> Layout {
+    let mut levels = commands.iter().filter_map(|cmd| match cmd {
+        HostCommand::Upsert(s) => Some(s),
+        _ => None,
+    });
+    let s = levels.next().expect("level Activity");
+    assert!(levels.next().is_none(), "duplicate level Activity");
     assert_eq!(s.views.expanded.size, ExpandedSize::M);
     let source = compact(&s.views, None);
     assert!(
@@ -306,12 +329,26 @@ fn check_level(commands: &[HostCommand]) {
             .iter()
             .any(|p| p.path.slot == Slot::CompactLeading && matches!(p.paint, Paint::Symbol(_)))
     );
-    text_at(&source, Slot::CompactTrailing, "80%");
-    let panel = layout::expanded(&s.views, ExpandedTier::M, 1920., false, &Monospace);
-    assert!(compact(&s.views, Some(&panel)).primitives.is_empty());
+    text_at(&source, Slot::CompactTrailing, &format!("{pct}%"));
+    let expanded = layout::expanded(&s.views, ExpandedTier::M, 1920., false, &Monospace);
+    assert!(compact(&s.views, Some(&expanded)).primitives.is_empty());
+    assert!(layout::minimal(&s.views, None, &Monospace).has_elements());
+    assert!(
+        layout::minimal(&s.views, Some(&expanded), &Monospace)
+            .primitives
+            .is_empty()
+    );
+    expanded
 }
 
-fn dismiss_button(a: &AlertSnapshot) -> StageEvent {
+fn dismiss_button(expanded: &Layout) -> &Primitive {
+    expanded
+        .buttons()
+        .find(|b| b.id == NodeId::Stable(Identity::Key("dismiss".into())))
+        .expect("dismiss button")
+}
+
+fn check_critical_layout(a: &AlertSnapshot) -> Layout {
     assert_eq!(a.views.expanded.size, ExpandedSize::L);
     let trailing = a
         .views
@@ -326,38 +363,41 @@ fn dismiss_button(a: &AlertSnapshot) -> StageEvent {
         (&*metric.content, metric.color),
         ("8%", Some(Color::SEMANTIC_DESTRUCTIVE))
     );
-    let panel = layout::expanded(&a.views, ExpandedTier::Xl, 1920., true, &Monospace);
-    assert!(panel.primitives.iter().any(|p| p.path.slot == Slot::Leading
-        && matches!(p.paint, Paint::Canvas(_))
-        && p.rect == Rect::new(24., 20., 64., 64.)));
-    assert!(panel.primitives.iter().any(|p| p.path.slot == Slot::Bottom
-        && matches!(p.paint, Paint::Progress(_))
-        && p.rect == Rect::new(24., 100., 432., 6.)));
-    let button = panel
-        .buttons()
-        .find(|b| b.id == NodeId::Stable(Identity::Key("dismiss".into())))
-        .expect("critical dismiss button");
+    let expanded = layout::expanded(&a.views, ExpandedTier::Xl, 1920., true, &Monospace);
+    assert!(
+        expanded
+            .primitives
+            .iter()
+            .any(|p| p.path.slot == Slot::Leading
+                && matches!(p.paint, Paint::Canvas(_))
+                && p.rect == Rect::new(24., 20., 64., 64.))
+    );
+    assert!(
+        expanded
+            .primitives
+            .iter()
+            .any(|p| p.path.slot == Slot::Bottom
+                && matches!(p.paint, Paint::Progress(_))
+                && p.rect == Rect::new(24., 100., 432., 6.))
+    );
+    let button = dismiss_button(&expanded);
     assert_eq!(button.rect, Rect::new(24., 202., 432., 38.));
     assert_eq!(
-        text_at(&panel, Slot::Bottom, "知道了")
+        text_at(&expanded, Slot::Bottom, "知道了")
             .parent_button
             .as_ref(),
         Some(&button.id)
     );
-    text_at(&panel, Slot::Bottom, "请保存正在处理的工作");
-    StageEvent::Click {
-        owner: Owner::Alert(a.id.clone()),
-        node: button.id.clone(),
-        path: button.path.clone(),
-    }
+    text_at(&expanded, Slot::Bottom, "请保存正在处理的工作");
+    expanded
 }
 
 #[test]
 fn absent_or_unknown_battery_is_silent_and_withdraws_existing_publications() {
-    let (b, startup) = Battery::start("absent 20");
+    let (b, startup) = Battery::start("absent 20", &[]);
     assert!(startup.is_empty());
     assert!(b.sample("dc ?", &[]).is_empty());
-    check_level(&b.sample("dc 80", &[]));
+    check_level(&b.sample("dc 80", &[]), 80);
     let low = alert(b.sample("dc 20", &[Alert("low")]), 20);
     assert!(b.sample("error", &[]).is_empty());
     let recovered = alert(b.sample("dc 19", &[Alert("low")]), 19);
@@ -371,9 +411,83 @@ fn absent_or_unknown_battery_is_silent_and_withdraws_existing_publications() {
 }
 
 #[test]
+fn plugged_samples_show_the_supply_state_in_level_and_charging() {
+    let (b, _) = Battery::start("dc 80", &[]);
+    let idle = "电源供电，未在充电";
+    for (sample, pct, title, sub, label, alert_sub) in [
+        ("idle 80", 80, "电源已接通", idle, "已接通", idle),
+        (
+            "ac-discharging 80",
+            80,
+            "电源已接通",
+            "供电不足，电池仍在放电",
+            "已接通",
+            idle,
+        ),
+        (
+            "ac 80",
+            80,
+            "正在充电",
+            "正在为电池充电",
+            "充电中",
+            "正在充电",
+        ),
+        (
+            "ac 100",
+            100,
+            "电源已接通",
+            "电池已充满",
+            "已充满",
+            "电池已充满",
+        ),
+    ] {
+        let commands = b.sample(sample, &[Alert("charging")]);
+        let expanded = check_level(&commands, pct);
+        text_at(&expanded, Slot::Center, title);
+        text_at(&expanded, Slot::Center, sub);
+        let charging = alert(commands, pct);
+        text_at(&compact(&charging.views, None), Slot::CompactLeading, label);
+        let expanded = layout::expanded(&charging.views, ExpandedTier::S, 1920., false, &Monospace);
+        text_at(&expanded, Slot::Center, alert_sub);
+        b.sample("dc 80", &[Dismiss("charging")]);
+    }
+    b.unload();
+}
+
+#[test]
+fn level_only_publishes_when_the_displayed_estimate_or_other_state_changes() {
+    let (b, startup) = Battery::start("dc 80 3661", &[]);
+    let expanded = check_level(&startup, 80);
+    text_at(&expanded, Slot::Center, "预计剩余 1 小时 1 分");
+    assert!(b.sample("dc 80 3660", &[]).is_empty());
+    let expanded = check_level(&b.sample("dc 80 3660 saver", &[]), 80);
+    text_at(&expanded, Slot::Bottom, "节电模式已开启");
+    let expanded = check_level(&b.sample("dc 80 3659 saver", &[]), 80);
+    text_at(&expanded, Slot::Center, "预计剩余 1 小时 0 分");
+    b.unload();
+}
+
+#[test]
+fn acknowledging_a_cold_start_critical_latches_low_until_it_rearms() {
+    let (b, startup) = Battery::start("dc 10", &[Alert("critical")]);
+    let critical = alert(startup, 10);
+    let expanded = layout::expanded(&critical.views, ExpandedTier::Xl, 1920., true, &Monospace);
+    b.click_dismiss(&critical, &expanded);
+    b.sample("dc 11", &[]);
+    b.sample("dc 22", &[]);
+    b.sample("dc 20", &[]);
+    b.sample("dc 23", &[]);
+    let low = alert(b.sample("dc 20", &[Alert("low")]), 20);
+    let expanded = layout::expanded(&low.views, ExpandedTier::S, 1920., true, &Monospace);
+    b.click_dismiss(&low, &expanded);
+    b.sample("dc 19", &[]);
+    b.unload();
+}
+
+#[test]
 fn low_rearms_at_23_and_critical_can_be_acknowledged_by_its_layout_key() {
-    let (b, startup) = Battery::start("ac 80");
-    check_level(&startup);
+    let (b, startup) = Battery::start("ac 80", &[]);
+    check_level(&startup, 80);
     b.sample("dc 80", &[]);
     let first = alert(b.sample("dc 20", &[Alert("low")]), 20);
     let updated = alert(b.sample("dc 19", &[Alert("low")]), 19);
@@ -390,19 +504,19 @@ fn low_rearms_at_23_and_critical_can_be_acknowledged_by_its_layout_key() {
         b.sample("dc 10 300", &[Dismiss("low"), Alert("critical")]),
         10,
     );
-    let panel = layout::expanded(&first.views, ExpandedTier::Xl, 1920., true, &Monospace);
-    text_at(&panel, Slot::Bottom, "预计剩余 5 分钟");
+    let expanded = layout::expanded(&first.views, ExpandedTier::Xl, 1920., true, &Monospace);
+    text_at(&expanded, Slot::Bottom, "预计剩余 5 分钟");
     let updated = alert(b.sample("dc 8", &[Alert("critical")]), 8);
     assert_eq!(first.id, updated.id);
     assert_ne!(first.revision, updated.revision);
-    assert!(b.host.route(dismiss_button(&updated)));
-    b.sync(&[Dismiss("critical")]);
+    b.click_dismiss(&updated, &check_critical_layout(&updated));
     b.sample("dc 7", &[]);
 
     let charging = alert(b.sample("ac 7", &[Alert("charging")]), 7);
     b.end(charging, AlertEndReason::Suppressed);
     b.sample("ac 8", &[]);
     b.sample("dc 8", &[Alert("critical")]);
+    b.sample("dc 11", &[]);
     b.sample("ac 8", &[Dismiss("critical"), Alert("charging")]);
     b.sample("dc 20", &[Dismiss("charging"), Alert("low")]);
     b.sample("ac 20", &[Dismiss("low"), Alert("charging")]);
@@ -411,7 +525,7 @@ fn low_rearms_at_23_and_critical_can_be_acknowledged_by_its_layout_key() {
 
 #[test]
 fn live_settings_reclassify_the_current_sample_and_move_the_critical_rearm_boundary() {
-    let (mut b, _) = Battery::start("dc 80");
+    let (mut b, _) = Battery::start("dc 80", &[]);
     let low = alert(b.sample("dc 20", &[Alert("low")]), 20);
     b.sample("dc 21", &[]);
     let updated = alert(b.settings(25, 10, &[Alert("low")]), 21);
@@ -426,11 +540,39 @@ fn live_settings_reclassify_the_current_sample_and_move_the_critical_rearm_bound
 }
 
 #[test]
-fn lowering_a_threshold_withdraws_the_alert_and_preserves_hysteresis() {
-    let (mut b, _) = Battery::start("dc 80");
+fn settings_normalize_both_thresholds_at_startup_and_on_update() {
+    let files = fixture();
+    fs::write(
+        files.dir.join("config.toml"),
+        "[plugins.battery.settings]\nlow = false\ncritical = 'bad'\n",
+    )
+    .unwrap();
+    let (mut b, startup) = Battery::load(files, "dc 50", &[]);
+    let check = |commands: &[HostCommand], low, critical| {
+        let expanded = check_level(commands, 50);
+        text_at(&expanded, Slot::Bottom, &format!("低电量提醒 {low}%"));
+        text_at(&expanded, Slot::Bottom, &format!("告急提醒 {critical}%"));
+    };
+    check(&startup, 20, 10);
+    check(&b.settings("26.9", 3.8, &[]), 26, 3);
+    check(&b.settings(125, -2, &[Alert("low")]), 100, 0);
+    check(
+        &b.settings(f64::INFINITY, f64::NAN, &[Dismiss("low")]),
+        20,
+        10,
+    );
+    check(&b.settings(8, 10, &[]), 10, 10);
+    b.sample("dc 11", &[]);
     b.sample("dc 10", &[Alert("critical")]);
-    b.settings(20, 8, &[Dismiss("critical"), Alert("low")]);
-    b.sample("dc 8", &[Dismiss("low")]);
+    b.unload();
+}
+
+#[test]
+fn lowering_a_threshold_withdraws_the_alert_and_preserves_hysteresis() {
+    let (mut b, _) = Battery::start("dc 80", &[]);
+    b.sample("dc 10", &[Alert("critical")]);
+    b.settings(20, 8, &[Dismiss("critical")]);
+    b.sample("dc 8", &[]);
     b.sample("dc 11", &[]);
     b.sample("dc 8", &[Alert("critical")]);
     b.sample("dc ?", &[EndLevel, Dismiss("critical")]);
