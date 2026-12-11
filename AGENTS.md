@@ -1,74 +1,52 @@
 # AGENTS.md
 
-Island：Rust 编写、仅支持 **Windows 11（Build 22000+）** 的单实例桌面灵动岛。Apple Dynamic Island 的外形与动效，LuaJIT 插件无条件信任、可直接调用 C/C++。阶段目标与退出条件见 [docs/ROADMAP.md](docs/ROADMAP.md)。
+Island：仅面向 **Windows 11（Build 22000+）** 的单实例 Rust 桌面灵动岛；宿主驱动全部外形与弹簧动效，LuaJIT 插件无条件信任、直调 C/C++。
 
-## 先读什么
+> **文档原则**：只保留全局不变量、渐进披露索引与硬性门禁。能用类型系统、`#![forbid]`、Clippy、依赖图或自动化测试拦截的约束，一律落为硬性工具检查，不在此堆砌文字叮嘱。
 
-| 你要做的事 | 先读 |
+## 渐进披露（按触及域精读唯一真相源）
+
+| 触及范围 | 必读真相源 |
 |---|---|
-| 任何改动 | [GLOSSARY.md](GLOSSARY.md)：代码、注释、提交信息一律使用其中的术语 |
-| 动 crate 边界、线程、帧循环、渲染、窗口、插件运行时 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
-| 动尺寸、颜色、字体、弹簧参数、状态转场、交互时序 | [docs/design/visual-and-motion.md](docs/design/visual-and-motion.md)：数值以它为准，代码里不发明新数值 |
-| 动插件可见的 Lua API、Header、`island.h` | [docs/PLUGIN_API.md](docs/PLUGIN_API.md) |
-| 想推翻一个技术选型 | [docs/adr/](docs/adr/)：先读对应 ADR；推翻需新写 ADR 并删除旧的 |
-| 交付前验收 | [docs/qa-checklist.md](docs/qa-checklist.md) 中与改动相关的条目 |
+| 所有代码、注释、提交信息 | [GLOSSARY.md](GLOSSARY.md)（严格统一术语） |
+| 阶段目标与退出条件 | [docs/ROADMAP.md](docs/ROADMAP.md) |
+| crate 分层、线程、帧循环、渲染、窗口/命中测试、插件运行时与 Windows 陷阱 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
+| 尺寸（DIP）、颜色、字号、弹簧参数、状态转场、交互时序 | [docs/design/visual-and-motion.md](docs/design/visual-and-motion.md)（禁止在代码里自造数值） |
+| 插件 Lua 签名 / C ABI / 概念与示例 | [sdk/lua/island.d.lua](sdk/lua/island.d.lua) · [sdk/include/island.h](sdk/include/island.h) · [docs/PLUGIN_API.md](docs/PLUGIN_API.md) |
+| 既有技术选型（推翻须写新 ADR 并删旧文件） | [docs/adr/](docs/adr/) |
+| Windows 桌面环境手工验收 | [docs/qa-checklist.md](docs/qa-checklist.md) 中关联条目 |
 
-## 不变量
+## 全局不变量（违反即缺陷）
 
-违反任何一条都是缺陷，即使测试通过。
+1. **UI 线程只消费快照**：零 Lua、零文件/WIC 解码等阻塞 I/O、不等待插件线程，逐帧热路径零堆分配与日志格式化；图像须在插件线程经 `ui.image` 解码为 `Arc<DecodedImage>` 送入。
+2. **单插件 = 单 LuaJIT VM = 单带 Win32 消息泵 OS 线程**：跨线程进入 Lua 的唯一入口是有界合并 `PluginEvent` 通道（原生线程经 `IslandApi::post`）；超时卡死旧代只放弃（泄漏），绝不跨线程 `lua_close` 或强杀线程。
+3. **宿主拥有全部动画，空闲零帧零轮询**：全部可动属性（含降低动态效果）由宿主闭式解析弹簧驱动并支持打断速度续接，插件无逐帧 API；静止后 0 帧 0 唤醒（由 `desktop` 自检硬性断言），检测一律事件驱动，新增任何定时等待须在提交信息证明无法事件驱动。
+4. **无条件信任 + 微内核边界**：插件不加权限检查、白名单或沙箱（[ADR-0003](docs/adr/0003-trusted-in-process-plugins.md)），靠线程隔离、看门狗、零分配崩溃归因与 Safe Mode 兜底；内核代码零具体业务分支，显示策略只认 Channel、Priority 与打扰等级（[ADR-0008](docs/adr/0008-display-model-channels-attached-expansion.md)、[ADR-0009](docs/adr/0009-microkernel-host.md)）。
+5. **动态 `lua51.dll` 与契约同步**：`mlua` 仅启用 `luajit` 动态链接（`/MD`，禁 `vendored`，`Lua::unsafe_new_with` 创建 VM，[ADR-0002](docs/adr/0002-luajit-dynamic-lua51-dll.md)）。改 Lua 可见 API 须同提交同步 `sdk/lua/island.d.lua`、`docs/PLUGIN_API.md` 与示例；`island.h` 只追加字段并递增 `ISLAND_ABI_VERSION`。
 
-1. **UI 线程只消费快照**：它从不执行 Lua、从不做文件/图像解码等阻塞 I/O、从不等待插件线程；图像须在插件线程（经 `ui.image`）解码为 `Arc<DecodedImage>` 后随快照送入。
-2. **一个插件 = 一个 LuaJIT VM = 一个带 Win32 消息泵的 OS 线程**。跨线程进入 Lua 的唯一入口是向该插件线程的有界合并通道投递 `PluginEvent`；超时卡死的旧代线程只放弃（泄漏），绝不跨线程调用 `lua_close` 或强杀线程。
-3. **宿主拥有全部动画**：所有可动属性（含“降低动态效果”下的临界阻尼快弹簧）均由宿主闭式解析弹簧驱动，打断时从当前位置与速度续接；插件 API 不暴露逐帧驱动。
-4. **空闲零帧零轮询**：`core.is_settled() == true` 时不渲染、不唤醒（集成测试断言静止后帧计数增量为 0）；系统状态检测一律走事件钩子，新增任何定时器都必须在提交信息中证明无法事件驱动。
-5. **插件被无条件信任**：插件 API 里只加能力，不加权限检查、白名单或沙箱（[ADR-0003](docs/adr/0003-trusted-in-process-plugins.md)）。健壮性靠线程隔离、错误捕获、看门狗与 Safe Mode。
-6. **LuaJIT 以 `lua51.dll` 动态链接**：mlua 只用 `luajit` 特性并以 dylib 链接（动态 UCRT `/MD`），保持 `vendored` 关闭；VM 用 `Lua::unsafe_new_with` 创建（[ADR-0002](docs/adr/0002-luajit-dynamic-lua51-dll.md)）。
-7. **`island-core` 零 Windows 依赖**：可测试的逻辑都放这里，平台相关代码通过 trait 接缝注入；`cargo tree -p island-core -e normal -i windows` 必须为空。依赖方向：`island → island-win, island-script → island-core`。
-8. **插件 API 是契约**：Phase 2 建立 `sdk/lua/island.d.lua` 后，改动 Lua 可见 API 须在同一提交内同步更新 `sdk/lua/island.d.lua`、概念文档 `docs/PLUGIN_API.md`（若涉及概念/示例）与至少一个示例；`island.h` 只追加字段并递增 `ISLAND_ABI_VERSION`。
-9. **宿主是微内核**：内核只提供与业务无关的机制（外形、动画、布局、Arbiter、插件运行时、输入路由），代码里不出现具体业务（电池、媒体、设备……）的分支；业务能力一律是只用公开契约的官方库或插件（[ADR-0009](docs/adr/0009-microkernel-host.md)）。显示策略只认 Channel、Priority 与打扰等级（[ADR-0008](docs/adr/0008-display-model-channels-attached-expansion.md)）。
+## 机械约束与代码约定
 
-## 代码约定
+- **分层与依赖方向**：`island → island-win, island-script → island-core`（`island-win` 与 `island-script` 互不依赖）；`island-core` 零外部依赖且 `#![forbid(unsafe_code)]`，core 坐标一律为 DIP（`f32`），仅在 `island-win` 绘制入口乘 DPI；`libs/*` 官方库零宿主 crate / `mlua` 依赖，只用 `lua51.dll` 与 `island.h`。新增外部依赖须在提交信息证明标准库与既有依赖无法满足。
+- **FFI 与错误处理**：系统 API 只用 `windows` crate；`unsafe` 仅限 `island-win`、`island-script`、`libs/*` 的 FFI 边界，每块上方必写 `// SAFETY:`。库 crate 用 `thiserror`，`island` 二进制用 `anyhow`；非测试代码仅在逻辑不可达不变式处 `expect("原因")`。
 
-- 只用 `windows` crate 访问系统 API。`unsafe` 仅出现在 `island-win` 与 `island-script` 的 FFI 边界，每个块上方写 `// SAFETY:` 说明前提。
-- 库 crate 用 `thiserror` 定义错误，`island` 二进制用 `anyhow`。非测试代码只在真正不可能失败处 `expect("原因")`。
-- 日志用 `tracing`；热路径（逐帧代码）里不分配、不格式化日志字符串，用 span 计时。
-- 坐标在 core 中一律为 DIP（`f32`），只在 `island-win` 的绘制入口乘以 DPI 缩放。
-- 新增依赖前确认标准库或现有依赖无法满足，并在提交信息中写明理由。
+## 硬性验证门禁（交付前必过并贴出结果）
 
-## 验证门槛
-
-每次交付前全部通过，并在汇报中贴出结果：
+首次检出先执行 `git submodule update --init -- third_party/luajit`（需 VS x64 C++ 工具与 Windows SDK；原地更换工具链后删 `target/<profile>/build/island-luajit`）。
 
 ```powershell
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo tree -p island-core -e normal -i windows   # 必须无输出
+cargo test --workspace --locked
+cargo tree --locked --workspace -e normal --depth 1 --no-dedupe
+# 核对：island-core 无任何依赖；island-win 与 island-script 互不依赖；libs/* 不依赖任何 island-* 或 mlua
 ```
 
-Cargo 1.95 在所选依赖图完全没有 `windows` 时，反向查询的标准输出为空，并以退出码 101 报无匹配包。此时运行 `cargo tree -p island-core -e normal` 复核实际依赖；Phase 0 的正向树只有 `island-core` 自身。
+按改动域附加硬证据：
+- **渲染**：更新前后黄金图或实测截图。
+- **动画 / 帧循环**：帧统计覆盖层或 PresentMon 数据（证明无丢帧、静止后 0 帧）。
+- **插件运行时 / 官方库**：覆盖错误、超时或崩溃恢复路径的无头集成测试。
 
-- 动渲染：附更新前后的黄金图或截图。
-- 动动画或帧循环：附帧统计覆盖层或 PresentMon 数据，证明无丢帧、空闲零帧。
-- 动插件运行时：无头集成测试覆盖新行为，含出错路径。
+## 协作隔离
 
-首次检出后运行 `git submodule update --init -- third_party/luajit`（或以 `git clone --recurse-submodules` 克隆）。安装 Visual Studio 的 x64 C++ 工具和 Windows SDK 后，可直接在普通 PowerShell 运行 `cargo test --workspace`。
-
-`crates/island-script/build.rs` 通过 `vswhere` 定位 `vcvars64.bat`，在当前 `OUT_DIR` 中用上游 `msvcbuild.bat` 的默认动态配置（`/MD`）构建固定的 LuaJIT v2.1。同一 profile 下的 Clippy 和测试按子模块版本、构建脚本和编译链接选项共用一对 `lua51.dll` 和 `lua51.lib`。`mlua-sys` 声明链接名，`island-script` 提供导入库搜索路径。构建脚本将 DLL 部署到可执行文件目录和 `deps` 测试目录，字节相同时跳过写入，无需设置 `PATH`。原地更换 MSVC 或 Windows SDK 后，清除该 profile 的 `build/island-luajit` 缓存以重新编译。
-
-## 工作方式
-
-- 独立功能在独立 git worktree 中开发，一个 worktree 只做一件事。
-- 功能或 UI 落地后，由未参与实现的 QA 角色按验证门槛与 QA 清单交叉验收；QA 只写测试与报告，不改业务代码。
-- 涉及视觉的改动由设计角色对照视觉规格验收；设计角色只改规格文档，不改代码。
-
-## Windows 陷阱速查（详述均以 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 为准）
-
-动到相关代码前按项核对 ARCHITECTURE 对应章节：
-
-- **点击穿透**（「窗口与输入」）：DComp 透明像素仍吃鼠标，且 `WS_EX_TRANSPARENT` 无 `WS_EX_LAYERED` 不生效；Hidden 态用 `ShowWindow(SW_HIDE)`。
-- **零抢焦点与低级钩子**（「窗口与输入」）：常驻 `WS_EX_NOACTIVATE`；`WH_MOUSE_LL` 仅在 Expanded 期间挂在专用线程上，严禁阻塞回调。
-- **内容裁剪与设备丢失**（「渲染管线」）：D2D 离屏纹理在 D3D11 SDF 着色器内按覆盖率遮罩合成；`DXGI_ERROR_DEVICE_REMOVED/RESET` 无状态整管线重建。
-- **桌面事件**（「窗口与输入」）：处理 `TaskbarCreated` 重建托盘；全屏检测走 `SetWinEventHook` + `ABN_FULLSCREENAPP` 事件驱动。
-- **FFI 回调与影子拷贝**（「插件运行时」与 [docs/PLUGIN_API.md](docs/PLUGIN_API.md)）：FFI 回调仅限本插件线程、调用方 `jit.off`、体内 `pcall`；跨线程用 `IslandApi::post`；插件目录全部 `*.dll` 整目录影子拷贝后再加载。
-- **子进程与包身份**（「官方库」）：用 `require "island.process"` 代替闪黑框的 `os.execute`；`UserNotificationListener` 无 sparse package 包身份时直接报错，不做伪降级。
+- 独立功能在独立 `git worktree` 中开发，一个 worktree 只做一件事。
+- 落地后由未参与实现的 **QA / 审查角色**交叉验收（只读审查或只补测试与报告，不改业务代码）；视觉变更由**设计角色**对照视觉规格验收（只改规格文档，不改代码）。
