@@ -306,6 +306,7 @@ impl App {
     fn pointer_motion(&mut self, screen: POINT, now: Duration) -> Result<(), Error> {
         let p = self.display.point(screen);
         if !self.test && self.captured.is_none() {
+            self.cursor_checked = now;
             let inside = self.input_at(screen);
             if !inside && self.stage.frame().hit(p).is_some() {
                 // A covering HWND can receive the mouse while the global hook still reports moves.
@@ -317,6 +318,27 @@ impl App {
         }
         self.stage.handle(Input::Move(p), now);
         self.sync_hook()
+    }
+
+    fn dismisses_expansion(&self, msg: &MSG) -> bool {
+        let Some(hook) = &self.hook else { return false };
+        let screen = if msg.message == hook::DOWN {
+            hook.take_down(msg)
+        } else {
+            hook.take_window_interaction(msg)
+        };
+        let Some(screen) = screen else { return false };
+        let p = self.display.point(screen);
+        if self.input_at(screen) && self.stage.frame().hit(p).is_some() {
+            return false;
+        }
+        match &self.stage.arbiter().decision().expanded {
+            Some(Owner::Activity(_)) => {
+                msg.message == hook::DOWN || !self.stage.keeps_user_expansion(p)
+            }
+            Some(Owner::Alert(_)) => matches!(msg.message, hook::DOWN | hook::POINTER_INTERACTION),
+            _ => false,
+        }
     }
 
     fn pointer_message(&mut self, msg: &MSG, now: Duration) -> Result<(), Error> {
@@ -403,13 +425,9 @@ impl App {
                 };
                 return self.pointer_motion(p, now);
             }
-            hook::DOWN if !self.test => {
-                let Some(p) = self.hook.as_ref().and_then(|h| h.take_down(msg)) else {
-                    return Ok(());
-                };
-                if self.input_at(p) && self.stage.hit_test(self.display.point(p)).is_some() {
-                    return Ok(());
-                }
+            hook::DOWN | hook::POINTER_INTERACTION | hook::WINDOW_INTERACTION
+                if !self.test && self.dismisses_expansion(msg) =>
+            {
                 Input::OutsideDown
             }
             probe::OUTSIDE_DOWN if self.test => Input::OutsideDown,

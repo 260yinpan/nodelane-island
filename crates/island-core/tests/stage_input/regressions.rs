@@ -735,11 +735,14 @@ fn a_shrinking_anchor_preserves_the_click_until_two_dip_of_pointer_motion() {
         for blob in &h.stage.frame().blobs {
             assert!(!blob.contour.rect().outset(12.).contains(click.x, click.y));
         }
+        let near_click = Point::new(click.x - 1.99, click.y);
+        let moved = Point::new(click.x - 2., click.y);
+        assert!(h.stage.keeps_user_expansion(near_click));
+        assert!(!h.stage.keeps_user_expansion(moved));
         // If the leave sample was unavailable, the final sample can still confirm the click.
         h.input(Input::Leave);
         h.now = h.stage.collapse_deadline().unwrap();
-        h.stage
-            .sample_pointer(Some(Point::new(click.x - 1.99, click.y)), h.now);
+        h.stage.sample_pointer(Some(near_click), h.now);
         assert_eq!(h.stage.collapse_deadline(), None);
         // A stationary reader also keeps the Dock's on-demand Segment past its 3 s return.
         assert_eq!(h.ticks(450), 0);
@@ -747,7 +750,8 @@ fn a_shrinking_anchor_preserves_the_click_until_two_dip_of_pointer_motion() {
             h.stage.arbiter().decision().expanded,
             Some(Owner::Activity(id("first")))
         );
-        h.input(Input::Move(Point::new(click.x - 2., click.y)));
+        h.input(Input::Move(moved));
+        assert!(!h.stage.keeps_user_expansion(click));
         let due = h.now + Duration::from_millis(450);
         assert_eq!(h.stage.collapse_deadline(), Some(due));
         h.stage.expire(due - Duration::from_millis(1));

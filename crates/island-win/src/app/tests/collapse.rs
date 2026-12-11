@@ -21,7 +21,12 @@ unsafe extern "system" fn private_mouse(code: i32, w: WPARAM, l: LPARAM) -> LRES
             WM_MOUSEMOVE | WM_MOUSELEAVE if msg.wParam.0 == SCRIPTED_MOUSE => {
                 msg.wParam = WPARAM(0)
             }
-            hook::MOVE | hook::DOWN | WM_MOUSEMOVE | WM_MOUSELEAVE => msg.message = WM_NULL,
+            hook::MOVE
+            | hook::DOWN
+            | hook::POINTER_INTERACTION
+            | hook::WINDOW_INTERACTION
+            | WM_MOUSEMOVE
+            | WM_MOUSELEAVE => msg.message = WM_NULL,
             _ => {}
         }
     }

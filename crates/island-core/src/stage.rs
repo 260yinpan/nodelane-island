@@ -485,9 +485,7 @@ impl<M: TextMeasurer> Stage<M> {
     /// deadline. The pointer may have returned while the host was asleep.
     pub fn sample_pointer(&mut self, point: Option<Point>, now: Duration) {
         if self.cursor != point {
-            if self.collapse_at.is_some()
-                && point.is_some_and(|p| self.within_expanded(p) || self.at_stationary_click(p))
-            {
+            if self.collapse_at.is_some() && point.is_some_and(|p| self.keeps_user_expansion(p)) {
                 self.collapse_at = None;
             }
             self.handle(point.map_or(Input::Leave, Input::Move), now);
@@ -510,7 +508,7 @@ impl<M: TextMeasurer> Stage<M> {
         }
         if self.collapse_at.is_some_and(|at| at <= now) {
             self.collapse_at = None;
-            if !self.cursor.is_some_and(|p| self.within_expanded(p)) {
+            if !self.cursor.is_some_and(|p| self.keeps_user_expansion(p)) {
                 self.close();
             }
         }

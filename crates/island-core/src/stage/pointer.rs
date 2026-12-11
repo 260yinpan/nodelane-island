@@ -119,7 +119,12 @@ impl<M: TextMeasurer> Stage<M> {
         }
     }
 
-    pub(super) fn within_expanded(&self, p: Point) -> bool {
+    /// A user-opened Activity stays open in the leave margin or at its original click.
+    pub fn keeps_user_expansion(&self, p: Point) -> bool {
+        self.within_expanded(p) || self.at_stationary_click(p)
+    }
+
+    fn within_expanded(&self, p: Point) -> bool {
         self.bodies
             .iter()
             .find(|b| matches!(b.id, BlobId::Expanded(_)) && b.presence == Presence::Live)
@@ -146,9 +151,12 @@ impl<M: TextMeasurer> Stage<M> {
         {
             press.clickable = false;
         }
-        let within = self.within_expanded(p);
         let user_expanded = matches!(self.arbiter.decision().expanded, Some(Owner::Activity(_)));
-        let reading = within || user_expanded && self.stationary_click.is_some();
+        let reading = if user_expanded {
+            self.keeps_user_expansion(p)
+        } else {
+            self.within_expanded(p)
+        };
         let dock_expansion = self.bodies.iter().any(|b| {
             matches!(b.id, BlobId::Expanded(Anchor::Dock)) && b.presence == Presence::Live
         });
@@ -202,7 +210,7 @@ impl<M: TextMeasurer> Stage<M> {
         self.feedback();
     }
 
-    pub(super) fn at_stationary_click(&self, p: Point) -> bool {
+    fn at_stationary_click(&self, p: Point) -> bool {
         self.stationary_click
             .is_some_and(|(_, origin)| origin.distance(p) < 2.)
     }

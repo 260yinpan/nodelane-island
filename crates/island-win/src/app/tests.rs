@@ -774,6 +774,47 @@ fn dpi_monitor_change_moves_full_monitor_render_and_work_area_input() -> Result<
 }
 
 #[test]
+fn motion_in_the_leave_margin_postpones_the_next_cursor_check() -> Result<(), Error> {
+    let _desktop = init_desktop()?;
+    let mut app = App::new(false)?;
+    let mut now = Duration::ZERO;
+    app.stage.handle(activity("first", 1), now);
+    settle(&mut app.stage, &mut now);
+    let anchor = app.stage.frame().blobs[0].contour.center;
+    app.stage.handle(Input::Down(anchor, Gesture::Left), now);
+    app.stage.handle(Input::Up(anchor), now);
+    settle(&mut app.stage, &mut now);
+    let rect = app
+        .stage
+        .frame()
+        .blobs
+        .iter()
+        .find(|b| matches!(b.id, BlobId::Expanded(_)))
+        .unwrap()
+        .contour
+        .rect();
+    let margin = app
+        .display
+        .screen(Point::new(rect.midpoint().x, rect.bottom() + 6.));
+    assert!(app.input_deadline().unwrap() < now);
+    app.pointer_motion(margin, now)?;
+    let first_check = now + CURSOR_RECHECK;
+    assert_eq!(app.input_deadline(), Some(first_check));
+    now += CURSOR_RECHECK / 2;
+    app.pointer_motion(
+        POINT {
+            x: margin.x + 1,
+            ..margin
+        },
+        now,
+    )?;
+    app.check_cursor_deadline(first_check)?;
+    assert_eq!(app.input_deadline(), Some(now + CURSOR_RECHECK));
+    assert!(app.stage.collapse_deadline().is_none());
+    Ok(())
+}
+
+#[test]
 fn inaccessible_cursor_after_expanded_leave_preserves_the_collapse_deadline() -> Result<(), Error> {
     let _com = init_desktop()?;
     let mut app = App::new(false)?;

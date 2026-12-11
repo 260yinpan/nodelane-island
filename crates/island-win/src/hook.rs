@@ -1,6 +1,7 @@
 use crate::Error;
 use std::{
     cell::OnceCell,
+    num::NonZeroU32,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -25,7 +26,9 @@ use windows::{
 
 pub(crate) const MOVE: u32 = WM_APP + 2;
 pub(crate) const DOWN: u32 = WM_APP + 3;
-const _: () = assert!(isize::BITS == 64, "hook DOWN requires a 64-bit LPARAM");
+pub(crate) const POINTER_INTERACTION: u32 = WM_APP + 9;
+pub(crate) const WINDOW_INTERACTION: u32 = WM_APP + 10;
+const _: () = assert!(isize::BITS == 64, "hook points require a 64-bit LPARAM");
 const INTERACTION_EVENTS: [u32; 5] = [
     EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_CAPTURESTART,
@@ -49,9 +52,12 @@ fn unpack_point(packed: u64) -> POINT {
     }
 }
 
+#[derive(Debug, PartialEq)]
 enum HookInput {
     Move(POINT),
     Down(POINT),
+    PointerInteraction(POINT),
+    WindowInteraction(POINT),
 }
 
 impl HookInput {
@@ -65,20 +71,6 @@ impl HookInput {
         }
     }
 
-    fn from_external_window(hwnd: HWND, cursor: impl FnOnce() -> Option<POINT>) -> Option<Self> {
-        let mut owner = 0;
-        // SAFETY: USER32 validates the opaque HWND and writes to our local PID. SKIPOWNPROCESS
-        // filters the event producer, but an external producer can name an Island HWND.
-        let external = unsafe {
-            GetWindowThreadProcessId(hwnd, Some(&mut owner)) != 0 && owner != GetCurrentProcessId()
-        };
-        if external {
-            cursor().map(Self::Down)
-        } else {
-            None
-        }
-    }
-
     fn post(self) {
         DESTINATION.with(|destination| {
             if let Some((window, messages)) = destination.get() {
@@ -89,6 +81,91 @@ impl HookInput {
             }
         });
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InteractionEvent {
+    Foreground,
+    CaptureOrMoveSize,
+    Menu,
+}
+
+impl InteractionEvent {
+    fn decode(event: u32, object: OBJECT_IDENTIFIER, child: i32) -> Option<Self> {
+        if child != CHILDID_SELF as i32 {
+            return None;
+        }
+        match (event, object) {
+            (EVENT_SYSTEM_FOREGROUND, OBJID_WINDOW) => Some(Self::Foreground),
+            (EVENT_SYSTEM_CAPTURESTART | EVENT_SYSTEM_MOVESIZESTART, OBJID_WINDOW) => {
+                Some(Self::CaptureOrMoveSize)
+            }
+            (
+                EVENT_SYSTEM_MENUSTART | EVENT_SYSTEM_MENUPOPUPSTART,
+                OBJID_WINDOW | OBJID_MENU | OBJID_SYSMENU,
+            ) => Some(Self::Menu),
+            _ => None,
+        }
+    }
+
+    fn accepts_source(
+        self,
+        source_pid: NonZeroU32,
+        host_pid: u32,
+        is_top_level: impl FnOnce() -> bool,
+    ) -> bool {
+        // SKIPOWNPROCESS filters the producer, which can still name an Island HWND.
+        source_pid.get() != host_pid && (self != Self::Foreground || is_top_level())
+    }
+
+    fn at_cursor(
+        self,
+        point: POINT,
+        source_pid: NonZeroU32,
+        root_pid: Option<NonZeroU32>,
+        is_current_foreground: impl FnOnce() -> bool,
+    ) -> Option<HookInput> {
+        match (self, root_pid == Some(source_pid)) {
+            (Self::Foreground | Self::CaptureOrMoveSize, true) => {
+                Some(HookInput::PointerInteraction(point))
+            }
+            (Self::Menu, true) => Some(HookInput::WindowInteraction(point)),
+            (Self::Foreground, false) if is_current_foreground() => {
+                Some(HookInput::WindowInteraction(point))
+            }
+            _ => None,
+        }
+    }
+
+    fn input(self, hwnd: HWND) -> Option<HookInput> {
+        let source_pid = visible_window_pid(hwnd)?;
+        // SAFETY: USER32 validates these window handles. All calls query window state or
+        // write the current screen coordinates to local storage on the hook thread.
+        unsafe {
+            if !self.accepts_source(source_pid, GetCurrentProcessId(), || {
+                GetAncestor(hwnd, GA_ROOT) == hwnd
+            }) {
+                return None;
+            }
+            let mut point = POINT::default();
+            GetCursorPos(&mut point).ok()?;
+            let root_pid = visible_window_pid(GetAncestor(WindowFromPoint(point), GA_ROOT));
+            self.at_cursor(point, source_pid, root_pid, || {
+                GetAncestor(GetForegroundWindow(), GA_ROOT) == hwnd
+            })
+        }
+    }
+}
+
+fn visible_window_pid(hwnd: HWND) -> Option<NonZeroU32> {
+    let mut pid = 0;
+    // SAFETY: USER32 checks the opaque handle and writes the owner PID to local storage.
+    if unsafe {
+        !IsWindowVisible(hwnd).as_bool() || GetWindowThreadProcessId(hwnd, Some(&mut pid)) == 0
+    } {
+        return None;
+    }
+    NonZeroU32::new(pid)
 }
 
 struct HookMessages {
@@ -111,7 +188,7 @@ impl HookMessages {
     }
 
     fn forward(&self, input: HookInput, post: impl FnOnce(u32, WPARAM, LPARAM) -> bool) {
-        match input {
+        let (kind, point) = match input {
             HookInput::Move(point) => {
                 self.latest_move.store(pack_point(point), Ordering::Relaxed);
                 if !self.pending.swap(true, Ordering::AcqRel)
@@ -119,15 +196,17 @@ impl HookMessages {
                 {
                     self.pending.store(false, Ordering::Relaxed);
                 }
+                return;
             }
-            HookInput::Down(point) => {
-                post(
-                    DOWN,
-                    WPARAM(self.activation),
-                    LPARAM(pack_point(point) as isize),
-                );
-            }
-        }
+            HookInput::Down(point) => (DOWN, point),
+            HookInput::PointerInteraction(point) => (POINTER_INTERACTION, point),
+            HookInput::WindowInteraction(point) => (WINDOW_INTERACTION, point),
+        };
+        post(
+            kind,
+            WPARAM(self.activation),
+            LPARAM(pack_point(point) as isize),
+        );
     }
 
     fn matches(&self, msg: &MSG, kind: u32) -> bool {
@@ -149,6 +228,11 @@ impl HookMessages {
         self.matches(msg, DOWN)
             .then(|| unpack_point(msg.lParam.0 as u64))
     }
+
+    fn take_window_interaction(&self, msg: &MSG) -> Option<POINT> {
+        (self.matches(msg, POINTER_INTERACTION) || self.matches(msg, WINDOW_INTERACTION))
+            .then(|| unpack_point(msg.lParam.0 as u64))
+    }
 }
 
 unsafe extern "system" fn mouse(code: i32, key: WPARAM, data: LPARAM) -> LRESULT {
@@ -165,22 +249,16 @@ unsafe extern "system" fn mouse(code: i32, key: WPARAM, data: LPARAM) -> LRESULT
 
 unsafe extern "system" fn window_interaction(
     _: HWINEVENTHOOK,
-    _: u32,
+    event: u32,
     hwnd: HWND,
-    _: i32,
-    _: i32,
+    object: i32,
+    child: i32,
     _: u32,
     _: u32,
 ) {
-    // A system interaction can arrive while WH_MOUSE_LL is silent. The UI hit-tests
-    // the current cursor position through the same DOWN path as a mouse button.
-    let input = HookInput::from_external_window(hwnd, || {
-        let mut point = POINT::default();
-        // SAFETY: The output is local and used only after a successful screen-coordinate read.
-        unsafe { GetCursorPos(&mut point) }.ok()?;
-        Some(point)
-    });
-    if let Some(input) = input {
+    if let Some(event) = InteractionEvent::decode(event, OBJECT_IDENTIFIER(object), child)
+        && let Some(input) = event.input(hwnd)
+    {
         input.post();
     }
 }
@@ -266,6 +344,11 @@ impl OutsideHook {
     pub fn take_down(&self, msg: &MSG) -> Option<POINT> {
         self.messages.take_down(msg)
     }
+
+    /// Returns the sampled screen point for either WinEvent message from this installation.
+    pub fn take_window_interaction(&self, msg: &MSG) -> Option<POINT> {
+        self.messages.take_window_interaction(msg)
+    }
 }
 
 impl Drop for OutsideHook {
@@ -305,15 +388,19 @@ mod tests {
     }
 
     #[test]
-    fn own_and_invalid_event_windows_never_sample_the_cursor() -> Result<(), Error> {
+    fn hidden_and_invalid_event_windows_do_not_produce_input() -> Result<(), Error> {
         let _desktop = init_desktop()?;
         let window = Window::new(w!("Island hook test"), WINDOW_EX_STYLE(0), RECT::default())?;
         let hwnd = window.0;
         let check = |hwnd| {
-            assert!(
-                HookInput::from_external_window(hwnd, || panic!("unexpected cursor read"))
-                    .is_none()
-            );
+            assert!(visible_window_pid(hwnd).is_none());
+            for event in [
+                InteractionEvent::Foreground,
+                InteractionEvent::CaptureOrMoveSize,
+                InteractionEvent::Menu,
+            ] {
+                assert!(event.input(hwnd).is_none());
+            }
         };
         check(HWND::default());
         check(hwnd);
@@ -323,20 +410,121 @@ mod tests {
     }
 
     #[test]
-    fn external_window_samples_each_down_independently_of_mouse_moves() {
-        // SAFETY: USER32 owns the desktop HWND. The test only queries its process ID.
-        let desktop = unsafe { GetDesktopWindow() };
+    fn events_accept_only_self_and_their_supported_objects() {
+        use InteractionEvent::*;
+        let window = [OBJID_WINDOW].as_slice();
+        let menu = [OBJID_WINDOW, OBJID_MENU, OBJID_SYSMENU].as_slice();
+        for (event, decoded, accepted) in [
+            (EVENT_SYSTEM_FOREGROUND, Foreground, window),
+            (EVENT_SYSTEM_CAPTURESTART, CaptureOrMoveSize, window),
+            (EVENT_SYSTEM_MOVESIZESTART, CaptureOrMoveSize, window),
+            (EVENT_SYSTEM_MENUSTART, Menu, menu),
+            (EVENT_SYSTEM_MENUPOPUPSTART, Menu, menu),
+        ] {
+            for object in [
+                OBJID_WINDOW,
+                OBJID_MENU,
+                OBJID_SYSMENU,
+                OBJID_CLIENT,
+                OBJID_CARET,
+            ] {
+                assert_eq!(
+                    InteractionEvent::decode(event, object, CHILDID_SELF as i32),
+                    accepted.contains(&object).then_some(decoded)
+                );
+                for child in [-1, 1] {
+                    assert_eq!(InteractionEvent::decode(event, object, child), None);
+                }
+            }
+        }
+        assert_eq!(
+            InteractionEvent::decode(EVENT_SYSTEM_MENUEND, OBJID_WINDOW, CHILDID_SELF as i32),
+            None
+        );
+    }
+
+    #[test]
+    fn cursor_root_pid_and_current_foreground_determine_the_interaction() {
+        use InteractionEvent::*;
+        let point = POINT { x: -80_000, y: 19 };
+        let source = NonZeroU32::new(11).unwrap();
+        let other = NonZeroU32::new(21).unwrap();
+        let unexpected_query = || panic!("unnecessary current foreground query");
+        for event in [Foreground, CaptureOrMoveSize] {
+            assert_eq!(
+                event.at_cursor(point, source, Some(source), unexpected_query),
+                Some(HookInput::PointerInteraction(point))
+            );
+        }
+        assert_eq!(
+            Menu.at_cursor(point, source, Some(source), unexpected_query),
+            Some(HookInput::WindowInteraction(point))
+        );
+        for root in [Some(other), None] {
+            for event in [CaptureOrMoveSize, Menu] {
+                assert_eq!(event.at_cursor(point, source, root, unexpected_query), None);
+            }
+            assert_eq!(Foreground.at_cursor(point, source, root, || false), None);
+            assert_eq!(
+                Foreground.at_cursor(point, source, root, || true),
+                Some(HookInput::WindowInteraction(point))
+            );
+        }
+    }
+
+    #[test]
+    fn every_event_rejects_island_and_only_foreground_requires_a_top_level_window() {
+        use InteractionEvent::*;
+        let host = NonZeroU32::new(11).unwrap();
+        let other = NonZeroU32::new(21).unwrap();
+        let unexpected_query = || panic!("unnecessary ancestor query");
+        for event in [Foreground, CaptureOrMoveSize, Menu] {
+            assert!(!event.accepts_source(host, host.get(), unexpected_query));
+        }
+        for event in [CaptureOrMoveSize, Menu] {
+            assert!(event.accepts_source(other, host.get(), unexpected_query));
+        }
+        assert!(!Foreground.accepts_source(other, host.get(), || false));
+        assert!(Foreground.accepts_source(other, host.get(), || true));
+    }
+
+    #[test]
+    fn window_interactions_keep_their_point_and_activation_separate_from_down_and_move() {
         let messages = HookMessages::new().unwrap();
         let next = HookMessages::new().unwrap();
         let last_move = POINT { x: 42, y: 17 };
         let wake = posted(&messages, WM_MOUSEMOVE, last_move).unwrap();
-        for point in [POINT { x: -80_000, y: 9 }, POINT { x: 7, y: -90_000 }] {
-            let input = HookInput::from_external_window(desktop, || Some(point)).unwrap();
-            let down = posted_input(&messages, input).unwrap();
-            assert_eq!(messages.take_down(&down), Some(point));
-            assert_eq!(next.take_down(&down), None);
+        let first = POINT {
+            x: i32::MIN,
+            y: i32::MAX,
+        };
+        let second = POINT {
+            x: i32::MAX,
+            y: i32::MIN,
+        };
+        for (kind, input, point) in [
+            (
+                POINTER_INTERACTION,
+                HookInput::PointerInteraction(first),
+                first,
+            ),
+            (
+                WINDOW_INTERACTION,
+                HookInput::WindowInteraction(second),
+                second,
+            ),
+        ] {
+            let msg = posted_input(&messages, input).unwrap();
+            assert_eq!(msg.message, kind);
+            assert_eq!(messages.take_window_interaction(&msg), Some(point));
+            assert_eq!(next.take_window_interaction(&msg), None);
+            assert_eq!(messages.take_down(&msg), None);
+            assert_eq!(messages.take_move(&msg), None);
         }
-        assert!(HookInput::from_external_window(desktop, || None).is_none());
+        let down = posted(&messages, WM_LBUTTONDOWN, first).unwrap();
+        assert_eq!(messages.take_window_interaction(&down), None);
+        assert_eq!(messages.take_window_interaction(&wake), None);
+        assert_eq!(messages.take_down(&down), Some(first));
         assert_eq!(messages.take_move(&wake), Some(last_move));
     }
 
