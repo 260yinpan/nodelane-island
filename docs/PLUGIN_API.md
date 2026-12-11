@@ -138,9 +138,9 @@ a:dismiss()               -- 主动结束
 
 任何字段都可以省略；缺失的 Slot 留空。`expanded.size` 取 `"s"`（无 bottom）、`"m"`、`"l"` 三档，默认 `"m"`；`prominent` Alert 固定使用宿主的 XL 档。宽度固定，插件不能自定尺寸（数值见视觉规格）。`peek` 使用 `compact`，`banner` / `prominent` 使用 `expanded`，缺失时宿主按视觉规格 2.8 回退。`view` 在插件线程上执行，结果转换为宿主的 View 数据后合并送往 UI 线程。
 
-- **附着展开与迁移**：展开时，被点击的 Blob 留作锚点，展开体附着在下方。Compact 与 Expanded 中**同一元素**（相同 `key`；未写 `key` 时内容相同的图像或同名同色图标）只显示一份，由宿主在两者之间迁移。插件照常分别写 Compact 和 Expanded 即可；希望文本参与迁移时，给两处写相同的 `key`。
+- **附着展开与迁移**：展开时，被点击单元所在的胶囊 Blob 留作锚点，展开体对准该单元中心附着在下方。Compact 与 Expanded 中**同一元素**（相同 `key`；未写 `key` 时内容相同的图像或同名同色图标）只显示一份，由宿主在两者之间迁移。插件照常分别写 Compact 和 Expanded 即可；希望文本参与迁移时，给两处写相同的 `key`。
 - **多页操作**：用 `state` 切换 `view` 即可（如播控 ↔ 播放列表），`size` 可随之切换档位，宿主负责形变。
-- **拖动**：用户可以把 `always` 或临时显示中的 `on_demand` Activity 拖离 Dock，使其成为 Detached Blob，宿主会持久化它的 Placement。插件不需要感知，也不能读取或设置位置。Alert 不可拖动。
+- **拖动与无缝融合**：多个 Activity 在 Dock 或桌面任意位置的 Detached Blob 中会自动无缝融合成单条连续胶囊（超宽时低 Priority 项自动以 `minimal` 单元同舱呈现）。用户可以把 `always` 或临时显示中的 `on_demand` Activity 单独拖出，或在桌面任意位置与其他 Detached Blob 无缝合体，宿主按分组持久化 Placement 与排列顺序。插件对此零感知，也不能读取或设置位置。Alert 不可拖动。
 - **Presentation 变化**：`island.on("presentation", fn(id, p))` 在 Activity 的 Presentation 变化时回调，`p` 取 `"compact" | "minimal" | "expanded"`，不可见时（排队、Hidden、`off`）为 `nil`，便于插件只在展开时加载重资源。
 
 ## View 词汇

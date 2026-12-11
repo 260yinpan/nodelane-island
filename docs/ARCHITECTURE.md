@@ -86,7 +86,7 @@ flowchart LR
 D3D11 设备以 `D3D11_CREATE_DEVICE_BGRA_SUPPORT` 创建，使用 `DXGI_FORMAT_B8G8R8A8_UNORM` 与预乘 alpha（`DXGI_ALPHA_MODE_PREMULTIPLIED`）FLIP swapchain，每帧两步完成：
 
 1. **离屏内容（Direct2D + DirectWrite）**：将各 **Slot** 的 View 绘制到离屏预乘纹理；内容过渡（`numeric` 数字滚动、`blur` 模糊替换、`fade` 淡入缩放）用 D2D effect 完成。
-2. **SDF 外形与合成（D3D11 像素着色器单次 pass）**。每簇绘制一个全屏三角形，解析评估至多 8 个 **Blob** 的 `L2` 胶囊、圆或 `L_n` 连续曲率超椭圆。正宽耦合边以 `smooth-min` 融合，已连接的 Blob 在深重叠处以零宽边取精确并集。没有耦合边的分量按 Z 序叠放。着色器计算双层环境阴影与物理 `1px` 内切描边，将离屏内容纹理乘以实时 SDF 覆盖率后合成到 swapchain 后备缓冲。[ADR-0007](adr/0007-multi-blob-drag-detach.md)
+2. **SDF 外形与合成（D3D11 像素着色器单次 pass）**。每簇绘制一个全屏三角形，解析评估至多 8 个 **Blob** 的 `L2` 胶囊、圆或 `L_n` 连续曲率超椭圆。正宽耦合边以 `smooth-min` 融合，已连接的 Blob 在深重叠处以零宽边取精确并集。没有耦合边的分量按 Z 序叠放。着色器计算双层环境阴影与物理 `1px` 内切描边，将离屏内容纹理乘以实时 SDF 覆盖率后合成到 swapchain 后备缓冲。[ADR-0010](adr/0010-seamless-multi-segment-fusion.md)
 3. **提交**：渲染窗口带 `WS_EX_NOREDIRECTIONBITMAP` 并覆盖目标显示器的整个 `rcMonitor`；每簇一条三缓冲 swapchain 挂在各自的 DirectComposition visual 上，尺寸为簇包围盒加出血区并按 64 物理像素分桶，平移只改 visual 偏移，静止的簇不提交。设置根 visual 后提交一次 `Commit`。全屏三角形每帧覆盖整个后备缓冲，使用 `FLIP_DISCARD`，驱动明确拒绝此描述时回退到三缓冲 `FLIP_SEQUENTIAL`。Phase 0 在第一次绘制帧统计时创建离屏内容纹理及 DirectWrite 资源。
 
 GPU 设备丢失（`DXGI_ERROR_DEVICE_REMOVED/RESET/HUNG`）时整条管线重建，布局/弹簧状态来自 core，位图从 CPU 侧 `Arc<DecodedImage>` 重新上传，渲染层无独占状态。
@@ -94,9 +94,9 @@ GPU 设备丢失（`DXGI_ERROR_DEVICE_REMOVED/RESET/HUNG`）时整条管线重�
 ## 窗口与输入
 
 - 单实例单 **Island**：同一时刻只位于一个目标显示器上，**Dock** 停靠在其顶部居中，**Detached Blob** 停放在同一显示器工作区内（Phase 0–3 固定主显示器；跟随光标/前台窗口策略归入 Phase 4）。
-- 渲染窗口覆盖目标显示器整个显示器区域（贴近任务栏的阴影不被裁切），输入窗口覆盖工作区（[ADR-0007](adr/0007-multi-blob-drag-detach.md) 修订 ADR-0006 的尺寸）。输入窗区域为全部 Blob 区域的并集；拖动期间输入窗持有 `SetCapture`，不逐帧更新区域，`WM_CAPTURECHANGED` 视为在当前位置松手。
+- 渲染窗口覆盖目标显示器整个显示器区域（贴近任务栏的阴影不被裁切），输入窗口覆盖工作区（[ADR-0010](adr/0010-seamless-multi-segment-fusion.md) 修订 ADR-0006 的尺寸）。输入窗区域为全部 Blob 区域的并集；拖动期间输入窗持有 `SetCapture`，不逐帧更新区域，`WM_CAPTURECHANGED` 视为在当前位置松手。
 - **命中测试是第一号技术风险**：DirectComposition 窗口的透明像素默认仍拦截鼠标；同时 Win32 中 `WS_EX_TRANSPARENT` **只有配合 `WS_EX_LAYERED` 才能跨进程点击穿透**，且穿透后窗口收不到 `WM_MOUSEMOVE`（因此“按光标位置切换穿透样式”要么轮询要么常驻全局钩子，直接淘汰）。Phase 0 的 spike 在以下两个可行方案中实测并选定一个，结论写成 ADR-0006：
-  - **方案 A（首选验证）：渲染窗口与输入窗口分离**。渲染窗口固定为“最大 Expanded + 48 DIP 阴影出血区”（尺寸已由 ADR-0007 修订为覆盖显示器），带 `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT`，整窗永久穿透、阴影永不被裁切；另建一个不可见的 `WS_POPUP` 输入窗口（`WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP`），矩形随活跃 Blob 并集包围盒更新（现覆盖工作区并以区域并集限定）并转发鼠标消息，core 内再按精确 SDF（`d ≤ 0`）判定悬停/按下/点击语义。
+  - **方案 A（首选验证）：渲染窗口与输入窗口分离**。渲染窗口固定为“最大 Expanded + 48 DIP 阴影出血区”（尺寸已由 ADR-0010 修订为覆盖显示器），带 `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT`，整窗永久穿透、阴影永不被裁切；另建一个不可见的 `WS_POPUP` 输入窗口（`WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP`），矩形随活跃 Blob 并集包围盒更新（现覆盖工作区并以区域并集限定）并转发鼠标消息，core 内再按精确 SDF（`d ≤ 0`）判定悬停/按下/点击语义。
   - **方案 B：单窗口 `SetWindowRgn`**。按活跃 Blob 包围盒更新窗口区域（spike 需实测 Win11 下 `SetWindowRgn` 是否裁切 DComp 48 DIP 阴影出血区，以及形变期更新频率的 DWM 同步开销）。
 - Phase 0 采用方案 A。独立输入窗静止时按 SDF 像素扫描线设置精确区域。展开中分段调整内接矩形包围盒，轮廓越过指针时同步，弹簧静止后安装最终轮廓。对照数据与复测命令见 [ADR-0006](adr/0006-split-render-and-input-windows.md)。
 - `Hidden` 态：收起弹簧静止后直接 `ShowWindow(SW_HIDE)`，唤醒前 `ShowWindow(SW_SHOWNA)`。
@@ -114,15 +114,15 @@ GPU 设备丢失（`DXGI_ERROR_DEVICE_REMOVED/RESET/HUNG`）时整条管线重�
 
 宿主在 UI 线程向插件回传 `PluginEvent::AlertEnded(id, reason)`。
 
-Arbiter 是 core 中的纯函数：`(Activity 集合, Alert 队列, Channel 用户策略, Detached 集合, 用户交互状态, 系统上下文) → 锚点层与展开层的决策`。
+Arbiter 是 core 中的纯函数：`(Activity 集合, Alert 队列, Channel 用户策略, Detached 分组集合, 用户交互状态, 系统上下文) → 锚点层与展开层的决策`。
 
 - **Channel 策略**：插件在 Header 中声明 Channel 及其默认值，用户在 `config.toml` 中覆盖。Activity Channel 的常驻程度为 `always`、`on_demand` 或 `off`；Alert Channel 有打扰等级 `peek` / `banner` / `prominent`、`enabled` 和 `break_fullscreen`。
-- **锚点层（Dock 自身显示什么）**：抢占顺序为 `peek` Alert > `always` Activity > Idle。Dock 内最多 **1 个主 Blob + 1 个 Minimal Blob**：在未脱离的 `always` Activity 中，Priority 高者占主 Blob（Compact），次高者进 Minimal Blob，其余排队不可见；同 Priority 时后到者优先。`on_demand` Activity 只在滚轮轮换或单击 Idle 时临时占用主 Blob，指针离开 Dock `3 s` 后归还。
-- **展开层（全局最多一个展开体）**：抢占顺序为 `prominent` > 用户展开 > `banner`，同级先进先出。展开体以液桥附着在锚点下方。同一 Activity 内，同一元素在锚点与展开体之间迁移，屏幕上只出现一次。所有 Alert 都附着在 Dock 上。
+- **锚点层（单胶囊无缝多单元，[ADR-0010](adr/0010-seamless-multi-segment-fusion.md)）**：取消一左一右分裂的独立 Minimal Blob。**Dock** 以**单条连续纯黑胶囊**（宽度上限放宽为 `max(320, work_area_width - 288) DIP`）无缝并排承载全部未脱离的可见**单元（Segment）**，平时单元间纯黑留白不画分割线，悬停某单元时浮现同心浅底；仅当完整单元总宽超过上限时，低 Priority 非悬停单元在同一胶囊内部收窄为 `22 × 22` 同舱 `Minimal` 单元（悬停时原地横向舒展）。`peek` Alert 作为临时首单元无缝滑入 Dock `1.5 s`；`on_demand` Activity 在滚轮轮换或单击 Idle 时滑入显示，指针离开 Dock `3 s` 后归还。全空时为 Idle。
+- **展开层（全局最多一个展开体）**：抢占顺序为 `prominent` > 用户展开 > `banner`，同级先进先出。单击某单元时，展开体对准**该单元水平中心**以液桥附着在锚点下方；同一 Activity 内同一元素在该单元与展开体之间迁移，胶囊内其余单元留在原位照常实时更新。所有 Alert 都附着在 Dock 上。
 - **Alert 时序**：同 `id` 原地更新。`peek` 停留 `1.5 s`。`banner` 停留 `3 s`，悬停暂停，移出后保底剩余 `450 ms`；排队超过 `ttl` 作废。`prominent` 等待用户操作，最长 `30 s`。Alert 结束不降级为常驻 Activity。Hidden 期间 Alert 丢弃并回传 `suppressed`；用户开启 `break_fullscreen` 的 `prominent` Channel 例外。
-- **Detached Blob**：用户可把 `always` 或临时显示中的 `on_demand` Activity 从主 Blob 或 Minimal Blob 拖出，成为 Detached Blob，数量不设产品上限。Detached Activity 退出 Dock 仲裁，在自己的 Blob 中以 Compact 呈现，单击后附着展开。拖回 Dock 并在液桥相连时松手即融合，重新参与仲裁。Alert 不可拖动。几何与时序见视觉规格「拖动脱离与融合」。
-- **Placement**：按 `插件 id / Activity id` 持久化 Detached Blob 位置（工作区内的归一化坐标），由持久化线程读写 `%LOCALAPPDATA%\Island\state\placement.toml`。每次松手或融合时立即写入一次，UI 线程只投递消息。带 Placement 的 Activity 再次出现时，从 Dock 液态分离并飞向该位置；融合回 Dock 即清除其 Placement。
-- **交互**：单击 Blob 附着展开（悬停只做微放大，不展开），单击锚点、点击外部或移出后收起，滚轮轮换排队中的 Activity。时序见视觉规格「PC 交互规范」与 2.7、2.8 节。
+- **全桌面对等 Detached Blob**：Dock 与桌面任意位置的 Detached Blob 均可无缝容纳 `1..N` 个单元。左键拖多单元胶囊内某单元将该 Activity 单独液态撕出；左键拖单单元 Detached Blob 或右键/`Alt`+左键拖任意 Detached Blob 整条平移。拖动靠近 Dock **或桌面任意另一个静止 Detached Blob** 均拉出 `smooth-min` 液桥，松手按落点插槽无缝合为单条连续胶囊。Alert 不可拖动。几何与时序见视觉规格 2.6 节。
+- **Placement**：按 Detached Blob 分组持久化工作区归一化坐标 `(fx, fy)` 及其内部有序 `ActivityId` 列表，由持久化线程读写 `%LOCALAPPDATA%\Island\state\placement.toml`。每次松手或融合时立即写入一次，UI 线程只投递消息。带 Placement 的分组再次出现时，自 Dock 液态分离并飞向该位置；合入 Dock 即清除其脱离 Placement。
+- **交互**：单击单元定点附着展开，再次单击已展开单元、点击外部或移出后收起，单击同胶囊另一单元水平切换展开，滚轮唤出 `on_demand` 或轮换超宽焦点。时序见视觉规格「PC 交互规范」与 2.6–2.8 节。
 - 配置可覆盖插件 Priority，并按 Channel 调整常驻程度与打扰等级。
 
 ## 插件运行时

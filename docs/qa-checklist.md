@@ -16,16 +16,16 @@
 - [ ] 任何交互都不抢走前台窗口焦点，不出现在 Alt-Tab / 任务栏
 - [ ] 全屏游戏（独占与无边框）、全屏视频、演示模式下隐藏，退出后恢复
 - [ ] Explorer 重启后 Island 仍在、托盘图标恢复
-- [ ] 从主 Blob / Minimal Blob 拖出 Activity：液桥在 `g = 12 DIP` 断开；拖回吸附后松手融合；位移 `< 4 DIP` 的按下松手仍是单击
+- [ ] 无缝多单元胶囊：中心 Dock 与多单元 Detached Blob 均为单条连续纯黑胶囊、内部零分割线，悬停某单元浮现同心浅底；左键拖某单元在 `g = 12 DIP` 断桥撕出，拖近 Dock **或桌面任意另一 Detached Blob** 至 `g ≤ 6.5 DIP` 吸附、松手按落点插槽无缝合体；右键拖动或 `Alt`+左键拖动整条平移多单元 Detached Blob；位移 `< 4 DIP` 仍为单击
 - [ ] 拖动中失去 capture（切换窗口、UAC 弹窗）按原地松手处理，不卡住、不抢焦点
-- [ ] Detached Blob 的 Placement 重启后恢复；修改分辨率、DPI、任务栏位置后仍在工作区内且静止时互不重叠
+- [ ] Detached Blob（含多合一融合胶囊）的坐标与单元顺序重启后完整恢复；修改分辨率、DPI、任务栏位置后仍在工作区内且静止时互不重叠
 - [ ] Detached Blob 外形之外点击穿透；原地附着展开时不越出工作区；全屏时与 Dock 一起隐藏
 
 ## 显示模型
 
 - [ ] Channel 策略：常驻 Channel 设为 `off` 后不显示，同插件的 banner Alert 照常附着在 Dock 下方弹出；`on_demand` 只在滚轮或单击 Idle 时出现
-- [ ] 打扰等级：peek 借用 Compact 1.5 s 后复原；用户展开中 banner 排队，10 s 后作废；prominent 立即抢占且最长 30 s；开启 `break_fullscreen` 的 prominent 在全屏游戏中也弹出，其余 Alert 全屏时丢弃
-- [ ] 附着展开：锚点留在原位，旁边的 Blob 不动；同一元素在锚点与展开体之间迁移，屏幕上从不出现两份；锚点元素全部迁走时并入展开体
+- [ ] 打扰等级：peek 作为临时首单元滑入 Dock 胶囊 1.5 s 后合拢复原；用户展开中 banner 排队，10 s 后作废；prominent 立即抢占且最长 30 s；开启 `break_fullscreen` 的 prominent 在全屏游戏中也弹出，其余 Alert 全屏时丢弃
+- [ ] 定点附着展开：单击多单元胶囊中的某单元，展开体对准该单元中心附着在下方，其余单元留在原位实时更新；同一元素仅出现一份；单单元锚点元素全部迁走时并入展开体，多单元锚点不并入
 - [ ] Detached Blob 靠近工作区底边时，展开体翻到锚点上方且不越出工作区
 
 ## 生命周期

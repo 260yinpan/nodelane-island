@@ -1,0 +1,72 @@
+# 无缝多单元融合与全桌面液桥
+
+本决议取代旧的“Dock 1 主 Blob + 1 Minimal 小圆（一左一右分离）且 Detached Blob 仅限单 Activity、彼此无液桥”模型。
+
+## 核心决策
+
+1. **无缝融合（单胶囊多单元）**：
+   - 取消静止态“主胶囊 + `10 DIP` 空隙 + 右侧 `34 DIP` 独立圆形 Blob”的一左一右分离形态。
+   - 任意数量的 **Activity** 融合后，在静止态均呈现为**同一条连续纯黑胶囊 Blob**（高 `34 DIP`，`R = 17 DIP`），内部按水平排列的**单元（Segment）**承载各个 Activity。
+   - 单元之间平时保持纯黑留白，**不绘制任何分割线**；仅当指针悬停在某单元上时，浮现与胶囊外框严格同心的单元浅底胶囊（`surface.hover`，按下为 `surface.pressed`）。
+2. **宽裕的中心 Dock 与同舱三级自适应密度**：
+   - **Dock** 宽度上限放宽为 `max(320, work_area_width - 288) DIP`（窄屏兜底 `work_area_width - 64`），在目标显示器顶边左右各留出 `144 DIP` 以避让最大化窗口右上角标题栏按钮，同时在主流屏幕上可并排容纳 10 个以上**紧凑完整单元**（去掉单岛时代模仿摄像头开孔的 `20 DIP` 中间空白与 `168 DIP` 单项下限）。
+   - 仅当全部完整单元总宽超出该上限时，按 Priority 从低到高将非悬停单元在**同一条黑胶囊内部**平滑收窄为 `22 × 22` **同舱精简单元**（指针悬停到精简单元上时原地横向舒展为完整单元）；极端数量下仍超限的队尾才折入胶囊右端 `+K` 溢出单元，由滚轮轮换。
+3. **全桌面任意位置对等融合与撕裂**：
+   - **Dock** 与桌面任意位置的 **Detached Blob** 地位对等，均可无缝容纳 `1..N` 个单元。
+   - **撕出单个 Activity**：在 Dock 或含 `≥ 2` 个单元的 Detached Blob 上，**左键按住某单元拖动**（位移 `≥ 4 DIP`）将该 Activity 单独液态撕出（`k = 24 DIP`，`g = 12 DIP` 断桥），原胶囊平滑收缩闭合。
+   - **整条平移 Detached Blob**：在单单元 Detached Blob 上左键拖动，或在任意 Detached Blob 上**右键拖动 / `Alt` + 左键拖动**（位移 `≥ 4 DIP`），整条平移该 Detached Blob（静止右键单击 `< 4 DIP` 保留给 Phase 4 右键菜单）。
+   - **任意目标无缝合体**：拖动中的单个或整条 Blob 靠近 Dock **或桌面任意另一个静止 Detached Blob** 至 `g ≤ 6.5 DIP` 时均拉出 `smooth-min` 液桥；在相连态（或落入目标 `16 DIP` 吸附框）松手，按落点水平坐标插入目标胶囊的对应单元槽位并无缝合并为同一条连续胶囊。
+4. **定点附着展开与插件零感知契约**：
+   - 单击多单元胶囊中的第 `i` 个单元，**展开体**对准该单元水平中心 `cx_i` 在下方液态附着生成，液态迁移仅发生在该单元与展开体之间，胶囊内其余 `N - 1` 个单元留在原位照常实时更新；单击同胶囊内另一单元 `j` 时，展开体水平重定向至 `cx_j`。
+   - `peek` Alert 作为临时首单元无缝滑入 Dock 胶囊 `1.5 s` 后滑出闭合，不遮蔽其他常驻单元。
+   - **插件零感知**：插件 API 不变，仍只声明 `compact`、`minimal`、`expanded` 三份 View 与 Channel；单元排布、压缩与多合一分组位置完全由宿主调度与持久化。
+
+## 渲染、输入与持久化
+
+- **渲染窗口与按簇交换链**：渲染窗口覆盖目标显示器整个 `rcMonitor`（`WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT`），输入窗口覆盖工作区 `rcWork`（延续对 [ADR-0006](0006-split-render-and-input-windows.md) 尺寸的修订）。每个**簇**对应一个 DirectComposition visual 与一条按 `64` 物理像素分桶的三缓冲预乘 BGRA 交换链：
+  - 静止态下，无论一条胶囊内无缝融合了多少个单元，在几何上都只是 **1 个胶囊 SDF Blob**（内部多单元仅是同一张 D2D 离屏纹理上的水平排版），因此多插件无缝融合**不消耗额外 SDF 槽位**。
+  - 展开体与其锚点同簇；与目标 Blob（Dock 或任意 Detached Blob）保持液桥连接的拖动/飞行 Blob 临时并入目标簇（每簇最多 8 个 SDF Blob）。静止的簇不提交，空闲仍为零帧。
+- **着色器**：耦合对在深重叠（`g ≤ -24 DIP`）使用零宽并集边 `min(d1, d2)`，跨过 `-24 DIP` 平滑过渡到二次 `smooth-min`，描边与透明度沿同一插值权重连续混合；无连接边的重叠 Blob 按 Z 序分层绘制。
+- **输入**：输入窗 `HRGN` 为全部活跃 Blob 区域的并集；拖动期间持有 `SetCapture`（兼容左键与右键拖动），`WM_CAPTURECHANGED` 视为在当前位置松手。
+- **持久化**：`%LOCALAPPDATA%\Island\state\placement.toml` 按 Detached Blob 记录归一化中心 `(fx, fy)` 与其内部**有序 `ActivityId` 列表**，由后台持久化线程原子读写（兼容旧单条格式并自愈损坏文件）。
+
+## Considered Options
+
+- **一左一右分离（原 ADR-0007 / 视觉规格旧方案）**：主胶囊配右侧独立小圆在静止态实为断开，第 3 个起完全不可见，且桌面其他位置无法融合。
+- **胶囊内常驻分割线**：破坏纯黑液态实体的整体感；纯黑留白配悬停同心浅底更克制。
+- **多单元 Detached Blob 默认左键整条移动、`Alt` 撕出单个**：导致“从 Dock 拖出单个”与“从 Detached Blob 拖出单个”手势分裂；左键恒为拖单元、右键或 `Alt`+左键整条平移更一致。
+- **紧缩固定上限（如 `420 DIP`）**：在宽屏 PC 上过早把第 3–4 个插件压成图标；按工作区宽度留出窗口控制按钮安全区后放宽上限，能直接并排展示大量完整插件。
+
+## Consequences
+
+- `Arbiter` 与 `Stage` 将桌面状态统一建模为 `Dock`（有序可见单元列表）+ 若干 `DetachedGroup`（各自拥有坐标与有序 `ActivityId` 列表）；不再存在独立的 `DockMinimal` SDF Blob。
+- Alert 仍只附着在 Dock，不可拖动；全局同一时刻最多一个展开体（[ADR-0008](0008-display-model-channels-attached-expansion.md)）。
+- `WH_MOUSE_LL` 仍只在存在展开体时安装。
+
+## Phase 1 多簇交换链与 16 Blob 并发运动实测（2026-12-11）
+
+Windows 11 Pro x64 Build 28000.2704，Ryzen 7 5800X（8 核 16 线程），AMD Radeon RX 6900 XT（驱动 32.0.21030.2001），Cargo 1.95.0，release 构建。主显示器为 5120×1440、96 DPI、120 Hz。渲染窗口覆盖 5120×1440，输入窗口覆盖 5120×1392 工作区。
+
+`--cluster-spike` 恢复 16 个带文本与 Ring 的 Detached Blob，交替改变工作区上边界 12 次，使用 ETW `CSwitch` 扣除线程切出时间测量真实 UI 线程 CPU 耗时：
+
+| 测量项 | 样本 | p50（µs） | p99（µs） |
+|---|---:|---:|---:|
+| 16 个 Detached Blob 同时运动，UI 线程 CPU | 840 | 611.7 | 1061.9 |
+| 同一批帧，墙钟耗时 | 840 | 681.0 | 1250.4 |
+| 消息分发与 Stage | 840 | 21.5 | 120.7 |
+| 渲染与合成提交 | 840 | 52.1 | 353.6 |
+| 输入区域更新 | 840 | 594.7 | 1006.2 |
+| 创建三缓冲交换链、visual 并绑定内容 | 17 | 430.9 | 1802.0 |
+| 跨 64 物理像素分桶的 `ResizeBuffers` | 113 | 399.2 | 595.8 |
+| 一帧的全部 visual 偏移调用与一次 `Commit` | 1424 | 40.4 | 66.9 |
+
+纯平移运动期间 16 个 Detached Blob 的交换链 `Present` 增量为 `0`；连续 155 轮拖出与融合复用同一组交换链池，最后 50 轮（8000 次 Present）句柄、GDI、USER 对象与显存零增长；连续空闲 `600014 ms` 帧计数与 `Present` 增量均为 `0`，单核折算进程 CPU 为 `0.0000%`。
+
+复测命令：
+
+```powershell
+cargo run --release -p island -- --cluster-spike
+cargo run --release -p island -- --dump-frames target/phase1-frames
+cargo run --release -p island -- --stats --dump-frames target/phase1-stats
+cargo run --release -p island -- --self-test --idle-seconds 600
+```

@@ -9,27 +9,31 @@
 _Avoid_: 刘海、Notch、窗口、浮窗、岛体
 
 **Blob**:
-**Island** 中一个独立的连通形状；两个 Blob 靠近时以液桥液态融合，远离时液桥断开、二者分离。
+**Island** 中一个独立的连通纯黑形状；两个 Blob 靠近时以**液桥**液态耦合，松手融合后合并为**同一条连续胶囊 Blob**，拖出时再从胶囊中液态撕裂分离。
 _Avoid_: 气泡、子岛、主岛、小圆
+
+**单元（Segment）**:
+多 **Activity** 无缝融合在同一条胶囊 **Blob**（**Dock** 或 **Detached Blob**）内部时，每个 Activity 所占据的水平独立交互槽；平时单元间纯黑留白、不画分割线，悬停时浮现同心浅底，可单独单击附着展开或左键拖出撕裂。
+_Avoid_: 分区、格子、Tab、子胶囊
 
 **液桥**:
 两个 **Blob** 之间由 `smooth-min` 耦合形成的连接部分；拖动时可拉伸、可断开，**锚点**与**展开体**之间为常驻液桥。
 _Avoid_: 颈部、连接线、桥接
 
 **簇**:
-在同一绘制表面内合成的一组 **Blob**。**Dock** 内的 Blob 恒属同一簇，展开体与锚点同簇。与 Dock 保持液桥连接的拖动或飞行 Blob 也归入 Dock 的簇。
+在同一绘制表面内合成的一组 **Blob**。展开体与其**锚点**同簇；拖动或恢复飞行中与目标 Blob（**Dock** 或任意 **Detached Blob**）保持**液桥**连接的 Blob 临时并入目标簇。
 _Avoid_: 分组、图层
 
 **Dock（停靠区）**:
-目标显示器顶部居中的固定锚点，承载主 Blob 与可选的 Minimal Blob；未脱离的 **Activity** 在这里由 **Arbiter** 排队。
+目标显示器顶部居中的固定胶囊 **Blob**，以单条连续胶囊无缝并排承载所有未脱离的可见 **Activity** **单元**。
 _Avoid_: 主岛、刘海、底座
 
 **Detached Blob（脱离 Blob）**:
-用户把一个 **Activity** 拖离 **Dock** 后形成的独立 **Blob**，停放在工作区内的任意位置，只承载该 Activity；拖回 Dock 并在液桥相连时松手即重新融合。
+用户把一个或多个 **Activity** 拖离 **Dock** 后停放在工作区任意位置的独立胶囊 **Blob**；可承载单个 Activity，也可由多个 Activity 在桌面任意位置无缝融合而成；拖近 Dock 或另一 Detached Blob 并在液桥相连时松手即无缝合体。
 _Avoid_: 浮窗、悬浮球、小部件、子岛
 
 **Placement（停放位置）**:
-用户为某个 **Detached Blob** 选定并由宿主持久化的位置，按 Activity 记录；插件不可读取或设置。
+用户为某个 **Detached Blob** 选定并由宿主持久化的位置及其内部有序 **Activity** 列表；插件不可读取或设置。
 _Avoid_: 坐标、布局、窗口位置
 
 **Presentation（呈现）**:
@@ -37,16 +41,16 @@ _Avoid_: 坐标、布局、窗口位置
 _Avoid_: 模式、布局、尺寸
 
 **Compact**:
-单个 **Activity** 占据主 **Blob** 或 **Detached Blob** 时的常驻呈现（peek 级 **Alert** 可临时借用），内容分为 leading 与 trailing 两个**Slot**。
+**Activity** 在胶囊 **Blob**（**Dock** 或 **Detached Blob**）中的完整常驻呈现，内容分为 leading 与 trailing 两个 **Slot**（单单元胶囊保留中部留白，多单元胶囊内作为紧凑完整**单元**并排；peek 级 **Alert** 可作为临时单元滑入）。
 
 **Minimal**:
-**Dock** 中同时存在多个 **Activity** 时，次要 Activity 缩进独立的 34 DIP 圆形 **Blob** 的呈现。
+同一胶囊 **Blob** 内 **Activity** 数量多到总宽超出上限时，低 **Priority** 单元在**同一条黑胶囊内部**自动收窄成的 `22 × 22` 精简呈现（悬停时原地舒展回 Compact），不再拆分为外部独立圆形 Blob。
 
 **Expanded**:
-用户单击一个 **Blob**（或 banner / prominent 级 **Alert** 到达）时的大尺寸呈现，由附着在**锚点**下方的**展开体**承载，内容分为 leading、trailing、center、bottom 四个**Slot**；档位为 S / M / L，XL 仅用于 prominent Alert。
+用户单击某个**单元**（或 banner / prominent 级 **Alert** 到达）时的大尺寸呈现，由附着在**锚点**下方（对准该单元水平中心）的**展开体**承载，内容分为 leading、trailing、center、bottom 四个 **Slot**；档位为 S / M / L，XL 仅用于 prominent Alert。
 
 **锚点（Anchor）**:
-展开时留在原位、与**展开体**以常驻**液桥**相连的 **Blob**（被单击的 Blob，或 Alert 所附着的 Dock）；只保留未被迁移走的元素，全部迁走且其为 Dock 内唯一的 Blob 或 Detached Blob 时并入展开体。
+展开时留在原位、与**展开体**以常驻**液桥**相连的胶囊 **Blob**（被单击单元所在的 Blob，或 Alert 所附着的 Dock）；仅含单单元且元素全部迁走时并入展开体，含多单元时其余单元原位保留、锚点不并入。
 _Avoid_: 标题栏、头部、把手
 
 **展开体（Expanded Blob）**:
@@ -86,10 +90,10 @@ _Avoid_: 分类、主题、权限
 _Avoid_: 优先级、重要性
 
 **Priority（优先级）**:
-**Arbiter** 决定哪个 **Activity** 获得主 **Blob** 时使用的数值，插件给默认值，用户可覆盖。
+**Arbiter** 决定同一胶囊 **Blob** 内各 **Activity** 排列优先级及超宽时谁先收窄为 **Minimal** 单元的数值，插件给默认值，用户可覆盖。
 
 **Arbiter（仲裁器）**:
-根据 **Channel** 用户策略、**Priority**、打扰等级、时间先后与脱离状态，决定每个 **Activity** 与 **Alert** 当前所在 **Blob** 与 **Presentation** 的唯一决策者。
+根据 **Channel** 用户策略、**Priority**、打扰等级、时间先后与脱离分组状态，决定每个 **Activity** 与 **Alert** 当前所在 **Blob**、单元顺序与 **Presentation** 的唯一决策者。
 _Avoid_: 调度器、管理器
 
 ## 视图
