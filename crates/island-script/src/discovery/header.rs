@@ -1,143 +1,340 @@
-use super::{PluginSpec, ReadError, config};
-use island_core::{activity::HOST_ALERT_CHANNEL, arbiter::PluginPolicy};
-use std::{collections::BTreeMap, path::PathBuf, str::Lines, sync::Arc};
+use super::{PluginSpec, ReadError, config, schema};
+use island_core::{activity::HOST_ALERT_CHANNEL, arbiter::PluginPolicy, prefs::PluginIcon};
+use serde::de::{DeserializeOwned, IntoDeserializer};
+use std::{collections::BTreeMap, ops::Range, path::Path, sync::Arc};
+use toml_edit::{ImDocument, Item, TableLike};
+
+pub(super) fn decode<T: DeserializeOwned>(item: Item) -> Result<T, toml_edit::de::Error> {
+    let value = item.into_value().expect("a parsed TOML item has a value");
+    T::deserialize(value.into_deserializer())
+}
 
 pub(super) fn parse(
-    source: PathBuf,
+    source: &Path,
     script: Arc<str>,
     directory_plugin: bool,
 ) -> Result<PluginSpec, ReadError> {
-    let mut lines = first_block(&script)?.lines();
-    if lines.by_ref().map(str::trim).find(|l| !l.is_empty()) != Some("==IslandPlugin==") {
-        return Err(ReadError::Invalid("missing ==IslandPlugin== Header".into()));
-    }
-    let fields = metadata(&mut lines)?;
-    let field = |key: &str| fields.get(key).copied().filter(|value| !value.is_empty());
-    let required =
-        |key: &str| field(key).ok_or_else(|| ReadError::Invalid(format!("missing or empty {key}")));
-    let id = required("@id")?;
+    let mut lines = first_block(&script)?;
+    let first = lines.next_line;
+    let opening = match lines.by_ref().find(|(_, line)| !line.trim().is_empty()) {
+        Some((n, line)) if line.trim() == "==IslandPlugin==" => n,
+        other => {
+            return Err(ReadError::at(
+                other.map_or(first, |(n, _)| n),
+                "missing ==IslandPlugin== Header",
+            ));
+        }
+    };
+    let mut fields = BTreeMap::new();
+    let end = loop {
+        let (n, line) = lines
+            .next()
+            .ok_or_else(|| ReadError::at(opening, "missing ==/IslandPlugin=="))?;
+        let line = line.trim();
+        let line = line
+            .match_indices("--")
+            .find(|(i, _)| *i == 0 || line[..*i].ends_with(char::is_whitespace))
+            .map_or(line, |(i, _)| line[..i].trim_end());
+        if line == "==/IslandPlugin==" {
+            break n;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let (key, value) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        if !key.starts_with('@')
+            || key.len() == 1
+            || fields.insert(key, (n, value.trim())).is_some()
+        {
+            return Err(ReadError::at(
+                n,
+                format!("invalid or duplicate Header field {key:?}"),
+            ));
+        }
+    };
+    let required = |key| match fields.get(key).copied() {
+        Some((n, "")) => Err(ReadError::at(n, format!("empty {key}"))),
+        None => Err(ReadError::at(end, format!("missing {key}"))),
+        Some(field) => Ok(field),
+    };
+    let (id_line, id) = required("@id")?;
     if id == HOST_ALERT_CHANNEL
         || !id
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     {
-        return Err(ReadError::Invalid(format!("invalid plugin id {id:?}")));
+        return Err(ReadError::at(id_line, format!("invalid plugin id {id:?}")));
     }
-    let api = required("@api")?;
+    let (api_line, api) = required("@api")?;
     if api.parse::<u32>() != Ok(1) {
-        return Err(ReadError::Invalid(format!(
-            "unsupported @api {api:?}, expected 1"
-        )));
+        return Err(ReadError::at(
+            api_line,
+            format!("unsupported @api {api:?}, expected 1"),
+        ));
     }
-    let name = required("@name")?.to_owned();
-    let version = required("@version")?.to_owned();
+    let name = required("@name")?.1.to_owned();
+    let version = required("@version")?.1.to_owned();
+    let optional = |key| {
+        fields
+            .get(key)
+            .map(|&(_, s)| s)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let icon = fields
+        .get("@icon")
+        .map(|&(n, s)| {
+            PluginIcon::parse(s).ok_or_else(|| {
+                ReadError::at(
+                    n,
+                    "invalid @icon: expected a symbol, glyph or plugin-relative image path",
+                )
+            })
+        })
+        .transpose()?;
     let mut settings = None;
     let mut channels = None;
-    while let Some(line) = lines.next() {
+    while let Some((n, line)) = lines.next() {
         match line.trim() {
             "" => {}
             "==Settings==" if settings.is_none() => {
-                settings = Some(toml_section(&mut lines, "==/Settings==")?)
+                settings = Some(lines.section(n, "==/Settings==")?)
             }
             "==Channels==" if channels.is_none() => {
-                channels = Some(toml_section(&mut lines, "==/Channels==")?)
+                channels = Some(lines.section(n, "==/Channels==")?)
             }
             other => {
-                return Err(ReadError::Invalid(format!(
-                    "unexpected Header line {other:?}"
-                )));
+                return Err(ReadError::at(
+                    n,
+                    format!("unexpected Header line {other:?}"),
+                ));
             }
         }
     }
+    let schema = settings
+        .as_ref()
+        .map(schema::parse)
+        .transpose()?
+        .unwrap_or_default();
+    let settings = config::pure_table(&schema.defaults()).expect("Header defaults came from TOML");
+    let (channels, channel_meta) = config::channels(channels.as_ref())?;
     Ok(PluginSpec {
         id: id.to_owned(),
+        id_line,
         name,
         version,
         api: 1,
-        author: field("@author").map(str::to_owned),
-        description: field("@description").map(str::to_owned),
-        source,
+        author: optional("@author"),
+        description: optional("@description"),
+        icon,
+        schema,
+        channel_meta,
+        settings_diagnostics: Vec::new(),
+        source: source.into(),
         directory_plugin,
         script,
-        settings: settings.unwrap_or_default(),
+        settings,
         policy: PluginPolicy {
-            channels: config::channels(channels.unwrap_or_default())?,
+            channels,
             ..PluginPolicy::default()
         },
     })
 }
 
-/// After a BOM or shebang, only Lua whitespace and line comments may precede the first long comment.
-/// Match its exact bracket level, even when a TOML string contains a shorter delimiter.
-fn first_block(source: &str) -> Result<&str, ReadError> {
+/// Count lines in the original bytes (including shebang, comments and CRLF).
+pub(super) fn line_at(text: &str, first: usize, offset: usize) -> usize {
+    first
+        + text.as_bytes()[..offset.min(text.len())]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count()
+}
+
+pub(super) fn field_span(
+    table: &dyn TableLike,
+    key: &str,
+    index: Option<usize>,
+) -> Option<Range<usize>> {
+    if let Some(index) = index
+        && let Some(item) = table.get(key)
+    {
+        if let Some(span) = item
+            .as_array()
+            .and_then(|a| a.get(index))
+            .and_then(|v| v.span())
+        {
+            return Some(span);
+        }
+        if let Some(span) = item
+            .as_array_of_tables()
+            .and_then(|a| a.get(index))
+            .and_then(|t| t.span())
+        {
+            return Some(span);
+        }
+    }
+    table.key(key).and_then(|k| k.span())
+}
+
+/// Only a BOM, shebang, whitespace or line comments may precede the first long comment.
+fn first_block(source: &str) -> Result<Lines<'_>, ReadError> {
     let after_line = |s: &str| s.find(['\n', '\r']).unwrap_or(s.len());
+    let line_of = |suffix: &str| line_at(source, 1, source.len() - suffix.len());
     let mut rest = source.strip_prefix('\u{feff}').unwrap_or(source);
     if rest.starts_with("#!") {
         rest = &rest[after_line(rest)..];
     }
     loop {
-        let comment = rest
-            .trim_ascii_start()
-            .strip_prefix("--")
-            .ok_or_else(|| ReadError::Invalid("expected a leading Header comment".into()))?;
+        rest = rest.trim_ascii_start();
+        let comment = rest.strip_prefix("--").ok_or_else(|| {
+            ReadError::at(
+                line_of(rest),
+                "expected a leading ==IslandPlugin== Header comment",
+            )
+        })?;
         if let Some(bracket) = comment.strip_prefix('[') {
             let tail = bracket.trim_start_matches('=');
             if let Some(body) = tail.strip_prefix('[') {
                 let equals = &bracket[..bracket.len() - tail.len()];
                 let close = format!("]{equals}]");
-                return body
+                let (text, _) = body
                     .split_once(&close)
-                    .map(|(text, _)| text)
-                    .ok_or_else(|| ReadError::Invalid("unterminated Header comment".into()));
+                    .ok_or_else(|| ReadError::at(line_of(rest), "unterminated Header comment"))?;
+                return Ok(Lines {
+                    rest: text,
+                    next_line: line_of(body),
+                });
             }
         }
         rest = &comment[after_line(comment)..];
     }
 }
 
-fn metadata<'a>(lines: &mut Lines<'a>) -> Result<BTreeMap<&'a str, &'a str>, ReadError> {
-    let mut fields = BTreeMap::new();
-    for line in lines {
-        let line = line.trim();
-        // A separating space distinguishes a trailing comment from a value such as "a--b".
-        let line = line
-            .match_indices("--")
-            .find(|(i, _)| *i == 0 || line[..*i].ends_with(char::is_whitespace))
-            .map_or(line, |(i, _)| line[..i].trim_end());
-        if line == "==/IslandPlugin==" {
-            return Ok(fields);
-        }
-        if line.is_empty() {
-            continue;
-        }
-        let (key, value) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-        if !key.starts_with('@') || key.len() == 1 || fields.insert(key, value.trim()).is_some() {
-            return Err(ReadError::Invalid(format!(
-                "invalid or duplicate Header field {key:?}"
-            )));
-        }
-    }
-    Err(ReadError::Invalid("missing ==/IslandPlugin==".into()))
+struct Lines<'a> {
+    rest: &'a str,
+    next_line: usize,
 }
 
-fn toml_section(lines: &mut Lines<'_>, end: &str) -> Result<toml::Table, ReadError> {
-    let mut document = String::new();
-    let mut first_error = None;
-    for line in lines {
-        if line.trim() == end {
-            // A line inside a multiline TOML string can also spell the end marker.
-            match document.parse() {
-                Ok(table) => return Ok(table),
-                Err(error) => {
-                    first_error.get_or_insert(error);
+impl<'a> Iterator for Lines<'a> {
+    type Item = (usize, &'a str);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.rest.is_empty() {
+            return None;
+        }
+        let (line, rest) = self.rest.split_once('\n').unwrap_or((self.rest, ""));
+        self.rest = rest;
+        self.next_line += 1;
+        Some((self.next_line - 1, line))
+    }
+}
+
+impl<'a> Lines<'a> {
+    fn section(&mut self, opening: usize, end: &str) -> Result<Section<'a>, ReadError> {
+        let body = self.rest;
+        let first = self.next_line;
+        let mut error = None;
+        while !self.rest.is_empty() {
+            let offset = body.len() - self.rest.len();
+            if self.next().is_some_and(|(_, line)| line.trim() == end) {
+                // A literal end marker inside a multiline TOML string is part of the value.
+                match ImDocument::parse(&body[..offset]) {
+                    Ok(doc) => return Ok(Section { doc, first }),
+                    Err(e) => {
+                        error = Some(ReadError::at(
+                            line_at(body, first, e.span().map_or(0, |s| s.start)),
+                            e.message(),
+                        ));
+                    }
                 }
             }
         }
-        document.push_str(line);
-        document.push('\n');
+        Err(error.unwrap_or_else(|| ReadError::at(opening, format!("missing {end}"))))
     }
-    Err(first_error.map_or_else(
-        || ReadError::Invalid(format!("missing {end}")),
-        ReadError::Toml,
-    ))
+}
+
+pub(super) struct Section<'a> {
+    pub doc: ImDocument<&'a str>,
+    first: usize,
+}
+
+impl Section<'_> {
+    pub fn declaration<'a>(
+        &'a self,
+        key: &'a str,
+        item: &'a Item,
+    ) -> Result<Declaration<'a>, ReadError> {
+        let line = line_at(
+            self.doc.raw(),
+            self.first,
+            self.doc
+                .key(key)
+                .and_then(|k| k.span())
+                .map_or(0, |s| s.start),
+        );
+        let fields = item
+            .as_table_like()
+            .ok_or_else(|| ReadError::at(line, format!("{key:?}: expected a declaration table")))?;
+        Ok(Declaration {
+            key,
+            fields,
+            text: self.doc.raw(),
+            first: self.first,
+            line,
+        })
+    }
+}
+
+pub(super) struct Declaration<'a> {
+    pub key: &'a str,
+    fields: &'a dyn TableLike,
+    text: &'a str,
+    first: usize,
+    pub line: usize,
+}
+
+impl Declaration<'_> {
+    fn at_span(&self, span: Option<Range<usize>>) -> usize {
+        span.map_or(self.line, |s| line_at(self.text, self.first, s.start))
+    }
+
+    pub fn error(&self, field: &str, reason: impl std::fmt::Display) -> ReadError {
+        let line = self.at_span(field_span(self.fields, field, None));
+        ReadError::at(line, format!("{:?}.{field}: {reason}", self.key))
+    }
+
+    pub fn validation_error(&self, e: &island_core::prefs::ValidationError) -> ReadError {
+        ReadError::at(
+            self.at_span(field_span(self.fields, e.field, e.index)),
+            e.to_string(),
+        )
+    }
+
+    pub fn check_fields(&self, common: &[&str], extra: &[&str]) -> Result<(), ReadError> {
+        for (field, _) in self.fields.iter() {
+            if !common.contains(&field) && !extra.contains(&field) {
+                return Err(self.error(field, "unknown declaration field"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn required<T: DeserializeOwned>(&self, field: &str) -> Result<T, ReadError> {
+        self.optional(field)?
+            .ok_or_else(|| self.error(field, "missing required field"))
+    }
+
+    pub fn optional<T: DeserializeOwned>(&self, field: &str) -> Result<Option<T>, ReadError> {
+        self.fields
+            .get(field)
+            .map(|v| {
+                decode(v.clone()).map_err(|e| {
+                    ReadError::at(
+                        self.at_span(e.span()),
+                        format!("{:?}.{field}: {}", self.key, e.message()),
+                    )
+                })
+            })
+            .transpose()
+    }
 }

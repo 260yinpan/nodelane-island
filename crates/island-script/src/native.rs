@@ -1,6 +1,7 @@
 //! Process-lifetime ABI from sdk/include/island.h. The table contains no pointers into a VM.
 use crate::{
     PluginEvent,
+    diagnostics::{Diagnostics, History, LogLevel, Observations},
     mailbox::Inbox,
     shadow::dll_paths,
     watchdog::{self, Watchdog},
@@ -15,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
-        Arc, LazyLock, RwLock, Weak,
+        Arc, LazyLock, Mutex, RwLock, Weak,
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -48,12 +49,17 @@ fn execution_time() -> (Instant, u64) {
 
 /// Shared observation point for the supervisor. All Lua objects stay on the plugin thread.
 pub struct GenerationState {
+    pub(crate) schema: island_core::prefs::SettingsSchema,
+    pub(crate) history: Arc<History>,
+    pub(crate) observations: Observations,
+    pub(crate) diagnostics: Arc<Diagnostics>,
     pub handle: u64,
     pub thread_id: AtomicU32,
     pub lua_busy_since_ms: AtomicU64,
     pub busy_depth: AtomicU32,
     pub abandoned: AtomicBool,
     pub(crate) settings_listeners: AtomicUsize,
+    pub(crate) delivered_settings: Mutex<Option<toml::Table>>,
     pub(crate) inbox: Inbox,
     pub(crate) plugin: String,
     active: AtomicBool,
@@ -65,7 +71,10 @@ pub struct GenerationState {
 impl GenerationState {
     pub(crate) fn register(
         plugin: &str,
+        schema: island_core::prefs::SettingsSchema,
         watchdog: &Arc<Watchdog>,
+        history: Arc<History>,
+        diagnostics: Arc<Diagnostics>,
     ) -> Result<Arc<Self>, crate::HostError> {
         let inbox = Inbox::new()?;
         let handle = NEXT
@@ -74,6 +83,10 @@ impl GenerationState {
             })
             .map_err(|_| crate::HostError::HandlesExhausted)?;
         let state = Arc::new(Self {
+            schema,
+            history,
+            diagnostics,
+            observations: Observations::default(),
             handle,
             plugin: plugin.to_owned(),
             thread_id: 0.into(),
@@ -81,6 +94,7 @@ impl GenerationState {
             busy_depth: 0.into(),
             abandoned: false.into(),
             settings_listeners: 0.into(),
+            delivered_settings: Mutex::default(),
             active: true.into(),
             watchdog: Arc::downgrade(watchdog),
             in_dispatch: false.into(),
@@ -95,6 +109,14 @@ impl GenerationState {
 
     pub fn is_active(&self) -> bool {
         self.active.load(Ordering::Acquire)
+    }
+
+    /// Coalesce a live edit with its later directory-watch echo.
+    pub(crate) fn deliver_settings(&self, values: &toml::Table) {
+        let mut last = self.delivered_settings.lock().expect("delivered Settings");
+        if last.as_ref() != Some(values) && self.inbox.push(PluginEvent::Settings(values.clone())) {
+            *last = Some(values.clone());
+        }
     }
 
     /// Time spent in this dispatch since its start or the end of its last exempt wait.
@@ -231,7 +253,17 @@ unsafe extern "C" fn post(
     }
 }
 
-pub(crate) fn write_log(plugin: &str, level: c_int, message: &str) {
+pub(crate) fn write_log(state: &GenerationState, level: c_int, message: &str) {
+    let plugin = &state.plugin;
+    match level {
+        2 => state
+            .history
+            .record(Some(state.handle), LogLevel::Warning, message),
+        3 => state
+            .history
+            .record(Some(state.handle), LogLevel::Error, message),
+        _ => {}
+    }
     match level {
         0 => tracing::debug!(plugin = %plugin, "{message}"),
         2 => tracing::warn!(plugin = %plugin, "{message}"),
@@ -246,7 +278,7 @@ unsafe extern "C" fn log(handle: u64, level: c_int, message: *const c_char) {
     {
         // SAFETY: island.h supplies a terminated message, borrowed only during this call.
         let message = unsafe { CStr::from_ptr(message) }.to_string_lossy();
-        write_log(&g.plugin, level, &message);
+        write_log(&g, level, &message);
     }
 }
 

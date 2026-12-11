@@ -1,12 +1,16 @@
 //! The UI and native producers only hold the inbox lock to edit its bounded queue.
 //! A plugin producing many distinct snapshots can wait for outbox space. Revoking
 //! its generation releases that wait even if the UI never consumes another command.
-use crate::{GenerationState, PluginEvent};
+use crate::{
+    GenerationState, PluginEvent,
+    prefs::{PageSlot, PrefsCapabilities, PrefsSessionId, PrefsUpdate, PreviewSlot},
+};
 use island_core::{
     activity::{
         ActivityId, ActivityViews, AlertId, AlertSnapshot, ExpandedViews, HOST_ALERT_CHANNEL,
         HostCommand,
     },
+    prefs::PreviewUnavailable,
     stage::Input,
     view::{TextStyle, View},
 };
@@ -26,6 +30,7 @@ use windows::Win32::{
 };
 
 const CAPACITY: usize = 256;
+pub(crate) const INBOX_FULL: &str = "plugin inbox is full";
 
 /// A Stage reply can arrive after an id has been reused, even in a successor VM.
 pub(crate) fn next_alert_revision() -> u64 {
@@ -78,7 +83,11 @@ pub(crate) fn wait_ms(duration: Duration) -> u32 {
 
 struct Incoming {
     queue: VecDeque<PluginEvent>,
+    executing_preview: Weak<PreviewSlot>,
     closed: bool,
+    selected: Option<Arc<PageSlot>>,
+    capabilities: PrefsCapabilities,
+    initialized: bool,
 }
 
 pub(crate) struct Inbox {
@@ -91,7 +100,11 @@ impl Inbox {
         Ok(Self {
             pending: Mutex::new(Incoming {
                 queue: VecDeque::new(),
+                executing_preview: Weak::new(),
                 closed: false,
+                selected: None,
+                capabilities: PrefsCapabilities::default(),
+                initialized: false,
             }),
             wake: event(false)?,
         })
@@ -102,11 +115,101 @@ impl Inbox {
     }
 
     pub fn push(&self, event: PluginEvent) -> bool {
+        // Lifecycle changes must revoke the corresponding output slot atomically.
+        if let PluginEvent::PrefsClose(id) = event {
+            return self.close_prefs(id);
+        }
+        if let PluginEvent::PrefsOpen(id) = event {
+            // open_prefs already queued the open for this opaque session id.
+            return self.selected(id).is_some();
+        }
+        if let PluginEvent::PrefsAction(id, action) = event {
+            return self.prefs_action(id, action);
+        }
+        let mut inbox = self.pending.lock().expect("inbox lock");
+        self.enqueue(&mut inbox, event)
+    }
+
+    pub fn capabilities(&self) -> PrefsCapabilities {
+        self.pending.lock().expect("inbox lock").capabilities
+    }
+
+    pub fn initialized(&self) {
+        self.pending.lock().expect("inbox lock").initialized = true;
+    }
+
+    pub fn lacks_preview(&self) -> bool {
+        let inbox = self.pending.lock().expect("inbox lock");
+        inbox.initialized && !inbox.capabilities.preview
+    }
+
+    pub fn register_prefs(&self, preferences: bool, preview: bool) {
+        let mut inbox = self.pending.lock().expect("inbox lock");
+        inbox.capabilities.preferences |= preferences;
+        inbox.capabilities.preview |= preview;
+    }
+
+    pub fn open_prefs(&self, slot: Arc<PageSlot>) -> bool {
         let mut inbox = self.pending.lock().expect("inbox lock");
         if inbox.closed {
             return false;
         }
+        let id = slot.id;
+        if let Some(old) = inbox.selected.replace(slot) {
+            old.publish(PrefsUpdate::Closed);
+        }
+        self.enqueue(&mut inbox, PluginEvent::PrefsOpen(id))
+    }
+
+    pub fn selected(&self, id: PrefsSessionId) -> Option<Arc<PageSlot>> {
+        self.pending
+            .lock()
+            .expect("inbox lock")
+            .selected
+            .as_ref()
+            .filter(|slot| slot.id == id)
+            .cloned()
+    }
+
+    pub fn close_prefs(&self, id: PrefsSessionId) -> bool {
+        let mut inbox = self.pending.lock().expect("inbox lock");
+        if let Some(slot) = inbox.selected.take_if(|slot| slot.id == id) {
+            slot.publish(PrefsUpdate::Closed);
+            return self.enqueue(&mut inbox, PluginEvent::PrefsClose(id));
+        }
+        false
+    }
+
+    pub fn prefs_action(
+        &self,
+        id: PrefsSessionId,
+        action: island_core::prefs::PrefsActionEvent,
+    ) -> bool {
+        let mut inbox = self.pending.lock().expect("inbox lock");
+        inbox.selected.as_ref().is_some_and(|slot| slot.id == id)
+            && self.enqueue(&mut inbox, PluginEvent::PrefsAction(id, action))
+    }
+
+    fn enqueue(&self, inbox: &mut Incoming, event: PluginEvent) -> bool {
+        if inbox.closed {
+            return false;
+        }
         let queue = &mut inbox.queue;
+        if matches!(
+            event,
+            PluginEvent::PrefsOpen(_) | PluginEvent::PrefsClose(_)
+        ) {
+            // Only the final selection can mount. Release payloads targeting a revoked page,
+            // keeping a single non-evictable lifecycle event even under a stalled VM.
+            queue.retain(|event| {
+                !matches!(
+                    event,
+                    PluginEvent::PrefsOpen(_)
+                        | PluginEvent::PrefsClose(_)
+                        | PluginEvent::PrefsAction(..)
+                )
+            });
+        }
         let previous = match &event {
             PluginEvent::Presentation(id, _) => queue
                 .iter_mut()
@@ -123,23 +226,34 @@ impl Inbox {
                 // Keep the single merged Settings event, and prefer to deliver Alert
                 // outcomes over ordinary traffic. Unload always goes through unload().
                 let ordinary = queue.iter().position(|e| {
-                    !matches!(e, PluginEvent::Settings(_) | PluginEvent::AlertEnded(..))
+                    !matches!(
+                        e,
+                        PluginEvent::Settings(_)
+                            | PluginEvent::AlertEnded(..)
+                            | PluginEvent::PrefsOpen(_)
+                            | PluginEvent::PrefsClose(_)
+                    )
                 });
                 let index = match ordinary {
                     Some(i) => i,
                     None if matches!(
                         event,
-                        PluginEvent::Settings(_) | PluginEvent::AlertEnded(..)
+                        PluginEvent::Settings(_)
+                            | PluginEvent::AlertEnded(..)
+                            | PluginEvent::PrefsOpen(_)
+                            | PluginEvent::PrefsClose(_)
                     ) =>
                     {
                         queue
                             .iter()
                             .position(|e| matches!(e, PluginEvent::AlertEnded(..)))
-                            .expect("a full inbox contains at most one Settings event")
+                            .expect("a full protected inbox contains Alert outcomes")
                     }
                     None => return false,
                 };
-                queue.remove(index);
+                if let Some(PluginEvent::Preview(job)) = queue.remove(index) {
+                    job.complete(Err(PreviewUnavailable::Failed(INBOX_FULL.into())));
+                }
             }
             let empty = queue.is_empty();
             queue.push_back(event);
@@ -152,16 +266,37 @@ impl Inbox {
 
     pub fn unload(&self) {
         let mut inbox = self.pending.lock().expect("inbox lock");
-        if !inbox.closed {
-            inbox.closed = true;
-            inbox.queue.clear();
-            inbox.queue.push_back(PluginEvent::Unload);
-            signal(&self.wake);
+        if inbox.closed {
+            return;
+        }
+        inbox.closed = true;
+        if let Some(slot) = inbox.selected.take() {
+            slot.publish(PrefsUpdate::Closed);
+        }
+        let queued = std::mem::replace(&mut inbox.queue, [PluginEvent::Unload].into());
+        let executing = std::mem::take(&mut inbox.executing_preview);
+        signal(&self.wake);
+        drop(inbox);
+
+        if let Some(reply) = executing.upgrade() {
+            reply.complete(Err(PreviewUnavailable::NotRunning));
+        }
+        for event in queued {
+            if let PluginEvent::Preview(job) = event {
+                job.complete(Err(PreviewUnavailable::NotRunning));
+            }
         }
     }
 
     pub fn pop(&self) -> Option<PluginEvent> {
-        self.pending.lock().expect("inbox lock").queue.pop_front()
+        let mut inbox = self.pending.lock().expect("inbox lock");
+        let event = inbox.queue.pop_front()?;
+        // The single VM thread can still be inside this callback when the generation retires.
+        inbox.executing_preview = match &event {
+            PluginEvent::Preview(job) => job.reply.clone(),
+            _ => Weak::new(),
+        };
+        Some(event)
     }
 
     pub fn batch_len(&self) -> usize {
@@ -169,7 +304,8 @@ impl Inbox {
     }
 
     pub fn finish_batch(&self) {
-        let inbox = self.pending.lock().expect("inbox lock");
+        let mut inbox = self.pending.lock().expect("inbox lock");
+        inbox.executing_preview = Weak::new();
         if inbox.queue.is_empty() {
             // SAFETY: A different ready handle can win the wait while the inbox event
             // is also signaled. Clear that consumed signal under the producers' lock.
@@ -478,6 +614,15 @@ impl Sender {
         if q.closed || self.retired.load(Ordering::Acquire) {
             return;
         }
+        self.state
+            .observations
+            .watchdog_hits
+            .fetch_add(count, Ordering::Release);
+        self.state.history.record(
+            Some(handle),
+            crate::LogLevel::Warning,
+            "插件已有 2 秒未返回消息泵",
+        );
         let empty = q.is_empty();
         if let Some(banners) = q.watchdog.iter_mut().find(|b| b.generation == handle) {
             debug_assert_eq!(banners.episodes.end, episodes.start);
@@ -524,6 +669,7 @@ impl Sender {
         if !writable(&q) {
             return;
         }
+        self.state.observations.published(&command);
         let empty = q.is_empty();
         let previous = q.pending.insert(key.clone(), (self.state.handle, command));
         if previous.is_none() {
@@ -542,6 +688,12 @@ impl Sender {
         };
         let mut q = out.queue.lock().expect("outbox lock");
         self.state.abandoned.store(true, Ordering::Release);
+        self.state.history.abandoned.fetch_add(1, Ordering::Release);
+        self.state.history.record(
+            Some(self.state.handle),
+            crate::LogLevel::Warning,
+            "已放弃未退出的插件旧代线程",
+        );
         q.discard_generation(self.state.handle, false);
         out.consumed(&q);
     }

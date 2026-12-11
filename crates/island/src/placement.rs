@@ -109,18 +109,22 @@ pub struct Store {
     worker: Option<JoinHandle<()>>,
 }
 impl Store {
-    pub fn start(out: InputSender) -> io::Result<(Self, Receiver<()>)> {
+    pub fn start(
+        out: InputSender,
+        observe: impl Fn(&[DetachedGroup]) + Send + 'static,
+    ) -> io::Result<(Self, Receiver<()>)> {
         let path = PathBuf::from(
             std::env::var_os("LOCALAPPDATA")
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "LOCALAPPDATA missing"))?,
         )
         .join("Island/state/placement.toml");
-        Self::open(path, move |group| out.send(Input::Restore(group)))
+        Self::open(path, move |group| out.send(Input::Restore(group)), observe)
     }
 
     fn open(
         path: PathBuf,
         mut restore: impl FnMut(DetachedGroup) -> Result<(), Error> + Send + 'static,
+        observe: impl Fn(&[DetachedGroup]) + Send + 'static,
     ) -> io::Result<(Self, Receiver<()>)> {
         let (wake, rx) = mpsc::sync_channel(1);
         let (ready, loaded) = mpsc::sync_channel(1);
@@ -139,6 +143,7 @@ impl Store {
                         }
                         Vec::new()
                     });
+                    observe(&positions);
                     for group in positions {
                         restore(group)?;
                     }
@@ -148,6 +153,7 @@ impl Store {
                         let Some(positions) = shared.lock().expect("short Placement handoff").take() else {
                             continue;
                         };
+                        observe(&positions);
                         if let Err(e) = save(&path, &positions) {
                             tracing::error!(%e, "writing Placement");
                         }
@@ -208,7 +214,8 @@ mod tests {
         ];
         let recover = || -> io::Result<Store> {
             assert_eq!(load(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
-            let (store, ready) = Store::open(path.clone(), |_| panic!("invalid state restored"))?;
+            let (store, ready) =
+                Store::open(path.clone(), |_| panic!("invalid state restored"), |_| {})?;
             ready.recv().map_err(io::Error::other)?;
             assert!(path.is_file());
             assert!(load(&path)?.is_empty());
@@ -235,16 +242,20 @@ mod tests {
         let locked = File::open(&path)?;
         locked.lock()?;
         assert_ne!(load(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
-        let (store, ready) = Store::open(path.clone(), |_| panic!("locked file restored"))?;
+        let (store, ready) = Store::open(path.clone(), |_| panic!("locked file restored"), |_| {})?;
         ready.recv().map_err(io::Error::other)?;
         drop(store);
         drop(locked);
 
         let (tx, rx) = mpsc::channel();
-        let (store, ready) = Store::open(path.clone(), move |g| {
-            tx.send(g)
-                .map_err(|_| Error::Check("restore receiver closed"))
-        })?;
+        let (store, ready) = Store::open(
+            path.clone(),
+            move |g| {
+                tx.send(g)
+                    .map_err(|_| Error::Check("restore receiver closed"))
+            },
+            |_| {},
+        )?;
         ready.recv().map_err(io::Error::other)?;
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), groups);
         store.update(vec![]);

@@ -211,7 +211,14 @@ mod tests {
     #[test]
     fn callback_burst_shares_one_timer_and_parking_or_busy_cancels_the_last_deadline() {
         let watchdog = Watchdog::start().unwrap();
-        let state = GenerationState::register("dispatch", &watchdog).unwrap();
+        let state = GenerationState::register(
+            "dispatch",
+            Default::default(),
+            &watchdog,
+            Arc::default(),
+            Arc::default(),
+        )
+        .unwrap();
         // SAFETY: GetCurrentThreadId takes no arguments and identifies this fixture's owner.
         let owner = unsafe { GetCurrentThreadId() };
         state.thread_id.store(owner, Ordering::Release);

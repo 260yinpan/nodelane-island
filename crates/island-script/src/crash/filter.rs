@@ -35,14 +35,13 @@ pub(super) unsafe extern "system" fn exception(info: *const EXCEPTION_POINTERS) 
     with_target(|target, buffer| {
         let mut short_path = [0; 520];
         let mut line = [0; image::COMPONENT_CAPACITY + 1];
-        if let Some(line) = image::module_path(
+        if let Some(path) = image::module_path(
             record.ExceptionAddress.cast_const(),
             &mut short_path,
             buffer,
-        )
-        .and_then(|path| target.shadow.plugin_line(path, &mut line))
+        ) && let Some(line) = target.shadow.plugin_line(path, &mut line)
         {
-            target.write_crash(line);
+            target.write_crash(line, path);
         } else {
             target.record_thread();
         }

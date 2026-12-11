@@ -93,7 +93,7 @@ impl<T: Clone> Handle<T> {
     }
 }
 
-fn merge(lua: &Lua, base: &Table, patch: Option<&Table>) -> Result<Table> {
+pub(crate) fn merge(lua: &Lua, base: &Table, patch: Option<&Table>) -> Result<Table> {
     let merged = lua.create_table()?;
     for source in std::iter::once(base).chain(patch) {
         source.for_each(|k: Value, v: Value| merged.raw_set(k, v))?;
@@ -346,6 +346,8 @@ pub(crate) fn install(
             );
             let activity = Activity::new(lua, spec)?;
             let snapshot = activity.snapshot(&id)?;
+            let state = &registry.out.state;
+            state.diagnostics.reported(state, activity.priority);
             Ok(registry.insert(id, activity, snapshot))
         })?,
     )?;

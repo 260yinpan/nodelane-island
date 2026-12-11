@@ -64,8 +64,12 @@ impl Fixture {
     }
 
     pub fn plugin(&self, id: &str, body: &str) {
+        self.plugin_with_header(id, "", body);
+    }
+
+    pub fn plugin_with_header(&self, id: &str, sections: &str, body: &str) {
         fs::write(self.dir.join("plugins").join(format!("{id}.lua")),
-            format!("--[[\n==IslandPlugin==\n@id {id}\n@name {id}\n@version 1\n@api 1\n==/IslandPlugin==\n]]\n{body}")
+            format!("--[[\n==IslandPlugin==\n@id {id}\n@name {id}\n@version 1\n@api 1\n==/IslandPlugin==\n{sections}]]\n{body}")
         ).unwrap();
     }
 

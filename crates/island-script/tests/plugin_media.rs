@@ -1,6 +1,8 @@
 //! Run the distributed media plugin in its own VM and lay out its published Views.
 #[path = "shadow/official_libs.rs"]
 mod official_libs;
+#[path = "common/preview.rs"]
+mod preview;
 #[allow(
     dead_code,
     reason = "shared runtime support also builds native test modules"
@@ -827,6 +829,7 @@ fn expanded_host_timer_resumes_across_reload_and_goes_quiet_in_compact() {
 #[test]
 fn details_button_and_live_settings_control_the_timeline_and_accent() {
     let mut p = Playback::start();
+    preview::check(&p.host, "media", "playback", "海岸线");
     p.session("plain");
     p.present(Some(Presentation::Expanded));
     let large = expanded(&p.snapshot());
@@ -893,11 +896,14 @@ fn invalid_settings_warn_and_keep_the_expanded_timeline_running() {
             );
         }
     };
-    assert_defaults(&p, 64, 1);
+    let diagnostics = &p.host.plugins()[0].settings_diagnostics;
+    assert!(diagnostics.iter().any(|d| d.key == "accent"));
+    assert!(diagnostics.iter().any(|d| d.key == "show_progress"));
+    assert_defaults(&p, 64, 0);
     p.assert_timers(0);
     p.present(Some(Presentation::Expanded));
     p.second();
-    assert_defaults(&p, 65, 1);
+    assert_defaults(&p, 65, 0);
 
     p.settings("#FF9F0A", true);
     assert_eq!(p.snapshot().accent, Some(Color::SEMANTIC_WARNING));
@@ -906,9 +912,9 @@ fn invalid_settings_warn_and_keep_the_expanded_timeline_running() {
         p.advance(920);
         assert_eq!(p.host.try_recv(), None);
         p.settings(invalid, 0);
-        assert_defaults(&p, elapsed, 2 + i);
+        assert_defaults(&p, elapsed, 1 + i);
         p.advance(80);
-        assert_defaults(&p, elapsed + 1, 2 + i);
+        assert_defaults(&p, elapsed + 1, 1 + i);
     }
     p.assert_timers(1);
 }

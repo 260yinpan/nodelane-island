@@ -1,3 +1,5 @@
+mod preferences;
+
 use crate::{
     logging::Log,
     placement::Store,
@@ -97,7 +99,9 @@ fn run_stage(
             ..Default::default()
         },
         move |out| {
-            let (store, loaded) = Store::start(out.clone())?;
+            let placements = routes.clone();
+            let (store, loaded) =
+                Store::start(out.clone(), move |groups| placements.set_placements(groups))?;
             connect
                 .send((out, loaded))
                 .map_err(|_| island_win::Error::Check("plugin startup stopped"))?;
@@ -113,7 +117,7 @@ fn run_stage(
 
 struct Services<'a> {
     tray: Result<Option<(Listener<'a>, NotificationIcon)>>,
-    runtime: Result<Arc<Supervisor>>,
+    runtime: Result<(Arc<Supervisor>, Arc<crate::config_writer::ConfigWriter>)>,
 }
 
 impl<'a> Services<'a> {
@@ -127,10 +131,10 @@ impl<'a> Services<'a> {
             let exe = std::env::current_exe()?;
             prepare_development_libs(exe.parent().context("missing executable directory")?)?;
             loaded.recv()?;
+            let (plugins, writer) = preferences::connect(plugins)?;
             let out = out.clone();
-            Ok(Arc::new(Supervisor::installed(plugins, move |input| {
-                out.send(input).is_ok()
-            })?))
+            let supervisor = Supervisor::installed(plugins, move |input| out.send(input).is_ok())?;
+            Ok((Arc::new(supervisor), writer))
         })()
         .inspect_err(|error| {
             let message = format!("插件运行时启动失败：{error}");
@@ -139,7 +143,7 @@ impl<'a> Services<'a> {
                 &message,
             )));
         });
-        let supervisor = runtime.as_ref().ok().map(Arc::downgrade);
+        let supervisor = runtime.as_ref().ok().map(|(s, _)| Arc::downgrade(s));
         let tray = primary
             .map(|primary| -> Result<_> {
                 let icon = tray::start(out.clone(), open_preferences, move || {
@@ -175,10 +179,12 @@ impl<'a> Services<'a> {
             }
             Ok(())
         });
-        let runtime = self.runtime.and_then(|runtime| {
+        let runtime = self.runtime.and_then(|(runtime, writer)| {
             let supervisor =
                 Arc::into_inner(runtime).context("tray reload callback is still running")?;
-            Ok(supervisor.shutdown()?)
+            let stopped = supervisor.shutdown();
+            writer.flush()?;
+            Ok(stopped?)
         });
         tray?;
         runtime

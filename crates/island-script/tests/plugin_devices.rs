@@ -1,4 +1,6 @@
 //! The shipped devices Plugin, from Header discovery through the snapshots placed by the host.
+#[path = "common/preview.rs"]
+mod preview;
 #[allow(dead_code)]
 #[path = "runtime/support.rs"]
 mod support;
@@ -454,6 +456,8 @@ fn check_icon(compact: &Layout, expanded: &Layout, name: &str, color: Color, bac
 #[test]
 fn both_presentations_place_the_device_kind_name_status_and_settled_battery() {
     let devices = Devices::new(Startup::Ready);
+    preview::check(&devices.host, "devices", "connected", "已连接");
+    preview::check(&devices.host, "devices", "disconnected", "已断开连接");
     let rows = |online| {
         KINDS
             .map(|(id, _, _)| format!("row('{id}', {online})"))
@@ -690,14 +694,18 @@ fn invalid_accents_warn_once_per_setting_and_dark_accents_color_both_presentatio
     .unwrap();
     let mut devices = Devices::from_installation(files, Startup::Ready);
     assert_eq!(devices.settled(), []);
-    assert_eq!(devices.trace().matches("accent").count(), 1);
+    assert_eq!(
+        devices.host.plugins()[0].settings_diagnostics[0].key,
+        "accent"
+    );
+    assert_eq!(devices.trace().matches("accent").count(), 0);
     for (index, (setting, rgb, warnings)) in [
-        (None, Color::ACCENT_DEFAULT, 1),
-        (Some("#12345"), Color::ACCENT_DEFAULT, 2),
-        (Some("#123456zz"), Color::ACCENT_DEFAULT, 3),
-        (Some("#102870"), Color::rgb(0x102870), 3),
-        (Some("#0000ff40"), Color::rgb(0x0000FF), 3),
-        (Some("#000000"), Color::rgb(0x000000), 3),
+        (None, Color::ACCENT_DEFAULT, 0),
+        (Some("#12345"), Color::ACCENT_DEFAULT, 1),
+        (Some("#123456zz"), Color::ACCENT_DEFAULT, 2),
+        (Some("#102870"), Color::rgb(0x102870), 2),
+        (Some("#0000ff40"), Color::rgb(0x0000FF), 2),
+        (Some("#000000"), Color::rgb(0x000000), 2),
     ]
     .into_iter()
     .enumerate()

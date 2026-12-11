@@ -1,6 +1,10 @@
 use crate::{
     DiscoveryError, GenerationState, PluginSpec, discover,
     mailbox::{Outbox, Retirement, Sender, wait_ms},
+    prefs::{
+        ConfigWriter, PendingPreview, PrefsCapabilities, PrefsSession, PrefsSessionId, PreviewJob,
+        Selection,
+    },
     pump::Worker,
     watchdog::Watchdog,
 };
@@ -8,6 +12,7 @@ use island_core::{
     activity::{AlertEndReason, AlertId, HostCommand, Presentation},
     arbiter::Owner,
     layout::{NodeId, ViewPath},
+    prefs::{PrefsActionEvent, PreviewRequest},
     stage::{Input, StageEvent},
 };
 use std::{
@@ -52,6 +57,10 @@ pub enum PluginEvent {
     Presentation(Arc<str>, Option<Presentation>),
     /// Complete settings after applying the user's overrides to the Header defaults.
     Settings(toml::Table),
+    PrefsOpen(PrefsSessionId),
+    PrefsAction(PrefsSessionId, PrefsActionEvent),
+    PrefsClose(PrefsSessionId),
+    Preview(PreviewJob),
     Custom {
         name: String,
         payload: Option<Vec<u8>>,
@@ -85,6 +94,7 @@ struct Generation {
 /// the configured sources and owns Safe Mode for a production installation.
 pub struct PluginHost {
     lib_dir: PathBuf,
+    credential_prefix: Arc<str>,
     plugins: Vec<PluginSpec>,
     running: HashMap<String, Generation>,
     pub(crate) out: Arc<Outbox>,
@@ -97,12 +107,17 @@ pub struct PluginHost {
 impl PluginHost {
     /// An empty host. `lib_dir` contains the shipped Lua C modules under `island/`.
     pub fn new(lib_dir: &Path) -> Result<Self, HostError> {
+        Self::with_router(lib_dir, PluginRouter::default())
+    }
+
+    pub fn with_router(lib_dir: &Path, router: PluginRouter) -> Result<Self, HostError> {
         Ok(Self {
             lib_dir: std::path::absolute(lib_dir)?,
+            credential_prefix: "Island".into(),
             plugins: Vec::new(),
             running: HashMap::new(),
             out: Arc::new(Outbox::new()?),
-            router: PluginRouter::default(),
+            router,
             session: None,
             watchdog: Watchdog::start()?,
             idle_visible: None,
@@ -118,6 +133,7 @@ impl PluginHost {
         let discovery = discover(config_dir)?;
         let mut host = Self::new(lib_dir)?;
         host.idle_visible = discovery.idle_visible;
+        host.router.diagnostics.scanned(discovery.rejected);
         for spec in discovery.plugins {
             // SAFETY: open's caller trusts every discovered plugin.
             unsafe { host.load(spec, None)? };
@@ -168,10 +184,23 @@ impl PluginHost {
             })?;
             let native_dir = std::path::absolute(native_dir.unwrap_or(source_dir))?;
             let lib_dir = self.lib_dir.clone();
-            let state = GenerationState::register(&spec.id, &self.watchdog)?;
+            let diagnostics = &self.router.diagnostics;
+            let state = GenerationState::register(
+                &spec.id,
+                spec.schema.clone(),
+                &self.watchdog,
+                diagnostics.remember(&spec),
+                diagnostics.clone(),
+            )?;
+            diagnostics.launch_error(&spec.id, None);
             let out = self.out.sender(state.clone());
             self.watchdog.register(out.clone());
-            let worker = Worker::new(state.clone(), out.clone());
+            let worker = Worker::new(
+                state.clone(),
+                out.clone(),
+                self.router.config_writer.clone(),
+                self.credential_prefix.clone(),
+            );
             let spec = spec.clone();
             let id = spec.id.clone();
             let worker_native_dir = native_dir.clone();
@@ -191,12 +220,20 @@ impl PluginHost {
                     {
                         Ok(registration) => registration,
                         Err(error) => {
+                            let message = error.to_string();
+                            let state = worker.state();
+                            let _ = state.observations.fatal.set(message.as_str().into());
+                            state.history.record(
+                                Some(state.handle),
+                                crate::LogLevel::Error,
+                                &message,
+                            );
                             tracing::error!(plugin = %spec.id, %error, "registering plugin thread");
                             return;
                         }
                     };
                     drop(session);
-                    worker.run(&spec, &worker_native_dir, &lib_dir, initialized);
+                    worker.run(spec, &worker_native_dir, &lib_dir, initialized);
                 })
                 .inspect_err(|_| {
                     self.router.detach(&id, Retirement::Unload);
@@ -216,6 +253,7 @@ impl PluginHost {
     }
 
     pub(crate) fn remember(&mut self, spec: PluginSpec) {
+        self.router.diagnostics.remember(&spec);
         if let Some(old) = self.plugins.iter_mut().find(|p| p.id == spec.id) {
             *old = spec;
         } else {
@@ -224,6 +262,7 @@ impl PluginHost {
     }
 
     pub(crate) fn forget(&mut self, plugin: &str) {
+        self.router.diagnostics.forget(plugin);
         self.plugins.retain(|spec| spec.id != plugin);
     }
 
@@ -271,11 +310,13 @@ impl PluginHost {
         }
         let Some(g) = self.running.get(plugin).filter(|g| g.state.is_active()) else {
             spec.settings = settings;
+            self.router.diagnostics.remember(spec);
             return Ok(SettingsUpdate::Applied);
         };
         if g.state.settings_listeners.load(Ordering::Acquire) != 0 {
-            g.state.inbox.push(PluginEvent::Settings(settings.clone()));
+            g.state.deliver_settings(&settings);
             spec.settings = settings;
+            self.router.diagnostics.remember(spec);
             return Ok(SettingsUpdate::Applied);
         }
         let mut replacement = spec.clone();
@@ -310,6 +351,19 @@ impl PluginHost {
     pub fn plugins(&self) -> &[PluginSpec] {
         &self.plugins
     }
+    /// Select an isolated CredMan namespace before loading headless fixtures.
+    pub fn with_credential_prefix(mut self, prefix: &str) -> Result<Self, crate::CredentialError> {
+        crate::secrets::check_prefix(prefix)?;
+        self.credential_prefix = prefix.into();
+        Ok(self)
+    }
+    pub fn diagnostics(&self) -> crate::DiagnosticsSnapshot {
+        self.router.diagnostics()
+    }
+
+    pub fn router(&self) -> PluginRouter {
+        self.router.clone()
+    }
     pub fn idle_visible(&self) -> Option<bool> {
         self.idle_visible
     }
@@ -334,6 +388,9 @@ impl PluginHost {
 #[derive(Clone, Default)]
 pub struct PluginRouter {
     routes: Arc<RwLock<HashMap<String, Route>>>,
+    pub(crate) diagnostics: Arc<crate::diagnostics::Diagnostics>,
+    config_writer: Option<Arc<ConfigWriter>>,
+    selection: Selection,
 }
 
 #[derive(Default)]
@@ -343,6 +400,64 @@ struct Route {
 }
 
 impl PluginRouter {
+    pub(crate) fn presentations(
+        &self,
+        plugin: &str,
+    ) -> (
+        Option<Arc<GenerationState>>,
+        HashMap<Arc<str>, Presentation>,
+    ) {
+        self.routes
+            .read()
+            .expect("plugin routes")
+            .get(plugin)
+            .map(|r| (r.sender.as_ref().map(Sender::state), r.visible.clone()))
+            .unwrap_or_default()
+    }
+    /// Run the injected schema/writeback operation on the plugin thread. None resets
+    /// the override. Return the validated effective value, including on reset.
+    pub fn with_config_writer(
+        writer: impl Fn(&PluginSpec, &str, Option<toml::Value>) -> Result<toml::Value, String>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        let mut router = Self::default();
+        router.set_config_writer(writer);
+        router
+    }
+
+    /// Install on the router passed to the lifecycle coordinator. Existing Stage-side
+    /// clones continue to share routes and the active selection.
+    pub fn set_config_writer(
+        &mut self,
+        writer: impl Fn(&PluginSpec, &str, Option<toml::Value>) -> Result<toml::Value, String>
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        self.config_writer = Some(Arc::new(writer));
+    }
+
+    pub fn prefs_capabilities(&self, plugin: &str) -> Option<PrefsCapabilities> {
+        self.generation(plugin)
+            .filter(|g| g.is_active())
+            .map(|g| g.inbox.capabilities())
+    }
+
+    /// Switch the preference window to this plugin. None means the plugin is not running.
+    pub fn open_preferences(&self, plugin: &str) -> Result<Option<PrefsSession>, HostError> {
+        self.selection.open(self.generation(plugin))
+    }
+
+    pub fn request_preview(
+        &self,
+        plugin: &str,
+        request: PreviewRequest,
+    ) -> Result<PendingPreview, HostError> {
+        PendingPreview::request(self.generation(plugin), request)
+    }
+
     fn attach(&self, plugin: &str, sender: Sender) {
         let mut routes = self.routes.write().expect("plugin routes");
         let route = routes.entry(plugin.to_owned()).or_default();
@@ -416,7 +531,10 @@ impl PluginRouter {
                 tracing::warn!(plugin = %id.plugin, channel = %id.channel, "undeclared Channel");
                 false
             }
-            StageEvent::Placements(_) => false,
+            StageEvent::Placements(groups) => {
+                self.set_placements(&groups);
+                true
+            }
         }
     }
 }

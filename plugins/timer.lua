@@ -6,21 +6,52 @@
 @version     0.1.0
 @author      Island
 @api         1
+@icon        Timer
 ==/IslandPlugin==
 
 ==Settings==
-minutes      = 25
-presets      = [5, 15, 25, 45]
-step_seconds = 60
-accent       = "#FF9F0A"
+[minutes]
+type = "number"
+label = "默认倒计时"
+default = 25
+min = 0
+max = 1000000
+unit = "分钟"
+
+[presets]
+type = "tags"
+label = "计时预设"
+default = [5, 15, 25, 45]
+item_type = "float"
+unit = "分钟"
+unique = true
+min = 0
+max = 1000000
+
+[step_seconds]
+type = "number"
+label = "每次加时"
+default = 60
+min = 1
+step = 1
+unit = "秒"
+
+[accent]
+type = "color"
+label = "计时器强调色"
+default = "#FF9F0A"
 ==/Settings==
 
 ==Channels==
 [timer]
+label = "倒计时"
+description = "显示当前倒计时、预设与快捷操作。"
 kind     = "activity"
 resident = "always"
 
 [done]
+label = "计时结束"
+description = "倒计时归零时提醒。"
 kind  = "alert"
 level = "banner"
 ==/Channels==
@@ -225,32 +256,34 @@ local function on_restart_round()
   start_countdown(seconds, seconds)
 end
 
+local function done_view(minutes)
+  return {
+    compact = {
+      leading = ui.symbol("Bell", { size = 16, color = cfg.accent }),
+      trailing = ui.text("计时结束", { style = "label", color = "#FFFFFFFF" }),
+    },
+    expanded = {
+      size = "s",
+      leading = badge("Bell", cfg.accent, 52, 14, 24),
+      center = ui.vstack { spacing = 2, align = "start",
+        ui.text("计时结束", { style = "title", color = "#FFFFFFFF" }),
+        ui.text(minutes .. " 分钟预设", { style = "subtitle", color = "#EBEBF5B8" }),
+      },
+      trailing = ui.hstack { spacing = 8, align = "center",
+        ui.button(ui.symbol("Refresh", { size = 16, color = "#FFFFFFFF" }),
+          on_restart_round, { key = "again", frame = { w = 36, h = 36 } }),
+        ui.button(ui.symbol("Check", { size = 16, color = "#30D158FF" }),
+          on_ack_done, { key = "ack", accent = "#30D158FF", frame = { w = 36, h = 36 } }),
+      },
+    },
+  }
+end
+
 show_done = function(minutes)
   done_alert = island.alert {
     id = "done", channel = "done", duration = 4, accent = "#30D158",
     on_end = function() done_alert = nil end,
-    view = function()
-      return {
-        compact = {
-          leading = ui.symbol("Bell", { size = 16, color = cfg.accent }),
-          trailing = ui.text("计时结束", { style = "label", color = "#FFFFFFFF" }),
-        },
-        expanded = {
-          size = "s",
-          leading = badge("Bell", cfg.accent, 52, 14, 24),
-          center = ui.vstack { spacing = 2, align = "start",
-            ui.text("计时结束", { style = "title", color = "#FFFFFFFF" }),
-            ui.text(minutes .. " 分钟预设", { style = "subtitle", color = "#EBEBF5B8" }),
-          },
-          trailing = ui.hstack { spacing = 8, align = "center",
-            ui.button(ui.symbol("Refresh", { size = 16, color = "#FFFFFFFF" }),
-              on_restart_round, { key = "again", frame = { w = 36, h = 36 } }),
-            ui.button(ui.symbol("Check", { size = 16, color = "#30D158FF" }),
-              on_ack_done, { key = "ack", accent = "#30D158FF", frame = { w = 36, h = 36 } }),
-          },
-        },
-      }
-    end,
+    view = function() return done_view(minutes) end,
   }
 end
 
@@ -313,6 +346,16 @@ local function timer_view(s)
     },
   }
 end
+
+island.preview(function(request)
+  if request.kind == "activity" and request.channel == "timer" then
+    local s = preset_state(cfg.minutes)
+    s.running, s.left = true, math.floor(s.total / 2)
+    return { view = timer_view(s), accent = cfg.accent:sub(1, 7) }
+  elseif request.kind == "alert" and request.channel == "done" then
+    return { view = done_view(cfg.minutes), accent = "#30D158" }
+  end
+end)
 
 local function publish(s)
   act = island.activity {

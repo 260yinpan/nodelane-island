@@ -90,6 +90,7 @@ impl Changes {
 #[derive(Default)]
 struct Pending {
     stop: bool,
+    retry: Option<String>,
     reload_all: bool,
     changes: Changes,
     first_edit: Option<Instant>,
@@ -104,11 +105,16 @@ pub(crate) struct Notifications {
 
 pub(crate) enum Wake {
     Stop,
+    Retry(String),
     Healthy,
     Rescan { changes: Changes, reload_all: bool },
 }
 
 impl Notifications {
+    pub fn retry(&self, plugin: &str) {
+        self.pending.lock().expect("file notifications").retry = Some(plugin.to_owned());
+        self.wake.notify_one();
+    }
     pub fn reload_all(&self) {
         self.pending.lock().expect("file notifications").reload_all = true;
         self.wake.notify_one();
@@ -151,6 +157,9 @@ impl Notifications {
             let now = Instant::now();
             if p.stop {
                 return Wake::Stop;
+            }
+            if let Some(id) = p.retry.take() {
+                return Wake::Retry(id);
             }
             if healthy.is_some_and(|at| at <= now) {
                 return Wake::Healthy;

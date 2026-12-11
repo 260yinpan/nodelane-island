@@ -1,6 +1,8 @@
 //! Exercise the shipped battery plugin on its own LuaJIT thread.
 #[path = "shadow/official_libs.rs"]
 mod official_libs;
+#[path = "common/preview.rs"]
+mod preview;
 #[allow(dead_code)]
 #[path = "runtime/support.rs"]
 mod support;
@@ -395,6 +397,10 @@ fn check_critical_layout(a: &AlertSnapshot) -> Layout {
 #[test]
 fn absent_or_unknown_battery_is_silent_and_withdraws_existing_publications() {
     let (b, startup) = Battery::start("absent 20", &[]);
+    preview::check(&b.host, "battery", "level", "电池供电");
+    preview::check(&b.host, "battery", "charging", "已连接电源");
+    preview::check(&b.host, "battery", "low", "电量偏低");
+    preview::check(&b.host, "battery", "critical", "电量告急");
     assert!(startup.is_empty());
     assert!(b.sample("dc ?", &[]).is_empty());
     check_level(&b.sample("dc 80", &[]), 80);

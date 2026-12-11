@@ -7,10 +7,12 @@ mod tests;
 use island_core::activity::HOST_ALERT_CHANNEL;
 use std::{
     cell::Cell,
+    ffi::OsString,
     fs::{self, File},
     io::{self, Read, Seek, Write},
     marker::PhantomData,
     os::windows::{
+        ffi::OsStringExt,
         fs::OpenOptionsExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
@@ -39,7 +41,7 @@ const INITIALIZING: &str = "initializing.plugin";
 // thread's table index even if Windows gives it the same thread ID.
 thread_local! { static THREAD_SLOT: Cell<Option<usize>> = const { Cell::new(None) }; }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id != HOST_ALERT_CHANNEL
         && id
@@ -81,6 +83,45 @@ fn read_record(mut file: &File) -> io::Result<Option<String>> {
         .map(str::to_owned))
 }
 
+struct Suspect {
+    id: String,
+    reason: &'static str,
+    module_path: Option<PathBuf>,
+}
+
+fn read_crash(mut file: &File) -> io::Result<Option<Suspect>> {
+    file.rewind()?;
+    let mut record = Vec::new();
+    file.read_to_end(&mut record)?;
+    let Some(end) = record.iter().position(|&b| b == b'\n') else {
+        return Ok(None);
+    };
+    let Some(id) = str::from_utf8(&record[..end])
+        .ok()
+        .filter(|id| valid_id(id))
+    else {
+        return Ok(None);
+    };
+    // Older records end at the LF. A partial optional path never obscures a complete ID.
+    let tail = &record[end + 1..];
+    let module_path = tail.split_first_chunk::<4>().and_then(|(length, bytes)| {
+        let units = u32::from_le_bytes(*length) as usize;
+        if units == 0 || units > 32768 || bytes.len() != units * 2 {
+            return None;
+        }
+        let wide: Vec<_> = bytes
+            .chunks_exact(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        Some(PathBuf::from(OsString::from_wide(&wide)))
+    });
+    Ok(Some(Suspect {
+        id: id.to_owned(),
+        reason: "上次原生崩溃归因到此插件",
+        module_path,
+    }))
+}
+
 struct Binding {
     tid: u32,
     line: String,
@@ -114,7 +155,7 @@ impl Target {
 
     // An abandoned thread can still fault during a same-process restart. An
     // unpublished write stays in the file for the next session to consume.
-    fn consume(&self, fresh: bool) -> io::Result<Option<String>> {
+    fn consume(&self, fresh: bool) -> io::Result<Option<Suspect>> {
         let init = self
             .initializing
             .lock()
@@ -122,7 +163,7 @@ impl Target {
         let pending = read_record(&init)?;
         let completed = fresh || self.recorded.load(Ordering::Acquire);
         let crash = if completed {
-            read_record(&self.crash)?
+            read_crash(&self.crash)?
         } else {
             None
         };
@@ -134,7 +175,13 @@ impl Target {
             self.crash.set_len(0)?;
             self.recorded.store(false, Ordering::Release);
         }
-        Ok(crash.or(pending))
+        Ok(crash.or_else(|| {
+            pending.map(|id| Suspect {
+                id,
+                reason: "上次初始化健康窗中断",
+                module_path: None,
+            })
+        }))
     }
 
     fn record_thread(&self) {
@@ -151,11 +198,11 @@ impl Target {
         };
         // SAFETY: Reads the calling OS thread's ID without acquiring a handle.
         if binding.tid == unsafe { GetCurrentThreadId() } {
-            self.write_crash(binding.line.as_bytes());
+            self.write_crash(binding.line.as_bytes(), &[]);
         }
     }
 
-    fn write_crash(&self, line: &[u8]) {
+    fn write_crash(&self, line: &[u8], path: &[u16]) {
         if self.recorded.load(Ordering::Acquire) {
             return;
         }
@@ -165,7 +212,19 @@ impl Target {
         // writer. Both forms of line fit a DWORD and have a final LF, so partial
         // writes cannot be read as another plugin. Both buffers outlive the call.
         unsafe {
-            let _ = WriteFile(handle, Some(line), Some(&mut written), None);
+            if WriteFile(handle, Some(line), Some(&mut written), None).is_ok()
+                && written as usize == line.len()
+                && !path.is_empty()
+            {
+                // The loader path is bounded to 32768 UTF-16 units on Windows (little-endian).
+                let length = (path.len() as u32).to_le_bytes();
+                let bytes = std::slice::from_raw_parts(path.as_ptr().cast(), size_of_val(path));
+                if WriteFile(handle, Some(&length), Some(&mut written), None).is_ok()
+                    && written == 4
+                {
+                    let _ = WriteFile(handle, Some(bytes), Some(&mut written), None);
+                }
+            }
             let _ = FlushFileBuffers(handle);
         }
         self.recorded.store(true, Ordering::Release);
@@ -197,7 +256,8 @@ fn retire(process: &mut Option<Installed>) {
 /// state and shadow roots registered until it exits or the process terminates.
 pub struct CrashState {
     target: Arc<Target>,
-    suspect: Option<String>,
+    suspect: Option<Suspect>,
+    cleared: AtomicBool,
 }
 
 impl CrashState {
@@ -223,6 +283,7 @@ impl CrashState {
             return Ok(Self {
                 target: host.target.clone(),
                 suspect,
+                cleared: AtomicBool::new(false),
             });
         }
         fs::create_dir_all(state_dir)?;
@@ -236,11 +297,33 @@ impl CrashState {
             supervised: true,
             previous,
         });
-        Ok(Self { target, suspect })
+        Ok(Self {
+            target,
+            suspect,
+            cleared: AtomicBool::new(false),
+        })
     }
 
     pub fn suspect(&self) -> Option<&str> {
-        self.suspect.as_deref()
+        self.suspect
+            .as_ref()
+            .filter(|_| !self.cleared.load(Ordering::Acquire))
+            .map(|s| s.id.as_str())
+    }
+
+    pub fn quarantine(&self) -> Option<(String, island_core::prefs::PluginHealth)> {
+        let s = self.suspect.as_ref().filter(|_| self.suspect().is_some())?;
+        Some((
+            s.id.clone(),
+            island_core::prefs::PluginHealth::SafeMode {
+                reason: s.reason.into(),
+                module_path: s.module_path.clone(),
+            },
+        ))
+    }
+
+    pub fn release(&self, id: &str) -> bool {
+        self.suspect() == Some(id) && !self.cleared.swap(true, Ordering::AcqRel)
     }
 
     pub fn mark_initializing(&self, id: &str) -> io::Result<()> {

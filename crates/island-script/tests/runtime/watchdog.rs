@@ -125,6 +125,19 @@ fn banner(host: &PluginHost, plugin: &str) -> ActivityId {
         host.generation(plugin).unwrap().handle
     )));
     assert_eq!(&*a.channel, HOST_ALERT_CHANNEL);
+    let info = host
+        .diagnostics()
+        .plugins
+        .into_iter()
+        .find(|p| p.spec.id == plugin)
+        .unwrap();
+    assert!(matches!(
+        info.health,
+        island_core::prefs::PluginHealth::Warning {
+            watchdog_hits: 1..,
+            ..
+        }
+    ));
     assert!(
         matches!(&a.views.expanded.center.unwrap().kind, ViewKind::Text(t) if t.content.contains(plugin))
     );

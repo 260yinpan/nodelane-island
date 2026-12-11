@@ -2,13 +2,16 @@
 //! the UI thread. The UI routes Stage events, waits for output, and consumes snapshots.
 
 mod crash;
+mod diagnostics;
 mod discovery;
 mod fs_retry;
 mod host;
 mod mailbox;
 mod native;
+mod prefs;
 mod publication;
 mod pump;
+mod secrets;
 mod shadow;
 mod subscriptions;
 mod supervisor;
@@ -16,10 +19,21 @@ mod ui;
 mod watch;
 mod watchdog;
 
-pub use discovery::{Discovery, DiscoveryError, PluginSpec, discover};
+pub use diagnostics::{
+    ActivityStatus, ConfigDiagnostic, DiagnosticsSnapshot, LogLevel, PluginDiagnostics,
+    PluginLogEntry,
+};
+pub use discovery::{
+    Discovery, DiscoveryError, OverrideDiagnostic, PluginSpec, RejectedEntry, discover,
+    setting_from_toml, setting_to_toml,
+};
 pub use host::{HostError, PluginEvent, PluginHost, PluginRouter, SettingsUpdate, UnloadResult};
 pub use mailbox::host_banner;
 pub use native::{GenerationState, ISLAND_API, IslandApi};
+pub use prefs::{
+    PendingPreview, PrefsCapabilities, PrefsSession, PrefsSessionId, PrefsUpdate, PreviewJob,
+};
+pub use secrets::{CredentialError, Credentials};
 pub use supervisor::{RuntimePaths, Supervisor};
 
 use mlua::{Lua, LuaOptions, StdLib};

@@ -438,41 +438,54 @@ pub struct Canvas {
 
 /// Resolves a semantic symbol name (or single-codepoint string) to its `Segoe Fluent Icons` glyph.
 pub fn symbol_glyph(name: &str) -> char {
-    let mut chars = name.chars();
-    if let (Some(only), None) = (chars.next(), chars.next())
-        && !only.is_ascii_alphanumeric()
-    {
-        return only;
+    SymbolId::parse(name).map_or('\u{E946}', SymbolId::glyph)
+}
+
+/// A resolved Segoe Fluent Icons glyph, shared by Views and offline plugin identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SymbolId(char);
+
+impl SymbolId {
+    pub fn glyph(self) -> char {
+        self.0
     }
-    match name {
-        "Timer" => '\u{E916}',
-        "Clock" => '\u{E823}',
-        "Play" => '\u{E768}',
-        "Pause" => '\u{E769}',
-        "Stop" => '\u{E71A}',
-        "Previous" => '\u{E892}',
-        "Next" => '\u{E893}',
-        "Music" => '\u{EC4F}',
-        "Volume" => '\u{E767}',
-        "Mute" => '\u{E74F}',
-        "Battery" => '\u{E83F}',
-        "BatteryCharging" | "Bolt" => '\u{E945}',
-        "BatteryLow" => '\u{E851}',
-        "Bluetooth" => '\u{E702}',
-        "Headphones" => '\u{E7F6}',
-        "Mic" => '\u{E720}',
-        "Video" => '\u{E714}',
-        "Download" => '\u{E896}',
-        "Check" => '\u{E73E}',
-        "Warning" => '\u{E7BA}',
-        "Dismiss" => '\u{E711}',
-        "Phone" => '\u{E717}',
-        "PhoneHangUp" => '\u{E778}',
-        "Calendar" => '\u{E787}',
-        "Bell" => '\u{EA8F}',
-        "Wifi" => '\u{E701}',
-        "Refresh" => '\u{E72C}',
-        _ => '\u{E946}', // Info
+
+    pub fn parse(name: &str) -> Option<Self> {
+        let mut chars = name.chars();
+        if let (Some(only), None) = (chars.next(), chars.next()) {
+            return Some(Self(only));
+        }
+        Some(Self(match name {
+            "Timer" => '\u{E916}',
+            "Clock" => '\u{E823}',
+            "Play" => '\u{E768}',
+            "Pause" => '\u{E769}',
+            "Stop" => '\u{E71A}',
+            "Previous" => '\u{E892}',
+            "Next" => '\u{E893}',
+            "Music" => '\u{EC4F}',
+            "Volume" => '\u{E767}',
+            "Mute" => '\u{E74F}',
+            "Battery" => '\u{E83F}',
+            "BatteryCharging" | "Bolt" => '\u{E945}',
+            "BatteryLow" => '\u{E851}',
+            "Bluetooth" => '\u{E702}',
+            "Headphones" => '\u{E7F6}',
+            "Mic" => '\u{E720}',
+            "Video" => '\u{E714}',
+            "Download" => '\u{E896}',
+            "Check" => '\u{E73E}',
+            "Warning" => '\u{E7BA}',
+            "Dismiss" => '\u{E711}',
+            "Phone" => '\u{E717}',
+            "PhoneHangUp" => '\u{E778}',
+            "Calendar" => '\u{E787}',
+            "Bell" => '\u{EA8F}',
+            "Wifi" => '\u{E701}',
+            "Refresh" => '\u{E72C}',
+            "Info" => '\u{E946}',
+            _ => return None,
+        }))
     }
 }
 
