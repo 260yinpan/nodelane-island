@@ -116,6 +116,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "island-power"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "island-process"
 version = "0.1.0"
 dependencies = [
