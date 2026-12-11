@@ -7,8 +7,11 @@ mod fs_retry;
 use files::Files;
 use island_core::{
     activity::{ActivityId, ActivitySnapshot, ChannelPolicy, ExpandedSize, HostCommand},
-    layout::{self, CompactKind, Identity, Layout, Monospace, NodeId, Paint, Primitive, Slot},
-    view::{CanvasOp, Color, Rect, Size},
+    layout::{
+        self, CompactKind, Identity, Layout, Monospace, NodeId, Paint, Primitive, Slot,
+        TextMeasurer,
+    },
+    view::{CanvasOp, Color, Rect, Size, TextStyle},
 };
 use island_script::{PluginEvent, PluginHost, PluginSpec, SettingsUpdate, UnloadResult, discover};
 use std::{
@@ -29,7 +32,13 @@ use windows::{
 mod registry {
     use std::{ptr, time::Instant};
     use windows::{
-        Win32::{Foundation::WIN32_ERROR, Security::SECURITY_ATTRIBUTES},
+        Win32::{
+            Foundation::{
+                ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_KEY_DELETED,
+                ERROR_KEY_HAS_CHILDREN, WIN32_ERROR,
+            },
+            Security::SECURITY_ATTRIBUTES,
+        },
         core::{GUID, HSTRING, PCWSTR, link, w},
     };
 
@@ -37,9 +46,11 @@ mod registry {
     const HKCU: Hkey = -2147483647;
     const HKLM: Hkey = -2147483646;
     const KEY_ALL_ACCESS: u32 = 0xf003f;
+    const REG_OPTION_VOLATILE: u32 = 1;
     const REG_CREATED_NEW_KEY: u32 = 1;
-    const REG_QWORD: u32 = 11;
-    const REG_BINARY: u32 = 3;
+    pub const REG_BINARY: u32 = 3;
+    pub const REG_DWORD: u32 = 4;
+    pub const REG_QWORD: u32 = 11;
 
     link!("advapi32.dll" "system" fn RegCreateKeyExW(parent: Hkey, path: PCWSTR, reserved: u32,
         class: PCWSTR, options: u32, access: u32, security: *const SECURITY_ATTRIBUTES,
@@ -48,6 +59,7 @@ mod registry {
     link!("advapi32.dll" "system" fn RegSetValueExW(key: Hkey, name: PCWSTR, reserved: u32,
         kind: u32, data: *const u8, size: u32) -> WIN32_ERROR);
     link!("advapi32.dll" "system" fn RegDeleteTreeW(parent: Hkey, path: PCWSTR) -> WIN32_ERROR);
+    link!("advapi32.dll" "system" fn RegDeleteKeyW(parent: Hkey, path: PCWSTR) -> WIN32_ERROR);
     link!("advapi32.dll" "system" fn RegCloseKey(key: Hkey) -> WIN32_ERROR);
 
     fn cleanup(operation: &str, status: WIN32_ERROR) {
@@ -72,7 +84,7 @@ mod registry {
                     path,
                     0,
                     PCWSTR::null(),
-                    0,
+                    REG_OPTION_VOLATILE,
                     KEY_ALL_ACCESS,
                     ptr::null(),
                     &mut handle,
@@ -92,26 +104,22 @@ mod registry {
             unsafe { RegDeleteTreeW(self.0, PCWSTR(path.as_ptr())) }
         }
 
-        fn set(&self, name: PCWSTR, kind: u32, value: u64) -> Instant {
-            let data = value.to_le_bytes();
+        pub fn set(&self, name: PCWSTR, kind: u32, data: &[u8]) -> Instant {
+            let size = u32::try_from(data.len()).unwrap();
             let start = Instant::now();
-            // SAFETY: self owns the open key, name is a wide literal and data has eight bytes.
-            unsafe { RegSetValueExW(self.0, name, 0, kind, data.as_ptr(), 8) }
+            // SAFETY: self owns the key, name is a wide literal and data has size readable bytes.
+            unsafe { RegSetValueExW(self.0, name, 0, kind, data.as_ptr(), size) }
                 .ok()
                 .expect("RegSetValueExW");
             start
         }
 
         pub fn start(&self, value: u64) -> Instant {
-            self.set(w!("LastUsedTimeStart"), REG_QWORD, value)
+            self.set(w!("LastUsedTimeStart"), REG_QWORD, &value.to_le_bytes())
         }
 
         pub fn stop(&self, value: u64) -> Instant {
-            self.set(w!("LastUsedTimeStop"), REG_QWORD, value)
-        }
-
-        pub fn binary(&self, name: PCWSTR, value: u64) {
-            self.set(name, REG_BINARY, value);
+            self.set(w!("LastUsedTimeStop"), REG_QWORD, &value.to_le_bytes())
         }
     }
 
@@ -123,22 +131,26 @@ mod registry {
     }
 
     pub struct PrivateTree {
-        parent: Key,
-        name: HSTRING,
+        software: Key,
+        path: HSTRING,
         pub root: Key,
     }
 
     impl PrivateTree {
         pub fn redirect() -> Self {
-            let parent = Key::create(HKCU, w!("Software\\IslandTest")).0;
-            let name = HSTRING::from(format!("privacy-{:?}", GUID::new().unwrap()));
-            let (root, disposition) = Key::create(parent.0, PCWSTR(name.as_ptr()));
+            let software = Key::create(HKCU, w!("Software")).0;
+            let path = HSTRING::from(format!(r"IslandTest\privacy-{:?}", GUID::new().unwrap()));
+            let (root, disposition) = Key::create(software.0, PCWSTR(path.as_ptr()));
             assert_eq!(
                 disposition, REG_CREATED_NEW_KEY,
                 "private key already exists"
             );
             // Install the cleanup guard before the first process-wide override.
-            let tree = Self { parent, name, root };
+            let tree = Self {
+                software,
+                path,
+                root,
+            };
             for (predefined, name) in [(HKCU, "HKCU"), (HKLM, "HKLM")] {
                 let replacement = tree.root.child(name);
                 // SAFETY: Both mappings are private to this executable. Windows retains a
@@ -157,10 +169,22 @@ mod registry {
             // unique child name restrict deletion to this fixture, even on partial setup.
             let (machine, user) =
                 unsafe { (RegOverridePredefKey(HKLM, 0), RegOverridePredefKey(HKCU, 0)) };
-            let delete = self.parent.delete_tree(&self.name);
+            let delete = self.software.delete_tree(&self.path);
             cleanup("restoring HKLM", machine);
             cleanup("restoring HKCU", user);
             cleanup("deleting private registry tree", delete);
+            // SAFETY: software is the real HKCU\Software. Nonrecursive deletion preserves
+            // concurrent fixtures; another process may also have removed the empty key.
+            let status = unsafe { RegDeleteKeyW(self.software.0, w!("IslandTest")) };
+            if !matches!(
+                status,
+                ERROR_ACCESS_DENIED
+                    | ERROR_KEY_HAS_CHILDREN
+                    | ERROR_FILE_NOT_FOUND
+                    | ERROR_KEY_DELETED
+            ) {
+                cleanup("deleting empty IslandTest key", status);
+            }
         }
     }
 }
@@ -194,20 +218,44 @@ fn start_plugin(files: &Files, ready: HANDLE) -> (Running, PluginSpec) {
             int __stdcall GetHandleInformation(void *handle, uint32_t *flags);
         ]]
         local flags = ffi.new("uint32_t[1]")
+        local function is_open(handle) return ffi.C.GetHandleInformation(handle, flags) ~= 0 end
+        local function signal() assert(ffi.C.SetEvent(ffi.cast("void *", {})) ~= 0) end
+
+        -- Remember the actual HKEY when Windows rejects a rearm, so its lifetime can be
+        -- checked alongside its event as soon as the callback returns.
+        local load, failed_key = ffi.load, nil
+        ffi.load = function(name, ...)
+            local dll = load(name, ...)
+            if name ~= "advapi32" then return dll end
+            return setmetatable({{ RegNotifyChangeKeyValue = function(key, ...)
+                local status = dll.RegNotifyChangeKeyValue(key, ...)
+                if status ~= 0 then
+                    assert(is_open(key), "expected a live handle to the deleted key")
+                    failed_key = key
+                end
+                return status
+            end }}, {{ __index = dll }})
+        end
         local events, pending = {{}}, {{}}
         local wait, idle_wakes, idle = island.wait, 0, true
         island.wait = function(handle, callback)
-            local ticket = wait(handle, function(...)
+            local ticket
+            ticket = wait(handle, function(...)
+                assert(pending[ticket], "cancelled registry wait woke again")
                 if idle then idle_wakes = idle_wakes + 1 end
-                return callback(...)
+                callback(...)
+                if not pending[ticket] then
+                    assert(failed_key and not is_open(failed_key), "retired registry key is still open")
+                    assert(not is_open(handle), "retired event is still open")
+                    idle = true
+                    signal()
+                end
             end)
             events[#events + 1] = handle
             pending[ticket] = true
             local cancel = ticket.cancel
             ticket.cancel = function(self)
-                for _, event in ipairs(events) do
-                    assert(ffi.C.GetHandleInformation(event, flags) ~= 0, "event closed before cancellation")
-                end
+                assert(is_open(handle), "event closed before cancellation")
                 cancel(self)
                 pending[self] = nil
             end
@@ -222,18 +270,18 @@ fn start_plugin(files: &Files, ready: HANDLE) -> (Running, PluginSpec) {
 {PLUGIN}
         end
         plugin()
+        ffi.load = load
 
-        local function signal() assert(ffi.C.SetEvent(ffi.cast("void *", {})) ~= 0) end
         assert(#events == 4, "expected one wait per private capability root")
         island.on("fixture.begin-writes", function()
-            assert(idle_wakes == 0, "privacy woke before any registry change")
+            assert(idle_wakes == 0, "privacy woke without a registry change")
             idle = false
             signal()
         end)
         island.on("unload", function()
             assert(next(pending) == nil, "privacy left a wait registered")
             for _, event in ipairs(events) do
-                assert(ffi.C.GetHandleInformation(event, flags) == 0, "privacy left an event open")
+                assert(not is_open(event), "privacy left an event open")
             end
             signal()
         end)
@@ -280,9 +328,27 @@ fn barrier(ready: HANDLE, host: &PluginHost) {
     assert_eq!(
         result,
         WAIT_OBJECT_0,
-        "plugin initialization/idle barrier: {:?}",
+        "plugin readiness barrier: {:?}",
         host.try_recv()
     );
+}
+
+fn check_idle(ready: HANDLE, host: &PluginHost) {
+    barrier(ready, host);
+    assert_eq!(
+        host.recv_timeout(Duration::from_millis(100)),
+        None,
+        "idle plugin emitted output"
+    );
+    assert!(host.send(
+        "privacy",
+        PluginEvent::Custom {
+            name: "fixture.begin-writes".into(),
+            payload: None
+        }
+    ));
+    barrier(ready, host);
+    assert_eq!(host.try_recv(), None);
 }
 
 fn receive(host: &PluginHost, start: Instant, step: &str) -> HostCommand {
@@ -358,47 +424,56 @@ fn check_minimal(layout: &Layout, name: &str, color: Color, both: bool) {
 }
 
 fn check_pills(layout: &Layout, camera: &str, microphone: &str) {
-    let backgrounds: Vec<_> = layout
+    let bottom: Vec<_> = layout
         .primitives
         .iter()
-        .filter_map(|p| {
-            let Paint::Canvas(c) = &p.paint else {
-                return None;
-            };
-            if p.path.slot != Slot::Bottom || (c.width, c.height) != (165., 38.) {
-                return None;
-            }
-            assert_eq!(
-                c.ops.as_ref(),
-                &[CanvasOp::Rect {
-                    rect: Rect::new(0., 0., 165., 38.),
-                    corner: 19.,
-                    color: Color::SURFACE_SUBTLE
-                }]
-            );
-            assert_eq!((p.rect.width, p.rect.height), (165., 38.));
-            Some(p.rect)
-        })
+        .filter(|p| p.path.slot == Slot::Bottom)
         .collect();
-    let [left, right] = backgrounds.as_slice() else {
-        panic!("expected two pill backgrounds: {backgrounds:?}")
+    let ([left, right], []) = bottom.as_chunks::<4>() else {
+        panic!("expected a background, dot, caption and app in each pill: {bottom:?}")
     };
-    assert_eq!((right.x - left.right(), right.y), (10., left.y));
+    let (left_rect, right_rect) = (left[0].rect, right[0].rect);
     assert_eq!(
-        texts(layout, Slot::Bottom),
-        ["摄像头", camera, "麦克风", microphone]
+        (right_rect.x - left_rect.right(), right_rect.y),
+        (10., left_rect.y)
     );
-    for (key, value, pill) in [("cam_app", camera, left), ("mic_app", microphone, right)] {
-        let text = layout
-            .primitives
-            .iter()
-            .find(|p| p.id == NodeId::Stable(Identity::Key(key.into())))
-            .unwrap();
-        assert!(matches!(&text.paint, Paint::Text(run) if run.text.content.as_ref() == value));
-        assert!(
-            text.rect.width > 0. && pill.contains(text.rect.center().0, text.rect.center().1),
-            "{key} must be visible inside its own pill: {text:?}"
+    for ([background, dot, label, text], sensor, key, value) in [
+        (left, "摄像头", "cam_app", camera),
+        (right, "麦克风", "mic_app", microphone),
+    ] {
+        let pill = background.rect;
+        let Paint::Canvas(canvas) = &background.paint else {
+            panic!("missing {sensor} pill background")
+        };
+        assert_eq!((pill.width, pill.height), (165., 38.));
+        assert_eq!((canvas.width, canvas.height), (165., 38.));
+        assert_eq!(
+            canvas.ops.as_ref(),
+            &[CanvasOp::Rect {
+                rect: Rect::new(0., 0., 165., 38.),
+                corner: 19.,
+                color: Color::SURFACE_SUBTLE
+            }]
         );
+        assert!(matches!(&dot.paint, Paint::Canvas(_)));
+        assert_eq!((dot.rect.width, dot.rect.height), (6., 6.), "{sensor} dot");
+        assert_eq!(dot.rect.x, pill.x + 14.);
+        assert!(matches!(&label.paint, Paint::Text(run) if run.text.content.as_ref() == sensor));
+        assert_eq!(label.rect.x, dot.rect.right() + 6.);
+        assert_eq!(
+            label.rect.width,
+            Monospace
+                .measure(sensor, TextStyle::Caption, f32::MAX, 1)
+                .width
+        );
+        assert_eq!(text.id, NodeId::Stable(Identity::Key(key.into())));
+        assert!(matches!(&text.paint, Paint::Text(run) if run.text.content.as_ref() == value));
+        assert_eq!(
+            text.rect.width,
+            Monospace.measure(value, TextStyle::Label, 76., 1).width
+        );
+        assert_eq!(text.rect.right(), pill.right() - 14., "{key} right edge");
+        assert_eq!(text.rect.center().1, pill.center().1);
     }
 }
 
@@ -519,6 +594,7 @@ fn settings(host: &mut PluginHost, show: bool) -> HostCommand {
 #[test]
 fn privacy_tracks_private_consent_changes_and_redacts_live_views() {
     use Capture::{Both, Camera, Microphone};
+    use registry::{REG_BINARY, REG_DWORD, REG_QWORD};
     let files = Files::new();
     let tree = registry::PrivateTree::redirect();
     let root = |hive: &str, sensor: &str| tree.root.child(&format!(r"{hive}\{STORE}\{sensor}"));
@@ -536,17 +612,25 @@ fn privacy_tracks_private_consent_changes_and_redacts_live_views() {
     let cam = machine_cam.child("Island.ZuluCam_fixture");
     let shared = machine_mic.child("Island.ZuluCam_fixture");
     let duplicate = user_mic.child("Other.ZuluCam_fixture");
-    let third = user_cam.child("Island.Beta_fixture");
-    for app in [&mic, &cam, &shared, &duplicate, &third] {
+    let third = user_cam.child("Island.OBS_fixture");
+    let editor = machine_mic.child("Island.Microsoft Visual Studio Code_fixture");
+    for app in [&mic, &cam, &shared, &duplicate, &third, &editor] {
         app.stop(0);
     }
 
     user_cam.child("Island.MissingStop_fixture").start(10);
-    let invalid = machine_cam.child("Island.BinaryStop_fixture");
-    invalid.start(10);
-    invalid.binary(w!("LastUsedTimeStop"), 0);
+    for (name, kind, data) in [
+        ("BinaryStop", REG_BINARY, &[0; 8][..]),
+        ("DwordStop", REG_DWORD, &[0; 4]),
+        ("ShortQwordStop", REG_QWORD, &[0; 4]),
+        ("LongQwordStop", REG_QWORD, &[0; 16]),
+    ] {
+        let invalid = machine_cam.child(name);
+        invalid.start(10);
+        invalid.set(w!("LastUsedTimeStop"), kind, data);
+    }
     let invalid = machine_mic.child("Island.BinaryStart_fixture");
-    invalid.binary(w!("LastUsedTimeStart"), 10);
+    invalid.set(w!("LastUsedTimeStart"), REG_BINARY, &10u64.to_le_bytes());
     invalid.stop(0);
     let zero = user_mic.child("Island.ZeroStart_fixture");
     zero.start(0);
@@ -555,21 +639,7 @@ fn privacy_tracks_private_consent_changes_and_redacts_live_views() {
     // SAFETY: The fixture owns this unnamed auto-reset event across the plugin's lifetime.
     let ready = unsafe { Owned::new(CreateEventW(None, false, false, None).unwrap()) };
     let (mut host, original) = start_plugin(&files, *ready);
-    barrier(*ready, &host.0);
-    assert_eq!(
-        host.0.recv_timeout(Duration::from_millis(100)),
-        None,
-        "idle plugin emitted output"
-    );
-    assert!(host.0.send(
-        "privacy",
-        PluginEvent::Custom {
-            name: "fixture.begin-writes".into(),
-            payload: None
-        }
-    ));
-    barrier(*ready, &host.0);
-    assert_eq!(host.0.try_recv(), None);
+    check_idle(*ready, &host.0);
 
     // These adjacent FILETIMEs all round to the same Lua double. Reversing their
     // order exercises both comparisons regardless of registry enumeration order.
@@ -626,28 +696,46 @@ fn privacy_tracks_private_consent_changes_and_redacts_live_views() {
     );
     let next = |start, step| receive(&host.0, start, step);
     check(
-        next(third.stop(BASE + 9), "third app stop"),
-        Both("ZuluCam", "ZuluCam +1"),
-        "ZuluCam +1",
-        "ZuluCam、Alpha录音",
+        next(editor.start(BASE + 4), "long app name"),
+        Both("ZuluCam +1", "Microsoft Visual Studio Code +2"),
+        "Microsoft Visual Studio Code +3",
+        "Microsoft Visual Studio Code 等 4 个应用",
+    );
+    let start = Instant::now();
+    tree.root
+        .delete_tree(&format!(r"HKLM\{STORE}\webcam").into())
+        .ok()
+        .unwrap();
+    check(
+        next(start, "delete active machine camera root"),
+        Both("OBS", "Microsoft Visual Studio Code +2"),
+        "Microsoft Visual Studio Code +3",
+        "Microsoft Visual Studio Code 等 4 个应用",
+    );
+    check_idle(*ready, &host.0);
+    check(
+        next(editor.stop(BASE + 9), "surviving machine microphone root"),
+        Both("OBS", "ZuluCam +1"),
+        "ZuluCam +2",
+        "ZuluCam 等 3 个应用",
     );
     check(
         next(duplicate.stop(BASE + 9), "duplicate stop"),
-        Both("ZuluCam", "Alpha录音 +1"),
-        "Alpha录音 +1",
-        "Alpha录音、ZuluCam",
+        Both("OBS", "Alpha录音 +1"),
+        "Alpha录音 +2",
+        "Alpha录音 等 3 个应用",
     );
     check(
         next(shared.stop(BASE + 9), "shared app stop"),
-        Both("ZuluCam", "Alpha录音"),
+        Both("OBS", "Alpha录音"),
         "Alpha录音 +1",
-        "Alpha录音、ZuluCam",
+        "Alpha录音、OBS",
     );
     check(
         next(mic.stop(BASE + 9), "microphone stop"),
         Camera,
-        "ZuluCam",
-        "ZuluCam",
+        "OBS",
+        "OBS",
     );
     check(
         settings(&mut host.0, false),
@@ -656,7 +744,7 @@ fn privacy_tracks_private_consent_changes_and_redacts_live_views() {
         "摄像头使用中",
     );
     assert_eq!(
-        receive(&host.0, cam.stop(BASE + 9), "camera stop"),
+        receive(&host.0, third.stop(BASE + 9), "camera stop"),
         HostCommand::End(ActivityId::new("privacy", "main"))
     );
     assert_eq!(host.0.unload("privacy"), UnloadResult::Exited);
@@ -664,7 +752,7 @@ fn privacy_tracks_private_consent_changes_and_redacts_live_views() {
     assert_eq!(
         unsafe { WaitForSingleObject(*ready, 0) },
         WAIT_OBJECT_0,
-        "expected all four waits cancelled before closing their events"
+        "expected all waits cancelled and their events closed"
     );
 
     // Start the uninstrumented, discovered entry with one active app and missing

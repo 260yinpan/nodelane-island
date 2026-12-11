@@ -178,7 +178,8 @@ local function pill(sensor, key, value)
     ui.hstack { spacing = 6, align = "center", padding = { x = 14, y = 0 }, frame = { w = 165, h = 38 },
       rounded_rect(6, 6, 3, sensor.accent .. "FF"),
       ui.text(sensor.label, { style = "caption", color = "#EBEBF58A", lines = 1 }),
-      ui.spacer(0), changing_text(value, key, "label"),
+      ui.spacer(0),
+      ui.zstack { align = "end", frame = { w = 76 }, changing_text(value, key, "label") },
     },
   }
 end
