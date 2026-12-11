@@ -253,9 +253,13 @@ fn on_grid(n: Number, base: Number, step: Number) -> bool {
     if let (Some(n), Some(base), Some(step)) = (integer(n), integer(base), integer(step)) {
         return (n - base) % step == 0;
     }
-    // Compare in steps. Decimal TOML floats like .3 and .1 have rounded binary mantissas.
+    // Subtracting a nonzero minimum also carries the rounding error of both operands.
     let steps = (n.as_f64() - base.as_f64()) / step.as_f64();
-    let tolerance = (steps.abs() * f64::EPSILON * 4.0).min(1.0e-7);
+    if !steps.is_finite() {
+        return false;
+    }
+    let scale = (n.as_f64().abs().max(base.as_f64().abs()) / step.as_f64()).max(steps.abs());
+    let tolerance = (scale * f64::EPSILON * 8.0).min(1.0e-7);
     (steps - steps.round()).abs() <= tolerance
 }
 
@@ -366,5 +370,40 @@ impl SettingSpec {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decimal_steps_account_for_the_magnitude_of_a_nonzero_minimum() {
+        for (min, aligned) in [(4.0, 4.1), (10.0, 10.3), (100.0, 100.3), (-100.0, -99.7)] {
+            let bounds = NumericConstraints {
+                min: Some(Number::Float(min)),
+                step: Some(Number::Float(0.1)),
+                ..Default::default()
+            };
+            assert!(
+                bounds
+                    .validate_value("threshold", &SettingValue::Float(aligned))
+                    .is_ok()
+            );
+            for offset in [-0.05, -1e-6, 1e-6, 0.05] {
+                assert!(
+                    bounds
+                        .validate_value("threshold", &SettingValue::Float(aligned + offset))
+                        .is_err()
+                );
+            }
+        }
+        use Number::Float;
+        assert!(!on_grid(Float(f64::MAX), Float(-f64::MAX), Float(0.1)));
+        assert!(!on_grid(
+            Float(100_000_000.0_f64.next_up()),
+            Float(100_000_000.0),
+            Float(0.1)
+        ));
     }
 }

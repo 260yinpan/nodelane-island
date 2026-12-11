@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 pub fn priorities_path() -> Result<PathBuf> {
@@ -24,10 +25,15 @@ struct State {
 impl State {
     fn parse(bytes: &[u8]) -> Result<Self> {
         let state: Self = toml::from_str(str::from_utf8(bytes)?)?;
-        for (plugin, &priority) in &state.priorities {
+        state.validate()?;
+        Ok(state)
+    }
+
+    fn validate(&self) -> Result<()> {
+        for (plugin, &priority) in &self.priorities {
             check_priority(plugin, priority)?;
         }
-        Ok(state)
+        Ok(())
     }
 }
 
@@ -41,6 +47,19 @@ fn check_priority(plugin: &str, priority: u8) -> Result<()> {
 
 pub fn load_priorities(path: &Path) -> Result<BTreeMap<String, u8>> {
     Ok(State::parse(&read_file(path)?.unwrap_or_default())?.priorities)
+}
+
+fn update_cache(path: &Path, update: impl FnMut(&[u8]) -> Result<Option<String>>) -> Result<bool> {
+    static CACHE_WRITERS: Mutex<()> = Mutex::new(());
+    let _guard = CACHE_WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+    update_file(path, update)
+}
+
+pub(crate) fn save_snapshot(path: &Path, priorities: BTreeMap<String, u8>) -> Result<()> {
+    let state = State { priorities };
+    state.validate()?;
+    update_cache(path, |_| Ok(Some(toml::to_string(&state)?)))?;
+    Ok(())
 }
 
 /// Merge only the supplied observations, in order. An actual report of 50 is distinct from
@@ -57,7 +76,7 @@ pub fn save_priorities<'a>(
     if latest.is_empty() {
         return Ok(false);
     }
-    update_file(path, |source| {
+    update_cache(path, |source| {
         // A real observation can rebuild this machine-owned cache. Filesystem errors are
         // handled by update_file before this closure and never trigger recovery.
         let mut state = State::parse(source).unwrap_or_default();

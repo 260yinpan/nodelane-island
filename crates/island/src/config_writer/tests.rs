@@ -1011,6 +1011,36 @@ fn external_save_during_validation_is_never_replaced_with_the_stale_candidate() 
 }
 
 #[test]
+fn blocked_config_validation_does_not_hold_the_priority_cache_lock() -> Result<()> {
+    let f = Fixture::new()?;
+    let (entered, locked) = mpsc::channel();
+    let (resume, release) = mpsc::channel();
+    let (saved, done) = mpsc::channel();
+    thread::scope(|scope| -> Result<()> {
+        let config = f.config();
+        let edit = scope.spawn(move || {
+            update_config(&config, |_| {
+                entered.send(())?;
+                release.recv_timeout(Duration::from_secs(5))?;
+                Ok(())
+            })
+        });
+        locked.recv_timeout(Duration::from_secs(5))?;
+        let path = f.0.join("priorities.toml");
+        scope.spawn(move || {
+            let write =
+                crate::runtime_state::save_snapshot(&path, BTreeMap::from([("meter".into(), 50)]));
+            let _ = saved.send(write);
+        });
+        let result = done.recv_timeout(Duration::from_secs(2));
+        resume.send(())?;
+        edit.join().unwrap()?;
+        result??;
+        Ok(())
+    })
+}
+
+#[test]
 fn priority_cache_merges_observations_without_writing_config_or_inventing_defaults() -> Result<()> {
     let f = Fixture::new()?;
     let path = f.0.join("local/Island/state/priorities.toml");

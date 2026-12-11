@@ -8,8 +8,9 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
     sync::{
-        Arc, Mutex, OnceLock, RwLock,
+        Arc, Mutex, OnceLock, RwLock, Weak,
         atomic::{AtomicU64, Ordering},
+        mpsc::SyncSender,
     },
     time::SystemTime,
 };
@@ -141,10 +142,8 @@ pub(crate) struct Diagnostics {
     catalog: RwLock<Catalog>,
     priorities: RwLock<BTreeMap<String, u8>>,
     detached: RwLock<BTreeSet<ActivityId>>,
-    priority_sink: OnceLock<Box<PrioritySink>>,
+    priority_wake: OnceLock<Weak<SyncSender<()>>>,
 }
-
-type PrioritySink = dyn Fn(&str, u8) + Send + Sync;
 
 impl Diagnostics {
     pub fn remember(&self, spec: &PluginSpec) -> Arc<History> {
@@ -209,14 +208,15 @@ impl Diagnostics {
                 .is_some_and(|e| e.spec.policy.enabled)
     }
     pub fn reported(&self, state: &GenerationState, priority: u8) {
+        let wake = self.priority_wake.get().and_then(Weak::upgrade);
         let mut priorities = self.priorities.write().expect("reported Priorities");
         if !state.is_active() || priorities.get(&state.plugin) == Some(&priority) {
             return;
         }
         priorities.insert(state.plugin.clone(), priority);
         drop(priorities);
-        if let Some(sink) = self.priority_sink.get() {
-            sink(&state.plugin, priority);
+        if let Some(wake) = wake {
+            let _ = wake.try_send(());
         }
     }
 }
@@ -347,9 +347,21 @@ impl PluginRouter {
             .expect("reported Priorities") = priorities;
     }
 
-    /// Install before starting plugins. The sink receives changes on the publishing plugin thread.
-    pub fn on_reported_priority(&self, sink: impl Fn(&str, u8) + Send + Sync + 'static) -> bool {
-        self.diagnostics.priority_sink.set(Box::new(sink)).is_ok()
+    /// Wake a background reader on change. The publisher never waits for the reader.
+    pub fn on_reported_priority(&self, wake: &Arc<SyncSender<()>>) -> bool {
+        self.diagnostics
+            .priority_wake
+            .set(Arc::downgrade(wake))
+            .is_ok()
+    }
+
+    /// Take the latest complete observation, even when the wake came from a retired generation.
+    pub fn reported_priorities(&self) -> BTreeMap<String, u8> {
+        self.diagnostics
+            .priorities
+            .read()
+            .expect("reported Priorities")
+            .clone()
     }
 
     pub fn set_placements(&self, groups: &[DetachedGroup]) {
@@ -409,5 +421,44 @@ fn health(
             watchdog_hits,
             abandoned_generations,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::watchdog::Watchdog;
+    use std::sync::mpsc;
+
+    #[test]
+    fn a_delayed_priority_notification_reads_the_successor_and_ignores_a_retired_report() {
+        let router = PluginRouter::default();
+        let watchdog = Watchdog::start().unwrap();
+        let start = || {
+            GenerationState::register(
+                "clock",
+                Default::default(),
+                &watchdog,
+                Arc::default(),
+                router.diagnostics.clone(),
+            )
+            .unwrap()
+        };
+        let (wake, changes) = mpsc::sync_channel(1);
+        let wake = Arc::new(wake);
+        assert!(router.on_reported_priority(&wake));
+        let old = start();
+        router.diagnostics.reported(&old, 10);
+        old.stop();
+        let new = start();
+        router.diagnostics.reported(&new, 80);
+        changes.try_recv().unwrap();
+        router.diagnostics.reported(&old, 5);
+        assert!(matches!(changes.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!(
+            router.reported_priorities(),
+            BTreeMap::from([("clock".into(), 80)])
+        );
+        new.stop();
     }
 }

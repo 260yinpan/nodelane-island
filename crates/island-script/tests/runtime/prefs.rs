@@ -51,6 +51,11 @@ fn wait(handle: BorrowedHandle<'_>) {
     );
 }
 
+fn signaled(handle: BorrowedHandle<'_>) -> bool {
+    // SAFETY: The caller owns this manual-reset timer throughout the zero-time wait.
+    unsafe { WaitForSingleObject(HANDLE(handle.as_raw_handle()), 0) == WAIT_OBJECT_0 }
+}
+
 fn update(s: &PrefsSession) -> PrefsUpdate {
     wait(s.wake_handle());
     s.try_take().expect("signaled page slot")
@@ -445,6 +450,60 @@ fn config_writer_receives_typed_intents_on_the_plugin_thread_and_hot_settings_re
 }
 
 #[test]
+fn set_and_reset_pause_the_watchdog_only_while_waiting_for_the_writer() {
+    let f = Fixture::new();
+    let (in_lua, resume_lua) = (Gate::new(), Gate::new());
+    plugin(
+        &f,
+        &format!(
+            r#"
+        island.preferences {{ mount = function(ctx)
+            return {{ actions = {{ write = function(_, session)
+                assert(ctx.config.set("low", 20) == 20)
+                signal({0}); wait({1})
+                assert(not pcall(ctx.config.reset, "low"))
+                signal({0}); wait({1})
+                session:set {{ done = true }}
+            end }}, view = function(state)
+                return tab(state.done and "done" or "ready", {{p.action {{label="save", on_click="write"}}}})
+            end }}
+        end }}
+    "#,
+            in_lua.raw(),
+            resume_lua.raw()
+        ),
+    );
+    let (in_writer, resume_writer) = (Arc::new(Gate::new()), Arc::new(Gate::new()));
+    let (entered, release) = (in_writer.clone(), resume_writer.clone());
+    let router = PluginRouter::with_config_writer(move |_, _, value| {
+        entered.open();
+        release.wait();
+        value.ok_or_else(|| "reset refused by test writer".to_owned())
+    });
+    let mut host = PluginHost::with_router(&f.dir.join("lib"), router).unwrap();
+    let spec = discover(&f.dir).unwrap().plugins.pop().unwrap();
+    // SAFETY: This fixture owns the source and all reachable modules.
+    unsafe { host.load(spec, None) }.unwrap();
+    let generation = host.generation(PLUGIN).unwrap();
+    let session = open(&host);
+    assert_eq!(page(&session).tabs[0].title, "ready");
+    assert!(session.action(named("write"), None));
+    for call in ["set", "reset"] {
+        in_writer.wait();
+        assert!(generation.busy_for().is_none(), "{call}");
+        if call == "set" {
+            assert!(host.recv_timeout(Duration::from_millis(2200)).is_none());
+        }
+        resume_writer.open();
+        in_lua.wait();
+        assert!(generation.busy_for().is_some(), "{call}");
+        resume_lua.open();
+    }
+    assert_eq!(page(&session).tabs[0].title, "done");
+    assert_eq!(host.diagnostics().plugins[0].health, PluginHealth::Running);
+}
+
+#[test]
 fn preview_returns_real_activity_and_alert_slots_without_mounting_a_page_or_publishing() {
     let f = Fixture::new();
     plugin(
@@ -533,6 +592,31 @@ fn preview_returns_real_activity_and_alert_slots_without_mounting_a_page_or_publ
 }
 
 #[test]
+fn completed_preview_has_a_signaled_handle_before_the_next_vm_event() {
+    let f = Fixture::new();
+    let completed = Gate::new();
+    plugin(
+        &f,
+        &format!(
+            r#"
+        island.preview(function() return {{view={{minimal=island.ui.text("ready")}}}} end)
+        island.on("barrier", function() signal({}) end)
+    "#,
+            completed.raw()
+        ),
+    );
+    let host = f.start();
+    let mut preview = host
+        .router()
+        .request_preview(PLUGIN, activity("now"))
+        .unwrap();
+    custom(&host, "barrier", None);
+    completed.wait();
+    assert!(signaled(preview.wake_handle()));
+    assert!(preview.try_take().unwrap().is_ok());
+}
+
+#[test]
 fn preview_deadline_wakes_without_lua_and_expires_queued_work_and_late_replies() {
     let (entered, release) = (Gate::new(), Gate::new());
     let f = Fixture::new();
@@ -600,22 +684,17 @@ fn unavailable_contracts_respond_without_waiting_for_a_blocked_vm() {
     let mut host = f.start();
     let router = host.router();
     assert!(router.open_preferences("absent").unwrap().is_none());
-    assert_eq!(
-        router
-            .request_preview("absent", activity("a"))
-            .unwrap()
-            .try_take(),
-        Some(Err(PreviewUnavailable::NotRunning))
-    );
+    let mut absent = router.request_preview("absent", activity("a")).unwrap();
+    assert!(signaled(absent.wake_handle()));
+    assert_eq!(absent.try_take(), Some(Err(PreviewUnavailable::NotRunning)));
     let s = open(&host);
     assert_eq!(update(&s), PrefsUpdate::NotImplemented);
     custom(&host, "block", None);
     entered.wait();
+    let mut unimplemented = router.request_preview(PLUGIN, activity("a")).unwrap();
+    assert!(signaled(unimplemented.wake_handle()));
     assert_eq!(
-        router
-            .request_preview(PLUGIN, activity("a"))
-            .unwrap()
-            .try_take(),
+        unimplemented.try_take(),
         Some(Err(PreviewUnavailable::NotImplemented))
     );
     release.open();

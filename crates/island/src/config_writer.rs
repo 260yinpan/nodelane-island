@@ -267,6 +267,8 @@ fn effective_settings(
 }
 
 fn update_config(path: &Path, mut update: impl FnMut(&mut Table) -> Result<()>) -> Result<bool> {
+    static CONFIG_WRITERS: Mutex<()> = Mutex::new(());
+    let _guard = CONFIG_WRITERS.lock().unwrap_or_else(|e| e.into_inner());
     update_file(path, |bytes| {
         let source = utf8(path, bytes)?;
         // Keep the optional UTF-8 BOM outside the parser's source-coordinate space.
@@ -299,14 +301,12 @@ pub(super) fn read_file(path: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
-/// Serialize read/modify/replace across the single host's callers. Never truncate the published
-/// file. Recheck the editor's version after syncing the new file, before publishing it.
+/// The caller serializes its own writers. Recheck the disk version after syncing the
+/// temporary file and before publishing it.
 pub(super) fn update_file(
     path: &Path,
     mut update: impl FnMut(&[u8]) -> Result<Option<String>>,
 ) -> Result<bool> {
-    static WRITERS: Mutex<()> = Mutex::new(());
-    let _guard = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
     // Rebase on an intervening save. A continuously changing file stays write-protected.
     for _ in 0..2 {
         let original = read_file(path)?;

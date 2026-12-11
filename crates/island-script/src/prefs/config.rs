@@ -1,6 +1,6 @@
 use super::{ConfigWriter, PageSlot};
 use crate::{
-    PluginSpec,
+    GenerationState, PluginSpec,
     discovery::{settings_table, settings_value},
 };
 use mlua::{Error, Lua, Result, Table, Value};
@@ -11,12 +11,10 @@ use std::{
     sync::{Arc, Weak},
 };
 
-fn check_open(slot: &Weak<PageSlot>) -> Result<()> {
-    if slot.upgrade().is_some_and(|s| s.is_open()) {
-        Ok(())
-    } else {
-        Err(Error::runtime("preference session is closed"))
-    }
+fn check_open(slot: &Weak<PageSlot>) -> Result<Arc<GenerationState>> {
+    slot.upgrade()
+        .and_then(|s| s.open_generation())
+        .ok_or_else(|| Error::runtime("preference session is closed"))
 }
 
 pub(super) fn context(
@@ -64,8 +62,10 @@ pub(super) fn context(
                     let effective = spec.borrow().settings.get(&key).cloned();
                     Some(to_toml(lua, value, effective.as_ref(), &mut Vec::new())?)
                 };
-                check_open(&slot)?;
-                let effective = writer(&spec.borrow(), &key, intent).map_err(Error::runtime)?;
+                let generation = check_open(&slot)?;
+                let effective = generation
+                    .waiting_for_space(|| writer(&spec.borrow(), &key, intent))
+                    .map_err(Error::runtime)?;
                 let value = settings_value(lua, &effective)?;
                 spec.borrow_mut().settings.insert(key.clone(), effective);
                 settings.raw_set(key, &value)?;

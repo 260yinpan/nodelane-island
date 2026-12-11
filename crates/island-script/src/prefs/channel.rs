@@ -60,8 +60,14 @@ impl PageSlot {
     }
 
     pub fn is_open(&self) -> bool {
-        !self.state.lock().expect("preference session lock").closed
-            && self.generation.upgrade().is_some_and(|g| g.is_active())
+        self.open_generation().is_some()
+    }
+
+    pub(super) fn open_generation(&self) -> Option<Arc<GenerationState>> {
+        if self.state.lock().expect("preference session lock").closed {
+            return None;
+        }
+        self.generation.upgrade().filter(|g| g.is_active())
     }
 
     pub fn publish(&self, update: PrefsUpdate) {
@@ -192,12 +198,12 @@ impl PreviewSlot {
     }
 
     fn arm(&self, at: Instant) -> windows::core::Result<()> {
-        // A negative due time is a relative monotonic interval in units of 100 ns.
+        // Zero is an absolute FILETIME in the past. A negative interval, even one tick,
+        // can defer an already completed reply until the next system timer tick.
         let ticks = at
             .saturating_duration_since(Instant::now())
             .as_nanos()
-            .div_ceil(100)
-            .max(1);
+            .div_ceil(100);
         let due = -(ticks as i64); // at most PREVIEW_TIMEOUT
         // SAFETY: The slot owns this one-shot timer. No APC or borrowed data survives the call.
         unsafe {
@@ -241,17 +247,21 @@ impl PendingPreview {
         // SAFETY: The unnamed manual-reset timer is transferred to OwnedHandle exactly once.
         let timer =
             unsafe { OwnedHandle::from_raw_handle(CreateWaitableTimerW(None, true, None)?.0) };
+        let target = match generation.as_ref().filter(|g| g.is_active()) {
+            None => Err(PreviewUnavailable::NotRunning),
+            Some(g) if g.inbox.lacks_preview() => Err(PreviewUnavailable::NotImplemented),
+            Some(g) => Ok(g),
+        };
         let slot = Arc::new(PreviewSlot {
             generation: generation.as_ref().map(Arc::downgrade),
             deadline,
             timer,
-            outcome: Mutex::default(),
+            outcome: Mutex::new(target.as_ref().err().cloned().map(Err)),
         });
-        slot.arm(deadline)?;
-        if let Some(generation) = generation.filter(|g| g.is_active()) {
-            if generation.inbox.lacks_preview() {
-                slot.complete(Err(PreviewUnavailable::NotImplemented));
-            } else if !generation
+        if let Ok(generation) = target {
+            // Arm before enqueue: the VM may complete the request inside push.
+            slot.arm(deadline)?;
+            if !generation
                 .inbox
                 .push(crate::PluginEvent::Preview(PreviewJob {
                     request,
@@ -266,7 +276,7 @@ impl PendingPreview {
                 slot.complete(Err(unavailable));
             }
         } else {
-            slot.complete(Err(PreviewUnavailable::NotRunning));
+            slot.arm(Instant::now())?;
         }
         Ok(Self { slot, taken: false })
     }
@@ -304,7 +314,7 @@ impl PendingPreview {
         if let Some(result) = self.try_take() {
             return result;
         }
-        // SAFETY: The request owns the timer through this wait and always arms a deadline.
+        // SAFETY: The request owns its armed timer throughout this wait.
         let result =
             unsafe { WaitForSingleObject(HANDLE(self.slot.timer.as_raw_handle()), INFINITE) };
         assert_eq!(result, WAIT_OBJECT_0, "owned preview timer");

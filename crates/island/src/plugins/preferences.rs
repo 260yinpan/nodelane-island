@@ -4,27 +4,100 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use island_script::{ConfigDiagnostic, PluginRouter, setting_to_toml};
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{
+        Arc,
+        mpsc::{self, SyncSender},
+    },
+    thread::{self, JoinHandle},
+};
 
-/// Connect the installed host's writer and volatile Priority cache on the startup thread.
-pub(super) fn connect(mut router: PluginRouter) -> Result<(PluginRouter, Arc<ConfigWriter>)> {
+pub(super) struct Writers {
+    pub(super) config: Arc<ConfigWriter>,
+    _priorities: PriorityStore,
+}
+
+struct PriorityStore {
+    wake: Option<Arc<SyncSender<()>>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl PriorityStore {
+    fn start(
+        router: &PluginRouter,
+        mut persist: impl FnMut(BTreeMap<String, u8>) + Send + 'static,
+    ) -> Result<Self> {
+        let (wake, changes) = mpsc::sync_channel(1);
+        let wake = Arc::new(wake);
+        let source = router.clone();
+        let worker = thread::Builder::new()
+            .name("Island Priority cache".into())
+            .spawn(move || {
+                for () in changes {
+                    persist(source.reported_priorities());
+                }
+            })?;
+        let installed = router.on_reported_priority(&wake);
+        let store = Self {
+            wake: Some(wake),
+            worker: Some(worker),
+        };
+        ensure!(installed, "Priority cache already connected");
+        Ok(store)
+    }
+}
+
+impl Drop for PriorityStore {
+    fn drop(&mut self) {
+        // The router borrows the sender weakly. Closing it drains the final pending wake.
+        self.wake.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// Connect the installed host's writers on the startup thread and drain both at shutdown.
+pub(super) fn connect(mut router: PluginRouter) -> Result<(PluginRouter, Writers)> {
     let config = PathBuf::from(std::env::var_os("APPDATA").context("APPDATA missing")?)
         .join("Island/config.toml");
     let priorities = runtime_state::priorities_path()?;
-    match runtime_state::load_priorities(&priorities) {
-        Ok(reported) => router.restore_priorities(reported),
-        Err(error) => tracing::warn!(%error, "reading last reported Priorities"),
-    }
-    ensure!(
-        router.on_reported_priority(move |id, priority| {
-            if let Err(error) = runtime_state::save_priorities(&priorities, [(id, priority)]) {
-                tracing::warn!(plugin = id, %error, "writing last reported Priority");
-            }
-        }),
-        "Priority cache already connected"
-    );
-    let writer = install_writer(&mut router, config)?;
-    Ok((router, writer))
+    let unreadable = match runtime_state::load_priorities(&priorities) {
+        Ok(reported) => {
+            router.restore_priorities(reported);
+            false
+        }
+        Err(error) => {
+            tracing::warn!(%error, "reading last reported Priorities");
+            error.is::<std::io::Error>()
+        }
+    };
+    let priorities = PriorityStore::start(&router, move |snapshot| {
+        // If a lock prevented startup from reading the baseline, the snapshot lacks offline
+        // plugins. Merge it with the readable cache so their last observations survive.
+        let saved = if unreadable {
+            runtime_state::save_priorities(
+                &priorities,
+                snapshot.iter().map(|(id, &p)| (id.as_str(), p)),
+            )
+            .map(drop)
+        } else {
+            runtime_state::save_snapshot(&priorities, snapshot)
+        };
+        if let Err(error) = saved {
+            tracing::warn!(%error, "writing last reported Priorities");
+        }
+    })?;
+    let config = install_writer(&mut router, config)?;
+    Ok((
+        router,
+        Writers {
+            config,
+            _priorities: priorities,
+        },
+    ))
 }
 
 fn install_writer(router: &mut PluginRouter, config: PathBuf) -> Result<Arc<ConfigWriter>> {
@@ -84,7 +157,7 @@ fn install_writer(router: &mut PluginRouter, config: PathBuf) -> Result<Arc<Conf
 mod tests {
     use super::*;
     use island_core::{activity::HostCommand, prefs::ActionId, stage::Input};
-    use island_script::Supervisor;
+    use island_script::{PluginEvent, Supervisor};
     use std::{
         fs,
         os::windows::fs::OpenOptionsExt,
@@ -130,6 +203,102 @@ mod tests {
     }
 
     #[test]
+    fn priority_worker_coalesces_concurrent_reports_and_drains_the_successor_snapshot() -> Result<()>
+    {
+        const CASE: &str =
+            "priority_worker_coalesces_concurrent_reports_and_drains_the_successor_snapshot";
+        let Some(dir) = isolated_installation(CASE)? else {
+            return Ok(());
+        };
+        let plugins = dir.join("plugins");
+        fs::create_dir_all(&plugins)?;
+        let script = |id: &str, body: &str| {
+            format!(
+                "--[[\n==IslandPlugin==\n@id {id}\n@name {id}\n@version 1\n@api 1\n==/IslandPlugin==\n]]\n{body}"
+            )
+        };
+        let mut expected = BTreeMap::from([("offline".to_owned(), 50)]);
+        for n in 0..5 {
+            let id = format!("plugin-{n}");
+            let priority = 60 + n;
+            let body = format!(
+                r#"
+                island.on("sample", function()
+                    for p = 1, 20 do island.activity {{id="sample", priority=p}} end
+                    island.activity {{id="done", priority={priority}}}
+                end)
+                island.activity {{id="ready", priority=1}}
+            "#
+            );
+            fs::write(plugins.join(format!("{id}.lua")), script(&id, &body))?;
+            expected.insert(id, priority);
+        }
+        let router = PluginRouter::default();
+        router.restore_priorities(BTreeMap::from([("offline".into(), 50)]));
+        let path = runtime_state::priorities_path()?;
+        let target = path.clone();
+        let (enter, entered) = mpsc::channel();
+        let (resume, release) = mpsc::channel();
+        let (write, written) = mpsc::channel();
+        let mut first = Some((enter, release));
+        let store = PriorityStore::start(&router, move |snapshot| {
+            if let Some((enter, release)) = first.take() {
+                enter.send(()).unwrap();
+                release.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+            runtime_state::save_snapshot(&target, snapshot).unwrap();
+            write.send(()).unwrap();
+        })?;
+        let (tx, rx) = mpsc::channel();
+        let supervisor =
+            Supervisor::installed(router.clone(), move |event| tx.send(event).is_ok())?;
+        let wait_all = |marker: &str| -> Result<()> {
+            let end = Instant::now() + Duration::from_secs(5);
+            let mut seen = std::collections::BTreeSet::new();
+            while seen.len() < 5 {
+                if let Input::Command(HostCommand::Upsert(a)) =
+                    rx.recv_timeout(end.saturating_duration_since(Instant::now()))?
+                    && a.id.id.as_ref() == marker
+                {
+                    seen.insert(a.id.plugin.clone());
+                }
+            }
+            Ok(())
+        };
+        entered.recv_timeout(Duration::from_secs(5))?;
+        wait_all("ready")?;
+        for n in 0..5 {
+            assert!(router.send(
+                &format!("plugin-{n}"),
+                PluginEvent::Custom {
+                    name: "sample".into(),
+                    payload: None
+                }
+            ));
+        }
+        wait_all("done")?;
+        let old = router.generation("plugin-0").unwrap();
+        fs::write(
+            plugins.join("plugin-0.lua"),
+            script(
+                "plugin-0",
+                "island.activity {id='replacement', priority=97}",
+            ),
+        )?;
+        wait_activity(&rx, "replacement")?;
+        assert!(!old.is_active());
+        expected.insert("plugin-0".into(), 97);
+        assert_eq!(router.reported_priorities(), expected);
+        assert!(!path.exists());
+        supervisor.shutdown()?;
+        resume.send(())?;
+        drop(store);
+        assert_eq!(written.try_iter().count(), 2);
+        assert_eq!(runtime_state::load_priorities(&path)?, expected);
+        Ok(())
+    }
+
+    #[test]
     fn removing_a_header_key_during_debounce_keeps_other_plugins_edits() -> Result<()> {
         let Some(dir) = isolated_installation(
             "removing_a_header_key_during_debounce_keeps_other_plugins_edits",
@@ -159,7 +328,7 @@ mod tests {
         let witness = dir.join("plugins/witness.lua");
         let marker = |id: &str| entry("witness", "") + &format!("island.activity {{id='{id}'}}");
         fs::write(&witness, marker("ready"))?;
-        let (router, writer) = connect(PluginRouter::default())?;
+        let (router, writers) = connect(PluginRouter::default())?;
         let (tx, rx) = mpsc::channel();
         let supervisor = Supervisor::installed(router.clone(), move |i| tx.send(i).is_ok())?;
         wait_activity(&rx, "ready")?;
@@ -168,7 +337,9 @@ mod tests {
         // a slow machine where that scan could outlast the disk debounce.
         let pinned = fs::File::options().read(true).share_mode(1).open(&config)?;
         for id in ["first", "second", "third"] {
-            writer.set_setting(id, "amount", &5.into(), Some(&12.into()))?;
+            writers
+                .config
+                .set_setting(id, "amount", &5.into(), Some(&12.into()))?;
         }
         fs::write(dir.join("plugins/first.lua"), entry("first", ""))?;
         fs::write(dir.join("plugins/third.lua"), entry("third", &amount(12)))?;
@@ -180,7 +351,7 @@ mod tests {
             Some(12)
         );
         drop(pinned);
-        writer.flush()?;
+        writers.config.flush()?;
         let source = fs::read_to_string(&config)?;
         assert!(source.contains("legacy = true # manual"));
         let saved: toml::Table = source.parse()?;
@@ -249,7 +420,11 @@ island.preferences {
 ack("ready")
 "#,
         )?;
-        let (routes, writer) = connect(PluginRouter::default())?;
+        let cache = runtime_state::priorities_path()?;
+        runtime_state::save_priorities(&cache, [("offline", 41)])?;
+        let locked = fs::File::options().read(true).share_mode(0).open(&cache)?;
+        let (routes, writers) = connect(PluginRouter::default())?;
+        drop(locked);
         let (tx, rx) = mpsc::channel();
         let supervisor = Supervisor::installed(routes.clone(), move |i| tx.send(i).is_ok())?;
         let wait = |id: &str| wait_activity(&rx, id);
@@ -271,7 +446,7 @@ ack("ready")
         };
         assert!(edit(12));
         wait("live-12")?;
-        writer.flush()?;
+        writers.config.flush()?;
         let saved = fs::read_to_string(&file)?;
         assert!(saved.starts_with("# hand edited\r\n"));
         assert_eq!(
@@ -299,16 +474,17 @@ ack("ready")
         assert!(supervisor.diagnostics().config_error.is_none());
         assert!(session.action(ActionId::Named("reset".into()), None));
         wait("live-5")?;
-        writer.flush()?;
+        writers.config.flush()?;
         let restored = fs::read_to_string(&file)?;
         assert!(restored.contains("# repaired") && restored.contains("# note"));
         assert!(restored.parse::<toml::Table>()?.is_empty());
         assert_eq!(routes.generation("roundtrip").unwrap().handle, generation);
         drop(session);
         supervisor.shutdown()?;
+        drop(writers);
         assert_eq!(
-            runtime_state::load_priorities(&runtime_state::priorities_path()?)?["roundtrip"],
-            24
+            runtime_state::load_priorities(&cache)?,
+            BTreeMap::from([("offline".into(), 41), ("roundtrip".into(), 24)])
         );
         Ok(())
     }

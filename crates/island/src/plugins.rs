@@ -117,7 +117,7 @@ fn run_stage(
 
 struct Services<'a> {
     tray: Result<Option<(Listener<'a>, NotificationIcon)>>,
-    runtime: Result<(Arc<Supervisor>, Arc<crate::config_writer::ConfigWriter>)>,
+    runtime: Result<(Arc<Supervisor>, preferences::Writers)>,
 }
 
 impl<'a> Services<'a> {
@@ -131,10 +131,10 @@ impl<'a> Services<'a> {
             let exe = std::env::current_exe()?;
             prepare_development_libs(exe.parent().context("missing executable directory")?)?;
             loaded.recv()?;
-            let (plugins, writer) = preferences::connect(plugins)?;
+            let (plugins, writers) = preferences::connect(plugins)?;
             let out = out.clone();
             let supervisor = Supervisor::installed(plugins, move |input| out.send(input).is_ok())?;
-            Ok((Arc::new(supervisor), writer))
+            Ok((Arc::new(supervisor), writers))
         })()
         .inspect_err(|error| {
             let message = format!("插件运行时启动失败：{error}");
@@ -179,11 +179,11 @@ impl<'a> Services<'a> {
             }
             Ok(())
         });
-        let runtime = self.runtime.and_then(|(runtime, writer)| {
+        let runtime = self.runtime.and_then(|(runtime, writers)| {
             let supervisor =
                 Arc::into_inner(runtime).context("tray reload callback is still running")?;
             let stopped = supervisor.shutdown();
-            writer.flush()?;
+            writers.config.flush()?;
             Ok(stopped?)
         });
         tray?;
