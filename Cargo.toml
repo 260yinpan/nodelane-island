@@ -10,6 +10,7 @@ members = [
     "libs/island-power",
     "crates/island-script/fixtures/native-dep",
     "crates/island-script/fixtures/native-module",
+    "libs/island-devices",
 ]
 resolver = "3"
 
