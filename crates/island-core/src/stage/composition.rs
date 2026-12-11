@@ -28,6 +28,7 @@ impl<M: TextMeasurer> Stage<M> {
             None
         };
         let v = match owner {
+            Owner::Overflow(_) => unreachable!("a host counter has no plugin views"),
             Owner::Activity(id) => {
                 &self
                     .arbiter
@@ -68,6 +69,7 @@ impl<M: TextMeasurer> Stage<M> {
 
     pub(super) fn accent(&self, owner: &Owner) -> Color {
         match owner {
+            Owner::Overflow(_) => None,
             Owner::Activity(id) => self.arbiter.activity(id).and_then(|a| a.accent),
             Owner::Alert(id) => self.arbiter.alert(id).and_then(|(a, _)| a.accent),
         }
@@ -78,6 +80,7 @@ impl<M: TextMeasurer> Stage<M> {
     fn targets(&mut self) -> Vec<Target> {
         let expanded = self.arbiter.decision().expanded.clone().and_then(|owner| {
             let (anchor, tier, stroke) = match &owner {
+                Owner::Overflow(_) => return None,
                 Owner::Activity(id) => (
                     self.anchor_for(id)?,
                     self.arbiter.activity(id)?.views.expanded.size.into(),
@@ -322,9 +325,10 @@ impl<M: TextMeasurer> Stage<M> {
         b.exponent.target = if expanded { 3.6 } else { 2. };
         b.z = target.z;
         b.stroke = target.stroke;
+        b.drop_target =
+            !expanded && !target.anchor && matches!(flight, None | Some(Flight::Parked));
         b.bridge_motion = match flight {
             Some(Flight::Restoring | Flight::Drag) => BridgeMotion::Stretching,
-            Some(Flight::Release) => BridgeMotion::Flying,
             _ => BridgeMotion::Resting,
         };
         b.shadow.target = if expanded {
@@ -387,7 +391,14 @@ impl<M: TextMeasurer> Stage<M> {
                             .iter()
                             .filter(|p| b.segments.iter().any(|s| s.owner == p.owner))
                             .map(|p| p.rect)
-                            .reduce(Rect::union);
+                            .reduce(Rect::union)
+                            .or_else(|| {
+                                target
+                                    .segments
+                                    .iter()
+                                    .find(|p| matches!(p.owner, Owner::Overflow(_)))
+                                    .map(|p| p.rect)
+                            });
                         let dest = slots.map_or(target.rect, |r| {
                             crate::motion::translated(
                                 r,
@@ -423,10 +434,12 @@ impl<M: TextMeasurer> Stage<M> {
 
     pub(super) fn sync_content(&mut self, wheel: Option<Anchor>, handoff: bool) {
         self.cache.retain(|k, _| match &k.owner {
+            Owner::Overflow(_) => false,
             Owner::Activity(id) => self.arbiter.activity(id).is_some(),
             Owner::Alert(id) => self.arbiter.alert(id).is_some(),
         });
         if self.concealed() {
+            self.departing = None;
             self.last_targets.clear();
             self.collapse_at = None;
             self.hover_at = None;
@@ -475,7 +488,16 @@ impl<M: TextMeasurer> Stage<M> {
                 .find(|t| matches!(t.id, BlobId::Expanded(_)))
                 .map(|t| (t.id, t.segments[0].owner.clone()))
         };
-        if expansion(&targets) != expansion(&self.last_targets) {
+        let next_expansion = expansion(&targets);
+        if next_expansion != expansion(&self.last_targets) {
+            self.departing = next_expansion.and_then(|(id, owner)| {
+                let anchor = *id.anchor();
+                (matches!(owner, Owner::Activity(_))
+                    && targets
+                        .iter()
+                        .any(|t| t.id == BlobId::Anchor(anchor) && t.segments.len() > 1))
+                .then_some(anchor)
+            });
             self.collapse_at = None;
             self.entered_expanded = false;
         }
@@ -509,15 +531,8 @@ impl<M: TextMeasurer> Stage<M> {
         }
         self.retire_bodies(&targets);
         for target in &targets {
-            for (i, p) in target.segments.iter().enumerate() {
+            for p in &target.segments {
                 let mut center = p.rect.midpoint();
-                // Keep the outside content inset when the pointed Segment retains black space.
-                let spare = (p.rect.width - p.layout.size.width) * 0.5;
-                if i == 0 {
-                    center.x -= spare;
-                } else if i + 1 == target.segments.len() {
-                    center.x += spare;
-                }
                 let mut blob = target.id;
                 if let Some(flying) = self.bodies.iter().find(|b| {
                     b.merge_into.is_some_and(|a| target.id == BlobId::Anchor(a))
@@ -542,6 +557,7 @@ impl<M: TextMeasurer> Stage<M> {
             &self.bodies,
             self.now,
             self.reduced,
+            self.departing,
             wheel.or(peek.then_some(Anchor::Dock)).map(BlobId::Anchor),
         );
         self.last_targets = targets;

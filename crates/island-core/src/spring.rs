@@ -186,21 +186,25 @@ impl Spring {
     }
 
     pub fn advance(&mut self, dt: f32, preset: SpringPreset, limits: Limits) {
-        if self.is_settled() || dt.is_nan() || dt <= 0.0 {
+        self.advance_towards(self.target, dt, preset, limits);
+    }
+
+    pub fn advance_towards(&mut self, target: f32, dt: f32, preset: SpringPreset, limits: Limits) {
+        if (self.value == target && self.velocity == 0.) || dt.is_nan() || dt <= 0.0 {
             return;
         }
         let (offset, velocity) = preset.step(
-            f64::from(self.value) - f64::from(self.target),
+            f64::from(self.value) - f64::from(target),
             f64::from(self.velocity.clamp(-limits.max_speed, limits.max_speed)),
             f64::from(dt.min(0.05)),
             f64::from(limits.max_speed),
         );
         if offset.abs() < f64::from(limits.displacement) && velocity.abs() < f64::from(limits.speed)
         {
-            self.value = self.target;
+            self.value = target;
             self.velocity = 0.0;
         } else {
-            self.value = (f64::from(self.target) + offset) as f32;
+            self.value = (f64::from(target) + offset) as f32;
             self.velocity = velocity as f32;
         }
     }

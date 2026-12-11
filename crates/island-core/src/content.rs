@@ -5,8 +5,8 @@ use crate::{
     digits::Digits,
     geometry::Point,
     layout::{Layout, NodeId, Paint, Primitive, Slot, ViewPath},
-    motion::{BoxMotion, scaled, translated},
-    scene::{BlobId, Body, Presence},
+    motion::{AxisTransform, BoxMotion, scaled, translated},
+    scene::{Anchor, BlobId, Body, Presence},
     spring::{Limits, Spring},
     view::{Color, ContentTransition, Rect, Size},
 };
@@ -163,40 +163,18 @@ impl Track {
         self.handoff = None;
     }
     fn rebase(&mut self, old: &Body, new: &Body, reduced: bool) {
-        let (src, sx, sy) = old.transform(reduced);
-        let (dst, dx, dy) = new.transform(reduced);
-        let (sv, svx, svy) = old.transform_velocity(reduced);
-        let (dv, dvx, dvy) = new.transform_velocity(reduced);
-        // Equate screen position and its derivative on both sides of the
-        // parent change: screen = origin + scale * local.
-        for (s, origin, velocity, from, to, from_rate, to_rate) in [
-            (
-                &mut self.geom.x,
-                src.x - dst.x,
-                sv.x - dv.x,
-                sx,
-                dx,
-                svx,
-                dvx,
-            ),
-            (
-                &mut self.geom.y,
-                src.y - dst.y,
-                sv.y - dv.y,
-                sy,
-                dy,
-                svy,
-                dvy,
-            ),
-            (&mut self.geom.width, 0., 0., sx, dx, svx, dvx),
-            (&mut self.geom.height, 0., 0., sy, dy, svy, dvy),
-            (&mut self.geom.radius, 0., 0., sy, dy, svy, dvy),
-            (&mut self.font_scale, 0., 0., sy, dy, svy, dvy),
+        self.geom.hold_horizontal(false);
+        let [sx, sy] = old.axes(reduced);
+        let [dx, dy] = new.axes(reduced);
+        for (s, from, to) in [
+            (&mut self.geom.x, sx, dx),
+            (&mut self.geom.y, sy, dy),
+            (&mut self.geom.width, sx.length(), dx.length()),
+            (&mut self.geom.height, sy.length(), dy.length()),
+            (&mut self.geom.radius, sy.length(), dy.length()),
+            (&mut self.font_scale, sy.length(), dy.length()),
         ] {
-            let local = (origin + s.value * from) / to;
-            let speed =
-                (velocity + s.value * from_rate + s.velocity() * from - local * to_rate) / to;
-            *s = Spring::with_velocity(local, s.target, speed);
+            from.rebase(s, to);
         }
     }
     fn advance(&mut self, dt: f32, now: Duration, reduced: bool) {
@@ -296,6 +274,7 @@ impl Content {
 
     pub fn retain_hidden_owners(&mut self, arbiter: &Arbiter) {
         self.tracks.retain(|t| match &t.owner {
+            Owner::Overflow(_) => false,
             Owner::Activity(id) => arbiter.enabled(id),
             Owner::Alert(id) => arbiter.alert(id).is_some(),
         });
@@ -305,7 +284,9 @@ impl Content {
         self.tracks.retain(|t| {
             !t.blob.fullscreen_visible()
                 || match t.blob {
-                    BlobId::Anchor(_) => decision.dock.contains(&t.owner),
+                    BlobId::Anchor(a) => {
+                        t.owner == Owner::Overflow(a) || decision.dock.contains(&t.owner)
+                    }
                     BlobId::Expanded(_) => Some(&t.owner) == decision.expanded.as_ref(),
                 }
         });
@@ -317,6 +298,7 @@ impl Content {
         bodies: &[Body],
         now: Duration,
         reduced: bool,
+        departing: Option<Anchor>,
         blur: Option<BlobId>,
     ) {
         let owners: HashSet<_> = self
@@ -518,7 +500,7 @@ impl Content {
                             t.digits = digits(&p.paint, reduced);
                         }
                         t.geom.target(local, p.radius);
-                        if reduced {
+                        if reduced && !departing.is_some_and(|a| *blob == BlobId::Anchor(a)) {
                             t.geom = BoxMotion::new(local, p.radius);
                         }
                         t.progress.target = value(&p.paint);
@@ -578,7 +560,7 @@ impl Content {
         self.tracks.append(&mut next);
     }
 
-    pub fn reduce(&mut self, reduced: bool, bodies: &[Body]) {
+    pub fn reduce(&mut self, reduced: bool, bodies: &[Body], departing: Option<Anchor>) {
         for t in &mut self.tracks {
             let body = bodies.iter().find(|b| b.id == t.blob);
             if reduced {
@@ -601,7 +583,7 @@ impl Content {
                     );
                     t.geom = BoxMotion::new(rect, t.geom.radius.value * sy);
                     t.alpha.target = 0.;
-                } else {
+                } else if !departing.is_some_and(|a| t.blob == BlobId::Anchor(a)) {
                     t.geom = BoxMotion::new(destination, t.geom.radius.target);
                 }
                 t.font_scale.snap(1.);
@@ -669,10 +651,61 @@ impl Content {
             .all(|t| t.settled() && t.start.is_none_or(|at| now < at))
     }
 
-    pub fn advance(&mut self, dt: f32, now: Duration, reduced: bool, bodies: &[Body]) {
+    /// Keep the departing ink over its original slot until it clears the row.
+    /// A very short work area can place the destination in the row itself.
+    pub fn crosses_anchor(&self, source: &Body, dest: &Body, reduced: bool) -> bool {
+        if reduced {
+            return self
+                .tracks
+                .iter()
+                .any(|t| t.live && t.handoff.as_ref().is_some_and(|next| next.blob == dest.id));
+        }
+        let band = source.contour(false).rect();
+        let target = dest.geom.target_rect();
+        if target.y < band.bottom() && target.bottom() > band.y {
+            return false;
+        }
+        let (center, _, sy) = dest.transform(false);
+        self.tracks
+            .iter()
+            .filter(|t| t.blob == dest.id && t.live && t.migrating)
+            .any(|t| {
+                let local = t.geom.rect();
+                (!dest.geom.y.is_settled() || !t.geom.y.is_settled() || !t.geom.height.is_settled())
+                    && center.y + local.y * sy < band.bottom()
+                    && center.y + local.bottom() * sy > band.y
+            })
+    }
+
+    pub fn advance(
+        &mut self,
+        dt: f32,
+        now: Duration,
+        reduced: bool,
+        bodies: &[Body],
+        departing: Option<(Anchor, AxisTransform)>,
+    ) {
+        let expanded = departing.and_then(|(a, before)| {
+            bodies
+                .iter()
+                .find(|b| b.id == BlobId::Expanded(a))
+                .map(|b| (a, before, b.axes(reduced)[0]))
+        });
         for t in &mut self.tracks {
+            let departing_ink = expanded.filter(|(a, ..)| {
+                !reduced && t.live && t.migrating && t.blob == BlobId::Expanded(*a)
+            });
+            if let Some((_, before, _)) = departing_ink {
+                before.rebase(&mut t.geom.x, AxisTransform::SCREEN);
+            }
+            let waiting = departing.is_some_and(|(a, _)| t.blob == BlobId::Anchor(a))
+                || departing_ink.is_some();
+            t.geom.hold_horizontal(waiting);
             t.advance(dt, now, reduced);
-            if t.handoff.is_none() && t.geom.settled() {
+            if let Some((_, _, after)) = departing_ink {
+                AxisTransform::SCREEN.rebase(&mut t.geom.x, after);
+            }
+            if t.handoff.is_none() && departing_ink.is_none() && t.geom.settled() {
                 t.migrating = false;
                 if t.live
                     && t.fixed_center.is_some()

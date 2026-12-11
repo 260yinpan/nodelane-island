@@ -48,6 +48,7 @@ fn production_stage_draws_demo_views_restores_detached_activity_and_reaches_zero
         "Fused",
         "Minimal",
         "Minimal-Hover",
+        "Overflow",
         "Desktop-Bridge",
         "Desktop-Fused",
         "Group-Move",
@@ -71,7 +72,7 @@ fn production_stage_draws_demo_views_restores_detached_activity_and_reaches_zero
         assert!(count(line, "presents") > 0 && clusters >= 1 && blobs >= clusters);
         match name {
             "Compact" | "Compact-Hover" | "On-Demand" | "Timer-Absorbed" | "Fused" | "Minimal"
-            | "Minimal-Hover" => assert_eq!((clusters, blobs), (1, 1), "{line}"),
+            | "Minimal-Hover" | "Overflow" => assert_eq!((clusters, blobs), (1, 1), "{line}"),
             "Migration" | "Expanded-M" | "Reduced-Motion" | "Segment-Switch" => {
                 assert_eq!((clusters, blobs), (1, 2), "{line}")
             }

@@ -164,6 +164,7 @@ pub(crate) struct Body {
     pub stroke: Option<Color>,
     pub z: (u8, u64),
     pub bridge_motion: BridgeMotion,
+    pub drop_target: bool,
     pub in_expansion: bool,
     pub dirty: bool,
     pub content_revision: u64,
@@ -194,6 +195,7 @@ impl Body {
             stroke: None,
             z: (0, 0),
             bridge_motion: BridgeMotion::Resting,
+            drop_target: false,
             in_expansion: false,
             dirty: true,
             content_revision: 0,
@@ -261,6 +263,19 @@ impl Body {
             sy * self.scale_x.value + self.scale.value * reveal * self.scale_x.velocity(),
             sy,
         )
+    }
+
+    pub fn axes(&self, reduced: bool) -> [crate::motion::AxisTransform; 2] {
+        let (p, sx, sy) = self.transform(reduced);
+        let (v, vx, vy) = self.transform_velocity(reduced);
+        [(p.x, v.x, sx, vx), (p.y, v.y, sy, vy)].map(|(origin, speed, scale, scale_speed)| {
+            crate::motion::AxisTransform {
+                origin,
+                speed,
+                scale,
+                scale_speed,
+            }
+        })
     }
 
     pub fn snapshot(&self, reduced: bool) -> Option<SceneBlob> {
@@ -512,10 +527,7 @@ pub(crate) fn bridges(bodies: &mut [Body], reduced: bool, dt: f32) {
 
 impl Body {
     pub fn accepts_drop(&self) -> bool {
-        matches!(self.id, BlobId::Anchor(_))
-            && self.presence == Presence::Live
-            && self.bridge_motion == BridgeMotion::Resting
-            && !self.in_expansion
+        self.drop_target && self.presence == Presence::Live
     }
 }
 

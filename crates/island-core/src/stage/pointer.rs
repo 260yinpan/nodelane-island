@@ -6,22 +6,23 @@ impl<M: TextMeasurer> Stage<M> {
         let b = self.frame.hit(p)?;
         let mut button = None;
         let mut owner = b.owner.clone();
-        let mut overflow = false;
         if matches!(b.id, BlobId::Anchor(_))
             && let Some(body) = self.body(&b.id)
             && body.segments.len() > 1
         {
-            let slot = self.segments(&b.id).find(|s| {
-                // The closed Segment retains its seam as the collapse hit target.
-                let r = if s.rect.width < 4. {
-                    Rect::around(s.rect.midpoint(), Size::new(4., 26.))
-                } else {
-                    s.rect
-                };
-                r.contains(p.x, p.y)
-            });
-            overflow = slot.is_some_and(|s| matches!(s.kind, SegmentKind::Overflow(_)));
-            owner = slot.filter(|_| !overflow).map(|s| s.owner.clone());
+            let slot = self
+                .segments(&b.id)
+                .filter(|s| {
+                    // The closed Segment retains its seam as the collapse hit target.
+                    let r = if s.rect.width < 4. {
+                        Rect::around(s.rect.midpoint(), Size::new(4., 26.))
+                    } else {
+                        s.rect
+                    };
+                    r.contains(p.x, p.y)
+                })
+                .min_by_key(|s| s.rect.width >= 4.);
+            owner = slot.map(|s| s.owner.clone());
         }
         if let Some(body) = self.body(&b.id) {
             self.content.draw(body, self.reduced, |cmd| {
@@ -39,17 +40,17 @@ impl<M: TextMeasurer> Stage<M> {
         }
         Some(Hit {
             blob: b.id,
-            overflow,
             owner,
             button,
         })
     }
 
     pub(super) fn feedback(&mut self) {
-        let hovered = self
-            .hover
-            .as_ref()
-            .filter(|_| self.hover_at.is_none() && self.drag.is_none());
+        let hovered = self.hover.as_ref().filter(|h| {
+            self.hover_at.is_none()
+                && self.drag.is_none()
+                && self.blocked_hover.is_none_or(|(id, _)| id != h.blob)
+        });
         let pressed = self
             .pressed
             .as_ref()
@@ -96,11 +97,7 @@ impl<M: TextMeasurer> Stage<M> {
                 0.
             };
             for segment in &mut b.segments {
-                let hit = |h: &Hit| {
-                    h.blob == b.id
-                        && (h.owner.as_ref() == Some(&segment.owner)
-                            || h.overflow && matches!(segment.kind, SegmentKind::Overflow(_)))
-                };
+                let hit = |h: &Hit| h.blob == b.id && h.owner.as_ref() == Some(&segment.owner);
                 let down = multi && pressed.is_some_and(hit);
                 segment.feedback.target = if down {
                     2.
@@ -446,7 +443,21 @@ impl<M: TextMeasurer> Stage<M> {
                 }
             } else if matches!(hit.blob, BlobId::Anchor(_)) {
                 match hit.owner {
-                    Some(Owner::Activity(id)) => self.arbiter.click_activity(&id, self.now),
+                    Some(Owner::Activity(id)) => {
+                        let before = self.arbiter.decision().expanded.clone();
+                        self.arbiter.click_activity(&id, self.now);
+                        if self.arbiter.decision().expanded != before
+                            && let Some(body) = self.body_mut(&hit.blob)
+                            && body.segments.len() > 1
+                        {
+                            for s in &mut body.segments {
+                                s.feedback.snap(0.);
+                            }
+                            body.content_revision = body.content_revision.wrapping_add(1);
+                            body.dirty = true;
+                            self.blocked_hover = self.cursor.map(|p| (hit.blob, p));
+                        }
+                    }
                     Some(Owner::Alert(id)) => {
                         self.arbiter.finish(&id, AlertEndReason::User, self.now)
                     }

@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "fusion.rs"]
+mod fusion;
+
 fn advance_by(h: &mut Host, by: Duration) {
     h.now += by;
     h.stage.advance(by.as_secs_f32(), h.now);

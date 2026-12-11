@@ -8,7 +8,7 @@ mod segments;
 use crate::{
     COLLAPSE_DELAY, HOVER_DELAY, LEAVE_MARGIN, SpringPreset as Preset,
     activity::*,
-    arbiter::{Arbiter, Notice, Owner, PluginPolicy},
+    arbiter::{Arbiter, Notice, Owner, PluginPolicy, WheelSeat},
     content::{Content, ContentPlan, DrawCommand},
     geometry::{Point, Viewport, contour_gap},
     layout::{self, CompactKind, Layout, NodeId, Paint, TextMeasurer, ViewPath},
@@ -114,7 +114,6 @@ struct Park {
 
 #[derive(Clone, Debug)]
 pub struct Hit {
-    pub overflow: bool,
     pub blob: BlobId,
     pub owner: Option<Owner>,
     /// Stable callback identity and its path in the most recent snapshot.
@@ -123,11 +122,16 @@ pub struct Hit {
 impl PartialEq for Hit {
     fn eq(&self, other: &Self) -> bool {
         self.blob == other.blob
-            && self.overflow == other.overflow
             && self.owner == other.owner
             && self.button.as_ref().map(|b| &b.0) == other.button.as_ref().map(|b| &b.0)
     }
 }
+#[derive(Clone, Copy)]
+struct PeekOrigin {
+    width: f32,
+    slot: Rect,
+}
+
 struct Press {
     hit: Hit,
     clickable: bool,
@@ -191,9 +195,10 @@ pub struct Stage<M> {
     dirty: bool,
     last_targets: Vec<Target>,
     focus: HashMap<Anchor, ActivityId>,
-    wheel_at: Option<Duration>,
+    blocked_hover: Option<(BlobId, Point)>,
+    departing: Option<Anchor>,
     density_hover: Option<(BlobId, Owner)>,
-    hover_width: f32,
+    peek_origin: Option<PeekOrigin>,
     now: Duration,
 }
 
@@ -226,9 +231,10 @@ impl<M: TextMeasurer> Stage<M> {
             dirty: true,
             last_targets: Vec::new(),
             focus: HashMap::new(),
-            wheel_at: None,
+            blocked_hover: None,
+            departing: None,
             density_hover: None,
-            hover_width: 0.,
+            peek_origin: None,
             now: Duration::ZERO,
         };
         s.sync(None);
@@ -338,7 +344,7 @@ impl<M: TextMeasurer> Stage<M> {
                 if self.reduced != reduced {
                     self.reduced = reduced;
                     self.last_targets.clear();
-                    self.content.reduce(reduced, &self.bodies);
+                    self.content.reduce(reduced, &self.bodies, self.departing);
                     self.sync(None);
                 }
             }
@@ -361,7 +367,15 @@ impl<M: TextMeasurer> Stage<M> {
                 self.idle_visible = visible;
                 self.sync(None);
             }
-            Input::Move(p) => self.pointer_move(p),
+            Input::Move(p) => {
+                if self
+                    .blocked_hover
+                    .is_some_and(|(_, origin)| origin.distance(p) >= 2.)
+                {
+                    self.blocked_hover = None;
+                }
+                self.pointer_move(p);
+            }
             Input::Leave => self.leave(),
             Input::Down(p, gesture) => {
                 self.pointer_move(p);
@@ -420,6 +434,7 @@ impl<M: TextMeasurer> Stage<M> {
         }
         if hidden {
             self.release(false);
+            self.blocked_hover = None;
             self.hover = None;
             self.hover_at = None;
             self.collapse_at = None;
@@ -569,16 +584,36 @@ impl<M: TextMeasurer> Stage<M> {
         if !self.dirty && self.is_settled() {
             return false;
         }
+        if let Some(anchor) = self.departing {
+            let waiting = self
+                .body(&BlobId::Anchor(anchor))
+                .zip(self.body(&BlobId::Expanded(anchor)))
+                .is_some_and(|(source, dest)| {
+                    self.content.crosses_anchor(source, dest, self.reduced)
+                });
+            if !waiting {
+                self.departing = None;
+            }
+        }
+        let departure = self.departing.and_then(|a| {
+            self.body(&BlobId::Expanded(a))
+                .map(|b| (a, b.axes(self.reduced)[0]))
+        });
         for b in &mut self.bodies {
             let content_moving = !self.content.blob_settled(&b.id, self.now);
             if content_moving {
                 b.content_revision = b.content_revision.wrapping_add(1);
             }
             b.dirty |= !b.settled() || content_moving;
+            let waiting = self.departing.is_some_and(|a| b.id == BlobId::Anchor(a));
+            b.geom.hold_horizontal(waiting);
+            for slot in &mut b.segments {
+                slot.geom.hold_horizontal(waiting);
+            }
             b.advance(dt, self.reduced, self.now);
         }
         self.content
-            .advance(dt, self.now, self.reduced, &self.bodies);
+            .advance(dt, self.now, self.reduced, &self.bodies, departure);
         scene::bridges(&mut self.bodies, self.reduced, dt);
         self.finish_flights();
         self.bodies

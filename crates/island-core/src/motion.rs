@@ -5,6 +5,42 @@ use crate::{
     view::{Rect, Size},
 };
 
+/// One axis of a moving coordinate system. Reparenting preserves both the
+/// screen position and its derivative, including the parent scale velocity.
+#[derive(Clone, Copy)]
+pub(crate) struct AxisTransform {
+    pub origin: f32,
+    pub speed: f32,
+    pub scale: f32,
+    pub scale_speed: f32,
+}
+
+impl AxisTransform {
+    pub const SCREEN: Self = Self {
+        origin: 0.,
+        speed: 0.,
+        scale: 1.,
+        scale_speed: 0.,
+    };
+
+    pub fn length(self) -> Self {
+        Self {
+            origin: 0.,
+            speed: 0.,
+            ..self
+        }
+    }
+
+    pub fn rebase(self, s: &mut Spring, to: Self) {
+        let local = (self.origin - to.origin + s.value * self.scale) / to.scale;
+        let speed =
+            (self.speed - to.speed + s.value * self.scale_speed + s.velocity() * self.scale
+                - local * to.scale_speed)
+                / to.scale;
+        *s = Spring::with_velocity(local, s.target, speed);
+    }
+}
+
 /// Centers and extents have independent velocity, including during a reversal.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BoxMotion {
@@ -13,6 +49,8 @@ pub(crate) struct BoxMotion {
     pub width: Spring,
     pub height: Spring,
     pub radius: Spring,
+    // The normal target stays live while departing ink clears the anchor band.
+    held_x: Option<(f32, f32)>,
 }
 
 impl BoxMotion {
@@ -24,6 +62,7 @@ impl BoxMotion {
             width: Spring::new(rect.width),
             height: Spring::new(rect.height),
             radius: Spring::new(radius),
+            held_x: None,
         }
     }
     pub fn target(&mut self, rect: Rect, radius: f32) {
@@ -49,10 +88,20 @@ impl BoxMotion {
             Size::new(self.width.target, self.height.target),
         )
     }
+    pub fn hold_horizontal(&mut self, hold: bool) {
+        if hold {
+            self.held_x.get_or_insert((self.x.value, self.width.value));
+        } else {
+            self.held_x = None;
+        }
+    }
+
     pub fn advance(&mut self, dt: f32, shape: SpringPreset, position: SpringPreset) {
-        self.x.advance(dt, position, Limits::DIP);
+        let (x, width) = self.held_x.unwrap_or((self.x.target, self.width.target));
+        self.x.advance_towards(x, dt, position, Limits::DIP);
+        self.width.advance_towards(width, dt, shape, Limits::DIP);
         self.y.advance(dt, position, Limits::DIP);
-        for s in [&mut self.width, &mut self.height, &mut self.radius] {
+        for s in [&mut self.height, &mut self.radius] {
             s.advance(dt, shape, Limits::DIP);
         }
     }

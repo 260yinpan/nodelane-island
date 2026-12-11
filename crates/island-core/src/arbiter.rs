@@ -1,11 +1,17 @@
 //! Event-driven arbitration of the Dock and its single attached expansion (ADR-0008).
-use crate::activity::*;
+use crate::{activity::*, scene::Anchor};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Owner {
     Activity(ActivityId),
     Alert(AlertId),
+    Overflow(Anchor),
+}
+
+pub(crate) enum WheelSeat {
+    Residents,
+    Activity(ActivityId),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -314,7 +320,7 @@ impl Arbiter {
     pub(crate) fn priority(&self, owner: &Owner) -> u8 {
         match owner {
             Owner::Activity(id) => self.activities[id].priority,
-            Owner::Alert(_) => u8::MAX,
+            Owner::Alert(_) | Owner::Overflow(_) => u8::MAX,
         }
     }
 
@@ -565,41 +571,80 @@ impl Arbiter {
     }
 
     pub fn rotate(&mut self, reverse: bool, now: Duration) {
+        self.rotate_seat(Anchor::Dock, Vec::new(), None, reverse, now);
+    }
+
+    pub(crate) fn rotate_seat(
+        &mut self,
+        anchor: Anchor,
+        residents: Vec<ActivityId>,
+        current: Option<&ActivityId>,
+        reverse: bool,
+        now: Duration,
+    ) -> Option<WheelSeat> {
         self.expire(now);
         if self.hidden
             || self.decision.expanded.is_some()
             || self.wheel_at.is_some_and(|at| now < at)
         {
-            return;
+            return None;
         }
+        let next = self.select_seat(anchor, residents, current, reverse, now)?;
         self.wheel_at = Some(now.saturating_add(Duration::from_millis(140)));
-        self.select_next(reverse, now);
+        Some(next)
     }
 
-    fn select_next(&mut self, reverse: bool, now: Duration) {
-        let demand: Vec<_> = self
-            .ranked()
-            .into_iter()
-            .filter(|a| a.resident == Residency::OnDemand)
-            .collect();
-        let n = demand.len() + 1;
-        let current = demand
-            .iter()
-            .position(|a| self.on_demand.contains(&a.snapshot.id))
-            .map_or(0, |i| i + 1);
-        let next = if reverse {
-            (current + n - 1) % n
+    fn select_seat(
+        &mut self,
+        anchor: Anchor,
+        residents: Vec<ActivityId>,
+        current: Option<&ActivityId>,
+        reverse: bool,
+        now: Duration,
+    ) -> Option<WheelSeat> {
+        let mut seats: Vec<_> = residents.into_iter().map(WheelSeat::Activity).collect();
+        let dock = anchor == Anchor::Dock;
+        if dock {
+            if seats.is_empty() {
+                seats.push(WheelSeat::Residents);
+            }
+            seats.extend(
+                self.ranked()
+                    .into_iter()
+                    .filter(|a| a.resident == Residency::OnDemand)
+                    .map(|a| WheelSeat::Activity(a.snapshot.id.clone())),
+            );
+        }
+        let n = seats.len();
+        if n < 2 {
+            return None;
+        }
+        let current = if dock {
+            self.on_demand.last().or(current)
         } else {
-            (current + 1) % n
+            current
         };
-        self.on_demand = next
-            .checked_sub(1)
-            .map(|i| demand[i].snapshot.id.clone())
-            .into_iter()
-            .collect();
-        self.return_at = None;
-        self.dock_inside = true;
-        self.reconcile(now);
+        let i = seats
+            .iter()
+            .position(|seat| matches!(seat, WheelSeat::Activity(id) if Some(id) == current))
+            .unwrap_or(0);
+        let next = seats.swap_remove(if reverse {
+            (i + n - 1) % n
+        } else {
+            (i + 1) % n
+        });
+        if dock {
+            self.on_demand.clear();
+            if let WheelSeat::Activity(id) = &next
+                && self.activities[id].resident == Residency::OnDemand
+            {
+                self.on_demand.push(id.clone());
+            }
+            self.return_at = None;
+            self.dock_inside = true;
+            self.reconcile(now);
+        }
+        Some(next)
     }
 
     pub fn dock_hover(&mut self, inside: bool, now: Duration) {
@@ -640,7 +685,7 @@ impl Arbiter {
             if self.decision.expanded.is_some() {
                 self.close(now);
             } else {
-                self.select_next(false, now);
+                self.select_seat(Anchor::Dock, Vec::new(), None, false, now);
             }
         }
     }

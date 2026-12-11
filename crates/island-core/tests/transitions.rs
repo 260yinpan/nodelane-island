@@ -897,3 +897,93 @@ fn replacing_a_banner_keeps_each_outgoing_and_incoming_layers_accent() {
         );
     }
 }
+
+#[test]
+fn migrating_ink_clears_the_anchor_before_siblings_fill_its_slot() {
+    for above in [false, true] {
+        for reduced in [false, true] {
+            for frame_ms in [4, 8, 16] {
+                let mut h = Host::new(reduced);
+                let source = ActivityId::new("sample", "source");
+                let neighbour = ActivityId::new("sample", "neighbour");
+                if above {
+                    h.input(Input::Restore(DetachedGroup {
+                        members: vec![source.clone(), neighbour.clone()],
+                        placement: Placement::clamped(0.65, 0.95),
+                    }));
+                }
+                let tile = |width, name: &str| View::canvas(width, 22., vec![]).key(name);
+                let moving = tile(26., "moving");
+                for (id, priority, views) in [
+                    (
+                        source.clone(),
+                        2,
+                        ActivityViews {
+                            compact_leading: Some(tile(96., "leading")),
+                            compact_trailing: Some(moving.clone()),
+                            expanded: ExpandedViews {
+                                leading: Some(tile(40., "leading")),
+                                trailing: Some(moving),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        neighbour,
+                        1,
+                        ActivityViews {
+                            compact_leading: Some(tile(22., "staying")),
+                            compact_trailing: Some(tile(42., "label")),
+                            ..Default::default()
+                        },
+                    ),
+                ] {
+                    h.input(Input::Command(HostCommand::Upsert(Box::new(
+                        ActivitySnapshot {
+                            id,
+                            channel: "default".into(),
+                            priority,
+                            accent: None,
+                            views,
+                        },
+                    ))));
+                }
+                h.settle();
+                let anchor = BlobId::Anchor(h.stage.anchor_for(&source).unwrap());
+                let at = h.stage.segments(&anchor).next().unwrap().rect.midpoint();
+                h.input(Input::Down(at, Gesture::Left));
+                h.input(Input::Up(at));
+                let mut samples = 0;
+                while h.tick(frame_ms) {
+                    let residents = [h.samples("staying")[0].rect, h.samples("label")[0].rect];
+                    for ink in h.samples("moving").into_iter().chain(h.samples("leading")) {
+                        let r = ink.rect;
+                        for staying in residents {
+                            assert!(
+                                r.right() <= staying.x
+                                    || r.x >= staying.right()
+                                    || r.bottom() <= staying.y
+                                    || r.y >= staying.bottom(),
+                                "above={above} reduced={reduced} sample={samples}: {r:?} crosses {staying:?}"
+                            );
+                        }
+                    }
+                    samples += 1;
+                    assert!(samples < 2000 / frame_ms, "migration must settle");
+                }
+                assert!(samples > 1);
+                let end = &h.samples("moving")[0];
+                let row = &h.samples("staying")[0].rect;
+                assert_eq!(end.blob, BlobId::Expanded(*anchor.anchor()));
+                assert!(if above {
+                    end.rect.bottom() < row.y
+                } else {
+                    end.rect.y > row.bottom()
+                });
+                assert!(h.stage.is_settled());
+                assert!(!h.tick(1000));
+            }
+        }
+    }
+}

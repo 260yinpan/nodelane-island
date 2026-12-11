@@ -50,6 +50,7 @@ impl DemoFrame<'_> {
     fn owner(&self) -> Option<&str> {
         match self.stage().arbiter().decision().dock.first()? {
             Owner::Activity(id) | Owner::Alert(id) => Some(&id.id),
+            Owner::Overflow(_) => None,
         }
     }
     fn button(&self, key: &str) -> Result<(), Error> {
@@ -135,6 +136,7 @@ enum Step {
     Redock,
     Narrow,
     Widen(&'static str, Point),
+    Overflow,
     DesktopFused,
     GroupMove,
     GroupParked,
@@ -150,6 +152,7 @@ pub(crate) struct Probe {
     options: Smoke,
     step: Step,
     timeout: Duration,
+    migration_samples: usize,
     frames: Vec<(&'static str, Pixels)>,
     idle: Option<(Duration, u64, u64, Duration)>,
 }
@@ -159,6 +162,7 @@ impl Probe {
             options,
             step: Step::Compact,
             timeout: Duration::from_secs(30),
+            migration_samples: 0,
             frames: Vec::new(),
             idle: None,
         }
@@ -208,6 +212,10 @@ impl DesktopProbe for Probe {
         let active = |name: &str| {
             s.expanded().is_some_and(|b|matches!(&b.owner,Some(Owner::Activity(id)|Owner::Alert(id)) if id.id.as_ref()==name))
         };
+        if matches!(self.step, Migration | Expanded) && active("music") {
+            check_departing_ink(&s)?;
+            self.migration_samples += 1;
+        }
         let next = match self.step {
             Compact
                 if settled
@@ -276,6 +284,10 @@ impl DesktopProbe for Probe {
                     ));
                 }
                 check_ink(&s, &p, &["image", "text", "symbol", "canvas", "button"])?;
+                println!(
+                    "migration_samples={} sibling_overlaps=0",
+                    self.migration_samples
+                );
                 self.record("Expanded-M", p);
                 s.reduced_motion(true)?;
                 Reduced
@@ -596,6 +608,38 @@ impl DesktopProbe for Probe {
                     ));
                 }
                 self.capture("Minimal-Hover", &s)?;
+                s.move_pointer(Point::new(0., 0.), false)?;
+                s.work_width(Some(200))?;
+                Overflow
+            }
+            Overflow
+                if settled
+                    && s.stage()
+                        .segments(&s.dock()?.id)
+                        .any(|s| matches!(s.kind, SegmentKind::Overflow(_))) =>
+            {
+                let dock = s.dock()?;
+                let slot = s
+                    .stage()
+                    .segments(&dock.id)
+                    .last()
+                    .ok_or(Error::Check("missing counter"))?;
+                let mut centered = false;
+                s.stage().draw_commands(|cmd| {
+                    if let Paint::Text(run) = cmd.paint
+                        && *cmd.owner == Owner::Overflow(Anchor::Dock)
+                    {
+                        centered = run.text.style == island_core::view::TextStyle::Metric
+                            && cmd.rect.midpoint().distance(slot.rect.midpoint()) < 0.05;
+                    }
+                });
+                if !centered || (dock.contour.rect().right() - slot.rect.right() - 4.).abs() > 0.05
+                {
+                    return Err(Error::Check("overflow metric or end cap inset"));
+                }
+                let p = self.save("Overflow", &s)?;
+                check_ink(&s, &p, &["text"])?;
+                self.record("Overflow", p);
                 s.work_width(None)?;
                 Lift(0)
             }
@@ -739,6 +783,36 @@ fn pixel_at(p: &Pixels, scale: f32, point: Point) -> [u8; 4] {
     }
     let i = (y as usize * p.width as usize + x as usize) * 4;
     p.bgra[i..i + 4].try_into().expect("BGRA pixel")
+}
+
+fn check_departing_ink(s: &DemoFrame<'_>) -> Result<(), Error> {
+    let dock = s.dock()?;
+    if s.stage()
+        .segments(&dock.id)
+        .any(|slot| slot.surface_alpha > 0.)
+    {
+        return Err(Error::Check("passive hover during Segment migration"));
+    }
+    let mut collision = false;
+    s.stage().draw_commands(|departing| {
+        if departing.migrating && matches!(departing.blob, BlobId::Expanded(Anchor::Dock)) {
+            let a = departing.rect;
+            s.stage().draw_commands(|resident| {
+                let b = resident.rect;
+                collision |= resident.blob == &dock.id
+                    && resident.owner != departing.owner
+                    && a.x < b.right()
+                    && a.right() > b.x
+                    && a.y < b.bottom()
+                    && a.bottom() > b.y;
+            });
+        }
+    });
+    if collision {
+        Err(Error::Check("migrating ink crossed a resident Segment"))
+    } else {
+        Ok(())
+    }
 }
 
 fn check_ink(s: &DemoFrame<'_>, p: &Pixels, kinds: &[&str]) -> Result<(), Error> {

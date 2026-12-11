@@ -6,7 +6,9 @@ impl<M: TextMeasurer> Stage<M> {
         GroupId(self.order)
     }
 
-    pub(super) fn restore_group(&mut self, group: DetachedGroup) {
+    pub(super) fn restore_group(&mut self, mut group: DetachedGroup) {
+        let mut seen = std::collections::HashSet::new();
+        group.members.retain(|id| seen.insert(id.clone()));
         if group.members.is_empty() {
             return;
         }
@@ -126,9 +128,6 @@ impl<M: TextMeasurer> Stage<M> {
                     reservation: self.order,
                     order: self.order,
                 });
-                if park.flight == Flight::Parked && center != park.center {
-                    park.flight = Flight::Release;
-                }
                 park.center = center;
                 park.size = size;
                 park.requested = Some(request);

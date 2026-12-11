@@ -74,7 +74,7 @@ impl<M: TextMeasurer> Stage<M> {
                     .size
                     .into(),
             )),
-            Owner::Alert(_) => LayoutPeer::None,
+            Owner::Alert(_) | Owner::Overflow(_) => LayoutPeer::None,
         };
         self.layout(owner, form, peer)
     }
@@ -163,58 +163,102 @@ impl<M: TextMeasurer> Stage<M> {
             .enumerate()
             .map(|(i, o)| self.segment_plan(o, Form::segment(i == 0, i + 1 == count, budget)))
             .collect();
-        let held = if self
-            .density_hover
-            .as_ref()
-            .is_some_and(|(b, _)| *b == BlobId::Anchor(anchor))
-        {
-            self.hover_width.min(budget)
-        } else {
-            0.
-        };
-        self.fit_segments(&mut plans, focus, budget, held, expanded.map(|(o, _)| o));
-        // Choose the density of the intact capsule first. Removing migrated ink
-        // must not change which Presentations its siblings use.
+        let peek = self.peek_origin.filter(|_| {
+            expanded.is_none()
+                && self
+                    .density_hover
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == BlobId::Anchor(anchor))
+        });
+        let pointed = plans[focus].owner.clone();
+        self.fit_segments(
+            anchor,
+            &mut plans,
+            focus,
+            budget,
+            peek.is_some(),
+            expanded.map(|(o, _)| o),
+        );
+        // Density comes from the intact capsule. Optical padding comes from the
+        // visible ends after the opened Segment has given up its migrated ink.
         if let Some((owner, tier)) = expanded
             && let Some(p) = plans.iter_mut().find(|p| p.owner == *owner)
         {
-            p.layout = self.layout(owner, p.form, LayoutPeer::Omit(tier));
-            if p.form == Form::Minimal && !p.layout.has_elements() {
-                let mut closed = (*p.layout).clone();
-                closed.size.width = 0.;
-                p.layout = Arc::new(closed);
+            self.omit_migrated(p, tier);
+        }
+        let first = plans.iter().position(|p| p.layout.size.width > 0.);
+        let last = plans.iter().rposition(|p| p.layout.size.width > 0.);
+        for (i, p) in plans.iter_mut().enumerate() {
+            if let Form::Compact(_, limit) = p.form
+                && p.layout.size.width > 0.
+            {
+                let form = Form::segment(Some(i) == first, Some(i) == last, f32::from_bits(limit));
+                if form != p.form {
+                    self.change_form(p, form);
+                    if let Some((owner, tier)) = expanded
+                        && p.owner == *owner
+                    {
+                        self.omit_migrated(p, tier);
+                    }
+                }
             }
         }
         let natural = capsule_width(&plans);
-        let slack = if expanded.is_none() {
-            (held - natural).max(0.)
-        } else {
-            0.
-        };
-        let width = natural + slack;
+        let width = peek.map_or(natural, |origin| natural.max(origin.width.min(budget)));
+        let slack = width - natural;
         let mut x = 4. - width * 0.5;
-        for p in &mut plans {
-            let extra = if self
-                .density_hover
-                .as_ref()
-                .is_some_and(|(b, o)| *b == BlobId::Anchor(anchor) && *o == p.owner)
+        let mut visible = false;
+        for (i, p) in plans.iter_mut().enumerate() {
+            let w = p.layout.size.width;
+            if w == 0. {
+                let seam = x + if visible && last.is_some_and(|last| i < last) {
+                    2.
+                } else {
+                    0.
+                };
+                p.rect = Rect::new(seam, -13., 0., 26.);
+                continue;
+            }
+            if visible {
+                x += 4.;
+            }
+            visible = true;
+            if let Some(origin) = peek
+                && p.owner == pointed
             {
-                slack
+                // Keep the old Minimal interval inside the tight hover surface.
+                // Any surplus left by its neighbours stays black, outside the slot.
+                let left = if first == Some(i) {
+                    0.
+                } else if last == Some(i) {
+                    slack
+                } else {
+                    (origin.slot.midpoint().x - w * 0.5 - x).clamp(0., slack)
+                };
+                p.rect = Rect::new(x + left, -13., w, 26.);
+                x += slack + w;
             } else {
-                0.
-            };
-            p.rect = Rect::new(x, -13., p.layout.size.width + extra, 26.);
-            x = p.rect.right() + 4.;
+                p.rect = Rect::new(x, -13., w, 26.);
+                x += w;
+            }
         }
         (plans, Size::new(width, 34.))
     }
 
+    fn omit_migrated(&mut self, p: &mut SegmentPlan, tier: ExpandedTier) {
+        p.layout = self.layout(&p.owner, p.form, LayoutPeer::Omit(tier));
+        if p.form == Form::Minimal && !p.layout.has_elements() {
+            Arc::make_mut(&mut p.layout).size.width = 0.;
+        }
+    }
+
     fn fit_segments(
         &mut self,
+        anchor: Anchor,
         plans: &mut Vec<SegmentPlan>,
         focus: usize,
         budget: f32,
-        held: f32,
+        peeking: bool,
         expanded: Option<&Owner>,
     ) {
         let mut width = capsule_width(plans);
@@ -227,43 +271,38 @@ impl<M: TextMeasurer> Stage<M> {
         order.sort_unstable_by_key(|&i| {
             (self.arbiter.priority(&plans[i].owner), std::cmp::Reverse(i))
         });
-        for &i in &order {
-            let p = &mut plans[i];
-            let saved = p.layout.size.width - 26.;
-            if saved <= 0. {
-                continue;
+        if peeking {
+            for &i in &order {
+                let p = &mut plans[i];
+                if self.body(&BlobId::Anchor(anchor)).is_some_and(|b| {
+                    b.segments
+                        .iter()
+                        .any(|s| s.owner == p.owner && s.kind == SegmentKind::Minimal)
+                }) {
+                    width -= p.layout.size.width - 26.;
+                    self.change_form(p, Form::Minimal);
+                }
             }
-            self.change_form(p, Form::Minimal);
-            width -= saved;
+        }
+        for i in order {
             if width <= budget {
                 break;
             }
+            let p = &mut plans[i];
+            let saved = p.layout.size.width - 26.;
+            if saved > 0. {
+                self.change_form(p, Form::Minimal);
+                width -= saved;
+            }
         }
         if width > budget {
-            self.fold_tail(plans, focus, width, budget, expanded);
-        } else if held > width {
-            // A wide neighbour may release enough space for another complete seat.
-            let mut free = held - width;
-            let n = plans.len();
-            for &i in order.iter().rev() {
-                let p = &mut plans[i];
-                if p.form != Form::Minimal {
-                    continue;
-                }
-                let form = Form::segment(i == 0, i + 1 == n, budget);
-                let full = self.segment_layout(&p.owner, form);
-                let extra = full.size.width - p.layout.size.width;
-                if extra <= free {
-                    p.form = form;
-                    p.layout = full;
-                    free -= extra;
-                }
-            }
+            self.fold_tail(anchor, plans, focus, width, budget, expanded);
         }
     }
 
     fn fold_tail(
         &mut self,
+        anchor: Anchor,
         plans: &mut Vec<SegmentPlan>,
         focus: usize,
         mut width: f32,
@@ -273,7 +312,6 @@ impl<M: TextMeasurer> Stage<M> {
         let protected = plans[focus].owner.clone();
         let mut end = plans.len();
         let mut count = 0;
-        let mut folded = None;
         while let Some(i) = plans[..end].iter().rposition(|p| {
             p.owner != protected
                 && Some(&p.owner) != expanded
@@ -281,10 +319,9 @@ impl<M: TextMeasurer> Stage<M> {
         }) {
             let removed = plans.remove(i);
             width -= removed.layout.size.width + 4.;
-            folded = Some(removed.owner);
             end = i;
             count += 1;
-            // The first survivor touches the left end cap. The right end now belongs to +K.
+            // The right end now belongs to the counter.
             let last = plans.len() - 1;
             for i in [Some(0), (last != 0).then_some(last)].into_iter().flatten() {
                 let p = &mut plans[i];
@@ -295,17 +332,26 @@ impl<M: TextMeasurer> Stage<M> {
                     width += p.layout.size.width;
                 }
             }
-            if width < budget && width + self.overflow_layout(count).size.width + 4. <= budget {
+            if width + self.overflow_layout(count).size.width + 4. <= budget {
                 break;
             }
         }
-        let counter = folded.map(|owner| self.segment_plan(owner, Form::Overflow(count)));
+        let counter =
+            (count > 0).then(|| self.segment_plan(Owner::Overflow(anchor), Form::Overflow(count)));
         let extra = counter.as_ref().map_or(0., |p| p.layout.size.width + 4.);
         if width + extra > budget {
             let n = plans.len();
-            let share = (budget - extra - 4. - 4. * n as f32) / n as f32;
-            for (i, p) in plans.iter_mut().enumerate() {
-                self.change_form(p, Form::segment(i == 0, i + 1 == n && count == 0, share));
+            let minimal = plans.iter().filter(|p| p.form == Form::Minimal).count();
+            if n > minimal {
+                let share = (budget - extra - 4. - 4. * n as f32 - 26. * minimal as f32)
+                    / (n - minimal) as f32;
+                for (i, p) in plans
+                    .iter_mut()
+                    .enumerate()
+                    .filter(|(_, p)| matches!(p.form, Form::Compact(..)))
+                {
+                    self.change_form(p, Form::segment(i == 0, i + 1 == n && count == 0, share));
+                }
             }
         }
         plans.extend(counter);
@@ -325,20 +371,23 @@ impl<M: TextMeasurer> Stage<M> {
             .filter(|h| {
                 self.hover_at.is_none()
                     && self.drag.is_none()
+                    && self.blocked_hover.is_none_or(|(id, _)| id != h.blob)
+                    && !matches!(h.owner, Some(Owner::Overflow(_)))
                     && matches!(h.blob, BlobId::Anchor(_))
             })
             .and_then(|h| h.owner.as_ref().map(|o| (h.blob, o.clone())));
         if new != self.density_hover {
-            self.hover_width = new
-                .as_ref()
-                .and_then(|(id, owner)| {
-                    self.body(id).filter(|b| {
-                        b.segments
-                            .iter()
-                            .any(|s| s.owner == *owner && s.kind == SegmentKind::Minimal)
-                    })
+            self.peek_origin = new.as_ref().and_then(|(id, owner)| {
+                let b = self.body(id)?;
+                let s = b
+                    .segments
+                    .iter()
+                    .find(|s| s.owner == *owner && s.kind == SegmentKind::Minimal)?;
+                Some(PeekOrigin {
+                    width: b.geom.width.value,
+                    slot: s.geom.rect(),
                 })
-                .map_or(0., |b| b.geom.width.value);
+            });
             self.density_hover = new;
             if !self.placements.is_empty() {
                 self.update_parking();
@@ -348,49 +397,42 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn rotate(&mut self, anchor: Anchor, reverse: bool) {
-        if self.arbiter.hidden()
-            || self.arbiter.decision().expanded.is_some()
-            || self.wheel_at.is_some_and(|at| self.now < at)
-        {
-            return;
-        }
         let overflow = self
             .segments(&BlobId::Anchor(anchor))
             .any(|s| matches!(s.kind, SegmentKind::Overflow(_)));
-        let before = self.arbiter.decision().dock.clone();
-        if anchor == Anchor::Dock {
-            self.arbiter.rotate(reverse, self.now);
-        }
-        self.density_hover = None;
-        self.hover_width = 0.;
-        if overflow && (anchor != Anchor::Dock || self.arbiter.on_demand().is_empty()) {
+        let mut residents = Vec::new();
+        let mut current = None;
+        if overflow {
             let owners = self.owners(anchor);
-            let ids: Vec<_> = owners
-                .iter()
-                .filter_map(|o| {
-                    if let Owner::Activity(id) = o {
-                        Some(id)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            if !ids.is_empty() {
-                let i = ids
-                    .iter()
-                    .position(|id| Some(*id) == self.focus.get(&anchor))
-                    .unwrap_or(0);
-                let i = if reverse {
-                    (i + ids.len() - 1) % ids.len()
-                } else {
-                    (i + 1) % ids.len()
-                };
-                self.focus.insert(anchor, ids[i].clone());
+            let focus = self.focus_index(anchor, &owners, None);
+            if let Owner::Activity(id) = &owners[focus] {
+                current = Some(id.clone());
             }
-        } else if before == self.arbiter.decision().dock {
-            return;
+            residents.extend(owners.into_iter().filter_map(|o| match o {
+                Owner::Activity(id)
+                    if anchor != Anchor::Dock || !self.arbiter.on_demand().contains(&id) =>
+                {
+                    Some(id)
+                }
+                _ => None,
+            }));
         }
-        self.wheel_at = Some(self.now.saturating_add(Duration::from_millis(140)));
+        let Some(seat) =
+            self.arbiter
+                .rotate_seat(anchor, residents, current.as_ref(), reverse, self.now)
+        else {
+            return;
+        };
+        self.density_hover = None;
+        self.peek_origin = None;
+        match seat {
+            WheelSeat::Activity(id) if overflow => {
+                self.focus.insert(anchor, id);
+            }
+            _ => {
+                self.focus.remove(&anchor);
+            }
+        }
         if !self.reduced
             && let Some(b) = self.body_mut(&BlobId::Anchor(anchor))
         {
@@ -404,7 +446,12 @@ impl<M: TextMeasurer> Stage<M> {
 }
 
 fn capsule_width(plans: &[SegmentPlan]) -> f32 {
-    4. + plans.iter().map(|p| p.layout.size.width + 4.).sum::<f32>()
+    4. + plans
+        .iter()
+        .map(|p| p.layout.size.width)
+        .filter(|w| *w > 0.)
+        .map(|w| w + 4.)
+        .sum::<f32>()
 }
 
 impl Form {
