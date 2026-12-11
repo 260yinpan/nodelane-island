@@ -6,14 +6,20 @@
 @version     0.1.0
 @author      Island
 @api         1
+@icon        Mic
 ==/IslandPlugin==
 
 ==Settings==
-show_app_name = true
+[show_app_name]
+type = "toggle"
+label = "显示占用应用名称"
+default = true
 ==/Settings==
 
 ==Channels==
 [capture]
+label = "摄像头与麦克风"
+description = "应用占用摄像头或麦克风时显示。"
 kind     = "activity"
 resident = "always"
 ==/Channels==
@@ -221,6 +227,18 @@ end
 
 local watches = {}
 local act
+
+island.preview(function(request)
+  if request.kind == "activity" and request.channel == "capture" then
+    local show = island.settings.show_app_name
+    return { view = views {
+      cam = true, mic = true,
+      compact_app = show and "相机 +1" or "音视频",
+      expanded_app = show and "相机、录音机" or "摄像头与麦克风",
+      cam_app = show and "相机" or camera.status, mic_app = show and "录音机" or microphone.status,
+    }, accent = camera.accent }
+  end
+end)
 
 local function same_state(previous, state)
   for field, value in pairs(state) do

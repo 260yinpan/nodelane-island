@@ -7,7 +7,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-fn entry(id: &str, sections: &str, body: &str) -> String {
+pub(super) fn entry(id: &str, sections: &str, body: &str) -> String {
     format!(
         "--[[\n==IslandPlugin==\n@id {id}\n@name Test\n@version 1\n@api 1\n==/IslandPlugin==\n{sections}]]\n{body}"
     )
@@ -110,6 +110,22 @@ fn scans_only_entries_in_each_root_and_keeps_the_first_valid_id() {
 
     let found = discover(&f.dir).unwrap();
     assert_eq!(found.plugins.len(), 3, "{:?}", found.plugins);
+    assert_eq!(found.rejected.len(), 2);
+    for (diagnostic, rejected) in found
+        .rejected
+        .iter()
+        .zip([default.join("b.lua"), relative.join("aa.lua")])
+    {
+        assert_eq!(diagnostic.path, rejected);
+        assert_eq!(diagnostic.line, Some(3));
+        assert!(diagnostic.reason.contains("duplicate @id"));
+        assert!(
+            diagnostic
+                .reason
+                .contains(default.join("a.lua").to_str().unwrap())
+        );
+        assert!(!diagnostic.retains_source(&diagnostic.path));
+    }
     for (id, source) in [
         ("dup", default.join("a.lua")),
         ("directory", relative.join("some dir/init.lua")),
@@ -123,6 +139,9 @@ fn scans_only_entries_in_each_root_and_keeps_the_first_valid_id() {
             source.canonicalize().unwrap()
         );
         assert_eq!(plugin.policy.channels.len(), 2);
+        assert!(plugin.schema.is_empty());
+        assert_eq!(plugin.channel_meta["default"].label, None);
+        assert_eq!(plugin.channel_meta["alert"].description, None);
         assert_eq!(
             plugin.policy.channels["default"],
             ChannelPolicy::DEFAULT_ACTIVITY
@@ -152,26 +171,49 @@ fn merges_settings_and_channel_overrides_and_starts_with_the_discovered_source()
 @author 测试作者
 @version 0.2.1
 @description text--with-dashes
+@icon assets/icon.png
 ==/IslandPlugin==
 ==Channels==
 [live]
 kind = "activity"
 resident = "on_demand"
+label = "状态"
+description = "显示当前状态"
 [message]
 kind = "alert"
 level = "peek"
 ==/Channels==
 ==Settings==
-caption = """first
+[caption]
+type = "custom"
+label = "Caption"
+default = """first
 ==/Settings==
 last"""
-enabled = "plugin setting"
-rows = [ { n = 1 }, { n = 2 } ]
-stamp = 2001-02-03T04:05:06Z
-limit = 9223372036854775807
+[enabled]
+type = "text"
+label = "Enabled"
+default = "plugin setting"
+[rows]
+type = "custom"
+label = "Rows"
+default = [ { n = 1 }, { n = 2 } ]
+[stamp]
+type = "custom"
+label = "Stamp"
+default = 2001-02-03T04:05:06Z
+[limit]
+type = "number"
+label = "Limit"
+default = 9223372036854775807
 [options]
-color = "#123456"
-width = 99
+type = "custom"
+label = "Options"
+default = { color = "#123456", width = 99 }
+[extra]
+type = "toggle"
+label = "Extra"
+default = false
 ==/Settings==
 ]==]
 local s = island.settings
@@ -221,6 +263,18 @@ extra = true
     assert_eq!(plugin.api, 1);
     assert_eq!(plugin.author.as_deref(), Some("测试作者"));
     assert_eq!(plugin.description.as_deref(), Some("text--with-dashes"));
+    assert_eq!(
+        plugin.icon,
+        Some(island_core::prefs::PluginIcon::Asset(
+            "assets/icon.png".into()
+        ))
+    );
+    assert_eq!(plugin.channel_meta["live"].label.as_deref(), Some("状态"));
+    assert_eq!(
+        plugin.channel_meta["live"].description.as_deref(),
+        Some("显示当前状态")
+    );
+    assert_eq!(plugin.channel_meta["message"].label, None);
     assert_eq!(plugin.policy.priority, Some(80));
     assert_eq!(plugin.policy.channels.len(), 2);
     assert_eq!(
@@ -355,6 +409,14 @@ fn rejects_bad_headers_without_executing_them_and_continues_with_other_plugins()
 
     let found = discover(&f.dir).unwrap();
     assert_eq!(found.plugins.len(), 2, "{:?}", found.plugins);
+    let config_error = found
+        .rejected
+        .iter()
+        .find(|e| e.path == f.dir.join("config.toml"))
+        .unwrap();
+    assert_eq!(config_error.line, Some(4), "{config_error:?}");
+    assert!(config_error.reason.contains("bad-config"));
+    assert!(config_error.retains_source(&plugins.join("bad-config.lua")));
     assert!(
         !found
             .plugins

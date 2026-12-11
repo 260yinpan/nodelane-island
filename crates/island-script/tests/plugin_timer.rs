@@ -3,6 +3,8 @@
 mod files;
 #[path = "../src/fs_retry.rs"]
 mod fs_retry;
+#[path = "common/preview.rs"]
+mod preview;
 
 use files::Files;
 use island_core::{
@@ -258,6 +260,8 @@ fn discovery_initial_layout_and_migration() {
     assert_eq!(spec.policy.channels["done"], ChannelPolicy::DEFAULT_ALERT);
 
     let timer = next_timer(&host);
+    preview::check(&host, "timer", "timer", "正在倒计时");
+    preview::check(&host, "timer", "done", "计时结束");
     let views = &timer.snapshot.views;
     let expanded = &timer.layout;
     let accent = Color::rgb(0xff9f0a);
@@ -395,7 +399,6 @@ fn presets_wrap_and_hot_settings_change_the_time_controls_and_accent() {
 
 #[test]
 fn invalid_startup_settings_use_defaults_and_empty_presets_use_minutes() {
-    // Integers beyond 2^53 reach the VM as int64_t cdata.
     let (_files, mut host) =
         open("minutes = 9223372036854775807\nstep_seconds = {}\npresets = false\naccent = 42");
     let initial = next_timer(&host);
@@ -454,7 +457,7 @@ fn settings_can_publish_the_activity_after_its_first_publication_fails() {
 
 #[test]
 fn a_large_finite_step_still_allows_a_one_second_tick() {
-    let (_files, mut host) = open("minutes = '-0.0'\nstep_seconds = 9223372036854775807");
+    let (_files, mut host) = open("minutes = -0.0\nstep_seconds = 9223372036854775807");
     let zero = next_timer(&host);
     zero.assert_preset("0", "00:00");
     zero.click(&host, "add");
@@ -471,11 +474,17 @@ fn a_large_finite_step_still_allows_a_one_second_tick() {
 
 #[test]
 fn presets_cycle_in_first_seen_order_after_clamping() {
-    let (_files, mut host) = open(
+    let (_files, mut host) = open("");
+    next_timer(&host);
+    // Exercise the plugin's own defensive handling through a low-level Settings event.
+    let mut raw = host.plugins()[0].settings.clone();
+    raw.extend(
         "minutes = -3\nstep_seconds = -7\n\
-         presets = [-9223372036854775808, 2, 0, -1, '2', 0.5, inf, -inf, nan, 'bad', true]",
+        presets = [-9223372036854775808, 2, 0, -1, '2', 0.5, inf, -inf, nan, 'bad', true]"
+            .parse::<toml::Table>()
+            .unwrap(),
     );
-    let mut timer = next_timer(&host);
+    let mut timer = update_settings(&mut host, raw);
     timer.assert_preset("0", "00:00");
     assert_eq!(button_label(&timer.layout, "add"), "+1 秒");
     // A malformed replacement must keep the previously normalized sequence.
@@ -515,7 +524,7 @@ fn dark_accents_are_legible_in_the_activity_and_its_views() {
 
 #[test]
 fn running_timer_keeps_ticking_through_invalid_and_corrected_settings() {
-    let (_files, mut host) = open("minutes = 1\nstep_seconds = 7\naccent = '#64D2FFCC'");
+    let (_files, mut host) = open("minutes = 1\nstep_seconds = 7\naccent = '#64D2FF'");
     next_timer(&host).click(&host, "toggle");
     let running = next_timer(&host);
     assert_eq!(running.text("sub"), "正在倒计时");
@@ -538,7 +547,7 @@ fn running_timer_keeps_ticking_through_invalid_and_corrected_settings() {
     });
     assert_eq!(tick.text("sub"), "正在倒计时");
     assert_eq!(tick.text("preset_val"), "1m");
-    assert_eq!(ring(&tick.layout).color, Some(Color::rgba(0x64d2ffcc)));
+    assert_eq!(ring(&tick.layout).color, Some(Color::rgb(0x64d2ff)));
 
     apply_settings(
         &mut host,

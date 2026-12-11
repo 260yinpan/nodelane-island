@@ -648,6 +648,7 @@ fn sdk_examples_run_and_join_the_native_worker_on_unload() -> Result {
             button=function(_, click) return {click=click} end,
             hstack=function(t) return t end,
         }, {__index=function(_, kind) return function(...) return {kind=kind, ...} end end})
+        function island.preferences(spec) preferences = spec end
         function island.on(event, fn) callbacks[event] = fn; return {cancel=function() callbacks[event]=nil end} end
         function island.activity(spec)
             current = {state=spec.state}
@@ -670,6 +671,10 @@ fn sdk_examples_run_and_join_the_native_worker_on_unload() -> Result {
     f.lua
         .load(
             r#"
+        assert(type(preferences.mount) == "function")
+        local sample = preferences.preview {kind="activity",channel="timer"}
+        assert(sample.accent == island.settings.accent and sample.view.expanded.center[1] == "00:30")
+        assert(preferences.preview {kind="alert",channel="done",level="peek"}.view.compact.trailing[1] == "专注完成")
         views.expanded.bottom[2].click()
         tick()
         assert(current.state.paused and current.state.left == 60)

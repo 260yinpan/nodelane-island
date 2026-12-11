@@ -6,27 +6,53 @@
 @version     0.1.0
 @author      Island
 @api         1
+@icon        Battery
 ==/IslandPlugin==
 
 ==Settings==
-low      = 20
-critical = 10
+[low]
+type = "slider"
+label = "低电量预警阈值"
+default = 20
+min = 5
+max = 60
+step = 1
+unit = "%"
+gte = "critical"
+
+[critical]
+type = "slider"
+label = "电量告急阈值"
+default = 10
+min = 3
+max = 40
+step = 1
+unit = "%"
+lte = "low"
 ==/Settings==
 
 ==Channels==
 [level]
+label = "电量"
+description = "按需查看当前电量、供电状态与剩余时长。"
 kind     = "activity"
 resident = "on_demand"
 
 [charging]
+label = "接通电源"
+description = "从电池供电切换到外部电源时提示。"
 kind  = "alert"
 level = "peek"
 
 [low]
+label = "低电量预警"
+description = "放电时达到预警阈值时提示。"
 kind  = "alert"
 level = "banner"
 
 [critical]
+label = "电量告急"
+description = "放电时达到告急阈值时提醒连接电源。"
 kind  = "alert"
 level = "prominent"
 ==/Channels==
@@ -230,6 +256,21 @@ end
 
 local level
 local low_latched, critical_latched = false, false
+
+island.preview(function(request)
+  if request.kind == "activity" and request.channel == "level" then
+    local state = level_state({ percent = 76, plugged = false, saver = false }, remaining_time(7200))
+    return { view = level_views(state), accent = state.accent:sub(1, 7) }
+  end
+  if request.kind ~= "alert" then return end
+  if request.channel == "charging" then
+    return { view = charging_views { percent = 58, charging = true }, accent = green:sub(1, 7) }
+  elseif request.channel == "low" then
+    return { view = low_views(cfg.low), accent = orange:sub(1, 7) }
+  elseif request.channel == "critical" then
+    return { view = critical_views(cfg.critical, remaining_time(300)), accent = red:sub(1, 7) }
+  end
+end)
 
 local function refresh()
   local s, err = power.status()

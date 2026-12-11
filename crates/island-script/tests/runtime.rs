@@ -3,8 +3,14 @@
 mod discovery;
 #[path = "runtime/images.rs"]
 mod images;
+#[path = "runtime/prefs.rs"]
+mod prefs;
 #[path = "runtime/publication.rs"]
 mod publication;
+#[path = "runtime/schema.rs"]
+mod schema;
+#[path = "runtime/secrets.rs"]
+mod secrets;
 #[path = "runtime/stdlib.rs"]
 mod stdlib;
 #[path = "runtime/support.rs"]

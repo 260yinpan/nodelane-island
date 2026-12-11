@@ -45,19 +45,31 @@
 @description 电量与充电提示
 @version     0.1.0
 @author      you
+@icon        Battery
 @api         1                   -- 目标内核 API 主版本；高于宿主支持版本则拒绝加载
 ==/IslandPlugin==
 
 ==Settings==
-low = 20
+[low]
+type = "slider"
+label = "低电量预警阈值"
+default = 20
+min = 5
+max = 60
+step = 1
+unit = "%"
 ==/Settings==
 
 ==Channels==
 [level]                          # 电量常驻指示
+label = "电量"
+description = "按需查看电量与剩余时长。"
 kind     = "activity"
 resident = "on_demand"           # always | on_demand | off
 
 [low]                            # 电量不足
+label = "低电量预警"
+description = "放电时达到预警阈值时提示。"
 kind  = "alert"
 level = "banner"                 # peek | banner | prominent
 
@@ -73,7 +85,8 @@ level = "peek"
 ```
 
 - Header 必须是文件中第一个块注释；宿主只做文本解析，不执行代码。
-- `==Settings==` 内是 TOML，声明插件设置的默认值。
+- 可选 `@icon` 接受 `ui.symbol` 的语义名、单个 UTF-8 码位或插件内的相对图像路径。Channel 的 `label` 与 `description` 均可省略，缺省名称显示 Channel ID。
+- `==Settings==` 使用 TOML，每个键各有一张声明表，必填 `type`、`default`、`label`，可附 `description`、`group`。解析失败时，发现结果保留路径与原因。宿主校验声明与默认值，再将覆盖后的纯值放入 `island.settings`。例如 `island.settings.low` 是数字。
 - `==Channels==` 内是 TOML，声明插件会发出的各类 Activity 与 Alert 及其默认策略。同一插件内 Channel 名唯一（不分种类）。未声明 Channel 的插件隐含两个 Channel：`default`（Activity，`resident = "always"`）与 `alert`（Alert，`level = "banner"`）。引用未声明的 Channel 时按同种类的隐含 Channel 处理并记 `warn` 日志。`host` 为宿主保留。
 - 用户在 `config.toml` 中覆盖：
 
@@ -97,6 +110,26 @@ low = 15                   # 插件键：与宿主键隔离，永不冲突
 
 ## 生命周期
 
+### 第一层偏好契约
+
+| `type` | 默认值与约束 |
+|---|---|
+| `toggle` | 布尔值 |
+| `number` | 整数或浮点数。可指定 `min`、`max`、`step`、`unit`，以及引用其他数值键的 `lte`、`gte` |
+| `slider` | 同 `number`，必填 `min` 和 `max`。例如 `low.gte = "critical"` 与 `critical.lte = "low"` 约束两道阈值 |
+| `select` | 字符串或整数。必填 `options = [{ value = ..., label = "..." }, ...]`，可选 `style = "segmented"` 或 `"dropdown"`，省略时 4 项以内为分段选择，其余为下拉选择 |
+| `color` | `#RRGGBB` 字符串，可附同格式的 `presets` 数组 |
+| `text` | 字符串，可附 `placeholder`、按 Unicode 码位计数的 `max_length`、Rust 正则表达式 `pattern` |
+| `tags` | 数组，必填 `item_type = "int"`、`"float"` 或 `"string"`。可附 `unit`、`unique`、`min`、`max`、`max_items` |
+| `secret_ref` | 字符串，值是 Windows 凭据槽名，空串表示使用该 Settings 键名。可附 `placeholder` |
+| `custom` | 任意 TOML 值，包括实体数组与嵌套表。静态偏好页显示只读摘要，运行期偏好页可编辑结构化值 |
+
+外部覆盖值违反约束时，宿主对该键及其关联数值键恢复 Header 默认值，保留其余有效覆盖，并记录键名、来源行号和原因。手写的未声明键仍可通过 `island.settings` 读取。静态页面只展示显式声明的键。
+
+停用插件仍可读取 Header。宿主独占 Channel 治理及运行诊断，插件页面仅负责业务子页。
+
+### 运行代次
+
 | 时机 | 行为 |
 |---|---|
 | 加载 | 宿主将目录插件中的全部 `*.dll` 按相对路径拷贝到本代影子目录。对单文件插件，只拷贝同级、文件名不以 `.` 开头的 `*.dll`。插件线程随后在独立 LuaJIT VM 中执行顶层代码，此时 `island.settings` 已就绪 |
@@ -105,6 +138,72 @@ low = 15                   # 插件键：与宿主键隔离，永不冲突
 | 出错 | 宿主记录普通 Lua 错误，插件继续运行。原生代码抛出 `"C++ exception"` 时，宿主停用该代插件，并通过一次 Alert 报告首次致命错误 |
 | CPU 看门狗 | 插件线程连续执行 2 秒仍未回到消息泵时，宿主在 `host` Channel 发出一次 banner Alert。原生库在本插件线程上用 `busy_begin` 暂停计时，最外层 `busy_end` 返回后重新计满 2 秒才会告警 |
 | Safe Mode | 重启时，宿主根据上次的原生崩溃记录或未完成的初始化标记，在本次会话停用对应插件，并通过 `host` Channel 告知插件 ID。宿主健康运行 5 秒后清除启动标记 |
+
+### 第二层偏好契约
+
+`island.preferences { mount = function(ctx) ... end, preview = callback }` 在插件顶层登记回调。`preview` 可省略，也可单独用 `island.preview(callback)` 注册。选中插件时，宿主才在原插件线程调用 `mount`。它返回 `{ state?, view, actions?, close? }`。宿主调用 `view(state, session)` 获取 `p.page`。切换插件、关窗、重载或停用会撤销会话，调用可选 `close(session)` 并释放快照与动作路由。
+
+`ctx.settings` 和 `ctx.config.get(key)` 提供当前生效的纯值。`ctx.config.set(key, value)`、`ctx.config.reset(key)` 向宿主提交当前插件的 Settings 写回意图，返回经过校验的生效值，失败抛出 Lua 错误。`ctx.settings` 在同一会话内保持表身份，生效值变更时宿主更新该表并重建视图。复杂表单的临时输入可保存在 `ctx.session` 中，点击保存后再提交。
+
+宿主每 120 ms 至多向监听 `settings` 的插件投递一次快照，在最后一次修改后静默 400 ms 写盘。写盘前会重读文件并按当前 Header 复验，只写差分、保留注释，恢复默认会删除覆盖键。待写期间卸载插件或修改 Header 使提交失效时，其他插件的有效提交仍可落盘。外部编辑造成 TOML 语法错误时，宿主保留原文件并报告错误行号。
+
+`session:set(patch)` 浅合并状态并立即重建和投递不可变页面。视图函数报错或返回非法节点时，偏好窗口显示错误，并保留上一次成功的页面、状态和动作。动作可引用 `actions` 中的键，或直接传 `function(payload, session)`。只有展示中的页面接收动作。以下动作会在同步调用官方库之前发出忙碌快照，窗口可继续响应输入。
+
+```lua
+local p = island.prefs
+island.preferences {
+  mount = function(ctx)
+    return {
+      state = { testing = false },
+      actions = {
+        test = function(_, session)
+          session:set { testing = true }
+          local reply, err = require("island.http").get(ctx.config.get("endpoint"))
+          session:set { testing = false, result = reply and tostring(reply.status) or err }
+        end,
+      },
+      view = function(s)
+        local rows = { p.action { label = "测试连接", loading = s.testing, on_click = "test" } }
+        if s.result then rows[#rows + 1] = p.callout { title = s.result } end
+        return p.page { tabs = {{ id = "service", title = "服务", children = rows }} }
+      end,
+    }
+  end,
+}
+```
+
+示例的 `endpoint` 由 Header 声明为 `text`。所有 `p` 构造器接受一张具名参数表，返回值只能用于构造页面。完整字段与类型见 [LuaLS 类型声明](../sdk/lua/island.d.lua)。
+
+| 构件 | 参数与返回内容 |
+|---|---|
+| `page`, `subview` | `page { tabs, subview? }` 含 1–3 个 `{id,title,children,actions?}` 子页。`subview {title,on_close,children,footer_actions?}` 承载草稿 |
+| `section`, `row`, `empty` | 分节接收 `title,description?,children,actions?,collapsible?`。行接收 `title,description?,icon?,badge?,modified?,on_reset?,trailing?`。空态接收 `icon,title,description,primary_action?,quick_picks?` |
+| `summary_strip`, `meter`, `badge`, `callout` | 指标带接收 2–4 个 `items={ {label,value,sub?,tone?,icon?}, ... }`。计量条使用 `value,max?,text?,sub?,tone?,markers?`。徽章使用 `text,tone?,icon?`，反馈条使用 `title,tone?,message?,action?` |
+| `island_preview` | `{view=IslandViews,accent?}`，直接送入插件生成的真实 Compact / Minimal / Expanded |
+| `collection`, `entity_item`, `template_picker` | 集合使用 `items,empty?,reorderable?,on_reorder?`。实体行需要 `id,title`，可附图标、副标、徽章、计量条、开关、编辑、删除及快捷动作。模板选择器使用 `items={ {id,title,description?,icon?}, ... },on_select` |
+| `setting`, `settings_section` | 嵌入静态托管项 `p.setting { key = "low" }` 或 `p.settings_section { keys = {"low","critical"}, title = "电量" }`，省略键列表时展示全部托管项 |
+| `action`, `secret`, `range_pair` | 动作使用 `label,icon?,style?,loading?,disabled?,on_click`。凭据输入使用 `label,has_value,masked_hint?,placeholder?,on_change,on_clear`。关联阈值使用 `low,high,min?,max?,step?,unit?,on_change,on_reset?` |
+| `toggle`, `slider`, `number`, `select`, `text`, `tags`, `color` | 共享 `value,label?,on_change`。数值项可设上下限、步长和单位，选择项传 `options`，文本可附 `validation_error`，标签传数组，颜色可附 `presets` |
+
+`tone` 取 `neutral`、`accent`、`positive`、`warning`、`destructive`。`action.style` 取 `primary`、`secondary`、`subtle`、`destructive`。
+
+运行期 `p.slider` 与 `p.range_pair` 的 `min`、`max` 可省略。`range_pair` 的 `low` 和 `high` 必填且满足 `low <= high`。
+
+### 真实业务预览与本机凭据
+
+`preview(request)` 接受 `{kind="activity", channel=id}` 或 `{kind="alert", channel=id, level="peek"|"banner"|"prominent"}`。使用当前状态或模拟数据调用业务 View 构建函数，返回 `{view=IslandViews, accent?="#RRGGBB"}`。某个 Channel 未实现可返回 `nil`。请求从入队起限时 300 ms，宿主分别报告未运行、未实现、超时和 Lua 错误。预览仅返回快照，不发布 Activity 或 Alert。
+
+`ctx.secrets` 与全局 `island.secrets` 访问同一个 Windows 本机凭据库。槽位绑定插件 `@id`，目标名为 `Island:<plugin_id>:<slot>`。后台运行也可读取本插件的凭据。
+
+| 签名 | 行为 |
+|---|---|
+| `get(slot) -> string \| nil` | 读取原始字节，槽不存在时返回 `nil` |
+| `set(slot, value)` | 写入或替换，本机 Windows CredMan 接收至多 2560 字节 |
+| `has(slot) -> boolean` | 判断槽是否存在 |
+| `delete(slot) -> boolean` | 删除并报告是否存在 |
+| `list() -> string[]` | 按名称排序返回本插件槽位 |
+
+调用失败会抛出 Lua 错误。配置文件只存槽引用。例如，先用 `local slot = island.settings.api_key` 读取槽名，再用 `island.secrets.get(slot ~= "" and slot or "api_key")` 读取凭据。凭据值只交给实际使用它的调用，避免将其拼入日志、预览或页面快照。
 
 ## Activity 与 Alert
 
@@ -183,6 +282,9 @@ local ui = island.ui
 | 内核 API | 用途 |
 |---|---|
 | `island.activity` / `island.alert` / `island.ui` | 发布与内容，见上文 |
+| `island.preferences { mount = fn, preview? = fn }` / `island.prefs` | 按需挂载偏好会话，构建不可变业务页面 |
+| `island.preview(fn)` | 注册 Activity 与 Alert 的真实业务预览 |
+| `island.secrets.get/set/has/delete/list` | 访问当前插件的 Windows 本机凭据槽 |
 | `island.after(ms, fn)` / `island.every(ms, fn)` | 定时器，返回可 `:cancel()` 的句柄 |
 | `island.wait(handle, fn)` | 在插件线程消息泵上注册可等待 Win32 内核句柄（如 `RegNotifyChangeKeyValue` 事件），触发时回调 `fn`，返回可 `:cancel()` 句柄 |
 | `island.on(event, fn)` | 订阅 `settings`、`unload`、`presentation`、库或原生模块投递的自定义事件，返回可 `:cancel()` 的句柄 |
@@ -288,16 +390,30 @@ island.on("unload", function() meter.meter_stop() end)   -- 必须在卸载前�
 @name    番茄钟
 @version 0.1.0
 @api     1
+@icon    Timer
 ==/IslandPlugin==
 ==Settings==
-minutes = 25
-accent  = "#FF9F0A"
+[minutes]
+type = "number"
+label = "专注时长"
+default = 25
+min = 0
+unit = "分钟"
+
+[accent]
+type = "color"
+label = "番茄钟强调色"
+default = "#FF9F0A"
 ==/Settings==
 ==Channels==
 [timer]
+label = "专注倒计时"
+description = "显示本轮专注的剩余时长。"
 kind     = "activity"
 resident = "always"
 [done]
+label = "专注完成"
+description = "一轮专注计时结束时提醒。"
 kind  = "alert"
 level = "banner"
 ==/Channels==
@@ -308,31 +424,67 @@ local total = cfg.minutes * 60
 local function mmss(s) return string.format("%02d:%02d", math.floor(s / 60), s % 60) end
 
 local act
+local function timer_views(s)
+  local progress = total > 0 and 1 - s.left / total or 1
+  return {
+    compact = {
+      leading  = ui.symbol("Timer", { color = cfg.accent }),
+      trailing = ui.text(mmss(s.left), { key = "left", style = "metric", transition = "numeric" }),
+    },
+    minimal  = ui.ring(progress, { color = cfg.accent }),
+    expanded = {
+      size     = "m",
+      -- 同名同色图标与 key = "left" 的文本从锚点迁移进展开体，屏幕上不会出现两份
+      leading  = ui.symbol("Timer", { size = 28, color = cfg.accent }),
+      center   = ui.text(mmss(s.left), { key = "left", style = "kpi", transition = "numeric" }),
+      bottom   = ui.hstack { spacing = 8,
+        ui.progress(progress, { color = cfg.accent }),
+        ui.button(ui.symbol(s.paused and "Play" or "Pause"), function()
+          act:set { paused = not act.state.paused }
+        end),
+      },
+    },
+  }
+end
+
+local function done_views()
+  return {
+    compact = { leading = ui.symbol("Timer"), trailing = ui.text("专注完成") },
+    expanded = { size = "s", center = ui.text("专注完成", { style = "title" }) },
+  }
+end
+
+local function preview(request)
+  if request.kind == "activity" and request.channel == "timer" then
+    return { view = timer_views { left = math.floor(total / 2), paused = false }, accent = cfg.accent }
+  elseif request.kind == "alert" and request.channel == "done" then
+    return { view = done_views(), accent = cfg.accent }
+  end
+end
+
+island.preferences {
+  preview = preview,
+  mount = function(ctx)
+    local p = island.prefs
+    return {
+      view = function()
+        return p.page { tabs = {{
+          id = "focus", title = "专注",
+          children = {
+            p.island_preview(preview { kind = "activity", channel = "timer" }),
+            p.settings_section { title = "专注设置", keys = { "minutes", "accent" } },
+          },
+        }} }
+      end,
+    }
+  end,
+}
+
 act = island.activity {
   channel  = "timer",
   priority = 60,
   state = { left = total, paused = false },
-  view = function(s)
-    return {
-      compact = {
-        leading  = ui.symbol("Timer", { color = cfg.accent }),
-        trailing = ui.text(mmss(s.left), { key = "left", style = "metric", transition = "numeric" }),
-      },
-      minimal  = ui.ring(1 - s.left / total, { color = cfg.accent }),
-      expanded = {
-        size     = "m",
-        -- 同名同色图标与 key = "left" 的文本从锚点迁移进展开体，屏幕上不会出现两份
-        leading  = ui.symbol("Timer", { size = 28, color = cfg.accent }),
-        center   = ui.text(mmss(s.left), { key = "left", style = "kpi", transition = "numeric" }),
-        bottom   = ui.hstack { spacing = 8,
-          ui.progress(1 - s.left / total, { color = cfg.accent }),
-          ui.button(ui.symbol(s.paused and "Play" or "Pause"), function()
-            act:set { paused = not act.state.paused }
-          end),
-        },
-      },
-    }
-  end,
+  view = timer_views,
 }
 
 local tick
@@ -341,9 +493,7 @@ tick = island.every(1000, function()
   if s.paused then return end
   if s.left <= 1 then
     tick:cancel(); act:finish()
-    island.alert { channel = "done", duration = 4, view = function()
-      return { expanded = { size = "s", center = ui.text("专注完成", { style = "title" }) } }
-    end }
+    island.alert { channel = "done", duration = 4, view = done_views }
   else
     act:set { left = s.left - 1 }
   end

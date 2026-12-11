@@ -6,19 +6,31 @@
 @version     0.1.0
 @author      Island
 @api         1
+@icon        Headphones
 ==/IslandPlugin==
 
 ==Settings==
-accent            = "#0A84FF"
-show_disconnected = true
+[accent]
+type = "color"
+label = "设备强调色"
+default = "#0A84FF"
+
+[show_disconnected]
+type = "toggle"
+label = "提示设备断开"
+default = true
 ==/Settings==
 
 ==Channels==
 [connected]
+label = "设备已连接"
+description = "蓝牙或音频外设连接时提示。"
 kind  = "alert"
 level = "banner"
 
 [disconnected]
+label = "设备已断开"
+description = "蓝牙或音频外设断开时提示。"
 kind  = "alert"
 level = "peek"
 ==/Channels==
@@ -153,6 +165,16 @@ end
 
 local known, pending, alerts = {}, {}, {}
 local have_baseline = false
+
+island.preview(function(request)
+  if request.kind ~= "alert" then return end
+  local dev = { name = "蓝牙耳机", battery = 82 }
+  if request.channel == "connected" then
+    return { view = connected_view(dev, kinds.headphones), accent = accent }
+  elseif request.channel == "disconnected" then
+    return { view = disconnected_view(dev, kinds.headphones), accent = accent }
+  end
+end)
 
 local function snapshot(settling_id)
   local rows, err = devices.list()

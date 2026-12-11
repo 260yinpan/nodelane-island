@@ -1,9 +1,16 @@
 //! Discover plugins and read their Header and Settings before starting any VM.
 mod config;
 mod header;
+mod schema;
 
 use config::Config;
-use island_core::{MonitorPolicy, arbiter::PluginPolicy, stage::ReducedMotionPolicy};
+pub(crate) use config::validate_edits;
+use island_core::{
+    MonitorPolicy,
+    arbiter::PluginPolicy,
+    prefs::{ChannelMeta, PluginIcon, SettingValue, SettingsSchema},
+    stage::ReducedMotionPolicy,
+};
 use mlua::{IntoLua, Lua, Table, Value};
 use std::{
     collections::{BTreeMap, btree_map::Entry},
@@ -24,9 +31,15 @@ pub struct PluginSpec {
     pub api: u32,
     pub author: Option<String>,
     pub description: Option<String>,
+    pub icon: Option<PluginIcon>,
+    pub schema: SettingsSchema,
+    pub channel_meta: BTreeMap<Arc<str>, ChannelMeta>,
+    pub settings_diagnostics: Vec<OverrideDiagnostic>,
+    id_line: usize,
     /// Absolute path of the single file or directory plugin's init.lua.
     pub source: PathBuf,
-    pub(crate) directory_plugin: bool,
+    /// True for a directory plugin whose entry point is init.lua.
+    pub directory_plugin: bool,
     /// The exact source whose Header was accepted by discovery.
     pub(crate) script: Arc<str>,
     pub settings: toml::Table,
@@ -41,8 +54,50 @@ pub struct Discovery {
     pub monitor_policy: MonitorPolicy,
     pub reduced_motion: ReducedMotionPolicy,
     pub fullscreen_hide: bool,
-    /// Entry points that could not be read or parsed during this scan.
-    pub(crate) rejected: Vec<PathBuf>,
+    pub rejected: Vec<RejectedEntry>,
+}
+
+/// A malformed Settings override on an otherwise usable plugin. Values are never logged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OverrideDiagnostic {
+    pub path: PathBuf,
+    pub line: Option<usize>,
+    pub key: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RejectedEntry {
+    /// Exact file that needs repair, including init.lua or config.toml.
+    pub path: PathBuf,
+    /// One-based source line. Filesystem errors have no source line.
+    pub line: Option<usize>,
+    pub reason: String,
+    retain: Option<PathBuf>,
+}
+
+impl RejectedEntry {
+    fn new(path: &Path, error: ReadError) -> Self {
+        Self {
+            path: path.into(),
+            line: error.line(),
+            reason: error.reason(),
+            retain: Some(path.into()),
+        }
+    }
+
+    /// A failed read/parse keeps the last accepted source. A valid duplicate does not.
+    pub fn retains_source(&self, source: &Path) -> bool {
+        self.retain
+            .as_ref()
+            .is_some_and(|path| source.starts_with(path))
+    }
+}
+
+impl AsRef<Path> for RejectedEntry {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
 }
 
 #[derive(Debug, Error)]
@@ -57,13 +112,42 @@ pub struct DiscoveryError {
 enum ReadError {
     #[error(transparent)]
     Io(#[from] io::Error),
-    #[error(transparent)]
-    Toml(#[from] toml::de::Error),
-    #[error("{0}")]
-    Invalid(String),
+    #[error("line {line}: {reason}")]
+    Invalid { line: usize, reason: String },
+}
+
+impl ReadError {
+    fn at(line: usize, reason: impl Into<String>) -> Self {
+        Self::Invalid {
+            line,
+            reason: reason.into(),
+        }
+    }
+
+    fn line(&self) -> Option<usize> {
+        match self {
+            Self::Invalid { line, .. } => Some(*line),
+            Self::Io(_) => None,
+        }
+    }
+
+    fn reason(&self) -> String {
+        match self {
+            Self::Invalid { reason, .. } => reason.clone(),
+            Self::Io(error) => error.to_string(),
+        }
+    }
 }
 
 impl DiscoveryError {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn line(&self) -> Option<usize> {
+        self.source.line()
+    }
+
     fn at(path: &Path, source: impl Into<ReadError>) -> Self {
         Self {
             path: path.to_owned(),
@@ -102,14 +186,14 @@ pub(crate) fn discover_watching(
     let mut plugins = BTreeMap::new();
     let mut rejected = Vec::new();
     for dir in &dirs {
-        if let Err(error) = scan(dir, &config, &mut plugins, &mut rejected) {
+        if let Err(error) = scan(dir, &path, &config, &mut plugins, &mut rejected) {
             if dir == &default_dir {
                 return Err(DiscoveryError::at(dir, error));
             }
-            if error.kind() != io::ErrorKind::NotFound {
-                rejected.push(dir.clone());
-            }
             warn!(path = %dir.display(), %error, "skipping plugin directory");
+            if error.kind() != io::ErrorKind::NotFound {
+                rejected.push(RejectedEntry::new(dir, error.into()));
+            }
         }
     }
     Ok(Discovery {
@@ -183,9 +267,10 @@ fn write_changed(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 fn scan(
     dir: &Path,
+    config_path: &Path,
     config: &Config,
     plugins: &mut BTreeMap<String, PluginSpec>,
-    rejected: &mut Vec<PathBuf>,
+    rejected: &mut Vec<RejectedEntry>,
 ) -> io::Result<()> {
     let mut paths = Vec::new();
     for entry in fs::read_dir(dir)? {
@@ -199,15 +284,22 @@ fn scan(
     }
     paths.sort_unstable();
     for path in &paths {
-        let plugin = match read_plugin(path, config) {
+        let mut plugin = match read_plugin(path) {
             Ok(Some(plugin)) => plugin,
             Ok(None) => continue,
             Err(error) => {
-                rejected.push(path.clone());
-                warn!(path = %path.display(), %error, "skipping plugin");
+                warn!(path = %error.path.display(), line = error.line, reason = %error.reason, "skipping plugin");
+                rejected.push(error);
                 continue;
             }
         };
+        if let Err(error) = config.apply(&mut plugin, config_path) {
+            warn!(path = %config_path.display(), plugin = %plugin.id, %error, "skipping plugin");
+            let mut diagnostic = RejectedEntry::new(config_path, error);
+            diagnostic.retain = Some(plugin.source);
+            rejected.push(diagnostic);
+            continue;
+        }
         match plugins.entry(plugin.id.clone()) {
             Entry::Vacant(entry) => {
                 entry.insert(plugin);
@@ -215,21 +307,31 @@ fn scan(
             Entry::Occupied(entry) => {
                 warn!(plugin = %plugin.id, path = %plugin.source.display(),
                     first = %entry.get().source.display(), "skipping duplicate plugin id");
+                rejected.push(RejectedEntry {
+                    path: plugin.source,
+                    line: Some(plugin.id_line),
+                    reason: format!(
+                        "duplicate @id {:?}; first accepted at {}",
+                        plugin.id,
+                        entry.get().source.display()
+                    ),
+                    retain: None,
+                });
             }
         }
     }
     Ok(())
 }
 
-fn read_plugin(path: &Path, config: &Config) -> Result<Option<PluginSpec>, ReadError> {
-    let metadata = fs::metadata(path)?;
+fn read_plugin(path: &Path) -> Result<Option<PluginSpec>, RejectedEntry> {
+    let metadata = fs::metadata(path).map_err(|e| RejectedEntry::new(path, e.into()))?;
     let source = if metadata.is_dir() {
         let init = path.join("init.lua");
         match fs::metadata(&init) {
             Ok(metadata) if metadata.is_file() => init,
             Ok(_) => return Ok(None),
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(RejectedEntry::new(&init, error.into())),
         }
     } else if metadata.is_file()
         && path
@@ -240,23 +342,26 @@ fn read_plugin(path: &Path, config: &Config) -> Result<Option<PluginSpec>, ReadE
     } else {
         return Ok(None);
     };
-    let script = read_source(&source)?.into();
-    let mut spec = header::parse(source, script, metadata.is_dir())?;
-    config.apply(&mut spec)?;
-    Ok(Some(spec))
+    let script = read_source(&source).map_err(|e| RejectedEntry::new(&source, e.into()))?;
+    header::parse(&source, script.into(), metadata.is_dir())
+        .map(Some)
+        .map_err(|error| RejectedEntry::new(&source, error))
 }
 
-/// Editors and linkers can open with FILE_SHARE_READ while still writing. Deny
-/// concurrent writes for the duration of this read, retrying only a transient lock.
+/// A reader pins one complete version. Editors may atomically replace its pathname
+/// while it is open, but may not modify the bytes under the reader.
+fn open_source(path: &Path) -> io::Result<fs::File> {
+    use windows::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+    fs::File::options()
+        .read(true)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0)
+        .open(path)
+}
+
 fn read_source(path: &Path) -> io::Result<String> {
-    use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
     crate::fs_retry::transient(|| {
         let mut text = String::new();
-        fs::File::options()
-            .read(true)
-            .share_mode(FILE_SHARE_READ.0)
-            .open(path)?
-            .read_to_string(&mut text)?;
+        open_source(path)?.read_to_string(&mut text)?;
         Ok(text)
     })
 }
@@ -269,7 +374,7 @@ pub(crate) fn settings_table(lua: &Lua, settings: &toml::Table) -> mlua::Result<
     Ok(table)
 }
 
-fn settings_value(lua: &Lua, value: &toml::Value) -> mlua::Result<Value> {
+pub(crate) fn settings_value(lua: &Lua, value: &toml::Value) -> mlua::Result<Value> {
     match value {
         toml::Value::String(s) => s.as_str().into_lua(lua),
         // Beyond LuaJIT's consecutive integer range, an int64_t literal preserves all 64 bits.
@@ -288,5 +393,69 @@ fn settings_value(lua: &Lua, value: &toml::Value) -> mlua::Result<Value> {
             Ok(Value::Table(array))
         }
         toml::Value::Table(table) => settings_table(lua, table).map(Value::Table),
+    }
+}
+
+pub fn setting_from_toml(value: &toml::Value) -> SettingValue {
+    match value {
+        toml::Value::Boolean(v) => SettingValue::Bool(*v),
+        toml::Value::Integer(v) => SettingValue::Integer(*v),
+        toml::Value::Float(v) => SettingValue::Float(*v),
+        toml::Value::String(v) => SettingValue::String(v.clone()),
+        toml::Value::Datetime(v) => SettingValue::Datetime(v.to_string()),
+        toml::Value::Array(v) => SettingValue::Array(v.iter().map(setting_from_toml).collect()),
+        toml::Value::Table(v) => SettingValue::Table(
+            v.iter()
+                .map(|(k, v)| (k.clone(), setting_from_toml(v)))
+                .collect(),
+        ),
+    }
+}
+
+pub fn setting_to_toml(
+    value: &SettingValue,
+) -> Result<toml::Value, toml::value::DatetimeParseError> {
+    Ok(match value {
+        SettingValue::Bool(v) => toml::Value::Boolean(*v),
+        SettingValue::Integer(v) => toml::Value::Integer(*v),
+        SettingValue::Float(v) => toml::Value::Float(*v),
+        SettingValue::String(v) => toml::Value::String(v.clone()),
+        SettingValue::Datetime(v) => toml::Value::Datetime(v.parse()?),
+        SettingValue::Array(v) => {
+            toml::Value::Array(v.iter().map(setting_to_toml).collect::<Result<_, _>>()?)
+        }
+        SettingValue::Table(v) => toml::Value::Table(
+            v.iter()
+                .map(|(k, v)| Ok((k.clone(), setting_to_toml(v)?)))
+                .collect::<Result<_, _>>()?,
+        ),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovery_pins_its_snapshot_without_blocking_atomic_config_replacement() -> io::Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("Island discovery sharing {}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let result = (|| {
+            let path = dir.join("config.toml");
+            let replacement = dir.join("saving.toml");
+            fs::write(&path, "idle_visible = false")?;
+            fs::write(&replacement, "idle_visible = true")?;
+            let mut previous = open_source(&path)?;
+            assert!(fs::File::options().write(true).open(&path).is_err());
+            fs::rename(&replacement, &path)?;
+            let mut text = String::new();
+            previous.read_to_string(&mut text)?;
+            assert_eq!(text, "idle_visible = false");
+            assert_eq!(read_source(&path)?, "idle_visible = true");
+            Ok(())
+        })();
+        fs::remove_dir_all(dir)?;
+        result
     }
 }

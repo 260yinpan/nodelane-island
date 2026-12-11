@@ -3,6 +3,7 @@ use crate::{
     discovery::settings_table,
     mailbox::{Sender, host_banner},
     native,
+    prefs::{ConfigWriter, Preferences},
     publication::{self, Publications},
     subscriptions::Subscriptions,
     trusted_vm, ui,
@@ -53,23 +54,35 @@ enum ErrorAlert {
 }
 
 pub(crate) struct Worker {
+    credential_prefix: Arc<str>,
     state: Arc<GenerationState>,
     out: Sender,
     error_alert: Cell<ErrorAlert>,
+    config_writer: Option<Arc<ConfigWriter>>,
 }
 
 impl Worker {
-    pub fn new(state: Arc<GenerationState>, out: Sender) -> Self {
+    pub fn state(&self) -> &GenerationState {
+        &self.state
+    }
+    pub fn new(
+        state: Arc<GenerationState>,
+        out: Sender,
+        config_writer: Option<Arc<ConfigWriter>>,
+        credential_prefix: Arc<str>,
+    ) -> Self {
         Self {
+            credential_prefix,
             state,
             out,
             error_alert: Cell::new(ErrorAlert::None),
+            config_writer,
         }
     }
 
     pub fn run(
         &self,
-        spec: &PluginSpec,
+        spec: PluginSpec,
         native_dir: &Path,
         lib_dir: &Path,
         initialized: Option<crate::supervisor::Initialization>,
@@ -77,6 +90,7 @@ impl Worker {
         let _com = match Apartment::new() {
             Ok(com) => com,
             Err(e) => {
+                let _ = self.state.observations.fatal.set(e.to_string().into());
                 let _ = self.report(mlua::Error::external(e));
                 return;
             }
@@ -98,6 +112,7 @@ impl Worker {
         // OS thread enters, owns and closes this generation's VM.
         let lua = unsafe { trusted_vm() };
         if let Err(e) = self.run_vm(&lua, spec, native_dir, lib_dir, initialized, &modules) {
+            let _ = self.state.observations.fatal.set(e.to_string().into());
             let _ = self.report(e);
         }
         self.out.retire();
@@ -110,7 +125,7 @@ impl Worker {
     fn run_vm(
         &self,
         lua: &Lua,
-        spec: &PluginSpec,
+        spec: PluginSpec,
         native_dir: &Path,
         lib_dir: &Path,
         initialized: Option<crate::supervisor::Initialization>,
@@ -132,11 +147,24 @@ impl Worker {
         native::install_loaders(lua, native_dir, lib_dir, modules)?;
         let island = lua.create_table()?;
         island.set("settings", settings_table(lua, &spec.settings)?)?;
-        install_log(lua, &island, &spec.id)?;
+        install_log(lua, &island, &self.state)?;
+        island.set(
+            "secrets",
+            crate::secrets::table(lua, &self.credential_prefix, &spec.id)?,
+        )?;
         native::install(lua, &island, native_dir, self.state.handle)?;
         let subs = Subscriptions::install(lua, &island, self.state.clone())?;
         island.set("ui", ui::install(lua, source_dir)?)?;
         let publications = publication::install(lua, &island, &spec.id, self.out.clone())?;
+        let script = spec.script.clone();
+        let name = format!("@{}", spec.source.display());
+        let prefs = Preferences::install(
+            lua,
+            &island,
+            self.state.clone(),
+            spec,
+            self.config_writer.clone(),
+        )?;
         lua.globals().set("island", &island)?;
 
         let pump = Pump {
@@ -145,20 +173,24 @@ impl Worker {
             island,
             subs: &subs,
             publications,
+            prefs,
         };
         let run = self.state.is_active()
             && self
                 .call(|| {
-                    lua.load(spec.script.trim_start_matches('\u{feff}'))
-                        .set_name(format!("@{}", spec.source.display()))
+                    lua.load(script.trim_start_matches('\u{feff}'))
+                        .set_name(name)
                         .exec()
                 })
                 .is_continue();
+        self.state.inbox.initialized();
         drop(initialized);
         if run && let Err(e) = pump.run() {
+            let _ = self.state.observations.fatal.set(e.to_string().into());
             let _ = self.report(e);
         }
         self.out.retire();
+        let _ = self.call(|| pump.prefs.close());
         // Native workers must have the opportunity to stop before lua_close unloads their DLL.
         for id in subs.listeners("unload") {
             if let Some(f) = subs.callback(id) {
@@ -171,8 +203,9 @@ impl Worker {
     fn report(&self, error: mlua::Error) -> Flow {
         let message = error.to_string();
         let plugin = &self.state.plugin;
-        tracing::error!(plugin = %plugin, "{message}");
+        native::write_log(&self.state, 3, &message);
         if message.contains("C++ exception") {
+            let _ = self.state.observations.fatal.set(message.as_str().into());
             self.out.retire();
             if self.error_alert.replace(ErrorAlert::Disabled) != ErrorAlert::Disabled {
                 self.out.send(host_banner(
@@ -210,6 +243,7 @@ struct Pump<'a> {
     island: Table,
     subs: &'a Subscriptions,
     publications: Publications,
+    prefs: Preferences,
 }
 
 impl Pump<'_> {
@@ -343,8 +377,23 @@ impl Pump<'_> {
                     self.island.raw_set("settings", &t)?;
                     Ok(t)
                 })?;
-                self.emit("settings", t)
+                self.prefs.settings(settings, &t)?;
+                match self.emit("settings", t) {
+                    Flow::Continue(()) => self.worker.call(|| self.prefs.refresh()),
+                    flow => flow,
+                }
             }
+            PluginEvent::PrefsOpen(id) => match self.worker.call(|| self.prefs.close_revoked()) {
+                Flow::Continue(()) => self
+                    .worker
+                    .call(|| self.prefs.open(self.lua, &self.island, id)),
+                flow => flow,
+            },
+            PluginEvent::PrefsAction(id, action) => {
+                self.worker.call(|| self.prefs.action(self.lua, id, action))
+            }
+            PluginEvent::PrefsClose(_) => self.worker.call(|| self.prefs.close_revoked()),
+            PluginEvent::Preview(job) => self.worker.call(|| self.prefs.preview(self.lua, job)),
             PluginEvent::Click { owner, node, path } => self
                 .worker
                 .call(|| self.publications.click(&owner, &node, &path)),
@@ -356,18 +405,18 @@ impl Pump<'_> {
     }
 }
 
-fn install_log(lua: &Lua, island: &Table, plugin: &str) -> mlua::Result<()> {
+fn install_log(lua: &Lua, island: &Table, state: &Arc<GenerationState>) -> mlua::Result<()> {
     let log = lua.create_table()?;
     let tostring: Function = lua.globals().get("tostring")?;
     for (level, name) in ["debug", "info", "warn", "error"].into_iter().enumerate() {
-        let plugin = plugin.to_owned();
+        let state = state.clone();
         let tostring = tostring.clone();
         let f = lua.create_function(move |_, args: MultiValue| {
             let mut parts = Vec::with_capacity(args.len());
             for arg in args {
                 parts.push(tostring.call::<mlua::LuaString>(arg)?.to_string_lossy());
             }
-            native::write_log(&plugin, level as i32, &parts.join("\t"));
+            native::write_log(&state, level as i32, &parts.join("\t"));
             Ok(())
         })?;
         if name == "info" {

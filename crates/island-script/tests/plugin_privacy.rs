@@ -3,6 +3,8 @@
 mod files;
 #[path = "../src/fs_retry.rs"]
 mod fs_retry;
+#[path = "common/preview.rs"]
+mod preview;
 
 use files::Files;
 use island_core::{
@@ -640,6 +642,7 @@ fn privacy_tracks_private_consent_changes_and_redacts_live_views() {
     let ready = unsafe { Owned::new(CreateEventW(None, false, false, None).unwrap()) };
     let (mut host, original) = start_plugin(&files, *ready);
     check_idle(*ready, &host.0);
+    preview::check(&host.0, "privacy", "capture", "相机、录音机");
 
     // These adjacent FILETIMEs all round to the same Lua double. Reversing their
     // order exercises both comparisons regardless of registry enumeration order.

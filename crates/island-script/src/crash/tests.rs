@@ -243,6 +243,11 @@ fn shadow_export_beats_thread_registration_and_identifies_native_background_thre
         drop(host);
         let host = f.open().unwrap();
         assert_eq!(host.suspect(), Some("module-2"));
+        assert!(
+            matches!(host.quarantine(), Some((_, island_core::prefs::PluginHealth::SafeMode {
+            module_path: Some(path), ..
+        })) if fs::canonicalize(&path).unwrap() == fs::canonicalize(&dll).unwrap())
+        );
         thread::spawn(move || fault(address as *const c_void))
             .join()
             .unwrap();
@@ -394,7 +399,7 @@ fn teardown_waits_for_an_in_flight_filter_and_restores_its_predecessor() {
         filter::with_target(|target, _| {
             entered.send(()).unwrap();
             go.recv_timeout(Duration::from_secs(5)).unwrap();
-            target.write_crash(b"still-live\n");
+            target.write_crash(b"still-live\n", &[]);
         })
     });
     ready.recv_timeout(Duration::from_secs(5)).unwrap();

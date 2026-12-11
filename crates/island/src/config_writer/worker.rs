@@ -1,0 +1,672 @@
+use super::{
+    ConfigEdit, SyntaxError, Validate, apply, apply_batch, effective_settings, parse, read_file,
+    setting_override, settings, update_config, utf8, values,
+};
+use anyhow::{Context, Result};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt, io,
+    path::{Path, PathBuf},
+    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+use toml::{Table, Value};
+
+const LIVE_INTERVAL: Duration = Duration::from_millis(120);
+const DISK_DEBOUNCE: Duration = Duration::from_millis(400);
+
+enum Command {
+    Edit(Vec<ConfigEdit>, Sender<Result<Option<Value>>>),
+    Settings(String, Sender<Result<Table>>),
+    Flush(Sender<Result<bool>>),
+    Stop,
+}
+
+pub struct ConfigWriter {
+    tx: Sender<Command>,
+    worker: Option<JoinHandle<()>>,
+}
+
+/// Inputs and result of delivery-time validation. A host whose target generation can change
+/// between validation and enqueue can recheck touched and merge overrides on the pinned spec.
+pub struct LiveSettings {
+    pub effective: Table,
+    pub overrides: Table,
+    pub touched: Vec<String>,
+}
+
+impl ConfigWriter {
+    /// validate checks that every supplied key is declared (also on reset), overlays the
+    /// supplied Settings overrides on the current Header defaults, including legacy keys, and
+    /// returns the complete, validated values. Empty overrides and keys return the current
+    /// defaults. on_live forwards these snapshots to listening
+    /// generations. Callbacks run on the writer thread and must not wait on it or enter Lua.
+    /// Retired transactions, timer and shutdown failures go to on_error.
+    pub fn start(
+        path: PathBuf,
+        validate: impl Fn(&str, &Table, &[&str]) -> Result<Table> + Send + 'static,
+        on_live: impl Fn(&str, LiveSettings) + Send + 'static,
+        on_error: impl Fn(anyhow::Error) + Send + 'static,
+    ) -> io::Result<Self> {
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::Builder::new()
+            .name("Island preferences writer".into())
+            .spawn(move || run(&path, rx, &validate, on_live, on_error))?;
+        Ok(Self {
+            tx,
+            worker: Some(worker),
+        })
+    }
+
+    /// Validate and accept a group in one worker command. Related keys may change together.
+    pub fn submit(&self, edits: Vec<ConfigEdit>) -> Result<()> {
+        self.edit(edits).map(drop)
+    }
+
+    /// Validate against the latest file plus pending edits, accept and return this key's
+    /// effective value. No disk write or live delivery takes place on the calling thread.
+    pub fn set_setting(
+        &self,
+        plugin: &str,
+        key: &str,
+        default: &Value,
+        value: Option<&Value>,
+    ) -> Result<Value> {
+        self.edit(vec![ConfigEdit::setting(plugin, key, default, value)])?
+            .context("missing effective Setting")
+    }
+
+    fn edit(&self, edits: Vec<ConfigEdit>) -> Result<Option<Value>> {
+        let (tx, rx) = mpsc::channel();
+        self.send(Command::Edit(edits, tx))?;
+        rx.recv().context("preferences writer stopped")?
+    }
+
+    /// Query current overrides including accepted, unflushed edits. Missing keys inherit the
+    /// Header defaults. Use set_setting to couple validation, acceptance and readback.
+    pub fn settings_overrides(&self, plugin: &str) -> Result<Table> {
+        let (tx, rx) = mpsc::channel();
+        self.send(Command::Settings(plugin.to_owned(), tx))?;
+        rx.recv().context("preferences writer stopped")?
+    }
+
+    /// Flush independent transactions together. Obsolete transactions are reported to on_error.
+    /// An external conflict remains pending and is returned even if other changes reached disk.
+    pub fn flush(&self) -> Result<bool> {
+        let (tx, rx) = mpsc::channel();
+        self.send(Command::Flush(tx))?;
+        rx.recv().context("preferences writer stopped")?
+    }
+
+    fn send(&self, command: Command) -> Result<()> {
+        self.tx
+            .send(command)
+            .map_err(|_| anyhow::anyhow!("preferences writer stopped"))
+    }
+}
+
+impl Drop for ConfigWriter {
+    fn drop(&mut self) {
+        let _ = self.send(Command::Stop);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// A transaction-local diagnostic. The original paths identify every member of the submission.
+#[derive(Debug)]
+pub enum TransactionError {
+    SchemaChanged {
+        paths: Vec<String>,
+        reason: anyhow::Error,
+    },
+    ExternalConflict {
+        paths: Vec<String>,
+        reason: anyhow::Error,
+    },
+}
+
+impl fmt::Display for TransactionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (action, paths, reason) = match self {
+            Self::SchemaChanged { paths, reason } => {
+                ("discarded after schema change", paths, reason)
+            }
+            Self::ExternalConflict { paths, reason } => {
+                ("retained after external edit", paths, reason)
+            }
+        };
+        write!(
+            f,
+            "pending configuration {action} [{}]: {reason:#}",
+            paths.join(", ")
+        )
+    }
+}
+
+impl std::error::Error for TransactionError {}
+
+struct Transaction {
+    edits: Vec<ConfigEdit>,
+    // The exact inputs that passed validation at acceptance. Rechecking them against the
+    // current Header separates a schema change from an incompatible external disk edit.
+    accepted: BTreeMap<String, (Table, BTreeSet<String>)>,
+    delivered: BTreeSet<String>,
+}
+
+impl Transaction {
+    fn paths(&self) -> impl Iterator<Item = String> + '_ {
+        self.edits.iter().map(|e| {
+            e.keys
+                .iter()
+                .map(|k| toml_edit::Key::new(k).to_string())
+                .collect::<Vec<_>>()
+                .join(".")
+        })
+    }
+
+    fn recheck(&self, index: usize, plugin: &str, validate: &Validate<'_>) -> Option<Conflict> {
+        let (overrides, keys) = self.accepted.get(plugin)?;
+        let reason = effective_settings(plugin, overrides, keys, validate).err()?;
+        Some(if is_temporary(&reason) {
+            Conflict::Temporary(reason)
+        } else {
+            Conflict::Schema(index, reason)
+        })
+    }
+}
+
+fn overlap(a: &[String], b: &[String]) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+fn related(a: &[String], b: &[String]) -> bool {
+    overlap(a, b)
+        || (a.len() >= 3 && b.starts_with(&a[..3]) && a[0] == "plugins" && a[2] == "settings")
+}
+
+#[derive(Default)]
+struct Pending {
+    transactions: Vec<Transaction>,
+    disk_due: Option<Instant>,
+    live: BTreeMap<String, (Instant, BTreeSet<String>)>,
+}
+
+fn read_document(path: &Path) -> Result<Table> {
+    let bytes = read_file(path)?.unwrap_or_default();
+    values(parse(path, utf8(path, &bytes)?)?)
+}
+
+impl Pending {
+    fn overlay(
+        &self,
+        table: &mut Table,
+        include: impl Fn(usize, &ConfigEdit) -> bool,
+    ) -> Result<()> {
+        for (i, t) in self.transactions.iter().enumerate() {
+            for edit in t.edits.iter().filter(|e| include(i, e)) {
+                apply(table, &edit.keys, edit.value.as_ref())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn accept(
+        &mut self,
+        path: &Path,
+        edits: Vec<ConfigEdit>,
+        validate: &Validate<'_>,
+    ) -> Result<Option<Value>> {
+        if edits.is_empty() {
+            return Ok(None);
+        }
+        let document = read_document(path)?;
+        let check = |discarded: &BTreeSet<usize>| -> Result<_> {
+            let mut table = document.clone();
+            self.overlay(&mut table, |i, pending| {
+                !discarded.contains(&i) && edits.iter().any(|e| related(&e.keys, &pending.keys))
+            })?;
+            let (changed, plugins) = apply_batch(&mut table, &edits)?;
+            let mut accepted = BTreeMap::new();
+            let mut readback = None;
+            for (id, keys) in plugins {
+                let overrides = settings(&table, &id)?.cloned().unwrap_or_default();
+                let effective = effective_settings(&id, &overrides, &keys, validate)?;
+                if let [one] = edits.as_slice()
+                    && let Some((plugin, key)) = one.setting_key()
+                    && plugin == id
+                {
+                    readback = effective.get(key).cloned();
+                }
+                accepted.insert(id, (overrides, keys));
+            }
+            Ok((changed, accepted, readback))
+        };
+        let (changed, accepted, readback) = match check(&BTreeSet::new()) {
+            Err(error) if !is_temporary(&error) && !self.transactions.is_empty() => {
+                // A cross-plugin submission may have become obsolete on its other plugin.
+                // Keep repairable external conflicts in the overlay for related edits.
+                let plan = plan_flush(&mut document.clone(), &self.transactions, validate)?;
+                if plan.discarded.is_empty() {
+                    return Err(error);
+                }
+                check(&plan.discarded)?
+            }
+            result => result?,
+        };
+        // Reaffirming the same pending value independently must survive retirement of
+        // the earlier transaction that supplied it, even though the overlay didn't change.
+        let overlaps_pending = self.transactions.iter().any(|t| {
+            t.edits
+                .iter()
+                .any(|prior| edits.iter().any(|e| overlap(&e.keys, &prior.keys)))
+        });
+        let now = Instant::now();
+        for (id, (_, keys)) in &accepted {
+            if let Some((_, pending)) = self.live.get_mut(id) {
+                pending.extend(keys.iter().cloned());
+            } else if changed || overlaps_pending {
+                self.live
+                    .insert(id.clone(), (now + LIVE_INTERVAL, keys.clone()));
+            }
+        }
+        if changed || overlaps_pending {
+            if let [one] = edits.as_slice()
+                && let Some(last) = self.transactions.last()
+                && let [previous] = last.edits.as_slice()
+                && previous.keys == one.keys
+            {
+                self.transactions.pop();
+            }
+            self.transactions.push(Transaction {
+                edits,
+                accepted,
+                delivered: BTreeSet::new(),
+            });
+        }
+        if changed || (!self.transactions.is_empty() && self.disk_due.is_none()) {
+            self.disk_due = Some(now + DISK_DEBOUNCE);
+        }
+        Ok(readback)
+    }
+
+    fn flush(
+        &mut self,
+        path: &Path,
+        validate: &Validate<'_>,
+        on_live: &impl Fn(&str, LiveSettings),
+        on_error: &impl Fn(anyhow::Error),
+    ) -> Result<bool> {
+        self.disk_due = None;
+        if self.transactions.is_empty() {
+            return Ok(false);
+        }
+        let mut plan = FlushPlan::default();
+        let wrote = update_config(path, |document| {
+            plan = plan_flush(document, &self.transactions, validate)?;
+            Ok(())
+        })?;
+        // If syntax, I/O or a related transaction prevented live delivery, a successful
+        // disk retry can now deliver those Settings without arming another timer.
+        for (i, t) in self.transactions.iter().enumerate() {
+            if plan.commits(i) {
+                for id in t.accepted.keys() {
+                    if !t.delivered.contains(id)
+                        && !self.live.contains_key(id)
+                        && let Some(snapshot) = plan.validated.remove(id)
+                    {
+                        on_live(id, snapshot);
+                    }
+                }
+            }
+        }
+        // A failed sync/rename or abandoned rebase never consumes an accepted submission.
+        self.transactions = std::mem::take(&mut self.transactions)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, t)| plan.retained.contains(&i).then_some(t))
+            .collect();
+        for id in &plan.blocked_plugins {
+            if let Some(snapshot) = plan.validated.get(id) {
+                if let Some((_, pending)) = self.live.get_mut(id) {
+                    *pending = snapshot.touched.iter().cloned().collect();
+                }
+            } else {
+                self.live.remove(id);
+            }
+        }
+        let mut conflict = None;
+        for error in plan.errors {
+            if matches!(error, TransactionError::ExternalConflict { .. }) && conflict.is_none() {
+                conflict = Some(error);
+            } else {
+                on_error(error.into());
+            }
+        }
+        if let Some(error) = conflict {
+            return Err(error.into());
+        }
+        Ok(wrote)
+    }
+
+    fn mark_delivered(&mut self, id: &str, plan: &FlushPlan) {
+        for (i, t) in self.transactions.iter_mut().enumerate() {
+            if plan.commits(i) && t.accepted.contains_key(id) {
+                t.delivered.insert(id.to_owned());
+            }
+        }
+    }
+
+    fn deliver_live(
+        &mut self,
+        path: &Path,
+        now: Option<Instant>,
+        validate: &Validate<'_>,
+        on_live: &impl Fn(&str, LiveSettings),
+        on_error: &impl Fn(anyhow::Error),
+    ) -> Result<()> {
+        let due: Vec<_> = self
+            .live
+            .extract_if(.., |_, (at, _)| now.is_none_or(|now| *at <= now))
+            .collect();
+        if due.is_empty() {
+            return Ok(());
+        }
+        let mut document = read_document(path)?;
+        let mut plan = plan_flush(&mut document, &self.transactions, validate)?;
+        for (id, (_, mut keys)) in due {
+            if let Some(snapshot) = plan.validated.remove(&id) {
+                if plan.blocked_plugins.contains(&id)
+                    || keys.iter().all(|k| snapshot.touched.contains(k))
+                {
+                    self.mark_delivered(&id, &plan);
+                    on_live(&id, snapshot);
+                    continue;
+                }
+                keys.extend(snapshot.touched);
+            } else if plan.blocked_plugins.contains(&id) {
+                // The disk deadline reports the reason once the decision is committed.
+                continue;
+            }
+            // The caller may have explicitly flushed an edit before its live deadline.
+            let overrides = settings(&document, &id)?.cloned().unwrap_or_default();
+            match effective_settings(&id, &overrides, &keys, validate) {
+                Ok(effective) => {
+                    self.mark_delivered(&id, &plan);
+                    on_live(
+                        &id,
+                        LiveSettings {
+                            effective,
+                            overrides,
+                            touched: keys.into_iter().collect(),
+                        },
+                    );
+                }
+                Err(e) => on_error(e.context(format!("skipped live Settings for {id}"))),
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct FlushPlan {
+    retained: BTreeSet<usize>,
+    discarded: BTreeSet<usize>,
+    errors: Vec<TransactionError>,
+    validated: BTreeMap<String, LiveSettings>,
+    blocked_plugins: BTreeSet<String>,
+}
+
+impl FlushPlan {
+    fn commits(&self, index: usize) -> bool {
+        !self.retained.contains(&index) && !self.discarded.contains(&index)
+    }
+}
+
+enum Conflict {
+    Schema(usize, anyhow::Error),
+    External(Vec<usize>, anyhow::Error),
+    Temporary(anyhow::Error),
+}
+
+fn is_temporary(error: &anyhow::Error) -> bool {
+    error.is::<io::Error>() || error.is::<SyntaxError>()
+}
+
+fn value_at<'a>(table: &'a Table, path: &[String]) -> Option<&'a Value> {
+    let (first, rest) = path.split_first()?;
+    rest.iter()
+        .try_fold(table.get(first)?, |v, k| v.get(k.as_str()))
+}
+
+// Normalize only the paths in this submission. In particular, a nested edit must leave
+// a hand-written sibling alone even when that sibling happens to match today's default.
+fn prune_defaults(
+    document: &mut Table,
+    id: &str,
+    touched: &BTreeSet<String>,
+    edits: &[ConfigEdit],
+    validate: &Validate<'_>,
+) -> Result<()> {
+    let defaults = validate(id, &Table::new(), &[])
+        .with_context(|| format!("reading Header defaults for {id}"))?;
+    let mut prune = |path: &[String]| -> Result<()> {
+        if let Some(value) = value_at(document, path)
+            && let Some(default) = value_at(&defaults, &path[3..])
+        {
+            let value = setting_override(value, Some(default));
+            apply(document, path, value.as_ref())?;
+        }
+        Ok(())
+    };
+    let section = ["plugins", id, "settings"].map(str::to_owned);
+    for edit in edits {
+        if edit.setting_key().is_some_and(|(plugin, _)| plugin == id) {
+            prune(&edit.keys)?;
+        } else if section.starts_with(&edit.keys) {
+            for key in touched {
+                let mut path = section.to_vec();
+                path.push(key.clone());
+                prune(&path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Rebase the complete candidate on the latest document before checking related keys. This
+/// also lets a later submission repair an external conflict in an earlier submission.
+fn replay(
+    document: &Table,
+    transactions: &[Transaction],
+    candidates: &[usize],
+    validate: &Validate<'_>,
+) -> std::result::Result<(Table, BTreeMap<String, LiveSettings>), Conflict> {
+    let mut result = document.clone();
+    let mut checks = BTreeMap::<String, (BTreeSet<String>, Vec<usize>)>::new();
+    let mut latest = BTreeMap::new();
+    for &i in candidates {
+        let t = &transactions[i];
+        let (_, mut touched) = apply_batch(&mut result, &t.edits).map_err(|reason| {
+            t.accepted
+                .keys()
+                .find_map(|id| t.recheck(i, id, validate))
+                .unwrap_or_else(|| Conflict::External(vec![i], reason))
+        })?;
+        // A container reset may already be reflected on disk. Its originally accepted keys
+        // still belong to this transaction and must be declared by the current Header.
+        for (id, (_, keys)) in &t.accepted {
+            touched
+                .entry(id.clone())
+                .or_default()
+                .extend(keys.iter().cloned());
+        }
+        for (id, keys) in touched {
+            let (all_keys, owners) = checks.entry(id.clone()).or_default();
+            let pruned = prune_defaults(&mut result, &id, &keys, &t.edits, validate);
+            all_keys.extend(keys);
+            owners.push(i);
+            let empty = Table::new();
+            let live = pruned.and_then(|()| settings(&result, &id)).and_then(|s| {
+                let overrides = s.unwrap_or(&empty);
+                let effective = effective_settings(&id, overrides, all_keys, validate)?;
+                Ok(LiveSettings {
+                    effective,
+                    overrides: overrides.clone(),
+                    touched: all_keys.iter().cloned().collect(),
+                })
+            });
+            let live = match live {
+                Err(error) if is_temporary(&error) => return Err(Conflict::Temporary(error)),
+                Err(error) => {
+                    // Test the original inputs only after a failure. Retire this entire submit
+                    // before a later edit can mask its invalid key and publish its other fields.
+                    if let Some(conflict) = t.recheck(i, &id, validate) {
+                        return Err(conflict);
+                    }
+                    Err(error)
+                }
+                success => success,
+            };
+            // A later accepted edit of a related key may resolve an external conflict.
+            latest.insert(id, live);
+        }
+    }
+    let validated = latest
+        .into_iter()
+        .map(|(id, result)| {
+            let snapshot = result.map_err(|reason| {
+                let (_, owners) = checks.remove(&id).expect("validated plugin has owners");
+                Conflict::External(owners, reason)
+            })?;
+            Ok((id, snapshot))
+        })
+        .collect::<std::result::Result<_, _>>()?;
+    Ok((result, validated))
+}
+
+fn plan_flush(
+    document: &mut Table,
+    transactions: &[Transaction],
+    validate: &Validate<'_>,
+) -> Result<FlushPlan> {
+    let mut candidates: Vec<_> = (0..transactions.len()).collect();
+    let mut plan = FlushPlan::default();
+    while !candidates.is_empty() {
+        let (owners, reason) = match replay(document, transactions, &candidates, validate) {
+            Ok((result, validated)) => {
+                *document = result;
+                plan.validated = validated;
+                break;
+            }
+            Err(Conflict::Temporary(reason)) => return Err(reason),
+            Err(Conflict::Schema(i, reason)) => {
+                let t = &transactions[i];
+                plan.discarded.insert(i);
+                plan.blocked_plugins.extend(t.accepted.keys().cloned());
+                plan.errors.push(TransactionError::SchemaChanged {
+                    paths: t.paths().collect(),
+                    reason,
+                });
+                candidates.retain(|&j| i != j);
+                continue;
+            }
+            Err(Conflict::External(owners, reason)) => (owners, reason),
+        };
+        // These submissions still pass their original schema checks. Leave them pending for
+        // repair, along with later writes to overlapping paths so retries cannot reverse order.
+        let mut blocked: BTreeSet<_> = owners.into_iter().collect();
+        for &i in &candidates {
+            if blocked.range(..i).any(|&j| {
+                transactions[j].edits.iter().any(|a| {
+                    transactions[i]
+                        .edits
+                        .iter()
+                        .any(|b| overlap(&a.keys, &b.keys))
+                })
+            }) {
+                blocked.insert(i);
+            }
+        }
+        let paths = blocked
+            .iter()
+            .flat_map(|&i| transactions[i].paths())
+            .collect();
+        plan.blocked_plugins.extend(
+            blocked
+                .iter()
+                .flat_map(|&i| transactions[i].accepted.keys().cloned()),
+        );
+        plan.errors
+            .push(TransactionError::ExternalConflict { paths, reason });
+        candidates.retain(|i| !blocked.contains(i));
+        plan.retained.extend(blocked);
+    }
+    Ok(plan)
+}
+
+fn run(
+    path: &Path,
+    rx: Receiver<Command>,
+    validate: &Validate<'_>,
+    on_live: impl Fn(&str, LiveSettings),
+    on_error: impl Fn(anyhow::Error),
+) {
+    let mut pending = Pending::default();
+    loop {
+        let now = Instant::now();
+        if let Err(e) = pending.deliver_live(path, Some(now), validate, &on_live, &on_error)
+            && pending.disk_due.is_none()
+        {
+            on_error(e);
+        }
+        if pending.disk_due.is_some_and(|due| due <= now)
+            && let Err(e) = pending.flush(path, validate, &on_live, &on_error)
+        {
+            on_error(e);
+        }
+
+        let next = pending
+            .live
+            .values()
+            .map(|(due, _)| *due)
+            .chain(pending.disk_due)
+            .min();
+        let cmd = match next {
+            Some(due) => match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
+                Ok(cmd) => Some(cmd),
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => None,
+            },
+            None => rx.recv().ok(),
+        };
+        match cmd {
+            Some(Command::Edit(edits, reply)) => {
+                let _ = reply.send(pending.accept(path, edits, validate));
+            }
+            Some(Command::Settings(plugin, reply)) => {
+                let scope = ["plugins".to_owned(), plugin.clone(), "settings".to_owned()];
+                let result = read_document(path).and_then(|mut table| {
+                    pending.overlay(&mut table, |_, e| overlap(&scope, &e.keys))?;
+                    Ok(settings(&table, &plugin)?.cloned().unwrap_or_default())
+                });
+                let _ = reply.send(result);
+            }
+            Some(Command::Flush(reply)) => {
+                let _ = reply.send(pending.flush(path, validate, &on_live, &on_error));
+            }
+            Some(Command::Stop) | None => {
+                if let Err(e) = pending.deliver_live(path, None, validate, &on_live, &on_error) {
+                    on_error(e);
+                }
+                if let Err(e) = pending.flush(path, validate, &on_live, &on_error) {
+                    on_error(e);
+                }
+                return;
+            }
+        }
+    }
+}

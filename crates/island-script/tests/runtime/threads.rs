@@ -389,17 +389,20 @@ fn blocking_sections_suspend_and_restart_the_monotonic_execution_clock() {
 #[test]
 fn configuration_updates_a_listener_in_place_then_reloads_after_cancellation() {
     let f = Fixture::new();
-    plugin(
-        &f,
-        r#"
+    f.plugin_with_header(
+        "test",
+        "==Settings==\nvalue = { type='text', label='Value', default='first' }\n==/Settings==\n",
+        &format!(
+            r#"{SETUP}
         local sub
         sub = island.on("settings",function(s)
             sub:cancel(); sub:cancel()
             assert(s == island.settings)
             publish("changed "..s.value)
         end)
-        publish(island.settings.value or "first")
-    "#,
+        publish(island.settings.value)
+    "#
+        ),
     );
     let mut host = f.start();
     assert_eq!(text(&host), "first");
@@ -516,10 +519,11 @@ fn timeout_revokes_output_and_abi_before_a_successor_starts() {
 fn settings_reload_reports_an_abandoned_native_generation() {
     let (release, collected) = (Gate::new(), Gate::new());
     let f = Fixture::new();
-    plugin(
-        &f,
+    f.plugin_with_header(
+        "test",
+        "==Settings==\nupdated = { type='toggle', label='Updated', default=false }\n==/Settings==\n",
         &format!(
-            r#"
+            r#"{SETUP}
         if not island.settings.updated then
             sentinel = newproxy(true)
             getmetatable(sentinel).__gc = function() signal({}) end
@@ -543,6 +547,13 @@ fn settings_reload_reports_an_abandoned_native_generation() {
     assert!(previous.abandoned.load(Ordering::Acquire));
     assert!(post(previous.handle, c"stale", None) < 0);
     assert_eq!(text(&host), "new");
+    assert!(matches!(
+        host.diagnostics().plugins[0].health,
+        island_core::prefs::PluginHealth::Warning {
+            abandoned_generations: 1,
+            ..
+        }
+    ));
     release.open();
     collected.wait();
     assert_eq!(host.unload("test"), UnloadResult::Exited);
@@ -625,11 +636,44 @@ fn a_fatal_callback_after_a_lua_error_reports_and_retires_only_its_generation() 
                 panic!("expected the recoverable error Alert")
             };
             assert!(banner_text(&error).contains("recoverable callback"));
+            let info = host
+                .diagnostics()
+                .plugins
+                .into_iter()
+                .find(|p| p.spec.id == "test")
+                .unwrap();
+            assert!(matches!(
+                info.health,
+                island_core::prefs::PluginHealth::Warning {
+                    recent_errors: 1,
+                    ..
+                }
+            ));
+            assert!(
+                info.recent_log
+                    .last()
+                    .unwrap()
+                    .message
+                    .contains("recoverable callback")
+            );
             assert!(old.is_active());
         }
         assert!(custom(&host, "fault", None));
         done.wait();
         assert!(!old.is_active());
+        let info = host.diagnostics();
+        assert!(
+            matches!(&info.plugins.iter().find(|p| p.spec.id == "test").unwrap().health,
+            island_core::prefs::PluginHealth::Fatal { error } if error.contains("C++ exception") && !error.contains("secondary cleanup"))
+        );
+        assert!(
+            info.plugins
+                .iter()
+                .find(|p| p.spec.id == "healthy")
+                .unwrap()
+                .recent_log
+                .is_empty()
+        );
         assert!(post(old.handle, c"fault", None) < 0);
         assert_eq!(host.unload("test"), UnloadResult::Exited);
         let commands = host.drain();

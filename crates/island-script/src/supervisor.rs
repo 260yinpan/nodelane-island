@@ -1,7 +1,7 @@
 //! Production lifecycle. File I/O and timed joins run on the coordinator. A
 //! separate outbox consumer continues forwarding healthy snapshots during a join.
 use crate::{
-    HostError, PluginEvent, PluginHost, PluginRouter, PluginSpec,
+    HostError, PluginHost, PluginRouter, PluginSpec,
     crash::CrashState,
     discovery::discover_watching,
     mailbox::Retirement,
@@ -34,6 +34,7 @@ pub struct RuntimePaths {
 struct Initializers {
     pending: Vec<Arc<str>>,
     started: usize,
+    retry: Option<Arc<str>>,
 }
 
 pub(crate) struct Session {
@@ -72,7 +73,7 @@ impl Session {
     fn begin(self: &Arc<Self>, id: &str, ready: mpsc::Sender<()>) -> io::Result<Initialization> {
         let mut initializing = self.initializing.lock().expect("startup markers");
         self.crash.mark_initializing(id)?;
-        let batch = initializing.as_mut().expect("during startup");
+        let batch = initializing.get_or_insert_with(Initializers::default);
         let id: Arc<str> = id.into();
         batch.pending.push(id.clone());
         batch.started += 1;
@@ -89,7 +90,10 @@ impl Session {
             let current = batch.pending.last().is_some_and(|last| &**last == id);
             batch.pending.retain(|pending| &**pending != id);
             if current {
-                return match batch.pending.last() {
+                return match batch.pending.last().or(batch.retry.as_ref()) {
+                    // begin already persisted this retry. Keep its marker continuously
+                    // readable until the new five-second health window expires.
+                    Some(marker) if marker.as_ref() == id => Ok(()),
                     Some(other) => self.crash.mark_initializing(other),
                     // Preserve the sole startup candidate through the five-second window.
                     None if batch.started == 1 => Ok(()),
@@ -134,6 +138,7 @@ pub(crate) fn remove_shadow(dir: &Path) {
 }
 
 pub struct Supervisor {
+    router: PluginRouter,
     notifications: Arc<Notifications>,
     worker: Option<JoinHandle<Result<(), HostError>>>,
 }
@@ -181,6 +186,7 @@ impl Supervisor {
         let notifications = Arc::new(Notifications::default());
         let changes = notifications.clone();
         let (armed, started) = mpsc::channel();
+        let routes = router.clone();
         let worker = thread::Builder::new()
             .name("Island plugin lifecycle".into())
             .spawn(move || {
@@ -197,6 +203,7 @@ impl Supervisor {
             });
         }
         Ok(Self {
+            router: routes,
             notifications,
             worker: Some(worker),
         })
@@ -205,6 +212,20 @@ impl Supervisor {
     /// Rediscover plugins and replace every enabled generation on the lifecycle thread.
     pub fn reload_all(&self) {
         self.notifications.reload_all();
+    }
+
+    pub fn diagnostics(&self) -> crate::DiagnosticsSnapshot {
+        self.router.diagnostics()
+    }
+
+    /// Queue a retry on the lifecycle thread. Only the current session's suspect can be released.
+    pub fn clear_safe_mode_and_reload(&self, plugin_id: &str) -> bool {
+        if self.router.diagnostics.is_quarantined(plugin_id) {
+            self.notifications.retry(plugin_id);
+            true
+        } else {
+            false
+        }
     }
 
     /// Call after disconnecting the UI receiver, so a producer waiting for space can exit.
@@ -232,9 +253,8 @@ fn supervise(
     armed: mpsc::Sender<()>,
 ) -> Result<(), HostError> {
     let session = Arc::new(Session::open(&paths)?);
-    let mut host = PluginHost::new(&paths.lib_dir)?;
+    let mut host = PluginHost::with_router(&paths.lib_dir, router)?;
     host.session = Some(session.clone());
-    host.router = router;
     let out = host.out.clone();
     let disconnected = changes.clone();
     let forward = thread::Builder::new()
@@ -294,6 +314,10 @@ impl Coordinator {
             &self.changes,
         )?;
         let _ = armed.send(());
+        self.host
+            .router
+            .diagnostics
+            .quarantine(self.session.crash.quarantine());
         if let Some(id) = self.session.crash.suspect() {
             tracing::warn!(plugin = id, "Safe Mode disabled plugin for this session");
             self.host
@@ -315,6 +339,33 @@ impl Coordinator {
         loop {
             match self.changes.wait(healthy) {
                 Wake::Stop => return Ok(()),
+                Wake::Retry(id) => {
+                    let Some(spec) = self
+                        .host
+                        .plugins()
+                        .iter()
+                        .find(|p| p.id == id && p.policy.enabled)
+                        .cloned()
+                    else {
+                        continue;
+                    };
+                    if self.session.crash.release(&id) {
+                        self.host.router.diagnostics.quarantine(None);
+                        self.session
+                            .initializing
+                            .lock()
+                            .expect("startup markers")
+                            .get_or_insert_with(Initializers::default)
+                            .retry = Some(id.as_str().into());
+                        if let Err(error) = self.apply(spec, &Changes::default(), true, true) {
+                            self.host
+                                .router
+                                .diagnostics
+                                .launch_error(&id, Some(error.to_string().into()));
+                        }
+                        healthy = Some(Instant::now() + Duration::from_secs(5));
+                    }
+                }
                 Wake::Healthy => {
                     self.session.healthy()?;
                     healthy = None;
@@ -340,6 +391,13 @@ impl Coordinator {
         let found = match result {
             Ok(found) => found,
             Err(error) => {
+                self.host
+                    .router
+                    .report_config_error(crate::ConfigDiagnostic {
+                        path: error.path().to_owned(),
+                        line: error.line(),
+                        reason: error.to_string(),
+                    });
                 tracing::warn!(%error, "keeping last plugin configuration");
                 return;
             }
@@ -381,7 +439,10 @@ impl Coordinator {
             .iter()
             .filter(|p| {
                 !found.plugins.iter().any(|new| new.id == p.id)
-                    && !found.rejected.iter().any(|path| p.source.starts_with(path))
+                    && !found
+                        .rejected
+                        .iter()
+                        .any(|entry| entry.retains_source(&p.source))
             })
             .map(|p| p.id.clone())
             .collect();
@@ -389,15 +450,18 @@ impl Coordinator {
             self.unload(&id);
             self.host.forget(&id);
         }
-        for mut spec in found.plugins {
+        self.host.router.diagnostics.scanned(found.rejected);
+        for spec in found.plugins {
             if self.changes.stopped() {
                 break;
             }
-            if self.session.crash.suspect() == Some(&spec.id) {
-                spec.policy.enabled = false;
-            }
             let id = spec.id.clone();
+            self.host.router.diagnostics.remember(&spec);
             if let Err(error) = self.apply(spec, &edits, config_changed, startup) {
+                self.host
+                    .router
+                    .diagnostics
+                    .launch_error(&id, Some(error.to_string().into()));
                 tracing::warn!(plugin = %id, %error, "updating plugin generation");
             }
         }
@@ -413,13 +477,17 @@ impl Coordinator {
     ) -> Result<(), HostError> {
         let old = self.host.plugins().iter().find(|p| p.id == spec.id);
         let running = self.host.generation(&spec.id);
-        if !spec.policy.enabled {
+        if !spec.policy.enabled || self.session.crash.suspect() == Some(&spec.id) {
             let publish_policy = config_changed || old.is_none();
             if running.is_some() {
                 self.unload(&spec.id);
             }
             if publish_policy {
-                self.host.out.control(policy(&spec));
+                let mut disabled = spec.policy.clone();
+                disabled.enabled = false;
+                self.host
+                    .out
+                    .control(Input::Configure(spec.id.as_str().into(), disabled));
             }
             self.host.remember(spec);
             return Ok(());
@@ -427,7 +495,15 @@ impl Coordinator {
         let source_changed = self.reload_all
             || old.is_none_or(|p| p.source != spec.source || p.script != spec.script)
             || touched(&spec, edits);
-        let settings_changed = old.is_some_and(|p| p.settings != spec.settings);
+        let settings_changed = old.is_some_and(|p| p.settings != spec.settings)
+            || config_changed
+                && running.as_ref().is_some_and(|g| {
+                    g.delivered_settings
+                        .lock()
+                        .expect("delivered Settings")
+                        .as_ref()
+                        .is_some_and(|s| s != &spec.settings)
+                });
         let listener = running
             .as_ref()
             .is_some_and(|g| g.is_active() && g.settings_listeners.load(Ordering::Acquire) > 0);
@@ -435,9 +511,8 @@ impl Coordinator {
             if config_changed {
                 self.host.out.control(policy(&spec));
             }
-            if settings_changed {
-                self.host
-                    .send(&spec.id, PluginEvent::Settings(spec.settings.clone()));
+            if settings_changed && let Some(g) = &running {
+                g.deliver_settings(&spec.settings);
             }
             self.host.remember(spec);
             return Ok(());

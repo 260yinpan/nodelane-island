@@ -2,10 +2,12 @@
 #![forbid(unsafe_code)]
 
 mod autostart;
+pub mod config_writer;
 mod demo;
 mod logging;
 mod placement;
 mod plugins;
+pub mod runtime_state;
 mod single_instance;
 mod smoke;
 mod tray;

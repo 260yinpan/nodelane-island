@@ -136,11 +136,138 @@
 ---@field warn fun(...: any)
 ---@field error fun(...: any)
 
+---Header TOML: each [key] in ==Settings== has type, default and label, plus
+---optional description and group. The plugin receives only the resulting values.
+---toggle: boolean. number/slider: min, max, step, unit, lte/gte (other key);
+---slider requires both bounds. select: options={value,label}[], optional style.
+---color: #RRGGBB, optional presets. text: placeholder, max_length, pattern.
+---tags: item_type=int|float|string, unit, unique, min, max, max_items.
+---secret_ref: slot name or "" to use the setting key. custom: any TOML value.
+---Optional @icon accepts an IslandSymbolName or a relative asset path.
+---Each ==Channels== entry can set a display label and description.
+---@alias IslandSettingType "toggle"|"number"|"slider"|"select"|"color"|"text"|"tags"|"secret_ref"|"custom"
+
+---@class IslandSecrets
+---@field get fun(slot: string): string? # Exact bytes, nil if missing.
+---@field set fun(slot: string, value: string) # Replace the slot in this plugin's local Windows credential store.
+---@field has fun(slot: string): boolean
+---@field delete fun(slot: string): boolean # True if the slot existed.
+---@field list fun(): string[] # Only this plugin's slot names, sorted.
+
+---@alias IslandPreviewRequest {kind: "activity", channel: string}|{kind: "alert", channel: string, level: "peek"|"banner"|"prominent"}
+---@class IslandPreviewResponse
+---@field view IslandViews
+---@field accent? string # #RRGGBB
+---@alias IslandPreviewCallback fun(request: IslandPreviewRequest): IslandPreviewResponse?
+
+---@class IslandPrefsConfig
+---@field get fun(key: string): any
+---@field set fun(key: string, value: any): any # Returns the effective non-sensitive value. Errors on failed validation/write intent.
+---@field reset fun(key: string): any # Returns the Header default.
+
+---@class IslandPrefsSession
+---@field state table
+---@field set fun(self: IslandPrefsSession, patch: table) # Shallow merge and publish immediately. A failed view keeps its last successful state, page and callbacks.
+
+---@class IslandPrefsContext
+---@field config IslandPrefsConfig
+---@field session IslandPrefsSession
+---@field settings table<string, any>
+---@field secrets IslandSecrets
+
+---@alias IslandPrefsCallback fun(payload: any, session: IslandPrefsSession)
+---@alias IslandActionId string|IslandPrefsCallback # Name in the mounted actions table or an inline callback.
+---@alias IslandPrefsTone "neutral"|"accent"|"positive"|"warning"|"destructive"
+---@class IslandPrefsNode
+---@class IslandPrefsAction: IslandPrefsNode
+---@class IslandPrefsSubview: IslandPrefsNode
+---@class IslandPrefsPage: IslandPrefsNode
+---@class IslandPrefsBadge: IslandPrefsNode
+---@class IslandPrefsMeter: IslandPrefsNode
+---@class IslandPrefsEmpty: IslandPrefsNode
+---@class IslandPrefsEntity: IslandPrefsNode
+
+---@class IslandPrefsTab
+---@field id string
+---@field title string
+---@field children IslandPrefsNode[]
+---@field actions? IslandPrefsAction[]
+
+---@class IslandPrefsMount
+---@field state? table
+---@field view fun(state: table, session: IslandPrefsSession): IslandPrefsPage
+---@field actions? table<string, IslandPrefsCallback>
+---@field close? fun(session: IslandPrefsSession)
+
+---@class IslandPreferences
+---@field mount fun(ctx: IslandPrefsContext): IslandPrefsMount
+---@field preview? IslandPreviewCallback
+
+---@class IslandPrefsEntityOptions
+---@field id string
+---@field title string
+---@field subtitle? string
+---@field icon? string
+---@field badges? IslandPrefsBadge[]
+---@field meter? IslandPrefsMeter
+---@field status_tone? IslandPrefsTone
+---@field enabled? boolean
+---@field on_toggle? IslandActionId
+---@field on_edit? IslandActionId
+---@field on_delete? IslandActionId
+---@field quick_actions? IslandPrefsAction[]
+
+---@class IslandPrefsNumber
+---@field label? string
+---@field value number
+---@field min? number
+---@field max? number
+---@field step? number
+---@field unit? string
+---@field on_change IslandActionId
+
+---@class IslandPrefs
+---@field page fun(spec: {tabs: IslandPrefsTab[], subview?: IslandPrefsSubview}): IslandPrefsPage
+---@field section fun(spec: {title: string, description?: string, collapsible?: boolean, actions?: IslandPrefsAction[], children: IslandPrefsNode[]}): IslandPrefsNode
+---@field row fun(spec: {title: string, description?: string, icon?: string, badge?: IslandPrefsBadge, modified?: boolean, on_reset?: IslandActionId, trailing?: IslandPrefsNode}): IslandPrefsNode
+---@field subview fun(spec: {title: string, on_close: IslandActionId, children: IslandPrefsNode[], footer_actions?: IslandPrefsAction[]}): IslandPrefsSubview
+---@field empty fun(spec: {icon: string, title: string, description: string, primary_action?: IslandPrefsAction, quick_picks?: IslandPrefsAction[]}): IslandPrefsEmpty
+---@field summary_strip fun(spec: {items: {label: string, value: string, sub?: string, tone?: IslandPrefsTone, icon?: string}[]}): IslandPrefsNode
+---@field meter fun(spec: {value: number, max?: number, text?: string, sub?: string, tone?: IslandPrefsTone, markers?: number[]}): IslandPrefsMeter
+---@field badge fun(spec: {text: string, tone?: IslandPrefsTone, icon?: string}): IslandPrefsBadge
+---@field callout fun(spec: {title: string, tone?: IslandPrefsTone, message?: string, action?: IslandPrefsAction}): IslandPrefsNode
+---@field island_preview fun(spec: IslandPreviewResponse): IslandPrefsNode
+---@field collection fun(spec: {items: IslandPrefsEntity[], empty?: IslandPrefsEmpty, reorderable?: boolean, on_reorder?: IslandActionId}): IslandPrefsNode
+---@field entity_item fun(spec: IslandPrefsEntityOptions): IslandPrefsEntity
+---@field template_picker fun(spec: {items: {id: string, title: string, description?: string, icon?: string}[], on_select: IslandActionId}): IslandPrefsNode
+---@field setting fun(spec: {key: string}): IslandPrefsNode
+---@field settings_section fun(spec: {keys?: string[], title?: string}): IslandPrefsNode
+---@field action fun(spec: {label: string, icon?: string, style?: "primary"|"secondary"|"subtle"|"destructive", loading?: boolean, disabled?: boolean, on_click: IslandActionId}): IslandPrefsAction
+---@field secret fun(spec: {label: string, has_value: boolean, masked_hint?: string, placeholder?: string, on_change: IslandActionId, on_clear: IslandActionId}): IslandPrefsNode
+---@field range_pair fun(spec: {low: number, high: number, min?: number, max?: number, step?: number, unit?: string, on_change: IslandActionId, on_reset?: IslandActionId}): IslandPrefsNode
+---@field toggle fun(spec: {value: boolean, label?: string, on_change: IslandActionId}): IslandPrefsNode
+---@field slider fun(spec: IslandPrefsNumber): IslandPrefsNode
+---@field number fun(spec: IslandPrefsNumber): IslandPrefsNode
+---@field select fun(spec: {value: string|integer, options: {value: string|integer, label: string}[], label?: string, on_change: IslandActionId}): IslandPrefsNode
+---@field text fun(spec: {value: string, placeholder?: string, validation_error?: string, label?: string, on_change: IslandActionId}): IslandPrefsNode
+---@field tags fun(spec: {value: (string|number)[], label?: string, on_change: IslandActionId}): IslandPrefsNode
+---@field color fun(spec: {value: string, presets?: string[], label?: string, on_change: IslandActionId}): IslandPrefsNode
+
 ---@class Island
 ---@field ui IslandUI
+---@field prefs IslandPrefs
+---@field secrets IslandSecrets
 ---@field log IslandLog
 ---@field settings table<string, any> # Merged Header defaults and user overrides.
 island = {}
+
+---Registers callbacks on the plugin thread. Mount runs only while its preference page is selected.
+---@param spec IslandPreferences
+function island.preferences(spec) end
+
+---Returns real Activity/Alert views without publishing them. Return nil for an unsupported Channel.
+---@param callback IslandPreviewCallback
+function island.preview(callback) end
 
 ---@param spec IslandActivitySpec
 ---@return IslandActivity

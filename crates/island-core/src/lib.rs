@@ -10,6 +10,7 @@ pub mod geometry;
 pub mod layout;
 mod motion;
 pub mod placement;
+pub mod prefs;
 pub mod scene;
 mod spring;
 pub mod stage;

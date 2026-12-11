@@ -579,7 +579,7 @@ pub fn connect(out: InputSender, fixture: bool) -> Result<impl FnMut(StageEvent)
     let (store, loaded) = if fixture {
         (None, None)
     } else {
-        let (s, r) = Store::start(out.clone())?;
+        let (s, r) = Store::start(out.clone(), |_| {})?;
         (Some(s), Some(r))
     };
     let (send, rx) = mpsc::sync_channel(64);

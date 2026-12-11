@@ -6,15 +6,25 @@
 @version     0.1.0
 @author      Island
 @api         1
+@icon        Music
 ==/IslandPlugin==
 
 ==Settings==
-accent        = "#30D158"
-show_progress = true
+[accent]
+type = "color"
+label = "媒体强调色"
+default = "#30D158"
+
+[show_progress]
+type = "toggle"
+label = "显示播放进度"
+default = true
 ==/Settings==
 
 ==Channels==
 [playback]
+label = "正在播放"
+description = "系统媒体会话活跃时显示曲目与播控。"
 kind     = "activity"
 resident = "always"
 ==/Channels==
@@ -289,6 +299,18 @@ toggle_details = function()
         refresh(true)
     end
 end
+
+island.preview(function(request)
+    if request.kind == "activity" and request.channel == "playback" then
+        local track = {
+            title = "海岸线", artist = "岛屿乐队", album = "沿途",
+            position = 96, duration = 243, images = {}, playing = true, details = true,
+            can_previous = true, can_toggle = true, can_next = true,
+        }
+        track.seed = track_seed(track)
+        return { view = view(track), accent = cfg.accent }
+    end
+end)
 
 island.on("presentation", function(id, p)
     if id ~= activity_id or p == presentation then return end

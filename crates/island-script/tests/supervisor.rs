@@ -7,6 +7,8 @@ mod fs_retry;
 mod grace;
 #[path = "common/native_fixture.rs"]
 mod native_fixture;
+#[path = "supervisor/prefs.rs"]
+mod prefs;
 
 use island_core::{
     MonitorPolicy, Stage,
@@ -67,8 +69,12 @@ impl Drop for Temp {
 }
 
 fn entry(id: &str, body: &str) -> String {
+    entry_with_header(id, "", body)
+}
+
+fn entry_with_header(id: &str, sections: &str, body: &str) -> String {
     format!(
-        "--[[\n==IslandPlugin==\n@id {id}\n@name {id}\n@version 1\n@api 1\n==/IslandPlugin==\n]]\n{body}"
+        "--[[\n==IslandPlugin==\n@id {id}\n@name {id}\n@version 1\n@api 1\n==/IslandPlugin==\n{sections}]]\n{body}"
     )
 }
 
@@ -154,6 +160,65 @@ impl Drop for Runtime {
 
 fn upsert(i: &Input, plugin: &str, priority: u8) -> bool {
     matches!(i, Input::Command(HostCommand::Upsert(a)) if a.id.plugin.as_ref() == plugin && a.priority == priority)
+}
+
+#[test]
+fn safe_mode_retry_keeps_config_and_rearms_the_five_second_health_window() {
+    use island_core::prefs::PluginHealth;
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Temp::new();
+    let config = root.0.join("config");
+    let dir = config.join("plugins");
+    let state = root.0.join("state");
+    fs::create_dir_all(&state).unwrap();
+    fs::write(state.join("initializing.plugin"), "suspect\n").unwrap();
+    for id in ["disabled", "suspect", "witness"] {
+        write_entry(
+            &dir,
+            &format!("{id}.lua"),
+            id,
+            "island.on('settings', function() end); island.activity { priority=28 }",
+        );
+    }
+    fs::write(dir.join("broken.lua"), "return 42").unwrap();
+    let file = config.join("config.toml");
+    let original = b"# hand edited\r\n[plugins.disabled]\r\nenabled=false\r\n";
+    fs::write(&file, original).unwrap();
+    let rt = Runtime::open(&root.0);
+    rt.until(|i| upsert(i, "witness", 28));
+    let supervisor = rt.host.as_ref().unwrap();
+    let scan = supervisor.diagnostics();
+    assert!(matches!(scan.plugins[0].health, PluginHealth::Disabled));
+    assert!(
+        matches!(&scan.plugins[1].health, PluginHealth::SafeMode { reason, module_path: None } if reason.contains("初始化"))
+    );
+    assert!(scan.plugins[1].spec.policy.enabled);
+    assert!(
+        matches!(scan.rejected[0].health(), PluginHealth::Unloaded { path, .. } if path.ends_with("broken.lua"))
+    );
+    let witness = scan.plugins[2].generation;
+    assert!(!supervisor.clear_safe_mode_and_reload("witness"));
+    assert!(supervisor.clear_safe_mode_and_reload("suspect"));
+    rt.until(|i| upsert(i, "suspect", 28));
+    let scan = supervisor.diagnostics();
+    let recovered = &scan.plugins[1];
+    assert!(matches!(recovered.health, PluginHealth::Running));
+    assert!(recovered.listens_to_settings);
+    assert_eq!(recovered.reported_priority, Some(28));
+    assert_eq!(recovered.activities[0].channel.as_ref(), "default");
+    assert_eq!(scan.plugins[2].generation, witness);
+    assert_eq!(fs::read(&file).unwrap(), original);
+    assert!(!supervisor.clear_safe_mode_and_reload("suspect"));
+    assert_eq!(
+        fs::read(state.join("initializing.plugin")).unwrap(),
+        b"suspect\n"
+    );
+    std::thread::sleep(Duration::from_millis(5200));
+    assert!(
+        fs::read(state.join("initializing.plugin"))
+            .unwrap()
+            .is_empty()
+    );
 }
 
 fn banner(i: &Input, words: &[&str]) -> bool {
@@ -582,10 +647,10 @@ fn settings_policies_and_extra_directories_follow_configuration_events() {
     let root = Temp::new();
     let config = root.0.join("config");
     let plugins = config.join("plugins");
-    write_entry(
-        &plugins,
-        "sample.lua",
+    fs::create_dir_all(&plugins).unwrap();
+    let sample = entry_with_header(
         "sample",
+        "==Settings==\nn = { type='number', label='Priority', default=12 }\n==/Settings==\n",
         r#"
         local s
         s = island.on("settings", function(t)
@@ -593,9 +658,10 @@ fn settings_policies_and_extra_directories_follow_configuration_events() {
             s:cancel()
             island.activity {priority=t.n}
         end)
-        island.activity {priority=island.settings.n or 12}
+        island.activity {priority=island.settings.n}
     "#,
     );
+    fs::write(plugins.join("sample.lua"), sample).unwrap();
     let rt = Runtime::open(&root.0);
     rt.until(|i| upsert(i, "sample", 12));
     let old = rt.routes.generation("sample").unwrap().handle;

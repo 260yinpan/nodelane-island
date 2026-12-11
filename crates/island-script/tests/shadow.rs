@@ -64,7 +64,7 @@ sentinel = c.guard(function(count)
     if count == 4 then ffi.C.SetEvent(ffi.cast("void*", cfg.collected)) end
 end)
 island.on("step", function() island.activity {id=tostring(next_value())} end)
-if cfg.release then
+if cfg.release ~= 0 then
     island.on("unload", function()
         assert(ffi.C.WaitForSingleObject(ffi.cast("void*", cfg.release), 5000) == 0)
     end)
@@ -174,7 +174,18 @@ fn alternate_volume(f: &Files) -> Option<Files> {
 #[test]
 fn require_and_ffi_bind_unicode_siblings_while_an_abandoned_generation_is_still_loaded() {
     let f = Files::new();
-    f.entry(Path::new("native/init.lua"), "native", BODY);
+    f.entry_with_header(
+        Path::new("native/init.lua"),
+        "native",
+        concat!(
+            "==Settings==\n",
+            "release = { type='number', label='Release event', default=0 }\n",
+            "collected = { type='number', label='Finalizer event', default=0 }\n",
+            "ffi_first = { type='toggle', label='Load FFI first', default=false }\n",
+            "==/Settings==\n",
+        ),
+        BODY,
+    );
     let mut spec = discover(&f.0).unwrap().plugins.remove(0);
     let alternate = alternate_volume(&f);
     let base = alternate.as_ref().unwrap_or(&f);
@@ -218,7 +229,7 @@ fn require_and_ffi_bind_unicode_siblings_while_an_abandoned_generation_is_still_
         UnloadResult::Abandoned
     );
     host.drain();
-    spec.settings.remove("release");
+    spec.settings.insert("release".into(), 0.into());
     spec.settings.insert("ffi_first".into(), true.into());
     spec.settings
         .insert("collected".into(), (new_gc.0 as isize as i64).into());

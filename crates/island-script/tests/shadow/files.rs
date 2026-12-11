@@ -26,9 +26,19 @@ impl Files {
     }
 
     pub fn entry(&self, relative: &Path, id: &str, body: &str) -> PathBuf {
+        self.entry_with_header(relative, id, "", body)
+    }
+
+    pub fn entry_with_header(
+        &self,
+        relative: &Path,
+        id: &str,
+        sections: &str,
+        body: &str,
+    ) -> PathBuf {
         let path = self.0.join("plugins").join(relative);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, format!("--[[\n==IslandPlugin==\n@id {id}\n@name Test\n@version 1\n@api 1\n==/IslandPlugin==\n]]\n{body}")).unwrap();
+        fs::write(&path, format!("--[[\n==IslandPlugin==\n@id {id}\n@name Test\n@version 1\n@api 1\n==/IslandPlugin==\n{sections}]]\n{body}")).unwrap();
         path
     }
 }
