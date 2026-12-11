@@ -1,0 +1,271 @@
+--[[
+==IslandPlugin==
+@id          battery
+@name        电池
+@description 电量按需指示与充电、低电量、电量告急分级提醒
+@version     0.1.0
+@author      Island
+@api         1
+==/IslandPlugin==
+
+==Settings==
+low      = 20
+critical = 10
+==/Settings==
+
+==Channels==
+[level]
+kind     = "activity"
+resident = "on_demand"
+
+[charging]
+kind  = "alert"
+level = "peek"
+
+[low]
+kind  = "alert"
+level = "banner"
+
+[critical]
+kind  = "alert"
+level = "prominent"
+==/Channels==
+]]
+
+local power = require "island.power"
+local ui, cfg = island.ui, island.settings
+local green, orange, red = "#30D158FF", "#FF9F0AFF", "#FF453AFF"
+local primary, secondary, tertiary = "#FFFFFFFF", "#EBEBF5B8", "#EBEBF58A"
+
+local function badge(sym, accent, side, corner, glyph)
+  return ui.zstack {
+    ui.canvas(side, side, function(g)
+      g:rect(0, 0, side, side, { corner = corner, color = accent:sub(1, 7) .. "33" })
+    end),
+    ui.symbol(sym, { size = glyph, color = accent }),
+  }
+end
+
+local function percentage(pct, style, color, key)
+  return ui.text(pct .. "%", { key = key, style = style, color = color, transition = "numeric" })
+end
+
+local function caption(text)
+  return ui.text(text, { style = "caption", color = tertiary, transition = "blur" })
+end
+
+local function remaining_time(seconds)
+  if not seconds then return nil end
+  local minutes = math.max(1, math.floor(seconds / 60))
+  if minutes >= 60 then
+    return string.format("预计剩余 %d 小时 %d 分", math.floor(minutes / 60), minutes % 60)
+  end
+  return string.format("预计剩余 %d 分钟", minutes)
+end
+
+local function level_style(s)
+  if s.plugged then return "BatteryCharging", green, primary end
+  if s.percent <= cfg.critical then return "BatteryLow", red, red end
+  if s.percent <= cfg.low then return "BatteryLow", orange, orange end
+  return "Battery", green, primary
+end
+
+local function level_state(s, estimate)
+  local sym, accent, pct_color = level_style(s)
+  return {
+    pct = s.percent, plugged = s.plugged, saver = s.saver,
+    sym = sym, accent = accent, pct_color = pct_color, low = cfg.low, critical = cfg.critical,
+    title = s.charging and "正在充电" or (s.plugged and "电源已接通" or "电池供电"),
+    sub = estimate or (s.plugged and s.percent >= 100 and "电池已充满")
+        or (s.charging and "正在为电池充电" or "正在使用电池放电"),
+  }
+end
+
+local function level_views(s)
+  local icon = ui.symbol(s.sym, { size = 16, color = s.accent })
+  return {
+    compact = { leading = icon, trailing = percentage(s.pct, "metric", s.pct_color, "pct") },
+    minimal = icon,
+    expanded = {
+      size = "m",
+      leading = badge(s.sym, s.accent, 56, 16, 24),
+      center = ui.vstack { spacing = 2, align = "start",
+        ui.text(s.title, { key = "title", style = "title", color = primary, lines = 1, transition = "blur" }),
+        ui.text(s.sub, { key = "sub", style = "subtitle", color = secondary, lines = 1, transition = "blur" }),
+      },
+      trailing = percentage(s.pct, "kpi", s.pct_color, "pct"),
+      bottom = ui.vstack { spacing = 6, align = "start",
+        ui.progress(math.min(1, math.max(0, s.pct / 100)), { key = "bar", color = s.accent }),
+        ui.hstack { spacing = 8, align = "center",
+          caption(s.saver and "节电模式已开启" or ("低电量提醒 " .. s.low .. "%")),
+          ui.spacer(0),
+          caption(s.plugged and "交流电源已连接" or ("告急提醒 " .. s.critical .. "%")),
+        },
+      },
+    },
+  }
+end
+
+local function alert_compact(sym, title, label_color, pct, accent, key)
+  return {
+    leading = ui.hstack { spacing = 6, align = "center",
+      ui.symbol(sym, { size = 16, color = accent }),
+      ui.text(title, { style = "label", color = label_color, lines = 1 }),
+    },
+    trailing = percentage(pct, "metric", accent, key),
+  }
+end
+
+local function charging_views(pct)
+  local full = pct >= 100
+  return {
+    compact = alert_compact("BatteryCharging", full and "已充满" or "充电中", primary, pct, green, "pct"),
+    expanded = {
+      size = "s",
+      leading = badge("BatteryCharging", green, 52, 14, 24),
+      center = ui.vstack { spacing = 2, align = "start",
+        ui.text("已连接电源", { style = "title", color = primary }),
+        ui.text(full and "电池已充满" or "正在充电", { style = "subtitle", color = secondary }),
+      },
+      trailing = percentage(pct, "metric", green, "pct"),
+    },
+  }
+end
+
+local alerts = {}
+
+local function dismiss(id)
+  if alerts[id] then
+    alerts[id]:dismiss()
+    alerts[id] = nil
+  end
+end
+
+local function publish_alert(id, view, accent, duration, ttl)
+  if alerts[id] then
+    alerts[id]:update { view = view }
+  else
+    alerts[id] = island.alert {
+      id = id, channel = id, view = view, accent = accent:sub(1, 7), duration = duration, ttl = ttl,
+      on_end = function() alerts[id] = nil end,
+    }
+  end
+end
+
+local function low_views(pct)
+  return {
+    compact = alert_compact("BatteryLow", "电量偏低", primary, pct, orange),
+    expanded = {
+      size = "s",
+      leading = badge("BatteryLow", orange, 52, 14, 24),
+      center = ui.vstack { spacing = 2, align = "start",
+        ui.text("电量偏低", { style = "title", color = primary, lines = 1 }),
+        ui.text("剩余 " .. pct .. "%", { style = "subtitle", color = secondary, lines = 1, transition = "blur" }),
+      },
+      trailing = ui.button(ui.symbol("Dismiss", { size = 16, color = secondary }),
+        function() dismiss("low") end, { key = "dismiss", frame = { w = 36, h = 36 } }),
+    },
+  }
+end
+
+local function critical_views(pct, estimate)
+  return {
+    compact = alert_compact("Warning", "电量告急", red, pct, red),
+    expanded = {
+      size = "l",
+      leading = badge("Warning", red, 64, 20, 28),
+      center = ui.vstack { spacing = 2, align = "start",
+        ui.text("电量告急", { style = "title", color = primary, lines = 1 }),
+        ui.text("请立即连接电源，防止系统休眠或关机", { style = "subtitle", color = secondary, lines = 1 }),
+      },
+      trailing = percentage(pct, "kpi", red, "pct"),
+      bottom = ui.vstack { spacing = 10, align = "start",
+        ui.progress(math.max(0.01, pct / 100), { color = red }),
+        caption(estimate or "请保存正在处理的工作"),
+        ui.spacer(0),
+        ui.button(ui.text("知道了", { style = "label", color = red }), function() dismiss("critical") end,
+          { key = "dismiss", accent = red, frame = { w = 432, h = 38 } }),
+      },
+    },
+  }
+end
+
+local level
+local low_latched, critical_latched = false, false
+
+local function refresh()
+  local s, err = power.status()
+  if not s then
+    island.log.warn(err)
+    return
+  end
+
+  local pct = s.percent
+  if s.plugged then
+    low_latched, critical_latched = false, false
+  end
+  if not s.has_battery or pct == nil then
+    if level then
+      level:finish()
+      level = nil
+    end
+    dismiss("charging")
+    dismiss("low")
+    dismiss("critical")
+    return
+  end
+
+  local previous = level and level.state
+  local estimate = remaining_time(s.remaining_seconds)
+  local state = level_state(s, estimate)
+  -- set 只更新 state；强调色改变时以同一 id 接管 Activity。
+  if previous and previous.accent == state.accent then
+    level:set(state)
+  else
+    level = island.activity {
+      id = "level", channel = "level", priority = 30, accent = state.accent,
+      state = state, view = level_views,
+    }
+  end
+
+  if s.plugged then
+    dismiss("low")
+    dismiss("critical")
+    if previous and not previous.plugged then
+      publish_alert("charging", charging_views(pct), green)
+    end
+    return
+  end
+
+  dismiss("charging")
+  -- 调低阈值后立即撤回已不适用的 Alert，回滞锁仍按新阈值判断。
+  if previous and cfg.low < previous.low and pct > cfg.low then dismiss("low") end
+  if previous and cfg.critical < previous.critical and pct > cfg.critical then dismiss("critical") end
+  if pct >= cfg.low + 3 then low_latched = false end
+  if pct >= cfg.critical + 3 then critical_latched = false end
+  -- Settings 变更也可能让当前电量重新进入在场 Alert 的区间。
+  local changed = not previous or pct ~= previous.pct or cfg.low ~= previous.low or cfg.critical ~= previous.critical
+  if pct <= cfg.critical then
+    dismiss("low")
+    if not critical_latched or (alerts.critical and (changed or state.sub ~= previous.sub)) then
+      publish_alert("critical", critical_views(pct, estimate), red)
+      critical_latched = true
+    end
+  elseif pct <= cfg.low and (not low_latched or (alerts.low and changed)) then
+    publish_alert("low", low_views(pct), orange, 3, 10)
+    low_latched = true
+  end
+end
+
+island.on("island.power", refresh)
+island.on("settings", function(settings)
+  cfg = settings
+  refresh()
+end)
+local watch, err = power.watch()
+if watch then
+  island.on("unload", function() watch:cancel() end)
+else
+  island.log.warn(err)
+end
+refresh()
