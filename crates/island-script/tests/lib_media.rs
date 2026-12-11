@@ -27,10 +27,12 @@ use windows::{Win32::System::LibraryLoader::GetModuleHandleW, core::HSTRING};
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 const FIRST_EVENT_TIMEOUT: Duration = Duration::from_secs(10);
 
-fn media_dll() -> &'static Path {
+fn media_dll(fixture: bool) -> &'static Path {
     const TARGET: &str = "x86_64-pc-windows-msvc";
     static DLL: OnceLock<PathBuf> = OnceLock::new();
-    DLL.get_or_init(|| {
+    static FIXTURE: OnceLock<PathBuf> = OnceLock::new();
+    let dll = if fixture { &FIXTURE } else { &DLL };
+    dll.get_or_init(|| {
         // A targeted cargo test only builds island-script and its dependencies.
         let exe = std::env::current_exe().unwrap();
         let profile = exe.ancestors().nth(2).expect("Cargo profile directory");
@@ -41,10 +43,17 @@ fn media_dll() -> &'static Path {
         } else {
             target
         };
-        let build = Command::new(env!("CARGO"))
+        // Keep the test-only export out of the DLL used by the loader and unload tests.
+        let target = if fixture {
+            target.join("media-fixture")
+        } else {
+            target.to_owned()
+        };
+        let mut build = Command::new(env!("CARGO"));
+        build
             .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .arg(if fixture { "rustc" } else { "build" })
             .args([
-                "build",
                 "--locked",
                 "--lib",
                 "-p",
@@ -53,15 +62,17 @@ fn media_dll() -> &'static Path {
                 TARGET,
             ])
             .arg("--target-dir")
-            .arg(target)
+            .arg(&target)
             .arg("--profile")
             .arg(if name == "debug" {
                 OsStr::new("dev")
             } else {
                 name
-            })
-            .output()
-            .expect("building island_media.dll");
+            });
+        if fixture {
+            build.args(["--", "--cfg", "test"]);
+        }
+        let build = build.output().expect("building island_media.dll");
         assert!(
             build.status.success(),
             "{}",
@@ -75,7 +86,7 @@ fn install(files: &Files) -> Result<PathBuf> {
     let dir = files.0.join("lib/island");
     fs::create_dir_all(&dir)?;
     let path = dir.join("media.dll");
-    fs::copy(media_dll(), &path)?;
+    fs::copy(media_dll(false), &path)?;
     Ok(path)
 }
 
@@ -133,6 +144,7 @@ struct Posted {
     null_payload: bool,
     len: usize,
     thread: ThreadId,
+    during_busy: bool,
 }
 
 enum Busy {
@@ -160,13 +172,19 @@ extern "C" fn post(handle: u64, event: *const c_char, payload: *const c_char, le
     let name = unsafe { CStr::from_ptr(event) }
         .to_string_lossy()
         .into_owned();
-    let event = Posted {
-        name,
-        null_payload: payload.is_null(),
-        len,
-        thread: thread::current().id(),
-    };
-    if with_host(handle, |host| host.posts.send(event).is_ok()) == Some(true) {
+    let caller = thread::current().id();
+    if with_host(handle, |host| {
+        host.posts
+            .send(Posted {
+                name,
+                null_payload: payload.is_null(),
+                len,
+                thread: caller,
+                during_busy: matches!(host.busy.last(), Some((id, Busy::Begin)) if *id == caller),
+            })
+            .is_ok()
+    }) == Some(true)
+    {
         0
     } else {
         -1
@@ -193,6 +211,12 @@ struct HostedVm {
 
 impl HostedVm {
     fn new(files: &Files) -> Result<Self> {
+        let vm = Self::with_api(files)?;
+        vm.lua.load("media = require 'island.media'").exec()?;
+        Ok(vm)
+    }
+
+    fn with_api(files: &Files) -> Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let lua = vm(files)?;
         let handle = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -205,27 +229,31 @@ impl HostedVm {
                 busy: vec![],
             },
         );
-        let vm = Self { lua, handle, posts };
-        vm.lua.load("media = require 'island.media'").exec()?;
-        Ok(vm)
+        Ok(Self { lua, handle, posts })
     }
 
-    fn first_post(&self, expected: &str) {
-        let event = self
-            .posts
-            .recv_timeout(FIRST_EVENT_TIMEOUT)
-            .unwrap_or_else(|e| panic!("initial post for {expected}: {e}"));
-        assert_eq!(event.name, expected);
-        assert!(
-            event.null_payload,
-            "initial post must carry Lua nil: {event:?}"
-        );
-        assert_eq!(event.len, 0);
-        assert_ne!(
-            event.thread,
-            thread::current().id(),
-            "post on the Lua thread"
-        );
+    fn first_post(&self, expected: &str) -> ThreadId {
+        let start = Instant::now();
+        loop {
+            let remaining = FIRST_EVENT_TIMEOUT
+                .checked_sub(start.elapsed())
+                .unwrap_or_else(|| panic!("timed out waiting for {expected}"));
+            let event = self
+                .posts
+                .recv_timeout(remaining)
+                .unwrap_or_else(|e| panic!("initial post for {expected}: {e}"));
+            assert!(event.null_payload, "post must carry Lua nil: {event:?}");
+            assert_eq!(event.len, 0);
+            assert_ne!(
+                event.thread,
+                thread::current().id(),
+                "post on the Lua thread"
+            );
+            // Other active routes can receive real GSMTC changes while adding this one.
+            if event.name == expected {
+                return event.thread;
+            }
+        }
     }
 
     fn take_busy_pairs(&self) -> usize {
@@ -255,6 +283,24 @@ impl HostedVm {
         check_current(&self.lua)?;
         Ok(self.take_busy_pairs())
     }
+
+    fn check_watched_current(&self, event: &str) -> mlua::Result<()> {
+        self.take_busy_pairs();
+        let mut success = check_current(&self.lua)?;
+        let mut pairs = self.take_busy_pairs();
+        if success && pairs == 1 {
+            // A live read just recovered. Synchronize with the listener's recovery post.
+            self.first_post(event);
+            success = check_current(&self.lua)?;
+            pairs = self.take_busy_pairs();
+        }
+        assert_eq!(
+            pairs,
+            usize::from(!success),
+            "successful watched reads must hit the cache"
+        );
+        Ok(())
+    }
 }
 
 impl Drop for HostedVm {
@@ -263,17 +309,17 @@ impl Drop for HostedVm {
     }
 }
 
-fn check_current(lua: &Lua) -> mlua::Result<()> {
+fn check_current(lua: &Lua) -> mlua::Result<bool> {
     lua.load(r#"
         local function check(...)
             local count, s, err = select('#', ...), ...
             if err ~= nil then
                 assert(count == 2 and s == nil and type(err) == "string" and #err > 0,
                        "expected nil and an error string")
-                return
+                return false
             end
             assert(count == 1, "current must return exactly one value on success")
-            if s == nil then return end
+            if s == nil then return true end
             assert(type(s) == "table")
             for _, key in ipairs({"app_id", "title", "artist", "album"}) do
                 assert(type(s[key]) == "string", key)
@@ -289,9 +335,70 @@ fn check_current(lua: &Lua) -> mlua::Result<()> {
             for _, key in ipairs({"can_play", "can_pause", "can_toggle", "can_next", "can_previous", "can_seek"}) do
                 assert(type(s[key]) == "boolean", key)
             end
+            return true
         end
-        check(require("island.media").current())
-    "#).exec()
+        return check(require("island.media").current())
+    "#).eval()
+}
+
+#[test]
+fn lua_state_and_all_controls_follow_the_session_and_watchdog_contract() -> Result {
+    let files = Files::in_temp("Island media fixture");
+    let fixture = files.0.join("fixture.dll");
+    fs::copy(media_dll(true), &fixture)?;
+    let vm = HostedVm::with_api(&files)?;
+    let open: mlua::Function = vm
+        .lua
+        .load(r#"return assert(package.loadlib(..., "luaopen_island_media_fixture"))"#)
+        .call(fixture.to_str().unwrap())?;
+    let check: mlua::Function = vm
+        .lua
+        .load(
+            r#"
+        return function(open, command, outcome)
+            local media, s = open(command, outcome)
+            local playing = command == "play" or command == "toggle" or command == "previous"
+            assert(s.app_id == "test.player" and s.title == "曲名")
+            assert(s.artist == "artist" and s.album == "album")
+            assert(s.status == (playing and "playing" or "paused") and s.playing == playing)
+            assert(s.position == 1.25 and s.duration == 90)
+            assert(s.cover == (playing and string.char(255, 0, 129) or nil))
+            for _, name in ipairs({"play", "pause", "toggle", "next", "previous", "seek"}) do
+                assert(s["can_" .. name] == (command == name), name)
+            end
+            local count = 0
+            for _ in pairs(s) do count = count + 1 end
+            assert(count == (playing and 15 or 14))
+
+            local function check_result(...)
+                local ok, err = ...
+                if outcome == "accepted" then
+                    assert(select('#', ...) == 1 and ok == true)
+                else
+                    local expected = outcome == "declined" and "media session declined the command"
+                                     or "no current media session"
+                    assert(select('#', ...) == 2 and ok == false and err == expected, tostring(err))
+                end
+            end
+            if command == "seek" then check_result(media.seek(1.25))
+            else check_result(media[command]()) end
+        end
+    "#,
+        )
+        .eval()?;
+    for command in ["play", "pause", "toggle", "next", "previous", "seek"] {
+        for outcome in ["accepted", "declined", "absent"] {
+            check.call::<()>((&open, command, outcome))?;
+            let dispatched = vm.posts.try_recv()?;
+            assert_eq!(dispatched.name, "fixture.command");
+            assert!(
+                dispatched.during_busy,
+                "{command}/{outcome} outside busy guard"
+            );
+            assert_eq!(vm.take_busy_pairs(), 1, "{command}/{outcome}");
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -415,7 +522,7 @@ fn invalid_watch_and_seek_arguments_raise_lua_errors() -> Result {
             local ok, err = pcall(fn, ...)
             assert(not ok and type(err) == "string" and #err > 0, "expected a Lua argument error")
         end
-        for _, event in ipairs({"", "prefix\0suffix", false, 123, {}}) do rejects(media.watch, event) end
+        for _, event in ipairs({"", "prefix\0suffix", "\xff", false, 123, {}}) do rejects(media.watch, event) end
         rejects(media.seek)
         for _, seconds in ipairs({false, {}, "1", -1, 0/0, math.huge, -math.huge}) do
             rejects(media.seek, seconds)
@@ -437,7 +544,13 @@ fn watch_survives_gc_until_cancel_then_current_resumes_synchronous_reads() -> Re
         .load(
             r#"
         weak = setmetatable({}, {__mode="v"})
-        weak[1] = assert(media.watch())
+        local sub = assert(media.watch())
+        local ok, err = pcall(sub.cancel)
+        assert(not ok and type(err) == "string" and #err > 0)
+        ok, err = pcall(sub.cancel, "bad")
+        assert(not ok and type(err) == "string" and #err > 0)
+        weak[1] = sub
+        sub = nil
         for i=1,4 do collectgarbage("collect") end
         assert(weak[1] ~= nil, "watch collected while active")
     "#,
@@ -445,7 +558,7 @@ fn watch_survives_gc_until_cancel_then_current_resumes_synchronous_reads() -> Re
         .exec()?;
     vm.first_post("island.media");
     for _ in 0..3 {
-        assert_eq!(vm.current_busy_pairs()?, 0, "cached current entered busy");
+        vm.check_watched_current("island.media")?;
     }
     vm.lua
         .load(
@@ -492,17 +605,22 @@ fn two_vms_sharing_the_dll_keep_separate_watches_and_caches() -> Result {
         .lua
         .load("sub = assert(media.watch('second.media'))")
         .exec()?;
-    second.first_post("second.media");
-    assert_eq!(first.current_busy_pairs()?, 0);
+    let second_worker = second.first_post("second.media");
+    first.check_watched_current("first.media")?;
     first.lua.load("sub:cancel()").exec()?;
     assert!(first.current_busy_pairs()? > 0);
     drop(first);
+    second.check_watched_current("second.media")?;
+    second
+        .lua
+        .load("probe = assert(media.watch('second.probe'))")
+        .exec()?;
     assert_eq!(
-        second.current_busy_pairs()?,
-        0,
-        "closing the first VM cancelled the second watch"
+        second.first_post("second.probe"),
+        second_worker,
+        "closing the first VM replaced the second worker"
     );
-    second.lua.load("sub:cancel()").exec()?;
+    second.lua.load("probe:cancel(); sub:cancel()").exec()?;
     second.take_busy_pairs();
     Ok(())
 }
@@ -521,7 +639,7 @@ fn cancelling_one_subscription_keeps_the_other_names_and_cached_state_live() -> 
         .exec()?;
     vm.first_post("second");
     vm.lua.load("c:cancel(); a:cancel()").exec()?;
-    assert_eq!(vm.current_busy_pairs()?, 0);
+    vm.check_watched_current("first")?;
     vm.lua.load("b:cancel()").exec()?;
     assert!(vm.current_busy_pairs()? > 0);
     Ok(())

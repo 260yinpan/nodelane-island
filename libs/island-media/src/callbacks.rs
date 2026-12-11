@@ -26,7 +26,7 @@ use windows::{
     },
 };
 
-use crate::runtime::{Apartment, Event};
+use crate::runtime::{Apartment, Event, required};
 
 type Request = Box<dyn FnOnce() + Send>;
 
@@ -112,7 +112,8 @@ impl Callbacks {
             .send(request)
             .map_err(|_| RPC_E_DISCONNECTED)?;
         self.wake.signal();
-        rx.recv().map_err(|_| RPC_E_DISCONNECTED)??.resolve()
+        let reference = rx.recv().map_err(|_| RPC_E_DISCONNECTED)?;
+        required(reference.and_then(|reference| reference.resolve()))
     }
 }
 
@@ -204,21 +205,26 @@ unsafe extern "system" fn invoke<A>(this: *mut c_void, _: *mut c_void, _: A) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::media::Manager;
-    use windows::{
-        Media::Control::CurrentSessionChangedEventArgs, Win32::System::Com::COINIT_MULTITHREADED,
-    };
-
     #[test]
-    fn late_event_and_release_only_reach_disconnected_system_proxy() -> Result<()> {
+    fn queries_reuse_the_sta_and_module_drop_disconnects_retained_proxies()
+    -> windows::core::Result<()> {
+        use super::*;
+        use crate::media::Manager;
+        use windows::{
+            Media::Control::CurrentSessionChangedEventArgs,
+            Win32::System::Com::COINIT_MULTITHREADED,
+        };
         let _apartment = Apartment::init(COINIT_MULTITHREADED)?;
-        let callbacks = Callbacks::new()?;
+        let mut module = crate::Module::new(None);
+        assert!(module.callbacks.is_none());
+        module.query(|_| Ok(()))?;
+        let callbacks = module.callbacks.as_ref().unwrap();
         let signal = Event::new(true)?;
         let proxy = callbacks.changed::<Manager, CurrentSessionChangedEventArgs>(signal.clone())?;
+        module.query(|_| Ok(()))?;
         proxy.Invoke(None, None)?;
         assert!(signal.signaled());
-        drop(callbacks);
+        drop(module);
         assert_eq!(
             Arc::strong_count(&signal),
             1,

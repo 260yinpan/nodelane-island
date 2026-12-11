@@ -8,44 +8,57 @@ mod watch;
 
 use callbacks::Callbacks;
 use lua::{Host, Lua};
-use media::{Command, Session, State};
-use runtime::{Apartment, Event, Wait};
+use media::{Command, State};
+use runtime::{Apartment, Wait};
 use std::{
     ffi::{CStr, CString, c_int},
     sync::Arc,
 };
 use watch::{Snapshot, Worker};
-use windows::{
-    Win32::Foundation::E_FAIL,
-    core::{Error, Result},
-};
+use windows::core::Result;
 
 const CLOSED: &str = "media module is closed";
 
 struct Module {
     host: Option<Host>,
     worker: Option<Worker>,
+    callbacks: Option<Callbacks>,
+    send_command: fn(Command, &Wait) -> Result<Option<bool>>,
 }
 
 impl Module {
-    fn query<T>(&self, run: impl FnOnce(Option<Session>, &Wait) -> Result<T>) -> Result<T> {
+    fn new(host: Option<Host>) -> Self {
+        Self {
+            host,
+            worker: None,
+            callbacks: None,
+            send_command: media::control,
+        }
+    }
+
+    fn query<T>(&mut self, run: impl FnOnce(&Wait) -> Result<T>) -> Result<T> {
         let _busy = self.host.map(Host::busy);
         let _apartment = Apartment::for_query()?;
-        let callbacks = Callbacks::new()?;
-        let stop = Event::new(true)?;
-        let wait = Wait::new(&callbacks, &stop);
-        let session = media::session(&media::manager(&wait)?)?;
-        let result = run(session, &wait)?;
+        let callbacks = match &mut self.callbacks {
+            Some(callbacks) => callbacks,
+            None => self.callbacks.insert(Callbacks::new()?),
+        };
+        let wait = Wait::new(callbacks, None);
+        let result = run(&wait)?;
         wait.check()?;
         Ok(result)
     }
 
-    fn current(&self) -> Snapshot {
+    fn current(&mut self, fetch: impl FnOnce(&Wait) -> Result<Option<State>>) -> Snapshot {
         if let Some(snapshot) = self.worker.as_ref().and_then(Worker::cached) {
             return snapshot;
         }
-        let value = self
-            .query(|session, wait| session.map(|s| media::snapshot(&s, wait, None)).transpose());
+        let value = self.query(fetch);
+        if value.is_ok()
+            && let Some(worker) = &self.worker
+        {
+            worker.retry_listen();
+        }
         Arc::new(value.map_err(|e| e.to_string()))
     }
 
@@ -66,22 +79,28 @@ impl Module {
     }
 }
 
+const FUNCTIONS: &[(&CStr, lua::Function)] = &[
+    (c"current", current),
+    (c"watch", watch),
+    (c"play", play),
+    (c"pause", pause),
+    (c"toggle", toggle),
+    (c"next", next),
+    (c"previous", previous),
+    (c"seek", seek),
+];
+
 #[unsafe(no_mangle)]
 extern "C-unwind" fn luaopen_island_media(lua: Lua) -> c_int {
-    lua.open(&[
-        (c"current", current),
-        (c"watch", watch),
-        (c"play", play),
-        (c"pause", pause),
-        (c"toggle", toggle),
-        (c"next", next),
-        (c"previous", previous),
-        (c"seek", seek),
-    ])
+    let host = match lua.host() {
+        Ok(host) => host,
+        Err(message) => return lua.error(message),
+    };
+    lua.open(Module::new(host), FUNCTIONS)
 }
 
 extern "C-unwind" fn current(lua: Lua) -> c_int {
-    let Some(snapshot) = lua.with_module(|m| m.current()) else {
+    let Some(snapshot) = lua.with_module(|m| m.current(media::current)) else {
         return lua.failure(CLOSED);
     };
     match snapshot.as_ref() {
@@ -144,21 +163,21 @@ extern "C-unwind" fn watch(lua: Lua) -> c_int {
 
 fn control(lua: Lua, command: Command) -> c_int {
     let result = lua.with_module(|m| {
-        m.query(|session, wait| {
-            let s = session.ok_or_else(|| Error::new(E_FAIL, "no current media session"))?;
-            media::control(&s, command, wait)
-        })
+        let send = m.send_command;
+        m.query(|wait| send(command, wait))
     });
-    if matches!(result, Some(Ok(true))) {
-        lua.boolean(true);
-        return 1;
-    }
+    let message = match result {
+        Some(Ok(Some(true))) => {
+            lua.boolean(true);
+            return 1;
+        }
+        Some(Ok(Some(false))) => "media session declined the command",
+        Some(Ok(None)) => "no current media session",
+        Some(Err(ref error)) => &error.to_string(),
+        None => CLOSED,
+    };
     lua.boolean(false);
-    match result {
-        Some(Err(e)) => lua.bytes(e.to_string().as_bytes()),
-        Some(_) => lua.bytes(b"media session declined the command"),
-        None => lua.bytes(CLOSED.as_bytes()),
-    }
+    lua.bytes(message.as_bytes());
     2
 }
 

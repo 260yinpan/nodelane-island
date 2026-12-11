@@ -8,6 +8,9 @@ use std::{
 
 use crate::Module;
 
+#[cfg(test)]
+mod fixture;
+
 const GLOBALS: c_int = -10002;
 const OWNER: c_int = GLOBALS - 1;
 const NONE: c_int = -1;
@@ -131,7 +134,7 @@ impl Lua {
         }
     }
 
-    fn host(self) -> Result<Option<Host>, &'static CStr> {
+    pub fn host(self) -> Result<Option<Host>, &'static CStr> {
         self.field(GLOBALS, c"island");
         let island = self.top();
         match self.kind(island) {
@@ -180,16 +183,12 @@ impl Lua {
         }))
     }
 
-    pub fn open(self, functions: &[(&CStr, Function)]) -> c_int {
-        let host = match self.host() {
-            Ok(host) => host,
-            Err(e) => return self.error(e),
-        };
+    pub fn open(self, module: Module, functions: &[(&CStr, Function)]) -> c_int {
         // SAFETY: Lua aligns full userdata for native types. Its Option is initialized once,
         // and only the checked, idempotent finalizer takes ownership back from Lua.
         unsafe {
             let p = lua_newuserdata(self, size_of::<Option<Module>>()).cast::<Option<Module>>();
-            p.write(Some(Module { host, worker: None }));
+            p.write(Some(module));
             luaL_newmetatable(self, TYPE_NAME.as_ptr());
             lua_pushcclosure(self, finalize, 0);
             self.set(c"__gc");
@@ -242,8 +241,8 @@ impl Lua {
             NONE | NIL => Ok(c"island.media".to_owned()),
             STRING => CString::new(self.string(1))
                 .ok()
-                .filter(|s| !s.is_empty())
-                .ok_or(c"watch event must be a nonempty string without NUL"),
+                .filter(|s| !s.is_empty() && s.to_str().is_ok())
+                .ok_or(c"watch event must be a nonempty UTF-8 string without NUL"),
             _ => Err(c"watch event must be a string"),
         }
     }

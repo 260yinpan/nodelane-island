@@ -10,7 +10,8 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{
-            E_ABORT, ERROR_TIMEOUT, HANDLE, RPC_E_CHANGED_MODE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+            E_ABORT, E_POINTER, ERROR_TIMEOUT, HANDLE, RPC_E_CHANGED_MODE, S_OK, WAIT_OBJECT_0,
+            WAIT_TIMEOUT,
         },
         System::{
             Com::{COINIT, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
@@ -21,6 +22,19 @@ use windows::{
 };
 
 use crate::callbacks::Callbacks;
+
+// windows-core 0.62 projects a successful null interface as Error::empty() (S_OK).
+pub(crate) fn nullable<T>(value: Result<T>) -> Result<Option<T>> {
+    match value {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.code() == S_OK => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn required<T>(value: Result<T>) -> Result<T> {
+    nullable(value)?.ok_or_else(|| E_POINTER.into())
+}
 
 pub(crate) struct Apartment(PhantomData<Rc<()>>);
 
@@ -77,12 +91,11 @@ fn timeout() -> Error {
     Error::new(ERROR_TIMEOUT.to_hresult(), "media operation timed out")
 }
 
-// Index zero is always the stop event, and wins ties with completion or refresh.
+// When present, put the stop event first so it wins ties.
 pub(crate) fn wait_for<const N: usize>(events: [&Event; N], milliseconds: u32) -> Result<usize> {
     let handles = events.map(Event::handle);
     // SAFETY: All handles remain owned for the entire wait.
     match unsafe { WaitForMultipleObjects(&handles, false, milliseconds) } {
-        WAIT_OBJECT_0 => Err(E_ABORT.into()),
         index if index.0 < N as u32 => Ok(index.0 as usize),
         WAIT_TIMEOUT => Err(timeout()),
         _ => Err(Error::from_thread()),
@@ -91,12 +104,12 @@ pub(crate) fn wait_for<const N: usize>(events: [&Event; N], milliseconds: u32) -
 
 pub(crate) struct Wait<'a> {
     callbacks: &'a Callbacks,
-    stop: &'a Event,
+    stop: Option<&'a Event>,
     deadline: Instant,
 }
 
 impl<'a> Wait<'a> {
-    pub fn new(callbacks: &'a Callbacks, stop: &'a Event) -> Self {
+    pub fn new(callbacks: &'a Callbacks, stop: Option<&'a Event>) -> Self {
         Self {
             callbacks,
             stop,
@@ -105,7 +118,7 @@ impl<'a> Wait<'a> {
     }
 
     pub fn check(&self) -> Result<()> {
-        if self.stop.signaled() {
+        if self.stop.is_some_and(Event::signaled) {
             Err(E_ABORT.into())
         } else if Instant::now() >= self.deadline {
             Err(timeout())
@@ -129,7 +142,14 @@ impl<'a> Wait<'a> {
             .deadline
             .saturating_duration_since(Instant::now())
             .as_millis() as u32;
-        wait_for([self.stop, &ready], remaining).map(|_| ())
+        if let Some(stop) = self.stop {
+            if wait_for([stop, &ready], remaining)? == 0 {
+                return Err(E_ABORT.into());
+            }
+        } else {
+            wait_for([&ready], remaining)?;
+        }
+        Ok(())
     }
 }
 
@@ -138,7 +158,7 @@ macro_rules! wait_op {
     ($wait:expr, $operation:expr) => {{
         let wait = $wait;
         wait.check()?;
-        let operation = $operation;
+        let operation = $crate::runtime::required($operation)?;
         if operation.Status()?.0 == 0 {
             // SAFETY: Completed supplies the exact (operation, AsyncStatus) delegate IID
             // for this WinRT async operation. SetCompleted registers that same interface.
@@ -157,16 +177,15 @@ pub(crate) use wait_op;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::media::Manager;
-
     #[test]
-    fn retained_completion_is_interruptible_and_safe_after_join() -> Result<()> {
+    fn retained_completion_is_interruptible_and_safe_after_join() -> windows::core::Result<()> {
+        use super::*;
+        use crate::media::Manager;
         let _apartment = Apartment::init(COINIT_MULTITHREADED)?;
         for cancel in [true, false] {
             let callbacks = Callbacks::new()?;
             let stop = Event::new(true)?;
-            let mut wait = Wait::new(&callbacks, &stop);
+            let mut wait = Wait::new(&callbacks, cancel.then_some(&stop));
             if !cancel {
                 wait.deadline = Instant::now() + Duration::from_millis(35);
             }
