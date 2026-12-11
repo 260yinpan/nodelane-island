@@ -98,6 +98,13 @@ name = "island-core"
 version = "0.1.0"
 
 [[package]]
+name = "island-devices"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "island-http"
 version = "0.1.0"
 dependencies = [
