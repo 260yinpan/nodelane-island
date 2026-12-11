@@ -199,6 +199,11 @@ impl Supervisor {
         })
     }
 
+    /// Rediscover plugins and replace every enabled generation on the lifecycle thread.
+    pub fn reload_all(&self) {
+        self.notifications.reload_all();
+    }
+
     /// Call after disconnecting the UI receiver, so a producer waiting for space can exit.
     pub fn shutdown(mut self) -> Result<(), HostError> {
         self.notifications.stop();
@@ -242,6 +247,7 @@ fn supervise(
         changes,
         watches: WatchSet::default(),
         deferred: Changes::default(),
+        reload_all: false,
         generation: 0,
         idle_visible: None,
     };
@@ -262,6 +268,7 @@ struct Coordinator {
     changes: Arc<Notifications>,
     // A failed discovery keeps the last configuration and all edits since it was read.
     deferred: Changes,
+    reload_all: bool,
     generation: u64,
     idle_visible: Option<bool>,
 }
@@ -303,8 +310,12 @@ impl Coordinator {
                     self.session.healthy()?;
                     healthy = None;
                 }
-                Wake::Saved(changes) => {
+                Wake::Rescan {
+                    changes,
+                    reload_all,
+                } => {
                     self.deferred.merge(changes);
+                    self.reload_all |= reload_all;
                     self.rescan(false);
                 }
             }
@@ -331,6 +342,7 @@ impl Coordinator {
             self.idle_visible = Some(idle);
         }
         let config_changed = startup
+            || self.reload_all
             || edits.affects(|p, _| {
                 p.parent() == Some(config)
                     && p.file_name()
@@ -362,6 +374,7 @@ impl Coordinator {
                 tracing::warn!(plugin = %id, %error, "updating plugin generation");
             }
         }
+        self.reload_all = false;
     }
 
     fn apply(
@@ -384,7 +397,8 @@ impl Coordinator {
             self.host.remember(spec);
             return Ok(());
         }
-        let source_changed = old.is_none_or(|p| p.source != spec.source || p.script != spec.script)
+        let source_changed = self.reload_all
+            || old.is_none_or(|p| p.source != spec.source || p.script != spec.script)
             || touched(&spec, edits);
         let settings_changed = old.is_some_and(|p| p.settings != spec.settings);
         let listener = running

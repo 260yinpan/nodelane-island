@@ -73,6 +73,8 @@ island.activity {view=function() return {compact={leading=island.ui.text("Island
 "#;
     fs::write(&source, script)?;
     let mut child = Command::new(profile.join("island.exe"))
+        .arg("--self-test-plugins")
+        .arg(&root)
         .env("APPDATA", root.join("roaming"))
         .env("LOCALAPPDATA", root.join("local"))
         .stdout(Stdio::piped())

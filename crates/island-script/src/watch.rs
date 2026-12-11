@@ -90,6 +90,7 @@ impl Changes {
 #[derive(Default)]
 struct Pending {
     stop: bool,
+    reload_all: bool,
     changes: Changes,
     first_edit: Option<Instant>,
     due: Option<Instant>,
@@ -104,10 +105,15 @@ pub(crate) struct Notifications {
 pub(crate) enum Wake {
     Stop,
     Healthy,
-    Saved(Changes),
+    Rescan { changes: Changes, reload_all: bool },
 }
 
 impl Notifications {
+    pub fn reload_all(&self) {
+        self.pending.lock().expect("file notifications").reload_all = true;
+        self.wake.notify_one();
+    }
+
     pub fn stop(&self) {
         self.pending.lock().expect("file notifications").stop = true;
         self.wake.notify_one();
@@ -149,10 +155,15 @@ impl Notifications {
             if healthy.is_some_and(|at| at <= now) {
                 return Wake::Healthy;
             }
-            if p.due.is_some_and(|at| at <= now) {
+            // A manual reload wakes an idle coordinator immediately. Preserve a pending
+            // save's trailing edge so we don't consume its only notification mid-write.
+            if p.due.map_or(p.reload_all, |at| at <= now) {
                 p.due = None;
                 p.first_edit = None;
-                return Wake::Saved(std::mem::take(&mut p.changes));
+                return Wake::Rescan {
+                    changes: std::mem::take(&mut p.changes),
+                    reload_all: std::mem::take(&mut p.reload_all),
+                };
             }
             p = match [healthy, p.due].into_iter().flatten().min() {
                 None => self.wake.wait(p).expect("file notifications"),
@@ -408,6 +419,24 @@ fn parse_changes(root: &Path, interest: &Interest, mut bytes: &[u8]) -> Changes 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reload_all_joins_a_pending_save_at_its_existing_deadline() {
+        let notifications = Notifications::default();
+        let file = Path::new("config.toml");
+        notifications.changed_path(file.into());
+        let due = notifications.pending.lock().unwrap().due.unwrap();
+        notifications.reload_all();
+        let Wake::Rescan {
+            changes,
+            reload_all,
+        } = notifications.wait(None)
+        else {
+            panic!("expected one combined rescan");
+        };
+        assert!(Instant::now() >= due);
+        assert!(reload_all && changes.affects(|path, _| path == file));
+    }
 
     #[test]
     fn directory_replacement_survives_timestamp_changes_in_either_batch() {

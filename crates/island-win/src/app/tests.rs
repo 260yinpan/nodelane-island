@@ -51,6 +51,57 @@ pub(super) fn record_wait(timeout: Option<Duration>, status: WAIT_EVENT) {
 }
 
 #[test]
+fn quit_wakes_the_idle_ui_loop_and_disconnects_its_producers() -> Result<(), Error> {
+    use std::{sync::mpsc, thread};
+    struct Idle(mpsc::Sender<()>);
+    impl crate::DesktopProbe for Idle {
+        fn observe(&mut self, sample: Sample<'_>) -> Result<bool, Error> {
+            assert!(sample.stage.is_settled());
+            assert_eq!(sample.presents(), 0);
+            let _ = self.0.send(());
+            Ok(false)
+        }
+        fn deadline(&self) -> Option<Duration> {
+            None
+        }
+    }
+
+    let (ready, started) = mpsc::channel();
+    let (idle, settled) = mpsc::channel();
+    let (done, finished) = mpsc::channel();
+    let ui = thread::spawn(move || {
+        let result = (|| {
+            let _desktop = init_desktop()?;
+            let mut app = App::new(true)?;
+            let mut now = Duration::ZERO;
+            app.stage.handle(Input::Hidden(true), now);
+            settle(&mut app.stage, &mut now);
+            let options = Options {
+                probe: Some(&mut Idle(idle)),
+                ..Default::default()
+            };
+            run_app(app, options, |out| {
+                ready.send(out).expect("test controller is alive");
+                Ok(|_| {})
+            })?;
+            assert!(WAITS.get().infinite > 0);
+            Ok::<_, Error>(())
+        })();
+        let _ = done.send(result);
+    });
+    let timeout = Duration::from_secs(5);
+    let out = started.recv_timeout(timeout).expect("UI did not start");
+    settled
+        .recv_timeout(timeout)
+        .expect("UI did not reach idle");
+    out.quit()?;
+    finished.recv_timeout(timeout).expect("UI did not exit")?;
+    ui.join().unwrap();
+    assert!(out.send(Input::Hidden(false)).is_err());
+    Ok(())
+}
+
+#[test]
 fn display_intervals_track_both_sides_of_a_balanced_burst() {
     let mut counts = None;
     record_display(&mut counts, (7, 90), (7, 90));

@@ -110,7 +110,7 @@ impl Runtime {
         }
     }
 
-    fn until(&self, predicate: impl Fn(&Input) -> bool) -> Vec<Input> {
+    fn until(&self, mut predicate: impl FnMut(&Input) -> bool) -> Vec<Input> {
         let end = Instant::now() + Duration::from_secs(6);
         let mut seen = Vec::new();
         loop {
@@ -158,6 +158,49 @@ fn generation_dirs(root: &Path, id: &str) -> Vec<PathBuf> {
         .map(|e| e.unwrap().path())
         .filter(|p| p.is_dir())
         .collect()
+}
+
+#[test]
+fn reload_all_replaces_unchanged_enabled_generations_and_keeps_disabled_plugins_stopped() {
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Temp::new();
+    let config = root.0.join("config");
+    let enabled = ["first", "second"];
+    for id in ["first", "second", "disabled"] {
+        write_entry(
+            &config.join("plugins"),
+            &format!("{id}.lua"),
+            id,
+            "island.activity {priority=41}",
+        );
+    }
+    fs::write(
+        config.join("config.toml"),
+        "[plugins.disabled]\nenabled=false",
+    )
+    .unwrap();
+    let rt = Runtime::open(&root.0);
+    let wait_for_both = || {
+        let mut pending = enabled.to_vec();
+        rt.until(|input| {
+            pending.retain(|id| !upsert(input, id, 41));
+            pending.is_empty()
+        })
+    };
+    wait_for_both();
+    let old = enabled.map(|id| rt.routes.generation(id).unwrap().handle);
+    rt.host.as_ref().unwrap().reload_all();
+    let received = wait_for_both();
+    for (id, handle) in enabled.into_iter().zip(old) {
+        assert!(
+            received
+                .iter()
+                .any(|i| matches!(i, Input::Reload(p) if &**p == id))
+        );
+        assert_ne!(rt.routes.generation(id).unwrap().handle, handle);
+    }
+    assert!(rt.routes.generation("disabled").is_none());
+    assert!(!root.0.join("shadow/disabled").exists());
 }
 
 #[test]

@@ -2,15 +2,22 @@ mod app;
 mod cluster_spike;
 mod hook;
 mod mailbox;
+pub mod named_objects;
 mod native;
+mod notification_icon;
 mod probe;
 mod region;
+pub mod registry;
 mod render;
 mod spike;
 
 pub use app::run;
 pub use cluster_spike::cluster_spike;
 pub use mailbox::InputSender;
+pub use notification_icon::{
+    NotificationActivation, NotificationEvent, NotificationIcon, NotificationMenuItem, open_path,
+    open_text_file,
+};
 pub use probe::{DesktopProbe, Sample, export_frames, process_cpu};
 pub use spike::{hit_test_spike, spike_backdrop};
 

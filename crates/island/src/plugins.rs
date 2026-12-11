@@ -1,48 +1,68 @@
-use crate::{logging::Log, placement::Store};
+use crate::{
+    logging::Log,
+    placement::Store,
+    single_instance::{self, Listener, Primary},
+    tray,
+};
 use anyhow::{Context, Result};
 use island_core::stage::{Input, StageEvent};
 use island_script::{PluginEvent, PluginRouter, Supervisor};
-use island_win::{InputSender, Options};
+use island_win::{InputSender, NotificationIcon, Options};
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{Arc, Weak, mpsc},
     thread,
 };
 
 pub(crate) fn run(stats: bool) -> Result<()> {
+    let Some(mut primary) = single_instance::acquire()? else {
+        return Ok(());
+    };
+    run_host(stats, Some(&mut primary))
+}
+
+/// Exercise the installed plugin runtime against the automation fixture's AppData.
+pub(crate) fn self_test(root: &Path) -> Result<()> {
+    for (variable, subdir) in [("APPDATA", "roaming"), ("LOCALAPPDATA", "local")] {
+        anyhow::ensure!(
+            std::env::var_os(variable).as_deref() == Some(root.join(subdir).as_os_str()),
+            "{variable} must point to the plugin fixture's {subdir} directory"
+        );
+    }
+    run_host(false, None)
+}
+
+fn run_host(stats: bool, primary: Option<&mut Primary>) -> Result<()> {
     let routes = PluginRouter::default();
     let plugins = routes.clone();
     let (connect, input) = mpsc::sync_channel::<(InputSender, mpsc::Receiver<()>)>(1);
-    let startup =
-        thread::Builder::new()
+    thread::scope(|scope| {
+        let startup = thread::Builder::new()
             .name("Island startup".into())
-            .spawn(move || -> Result<_> {
-                let local = std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA missing")?;
-                let log = Log::start(&PathBuf::from(local).join("Island/logs"))?;
-                let start = || -> Result<_> {
-                    let exe = std::env::current_exe()?;
-                    prepare_development_libs(
-                        exe.parent().context("missing executable directory")?,
-                    )?;
-                    let (out, loaded) = input.recv()?;
-                    loaded.recv()?;
-                    let report = out.clone();
-                    Ok(
-                        Supervisor::installed(plugins, move |input| out.send(input).is_ok())
-                            .inspect_err(|error| {
-                                let message = format!("插件运行时启动失败：{error}");
-                                let _ = report.send(Input::Command(island_script::host_banner(
-                                    "runtime-start",
-                                    &message,
-                                )));
-                            })?,
-                    )
-                };
-                Ok((log, start()))
+            .spawn_scoped(scope, move || -> Result<_> {
+                let (out, loaded) = input.recv()?;
+                Services::start(primary, plugins, &out, loaded).inspect_err(|_| {
+                    let _ = out.quit();
+                })
             })?;
+        let ui = run_stage(stats, routes, connect);
+        let services = startup
+            .join()
+            .map_err(|_| anyhow::anyhow!("plugin startup panicked"))?;
+        let shutdown = services.and_then(Services::shutdown);
+        ui?;
+        shutdown
+    })
+}
+
+fn run_stage(
+    stats: bool,
+    routes: PluginRouter,
+    connect: mpsc::SyncSender<(InputSender, mpsc::Receiver<()>)>,
+) -> Result<(), island_win::Error> {
     let presentation_routes = routes.clone();
-    let result = island_win::run(
+    island_win::run(
         Options {
             stats,
             presentations: Some(&mut |id, value| {
@@ -62,14 +82,93 @@ pub(crate) fn run(stats: bool) -> Result<()> {
                 }
             })
         },
-    );
-    let (log, runtime) = startup
-        .join()
-        .map_err(|_| anyhow::anyhow!("plugin startup panicked"))??;
-    let shutdown = runtime.and_then(|runtime| Ok(runtime.shutdown()?));
-    log.finish()?;
-    result?;
-    shutdown
+    )
+}
+
+struct Services<'a> {
+    tray: Result<Option<(Listener<'a>, NotificationIcon)>>,
+    runtime: Result<Arc<Supervisor>>,
+    log: Log,
+}
+
+impl<'a> Services<'a> {
+    fn start(
+        primary: Option<&'a mut Primary>,
+        plugins: PluginRouter,
+        out: &InputSender,
+        loaded: mpsc::Receiver<()>,
+    ) -> Result<Self> {
+        let local = std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA missing")?;
+        let log = Log::start(&PathBuf::from(local).join("Island/logs"))?;
+        let runtime = (|| -> Result<_> {
+            let exe = std::env::current_exe()?;
+            prepare_development_libs(exe.parent().context("missing executable directory")?)?;
+            loaded.recv()?;
+            let out = out.clone();
+            Ok(Arc::new(Supervisor::installed(plugins, move |input| {
+                out.send(input).is_ok()
+            })?))
+        })()
+        .inspect_err(|error| {
+            let message = format!("插件运行时启动失败：{error}");
+            let _ = out.send(Input::Command(island_script::host_banner(
+                "runtime-start",
+                &message,
+            )));
+        });
+        let supervisor = runtime.as_ref().ok().map(Arc::downgrade);
+        let tray = primary
+            .map(|primary| -> Result<_> {
+                let icon = tray::start(out.clone(), open_preferences, move || {
+                    supervisor
+                        .as_ref()
+                        .and_then(Weak::upgrade)
+                        .context("插件运行时尚未启动，无法重载")?
+                        .reload_all();
+                    Ok(())
+                })?;
+                let activate = icon.activation();
+                let listener = primary.listen(move || {
+                    if let Err(error) = activate.activate() {
+                        tracing::warn!(%error, "activating Island");
+                    }
+                })?;
+                Ok((listener, icon))
+            })
+            .transpose()
+            .inspect_err(|error| {
+                tracing::error!(%error, "starting resident controls");
+                let _ = out.quit();
+            });
+        Ok(Self { tray, runtime, log })
+    }
+
+    fn shutdown(self) -> Result<()> {
+        // The Stage receiver has disconnected. Stop callbacks before retiring generations.
+        let tray = self.tray.and_then(|tray| {
+            if let Some((listener, icon)) = tray {
+                drop(listener);
+                icon.stop()?;
+            }
+            Ok(())
+        });
+        let runtime = self.runtime.and_then(|runtime| {
+            let supervisor =
+                Arc::into_inner(runtime).context("tray reload callback is still running")?;
+            Ok(supervisor.shutdown()?)
+        });
+        let log = self.log.finish();
+        tray?;
+        runtime?;
+        Ok(log?)
+    }
+}
+
+pub(crate) fn open_preferences(tray: &tray::Tray) -> Result<()> {
+    if tray.paused() {
+        tray.set_paused(false)?;
+    }
+    tray.banner("open-preferences", "Island 插件与偏好窗口将在后续波次接入")
 }
 
 fn prepare_development_libs(profile: &Path) -> io::Result<()> {
