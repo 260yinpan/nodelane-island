@@ -121,7 +121,7 @@ fn original_plugin_loads_and_releases_the_distributed_media_dll() {
 }
 
 // Only this temporary package.path module differs from the distribution. The watch
-// posts through island.h. Virtual seconds dispatch the original timer callback on
+// posts through island.h. Virtual time dispatches the original timer callback on
 // the real plugin thread, independently of the test runner's scheduling latency.
 const MEDIA_MODULE: &str = r##"
 local ffi = require "ffi"
@@ -155,7 +155,14 @@ end
 if VIRTUAL_CLOCK then
     island.every = function(ms, callback)
         record("every " .. ms)
-        local sub = island.on("fixture.second", function() callback() end)
+        local elapsed = 0
+        local sub = island.on("fixture.advance", function(delta)
+            elapsed = elapsed + tonumber(delta)
+            if elapsed >= ms then
+                elapsed = 0
+                callback()
+            end
+        end)
         local cancel = sub.cancel
         function sub:cancel()
             cancel(self)
@@ -224,14 +231,15 @@ enum Clock {
 
 impl Playback {
     fn start() -> Self {
-        let playback = Self::with_session("absent", Clock::Virtual);
+        let playback = Self::with_session("absent", Clock::Virtual, "");
         assert_eq!(playback.host.try_recv(), None, "absent session at startup");
         playback
     }
 
-    fn with_session(initial: &str, clock: Clock) -> Self {
+    fn with_session(initial: &str, clock: Clock, config: &str) -> Self {
         let files = plugin_files();
         install_libraries(&files);
+        fs::write(files.dir.join("config.toml"), config).unwrap();
         let module = files.dir.join("plugins/island");
         fs::create_dir(&module).unwrap();
         let ack = Gate::new();
@@ -299,7 +307,7 @@ impl Playback {
         self.sync();
     }
 
-    fn settings(&mut self, accent: &str, show_progress: bool) {
+    fn settings(&mut self, accent: impl Into<toml::Value>, show_progress: impl Into<toml::Value>) {
         let settings = toml::Table::from_iter([
             ("accent".into(), accent.into()),
             ("show_progress".into(), show_progress.into()),
@@ -314,9 +322,13 @@ impl Playback {
         self.sync();
     }
 
-    fn second(&self) {
-        self.send("fixture.second", None);
+    fn advance(&self, millis: u32) {
+        self.send("fixture.advance", Some(&millis.to_string()));
         self.sync();
+    }
+
+    fn second(&self) {
+        self.advance(1000);
     }
 
     fn snapshot(&self) -> ActivitySnapshot {
@@ -714,7 +726,7 @@ fn progress_steps_only_in_expanded_and_resynchronizes_after_being_hidden() {
 }
 
 #[test]
-fn expanded_presentation_survives_a_reload_or_a_coalesced_session_change() {
+fn expanded_presentation_survives_an_absent_or_replaced_session() {
     let p = Playback::start();
     // During reload the host can replay the retained Presentation before media is ready.
     p.present(Some(Presentation::Expanded));
@@ -746,27 +758,64 @@ fn expanded_presentation_survives_a_reload_or_a_coalesced_session_change() {
 }
 
 #[test]
-fn host_timer_publishes_the_next_timestamp_and_goes_quiet_in_compact() {
-    let p = Playback::with_session("absent", Clock::Host);
+fn fresh_timeline_sample_restarts_the_full_tick_interval() {
+    let p = Playback::start();
     p.session("plain");
-    assert_timeline(&expanded(&p.snapshot()), 64, 125);
-    let started = Instant::now();
     p.present(Some(Presentation::Expanded));
+    assert_timeline(&expanded(&p.snapshot()), 64, 125);
+    p.advance(920);
+    assert_eq!(p.host.try_recv(), None);
+
+    p.send("fixture.position", Some("90"));
+    p.send("island.media", None);
+    p.sync();
+    assert_timeline(&expanded(&p.snapshot()), 90, 125);
+    p.assert_timers(1);
+    for millis in [80, 919] {
+        p.advance(millis);
+        assert_eq!(p.host.try_recv(), None, "tick fired early after seek");
+    }
+    p.advance(1);
+    assert_timeline(&expanded(&p.snapshot()), 91, 125);
+}
+
+fn wait_for_host_tick(host: &PluginHost, initial: u32, started: Instant) {
     let deadline = started + Duration::from_secs(5);
     loop {
-        let command = p
-            .host
+        let command = host
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .expect("real timer did not advance the Expanded timeline");
         let layout = expanded(&upsert(command));
         let elapsed = (progress(&layout).expect("visible progress") * 125.).round() as u32;
         assert_timeline(&layout, elapsed, 125);
-        // The initial refresh may still show 1:04. A late reader can see merged ticks.
-        assert!((64..=64 + started.elapsed().as_secs()).contains(&u64::from(elapsed)));
-        if elapsed > 64 {
-            break;
+        // The initial refresh can precede the first tick. A late reader can see merged ticks.
+        assert!(
+            (u64::from(initial)..=u64::from(initial) + started.elapsed().as_secs())
+                .contains(&u64::from(elapsed))
+        );
+        if elapsed > initial {
+            return;
         }
     }
+}
+
+#[test]
+fn expanded_host_timer_resumes_across_reload_and_goes_quiet_in_compact() {
+    let mut p = Playback::with_session("plain", Clock::Host, "");
+    assert_timeline(&expanded(&p.snapshot()), 64, 125);
+    // The current VM advances from 63 to 64. Its successor samples 64 at startup.
+    p.send("fixture.position", Some("63"));
+    let started = Instant::now();
+    p.present(Some(Presentation::Expanded));
+    wait_for_host_tick(&p.host, 63, started);
+
+    let spec = p.host.plugins()[0].clone();
+    let started = Instant::now();
+    // SAFETY: Both generations load the same trusted media plugin and fixture modules.
+    let previous = unsafe { p.host.reload(spec, None) }.unwrap();
+    assert_eq!(previous, UnloadResult::Exited);
+    // The router replays Expanded to the successor without another Stage event.
+    wait_for_host_tick(&p.host, 64, started);
     p.present(Some(Presentation::Compact));
     p.drain_transition();
     assert!(
@@ -796,7 +845,7 @@ fn details_button_and_live_settings_control_the_timeline_and_accent() {
     p.settings("#FF9F0A80", false);
     let changed = p.snapshot();
     let folded = assert_folded(&changed, false);
-    let amber = Color::rgba(0xff9f0a80);
+    let amber = Color::SEMANTIC_WARNING;
     assert_eq!(changed.accent, Some(amber));
     bars(&compact(&changed, None), amber);
     let badge = CanvasOp::Rect {
@@ -821,8 +870,73 @@ fn details_button_and_live_settings_control_the_timeline_and_accent() {
 }
 
 #[test]
+fn invalid_settings_warn_and_keep_the_expanded_timeline_running() {
+    let mut p = Playback::with_session(
+        "plain",
+        Clock::Virtual,
+        "[plugins.media.settings]\naccent = 42\nshow_progress = 'false'\n",
+    );
+    let assert_defaults = |p: &Playback, elapsed, warnings| {
+        // snapshot() requires a single playback Upsert, so a host error banner also fails the test.
+        let snapshot = p.snapshot();
+        assert_eq!(snapshot.accent, Some(Color::SEMANTIC_POSITIVE));
+        assert_timeline(&expanded(&snapshot), elapsed, 125);
+        let trace = p.trace();
+        for field in ["accent", "show_progress"] {
+            assert_eq!(
+                trace
+                    .lines()
+                    .filter(|s| s.starts_with("warn ") && s.contains(field))
+                    .count(),
+                warnings,
+                "{trace}"
+            );
+        }
+    };
+    assert_defaults(&p, 64, 1);
+    p.assert_timers(0);
+    p.present(Some(Presentation::Expanded));
+    p.second();
+    assert_defaults(&p, 65, 1);
+
+    p.settings("#FF9F0A", true);
+    assert_eq!(p.snapshot().accent, Some(Color::SEMANTIC_WARNING));
+    for (i, invalid) in ["#FF9F0Axx", "#FF9F0A8"].into_iter().enumerate() {
+        let elapsed = 65 + i as u32;
+        p.advance(920);
+        assert_eq!(p.host.try_recv(), None);
+        p.settings(invalid, 0);
+        assert_defaults(&p, elapsed, 2 + i);
+        p.advance(80);
+        assert_defaults(&p, elapsed + 1, 2 + i);
+    }
+    p.assert_timers(1);
+}
+
+#[test]
+fn accents_match_the_host_guardrail_in_the_published_views() {
+    let mut p = Playback::start();
+    p.session("plain");
+    // Include byte rounding at 58% lightness and a color at the f32 contrast threshold.
+    for rgb in [0x102870, 0x0000ff, 0x000000, 0x007e1f, 0x458301] {
+        p.settings(format!("#{rgb:06x}"), true);
+        let snapshot = p.snapshot();
+        let accent = snapshot.accent.unwrap();
+        assert_eq!(accent, Color::rgb(rgb).guarded_accent(), "#{rgb:06x}");
+        assert!(accent.contrast_on_black() >= 4.5);
+        let large = expanded(&snapshot);
+        bars(&compact(&snapshot, None), accent);
+        assert!(matches!(&primitive(&large, "cover_icon").paint,
+            Paint::Symbol(s) if s.color == Some(accent)));
+        assert!(matches!(primitive(&large, "bar").paint,
+            Paint::Progress(p) if p.color == Some(accent)));
+        assert_eq!(primitive(&large, "play").paint, Paint::Button(Some(accent)));
+    }
+}
+
+#[test]
 fn absent_closed_and_failed_sessions_end_playback_and_unload_cancels_subscriptions() {
-    let mut p = Playback::with_session("error", Clock::Virtual);
+    let mut p = Playback::with_session("error", Clock::Virtual, "");
     assert!(p.trace().lines().any(|s| s == "watch island.media"));
     assert_eq!(
         p.host.try_recv(),

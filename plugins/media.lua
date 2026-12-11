@@ -21,18 +21,94 @@ resident = "always"
 ]]
 local media = require "island.media"
 local utf8 = require "island.utf8"
-local ui, cfg = island.ui, island.settings
+local ui = island.ui
 local activity_id = "playback"
 local primary, secondary, tertiary = "#FFFFFFFF", "#EBEBF5B8", "#EBEBF58A"
 local act, presentation, tick, last_read_error
 local toggle_details
 
-local function fmt_time(seconds)
-    return string.format("%d:%02d", math.floor(seconds / 60), math.floor(seconds % 60))
+-- Color::guarded_accent uses f32. Rounding can change both the 4.5 cutoff and an sRGB byte.
+local float = require("ffi").typeof("float")
+local function f32(value)
+    return tonumber(float(value))
 end
 
-local function accent_20(accent)
-    return accent:sub(1, 7) .. "33"
+local function linear(byte)
+    local c = byte / 255
+    if c <= 0.04045 then return c / 12.92 end
+    return ((c + 0.055) / 1.055) ^ 2.4
+end
+
+local function contrast_on_black(r, g, b)
+    local luminance = 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    return f32((luminance + 0.05) / 0.05)
+end
+
+local function chroma_limit(l)
+    return f32(1 - math.abs(f32(2 * l - 1)))
+end
+
+local function rgb_to_hsl(r, g, b)
+    local hi, lo = math.max(r, g, b), math.min(r, g, b)
+    local l, delta = f32(hi + lo) * 0.5, f32(hi - lo)
+    if delta == 0 then return 0, 0, l end
+
+    local function slope(a, b) return f32(f32(a - b) / delta) end
+    local h
+    if hi == r then h = f32(slope(g, b) % 6)
+    elseif hi == g then h = f32(slope(b, r) + 2)
+    else h = f32(slope(r, g) + 4) end
+    return f32(h / 6), math.min(1, f32(delta / chroma_limit(l))), l
+end
+
+local function hsl_to_rgb(h, s, l)
+    local c, hp = f32(chroma_limit(l) * s), f32(h * 6)
+    local x = f32(c * f32(1 - math.abs(f32(hp % 2 - 1))))
+    local m = f32(l - c * 0.5)
+    local function byte(v) return math.floor(f32(f32(v + m) * 255) + 0.5) end
+    local hi, mid, lo = byte(c), byte(x), byte(0)
+    if hp < 1 then return hi, mid, lo end
+    if hp < 2 then return mid, hi, lo end
+    if hp < 3 then return lo, hi, mid end
+    if hp < 4 then return lo, mid, hi end
+    if hp < 5 then return mid, lo, hi end
+    return hi, lo, mid
+end
+
+local function guarded_accent(accent)
+    local r = tonumber(accent:sub(2, 3), 16)
+    local g = tonumber(accent:sub(4, 5), 16)
+    local b = tonumber(accent:sub(6, 7), 16)
+    if contrast_on_black(r, g, b) >= 4.5 then return accent:sub(1, 7):upper() end
+
+    local h, s, l = rgb_to_hsl(f32(r / 255), f32(g / 255), f32(b / 255))
+    local lo, hi = math.max(f32(0.58), l), 1
+    r, g, b = hsl_to_rgb(h, s, lo)
+    if contrast_on_black(r, g, b) >= 4.5 then return string.format("#%02X%02X%02X", r, g, b) end
+    for _ = 1, 20 do
+        local mid = f32(lo + hi) * 0.5
+        if contrast_on_black(hsl_to_rgb(h, s, mid)) >= 4.5 then hi = mid else lo = mid end
+    end
+    return string.format("#%02X%02X%02X", hsl_to_rgb(h, s, hi))
+end
+
+local function normalize_settings(raw)
+    local accent, show_progress = raw.accent, raw.show_progress
+    if type(accent) ~= "string" or (#accent ~= 7 and #accent ~= 9) or not accent:match("^#%x+$") then
+        island.log.warn("Expected accent in #RRGGBB or #RRGGBBAA format. Using #30D158.")
+        accent = "#30D158"
+    end
+    if type(show_progress) ~= "boolean" then
+        island.log.warn("Expected a boolean for show_progress. Using true.")
+        show_progress = true
+    end
+    return { accent = guarded_accent(accent), show_progress = show_progress }
+end
+
+local cfg = normalize_settings(island.settings)
+
+local function fmt_time(seconds)
+    return string.format("%d:%02d", math.floor(seconds / 60), math.floor(seconds % 60))
 end
 
 local heights = { 6, 14, 10, 20, 12, 16, 8 }
@@ -80,7 +156,7 @@ end
 local function badge()
     return ui.zstack { align = "center",
         ui.canvas(56, 56, function(g)
-            g:rect(0, 0, 56, 56, { corner = 16, color = accent_20(cfg.accent) })
+            g:rect(0, 0, 56, 56, { corner = 16, color = cfg.accent .. "33" })
         end),
         music_icon(24, cfg.accent),
     }
@@ -200,6 +276,7 @@ local function refresh(details, accent_changed)
     -- An absent key cannot clear a previous cover in an Activity's shallow state merge.
     s.cover = s.cover or ""
     s.images = previous and previous.cover == s.cover and previous.images or decode_cover(s.cover)
+    stop_tick()
     publish(s, accent_changed)
 end
 
@@ -225,7 +302,8 @@ island.on("presentation", function(id, p)
         stop_tick()
     end
 end)
-island.on("settings", function(new_cfg)
+island.on("settings", function(raw)
+    local new_cfg = normalize_settings(raw)
     local accent_changed = cfg.accent ~= new_cfg.accent
     cfg = new_cfg
     if not act then return end
