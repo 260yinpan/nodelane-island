@@ -1,0 +1,108 @@
+use island_core::activity::HostCommand;
+use island_script::PluginHost;
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
+
+pub struct Fixture {
+    pub dir: PathBuf,
+}
+
+impl Fixture {
+    pub fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir =
+                std::env::temp_dir().join(format!("Island runtime {}-{n}", std::process::id()));
+            match fs::create_dir(&dir) {
+                Ok(()) => {
+                    fs::create_dir(dir.join("plugins")).unwrap();
+                    return Self { dir };
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("creating test directory: {e}"),
+            }
+        }
+    }
+
+    pub fn plugin(&self, id: &str, body: &str) {
+        fs::write(self.dir.join("plugins").join(format!("{id}.lua")),
+            format!("--[[\n==IslandPlugin==\n@id {id}\n@name {id}\n@version 1\n@api 1\n==/IslandPlugin==\n]]\n{body}")
+        ).unwrap();
+    }
+
+    pub fn start(&self) -> PluginHost {
+        // SAFETY: The temporary directory contains only the test scripts and trusted SDK modules.
+        unsafe { PluginHost::open(&self.dir, &self.dir.join("lib")) }.unwrap()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.dir).expect("remove runtime fixture after unloading its DLLs");
+    }
+}
+
+pub fn next(host: &PluginHost) -> HostCommand {
+    host.recv_timeout(Duration::from_secs(5))
+        .expect("expected plugin output within five seconds")
+}
+
+/// Build a real native fixture against the shipping C ABI with the same x64 CRT as LuaJIT.
+pub fn build_test_dll(dir: &Path, source: &Path) {
+    let programs = std::env::var_os("ProgramFiles(x86)").unwrap();
+    let vswhere = Path::new(&programs).join("Microsoft Visual Studio/Installer/vswhere.exe");
+    let vs = Command::new(vswhere)
+        .args([
+            "-latest",
+            "-prerelease",
+            "-products",
+            "*",
+            "-requires",
+            "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+            "-utf8",
+            "-property",
+            "installationPath",
+        ])
+        .output()
+        .unwrap();
+    assert!(vs.status.success());
+    let vcvars = Path::new(str::from_utf8(&vs.stdout).unwrap().trim())
+        .join("VC/Auxiliary/Build/vcvars64.bat");
+    let sdk = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk");
+    fs::write(
+        dir.join("build.cmd"),
+        concat!(
+            "@echo off\r\ncall \"%ISLAND_TEST_VCVARS%\" >nul || exit /b 1\r\n",
+            "cl /nologo /utf-8 /MD /LD /W4 /WX %ISLAND_TEST_EH% /I\"%ISLAND_TEST_INCLUDE%\" ",
+            "\"%ISLAND_TEST_SOURCE%\" /link /out:\"%ISLAND_TEST_MODULE%.dll\"\r\n",
+        ),
+    )
+    .unwrap();
+    let eh = if source.extension().unwrap() == "cpp" {
+        "/EHs"
+    } else {
+        ""
+    };
+    let result = Command::new("cmd.exe")
+        .current_dir(dir)
+        .args(["/d", "/c", r".\build.cmd"])
+        .env("ISLAND_TEST_VCVARS", vcvars)
+        .env("ISLAND_TEST_SOURCE", source)
+        .env("ISLAND_TEST_MODULE", source.file_stem().unwrap())
+        .env("ISLAND_TEST_INCLUDE", sdk.join("include"))
+        .env("ISLAND_TEST_EH", eh)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+}

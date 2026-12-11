@@ -117,6 +117,11 @@ version = "0.1.0"
 dependencies = [
  "island-core",
  "mlua",
+ "serde",
+ "thiserror",
+ "toml",
+ "tracing",
+ "windows",
 ]
 
 [[package]]

@@ -1,0 +1,103 @@
+use island_core::view::{Color, Common, Frame, Insets, Key};
+use mlua::{Error, FromLua, Lua, Result, Table, Value};
+
+/// Lua numbers also represent infinities and NaN, which have no corresponding DIP coordinate.
+#[derive(Clone, Copy)]
+pub(super) struct Finite(pub f32);
+
+impl Finite {
+    pub(super) fn parse(value: Value) -> Result<Self> {
+        let n = match value {
+            Value::Number(n) => n as f32,
+            Value::Integer(n) => n as f32,
+            _ => return Err(Error::runtime("expected a number")),
+        };
+        if n.is_finite() {
+            Ok(Self(n))
+        } else {
+            Err(Error::runtime("expected a finite number"))
+        }
+    }
+}
+
+impl FromLua for Finite {
+    fn from_lua(value: Value, _: &Lua) -> Result<Self> {
+        Self::parse(value)
+    }
+}
+
+/// Named axes take precedence over the corresponding positional coordinate.
+pub(super) fn axis(table: &Table, name: &str, index: usize) -> Result<Option<f32>> {
+    let value: Option<Finite> = match table.get(name)? {
+        value @ Some(_) => value,
+        None => table.raw_get(index)?,
+    };
+    Ok(value.map(|n| n.0))
+}
+
+pub(super) struct Options(pub Option<Table>);
+
+impl FromLua for Options {
+    fn from_lua(value: Value, lua: &Lua) -> Result<Self> {
+        Option::<Table>::from_lua(value, lua).map(Self)
+    }
+}
+
+impl Options {
+    pub(super) fn get<T: FromLua>(&self, key: &str) -> Result<Option<T>> {
+        match &self.0 {
+            Some(table) => table.get(key),
+            None => Ok(None),
+        }
+    }
+
+    pub(super) fn number(&self, key: &str) -> Result<Option<f32>> {
+        Ok(self.get::<Finite>(key)?.map(|n| n.0))
+    }
+
+    pub(super) fn color(&self, key: &str) -> Result<Option<Color>> {
+        self.get::<String>(key)?.as_deref().map(color).transpose()
+    }
+
+    pub(super) fn common(&self) -> Result<Common> {
+        let padding = match self.get::<Value>("padding")? {
+            None => Insets::default(),
+            Some(Value::Table(t)) => {
+                let x = axis(&t, "x", 1)?.unwrap_or_default();
+                let y = axis(&t, "y", 2)?.unwrap_or_default();
+                let p = Options(Some(t));
+                Insets {
+                    left: p.number("left")?.unwrap_or(x),
+                    top: p.number("top")?.unwrap_or(y),
+                    right: p.number("right")?.unwrap_or(x),
+                    bottom: p.number("bottom")?.unwrap_or(y),
+                }
+            }
+            Some(v) => Insets::all(Finite::parse(v)?.0),
+        };
+        let frame = Options(self.get("frame")?);
+        Ok(Common {
+            key: self.get::<String>("key")?.map(|s| Key(s.into())),
+            padding,
+            frame: Frame {
+                width: frame.number("w")?,
+                height: frame.number("h")?,
+            },
+            opacity: self.number("opacity")?.unwrap_or(1.).clamp(0., 1.),
+        })
+    }
+}
+
+pub(crate) fn color(s: &str) -> Result<Color> {
+    let invalid = || Error::runtime("expected a color in #RRGGBB or #RRGGBBAA format");
+    let hex = s.strip_prefix('#').ok_or_else(invalid)?;
+    if !matches!(hex.len(), 6 | 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid());
+    }
+    let value = u32::from_str_radix(hex, 16).map_err(|_| invalid())?;
+    Ok(if hex.len() == 6 {
+        Color::rgb(value)
+    } else {
+        Color::rgba(value)
+    })
+}

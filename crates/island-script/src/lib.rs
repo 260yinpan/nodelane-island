@@ -1,4 +1,18 @@
-//! LuaJIT linkage for trusted Island plugins.
+//! Headless host for trusted Island plugins. Discovery and lifecycle management run off
+//! the UI thread. The UI routes Stage events, waits for output, and consumes snapshots.
+
+mod discovery;
+mod host;
+mod mailbox;
+mod native;
+mod publication;
+mod pump;
+mod subscriptions;
+mod ui;
+
+pub use discovery::{Discovery, DiscoveryError, PluginSpec, discover};
+pub use host::{HostError, PluginEvent, PluginHost, SettingsUpdate, UnloadResult};
+pub use native::{GenerationState, ISLAND_API, IslandApi};
 
 use mlua::{Lua, LuaOptions, StdLib};
 

@@ -1,0 +1,616 @@
+use super::support::{Fixture, build_test_dll, next};
+use island_core::{
+    activity::{ActivityId, HostCommand, Presentation},
+    view::ViewKind,
+};
+use island_script::{ISLAND_API, PluginEvent, PluginHost, SettingsUpdate, UnloadResult, discover};
+use std::{
+    ffi::CStr,
+    fs,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    ptr,
+    sync::atomic::Ordering,
+    thread,
+    time::Duration,
+};
+use windows::Win32::{
+    Foundation::{HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM},
+    System::Threading::{CreateEventW, SetEvent, WaitForSingleObject},
+    UI::WindowsAndMessaging::{PostMessageW, WM_APP},
+};
+
+struct Gate(OwnedHandle);
+
+impl Gate {
+    fn new() -> Self {
+        // SAFETY: CreateEventW returns a new owned, unnamed auto-reset event.
+        Self(unsafe {
+            OwnedHandle::from_raw_handle(CreateEventW(None, false, false, None).unwrap().0)
+        })
+    }
+    fn raw(&self) -> usize {
+        self.0.as_raw_handle() as usize
+    }
+    fn open(&self) {
+        // SAFETY: The fixture keeps this event alive until both sides are done.
+        unsafe { SetEvent(HANDLE(self.0.as_raw_handle())) }.unwrap();
+    }
+    fn wait(&self) {
+        // SAFETY: This event remains owned by self for the entire bounded wait.
+        assert_eq!(
+            unsafe { WaitForSingleObject(HANDLE(self.0.as_raw_handle()), 5000) },
+            WAIT_OBJECT_0
+        );
+    }
+}
+
+const SETUP: &str = r#"
+    local ffi = require "ffi"
+    ffi.cdef [[
+        void* CreateEventW(void*, int, int, const wchar_t*);
+        int SetEvent(void*);
+        unsigned long WaitForSingleObject(void*, unsigned long);
+        int CloseHandle(void*);
+        unsigned long GetCurrentThreadId(void);
+    ]]
+    local function signal(h) assert(ffi.C.SetEvent(ffi.cast("void*",h)) ~= 0) end
+    local function wait(h) assert(ffi.C.WaitForSingleObject(ffi.cast("void*",h),10000) == 0) end
+    local function publish(value, id)
+        island.activity {id=id, view=function() return {minimal=island.ui.text(tostring(value))} end}
+    end
+"#;
+
+fn plugin(f: &Fixture, body: &str) {
+    f.plugin("test", &format!("{SETUP}\n{body}"));
+}
+
+fn text(host: &PluginHost) -> String {
+    let command = next(host);
+    let HostCommand::Upsert(a) = command else {
+        panic!("expected Upsert, received {command:?}")
+    };
+    let ViewKind::Text(t) = &a.views.minimal.as_ref().unwrap().kind else {
+        panic!("expected text")
+    };
+    t.content.to_string()
+}
+
+fn custom(host: &PluginHost, name: &str, payload: Option<Vec<u8>>) -> bool {
+    host.send(
+        "test",
+        PluginEvent::Custom {
+            name: name.into(),
+            payload,
+        },
+    )
+}
+
+fn post(handle: u64, name: &CStr, bytes: Option<&[u8]>) -> i32 {
+    let (ptr, len) = bytes.map_or((ptr::null(), 0), |b| (b.as_ptr().cast(), b.len()));
+    // SAFETY: Event is terminated. Optional bytes stay readable until post has copied them.
+    unsafe { (ISLAND_API.post)(handle, name.as_ptr(), ptr, len) }
+}
+
+#[test]
+fn native_posts_and_a_registered_win32_event_wake_the_plugin_thread() {
+    let f = Fixture::new();
+    plugin(
+        &f,
+        r#"
+        local event = ffi.C.CreateEventW(nil,0,0,nil)
+        assert(event ~= nil)
+        local owner = ffi.C.GetCurrentThreadId()
+        island.wait(-1, function() error("unexpected process exit") end):cancel()
+        local ticket
+        ticket = island.wait(event, function()
+            assert(ffi.C.GetCurrentThreadId() == owner)
+            ticket:cancel()
+            publish("signaled")
+        end)
+        island.on("bytes", function(p)
+            assert(ffi.C.GetCurrentThreadId() == owner)
+            if p == nil then publish("nil")
+            elseif #p == 0 then publish("empty")
+            else assert(p == "\0\255bin"); publish("bytes") end
+        end)
+        island.on("unload",function() assert(ffi.C.CloseHandle(event) ~= 0) end)
+        publish(tonumber(ffi.cast("uintptr_t",event)))
+    "#,
+    );
+    let mut host = f.start();
+    let event = text(&host).parse::<usize>().unwrap();
+    let g = host.generation("test").unwrap();
+    assert!((1..1 << 53).contains(&g.handle));
+    assert_eq!(ISLAND_API.abi_version, 2);
+    assert_eq!(ISLAND_API.size as usize, size_of_val(&ISLAND_API));
+    assert_ne!(g.thread_id.load(Ordering::Acquire), 0);
+    thread::spawn(move || {
+        // SAFETY: The plugin retains this event until unload, which follows all assertions.
+        unsafe { SetEvent(HANDLE(event as *mut _)) }.unwrap();
+    })
+    .join()
+    .unwrap();
+    assert_eq!(text(&host), "signaled");
+    for (payload, expected) in [
+        (None, "nil"),
+        (Some(&b""[..]), "empty"),
+        (Some(&b"\0\xffbin"[..]), "bytes"),
+    ] {
+        assert_eq!(post(g.handle, c"bytes", payload), 0);
+        assert_eq!(text(&host), expected);
+    }
+    // SAFETY: A null pointer with a positive length is an invalid ABI argument, checked before copying.
+    assert!((unsafe { (ISLAND_API.post)(g.handle, c"bytes".as_ptr(), ptr::null(), 1) }) < 0);
+    assert_eq!(host.unload("test"), UnloadResult::Exited);
+    assert!(post(g.handle, c"bytes", None) < 0);
+    assert!(!g.is_active() && !g.abandoned.load(Ordering::Acquire));
+}
+
+#[test]
+fn a_message_only_plugin_window_receives_dispatch_on_its_own_thread() {
+    let f = Fixture::new();
+    plugin(
+        &f,
+        r#"
+        ffi.cdef [[
+            typedef intptr_t (*WndProc)(void*, unsigned int, uintptr_t, intptr_t);
+            typedef struct { unsigned int style; WndProc proc; int clsExtra, wndExtra;
+                void *instance, *icon, *cursor, *background;
+                const char *menu, *name; } TestClass;
+            void* GetModuleHandleA(const char*);
+            unsigned short RegisterClassA(const TestClass*);
+            int UnregisterClassA(const char*,void*);
+            void* CreateWindowExA(unsigned long,const char*,const char*,unsigned long,
+                int,int,int,int,void*,void*,void*,void*);
+            intptr_t DefWindowProcA(void*,unsigned int,uintptr_t,intptr_t);
+            int DestroyWindow(void*);
+        ]]
+        local user = ffi.load("user32")
+        local owner = ffi.C.GetCurrentThreadId()
+        local className = "IslandRuntimeTest"..island.native_handle()
+        local instance = ffi.C.GetModuleHandleA(nil)
+        local proc = ffi.cast("WndProc", function(hwnd, msg, w, l)
+            local ok, result = pcall(function()
+                if msg == 0x8001 then
+                    assert(ffi.C.GetCurrentThreadId() == owner)
+                    publish("dispatched "..tonumber(w)); return 0
+                end
+                return user.DefWindowProcA(hwnd,msg,w,l)
+            end)
+            return ok and result or 0
+        end)
+        local function create()
+            local class = ffi.new("TestClass")
+            class.proc, class.name, class.instance = proc, className, instance
+            assert(user.RegisterClassA(class) ~= 0)
+            return user.CreateWindowExA(0,className,"",0,0,0,0,0,ffi.cast("void*",-3),nil,instance,nil)
+        end
+        jit.off(create,true)
+        local hwnd = create()
+        assert(hwnd ~= nil)
+        local function cleanup()
+            assert(user.DestroyWindow(hwnd) ~= 0)
+            assert(user.UnregisterClassA(className,instance) ~= 0)
+            proc:free()
+        end
+        jit.off(cleanup,true)
+        island.on("unload",cleanup)
+        publish(tonumber(ffi.cast("uintptr_t",hwnd)))
+    "#,
+    );
+    let mut host = f.start();
+    let hwnd = HWND(text(&host).parse::<usize>().unwrap() as *mut _);
+    // SAFETY: This is our plugin's live message-only window. No pointer payload crosses threads.
+    unsafe { PostMessageW(Some(hwnd), WM_APP + 1, WPARAM(42), LPARAM(0)) }.unwrap();
+    assert_eq!(text(&host), "dispatched 42");
+    assert_eq!(host.unload("test"), UnloadResult::Exited);
+}
+
+#[test]
+fn both_mailboxes_coalesce_and_the_outbox_event_tracks_readiness() {
+    let (ready, release) = (Gate::new(), Gate::new());
+    let f = Fixture::new();
+    plugin(
+        &f,
+        &format!(
+            r#"
+        local a = island.activity {{state={{n=0}}, view=function(s)
+            return {{minimal=island.ui.text(tostring(s.n))}} end}}
+        for i=1,1000 do a:set {{n=i}} end
+        local seen = {{}}
+        island.on("presentation",function(id,p) table.insert(seen, id.."="..tostring(p)) end)
+        island.on("settings",function(t)
+            assert(t == island.settings); table.insert(seen, t.key)
+        end)
+        island.on("flush",function() publish(table.concat(seen,",")); seen={{}} end)
+        signal({}); wait({})
+    "#,
+            ready.raw(),
+            release.raw()
+        ),
+    );
+    let host = f.start();
+    ready.wait();
+    let wake = HANDLE(host.wake_handle().as_raw_handle());
+    // SAFETY: PluginHost owns this manual-reset event throughout the test.
+    assert_eq!(unsafe { WaitForSingleObject(wake, 0) }, WAIT_OBJECT_0);
+    assert_eq!(text(&host), "1000");
+    assert!(host.drain().is_empty());
+    // SAFETY: Same live event, now with no pending output.
+    assert_eq!(unsafe { WaitForSingleObject(wake, 0) }, WAIT_TIMEOUT);
+    let present = |id: &str, p| assert!(host.send("test", PluginEvent::Presentation(id.into(), p)));
+    let settings = |value: &str| {
+        let mut t = toml::Table::new();
+        t.insert("key".into(), value.into());
+        assert!(host.send("test", PluginEvent::Settings(t)));
+    };
+    for i in 0..1000 {
+        present(
+            "main",
+            Some(if i % 2 == 0 {
+                Presentation::Compact
+            } else {
+                Presentation::Minimal
+            }),
+        );
+    }
+    present("other", Some(Presentation::Expanded));
+    settings("old");
+    settings("new");
+    assert!(custom(&host, "flush", None));
+    release.open();
+    assert_eq!(text(&host), "main=minimal,other=expanded,new");
+    present("main", Some(Presentation::Compact));
+    present("other", None);
+    assert!(custom(&host, "flush", None));
+    assert_eq!(text(&host), "main=compact,other=nil");
+}
+
+#[test]
+fn a_stalled_plugin_evicts_the_oldest_ordinary_events() {
+    let (ready, release) = (Gate::new(), Gate::new());
+    let f = Fixture::new();
+    plugin(
+        &f,
+        &format!(
+            r#"
+        local first, last, n = nil, nil, 0
+        island.on("n",function(payload)
+            first = first or payload; last = payload; n = n+1
+        end)
+        island.on("flush",function() publish(first..","..last..","..n) end)
+        signal({}); wait({})
+    "#,
+            ready.raw(),
+            release.raw()
+        ),
+    );
+    let host = f.start();
+    ready.wait();
+    for i in 0..1000 {
+        assert!(custom(&host, "n", Some(i.to_string().into_bytes())));
+    }
+    assert!(custom(&host, "flush", None));
+    release.open();
+    assert_eq!(text(&host), "745,999,255");
+}
+
+#[test]
+fn blocking_sections_suspend_and_restart_the_monotonic_execution_clock() {
+    let step = Gate::new();
+    let f = Fixture::new();
+    plugin(
+        &f,
+        &format!(
+            r#"
+        ffi.cdef [[typedef struct {{
+            uint32_t abi_version, size; void* post; void* log;
+            void (*busy_begin)(uint64_t); void (*busy_end)(uint64_t);
+        }} TestApi;]]
+        local api = ffi.cast("const TestApi*",island.native_api())
+        local h = island.native_handle()
+        assert(api.abi_version == 2 and api.size == ffi.sizeof("TestApi"))
+        api.busy_begin(h); api.busy_begin(h); publish("nested"); wait({gate})
+        api.busy_end(h); publish("outer"); wait({gate})
+        api.busy_end(h); api.busy_end(h); publish("running"); wait({gate})
+        local t
+        t = island.after(0,function() t:cancel(); publish("timer") end)
+    "#,
+            gate = step.raw()
+        ),
+    );
+    let mut host = f.start();
+    let g = host.generation("test").unwrap();
+    for (label, depth) in [("nested", 2), ("outer", 1), ("running", 0)] {
+        assert_eq!(text(&host), label);
+        assert_eq!(g.busy_depth.load(Ordering::Acquire), depth);
+        assert_eq!(g.busy_for().is_some(), depth == 0);
+        step.open();
+    }
+    assert_eq!(text(&host), "timer");
+    assert_eq!(host.unload("test"), UnloadResult::Exited);
+    assert!(g.busy_for().is_none());
+}
+
+#[test]
+fn configuration_updates_a_listener_in_place_then_reloads_after_cancellation() {
+    let f = Fixture::new();
+    plugin(
+        &f,
+        r#"
+        local sub
+        sub = island.on("settings",function(s)
+            sub:cancel(); sub:cancel()
+            assert(s == island.settings)
+            publish("changed "..s.value)
+        end)
+        publish(island.settings.value or "first")
+    "#,
+    );
+    let mut host = f.start();
+    assert_eq!(text(&host), "first");
+    let first = host.generation("test").unwrap().handle;
+    let mut settings = toml::Table::new();
+    settings.insert("value".into(), "second".into());
+    // SAFETY: Only this test's source and native paths participate in either update.
+    let updated = unsafe { host.update_settings("test", settings.clone(), None) }.unwrap();
+    assert_eq!(updated, SettingsUpdate::Applied);
+    assert_eq!(text(&host), "changed second");
+    assert_eq!(host.generation("test").unwrap().handle, first);
+    settings.insert("value".into(), "third".into());
+    // SAFETY: Re-run the same trusted fixture after it cancels its last settings listener.
+    let updated = unsafe { host.update_settings("test", settings, None) }.unwrap();
+    assert_eq!(updated, SettingsUpdate::Reloaded(UnloadResult::Exited));
+    assert!(host.generation("test").unwrap().handle > first);
+    assert!(post(first, c"stale", None) < 0);
+    assert_eq!(
+        text(&host),
+        "third",
+        "the old Activity must remain for Stage's reload grace"
+    );
+    assert!(host.drain().is_empty());
+}
+
+#[test]
+fn unload_runs_remaining_listeners_after_an_error_and_closes_lua_on_the_owner() {
+    let finalizer = Gate::new();
+    let f = Fixture::new();
+    plugin(
+        &f,
+        &format!(
+            r#"
+        local order, thread = "", ffi.C.GetCurrentThreadId()
+        local function same_thread() assert(thread == ffi.C.GetCurrentThreadId()) end
+        island.on("unload",function() same_thread(); order = order.."1"; error("unload failed") end)
+        island.on("unload",function() same_thread(); order = order.."2"; error("another error") end)
+        keep = newproxy(true)
+        getmetatable(keep).__gc = function()
+            if ffi.C.GetCurrentThreadId() == thread and order == "12" then signal({}) end
+        end
+        publish("ready")
+    "#,
+            finalizer.raw()
+        ),
+    );
+    let mut host = f.start();
+    assert_eq!(text(&host), "ready");
+    assert_eq!(host.unload("test"), UnloadResult::Exited);
+    finalizer.wait();
+    let commands = host.drain();
+    assert_eq!(commands.len(), 2);
+    assert!(commands.contains(&HostCommand::End(ActivityId::new("test", "main"))));
+    assert!(
+        commands
+            .iter()
+            .any(|c| matches!(c,HostCommand::Alert(a) if &*a.channel == "host"))
+    );
+}
+
+#[test]
+fn timeout_revokes_output_and_abi_before_a_successor_starts() {
+    let (entered, release, collected) = (Gate::new(), Gate::new(), Gate::new());
+    let f = Fixture::new();
+    plugin(
+        &f,
+        &format!(
+            r#"
+        -- Only lua_close can finalize this reachable proxy.
+        sentinel = newproxy(true)
+        getmetatable(sentinel).__gc = function() signal({}) end
+        island.on("unload", function()
+            signal({}); wait({}); publish("late","obsolete")
+        end)
+        publish("original")
+    "#,
+            collected.raw(),
+            entered.raw(),
+            release.raw()
+        ),
+    );
+    let mut host = f.start();
+    assert_eq!(text(&host), "original");
+    let old = host.generation("test").unwrap();
+    assert!(host.send("test", PluginEvent::Unload));
+    entered.wait();
+    assert!(old.busy_for().is_some());
+    assert!(post(old.handle, c"late", None) < 0);
+    assert_eq!(
+        host.unload_with_timeout("test", Duration::from_millis(10)),
+        UnloadResult::Abandoned
+    );
+    assert!(old.abandoned.load(Ordering::Acquire));
+    assert_eq!(
+        next(&host),
+        HostCommand::End(ActivityId::new("test", "main"))
+    );
+    plugin(&f, "publish('successor')");
+    let spec = discover(&f.dir).unwrap().plugins.pop().unwrap();
+    // SAFETY: This generation runs only the replacement script above.
+    unsafe { host.load(spec, None) }.unwrap();
+    assert_eq!(text(&host), "successor");
+    assert!(host.generation("test").unwrap().handle > old.handle);
+    release.open();
+    collected.wait();
+    assert!(
+        host.try_recv().is_none(),
+        "abandoned output reached the new generation"
+    );
+    assert_eq!(host.unload("test"), UnloadResult::Exited);
+}
+
+#[test]
+fn settings_reload_reports_an_abandoned_native_generation() {
+    let (release, collected) = (Gate::new(), Gate::new());
+    let f = Fixture::new();
+    plugin(
+        &f,
+        &format!(
+            r#"
+        if not island.settings.updated then
+            sentinel = newproxy(true)
+            getmetatable(sentinel).__gc = function() signal({}) end
+            island.on("unload", function() error("old generation's queued alert") end)
+            island.on("unload", function() wait({}) end)
+        end
+        publish(island.settings.updated and "new" or "old")
+    "#,
+            collected.raw(),
+            release.raw()
+        ),
+    );
+    let mut host = f.start();
+    assert_eq!(text(&host), "old");
+    let previous = host.generation("test").unwrap();
+    let mut settings = toml::Table::new();
+    settings.insert("updated".into(), true.into());
+    // SAFETY: Both generations use the controlled Lua source and wait handles above.
+    let result = unsafe { host.update_settings("test", settings, None) }.unwrap();
+    assert_eq!(result, SettingsUpdate::Reloaded(UnloadResult::Abandoned));
+    assert!(previous.abandoned.load(Ordering::Acquire));
+    assert!(post(previous.handle, c"stale", None) < 0);
+    assert_eq!(text(&host), "new");
+    release.open();
+    collected.wait();
+    assert_eq!(host.unload("test"), UnloadResult::Exited);
+}
+
+#[test]
+fn unloading_releases_a_producer_waiting_for_outbox_space() {
+    let ready = Gate::new();
+    let f = Fixture::new();
+    plugin(
+        &f,
+        &format!(
+            r#"
+        for i=1,256 do island.activity {{id=tostring(i)}} end
+        signal({}); island.activity {{id="overflow"}}
+        island.on("unload",function() end)
+    "#,
+            ready.raw()
+        ),
+    );
+    let mut host = f.start();
+    ready.wait();
+    for _ in 0..300 {
+        assert!(custom(&host, "unused", None));
+    }
+    assert_eq!(host.unload("test"), UnloadResult::Exited);
+    assert!(
+        host.drain().is_empty(),
+        "none of this generation's snapshots reached the host"
+    );
+}
+
+#[test]
+fn a_fatal_callback_retires_only_its_generation() {
+    let done = Gate::new();
+    let f = Fixture::new();
+    let dir = f.dir.join("plugins");
+    let fault = dir.join("fault.cpp");
+    fs::write(
+        &fault,
+        r#"extern "C" __declspec(dllexport) int luaopen_fault(struct lua_State*) { throw 42; }"#,
+    )
+    .unwrap();
+    build_test_dll(&dir, &fault);
+    plugin(
+        &f,
+        &format!(
+            r#"
+        island.on("fault",function() require "fault" end)
+        island.on("fault",function() publish("should never run") end)
+        island.on("unload",function() signal({}) end)
+        publish("ready")
+    "#,
+            done.raw()
+        ),
+    );
+    f.plugin(
+        "healthy",
+        "island.on('ping',function() island.activity {} end)",
+    );
+    let mut host = f.start();
+    assert_eq!(text(&host), "ready");
+    let old = host.generation("test").unwrap();
+    assert!(custom(&host, "fault", None));
+    done.wait();
+    assert_eq!(host.unload("test"), UnloadResult::Exited);
+    assert!(!old.is_active());
+    let commands = host.drain();
+    assert_eq!(commands.len(), 2, "{commands:?}");
+    assert!(commands.contains(&HostCommand::End(ActivityId::new("test", "main"))));
+    assert!(commands.iter().any(|c| matches!(c, HostCommand::Alert(a)
+        if &*a.channel == "host" && &*a.id.plugin == "host"
+        && matches!(&a.views.expanded.center.as_ref().unwrap().kind, ViewKind::Text(t) if t.content.contains("C++ exception")))));
+    assert!(post(old.handle, c"fault", None) < 0);
+    assert!(host.send(
+        "healthy",
+        PluginEvent::Custom {
+            name: "ping".into(),
+            payload: None
+        }
+    ));
+    assert!(matches!(next(&host), HostCommand::Upsert(s) if &*s.id.plugin == "healthy"));
+}
+
+#[test]
+fn lua_modules_and_generation_native_paths_resolve_independently() {
+    let f = Fixture::new();
+    let source = f.dir.join("plugins/runtime");
+    fs::create_dir_all(source.join("inner")).unwrap();
+    fs::write(
+        source.join("inner/init.lua"),
+        "return require('sibling') * 2",
+    )
+    .unwrap();
+    fs::write(source.join("sibling.lua"), "return 21").unwrap();
+    f.plugin(
+        "test",
+        &format!(
+            r#"{SETUP}
+        local value = require "inner"
+        assert(value == 42)
+        publish(table.concat({{package.cpath, island.native("./module.dll"),
+            island.native("sub/child.dll")}}, "\n"))
+    "#
+        ),
+    );
+    fs::rename(f.dir.join("plugins/test.lua"), source.join("init.lua")).unwrap();
+    let spec = discover(&f.dir).unwrap().plugins.pop().unwrap();
+    let native = f.dir.join("shadow").join("test").join("42");
+    let lib = f.dir.join("host lib");
+    let mut host = PluginHost::new(&lib).unwrap();
+    // SAFETY: The fixture supplied the entire directory plugin and its Lua modules.
+    unsafe { host.load(spec, Some(&native)) }.unwrap();
+    assert_eq!(
+        text(&host),
+        format!(
+            "{};{}\n{}\n{}",
+            native.join("?.dll").display(),
+            lib.join("?.dll").display(),
+            native.join("module.dll").display(),
+            native.join("sub").join("child.dll").display()
+        )
+    );
+    assert_eq!(host.unload("test"), UnloadResult::Exited);
+}

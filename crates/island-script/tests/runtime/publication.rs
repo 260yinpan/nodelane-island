@@ -1,0 +1,424 @@
+use super::support::*;
+use island_core::{
+    activity::{
+        ActivityId, ActivitySnapshot, ActivityViews, AlertEndReason, AlertSnapshot, ChannelPolicy,
+        DEFAULT_ACTIVITY_CHANNEL, DEFAULT_ALERT_CHANNEL, DEFAULT_ALERT_TTL, ExpandedSize,
+        HOST_ALERT_CHANNEL, HostCommand, Presentation,
+    },
+    arbiter::Owner,
+    layout::{self, Monospace, NodeId, Slot},
+    stage::StageEvent,
+    view::{Color, View, ViewKind},
+};
+use island_script::{PluginEvent, PluginHost, UnloadResult, discover};
+use std::{fs, path::Path, time::Duration};
+
+fn activity(host: &PluginHost) -> ActivitySnapshot {
+    match next(host) {
+        HostCommand::Upsert(snapshot) => *snapshot,
+        other => panic!("expected Upsert, received {other:?}"),
+    }
+}
+
+fn alert(host: &PluginHost) -> AlertSnapshot {
+    match next(host) {
+        HostCommand::Alert(snapshot) => *snapshot,
+        other => panic!("expected Alert, received {other:?}"),
+    }
+}
+
+fn text(view: &Option<View>) -> &str {
+    let ViewKind::Text(text) = &view.as_ref().expect("text Slot").kind else {
+        panic!("expected text in {view:?}");
+    };
+    &text.content
+}
+
+fn button(owner: Owner, views: &ActivityViews, index: usize) -> StageEvent {
+    let layout = layout::expanded(
+        views,
+        views.expanded.size.into(),
+        1280.,
+        matches!(owner, Owner::Alert(_)),
+        &Monospace,
+    );
+    let b = layout.buttons().nth(index).expect("button in Expanded");
+    StageEvent::Click {
+        owner,
+        node: b.id.clone(),
+        path: b.path.clone(),
+    }
+}
+
+fn pomodoro_icon(snapshot: &ActivitySnapshot) -> &str {
+    let ViewKind::HStack(stack) = &snapshot.views.expanded.bottom.as_ref().unwrap().kind else {
+        panic!("expected progress and playback controls");
+    };
+    let ViewKind::Button { child, .. } = &stack.children[1].kind else {
+        panic!("expected playback button");
+    };
+    let ViewKind::Symbol(symbol) = &child.kind else {
+        panic!("expected playback symbol");
+    };
+    &symbol.name
+}
+
+#[test]
+fn pomodoro_example_pauses_resumes_finishes_and_publishes_done() {
+    let f = Fixture::new();
+    fs::write(
+        f.dir.join("plugins/pomodoro.lua"),
+        include_bytes!("../../../../sdk/examples/pomodoro.lua"),
+    )
+    .unwrap();
+    fs::write(
+        f.dir.join("config.toml"),
+        "[plugins.pomodoro.settings]\nminutes = 0.016666666666666666\n",
+    )
+    .unwrap();
+    let host = f.start();
+    let initial = activity(&host);
+    assert_eq!(initial.id, ActivityId::new("pomodoro", "main"));
+    assert_eq!((&*initial.channel, initial.priority), ("timer", 60));
+    let accent = Some(Color::rgb(0xff9f0a));
+    assert_eq!(
+        initial.views.compact_leading,
+        Some(View::symbol_with("Timer", None, accent))
+    );
+    assert_eq!(text(&initial.views.compact_trailing), "00:01");
+    assert_eq!(initial.views.minimal, Some(View::ring(0., accent)));
+    assert_eq!(initial.views.expanded.size, ExpandedSize::M);
+    assert_eq!(
+        initial.views.expanded.leading,
+        Some(View::symbol_with("Timer", Some(28.), accent))
+    );
+    assert_eq!(text(&initial.views.expanded.center), "00:01");
+    assert_eq!(pomodoro_icon(&initial), "Pause");
+    let spec = host.plugins().iter().find(|p| p.id == "pomodoro").unwrap();
+    assert_eq!(
+        (spec.api, spec.name.as_str(), spec.version.as_str()),
+        (1, "番茄钟", "0.1.0")
+    );
+    assert_eq!(spec.settings["accent"].as_str(), Some("#FF9F0A"));
+    assert_eq!(spec.settings["minutes"].as_float(), Some(1. / 60.));
+    assert_eq!(
+        spec.policy.channels["timer"],
+        ChannelPolicy::DEFAULT_ACTIVITY
+    );
+    assert_eq!(spec.policy.channels["done"], ChannelPolicy::DEFAULT_ALERT);
+
+    let click = button(Owner::Activity(initial.id.clone()), &initial.views, 0);
+    assert!(
+        matches!(&click, StageEvent::Click { node: NodeId::Path(p), path, .. }
+        if p == path && path.slot == Slot::Bottom && *path.children == [1])
+    );
+    assert!(host.route(click.clone()));
+    let paused = activity(&host);
+    assert_eq!(pomodoro_icon(&paused), "Play");
+    assert_eq!(text(&paused.views.expanded.center), "00:01");
+    assert!(host.route(click));
+    assert_eq!(pomodoro_icon(&activity(&host)), "Pause");
+    assert_eq!(next(&host), HostCommand::End(initial.id));
+    let done = alert(&host);
+    assert_eq!((&*done.id.plugin, &*done.channel), ("pomodoro", "done"));
+    assert!(!done.id.id.is_empty());
+    assert_eq!(done.duration, Some(Duration::from_secs(4)));
+    assert_eq!(done.views.expanded.size, ExpandedSize::S);
+    assert_eq!(text(&done.views.expanded.center), "专注完成");
+}
+
+#[test]
+fn native_counter_example_posts_from_its_worker_and_releases_its_dll_on_unload() {
+    let f = Fixture::new();
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/examples/native_counter");
+    let plugin = f.dir.join("plugins/counter");
+    let native = f.dir.join("generation 1");
+    fs::create_dir(&plugin).unwrap();
+    fs::create_dir(&native).unwrap();
+    fs::copy(example.join("init.lua"), plugin.join("init.lua")).unwrap();
+    build_test_dll(&native, &example.join("counter.c"));
+    let mut host = PluginHost::new(&f.dir.join("lib")).unwrap();
+    let spec = discover(&f.dir).unwrap().plugins.pop().unwrap();
+    // SAFETY: The Lua entry point and the DLL are the unmodified SDK example.
+    unsafe { host.load(spec, Some(&native)) }.unwrap();
+    let first = activity(&host);
+    assert_eq!(first.id, ActivityId::new("native-counter", "main"));
+    assert_eq!(text(&first.views.compact_trailing), "0");
+    let click = button(Owner::Activity(first.id.clone()), &first.views, 0);
+    for count in ["1", "2"] {
+        assert!(host.route(click.clone()));
+        let updated = activity(&host);
+        assert_eq!(updated.id, first.id);
+        assert_eq!(text(&updated.views.compact_trailing), count);
+        assert_eq!(text(&updated.views.expanded.center), count);
+    }
+    assert_eq!(host.unload("native-counter"), UnloadResult::Exited);
+    assert_eq!(next(&host), HostCommand::End(first.id));
+    fs::remove_file(native.join("counter.dll")).expect("the native worker and VM released the DLL");
+}
+
+#[test]
+fn power_ffi_example_publishes_the_win32_reading() {
+    let f = Fixture::new();
+    fs::write(
+        f.dir.join("plugins/power_ffi.lua"),
+        include_bytes!("../../../../sdk/examples/power_ffi.lua"),
+    )
+    .unwrap();
+    let host = f.start();
+    let snapshot = activity(&host);
+    assert_eq!(snapshot.id, ActivityId::new("power-ffi", "main"));
+    assert_eq!(
+        (&*snapshot.channel, snapshot.priority, snapshot.accent),
+        (DEFAULT_ACTIVITY_CHANNEL, 50, None)
+    );
+    assert_eq!(snapshot.views.compact_leading, snapshot.views.minimal);
+    assert!(
+        matches!(&snapshot.views.minimal.unwrap().kind, ViewKind::Symbol(s) if matches!(&*s.name, "BatteryCharging" | "Battery"))
+    );
+    let level = text(&snapshot.views.compact_trailing);
+    assert!(
+        matches!(level, "无电池" | "未知")
+            || level
+                .strip_suffix('%')
+                .and_then(|p| p.parse::<u8>().ok())
+                .is_some_and(|p| p <= 100),
+        "{level}"
+    );
+}
+
+#[test]
+fn activity_shallow_merges_state_and_dispatches_only_to_live_buttons_and_handles() {
+    let f = Fixture::new();
+    f.plugin("pages", r#"
+        local ui = island.ui
+        local old, live
+        local weak = setmetatable({}, {__mode = "v"})
+        local function page(s)
+            local advance = ui.button(ui.text("next"), function()
+                if s.page == 0 then
+                    assert(not pcall(function() old.state = {} end))
+                    local observed = old.state
+                    observed.keep = "changed outside set"
+                    assert(old.state.keep == "kept")
+                    old:set {page = 1, nested = {b = 3}}
+                else
+                    live = island.activity {
+                        priority = 101,
+                        view = function() return {expanded = {bottom = ui.button(ui.text("finish"), function()
+                            -- LuaJIT finalizes discarded View userdata before reclaiming their closures.
+                            collectgarbage("collect")
+                            collectgarbage("collect")
+                            assert(weak[1] == nil, "retired state retained by old handle")
+                            live:finish()
+                            live:set {}
+                            live:finish()
+                        end)}} end,
+                    }
+                    old:set {page = 99}
+                    old:finish()
+                end
+            end, {key = "next"})
+            local row
+            if s.page == 0 then
+                row = ui.hstack {advance, ui.button(ui.text("gone"), function() error("stale button") end, {key = "gone"})}
+            else
+                assert(s.nested.a == nil and s.nested.b == 3 and s.keep == "kept")
+                row = ui.hstack {ui.text("new page"), advance}
+            end
+            return {expanded = {center = ui.text(tostring(s.page)), bottom = row}}
+        end
+        do
+            local marker = {}
+            weak[1] = marker
+            old = island.activity {
+                priority = -3, state = {page = 0, nested = {a = 1, b = 2}, keep = "kept", marker = marker}, view = page,
+            }
+        end
+        island.on("presentation", function() island.activity {id = "ack"} end)
+    "#);
+    let host = f.start();
+    let first = activity(&host);
+    assert_eq!(first.priority, 0);
+    let owner = Owner::Activity(first.id.clone());
+    let advance = button(owner.clone(), &first.views, 0);
+    let gone = button(owner.clone(), &first.views, 1);
+    assert!(host.route(advance.clone()));
+    let second = activity(&host);
+    assert_eq!(text(&second.views.expanded.center), "1");
+    // Both events refer to the first layout. The removed Key used to occupy the new button's path.
+    host.route(gone);
+    assert!(host.route(advance.clone()));
+    let replacement = activity(&host);
+    assert_eq!(replacement.id, first.id);
+    assert_eq!(replacement.priority, 100);
+    let finish = button(owner, &replacement.views, 0);
+    assert!(host.route(finish.clone()));
+    assert_eq!(next(&host), HostCommand::End(first.id.clone()));
+    host.route(advance);
+    host.route(finish);
+    assert!(host.send("pages", PluginEvent::Presentation(first.id.id, None)));
+    assert_eq!(activity(&host).id, ActivityId::new("pages", "ack"));
+    assert!(host.try_recv().is_none());
+}
+
+#[test]
+fn alert_view_tables_publish_and_update_in_place_and_replacement_retires_old_handle() {
+    let f = Fixture::new();
+    f.plugin("messages", r##"
+        local ui = island.ui
+        local old, current
+        local function show(label, click)
+            return {expanded = {center = ui.text(label), bottom = ui.button(ui.text("ok"), click, {key = "action"})}}
+        end
+        local function ended() error("dismiss or stale handle triggered on_end") end
+        old = island.alert {
+            id = "shared", duration = 2.5, ttl = 9.25, accent = "#FF9F0A", on_end = ended,
+            view = show("first", function()
+                assert(not pcall(function() old:update {ttl = 1, view = {expanded = {center = false}}} end))
+                old:update {view = show("patched", function()
+                    current = island.alert {
+                        id = "shared", on_end = ended, view = show("replacement", function()
+                            current:dismiss()
+                            current:update {}
+                            current:dismiss()
+                        end),
+                    }
+                    old:update {ttl = 30}
+                    old:dismiss()
+                end)}
+            end),
+        }
+        island.on("presentation", function() island.activity {id = "ack"} end)
+    "##);
+    let host = f.start();
+    let first = alert(&host);
+    assert_eq!(first.id, ActivityId::new("messages", "shared"));
+    let click = button(Owner::Alert(first.id.clone()), &first.views, 0);
+    assert_eq!(text(&first.views.expanded.center), "first");
+    assert!(host.route(click.clone()));
+    let patched = alert(&host);
+    assert_eq!(patched.id, first.id);
+    assert_eq!(text(&patched.views.expanded.center), "patched");
+    assert_eq!(patched.duration, Some(Duration::from_millis(2500)));
+    assert_eq!(patched.ttl, Duration::from_millis(9250));
+    assert_eq!(patched.accent, Some(Color::rgb(0xff9f0a)));
+    assert!(host.route(click.clone()));
+    let replacement = alert(&host);
+    assert_eq!(replacement.id, first.id);
+    assert_eq!(text(&replacement.views.expanded.center), "replacement");
+    assert_eq!(
+        (&*replacement.channel, replacement.duration, replacement.ttl),
+        (DEFAULT_ALERT_CHANNEL, None, DEFAULT_ALERT_TTL)
+    );
+    assert!(host.route(click.clone()));
+    assert_eq!(next(&host), HostCommand::Dismiss(first.id.clone()));
+    host.route(click);
+    host.route(StageEvent::AlertEnded(
+        first.id.clone(),
+        AlertEndReason::User,
+    ));
+    assert!(host.send(
+        "messages",
+        PluginEvent::Presentation("ack".into(), Some(Presentation::Compact))
+    ));
+    assert_eq!(activity(&host).id, ActivityId::new("messages", "ack"));
+    assert!(host.try_recv().is_none());
+}
+
+#[test]
+fn each_alert_reports_its_end_reason_once_to_the_latest_callback() {
+    let f = Fixture::new();
+    f.plugin(
+        "reasons",
+        r#"
+        for i = 1, 5 do
+            local a = island.alert {
+                duration = -1, ttl = -2, on_end = function() error("replaced callback") end,
+            }
+            a:update {on_end = function(reason)
+                a:dismiss()
+                a:update {}
+                island.activity {id = reason}
+            end}
+        end
+        island.activity {id = "ready"}
+        island.on("presentation", function() island.activity {id = "ack"} end)
+    "#,
+    );
+    let host = f.start();
+    // A consumer may see both snapshots for an id before the mailbox can coalesce them.
+    let mut ids = Vec::new();
+    loop {
+        match next(&host) {
+            HostCommand::Alert(a) => {
+                assert_eq!((a.duration, a.ttl), (Some(Duration::ZERO), Duration::ZERO));
+                if !ids.contains(&a.id) {
+                    ids.push(a.id);
+                }
+            }
+            HostCommand::Upsert(a) if &*a.id.id == "ready" => break,
+            other => panic!("unexpected startup command {other:?}"),
+        }
+    }
+    assert_eq!(ids.len(), 5, "anonymous Alert ids must be distinct");
+    let reasons = [
+        (AlertEndReason::Timeout, "timeout"),
+        (AlertEndReason::User, "user"),
+        (AlertEndReason::Preempted, "preempted"),
+        (AlertEndReason::Suppressed, "suppressed"),
+        (AlertEndReason::Expired, "expired"),
+    ];
+    for (id, (reason, expected)) in ids.into_iter().zip(reasons) {
+        let ended = StageEvent::AlertEnded(id, reason);
+        assert!(host.route(ended.clone()));
+        assert_eq!(activity(&host).id, ActivityId::new("reasons", expected));
+        host.route(ended);
+    }
+    assert!(host.send("reasons", PluginEvent::Presentation("ready".into(), None)));
+    assert_eq!(activity(&host).id, ActivityId::new("reasons", "ack"));
+    assert!(host.try_recv().is_none());
+}
+
+#[test]
+fn a_failed_view_reports_one_host_alert_and_the_next_click_can_publish() {
+    let f = Fixture::new();
+    f.plugin(
+        "recover",
+        r#"
+        local act
+        local attempts = 0
+        act = island.activity {
+            state = {value = 41},
+            view = function(s)
+                if s.fail then error("view failed") end
+                return {expanded = {
+                    center = island.ui.text(tostring(s.value)),
+                    bottom = island.ui.button(island.ui.text("try"), function()
+                        attempts = attempts + 1
+                        if attempts == 1 then error("boom")
+                        elseif attempts == 2 then act:set {fail = true}
+                        else act:set {value = act.state.value + 1} end
+                    end),
+                }}
+            end,
+        }
+    "#,
+    );
+    let host = f.start();
+    let initial = activity(&host);
+    let click = button(Owner::Activity(initial.id.clone()), &initial.views, 0);
+    assert!(host.route(click.clone()));
+    let error = alert(&host);
+    assert_eq!(
+        (&*error.id.plugin, &*error.channel),
+        (HOST_ALERT_CHANNEL, HOST_ALERT_CHANNEL)
+    );
+    assert!(text(&error.views.expanded.center).contains("boom"));
+    assert!(host.route(click.clone()));
+    assert!(host.route(click));
+    let recovered = activity(&host);
+    assert_eq!(recovered.id, initial.id);
+    assert_eq!(text(&recovered.views.expanded.center), "42");
+    assert!(host.try_recv().is_none());
+}

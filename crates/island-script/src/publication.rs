@@ -1,0 +1,371 @@
+//! Activity and Alert state owned by a single plugin thread.
+use crate::{
+    mailbox::Sender,
+    ui::{self, Buttons},
+};
+use island_core::{
+    activity::{
+        ActivityId, ActivitySnapshot, AlertEndReason, AlertId, AlertSnapshot,
+        DEFAULT_ACTIVITY_CHANNEL, DEFAULT_ALERT_CHANNEL, DEFAULT_ALERT_TTL, HostCommand,
+    },
+    arbiter::Owner,
+    layout::{NodeId, ViewPath},
+    view::Color,
+};
+use mlua::{Error, Function, Lua, Result, Table, UserData, UserDataFields, UserDataMethods, Value};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::{Rc, Weak},
+    sync::Arc,
+    time::Duration,
+};
+
+struct Publication<T> {
+    spec: T,
+    buttons: Buttons,
+}
+
+type Live<T> = Rc<RefCell<Publication<T>>>;
+
+struct Registry<T> {
+    live: RefCell<HashMap<ActivityId, Live<T>>>,
+    out: Sender,
+}
+
+impl<T> Registry<T> {
+    fn new(out: Sender) -> Rc<Self> {
+        Rc::new(Self {
+            live: RefCell::default(),
+            out,
+        })
+    }
+
+    fn insert(
+        self: &Rc<Self>,
+        id: ActivityId,
+        spec: T,
+        (command, buttons): (HostCommand, Buttons),
+    ) -> Handle<T> {
+        let live = Rc::new(RefCell::new(Publication { spec, buttons }));
+        let handle = Handle {
+            id: id.clone(),
+            registry: Rc::downgrade(self),
+            live: Rc::downgrade(&live),
+        };
+        self.live.borrow_mut().insert(id, live);
+        self.out.send(command);
+        handle
+    }
+
+    fn button(&self, id: &ActivityId, node: &NodeId, path: &ViewPath) -> Option<Function> {
+        self.live.borrow().get(id)?.borrow().buttons.get(node, path)
+    }
+}
+
+// Only the registry owns a live publication. A callback may capture its Lua handle,
+// finish it, or publish its replacement while a View is being evaluated.
+struct Handle<T> {
+    id: ActivityId,
+    registry: Weak<Registry<T>>,
+    live: Weak<RefCell<Publication<T>>>,
+}
+
+impl<T: Clone> Handle<T> {
+    fn spec(&self) -> Option<T> {
+        Some(self.live.upgrade()?.borrow().spec.clone())
+    }
+
+    fn update(&self, spec: T, (command, buttons): (HostCommand, Buttons)) {
+        if let (Some(live), Some(registry)) = (self.live.upgrade(), self.registry.upgrade()) {
+            live.replace(Publication { spec, buttons });
+            registry.out.send(command);
+        }
+    }
+
+    fn withdraw(&self, command: fn(ActivityId) -> HostCommand) {
+        if self.live.strong_count() != 0
+            && let Some(registry) = self.registry.upgrade()
+        {
+            registry.live.borrow_mut().remove(&self.id);
+            registry.out.send(command(self.id.clone()));
+        }
+    }
+}
+
+fn merge(lua: &Lua, base: &Table, patch: Option<&Table>) -> Result<Table> {
+    let merged = lua.create_table()?;
+    for source in std::iter::once(base).chain(patch) {
+        source.for_each(|k: Value, v: Value| merged.raw_set(k, v))?;
+    }
+    merged.set_metatable(base.metatable())?;
+    Ok(merged)
+}
+
+fn accent(spec: &Table) -> Result<Option<Color>> {
+    spec.get::<Option<String>>("accent")?
+        .as_deref()
+        .map(ui::color)
+        .transpose()
+}
+
+#[derive(Clone)]
+struct Activity {
+    channel: Arc<str>,
+    priority: u8,
+    accent: Option<Color>,
+    state: Table,
+    view: Option<Function>,
+}
+
+impl Activity {
+    fn new(lua: &Lua, spec: Table) -> Result<Self> {
+        let state = match spec.get::<Option<Table>>("state")? {
+            Some(state) => merge(lua, &state, None)?,
+            None => lua.create_table()?,
+        };
+        Ok(Self {
+            channel: spec
+                .get::<Option<String>>("channel")?
+                .as_deref()
+                .unwrap_or(DEFAULT_ACTIVITY_CHANNEL)
+                .into(),
+            priority: spec
+                .get::<Option<i64>>("priority")?
+                .unwrap_or(50)
+                .clamp(0, 100) as u8,
+            accent: accent(&spec)?,
+            state,
+            view: spec.get("view")?,
+        })
+    }
+
+    fn snapshot(&self, id: &ActivityId) -> Result<(HostCommand, Buttons)> {
+        let (views, buttons) = match &self.view {
+            Some(view) => ui::views(view.call(&self.state)?)?,
+            None => Default::default(),
+        };
+        let snapshot = ActivitySnapshot {
+            id: id.clone(),
+            channel: self.channel.clone(),
+            priority: self.priority,
+            accent: self.accent,
+            views,
+        };
+        Ok((HostCommand::Upsert(Box::new(snapshot)), buttons))
+    }
+}
+
+impl UserData for Handle<Activity> {
+    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
+        fields.add_field_method_get("state", |lua, this| {
+            this.spec().map(|a| merge(lua, &a.state, None)).transpose()
+        });
+    }
+
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method("set", |lua, this, patch: Table| {
+            if let Some(mut activity) = this.spec() {
+                activity.state = merge(lua, &activity.state, Some(&patch))?;
+                let snapshot = activity.snapshot(&this.id)?;
+                this.update(activity, snapshot);
+            }
+            Ok(())
+        });
+        methods.add_method("finish", |_, this, ()| {
+            this.withdraw(HostCommand::End);
+            Ok(())
+        });
+    }
+}
+
+fn seconds(spec: &Table, key: &str) -> Result<Option<Duration>> {
+    spec.get::<Option<f64>>(key)?
+        .map(|value| {
+            if !value.is_finite() {
+                return Err(Error::runtime(format!("{key} must be finite")));
+            }
+            Duration::try_from_secs_f64(value.max(0.0)).map_err(Error::external)
+        })
+        .transpose()
+}
+
+#[derive(Clone)]
+enum AlertView {
+    Table(Table),
+    Function(Function),
+}
+
+#[derive(Clone)]
+struct Alert {
+    channel: Arc<str>,
+    duration: Option<Duration>,
+    ttl: Duration,
+    accent: Option<Color>,
+    view: Option<AlertView>,
+    on_end: Option<Function>,
+}
+
+impl Default for Alert {
+    fn default() -> Self {
+        Self {
+            channel: DEFAULT_ALERT_CHANNEL.into(),
+            duration: None,
+            ttl: DEFAULT_ALERT_TTL,
+            accent: None,
+            view: None,
+            on_end: None,
+        }
+    }
+}
+
+impl Alert {
+    fn patch(mut self, spec: Table) -> Result<Self> {
+        if let Some(channel) = spec.get::<Option<String>>("channel")? {
+            self.channel = channel.into();
+        }
+        self.duration = seconds(&spec, "duration")?.or(self.duration);
+        self.ttl = seconds(&spec, "ttl")?.unwrap_or(self.ttl);
+        self.accent = accent(&spec)?.or(self.accent);
+        self.view = match spec.get("view")? {
+            Value::Nil => self.view,
+            Value::Function(f) => Some(AlertView::Function(f)),
+            Value::Table(t) => Some(AlertView::Table(t)),
+            _ => {
+                return Err(Error::runtime(
+                    "Alert.view must be a function or an IslandViews table",
+                ));
+            }
+        };
+        self.on_end = spec.get::<Option<Function>>("on_end")?.or(self.on_end);
+        Ok(self)
+    }
+
+    fn snapshot(&self, id: &AlertId) -> Result<(HostCommand, Buttons)> {
+        let (views, buttons) = match &self.view {
+            Some(AlertView::Function(view)) => ui::views(view.call(())?)?,
+            Some(AlertView::Table(table)) => ui::views(table.clone())?,
+            None => Default::default(),
+        };
+        let snapshot = AlertSnapshot {
+            id: id.clone(),
+            channel: self.channel.clone(),
+            duration: self.duration,
+            ttl: self.ttl,
+            accent: self.accent,
+            views,
+        };
+        Ok((HostCommand::Alert(Box::new(snapshot)), buttons))
+    }
+}
+
+impl UserData for Handle<Alert> {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method("update", |_, this, patch: Table| {
+            if let Some(alert) = this.spec() {
+                let alert = alert.patch(patch)?;
+                let snapshot = alert.snapshot(&this.id)?;
+                this.update(alert, snapshot);
+            }
+            Ok(())
+        });
+        methods.add_method("dismiss", |_, this, ()| {
+            this.withdraw(HostCommand::Dismiss);
+            Ok(())
+        });
+    }
+}
+
+pub(crate) struct Publications {
+    activities: Rc<Registry<Activity>>,
+    alerts: Rc<Registry<Alert>>,
+}
+
+impl Publications {
+    pub(crate) fn click(&self, owner: &Owner, node: &NodeId, path: &ViewPath) -> Result<()> {
+        let callback = match owner {
+            Owner::Activity(id) => self.activities.button(id, node, path),
+            Owner::Alert(id) => self.alerts.button(id, node, path),
+            Owner::Overflow(_) => None,
+        };
+        if let Some(callback) = callback {
+            callback.call::<()>(())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ended(&self, id: &AlertId, reason: AlertEndReason) -> Result<()> {
+        let on_end = self
+            .alerts
+            .live
+            .borrow_mut()
+            .remove(id)
+            .and_then(|live| live.borrow().spec.on_end.clone());
+        if let Some(on_end) = on_end {
+            on_end.call::<()>(match reason {
+                AlertEndReason::Timeout => "timeout",
+                AlertEndReason::User => "user",
+                AlertEndReason::Preempted => "preempted",
+                AlertEndReason::Suppressed => "suppressed",
+                AlertEndReason::Expired => "expired",
+            })?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn install(
+    lua: &Lua,
+    island: &Table,
+    plugin: &str,
+    out: Sender,
+) -> Result<Publications> {
+    let activities = Registry::new(out.clone());
+    let alerts = Registry::new(out);
+    let registry = Rc::downgrade(&activities);
+    let activity_plugin = plugin.to_owned();
+    island.set(
+        "activity",
+        lua.create_function(move |lua, spec: Table| {
+            let registry = registry
+                .upgrade()
+                .ok_or_else(|| Error::runtime("plugin unloaded"))?;
+            let id = ActivityId::new(
+                &activity_plugin,
+                spec.get::<Option<String>>("id")?
+                    .as_deref()
+                    .unwrap_or("main"),
+            );
+            let activity = Activity::new(lua, spec)?;
+            let snapshot = activity.snapshot(&id)?;
+            Ok(registry.insert(id, activity, snapshot))
+        })?,
+    )?;
+
+    let registry = Rc::downgrade(&alerts);
+    let alert_plugin = plugin.to_owned();
+    let sequence = Cell::new(0_u64);
+    island.set(
+        "alert",
+        lua.create_function(move |_, spec: Table| {
+            let registry = registry
+                .upgrade()
+                .ok_or_else(|| Error::runtime("plugin unloaded"))?;
+            let id = match spec.get::<Option<String>>("id")? {
+                Some(id) => AlertId::new(&alert_plugin, &id),
+                None => loop {
+                    let n = sequence.get() + 1;
+                    sequence.set(n);
+                    let id = AlertId::new(&alert_plugin, &format!("alert-{n}"));
+                    if !registry.live.borrow().contains_key(&id) {
+                        break id;
+                    }
+                },
+            };
+            let alert = Alert::default().patch(spec)?;
+            let snapshot = alert.snapshot(&id)?;
+            Ok(registry.insert(id, alert, snapshot))
+        })?,
+    )?;
+    Ok(Publications { activities, alerts })
+}

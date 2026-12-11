@@ -1,0 +1,378 @@
+use crate::{
+    GenerationState, PluginEvent, PluginSpec,
+    discovery::settings_table,
+    mailbox::Sender,
+    native,
+    publication::{self, Publications},
+    subscriptions::Subscriptions,
+    trusted_vm, ui,
+};
+use island_core::{
+    activity::{
+        ActivityViews, AlertId, AlertSnapshot, ExpandedViews, HOST_ALERT_CHANNEL, HostCommand,
+    },
+    view::{TextStyle, View},
+};
+use mlua::{Function, IntoLuaMulti, Lua, MultiValue, Table};
+use std::{
+    cell::Cell,
+    ops::ControlFlow,
+    path::Path,
+    sync::{Arc, atomic::Ordering},
+    time::Instant,
+};
+use windows::Win32::{
+    Foundation::{WAIT_ABANDONED_0, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    System::{
+        Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
+        Threading::GetCurrentThreadId,
+    },
+    UI::WindowsAndMessaging::{
+        DispatchMessageW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_NOREMOVE,
+        PM_REMOVE, PeekMessageW, QS_ALLINPUT, TranslateMessage, WM_QUIT,
+    },
+};
+
+type Flow = ControlFlow<()>;
+
+struct Apartment;
+impl Apartment {
+    fn new() -> windows::core::Result<Self> {
+        // SAFETY: This freshly spawned OS thread owns its COM initialization through Drop.
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
+        Ok(Self)
+    }
+}
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        // SAFETY: This runs once on the initialized thread, after Lua and its WIC objects drop.
+        unsafe { CoUninitialize() };
+    }
+}
+
+pub(crate) struct Worker {
+    state: Arc<GenerationState>,
+    out: Sender,
+    alerted: Cell<bool>,
+}
+
+impl Worker {
+    pub fn new(state: Arc<GenerationState>, out: Sender) -> Self {
+        Self {
+            state,
+            out,
+            alerted: Cell::new(false),
+        }
+    }
+
+    pub fn run(&self, spec: &PluginSpec, native_dir: &Path, lib_dir: &Path) {
+        let _com = match Apartment::new() {
+            Ok(com) => com,
+            Err(e) => {
+                let _ = self.report(mlua::Error::external(e));
+                return;
+            }
+        };
+        // SAFETY: Peek initializes this thread's queue; MSG is writable. Publish the ID only
+        // after PostThreadMessageW can reach it.
+        unsafe {
+            let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE);
+            self.state
+                .thread_id
+                .store(GetCurrentThreadId(), Ordering::Release);
+        }
+        if !self.state.is_active() {
+            return;
+        }
+        // SAFETY: PluginHost's loader requires trusted plugins and native modules. Only this
+        // OS thread enters, owns and closes this generation's VM.
+        let lua = unsafe { trusted_vm() };
+        if let Err(e) = self.run_vm(&lua, spec, native_dir, lib_dir) {
+            let _ = self.report(e);
+        }
+        self.out.retire();
+        self.state.executing(|| drop(lua));
+    }
+
+    fn run_vm(
+        &self,
+        lua: &Lua,
+        spec: &PluginSpec,
+        native_dir: &Path,
+        lib_dir: &Path,
+    ) -> mlua::Result<()> {
+        let source_dir = spec
+            .source
+            .parent()
+            .expect("discovered entry has a directory");
+        let package: Table = lua.globals().get("package")?;
+        package.set(
+            "path",
+            format!(
+                "{};{}",
+                source_dir.join("?.lua").display(),
+                source_dir.join(r"?\init.lua").display()
+            ),
+        )?;
+        package.set(
+            "cpath",
+            format!(
+                "{};{}",
+                native_dir.join("?.dll").display(),
+                lib_dir.join("?.dll").display()
+            ),
+        )?;
+        let island = lua.create_table()?;
+        island.set("settings", settings_table(lua, &spec.settings)?)?;
+        install_log(lua, &island, &spec.id)?;
+        native::install(lua, &island, native_dir, self.state.handle)?;
+        let subs = Subscriptions::install(lua, &island, self.state.clone())?;
+        island.set("ui", ui::install(lua, source_dir)?)?;
+        let publications = publication::install(lua, &island, &spec.id, self.out.clone())?;
+        lua.globals().set("island", &island)?;
+
+        let pump = Pump {
+            worker: self,
+            lua,
+            island,
+            subs: &subs,
+            publications,
+        };
+        if self.state.is_active()
+            && self
+                .call(|| {
+                    lua.load(spec.script.trim_start_matches('\u{feff}'))
+                        .set_name(format!("@{}", spec.source.display()))
+                        .exec()
+                })
+                .is_continue()
+            && let Err(e) = pump.run()
+        {
+            let _ = self.report(e);
+        }
+        self.out.retire();
+        // Native workers must have the opportunity to stop before lua_close unloads their DLL.
+        for id in subs.listeners("unload") {
+            if let Some(f) = subs.callback(id) {
+                let _ = self.call(|| f.call(()));
+            }
+        }
+        Ok(())
+    }
+
+    fn report(&self, error: mlua::Error) -> Flow {
+        let message = error.to_string();
+        let plugin = &self.state.plugin;
+        tracing::error!(plugin = %plugin, "{message}");
+        let fatal = message.contains("C++ exception");
+        if fatal {
+            self.out.retire();
+        }
+        if !self.alerted.replace(true) {
+            let views = ActivityViews {
+                expanded: ExpandedViews {
+                    center: Some(View::text(
+                        &format!("{plugin}: {message}"),
+                        TextStyle::Label,
+                    )),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut snapshot = AlertSnapshot::new(AlertId::new(HOST_ALERT_CHANNEL, plugin), views);
+            snapshot.channel = HOST_ALERT_CHANNEL.into();
+            self.out.send(HostCommand::Alert(Box::new(snapshot)));
+        }
+        if fatal {
+            Flow::Break(())
+        } else {
+            Flow::Continue(())
+        }
+    }
+
+    fn call(&self, f: impl FnOnce() -> mlua::Result<()>) -> Flow {
+        match self.state.executing(f) {
+            Ok(()) => Flow::Continue(()),
+            Err(e) => self.report(e),
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.out.retire();
+    }
+}
+
+struct Pump<'a> {
+    worker: &'a Worker,
+    lua: &'a Lua,
+    island: Table,
+    subs: &'a Subscriptions,
+    publications: Publications,
+}
+
+impl Pump<'_> {
+    fn run(&self) -> mlua::Result<()> {
+        let state = &self.worker.state;
+        let mut last_wait = None;
+        while state.is_active() {
+            let (handles, ids, timeout) = self.subs.wait_set(state.inbox.handle(), last_wait);
+            // SAFETY: All handles are owned by the inbox or this thread's registrations.
+            // No callback mutates the registrations during this non-alertable wait.
+            let result = unsafe {
+                MsgWaitForMultipleObjectsEx(
+                    Some(&handles),
+                    timeout,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                )
+            };
+            if result == WAIT_FAILED {
+                return Err(mlua::Error::external(windows::core::Error::from_thread()));
+            }
+            if !state.is_active() {
+                break;
+            }
+            // The OS may return abandoned ownership for a registered mutex as well.
+            let index = if result.0 >= WAIT_ABANDONED_0.0 && result != WAIT_TIMEOUT {
+                result.0 - WAIT_ABANDONED_0.0
+            } else {
+                result.0 - WAIT_OBJECT_0.0
+            };
+            if let Some(&id) = ids.get(index as usize) {
+                last_wait = Some(id);
+                if let Some(f) = self.subs.callback(id)
+                    && self.worker.call(|| f.call(())).is_break()
+                {
+                    break;
+                }
+            }
+            // Service every ready source class even under continuous native events or messages.
+            for _ in 0..state.inbox.batch_len() {
+                if !state.is_active() {
+                    return Ok(());
+                }
+                let Some(event) = state.inbox.pop() else {
+                    break;
+                };
+                let flow = match self.dispatch(event) {
+                    Ok(flow) => flow,
+                    Err(e) => self.worker.report(e),
+                };
+                if flow.is_break() {
+                    return Ok(());
+                }
+            }
+            state.inbox.finish_batch();
+            if self.messages().is_break() {
+                break;
+            }
+            for id in self.subs.due(Instant::now()) {
+                if !state.is_active() {
+                    return Ok(());
+                }
+                if let Some(f) = self.subs.fire_timer(id)
+                    && self.worker.call(|| f.call(())).is_break()
+                {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn messages(&self) -> Flow {
+        // A continuously refilled Windows queue must still yield to timers, input and unload.
+        for _ in 0..64 {
+            if !self.worker.state.is_active() {
+                return Flow::Break(());
+            }
+            let message = self.worker.state.executing(|| {
+                let mut msg = MSG::default();
+                // SAFETY: Peek, Translate and Dispatch use the same initialized MSG on the
+                // thread that owns all target windows and FFI callbacks.
+                unsafe {
+                    if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        return None;
+                    }
+                    if msg.message != WM_QUIT {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                Some(msg.message)
+            });
+            match message {
+                None => break,
+                Some(WM_QUIT) => return Flow::Break(()),
+                _ => (),
+            }
+        }
+        Flow::Continue(())
+    }
+
+    fn emit(&self, name: &str, args: impl IntoLuaMulti + Clone) -> Flow {
+        for id in self.subs.listeners(name) {
+            if !self.worker.state.is_active() {
+                return Flow::Break(());
+            }
+            if let Some(f) = self.subs.callback(id) {
+                self.worker.call(|| f.call(args.clone()))?;
+            }
+        }
+        Flow::Continue(())
+    }
+
+    fn dispatch(&self, event: PluginEvent) -> mlua::Result<Flow> {
+        Ok(match event {
+            PluginEvent::Custom { name, payload } => {
+                // Allocating an argument can run a plugin's Lua finalizer, too.
+                let payload = payload
+                    .map(|b| self.worker.state.executing(|| self.lua.create_string(b)))
+                    .transpose()?;
+                self.emit(&name, payload)
+            }
+            PluginEvent::Presentation(id, p) => {
+                self.emit("presentation", (&*id, p.map(|p| p.as_str())))
+            }
+            PluginEvent::Settings(settings) => {
+                let t = self.worker.state.executing(|| -> mlua::Result<Table> {
+                    let t = settings_table(self.lua, &settings)?;
+                    self.island.raw_set("settings", &t)?;
+                    Ok(t)
+                })?;
+                self.emit("settings", t)
+            }
+            PluginEvent::Click { owner, node, path } => self
+                .worker
+                .call(|| self.publications.click(&owner, &node, &path)),
+            PluginEvent::AlertEnded(id, reason) => {
+                self.worker.call(|| self.publications.ended(&id, reason))
+            }
+            PluginEvent::Unload => Flow::Break(()),
+        })
+    }
+}
+
+fn install_log(lua: &Lua, island: &Table, plugin: &str) -> mlua::Result<()> {
+    let log = lua.create_table()?;
+    let tostring: Function = lua.globals().get("tostring")?;
+    for (level, name) in ["debug", "info", "warn", "error"].into_iter().enumerate() {
+        let plugin = plugin.to_owned();
+        let tostring = tostring.clone();
+        let f = lua.create_function(move |_, args: MultiValue| {
+            let mut parts = Vec::with_capacity(args.len());
+            for arg in args {
+                parts.push(tostring.call::<mlua::LuaString>(arg)?.to_string_lossy());
+            }
+            native::write_log(&plugin, level as i32, &parts.join("\t"));
+            Ok(())
+        })?;
+        if name == "info" {
+            lua.globals().set("print", &f)?;
+        }
+        log.set(name, f)?;
+    }
+    island.set("log", log)
+}
