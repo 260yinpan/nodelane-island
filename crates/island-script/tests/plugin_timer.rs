@@ -1,8 +1,4 @@
 //! Drive the shipped timer through discovery, its plugin thread, and the host's View layout.
-#[expect(
-    dead_code,
-    reason = "Only the temporary directory is needed for the official plugin"
-)]
 #[path = "shadow/files.rs"]
 mod files;
 #[path = "../src/fs_retry.rs"]
@@ -17,26 +13,24 @@ use island_core::{
     arbiter::Owner,
     layout::{self, CompactKind, Identity, Layout, Monospace, NodeId, Paint, Primitive, Slot},
     stage::StageEvent,
-    view::{Color, ContentTransition, Progress, Rect, Size, Text, TextStyle, View},
+    view::{Color, ContentTransition, Progress, Rect, Size, Text, TextStyle, View, ViewKind},
 };
 use island_script::{PluginHost, SettingsUpdate, UnloadResult};
 use std::{
     fs,
+    path::Path,
     time::{Duration, Instant},
 };
 
 const WAIT: Duration = Duration::from_secs(8);
 const WIDTH: f32 = 1920.;
+const TIMER_SOURCE: &str = include_str!("../../../plugins/timer.lua");
 
 fn open(settings: &str) -> (Files, PluginHost) {
     let files = Files::in_temp("Island timer");
     let plugins = files.0.join("plugins");
     fs::create_dir(&plugins).unwrap();
-    fs::write(
-        plugins.join("timer.lua"),
-        include_bytes!("../../../plugins/timer.lua"),
-    )
-    .unwrap();
+    fs::write(plugins.join("timer.lua"), TIMER_SOURCE).unwrap();
     if !settings.is_empty() {
         fs::write(
             files.0.join("config.toml"),
@@ -154,6 +148,14 @@ impl Timer {
         &text(keyed(&self.layout, key)).content
     }
 
+    fn compact_time(&self) -> &str {
+        let compact = self.snapshot.views.compact_trailing.as_ref().unwrap();
+        let ViewKind::Text(time) = &compact.kind else {
+            panic!("expected Compact time")
+        };
+        &time.content
+    }
+
     fn click(&self, host: &PluginHost, key: &str) {
         click(
             host,
@@ -190,10 +192,14 @@ fn next_timer(host: &PluginHost) -> Timer {
     wait_timer(host, "timer Activity", |_| true)
 }
 
-fn update_settings(host: &mut PluginHost, settings: toml::Table) -> Timer {
-    // SAFETY: The only generation eligible for a Settings update is the official timer.
+fn apply_settings(host: &mut PluginHost, settings: toml::Table) {
+    // SAFETY: Each host contains only the timer loaded by this test suite.
     let update = unsafe { host.update_settings("timer", settings, None) }.unwrap();
     assert_eq!(update, SettingsUpdate::Applied);
+}
+
+fn update_settings(host: &mut PluginHost, settings: toml::Table) -> Timer {
+    apply_settings(host, settings);
     next_timer(host)
 }
 
@@ -310,8 +316,23 @@ fn discovery_initial_layout_and_migration() {
         anchor.primitives.is_empty(),
         "both the Timer symbol and left text must migrate"
     );
+    assert!(
+        layout::minimal(views, Some(expanded), &Monospace)
+            .primitives
+            .is_empty(),
+        "both the ring and Timer symbol must migrate"
+    );
 
     timer.assert_preset("25", "25:00");
+    let preset = keyed(expanded, "preset");
+    assert_eq!(
+        (preset.path.slot, preset.rect),
+        (Slot::Trailing, Rect::new(288., 28., 72., 36.))
+    );
+    for key in ["left", "sub"] {
+        let line = keyed(expanded, key);
+        assert_eq!((line.path.slot, line.rect.x), (Slot::Center, 88.));
+    }
     assert_eq!(button_label(expanded, "add"), "+1 分钟");
     let reset = expanded
         .primitives
@@ -369,6 +390,180 @@ fn presets_wrap_and_hot_settings_change_the_time_controls_and_accent() {
         timer = next_timer(&host);
         timer.assert_preset(minutes, time);
     }
+    assert_eq!(host.unload("timer"), UnloadResult::Exited);
+}
+
+#[test]
+fn invalid_startup_settings_use_defaults_and_empty_presets_use_minutes() {
+    // Integers beyond 2^53 reach the VM as int64_t cdata.
+    let (_files, mut host) =
+        open("minutes = 9223372036854775807\nstep_seconds = {}\npresets = false\naccent = 42");
+    let initial = next_timer(&host);
+    initial.assert_preset("25", "25:00");
+    assert_eq!(button_label(&initial.layout, "add"), "+1 分钟");
+    assert_eq!(initial.snapshot.accent, Some(Color::rgb(0xff9f0a)));
+    initial.click(&host, "preset");
+    next_timer(&host).assert_preset("45", "45:00");
+
+    let fixed = update_settings(
+        &mut host,
+        toml::toml! {
+            minutes = 0
+            step_seconds = 0
+            presets = []
+            accent = "#64D2FF"
+        },
+    );
+    fixed.assert_preset("0", "00:00");
+    assert_eq!(button_label(&fixed.layout, "add"), "+1 秒");
+    fixed.click(&host, "add");
+    let added = next_timer(&host);
+    assert_eq!(added.text("left"), "00:01");
+    added.click(&host, "preset");
+    next_timer(&host).assert_preset("0", "00:00");
+    assert_eq!(host.unload("timer"), UnloadResult::Exited);
+}
+
+#[test]
+fn settings_can_publish_the_activity_after_its_first_publication_fails() {
+    let files = Files::new();
+    files.entry(
+        Path::new("timer.lua"),
+        "timer",
+        &format!(
+            "local activity = island.activity
+             island.activity = function()
+               island.activity = activity
+               error('first publication failed')
+             end
+             {TIMER_SOURCE}"
+        ),
+    );
+    // SAFETY: Only the official timer and the test's one-shot Lua error run in this VM.
+    let mut host = unsafe { PluginHost::open(&files.0, &files.0.join("lib")) }.unwrap();
+    let HostCommand::Alert(error) = receive(&host, Instant::now() + WAIT, "initial publish error")
+    else {
+        panic!("expected a host error Alert")
+    };
+    assert_eq!(error.id, ActivityId::new("host", "timer"));
+    let mut settings = host.plugins()[0].settings.clone();
+    settings.insert("minutes".into(), 2.into());
+    update_settings(&mut host, settings).assert_preset("2", "02:00");
+    assert_eq!(host.unload("timer"), UnloadResult::Exited);
+}
+
+#[test]
+fn a_large_finite_step_still_allows_a_one_second_tick() {
+    let (_files, mut host) = open("minutes = '-0.0'\nstep_seconds = 9223372036854775807");
+    let zero = next_timer(&host);
+    zero.assert_preset("0", "00:00");
+    zero.click(&host, "add");
+    let added = next_timer(&host);
+    // 2^53 - 1 seconds, the largest safe integer in a Lua number.
+    assert_eq!(added.compact_time(), "2501999792983:36:31");
+    added.click(&host, "toggle");
+    let tick = wait_timer(&host, "decrement after a large step", |t| {
+        t.compact_time() < added.compact_time()
+    });
+    assert_eq!(tick.text("sub"), "正在倒计时");
+    assert_eq!(host.unload("timer"), UnloadResult::Exited);
+}
+
+#[test]
+fn presets_cycle_in_first_seen_order_after_clamping() {
+    let (_files, mut host) = open(
+        "minutes = -3\nstep_seconds = -7\n\
+         presets = [-9223372036854775808, 2, 0, -1, '2', 0.5, inf, -inf, nan, 'bad', true]",
+    );
+    let mut timer = next_timer(&host);
+    timer.assert_preset("0", "00:00");
+    assert_eq!(button_label(&timer.layout, "add"), "+1 秒");
+    // A malformed replacement must keep the previously normalized sequence.
+    let mut settings = host.plugins()[0].settings.clone();
+    settings.insert("presets".into(), toml::toml! { work = 25 }.into());
+    timer = update_settings(&mut host, settings);
+    for (minutes, time) in [("2", "02:00"), ("0.5", "00:30"), ("0", "00:00")] {
+        timer.click(&host, "preset");
+        timer = next_timer(&host);
+        timer.assert_preset(minutes, time);
+    }
+    assert_eq!(host.unload("timer"), UnloadResult::Exited);
+}
+
+#[test]
+fn dark_accents_are_legible_in_the_activity_and_its_views() {
+    let (_files, mut host) = open("");
+    next_timer(&host);
+    let green = Color::rgb(0x003300).guarded_accent();
+    for (raw, expected) in [
+        ("#000022", Color::rgb(0x000022).guarded_accent()),
+        ("#00330000", green),
+        ("#00330080", green),
+        // The transparent orange fails on black, so its corrected lightness must also reach 58%.
+        ("#FF9F0A00", Color::rgb(0xffab29)),
+    ] {
+        let mut settings = host.plugins()[0].settings.clone();
+        settings.insert("accent".into(), raw.into());
+        let timer = update_settings(&mut host, settings);
+        let accent = Some(expected);
+        assert_eq!(timer.snapshot.accent, accent);
+        assert_eq!(ring(&timer.layout).color, accent);
+        assert_eq!(keyed(&timer.layout, "toggle").paint, Paint::Button(accent));
+    }
+    assert_eq!(host.unload("timer"), UnloadResult::Exited);
+}
+
+#[test]
+fn running_timer_keeps_ticking_through_invalid_and_corrected_settings() {
+    let (_files, mut host) = open("minutes = 1\nstep_seconds = 7\naccent = '#64D2FFCC'");
+    next_timer(&host).click(&host, "toggle");
+    let running = next_timer(&host);
+    assert_eq!(running.text("sub"), "正在倒计时");
+
+    apply_settings(
+        &mut host,
+        toml::toml! {
+            minutes = false
+            step_seconds = 2.5
+            presets = "bad"
+            accent = "#12345G"
+        },
+    );
+    // The new step label distinguishes this Settings event from any queued tick.
+    let edited = wait_timer(&host, "rounded step after the invalid edit", |t| {
+        button_label(&t.layout, "add") == "+3 秒"
+    });
+    let tick = wait_timer(&host, "tick after the invalid edit", |t| {
+        t.text("left") < edited.text("left")
+    });
+    assert_eq!(tick.text("sub"), "正在倒计时");
+    assert_eq!(tick.text("preset_val"), "1m");
+    assert_eq!(ring(&tick.layout).color, Some(Color::rgba(0x64d2ffcc)));
+
+    apply_settings(
+        &mut host,
+        toml::toml! {
+            minutes = "2"
+            step_seconds = "8"
+            presets = []
+            accent = "#30D158"
+        },
+    );
+    let fixed = wait_timer(&host, "corrected running Activity", |t| {
+        button_label(&t.layout, "add") == "+8 秒"
+    });
+    assert_eq!(fixed.text("sub"), "正在倒计时");
+    assert_eq!(fixed.text("preset_val"), "1m");
+    assert!(fixed.text("left") <= tick.text("left"));
+    assert_eq!(ring(&fixed.layout).color, Some(Color::rgb(0x30d158)));
+    let tick = wait_timer(&host, "tick after the corrected edit", |t| {
+        t.text("left") < fixed.text("left")
+    });
+    tick.click(&host, "preset");
+    wait_timer(&host, "corrected default preset", |t| {
+        t.text("preset_val") == "2m"
+    })
+    .assert_preset("2", "02:00");
     assert_eq!(host.unload("timer"), UnloadResult::Exited);
 }
 
@@ -496,9 +691,27 @@ fn expiry_resets_and_done_actions_restart_or_acknowledge() {
     timer.click(&host, "toggle");
     let first = wait_done(&host);
     let layout = expanded(&first.views, true);
+    assert_eq!(layout.size, Size::new(380., 84.));
+    let badge = layout
+        .primitives
+        .iter()
+        .find(|p| p.path.slot == Slot::Leading && matches!(p.paint, Paint::Canvas(_)))
+        .expect("done badge background");
+    assert_eq!(badge.rect, Rect::new(18., 16., 52., 52.));
+    let lines: Vec<_> = layout
+        .primitives
+        .iter()
+        .filter(|p| p.path.slot == Slot::Center)
+        .map(|p| (text(p).content.as_ref(), p.rect.x))
+        .collect();
+    assert_eq!(lines, [("计时结束", 82.), ("0.05 分钟预设", 82.)]);
     assert_buttons(&layout, &["ack", "again"]);
-    assert!(layout.primitives.iter().any(|p| p.path.slot == Slot::Center
-        && matches!(&p.paint, Paint::Text(t) if t.text.content.as_ref() == "计时结束")));
+    for (key, x) in [("again", 282.), ("ack", 326.)] {
+        let button = keyed(&layout, key);
+        assert_eq!(button.path.slot, Slot::Trailing);
+        assert_eq!(button.rect, Rect::new(x, 24., 36., 36.));
+        assert_eq!(button.radius, 18.);
+    }
     assert_quiet(&host, "expired with done Alert visible");
 
     let mut settings = host.plugins()[0].settings.clone();
