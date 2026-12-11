@@ -11,3 +11,5 @@ mod stdlib;
 mod support;
 #[path = "runtime/threads.rs"]
 mod threads;
+#[path = "runtime/watchdog.rs"]
+mod watchdog;

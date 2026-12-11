@@ -8,6 +8,8 @@ use mlua::{IntoLua, Lua, Table, Value};
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     fs, io,
+    io::Read,
+    os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -24,6 +26,7 @@ pub struct PluginSpec {
     pub description: Option<String>,
     /// Absolute path of the single file or directory plugin's init.lua.
     pub source: PathBuf,
+    pub(crate) directory_plugin: bool,
     /// The exact source whose Header was accepted by discovery.
     pub(crate) script: Arc<str>,
     pub settings: toml::Table,
@@ -35,6 +38,8 @@ pub struct Discovery {
     /// Includes disabled plugins so their Settings and Channel policies remain available.
     pub plugins: Vec<PluginSpec>,
     pub idle_visible: Option<bool>,
+    /// Entry points that could not be read or parsed during this scan.
+    pub(crate) rejected: Vec<PathBuf>,
 }
 
 #[derive(Debug, Error)]
@@ -67,25 +72,47 @@ impl DiscoveryError {
 /// Scan the default directory first, then additional directories in configuration order.
 /// For duplicate ids, the first valid entry wins. Entries within a directory are sorted by path.
 pub fn discover(config_dir: &Path) -> Result<Discovery, DiscoveryError> {
+    discover_watching(config_dir, |_| Ok(()))
+}
+
+pub(crate) fn discover_watching(
+    config_dir: &Path,
+    mut watch: impl FnMut(&[PathBuf]) -> io::Result<()>,
+) -> Result<Discovery, DiscoveryError> {
     let root = std::path::absolute(config_dir).map_err(|e| DiscoveryError::at(config_dir, e))?;
     let path = root.join("config.toml");
-    let config = Config::read(&path).map_err(|e| DiscoveryError::at(&path, e))?;
     let default_dir = root.join("plugins");
     fs::create_dir_all(&default_dir).map_err(|e| DiscoveryError::at(&default_dir, e))?;
+    let config = Config::read(&path).map_err(|e| DiscoveryError::at(&path, e))?;
+    let mut dirs = vec![default_dir.clone()];
+    for extra in &config.plugin_dirs {
+        let dir =
+            std::path::absolute(root.join(extra)).map_err(|e| DiscoveryError::at(extra, e))?;
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    // Arm the directories before taking a snapshot. A save during the scan stays queued.
+    watch(&dirs).map_err(|e| DiscoveryError::at(config_dir, e))?;
     install_luals(&default_dir);
 
     let mut plugins = BTreeMap::new();
-    scan(&default_dir, &config, &mut plugins).map_err(|e| DiscoveryError::at(&default_dir, e))?;
-    for extra in &config.plugin_dirs {
-        let dir = root.join(extra);
-        let result = std::path::absolute(&dir).and_then(|dir| scan(&dir, &config, &mut plugins));
-        if let Err(error) = result {
+    let mut rejected = Vec::new();
+    for dir in &dirs {
+        if let Err(error) = scan(dir, &config, &mut plugins, &mut rejected) {
+            if dir == &default_dir {
+                return Err(DiscoveryError::at(dir, error));
+            }
+            if error.kind() != io::ErrorKind::NotFound {
+                rejected.push(dir.clone());
+            }
             warn!(path = %dir.display(), %error, "skipping plugin directory");
         }
     }
     Ok(Discovery {
         plugins: plugins.into_values().collect(),
         idle_visible: config.idle_visible,
+        rejected,
     })
 }
 
@@ -136,7 +163,12 @@ fn write_changed(path: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::write(path, bytes)
 }
 
-fn scan(dir: &Path, config: &Config, plugins: &mut BTreeMap<String, PluginSpec>) -> io::Result<()> {
+fn scan(
+    dir: &Path,
+    config: &Config,
+    plugins: &mut BTreeMap<String, PluginSpec>,
+    rejected: &mut Vec<PathBuf>,
+) -> io::Result<()> {
     let mut paths = Vec::new();
     for entry in fs::read_dir(dir)? {
         match entry {
@@ -153,6 +185,7 @@ fn scan(dir: &Path, config: &Config, plugins: &mut BTreeMap<String, PluginSpec>)
             Ok(Some(plugin)) => plugin,
             Ok(None) => continue,
             Err(error) => {
+                rejected.push(path.clone());
                 warn!(path = %path.display(), %error, "skipping plugin");
                 continue;
             }
@@ -189,10 +222,25 @@ fn read_plugin(path: &Path, config: &Config) -> Result<Option<PluginSpec>, ReadE
     } else {
         return Ok(None);
     };
-    let script = fs::read_to_string(&source)?.into();
-    let mut spec = header::parse(source, script)?;
+    let script = read_source(&source)?.into();
+    let mut spec = header::parse(source, script, metadata.is_dir())?;
     config.apply(&mut spec)?;
     Ok(Some(spec))
+}
+
+/// Editors and linkers can open with FILE_SHARE_READ while still writing. Deny
+/// concurrent writes for the duration of this read, retrying only a transient lock.
+fn read_source(path: &Path) -> io::Result<String> {
+    use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    crate::fs_retry::transient(|| {
+        let mut text = String::new();
+        fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(path)?
+            .read_to_string(&mut text)?;
+        Ok(text)
+    })
 }
 
 pub(crate) fn settings_table(lua: &Lua, settings: &toml::Table) -> mlua::Result<Table> {

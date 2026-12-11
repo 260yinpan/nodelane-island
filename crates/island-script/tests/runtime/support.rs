@@ -1,3 +1,5 @@
+#[path = "../../src/fs_retry.rs"]
+mod fs_retry;
 use island_core::activity::HostCommand;
 use island_script::PluginHost;
 use std::{
@@ -44,7 +46,8 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        fs::remove_dir_all(&self.dir).expect("remove runtime fixture after unloading its DLLs");
+        fs_retry::transient(|| fs::remove_dir_all(&self.dir))
+            .expect("remove runtime fixture after unloading its DLLs");
     }
 }
 

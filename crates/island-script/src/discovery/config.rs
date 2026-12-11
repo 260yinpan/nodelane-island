@@ -9,7 +9,7 @@ use island_core::{
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
-    fs, io,
+    io,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -37,7 +37,7 @@ struct PluginConfig {
 
 impl Config {
     pub(super) fn read(path: &Path) -> Result<Self, ReadError> {
-        match fs::read_to_string(path) {
+        match super::read_source(path) {
             Ok(source) => Ok(toml::from_str(
                 source.strip_prefix('\u{feff}').unwrap_or(&source),
             )?),

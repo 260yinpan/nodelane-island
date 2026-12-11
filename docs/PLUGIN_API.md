@@ -96,10 +96,12 @@ low = 15                   # 插件键：与宿主键隔离，永不冲突
 
 | 时机 | 行为 |
 |---|---|
-| 加载 | 拷贝插件目录全部 `*.dll` 至当代表影子目录，随后在带 Win32 消息泵的插件线程上执行顶层代码。`island.settings` 已就绪 |
+| 加载 | 目录插件递归复制全部 `*.dll` 到本代影子目录并保留相对路径。单文件插件只复制同级、文件名不以 `.` 开头的 `*.dll`。插件线程随后在独立 LuaJIT VM 中执行顶层代码，此时 `island.settings` 已就绪 |
 | 设置变更 | 若注册了 `island.on("settings", fn)` 则回调；否则整插件热重载。Channel 策略变更无需插件参与，宿主直接生效 |
 | 热重载 / 卸载 | 回调 `island.on("unload", fn)`（限时 1 s）：热重载时旧 Activity 保留 1 s 宽限期供新一代以同 `id` 无缝接管（超时未重发才结束）；停用/删除插件时其 Activity 与 Alert 立即结束。若旧线程 1 s 内未退出，宿主放弃旧线程并直接启动新一代 |
 | 出错 | 普通 Lua 错误被捕获并记录，插件继续运行；原生代码抛出的 `"C++ exception"` 视为致命错误并停用该代插件 |
+| CPU 看门狗 | 插件线程连续执行 2 秒仍未回到消息泵时，宿主在 `host` Channel 发出一次 banner Alert。原生库在本插件线程上用 `busy_begin` 暂停计时，最外层 `busy_end` 返回后重新计满 2 秒才会告警 |
+| Safe Mode | 重启时，宿主根据上次的原生崩溃记录或未完成的初始化标记，在本次会话停用对应插件，并通过 `host` Channel 告知插件 ID。宿主健康运行 5 秒后清除启动标记 |
 
 ## Activity 与 Alert
 
@@ -145,7 +147,7 @@ a:dismiss()               -- 主动结束
 - **附着展开与迁移**：展开时，被点击单元所在的胶囊 Blob 留作锚点，展开体对准该单元中心附着在下方。Compact 与 Expanded 中**同一元素**（相同 `key`；未写 `key` 时内容相同的图像或同名同色图标）只显示一份，由宿主在两者之间迁移。插件照常分别写 Compact 和 Expanded 即可；希望文本参与迁移时，给两处写相同的 `key`。
 - **多页操作**：用 `state` 切换 `view` 即可（如播控 ↔ 播放列表），`size` 可随之切换档位，宿主负责形变。
 - **拖动与无缝融合**：多个 Activity 在 Dock 或桌面任意位置的 Detached Blob 中会自动无缝融合成单条连续胶囊（超宽时低 Priority 项自动以 `minimal` 单元同舱呈现）。用户可以把 `always` 或临时显示中的 `on_demand` Activity 单独拖出，或在桌面任意位置与其他 Detached Blob 无缝合体，宿主按分组持久化 Placement 与排列顺序。插件对此零感知，也不能读取或设置位置。Alert 不可拖动。
-- **Presentation 变化**：`island.on("presentation", fn(id, p))` 在 Activity 的 Presentation 变化时回调，`p` 取 `"compact" | "minimal" | "expanded"`，不可见时（排队、Hidden、`off`）为 `nil`，便于插件只在展开时加载重资源。
+- **Presentation 变化**：`island.on("presentation", fn(id, p))` 在 Activity 的 Presentation 变化时回调，`p` 取 `"compact" | "minimal" | "expanded"`，不可见时（排队、Hidden、`off`）为 `nil`，便于插件只在展开时加载重资源。热重载保留可见 Activity 时，新一代会收到它当前的 Presentation。
 
 ## View 词汇
 
@@ -179,7 +181,7 @@ local ui = island.ui
 | `island.on(event, fn)` | 订阅 `settings`、`unload`、`presentation`、库或原生模块投递的自定义事件，返回可 `:cancel()` 的句柄 |
 | `island.log.debug/info/warn/error(...)` | 写入宿主日志（带插件 id）；`print` 等同 `info` |
 | `island.settings` | 合并用户覆盖后的设置表 |
-| `island.native(path)` | 返回该 DLL 在当代表影子目录中的绝对路径供 `ffi.load` 使用（同目录附属 DLL 一并位于影子目录，允许边运行边重编译） |
+| `island.native(path)` | 返回该 DLL 在本代影子目录中的绝对路径供 `ffi.load` 使用（同目录附属 DLL 一并位于影子目录，允许边运行边重编译） |
 | `island.native_api()` / `island.native_handle()` | 传给原生模块的 `IslandApi*` 与插件句柄，见下文 |
 
 业务能力由**官方库**提供，用 `require` 加载，各自独立版本化，并且只用公开契约实现。Phase 2 提供前三个标准库，后续阶段补齐媒体、电源和设备等官方原生库。
@@ -227,7 +229,11 @@ island.log.info("battery", st.BatteryLifePercent)
 
 ### 2. Lua C 模块
 
-`require "foo"` 自动从当代表影子目录加载 `foo.dll`（导出 `luaopen_foo`）。模块基于 Lua 5.1 / LuaJIT 2.1 头文件编译，使用动态 UCRT（`/MD`），链接 **`sdk/lib/lua51.lib`**。构建 `island-script` 时会同步这份导入库，运行时绑定宿主同一份 `lua51.dll`。
+`require "foo"` 自动从本代影子目录加载 `foo.dll`（导出 `luaopen_foo`）。模块基于 Lua 5.1 / LuaJIT 2.1 头文件编译，使用动态 UCRT（`/MD`），链接 **`sdk/lib/lua51.lib`**。构建 `island-script` 时会同步这份导入库，运行时绑定宿主同一份 `lua51.dll`。
+
+目录插件保留 DLL 的相对路径。例如，`require "audio.meter"` 加载 `audio/meter.dll` 并调用 `luaopen_audio_meter`。若它导入 `codec.dll`，把两者放在同一个 `audio/` 目录即可。`ffi.load(island.native("audio/meter.dll"))` 也加载这一份副本。插件目录和 DLL 文件名都可以使用 Unicode。
+
+最小示例的 `luaopen_add` 返回一个 Lua 函数。先运行 `cargo build -p island-script`，再到 `sdk/examples/lua_c` 按 C 源码开头的命令构建 `add.dll`。将它和 `init.lua` 放进同一个目录插件，Compact 会显示 `add(19, 23)` 的结果 `42`。[C 源码](../sdk/examples/lua_c/add.c) · [插件入口](../sdk/examples/lua_c/init.lua)
 
 ### 3. 原生线程回调宿主：`island.h`
 

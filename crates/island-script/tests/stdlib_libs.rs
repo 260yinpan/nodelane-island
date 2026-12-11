@@ -638,7 +638,8 @@ fn build_native_modules(dir: &Path) -> Result {
             "@echo off\r\n",
             "call \"%COUNTER_VCVARS%\" >nul || exit /b 1\r\n",
             "cl /nologo /W4 /WX /utf-8 /LD /MD /I\"%COUNTER_INCLUDE%\" \"%COUNTER_SOURCE%\" /link /out:counter.dll || exit /b 1\r\n",
-            "cl /nologo /W4 /WX /LD /MD /I\"%LUA_INC%\" sdk_probe.c \"%SDK_LUA_LIB%\" /link /out:lib\\sdk_probe.dll\r\n"
+            "cl /nologo /W4 /WX /LD /MD /I\"%LUA_INC%\" sdk_probe.c \"%SDK_LUA_LIB%\" /link /out:lib\\sdk_probe.dll || exit /b 1\r\n",
+            "cl /nologo /W4 /WX /LD /MD /I\"%LUA_INC%\" \"%SDK_ADD_SOURCE%\" \"%SDK_LUA_LIB%\" /link /out:add.dll\r\n"
         ),
     )?;
     let output = Command::new("cmd.exe")
@@ -648,6 +649,7 @@ fn build_native_modules(dir: &Path) -> Result {
         .env("COUNTER_INCLUDE", root().join("sdk/include"))
         .env("LUA_INC", root().join("third_party/luajit/src"))
         .env("SDK_LUA_LIB", root().join("sdk/lib/lua51.lib"))
+        .env("SDK_ADD_SOURCE", root().join("sdk/examples/lua_c/add.c"))
         .env(
             "COUNTER_SOURCE",
             root().join("sdk/examples/native_counter/counter.c"),
@@ -666,6 +668,7 @@ fn build_native_modules(dir: &Path) -> Result {
 fn sdk_examples_run_and_join_the_native_worker_on_unload() -> Result {
     let f = Fixture::new()?;
     build_native_modules(&f.dir.0)?;
+    lua_c_example_publishes_compact_42(&f.dir.0)?;
     f.lua
         .load(
             r#"
@@ -753,5 +756,43 @@ fn sdk_examples_run_and_join_the_native_worker_on_unload() -> Result {
     f.lua
         .load("assert(current.state.count == 1); callbacks.unload(); callbacks.unload=nil")
         .exec()?;
+    Ok(())
+}
+
+fn lua_c_example_publishes_compact_42(root_dir: &Path) -> Result {
+    use island_core::{activity::HostCommand, view::ViewKind};
+    use island_script::{PluginHost, UnloadResult, discover};
+
+    let plugin = root_dir.join("plugins/lua-c-add");
+    let shadow = root_dir.join("影子 %TEMP%/lua-c-add/1");
+    fs::create_dir_all(&plugin)?;
+    fs::create_dir_all(&shadow)?;
+    fs::copy(
+        root().join("sdk/examples/lua_c/init.lua"),
+        plugin.join("init.lua"),
+    )?;
+    fs::copy(root_dir.join("add.dll"), shadow.join("add.dll"))?;
+    let spec = discover(root_dir)?.plugins.remove(0);
+    let mut host = PluginHost::new(&root_dir.join("lib"))?;
+    // SAFETY: Both the plugin entry and the DLL compiled by cl come from the shipping example.
+    unsafe { host.load(spec, Some(&shadow)) }?;
+    let output = host
+        .recv_timeout(Duration::from_secs(5))
+        .expect("SDK example output");
+    let HostCommand::Upsert(snapshot) = output else {
+        panic!("expected Activity, got {output:?}")
+    };
+    assert_eq!(snapshot.id.plugin.as_ref(), "lua-c-add");
+    let slot = snapshot
+        .views
+        .compact_trailing
+        .as_ref()
+        .expect("Compact trailing Slot");
+    assert!(
+        matches!(&slot.kind, ViewKind::Text(t) if t.content.as_ref() == "42"),
+        "{slot:?}"
+    );
+    assert_eq!(host.unload("lua-c-add"), UnloadResult::Exited);
+    fs::remove_dir_all(shadow)?;
     Ok(())
 }

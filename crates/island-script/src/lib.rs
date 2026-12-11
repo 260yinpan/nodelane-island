@@ -1,18 +1,26 @@
 //! Headless host for trusted Island plugins. Discovery and lifecycle management run off
 //! the UI thread. The UI routes Stage events, waits for output, and consumes snapshots.
 
+mod crash;
 mod discovery;
+mod fs_retry;
 mod host;
 mod mailbox;
 mod native;
 mod publication;
 mod pump;
+mod shadow;
 mod subscriptions;
+mod supervisor;
 mod ui;
+mod watch;
+mod watchdog;
 
 pub use discovery::{Discovery, DiscoveryError, PluginSpec, discover};
-pub use host::{HostError, PluginEvent, PluginHost, SettingsUpdate, UnloadResult};
+pub use host::{HostError, PluginEvent, PluginHost, PluginRouter, SettingsUpdate, UnloadResult};
+pub use mailbox::host_banner;
 pub use native::{GenerationState, ISLAND_API, IslandApi};
+pub use supervisor::{RuntimePaths, Supervisor};
 
 use mlua::{Lua, LuaOptions, StdLib};
 

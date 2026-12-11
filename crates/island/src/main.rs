@@ -1,7 +1,9 @@
 #![windows_subsystem = "windows"]
 
 mod demo;
+mod logging;
 mod placement;
+mod plugins;
 mod smoke;
 
 use anyhow::{Result, bail};
@@ -14,10 +16,12 @@ fn main() -> Result<()> {
     let mut options = Options::default();
     let mut smoke = Smoke::default();
     let mut test = false;
+    let mut demo = false;
     let mut spike = false;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--stats") => options.stats = true,
+            Some("--demo") => demo = true,
             Some("--self-test") => test = true,
             Some("--dump-frames") => {
                 smoke.directory =
@@ -45,12 +49,14 @@ fn main() -> Result<()> {
                 return Ok(island_win::spike_backdrop(owner)?);
             }
             _ => bail!(
-                "usage: island [--stats] [--self-test] [--dump-frames DIR] [--idle-seconds N] | --hit-test-spike | --cluster-spike"
+                "usage: island [--stats] [--demo | --self-test] [--dump-frames DIR] [--idle-seconds N] | --hit-test-spike | --cluster-spike"
             ),
         }
     }
     if spike {
         island_win::hit_test_spike()?;
+    } else if !test && !demo {
+        plugins::run(options.stats)?;
     } else {
         if test {
             let vm =

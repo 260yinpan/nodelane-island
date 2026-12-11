@@ -2,9 +2,17 @@
 //! A plugin producing many distinct snapshots can wait for outbox space. Revoking
 //! its generation releases that wait even if the UI never consumes another command.
 use crate::{GenerationState, PluginEvent};
-use island_core::activity::{ActivityId, AlertId, HOST_ALERT_CHANNEL, HostCommand};
+use island_core::{
+    activity::{
+        ActivityId, ActivityViews, AlertId, AlertSnapshot, ExpandedViews, HOST_ALERT_CHANNEL,
+        HostCommand,
+    },
+    stage::Input,
+    view::{TextStyle, View},
+};
 use std::{
     collections::{HashMap, HashSet, VecDeque, hash_set},
+    ops::Range,
     os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
     sync::{
         Arc, Condvar, Mutex, Weak,
@@ -19,7 +27,25 @@ use windows::Win32::{
 
 const CAPACITY: usize = 256;
 
-fn event(manual: bool) -> windows::core::Result<OwnedHandle> {
+/// Build a banner on the reserved host Channel. Reusing a host-local id updates that Alert.
+pub fn host_banner(id: &str, message: &str) -> HostCommand {
+    HostCommand::Alert(banner_snapshot(id, message))
+}
+
+fn banner_snapshot(id: &str, message: &str) -> Box<AlertSnapshot> {
+    let views = ActivityViews {
+        expanded: ExpandedViews {
+            center: Some(View::text(message, TextStyle::Label)),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut snapshot = AlertSnapshot::new(AlertId::new(HOST_ALERT_CHANNEL, id), views);
+    snapshot.channel = HOST_ALERT_CHANNEL.into();
+    Box::new(snapshot)
+}
+
+pub(crate) fn event(manual: bool) -> windows::core::Result<OwnedHandle> {
     // SAFETY: The event is unnamed and returned owned. OwnedHandle closes it exactly once.
     unsafe {
         Ok(OwnedHandle::from_raw_handle(
@@ -28,7 +54,7 @@ fn event(manual: bool) -> windows::core::Result<OwnedHandle> {
     }
 }
 
-fn signal(event: &OwnedHandle) {
+pub(crate) fn signal(event: &OwnedHandle) {
     // SAFETY: The borrowed event is live for the duration of SetEvent.
     unsafe { SetEvent(HANDLE(event.as_raw_handle())) }.expect("owned event is valid");
 }
@@ -173,9 +199,26 @@ impl Subject {
     }
 }
 
+struct WatchdogBanners {
+    generation: u64,
+    episodes: Range<u64>,
+    // Identical snapshots apart from the Alert id. Keep the last one ready to move.
+    last: Box<AlertSnapshot>,
+}
+
+fn watchdog_id(generation: u64, episode: u64) -> String {
+    format!("watchdog/{generation}/{episode}")
+}
+
 #[derive(Default)]
 struct Outgoing {
     closed: bool,
+    // Only the lifecycle coordinator writes here. Policies and retirement must
+    // reach the Stage before the first snapshot from a successor.
+    controls: VecDeque<Input>,
+    // One diagnostic slot per live generation, revoked on retirement. A stalled UI
+    // can fill all snapshot slots without blocking the shared watchdog or losing a banner.
+    watchdog: VecDeque<WatchdogBanners>,
     order: VecDeque<Subject>,
     pending: HashMap<Subject, (u64, HostCommand)>,
     // Only identities actually delivered to the host need retracting on unload.
@@ -185,10 +228,14 @@ struct Outgoing {
 
 impl Outgoing {
     fn is_empty(&self) -> bool {
-        self.order.is_empty() && self.retiring.is_empty()
+        self.controls.is_empty()
+            && self.order.is_empty()
+            && self.retiring.is_empty()
+            && self.watchdog.is_empty()
     }
 
     fn discard_generation(&mut self, generation: u64, keep_host_alert: bool) {
+        self.watchdog.retain(|b| b.generation != generation);
         self.order.retain(|key| {
             if !(keep_host_alert && key.is_host())
                 && self.pending.get(key).is_some_and(|(g, _)| *g == generation)
@@ -202,6 +249,16 @@ impl Outgoing {
     }
 
     fn pop(&mut self) -> Option<HostCommand> {
+        if let Some(mut banners) = self.watchdog.pop_front() {
+            let episode = banners.episodes.next().expect("nonempty watchdog slot");
+            if banners.episodes.is_empty() {
+                return Some(HostCommand::Alert(banners.last));
+            }
+            let mut snapshot = banners.last.clone();
+            snapshot.id.id = watchdog_id(banners.generation, episode).into();
+            self.watchdog.push_back(banners);
+            return Some(HostCommand::Alert(snapshot));
+        }
         if let Some(owners) = self.retiring.front_mut() {
             let command = owners.next().expect("nonempty retirement").end();
             if owners.len() == 0 {
@@ -258,11 +315,54 @@ impl Outbox {
 
     pub fn close(&self) {
         self.queue.lock().expect("outbox lock").closed = true;
+        signal(&self.ready);
         self.space.notify_all();
     }
 
+    pub fn control(&self, input: Input) {
+        let q = self.queue.lock().expect("outbox lock");
+        let mut q = self
+            .space
+            .wait_while(q, |q| !q.closed && q.controls.len() == CAPACITY)
+            .expect("outbox lock");
+        if !q.closed {
+            let empty = q.is_empty();
+            q.controls.push_back(input);
+            if empty {
+                signal(&self.ready);
+            }
+        }
+    }
+
+    pub fn forward(&self, mut send: impl FnMut(Input) -> bool) {
+        loop {
+            let mut q = self.queue.lock().expect("outbox lock");
+            if q.closed {
+                break;
+            }
+            if let Some(input) = q
+                .controls
+                .pop_front()
+                .or_else(|| q.pop().map(Input::Command))
+            {
+                self.consumed(&q);
+                drop(q);
+                if !send(input) {
+                    self.close();
+                    break;
+                }
+            } else {
+                drop(q);
+                // SAFETY: Producers and close signal this owned manual-reset event.
+                let result =
+                    unsafe { WaitForSingleObject(HANDLE(self.ready.as_raw_handle()), INFINITE) };
+                assert_eq!(result, WAIT_OBJECT_0, "owned outbox event");
+            }
+        }
+    }
+
     fn consumed(&self, q: &Outgoing) {
-        if q.is_empty() {
+        if q.is_empty() && !q.closed {
             // SAFETY: The queue lock serializes this reset with every empty-to-ready transition.
             unsafe { ResetEvent(HANDLE(self.ready.as_raw_handle())) }
                 .expect("owned event is valid");
@@ -316,7 +416,7 @@ impl Outbox {
 #[derive(Clone)]
 pub(crate) struct Sender {
     out: Weak<Outbox>,
-    state: Arc<GenerationState>,
+    pub(crate) state: Arc<GenerationState>,
     retired: Arc<AtomicBool>,
 }
 
@@ -328,6 +428,58 @@ pub(crate) enum Retirement {
 }
 
 impl Sender {
+    pub(crate) fn state(&self) -> Arc<GenerationState> {
+        self.state.clone()
+    }
+
+    pub(crate) fn post(&self, event: PluginEvent) -> bool {
+        if matches!(event, PluginEvent::Unload) {
+            self.retire();
+            return true;
+        }
+        if let PluginEvent::AlertEnded(id, _) = &event
+            && let Some(out) = self.out.upgrade()
+        {
+            out.alert_ended(self.state.handle, id);
+        }
+        self.state.is_active() && self.state.inbox.push(event)
+    }
+
+    /// Each expired interval gets its own Alert, even while the preceding banner is visible.
+    pub fn report_watchdog(&self, episodes: Range<u64>) {
+        let Some(out) = self.out.upgrade() else {
+            return;
+        };
+        let plugin = &self.state.plugin;
+        let handle = self.state.handle;
+        let count = episodes.end - episodes.start;
+        let last = banner_snapshot(
+            &watchdog_id(handle, episodes.end - 1),
+            &format!("插件 {plugin} 已有 2 秒未返回消息泵"),
+        );
+        let mut q = out.queue.lock().expect("outbox lock");
+        if q.closed || self.retired.load(Ordering::Acquire) {
+            return;
+        }
+        let empty = q.is_empty();
+        if let Some(banners) = q.watchdog.iter_mut().find(|b| b.generation == handle) {
+            debug_assert_eq!(banners.episodes.end, episodes.start);
+            banners.episodes.end = episodes.end;
+            banners.last = last;
+        } else {
+            q.watchdog.push_back(WatchdogBanners {
+                generation: handle,
+                episodes,
+                last,
+            });
+            if empty {
+                signal(&out.ready);
+            }
+        }
+        drop(q);
+        tracing::warn!(%plugin, handle, count, "plugin did not return to its message pump for two seconds");
+    }
+
     pub fn send(&self, command: HostCommand) {
         let Some(out) = self.out.upgrade() else {
             return;
@@ -382,11 +534,27 @@ impl Sender {
     }
 
     pub fn retire_as(&self, reason: Retirement) {
+        self.transition(reason, []);
+    }
+
+    pub(crate) fn transition<const N: usize>(&self, reason: Retirement, controls: [Input; N]) {
         let Some(out) = self.out.upgrade() else {
             self.state.stop();
             return;
         };
         let mut q = out.queue.lock().expect("outbox lock");
+        if N != 0 {
+            q = out
+                .space
+                .wait_while(q, |q| !q.closed && q.controls.len() + N > CAPACITY)
+                .expect("outbox lock");
+            if !q.closed {
+                q.controls.extend(controls);
+                signal(&out.ready);
+            }
+        }
+        // Queue Configure/Reload (or Unload) and revoke the old output under one
+        // lock. Only then can the old VM wake up and enter its unload callbacks.
         if self.retired.swap(true, Ordering::AcqRel) {
             drop(q);
             self.state.stop();

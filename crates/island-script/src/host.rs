@@ -2,19 +2,20 @@ use crate::{
     DiscoveryError, GenerationState, PluginSpec, discover,
     mailbox::{Outbox, Retirement, Sender, wait_ms},
     pump::Worker,
+    watchdog::Watchdog,
 };
 use island_core::{
     activity::{AlertEndReason, AlertId, HostCommand, Presentation},
     arbiter::Owner,
     layout::{NodeId, ViewPath},
-    stage::StageEvent,
+    stage::{Input, StageEvent},
 };
 use std::{
     collections::HashMap,
     io,
     os::windows::io::{AsRawHandle, BorrowedHandle},
     path::{Path, PathBuf},
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, RwLock, atomic::Ordering},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -79,11 +80,17 @@ struct Generation {
     native_dir: PathBuf,
 }
 
+/// Runs explicitly managed generations and exposes their command mailbox.
+/// [`crate::Supervisor`] installs generation-specific DLL directories, watches
+/// the configured sources and owns Safe Mode for a production installation.
 pub struct PluginHost {
     lib_dir: PathBuf,
     plugins: Vec<PluginSpec>,
     running: HashMap<String, Generation>,
-    out: Arc<Outbox>,
+    pub(crate) out: Arc<Outbox>,
+    pub(crate) router: PluginRouter,
+    pub(crate) session: Option<Arc<crate::supervisor::Session>>,
+    watchdog: Arc<Watchdog>,
     idle_visible: Option<bool>,
 }
 
@@ -95,6 +102,9 @@ impl PluginHost {
             plugins: Vec::new(),
             running: HashMap::new(),
             out: Arc::new(Outbox::new()?),
+            router: PluginRouter::default(),
+            session: None,
+            watchdog: Watchdog::start()?,
             idle_visible: None,
         })
     }
@@ -139,6 +149,16 @@ impl PluginHost {
         spec: PluginSpec,
         native_dir: Option<&Path>,
     ) -> Result<(), HostError> {
+        // SAFETY: Inherits the caller's trust in the discovered script and its modules.
+        unsafe { self.start_generation(spec, native_dir, None) }
+    }
+
+    pub(crate) unsafe fn start_generation(
+        &mut self,
+        spec: PluginSpec,
+        native_dir: Option<&Path>,
+        initialized: Option<crate::supervisor::Initialization>,
+    ) -> Result<(), HostError> {
         if self.running.contains_key(&spec.id) {
             return Err(HostError::AlreadyLoaded(spec.id));
         }
@@ -148,17 +168,39 @@ impl PluginHost {
             })?;
             let native_dir = std::path::absolute(native_dir.unwrap_or(source_dir))?;
             let lib_dir = self.lib_dir.clone();
-            let state = GenerationState::register(&spec.id)?;
+            let state = GenerationState::register(&spec.id, &self.watchdog)?;
             let out = self.out.sender(state.clone());
+            self.watchdog.register(out.clone());
             let worker = Worker::new(state.clone(), out.clone());
             let spec = spec.clone();
             let id = spec.id.clone();
             let worker_native_dir = native_dir.clone();
+            let session = self.session.clone();
+            // Install routing before Lua can send the first snapshot and receive a click.
+            self.router.attach(&id, out.clone());
             // The closure owns Worker before spawn. Its Drop unregisters the handle even
             // if thread creation fails or the plugin thread unwinds.
             let thread = thread::Builder::new()
                 .name(format!("island-plugin-{id}"))
-                .spawn(move || worker.run(&spec, &worker_native_dir, &lib_dir))?;
+                .spawn(move || {
+                    let _shadow_lease = session.as_ref().map(|s| s.shadow_lease.clone());
+                    let _registration = match session
+                        .as_ref()
+                        .map(|s| s.crash.enter(&spec.id))
+                        .transpose()
+                    {
+                        Ok(registration) => registration,
+                        Err(error) => {
+                            tracing::error!(plugin = %spec.id, %error, "registering plugin thread");
+                            return;
+                        }
+                    };
+                    drop(session);
+                    worker.run(&spec, &worker_native_dir, &lib_dir, initialized);
+                })
+                .inspect_err(|_| {
+                    self.router.detach(&id, Retirement::Unload);
+                })?;
             self.running.insert(
                 id,
                 Generation {
@@ -169,12 +211,41 @@ impl PluginHost {
                 },
             );
         }
+        self.remember(spec);
+        Ok(())
+    }
+
+    pub(crate) fn remember(&mut self, spec: PluginSpec) {
         if let Some(old) = self.plugins.iter_mut().find(|p| p.id == spec.id) {
             *old = spec;
         } else {
             self.plugins.push(spec);
         }
-        Ok(())
+    }
+
+    pub(crate) fn forget(&mut self, plugin: &str) {
+        self.plugins.retain(|spec| spec.id != plugin);
+    }
+
+    pub(crate) fn retire(&self, plugin: &str, reason: Retirement) {
+        if let Some(g) = self.running.get(plugin) {
+            g.out.retire_as(reason);
+        }
+    }
+
+    pub(crate) fn transition<const N: usize>(
+        &self,
+        plugin: &str,
+        reason: Retirement,
+        controls: [Input; N],
+    ) {
+        if let Some(g) = self.running.get(plugin) {
+            g.out.transition(reason, controls);
+        } else {
+            for input in controls {
+                self.out.control(input);
+            }
+        }
     }
 
     /// Coordinator entry point for merged Settings from the configuration file. A plugin
@@ -249,20 +320,85 @@ impl PluginHost {
     /// Notify a plugin without waiting for its VM. Unload also invalidates its ABI handle
     /// and output, so the coordinator can wait separately using [Self::unload_with_timeout].
     pub fn send(&self, plugin: &str, event: PluginEvent) -> bool {
-        let Some(g) = self.running.get(plugin) else {
-            return false;
-        };
-        if matches!(event, PluginEvent::Unload) {
-            g.out.retire();
-            return true;
-        }
-        if let PluginEvent::AlertEnded(id, _) = &event {
-            self.out.alert_ended(g.state.handle, id);
-        }
-        g.state.is_active() && g.state.inbox.push(event)
+        self.router.send(plugin, event)
     }
 
     /// Route core events on the UI thread. Stage separately exposes net Presentation changes.
+    pub fn route(&self, event: StageEvent) -> bool {
+        self.router.route(event)
+    }
+}
+
+/// UI-thread routes. The lifecycle coordinator only holds this lock to replace
+/// a sender; file operations, plugin shutdown and Lua run outside it.
+#[derive(Clone, Default)]
+pub struct PluginRouter {
+    routes: Arc<RwLock<HashMap<String, Route>>>,
+}
+
+#[derive(Default)]
+struct Route {
+    sender: Option<Sender>,
+    visible: HashMap<Arc<str>, Presentation>,
+}
+
+impl PluginRouter {
+    fn attach(&self, plugin: &str, sender: Sender) {
+        let mut routes = self.routes.write().expect("plugin routes");
+        let route = routes.entry(plugin.to_owned()).or_default();
+        // A grace-period Activity can keep its Presentation across a VM replacement.
+        // Seed the new inbox before the thread starts and before any later Stage event.
+        for (id, p) in &route.visible {
+            sender.post(PluginEvent::Presentation(id.clone(), Some(*p)));
+        }
+        route.sender = Some(sender);
+    }
+
+    fn detach(&self, plugin: &str, reason: Retirement) {
+        let mut routes = self.routes.write().expect("plugin routes");
+        match reason {
+            Retirement::Unload => {
+                routes.remove(plugin);
+            }
+            Retirement::Reload => {
+                if let Some(route) = routes.get_mut(plugin) {
+                    route.sender = None;
+                }
+            }
+        }
+    }
+
+    pub fn send(&self, plugin: &str, event: PluginEvent) -> bool {
+        if let PluginEvent::Presentation(id, value) = &event {
+            let mut routes = self.routes.write().expect("plugin routes");
+            let Some(route) = routes.get_mut(plugin) else {
+                return false;
+            };
+            if let Some(p) = value {
+                route.visible.insert(id.clone(), *p);
+            } else {
+                route.visible.remove(id);
+            }
+            return route.sender.as_ref().is_some_and(|s| s.post(event));
+        }
+        let sender = self
+            .routes
+            .read()
+            .expect("plugin routes")
+            .get(plugin)
+            .and_then(|r| r.sender.clone());
+        sender.is_some_and(|s| s.post(event))
+    }
+
+    pub fn generation(&self, plugin: &str) -> Option<Arc<GenerationState>> {
+        self.routes
+            .read()
+            .expect("plugin routes")
+            .get(plugin)
+            .and_then(|r| r.sender.as_ref())
+            .map(Sender::state)
+    }
+
     pub fn route(&self, event: StageEvent) -> bool {
         match event {
             StageEvent::Click { owner, node, path } => {
@@ -283,7 +419,9 @@ impl PluginHost {
             StageEvent::Placements(_) => false,
         }
     }
+}
 
+impl PluginHost {
     /// Manual-reset event. The UI includes it in its wait set and drains available commands.
     pub fn wake_handle(&self) -> BorrowedHandle<'_> {
         self.out.handle()
@@ -307,10 +445,16 @@ impl PluginHost {
         self.stop(plugin, timeout, Retirement::Unload)
     }
 
-    fn stop(&mut self, plugin: &str, timeout: Duration, reason: Retirement) -> UnloadResult {
+    pub(crate) fn stop(
+        &mut self,
+        plugin: &str,
+        timeout: Duration,
+        reason: Retirement,
+    ) -> UnloadResult {
         let Some(g) = self.running.remove(plugin) else {
             return UnloadResult::NotLoaded;
         };
+        self.router.detach(plugin, reason);
         g.out.retire_as(reason);
         let start = Instant::now();
         loop {
@@ -324,6 +468,10 @@ impl PluginHost {
                     if g.thread.join().is_err() {
                         tracing::error!(%plugin, "plugin thread panicked");
                     }
+                    if self.session.is_some() {
+                        crate::supervisor::remove_shadow(&g.native_dir);
+                    }
+                    tracing::debug!(%plugin, handle = g.state.handle, "plugin generation exited");
                     return UnloadResult::Exited;
                 }
                 WAIT_TIMEOUT if start.elapsed() < timeout => continue,
@@ -342,6 +490,7 @@ impl Drop for PluginHost {
         // Drop may run on the UI thread. Invalidate all generations and let each OS thread
         // run unload and close its own VM; only the explicit coordinator method waits.
         self.out.close();
+        self.watchdog.close();
         for g in self.running.values() {
             g.out.retire();
         }

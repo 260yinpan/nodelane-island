@@ -2,7 +2,11 @@ use super::{PluginSpec, ReadError, config};
 use island_core::{activity::HOST_ALERT_CHANNEL, arbiter::PluginPolicy};
 use std::{collections::BTreeMap, path::PathBuf, str::Lines, sync::Arc};
 
-pub(super) fn parse(source: PathBuf, script: Arc<str>) -> Result<PluginSpec, ReadError> {
+pub(super) fn parse(
+    source: PathBuf,
+    script: Arc<str>,
+    directory_plugin: bool,
+) -> Result<PluginSpec, ReadError> {
     let mut lines = first_block(&script)?.lines();
     if lines.by_ref().map(str::trim).find(|l| !l.is_empty()) != Some("==IslandPlugin==") {
         return Err(ReadError::Invalid("missing ==IslandPlugin== Header".into()));
@@ -53,6 +57,7 @@ pub(super) fn parse(source: PathBuf, script: Arc<str>) -> Result<PluginSpec, Rea
         author: field("@author").map(str::to_owned),
         description: field("@description").map(str::to_owned),
         source,
+        directory_plugin,
         script,
         settings: settings.unwrap_or_default(),
         policy: PluginPolicy {

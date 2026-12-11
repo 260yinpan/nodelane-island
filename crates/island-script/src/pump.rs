@@ -1,23 +1,18 @@
 use crate::{
     GenerationState, PluginEvent, PluginSpec,
     discovery::settings_table,
-    mailbox::Sender,
+    mailbox::{Sender, host_banner},
     native,
     publication::{self, Publications},
     subscriptions::Subscriptions,
     trusted_vm, ui,
-};
-use island_core::{
-    activity::{
-        ActivityViews, AlertId, AlertSnapshot, ExpandedViews, HOST_ALERT_CHANNEL, HostCommand,
-    },
-    view::{TextStyle, View},
 };
 use mlua::{Function, IntoLuaMulti, Lua, MultiValue, Table};
 use std::{
     cell::Cell,
     ops::ControlFlow,
     path::Path,
+    rc::Rc,
     sync::{Arc, atomic::Ordering},
     time::Instant,
 };
@@ -65,7 +60,13 @@ impl Worker {
         }
     }
 
-    pub fn run(&self, spec: &PluginSpec, native_dir: &Path, lib_dir: &Path) {
+    pub fn run(
+        &self,
+        spec: &PluginSpec,
+        native_dir: &Path,
+        lib_dir: &Path,
+        initialized: Option<crate::supervisor::Initialization>,
+    ) {
         let _com = match Apartment::new() {
             Ok(com) => com,
             Err(e) => {
@@ -84,14 +85,19 @@ impl Worker {
         if !self.state.is_active() {
             return;
         }
+        // A module first requested by a finalizer also stays loaded until lua_close returns.
+        let modules = Rc::new(native::Modules::default());
         // SAFETY: PluginHost's loader requires trusted plugins and native modules. Only this
         // OS thread enters, owns and closes this generation's VM.
         let lua = unsafe { trusted_vm() };
-        if let Err(e) = self.run_vm(&lua, spec, native_dir, lib_dir) {
+        if let Err(e) = self.run_vm(&lua, spec, native_dir, lib_dir, initialized, &modules) {
             let _ = self.report(e);
         }
         self.out.retire();
-        self.state.executing(|| drop(lua));
+        self.state.executing(|| {
+            drop(lua);
+            drop(modules);
+        });
     }
 
     fn run_vm(
@@ -100,6 +106,8 @@ impl Worker {
         spec: &PluginSpec,
         native_dir: &Path,
         lib_dir: &Path,
+        initialized: Option<crate::supervisor::Initialization>,
+        modules: &Rc<native::Modules>,
     ) -> mlua::Result<()> {
         let source_dir = spec
             .source
@@ -114,14 +122,7 @@ impl Worker {
                 source_dir.join(r"?\init.lua").display()
             ),
         )?;
-        package.set(
-            "cpath",
-            format!(
-                "{};{}",
-                native_dir.join("?.dll").display(),
-                lib_dir.join("?.dll").display()
-            ),
-        )?;
+        native::install_loaders(lua, native_dir, lib_dir, modules)?;
         let island = lua.create_table()?;
         island.set("settings", settings_table(lua, &spec.settings)?)?;
         install_log(lua, &island, &spec.id)?;
@@ -138,16 +139,16 @@ impl Worker {
             subs: &subs,
             publications,
         };
-        if self.state.is_active()
+        let run = self.state.is_active()
             && self
                 .call(|| {
                     lua.load(spec.script.trim_start_matches('\u{feff}'))
                         .set_name(format!("@{}", spec.source.display()))
                         .exec()
                 })
-                .is_continue()
-            && let Err(e) = pump.run()
-        {
+                .is_continue();
+        drop(initialized);
+        if run && let Err(e) = pump.run() {
             let _ = self.report(e);
         }
         self.out.retire();
@@ -169,19 +170,8 @@ impl Worker {
             self.out.retire();
         }
         if !self.alerted.replace(true) {
-            let views = ActivityViews {
-                expanded: ExpandedViews {
-                    center: Some(View::text(
-                        &format!("{plugin}: {message}"),
-                        TextStyle::Label,
-                    )),
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut snapshot = AlertSnapshot::new(AlertId::new(HOST_ALERT_CHANNEL, plugin), views);
-            snapshot.channel = HOST_ALERT_CHANNEL.into();
-            self.out.send(HostCommand::Alert(Box::new(snapshot)));
+            self.out
+                .send(host_banner(plugin, &format!("{plugin}: {message}")));
         }
         if fatal {
             Flow::Break(())
@@ -234,6 +224,7 @@ impl Pump<'_> {
             if !state.is_active() {
                 break;
             }
+            let _dispatch = state.enter_dispatch();
             // The OS may return abandoned ownership for a registered mutex as well.
             let index = if result.0 >= WAIT_ABANDONED_0.0 && result != WAIT_TIMEOUT {
                 result.0 - WAIT_ABANDONED_0.0

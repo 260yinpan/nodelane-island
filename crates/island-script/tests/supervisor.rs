@@ -1,0 +1,629 @@
+//! Exercise the production coordinator, OS notifications, native loader and outbox.
+#[path = "../src/fs_retry.rs"]
+mod fs_retry;
+#[path = "common/native_fixture.rs"]
+mod native_fixture;
+
+use island_core::{
+    activity::{HostCommand, InterruptionLevel, Presentation, Residency},
+    stage::Input,
+    view::ViewKind,
+};
+use island_script::{PluginEvent, PluginRouter, RuntimePaths, Supervisor};
+use std::{
+    fs, io,
+    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+use windows::Win32::{
+    Foundation::{HANDLE, WAIT_OBJECT_0},
+    Storage::FileSystem::FILE_SHARE_READ,
+    System::{
+        Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode},
+        Threading::WaitForSingleObject,
+    },
+};
+
+// The exception filter is process-wide. Each crash case below runs in a fresh process.
+static SESSION: Mutex<()> = Mutex::new(());
+const SECOND: Duration = Duration::from_secs(1);
+
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        loop {
+            let dir = std::env::temp_dir().join(format!(
+                "Island supervisor {}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&dir) {
+                Ok(()) => return Self(dir),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+                Err(e) => panic!("creating fixture: {e}"),
+            }
+        }
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        fs_retry::transient(|| fs::remove_dir_all(&self.0)).unwrap();
+    }
+}
+
+fn entry(id: &str, body: &str) -> String {
+    format!(
+        "--[[\n==IslandPlugin==\n@id {id}\n@name {id}\n@version 1\n@api 1\n==/IslandPlugin==\n]]\n{body}"
+    )
+}
+
+fn write_entry(dir: &Path, filename: &str, id: &str, body: &str) {
+    let path = dir.join(filename);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, entry(id, body)).unwrap();
+}
+
+struct Runtime {
+    host: Option<Supervisor>,
+    routes: PluginRouter,
+    rx: mpsc::Receiver<Input>,
+}
+
+impl Runtime {
+    fn open(root: &Path) -> Self {
+        let routes = PluginRouter::default();
+        let paths = RuntimePaths {
+            config_dir: root.join("config"),
+            lib_dir: root.join("lib"),
+            state_dir: root.join("state"),
+            shadow_root: root.join("shadow"),
+        };
+        let (tx, rx) = mpsc::channel();
+        // SAFETY: Only the controlled scripts and workspace DLLs in this temporary directory
+        // can run. All deliberate faults execute in disposable child processes.
+        let host = unsafe { Supervisor::start(paths, routes.clone(), move |i| tx.send(i).is_ok()) }
+            .unwrap();
+        Self {
+            host: Some(host),
+            routes,
+            rx,
+        }
+    }
+
+    fn until(&self, predicate: impl Fn(&Input) -> bool) -> Vec<Input> {
+        let end = Instant::now() + Duration::from_secs(6);
+        let mut seen = Vec::new();
+        loop {
+            let input = self
+                .rx
+                .recv_timeout(end.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|e| panic!("waiting for Stage input: {e}; received {seen:?}"));
+            let done = predicate(&input);
+            seen.push(input);
+            if done {
+                return seen;
+            }
+        }
+    }
+
+    fn post(&self, id: &str, event: &str) {
+        assert!(self.routes.send(
+            id,
+            PluginEvent::Custom {
+                name: event.into(),
+                payload: None
+            }
+        ));
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        self.host.take().unwrap().shutdown().unwrap();
+    }
+}
+
+fn upsert(i: &Input, plugin: &str, priority: u8) -> bool {
+    matches!(i, Input::Command(HostCommand::Upsert(a)) if a.id.plugin.as_ref() == plugin && a.priority == priority)
+}
+
+fn banner(i: &Input, words: &[&str]) -> bool {
+    matches!(i, Input::Command(HostCommand::Alert(a)) if a.id.plugin.as_ref() == "host" && a.channel.as_ref() == "host" &&
+        matches!(a.views.expanded.center.as_ref().map(|v| &v.kind), Some(ViewKind::Text(t)) if words.iter().all(|w| t.content.contains(w))))
+}
+
+fn generation_dirs(root: &Path, id: &str) -> Vec<PathBuf> {
+    fs::read_dir(root.join("shadow").join(id))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_dir())
+        .collect()
+}
+
+#[test]
+fn overwriting_both_dlls_and_lua_replaces_the_activity_within_300_ms() {
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Temp::new();
+    let plugin = root.0.join("config/plugins/native");
+    native_fixture::install(&plugin).unwrap();
+    let body = |priority| {
+        format!(
+            r#"
+        local m = require "island_native_fixture"
+        local ffi = require "ffi"
+        ffi.cdef "unsigned int fixture_next(void);"
+        local lib = ffi.load(island.native("island_native_fixture.dll"))
+        assert(m.next() == 1 and lib.fixture_next() == 2)
+        keep = m.guard(function(n)
+            local f = assert(io.open([==[{}]==], "w")); f:write(tostring(n)); f:close()
+        end)
+        island.activity {{priority={priority}}}
+    "#,
+            root.0.join("finalized").display()
+        )
+    };
+    write_entry(&plugin, "init.lua", "native", &body(41));
+    let rt = Runtime::open(&root.0);
+    rt.until(|i| upsert(i, "native", 41));
+    let old = generation_dirs(&root.0, "native").pop().unwrap();
+    let files = ["island_native_fixture.dll", "island_native_dep.dll"].map(|name| {
+        let path = plugin.join(name);
+        let mut bytes = fs::read(&path).unwrap();
+        assert_eq!(fs::read(old.join(name)).unwrap(), bytes);
+        // A PE overlay changes the linked file while preserving its exports.
+        bytes.extend_from_slice(b"Island fixture build 2");
+        (name, bytes)
+    });
+    let script = entry("native", &body(42));
+    let start = Instant::now();
+    for (name, bytes) in &files {
+        fs::write(plugin.join(name), bytes).expect("original DLL must be writable");
+    }
+    fs::write(plugin.join("init.lua"), script).unwrap();
+    let seen = rt.until(|i| upsert(i, "native", 42));
+    let elapsed = start.elapsed();
+    println!("DLL + Lua save to Upsert: {elapsed:?}");
+    assert!(elapsed <= Duration::from_millis(300), "{elapsed:?}");
+    let configure = seen
+        .iter()
+        .position(|i| matches!(i, Input::Configure(id, _) if &**id == "native"))
+        .unwrap();
+    let reload = seen
+        .iter()
+        .position(|i| matches!(i, Input::Reload(id) if &**id == "native"))
+        .unwrap();
+    assert!(configure < reload && reload < seen.len() - 1);
+    assert!(
+        !seen
+            .iter()
+            .any(|i| matches!(i, Input::Unload(_) | Input::Command(HostCommand::End(_))))
+    );
+    assert!(!old.exists());
+    let [current]: [PathBuf; 1] = generation_dirs(&root.0, "native").try_into().unwrap();
+    for (name, bytes) in &files {
+        assert_eq!(&fs::read(current.join(name)).unwrap(), bytes);
+    }
+    assert_eq!(fs::read_to_string(root.0.join("finalized")).unwrap(), "3");
+    let grace = Instant::now() + SECOND;
+    while let Ok(input) = rt
+        .rx
+        .recv_timeout(grace.saturating_duration_since(Instant::now()))
+    {
+        assert!(
+            !matches!(
+                input,
+                Input::Unload(_) | Input::Command(HostCommand::End(_))
+            ),
+            "the successor lost its Activity during the reload grace period: {input:?}"
+        );
+    }
+
+    // A rebuild of just the imported sibling must also restart this directory plugin.
+    let [_, (name, mut dependency)] = files;
+    dependency.extend_from_slice(b"Island fixture build 3");
+    let start = Instant::now();
+    fs::write(plugin.join(name), &dependency).unwrap();
+    let seen = rt.until(|i| upsert(i, "native", 42));
+    let elapsed = start.elapsed();
+    println!("dependency DLL save to Upsert: {elapsed:?}");
+    assert!(elapsed <= Duration::from_millis(300), "{elapsed:?}");
+    assert!(
+        seen.iter()
+            .any(|i| matches!(i, Input::Reload(id) if &**id == "native"))
+    );
+    assert!(!current.exists());
+    let [successor]: [PathBuf; 1] = generation_dirs(&root.0, "native").try_into().unwrap();
+    assert_eq!(fs::read(successor.join(name)).unwrap(), dependency);
+}
+
+#[test]
+fn retirement_retries_a_temporarily_open_file_without_another_save() {
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Temp::new();
+    let plugins = root.0.join("config/plugins");
+    write_entry(
+        &plugins,
+        "test.lua",
+        "test",
+        "island.activity {priority=41}",
+    );
+    let rt = Runtime::open(&root.0);
+    rt.until(|i| upsert(i, "test", 41));
+    let old = generation_dirs(&root.0, "test").pop().unwrap();
+    let path = old.join("open-file");
+    fs::write(&path, []).unwrap();
+    let reader = fs::File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .open(&path)
+        .unwrap();
+    write_entry(
+        &plugins,
+        "test.lua",
+        "test",
+        "island.activity {priority=42}",
+    );
+    rt.until(|i| matches!(i, Input::Reload(id) if &**id == "test"));
+    std::thread::sleep(Duration::from_millis(60));
+    drop(reader);
+    rt.until(|i| upsert(i, "test", 42));
+    assert!(!old.exists());
+}
+
+#[test]
+fn startup_reports_an_unusable_state_directory_to_its_caller() {
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Temp::new();
+    let state_dir = root.0.join("state");
+    fs::write(&state_dir, []).unwrap();
+    let paths = RuntimePaths {
+        state_dir,
+        config_dir: root.0.join("config"),
+        shadow_root: root.0.join("shadow"),
+        lib_dir: root.0.join("lib"),
+    };
+    // SAFETY: All paths belong to this empty fixture. Only initialization is exercised.
+    assert!(unsafe { Supervisor::start(paths, PluginRouter::default(), |_| true) }.is_err());
+}
+
+#[test]
+fn settings_policies_and_extra_directories_follow_configuration_events() {
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Temp::new();
+    let config = root.0.join("config");
+    let plugins = config.join("plugins");
+    write_entry(
+        &plugins,
+        "sample.lua",
+        "sample",
+        r#"
+        local s
+        s = island.on("settings", function(t)
+            assert(t == island.settings)
+            s:cancel()
+            island.activity {priority=t.n}
+        end)
+        island.activity {priority=island.settings.n or 12}
+    "#,
+    );
+    let rt = Runtime::open(&root.0);
+    rt.until(|i| upsert(i, "sample", 12));
+    let old = rt.routes.generation("sample").unwrap().handle;
+    let file = config.join("config.toml");
+    let update = r#"
+        idle_visible = false
+        plugin_dirs = ["dev"]
+        [plugins.sample]
+        priority = 89
+        [plugins.sample.channels.default]
+        resident = "on_demand"
+        [plugins.sample.channels.alert]
+        level = "prominent"
+        enabled = true
+        break_fullscreen = true
+        [plugins.sample.settings]
+        n = 22
+    "#;
+    fs::write(&file, update).unwrap();
+    let seen = rt.until(|i| upsert(i, "sample", 22));
+    assert!(seen.iter().any(|i| matches!(i, Input::IdleVisible(false))));
+    assert!(seen.iter().any(|i| matches!(i, Input::Configure(id,p) if id.as_ref()=="sample" &&
+        p.priority==Some(89) && p.overrides["default"].resident==Some(Residency::OnDemand) &&
+        p.overrides["alert"].level==Some(InterruptionLevel::Prominent) &&
+        p.overrides["alert"].enabled==Some(true) && p.overrides["alert"].break_fullscreen==Some(true))));
+    assert!(!seen.iter().any(|i| matches!(i, Input::Reload(_))));
+    assert_eq!(rt.routes.generation("sample").unwrap().handle, old);
+
+    // The missing configured directory is later created below its watched ancestor.
+    let dev = config.join("dev");
+    write_entry(
+        &dev,
+        "nested/init.lua",
+        "extra",
+        "island.activity {priority=15}",
+    );
+    rt.until(|i| upsert(i, "extra", 15));
+    fs::write(&file, update.replace("n = 22", "n = 23")).unwrap();
+    let seen = rt.until(|i| upsert(i, "sample", 23));
+    assert!(
+        seen.iter()
+            .any(|i| matches!(i, Input::Reload(id) if &**id=="sample"))
+    );
+    assert_ne!(rt.routes.generation("sample").unwrap().handle, old);
+    fs::write(&file, format!("{update}\n[plugins.extra]\nenabled=false\n")).unwrap();
+    rt.until(|i| matches!(i, Input::Unload(id) if &**id=="extra"));
+    fs::remove_file(plugins.join("sample.lua")).unwrap();
+    rt.until(|i| matches!(i, Input::Unload(id) if &**id=="sample"));
+}
+
+fn run_child(root: &Path, case: &str) -> i32 {
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "child_entry", "--nocapture"])
+        .env("ISLAND_SUPERVISOR_CASE", case)
+        .env("ISLAND_SUPERVISOR_ROOT", root)
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    // SAFETY: Child retains this process handle until wait/kill completes.
+    if unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), 20_000) } != WAIT_OBJECT_0 {
+        child.kill().unwrap();
+        child.wait().unwrap();
+        panic!("child case {case} timed out");
+    }
+    child.wait().unwrap().code().unwrap()
+}
+
+#[test]
+fn child_entry() {
+    let Ok(case) = std::env::var("ISLAND_SUPERVISOR_CASE") else {
+        return;
+    };
+    let root = PathBuf::from(std::env::var_os("ISLAND_SUPERVISOR_ROOT").unwrap());
+    // SAFETY: This disposable child owns its process-wide Windows error-dialog policy.
+    unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
+    let rt = Runtime::open(&root);
+    rt.until(|i| upsert(i, "healthy", 31));
+    match case.as_str() {
+        "healthy" => {
+            assert_eq!(
+                fs::read(root.join("state/initializing.plugin")).unwrap(),
+                b"healthy\n"
+            );
+            std::thread::sleep(Duration::from_millis(5350));
+            assert!(
+                fs::read(root.join("state/initializing.plugin"))
+                    .unwrap()
+                    .is_empty()
+            );
+            std::process::exit(37); // Skip Drop so only the one-shot healthy deadline can clear it.
+        }
+        "unattributed" => {
+            assert!(rt.routes.send(
+                "healthy",
+                PluginEvent::Presentation("main".into(), Some(Presentation::Expanded))
+            ));
+            rt.until(|i| upsert(i, "healthy", 32));
+            rt.post("fault", "halt");
+            std::thread::sleep(2 * SECOND);
+            panic!("expected fixture process exit");
+        }
+        "hang" => {
+            let old = rt.routes.generation("fault").unwrap();
+            let old_dir = generation_dirs(&root, "fault").pop().unwrap();
+            rt.post("fault", "trigger");
+            rt.until(|i| banner(i, &["fault"]));
+            let start = Instant::now();
+            write_entry(
+                &root.join("config/plugins"),
+                "fault.lua",
+                "fault",
+                "island.activity {priority=47}",
+            );
+            rt.until(|i| matches!(i, Input::Reload(id) if &**id=="fault"));
+            assert!(rt.routes.send(
+                "healthy",
+                PluginEvent::Presentation("main".into(), Some(Presentation::Expanded))
+            ));
+            rt.until(|i| upsert(i, "healthy", 32));
+            assert!(
+                start.elapsed() < SECOND,
+                "healthy output stalled during the old generation's join"
+            );
+            rt.until(|i| upsert(i, "fault", 47));
+            let elapsed = start.elapsed();
+            println!("abandoned generation to successor (including debounce): {elapsed:?}");
+            assert!((SECOND..3 * SECOND).contains(&elapsed));
+            assert!(old.abandoned.load(Ordering::Acquire));
+            assert!(old_dir.is_dir());
+            fs::write(old_dir.join("abandoned"), []).unwrap();
+            assert_eq!(generation_dirs(&root, "fault").len(), 2);
+        }
+        "dll" | "native-thread" | "ffi" => {
+            rt.post("fault", "trigger");
+            std::thread::sleep(3 * SECOND);
+            panic!("expected an unhandled access violation");
+        }
+        "slow-init" => {
+            std::thread::sleep(4 * SECOND);
+            panic!("the delayed plugin initializer did not terminate its child");
+        }
+        _ => panic!("unexpectedly survived startup in {case}"),
+    }
+}
+
+fn healthy(root: &Path) {
+    write_entry(
+        &root.join("config/plugins"),
+        "healthy.lua",
+        "healthy",
+        r#"
+        island.on("presentation", function(_, p) if p == "expanded" then island.activity {priority=32} end end)
+        island.activity {priority=31}
+    "#,
+    );
+}
+
+#[test]
+fn a_hung_generation_is_abandoned_and_next_process_sweeps_its_shadow() {
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Temp::new();
+    healthy(&root.0);
+    write_entry(
+        &root.0.join("config/plugins"),
+        "fault.lua",
+        "fault",
+        "island.on('trigger',function() while true do end end)",
+    );
+    assert_eq!(run_child(&root.0, "hang"), 0);
+    let old = generation_dirs(&root.0, "fault");
+    assert!(old.iter().any(|p| p.join("abandoned").exists()));
+    let rt = Runtime::open(&root.0);
+    rt.until(|i| upsert(i, "healthy", 31));
+    assert!(old.iter().all(|p| !p.join("abandoned").exists()));
+}
+
+#[test]
+fn safe_mode_attributes_a_faulting_native_background_thread_by_module() {
+    check_recovery("dll");
+}
+
+#[test]
+fn safe_mode_attributes_the_native_fixture_on_the_plugin_thread() {
+    check_recovery("native-thread");
+}
+
+#[test]
+fn safe_mode_attributes_a_luajit_ffi_access_violation_by_plugin_thread() {
+    check_recovery("ffi");
+}
+
+#[test]
+fn safe_mode_identifies_an_interrupted_top_level_initialization() {
+    check_recovery("init");
+}
+
+#[test]
+fn a_slow_initializer_does_not_leave_a_healthy_siblings_marker() {
+    check_recovery("slow-init");
+}
+
+fn check_recovery(case: &str) {
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = Temp::new();
+    // Crash attribution must still find the actual shadow root through native loading.
+    let root = fixture.0.join("插件 %TEMP%");
+    healthy(&root);
+    let plugin = root.join("config/plugins/fault");
+    let body = match case {
+        "dll" => {
+            native_fixture::install(&plugin).unwrap();
+            r#"local ffi = require "ffi"
+                ffi.cdef "void fixture_av_background_thread(void);"
+                local lib = ffi.load(island.native("island_native_fixture.dll"))
+                island.on("trigger", function() lib.fixture_av_background_thread() end)"#
+        }
+        "native-thread" => {
+            native_fixture::install(&plugin).unwrap();
+            r#"local ffi = require "ffi"
+                ffi.cdef "void fixture_av_current_thread(void);"
+                local lib = ffi.load(island.native("island_native_fixture.dll"))
+                island.on("trigger", function() lib.fixture_av_current_thread() end)"#
+        }
+        "ffi" => {
+            r#"local ffi = require "ffi"
+                island.on("trigger", function() ffi.cast("int*", 0)[0] = 1 end)"#
+        }
+        "slow-init" => {
+            r#"local ffi = require "ffi"
+                ffi.cdef "void Sleep(unsigned long); void ExitProcess(unsigned int);"
+                ffi.C.Sleep(1700)
+                ffi.C.ExitProcess(36)"#
+        }
+        _ => {
+            r#"local ffi = require "ffi"
+                ffi.cdef "void ExitProcess(unsigned int);"
+                ffi.C.ExitProcess(36)"#
+        }
+    };
+    write_entry(&plugin, "init.lua", "fault", body);
+    let code = run_child(&root, case) as u32;
+    println!("{case}: child exit 0x{code:08X}");
+    assert_eq!(
+        code,
+        if case.ends_with("init") {
+            36
+        } else {
+            0xc0000005
+        }
+    );
+    let rt = Runtime::open(&root);
+    let seen = rt.until(|i| upsert(i, "healthy", 31));
+    assert!(
+        seen.iter().any(|i| banner(i, &["Safe Mode", "fault"])),
+        "{case}: {seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|i| matches!(i, Input::Configure(id,p) if &**id=="fault" && !p.enabled))
+    );
+    assert!(rt.routes.generation("fault").is_none());
+    assert!(rt.routes.generation("healthy").is_some());
+    write_entry(
+        &plugin,
+        "init.lua",
+        "fault",
+        "island.activity {priority=49}",
+    );
+    fs::write(root.join("config/config.toml"), "idle_visible=false").unwrap();
+    rt.until(|i| matches!(i, Input::IdleVisible(false)));
+    assert!(
+        rt.routes.generation("fault").is_none(),
+        "Safe Mode lasts for this session"
+    );
+    drop(rt);
+    let recovered = Runtime::open(&root);
+    recovered.until(|i| upsert(i, "fault", 49));
+}
+
+#[test]
+fn five_healthy_seconds_clear_the_marker_even_without_orderly_shutdown() {
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Temp::new();
+    healthy(&root.0);
+    assert_eq!(run_child(&root.0, "healthy"), 37);
+    let rt = Runtime::open(&root.0);
+    let seen = rt.until(|i| upsert(i, "healthy", 31));
+    assert!(!seen.iter().any(|i| banner(i, &["Safe Mode"])));
+}
+
+#[test]
+fn non_exception_exit_after_startup_does_not_quarantine_the_last_healthy_sibling() {
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Temp::new();
+    healthy(&root.0);
+    write_entry(
+        &root.0.join("config/plugins"),
+        "fault.lua",
+        "fault",
+        r#"local ffi = require "ffi"
+           ffi.cdef "void ExitProcess(unsigned int);"
+           island.on("halt", function() ffi.C.ExitProcess(38) end)"#,
+    );
+    assert_eq!(run_child(&root.0, "unattributed"), 38);
+    assert_eq!(
+        fs::read(root.0.join("state/initializing.plugin")).unwrap(),
+        b"\n"
+    );
+    let rt = Runtime::open(&root.0);
+    let seen = rt.until(|i| upsert(i, "healthy", 31));
+    assert!(seen.iter().all(|i| !banner(i, &["Safe Mode"])));
+}

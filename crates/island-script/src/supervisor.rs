@@ -1,0 +1,498 @@
+//! Production lifecycle. File I/O and timed joins run on the coordinator. A
+//! separate outbox consumer continues forwarding healthy snapshots during a join.
+use crate::{
+    HostError, PluginEvent, PluginHost, PluginRouter, PluginSpec,
+    crash::CrashState,
+    discovery::discover_watching,
+    mailbox::Retirement,
+    shadow,
+    watch::{Changes, Notifications, Wake, WatchSet},
+};
+use island_core::stage::Input;
+use std::{
+    fs::{self, File},
+    io,
+    os::windows::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, Weak, atomic::Ordering, mpsc},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+pub struct RuntimePaths {
+    pub config_dir: PathBuf,
+    pub lib_dir: PathBuf,
+    pub state_dir: PathBuf,
+    /// A dedicated directory containing only Island's plugin generations.
+    pub shadow_root: PathBuf,
+}
+
+#[derive(Default)]
+struct Initializers {
+    pending: Vec<Arc<str>>,
+    started: usize,
+}
+
+pub(crate) struct Session {
+    pub crash: CrashState,
+    // Ordered by entry into top-level code. None closes the one-shot health window.
+    initializing: Mutex<Option<Initializers>>,
+    // An abandoned thread retains this lease. Even a second supervisor in the
+    // same process must not sweep its generation while it might still be in Lua.
+    pub shadow_lease: Arc<File>,
+}
+
+impl Session {
+    fn open(paths: &RuntimePaths) -> Result<Self, HostError> {
+        fs::create_dir_all(&paths.shadow_root)?;
+        fs::create_dir_all(&paths.state_dir)?;
+        let lease = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(paths.shadow_root.join(".session"))?;
+        let crash = CrashState::open(&paths.state_dir, &paths.shadow_root)?;
+        for entry in fs::read_dir(&paths.shadow_root)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                remove_shadow(&entry.path());
+            }
+        }
+        Ok(Self {
+            crash,
+            initializing: Mutex::new(Some(Initializers::default())),
+            shadow_lease: Arc::new(lease),
+        })
+    }
+
+    fn begin(self: &Arc<Self>, id: &str, ready: mpsc::Sender<()>) -> io::Result<Initialization> {
+        let mut initializing = self.initializing.lock().expect("startup markers");
+        self.crash.mark_initializing(id)?;
+        let batch = initializing.as_mut().expect("during startup");
+        let id: Arc<str> = id.into();
+        batch.pending.push(id.clone());
+        batch.started += 1;
+        Ok(Initialization {
+            session: Arc::downgrade(self),
+            id,
+            ready,
+        })
+    }
+
+    fn finished(&self, id: &str) -> io::Result<()> {
+        let mut initializing = self.initializing.lock().expect("startup markers");
+        if let Some(batch) = &mut *initializing {
+            let current = batch.pending.last().is_some_and(|last| &**last == id);
+            batch.pending.retain(|pending| &**pending != id);
+            if current {
+                return match batch.pending.last() {
+                    Some(other) => self.crash.mark_initializing(other),
+                    // Preserve the sole startup candidate through the five-second window.
+                    None if batch.started == 1 => Ok(()),
+                    None => self.crash.awaiting_health(),
+                };
+            }
+        }
+        Ok(())
+    }
+
+    fn healthy(&self) -> io::Result<()> {
+        let mut initializing = self.initializing.lock().expect("startup markers");
+        *initializing = None;
+        self.crash.clear_initializing()
+    }
+}
+
+/// Dropped on return from top-level Lua, including errors and failed starts.
+pub(crate) struct Initialization {
+    session: Weak<Session>,
+    id: Arc<str>,
+    ready: mpsc::Sender<()>,
+}
+
+impl Drop for Initialization {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.upgrade()
+            && let Err(error) = session.finished(&self.id)
+        {
+            tracing::error!(plugin = %self.id, %error, "recording completed plugin initialization");
+        }
+        let _ = self.ready.send(());
+    }
+}
+
+pub(crate) fn remove_shadow(dir: &Path) {
+    if let Err(error) = crate::fs_retry::transient(|| fs::remove_dir_all(dir))
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        tracing::warn!(path = %dir.display(), %error, "removing retired shadow directory");
+    }
+}
+
+pub struct Supervisor {
+    notifications: Arc<Notifications>,
+    worker: Option<JoinHandle<Result<(), HostError>>>,
+}
+
+impl Supervisor {
+    /// Launch the trusted per-user installation described by the Island plugin contract.
+    pub fn installed(
+        router: PluginRouter,
+        send: impl FnMut(Input) -> bool + Send + 'static,
+    ) -> io::Result<Self> {
+        let app_dir = |var| {
+            std::env::var_os(var)
+                .map(|v| PathBuf::from(v).join("Island"))
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{var} missing")))
+        };
+        let local = app_dir("LOCALAPPDATA")?;
+        let paths = RuntimePaths {
+            config_dir: app_dir("APPDATA")?,
+            lib_dir: std::env::current_exe()?.with_file_name("lib"),
+            state_dir: local.join("state"),
+            shadow_root: local.join("shadow"),
+        };
+        Self::spawn(paths, router, send)
+    }
+
+    /// Start a headless supervisor with the same lifecycle as the desktop installation.
+    /// Return false from the sink when the Stage disconnects.
+    ///
+    /// # Safety
+    /// All scripts and modules in the configured paths, including future edits, must
+    /// be trusted. The supervisor owns and cleans every generation under shadow_root.
+    pub unsafe fn start(
+        paths: RuntimePaths,
+        router: PluginRouter,
+        send: impl FnMut(Input) -> bool + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::spawn(paths, router, send)
+    }
+
+    fn spawn(
+        paths: RuntimePaths,
+        router: PluginRouter,
+        send: impl FnMut(Input) -> bool + Send + 'static,
+    ) -> io::Result<Self> {
+        let notifications = Arc::new(Notifications::default());
+        let changes = notifications.clone();
+        let (armed, started) = mpsc::channel();
+        let worker = thread::Builder::new()
+            .name("Island plugin lifecycle".into())
+            .spawn(move || {
+                supervise(paths, router, send, changes, armed).inspect_err(|error| {
+                    tracing::error!(%error, "plugin supervisor stopped");
+                })
+            })?;
+        // Desktop startup calls from its bootstrap thread. Only the initial OS
+        // handles and directory watches must be ready before returning success.
+        if started.recv().is_err() {
+            return Err(match worker.join() {
+                Ok(Err(error)) => io::Error::other(error),
+                _ => io::Error::other("plugin supervisor stopped during startup"),
+            });
+        }
+        Ok(Self {
+            notifications,
+            worker: Some(worker),
+        })
+    }
+
+    /// Call after disconnecting the UI receiver, so a producer waiting for space can exit.
+    pub fn shutdown(mut self) -> Result<(), HostError> {
+        self.notifications.stop();
+        self.worker
+            .take()
+            .expect("supervisor owns its worker")
+            .join()
+            .map_err(|_| io::Error::other("plugin supervisor panicked"))?
+    }
+}
+
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        self.notifications.stop();
+    }
+}
+
+fn supervise(
+    paths: RuntimePaths,
+    router: PluginRouter,
+    send: impl FnMut(Input) -> bool + Send + 'static,
+    changes: Arc<Notifications>,
+    armed: mpsc::Sender<()>,
+) -> Result<(), HostError> {
+    let session = Arc::new(Session::open(&paths)?);
+    let mut host = PluginHost::new(&paths.lib_dir)?;
+    host.session = Some(session.clone());
+    host.router = router;
+    let out = host.out.clone();
+    let disconnected = changes.clone();
+    let forward = thread::Builder::new()
+        .name("Island plugin output".into())
+        .spawn(move || {
+            out.forward(send);
+            disconnected.stop();
+        })?;
+    let mut coordinator = Coordinator {
+        host,
+        paths,
+        session,
+        changes,
+        watches: WatchSet::default(),
+        generation: 0,
+        idle_visible: None,
+    };
+    let result = coordinator.run(armed);
+    coordinator.stop();
+    drop(coordinator);
+    forward
+        .join()
+        .map_err(|_| io::Error::other("plugin output panicked"))?;
+    result
+}
+
+struct Coordinator {
+    host: PluginHost,
+    session: Arc<Session>,
+    paths: RuntimePaths,
+    watches: WatchSet,
+    changes: Arc<Notifications>,
+    generation: u64,
+    idle_visible: Option<bool>,
+}
+
+impl Coordinator {
+    fn run(&mut self, armed: mpsc::Sender<()>) -> Result<(), HostError> {
+        let config = std::path::absolute(&self.paths.config_dir)?;
+        self.paths.config_dir = config.clone();
+        fs::create_dir_all(config.join("plugins"))?;
+        self.watches.update(
+            &config,
+            &[config.join("plugins")],
+            &Changes::default(),
+            &self.changes,
+        )?;
+        let _ = armed.send(());
+        if let Some(id) = self.session.crash.suspect() {
+            tracing::warn!(plugin = id, "Safe Mode disabled plugin for this session");
+            self.host
+                .out
+                .control(Input::Command(crate::mailbox::host_banner(
+                    &format!("safe-mode/{id}"),
+                    &format!("Safe Mode 已停用插件 {id}"),
+                )));
+        }
+        self.rescan(&Changes::default(), true);
+        let mut healthy = self
+            .session
+            .initializing
+            .lock()
+            .expect("startup markers")
+            .as_ref()
+            .filter(|batch| batch.started > 0)
+            .map(|_| Instant::now() + Duration::from_secs(5));
+        loop {
+            match self.changes.wait(healthy) {
+                Wake::Stop => return Ok(()),
+                Wake::Healthy => {
+                    self.session.healthy()?;
+                    healthy = None;
+                }
+                Wake::Saved(changes) => self.rescan(&changes, false),
+            }
+        }
+    }
+
+    fn rescan(&mut self, edits: &Changes, startup: bool) {
+        let config = &self.paths.config_dir;
+        let result = discover_watching(config, |dirs| {
+            self.watches.update(config, dirs, edits, &self.changes)
+        });
+        let found = match result {
+            Ok(found) => found,
+            Err(error) => {
+                tracing::warn!(%error, "keeping last plugin configuration");
+                return;
+            }
+        };
+        let idle = found.idle_visible.unwrap_or(true);
+        if self.idle_visible != Some(idle) {
+            self.host.out.control(Input::IdleVisible(idle));
+            self.idle_visible = Some(idle);
+        }
+        let config_changed = startup
+            || edits.overflow
+            || edits.paths.iter().any(|p| {
+                p.parent() == Some(config)
+                    && p.file_name()
+                        .is_some_and(|n| n.eq_ignore_ascii_case("config.toml"))
+            });
+        let removed: Vec<_> = self
+            .host
+            .plugins()
+            .iter()
+            .filter(|p| {
+                !found.plugins.iter().any(|new| new.id == p.id)
+                    && !found.rejected.iter().any(|path| p.source.starts_with(path))
+            })
+            .map(|p| p.id.clone())
+            .collect();
+        for id in removed {
+            self.unload(&id);
+            self.host.forget(&id);
+        }
+        for mut spec in found.plugins {
+            if self.changes.stopped() {
+                break;
+            }
+            if self.session.crash.suspect() == Some(&spec.id) {
+                spec.policy.enabled = false;
+            }
+            let id = spec.id.clone();
+            if let Err(error) = self.apply(spec, edits, config_changed, startup) {
+                tracing::warn!(plugin = %id, %error, "updating plugin generation");
+            }
+        }
+    }
+
+    fn apply(
+        &mut self,
+        spec: PluginSpec,
+        edits: &Changes,
+        config_changed: bool,
+        startup: bool,
+    ) -> Result<(), HostError> {
+        let old = self.host.plugins().iter().find(|p| p.id == spec.id);
+        let running = self.host.generation(&spec.id);
+        if !spec.policy.enabled {
+            let publish_policy = config_changed || old.is_none();
+            if running.is_some() {
+                self.unload(&spec.id);
+            }
+            if publish_policy {
+                self.host.out.control(policy(&spec));
+            }
+            self.host.remember(spec);
+            return Ok(());
+        }
+        let source_changed = old.is_none_or(|p| p.source != spec.source || p.script != spec.script)
+            || touched(&spec, edits);
+        let settings_changed = old.is_some_and(|p| p.settings != spec.settings);
+        let listener = running
+            .as_ref()
+            .is_some_and(|g| g.is_active() && g.settings_listeners.load(Ordering::Acquire) > 0);
+        if running.is_some() && !source_changed && (!settings_changed || listener) {
+            if config_changed {
+                self.host.out.control(policy(&spec));
+            }
+            if settings_changed {
+                self.host
+                    .send(&spec.id, PluginEvent::Settings(spec.settings.clone()));
+            }
+            self.host.remember(spec);
+            return Ok(());
+        }
+
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .ok_or(HostError::HandlesExhausted)?;
+        let dir = shadow::prepare(
+            &self.paths.shadow_root,
+            &spec,
+            self.generation,
+            spec.directory_plugin,
+        )
+        .inspect_err(|error| {
+            if error.kind() == io::ErrorKind::InvalidData
+                && fs::read_to_string(&spec.source).is_ok_and(|s| s != spec.script.as_ref())
+            {
+                // A second save raced discovery. Reparse its Header before touching
+                // the old generation; a permanently invalid image never schedules a retry.
+                self.changes.changed_path(spec.source.clone());
+            }
+        })?;
+        let (ready, initialized) = mpsc::channel();
+        let id = spec.id.clone();
+        let result = (|| {
+            let init = if startup {
+                Some(self.session.begin(&spec.id, ready)?)
+            } else {
+                None
+            };
+            if running.is_some() {
+                self.host.transition(
+                    &spec.id,
+                    Retirement::Reload,
+                    [policy(&spec), Input::Reload(spec.id.as_str().into())],
+                );
+                self.host
+                    .stop(&spec.id, Duration::from_secs(1), Retirement::Reload);
+            } else {
+                self.host.out.control(policy(&spec));
+            }
+            // SAFETY: The installed or explicitly trusted runtime paths supply this
+            // generation's source, modules and subsequent edits. Lua stays on its thread.
+            unsafe { self.host.start_generation(spec, Some(&dir), init) }
+        })();
+        if result.is_err() {
+            remove_shadow(&dir);
+        } else {
+            tracing::info!(plugin = %id, generation = self.generation, "plugin generation started");
+            if startup {
+                // Mark plugins in execution order. A stuck top-level chunk must not keep
+                // healthy siblings from starting; the wait has one deadline and no polling.
+                let _ = initialized.recv_timeout(Duration::from_secs(1));
+            }
+        }
+        result
+    }
+
+    fn unload(&mut self, id: &str) {
+        self.host
+            .transition(id, Retirement::Unload, [Input::Unload(id.into())]);
+        self.host.unload(id);
+    }
+
+    fn stop(&mut self) {
+        let ids: Vec<_> = self.host.plugins().iter().map(|p| p.id.clone()).collect();
+        for id in &ids {
+            self.host.retire(id, Retirement::Unload);
+        }
+        for id in ids {
+            self.host.unload(&id);
+        }
+        if let Err(error) = self.session.healthy() {
+            tracing::error!(%error, "clearing plugin initialization on orderly shutdown");
+        }
+    }
+}
+
+fn policy(spec: &PluginSpec) -> Input {
+    Input::Configure(spec.id.as_str().into(), spec.policy.clone())
+}
+
+fn touched(spec: &PluginSpec, edits: &Changes) -> bool {
+    let dir = spec
+        .source
+        .parent()
+        .expect("discovered entry has a directory");
+    edits.overflow
+        || edits.paths.iter().any(|path| {
+            spec.source.starts_with(path)
+                || if spec.directory_plugin {
+                    path.starts_with(dir)
+                        && (path.extension().is_none()
+                            || path.extension().is_some_and(|e| {
+                                e.eq_ignore_ascii_case("lua") || e.eq_ignore_ascii_case("dll")
+                            }))
+                } else {
+                    path.parent() == Some(dir)
+                        && path
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+                }
+        })
+}
