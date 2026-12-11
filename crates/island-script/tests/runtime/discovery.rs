@@ -187,6 +187,7 @@ island.activity { id = "original" }
         f.dir.join("config.toml"),
         r#"
 idle_visible = false
+reduced_motion = "system"
 [plugins.p--2]
 enabled = true
 priority = 80
@@ -206,6 +207,10 @@ extra = true
 
     let mut found = discover(&f.dir).unwrap();
     assert_eq!(found.idle_visible, Some(false));
+    assert_eq!(
+        found.reduced_motion,
+        island_core::ReducedMotionPolicy::System
+    );
     assert_eq!(found.plugins.len(), 1);
     let plugin = found.plugins.pop().unwrap();
     assert_eq!(plugin.id, "p--2");
@@ -398,7 +403,13 @@ fn clamps_priority_across_the_toml_integer_range() {
 fn malformed_global_configuration_reports_its_path() {
     let f = Fixture::new();
     let path = f.dir.join("config.toml");
-    fs::write(&path, "plugin_dirs = [").unwrap();
-    let error = discover(&f.dir).unwrap_err();
-    assert!(error.to_string().contains("config.toml"), "{error}");
+    for invalid in [
+        "plugin_dirs = [",
+        "reduced_motion = 'auto'",
+        "fullscreen_hide = 'false'",
+    ] {
+        fs::write(&path, invalid).unwrap();
+        let error = discover(&f.dir).unwrap_err();
+        assert!(error.to_string().contains("config.toml"), "{error}");
+    }
 }

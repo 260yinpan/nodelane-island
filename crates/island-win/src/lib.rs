@@ -1,5 +1,6 @@
 mod app;
 mod cluster_spike;
+mod fullscreen;
 mod hook;
 mod mailbox;
 pub mod named_objects;

@@ -417,9 +417,7 @@ impl Renderer {
                     if result.is_ok()
                         && c.blobs().iter().enumerate().any(|(slot, &j)| {
                             let id = &stage.frame().blobs[j].id;
-                            constants.blobs[slot].group as usize == group
-                                && (id == cmd.blob
-                                    || cmd.migrating && id.anchor() == cmd.blob.anchor())
+                            constants.blobs[slot].group as usize == group && id == cmd.blob
                         })
                     {
                         result = self.painter.command(cmd, origin, layers, group);

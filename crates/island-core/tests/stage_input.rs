@@ -14,6 +14,8 @@ use island_core::{
 };
 use std::time::{Duration, Instant};
 
+#[path = "stage_input/reduced_motion.rs"]
+mod reduced_motion;
 #[path = "stage_input/regressions.rs"]
 mod regressions;
 
@@ -263,7 +265,7 @@ fn saved_placement_restores_after_end_fullscreen_and_work_area_change() {
     assert!(h.stage.frame().blobs.is_empty());
     assert!(h.stage.frame().hit(viewport().restore(saved)).is_none());
     assert!(h.stage.next_deadline().is_none());
-    h.input(Input::Hidden(false));
+    h.input(Input::Fullscreen(false));
     h.ticks(180);
     let next = Viewport {
         monitor: Rect::new(120., 0., 900., 570.),
@@ -395,7 +397,7 @@ fn fullscreen_exception_only_reveals_the_permitted_prominent_and_its_anchor() {
         },
     );
     h.input(Input::Configure("test".into(), p));
-    h.input(Input::Hidden(true));
+    h.input(Input::Fullscreen(true));
     h.ticks(180);
     h.input(alert("suppressed", "alert"));
     h.input(alert("permitted", "prominent"));

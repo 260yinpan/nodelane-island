@@ -65,13 +65,15 @@ impl<M: TextMeasurer> Stage<M> {
             pressed.and_then(button),
             self.reduced,
         );
+        let anchor_click = self.arbiter.allows_anchor_click();
         for b in self
             .bodies
             .iter_mut()
             .filter(|b| b.presence != Presence::Retiring)
         {
-            let hover = hovered.is_some_and(|h| h.blob == b.id);
-            let down = pressed.is_some_and(|h| h.blob == b.id && h.button.is_none());
+            let hover = anchor_click && hovered.is_some_and(|h| h.blob == b.id);
+            let down =
+                anchor_click && pressed.is_some_and(|h| h.blob == b.id && h.button.is_none());
             let dragging = self
                 .drag
                 .as_ref()
@@ -91,13 +93,22 @@ impl<M: TextMeasurer> Stage<M> {
             } else {
                 1.
             };
-            b.outline.target = if !multi && !b.in_expansion && (hover || down && self.reduced) {
-                1.
+            let capsule =
+                !multi && matches!(b.id, BlobId::Anchor(_)) && (!b.in_expansion || self.reduced);
+            b.outline.target = f32::from(capsule && (hover || down && self.reduced));
+            if self.reduced {
+                b.surface_alpha.target = match (capsule && down, capsule && hover) {
+                    (true, _) => f32::from(Color::SURFACE_PRESSED.a) / 255.,
+                    (_, true) => f32::from(Color::SURFACE_HOVER.a) / 255.,
+                    _ => 0.,
+                };
             } else {
-                0.
-            };
+                b.surface_alpha.snap(0.);
+            }
             for segment in &mut b.segments {
-                let hit = |h: &Hit| h.blob == b.id && h.owner.as_ref() == Some(&segment.owner);
+                let hit = |h: &Hit| {
+                    anchor_click && h.blob == b.id && h.owner.as_ref() == Some(&segment.owner)
+                };
                 let down = multi && pressed.is_some_and(hit);
                 segment.feedback.target = if down {
                     2.
@@ -107,14 +118,6 @@ impl<M: TextMeasurer> Stage<M> {
                     0.
                 };
                 segment.scale.target = if down && !self.reduced { 0.96 } else { 1. };
-                if self.reduced {
-                    segment.scale.snap(1.);
-                }
-            }
-            if self.reduced {
-                b.scale.snap(1.);
-                b.scale_x.snap(1.);
-                b.nudge.snap(0.);
             }
         }
     }
@@ -484,19 +487,25 @@ impl<M: TextMeasurer> Stage<M> {
                     Some(Owner::Alert(id)) => {
                         self.arbiter.finish(&id, AlertEndReason::User, self.now)
                     }
+                    None if hit.blob.dock()
+                        && matches!(self.arbiter.decision().expanded, Some(Owner::Alert(_)))
+                        && self.arbiter.allows_anchor_click() =>
+                    {
+                        // A blank anchor dismisses a banner. A prominent Alert
+                        // waits for its own button, an outside click or its deadline.
+                        self.close();
+                    }
                     None if hit.blob.dock() && self.arbiter.decision().dock.is_empty() => {
+                        let idle =
+                            self.arbiter.decision().expanded.is_none() && !self.arbiter.hidden();
                         self.arbiter.click_idle(self.now);
-                        if self.arbiter.decision().dock.is_empty()
+                        if idle
+                            && self.arbiter.decision().dock.is_empty()
                             && !self.reduced
                             && let Some(b) = self.body_mut(&hit.blob)
                         {
                             b.scale_x.target = 1.05;
                         }
-                    }
-                    None if hit.blob.dock()
-                        && matches!(self.arbiter.decision().expanded, Some(Owner::Alert(_))) =>
-                    {
-                        self.close()
                     }
                     _ => {}
                 }

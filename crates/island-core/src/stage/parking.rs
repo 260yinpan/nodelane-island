@@ -211,7 +211,7 @@ impl<M: TextMeasurer> Stage<M> {
             }
         }
         if self.start_restores() || changed || handoff {
-            self.sync_content(None, handoff);
+            self.sync_content(None, handoff.then_some(self.now));
         }
     }
 }

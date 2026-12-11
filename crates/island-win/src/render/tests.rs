@@ -142,10 +142,10 @@ fn directwrite_numeric_cells_match_the_cached_shaped_run_and_baseline() -> Resul
     for style in [TextStyle::Caption, TextStyle::Metric, TextStyle::Kpi] {
         let run = "08:19";
         let metrics = style.metrics();
-        let (layout, measured) = layouts.layout(run, text::Face::Text(style), f32::MAX, 1)?;
+        let (layout, measured) = layouts.layout(run, text::Face::text(style), f32::MAX, 1)?;
         assert_eq!(layouts.measure(run, style, f32::MAX, 1), measured);
         assert_eq!(
-            layouts.layout(run, text::Face::Text(style), f32::MAX, 1)?.0,
+            layouts.layout(run, text::Face::text(style), f32::MAX, 1)?.0,
             layout
         );
         let cells = layouts.measure_cells(run, style, f32::MAX).unwrap();
@@ -386,7 +386,7 @@ fn attached_expansion_couples_its_anchor_and_reduced_motion_paints_in_z_order() 
         }],
     );
     for reduced in [false, true] {
-        let mut d = Desktop::new(1., reduced)?;
+        let mut d = Desktop::new(1., false)?;
         d.activity(
             "first",
             1,
@@ -408,6 +408,7 @@ fn attached_expansion_couples_its_anchor_and_reduced_motion_paints_in_z_order() 
         d.open();
         d.advance(Duration::from_millis(1));
         if reduced {
+            d.input(Input::ReducedMotion(true));
             let upper = d.blob(BlobId::Expanded(Anchor::Dock)).contour;
             assert!(upper.sdf(ink) < -2.);
             let image = d.capture(None)?;

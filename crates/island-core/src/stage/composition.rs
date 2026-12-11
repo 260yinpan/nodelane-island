@@ -1,5 +1,15 @@
 use super::*;
 
+// Preserve the attachment's near edge while growing or shrinking its silhouette.
+fn at_attachment_edge(mut slot: Rect, expansion: Rect, anchor: Point) -> Rect {
+    slot.y = if expansion.midpoint().y < anchor.y {
+        expansion.bottom() - slot.height
+    } else {
+        expansion.y
+    };
+    slot
+}
+
 impl<M: TextMeasurer> Stage<M> {
     pub(super) fn layout(&mut self, owner: &Owner, form: Form, peer: LayoutPeer) -> Arc<Layout> {
         let key = LayoutKey {
@@ -123,10 +133,12 @@ impl<M: TextMeasurer> Stage<M> {
             );
             let rect = Rect::around(center, size);
             let absorbed = attachment.is_some()
-                && (segments.is_empty()
-                    || migration.is_some()
-                        && segments.len() == 1
-                        && !segments[0].layout.has_elements());
+                && !self.arbiter.hidden()
+                && match segments.as_slice() {
+                    [] => !self.reduced || !self.idle_visible,
+                    [only] => !self.reduced && migration.is_some() && !only.layout.has_elements(),
+                    _ => false,
+                };
             let rank = if attachment.is_some() {
                 3
             } else {
@@ -187,7 +199,7 @@ impl<M: TextMeasurer> Stage<M> {
             BlobId::Expanded(a) => self.body(&BlobId::Anchor(a)),
             _ => self.body(&BlobId::Anchor(Anchor::Dock)),
         };
-        let rect = match target.id {
+        let mut rect = match target.id {
             BlobId::Expanded(_) => source
                 .and_then(|b| {
                     let owner = &target.segments.first()?.owner;
@@ -209,6 +221,11 @@ impl<M: TextMeasurer> Stage<M> {
             ),
             _ => target.rect,
         };
+        if self.reduced && matches!(target.id, BlobId::Expanded(_)) {
+            // Grow on the expansion side of the gap; keep the source ink on
+            // its own silhouette throughout the fade out.
+            rect = at_attachment_edge(rect, target.rect, rect.midpoint());
+        }
         let mut body = Body::new(
             target.id,
             BoxMotion::new(rect, rect.height.min(rect.width) * 0.5),
@@ -235,7 +252,10 @@ impl<M: TextMeasurer> Stage<M> {
         let hidden = self.arbiter.hidden();
         let shown = (!hidden
             || self.arbiter.decision().expanded.is_some() && target.id.fullscreen_visible())
-            && (!target.id.dock() || !target.segments.is_empty() || self.idle_visible);
+            && (!target.id.dock()
+                || hidden && target.anchor
+                || !target.segments.is_empty()
+                || self.idle_visible);
         let flight = match target.id {
             BlobId::Anchor(Anchor::Detached(id)) => self.parks.get(&id).map(|p| p.flight),
             _ => None,
@@ -250,6 +270,7 @@ impl<M: TextMeasurer> Stage<M> {
             self.create_body(target);
         }
         let now = self.now;
+        let reduced = self.reduced;
         let b = self.body_mut(&target.id).expect("target has a Body");
         let expanded = matches!(target.id, BlobId::Expanded(_));
         let count = target.segments.len();
@@ -283,7 +304,9 @@ impl<M: TextMeasurer> Stage<M> {
             Some(Flight::Release) => Preset::MORPH_RETARGET,
             _ => b.shape,
         };
-        if target.id.dock() && old_count > 0 && count == 0 && !target.anchor {
+        if reduced {
+            b.wait_shape = None;
+        } else if target.id.dock() && old_count > 0 && count == 0 && !target.anchor {
             b.wait_shape = Some(now.saturating_add(Duration::from_millis(20)));
         } else if count > 0 || target.anchor {
             b.wait_shape = None;
@@ -353,12 +376,14 @@ impl<M: TextMeasurer> Stage<M> {
             b.in_expansion = false;
             b.dirty |= new_exit;
             if new_exit {
+                b.surface_alpha.target = 0.;
                 for s in &mut b.segments {
                     s.feedback.target = 0.;
                     s.scale.target = 1.;
                 }
             }
-            b.z.0 = 0;
+            // During collapse the Expanded Blob still paints above its resting anchor.
+            b.z.0 = u8::from(matches!(b.id, BlobId::Expanded(_)));
             b.opacity.target = 0.;
             b.bridge_motion = BridgeMotion::Resting;
             match b.id {
@@ -376,9 +401,14 @@ impl<M: TextMeasurer> Stage<M> {
                                     anchor.rect.midpoint().y,
                                 )
                             });
+                        let origin = if self.reduced {
+                            at_attachment_edge(origin, b.geom.rect(), anchor.rect.midpoint())
+                        } else {
+                            origin
+                        };
                         b.geom.target(origin, origin.height * 0.5);
+                        b.exponent.target = 2.;
                     }
-                    b.exponent.target = 2.;
                     b.shape = Preset::MORPH_COLLAPSE;
                 }
                 BlobId::Anchor(Anchor::Detached(_)) => {
@@ -412,8 +442,8 @@ impl<M: TextMeasurer> Stage<M> {
                         b.z.0 = 1;
                         b.opacity.target = 1.;
                         b.scale.target = 1.;
-                    } else if new_exit {
-                        b.scale.target = 0.60;
+                    } else {
+                        b.scale.target = if self.reduced { 1. } else { 0.60 };
                         b.shape = Preset::CONTENT;
                     }
                 }
@@ -429,10 +459,14 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn sync(&mut self, wheel: Option<Anchor>) {
-        self.sync_content(wheel, false);
+        self.sync_content(wheel, None);
     }
 
-    pub(super) fn sync_content(&mut self, wheel: Option<Anchor>, handoff: bool) {
+    pub(super) fn sync_content(&mut self, wheel: Option<Anchor>, handoff_at: Option<Duration>) {
+        if !self.arbiter.allows_anchor_click() {
+            self.density_hover = None;
+            self.peek_origin = None;
+        }
         self.cache.retain(|k, _| match &k.owner {
             Owner::Overflow(_) => false,
             Owner::Activity(id) => self.arbiter.activity(id).is_some(),
@@ -452,6 +486,10 @@ impl<M: TextMeasurer> Stage<M> {
                     b.presence = Presence::Retiring;
                 }
             }
+            // A reveal cancelled at dt = 0 has no remaining tick to retire its Expanded.
+            if self.bodies.iter().all(|b| b.hidden.is_settled()) {
+                self.discard_expansion();
+            }
             self.rebuild_frame();
             self.collect_notices();
             return;
@@ -470,7 +508,7 @@ impl<M: TextMeasurer> Stage<M> {
             self.content.fullscreen_alert(self.arbiter.decision());
         }
         let targets = self.targets();
-        if targets == self.last_targets && wheel.is_none() && !handoff {
+        if targets == self.last_targets && wheel.is_none() && handoff_at.is_none() {
             self.feedback();
             self.collect_notices();
             return;
@@ -496,9 +534,9 @@ impl<M: TextMeasurer> Stage<M> {
             self.departing = next_expansion.and_then(|(id, owner)| {
                 let anchor = *id.anchor();
                 (matches!(owner, Owner::Activity(_))
-                    && targets
-                        .iter()
-                        .any(|t| t.id == BlobId::Anchor(anchor) && t.segments.len() > 1))
+                    && targets.iter().any(|t| {
+                        t.id == BlobId::Anchor(anchor) && (self.reduced || t.segments.len() > 1)
+                    }))
                 .then_some(anchor)
             });
             self.collapse_at = None;
@@ -557,9 +595,8 @@ impl<M: TextMeasurer> Stage<M> {
         self.content.sync(
             &plans,
             &self.bodies,
-            self.now,
+            handoff_at.unwrap_or(self.now),
             self.reduced,
-            self.departing,
             wheel.or(peek.then_some(Anchor::Dock)).map(BlobId::Anchor),
         );
         self.last_targets = targets;
@@ -569,5 +606,34 @@ impl<M: TextMeasurer> Stage<M> {
         self.track_pointer();
         self.feedback();
         self.collect_notices();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concealing_a_zero_delta_reveal_discards_the_expanded_body_before_idle() {
+        let bounds = Rect::new(0., 0., 1920., 1080.);
+        let viewport = Viewport {
+            monitor: bounds,
+            work: bounds,
+        };
+        let mut stage = Stage::new(viewport, false, layout::Monospace);
+        let now = Duration::ZERO;
+        stage.handle(Input::Hidden(true), now);
+        stage.settle_occluded_hidden();
+        stage.handle(Input::Hidden(false), now);
+        let alert = AlertSnapshot::new(ActivityId::new("test", "banner"), ActivityViews::default());
+        stage.handle(Input::Command(HostCommand::Alert(Box::new(alert))), now);
+        stage.advance(0., now);
+        let id = BlobId::Expanded(Anchor::Dock);
+        assert!(stage.body(&id).is_some() && stage.frame().blobs.is_empty());
+
+        stage.handle(Input::Hidden(true), now);
+        assert!(stage.is_settled() && stage.next_deadline().is_none());
+        assert!(stage.body(&id).is_none());
+        assert!(!stage.advance(0., now));
     }
 }

@@ -72,6 +72,235 @@ fn enable_prominent(h: &mut Host) {
 }
 
 #[test]
+fn manual_pause_suppresses_even_an_active_and_queued_fullscreen_exception() {
+    let mut h = Host::new(false);
+    enable_prominent(&mut h);
+    h.input(Input::IdleVisible(false));
+    h.input(Input::Fullscreen(true));
+    h.ticks(180);
+    h.input(alert("active", "urgent"));
+    h.input(alert("queued", "urgent"));
+    h.ticks(180);
+    let anchor = h.blob(&BlobId::Anchor(Anchor::Dock));
+    assert_eq!(
+        anchor.opacity, 1.,
+        "the fullscreen Alert needs its Dock anchor"
+    );
+    assert_eq!(
+        h.stage.arbiter().decision().expanded,
+        Some(Owner::Alert(id("active")))
+    );
+
+    h.input(Input::Hidden(true));
+    h.input(alert("paused", "urgent"));
+    h.input(Input::Fullscreen(false));
+    h.ticks(180);
+    h.input(alert("after-exit", "urgent"));
+    assert!(h.stage.arbiter().hidden());
+    assert!(h.stage.frame().blobs.is_empty());
+    assert_eq!(h.stage.next_deadline(), None);
+    assert_eq!(
+        h.stage.drain_events().collect::<Vec<_>>(),
+        ["active", "queued", "paused", "after-exit"].map(|name| StageEvent::AlertEnded(
+            id(name),
+            0,
+            AlertEndReason::Suppressed
+        ))
+    );
+    h.input(Input::Hidden(false));
+    assert!(!h.stage.arbiter().hidden());
+    assert!(h.stage.arbiter().decision().expanded.is_none());
+}
+
+#[test]
+fn a_prominent_alerts_inactive_anchor_has_no_press_feedback() {
+    for reduced in [false, true] {
+        for (fullscreen, residents) in [(false, 1), (false, 2), (true, 0), (true, 2)] {
+            let mut h = Host::new(reduced);
+            enable_prominent(&mut h);
+            for (name, priority) in [("first", 2), ("second", 1)].into_iter().take(residents) {
+                h.upsert(snapshot(name, priority));
+            }
+            h.input(Input::Fullscreen(fullscreen));
+            h.ticks(180);
+            h.input(alert("active", "urgent"));
+            h.ticks(180);
+            let dock = BlobId::Anchor(Anchor::Dock);
+            let rest = h.blob(&dock).contour;
+            let mut points = vec![rest.center];
+            if residents == 2 {
+                let left = h.segment("first").rect;
+                let right = h.segment("second").rect;
+                points = vec![
+                    left.midpoint(),
+                    Point::new((left.right() + right.x) * 0.5, rest.center.y),
+                ];
+            }
+            for point in points {
+                h.input(left_down(point));
+                h.ticks(30);
+                h.stage
+                    .segment_surfaces(&dock, |_, _| panic!("inactive Dock lit up"));
+                assert_eq!(h.blob(&dock).stroke_alpha, (0.18, 0.08));
+                h.input(Input::Up(point));
+                h.tick();
+                assert_eq!(h.blob(&dock).contour, rest, "inactive Dock pulsed");
+                assert_eq!(
+                    h.stage.arbiter().decision().expanded,
+                    Some(Owner::Alert(id("active")))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn fullscreen_and_prominent_clear_the_hover_expansion_of_a_minimal_segment() {
+    let mut h = Host::new(true);
+    let work = Rect::new(0., 0., 380., 700.);
+    h.input(Input::Viewport(Viewport {
+        monitor: work,
+        work,
+    }));
+    for (name, priority) in [("first", 3), ("second", 2), ("third", 1)] {
+        let mut item = snapshot(name, priority);
+        item.views.compact_leading = Some(View::progress(0.5, None));
+        h.upsert(item);
+    }
+    h.ticks(180);
+    assert_eq!(h.segment("third").kind, SegmentKind::Minimal);
+    h.input(Input::Move(h.segment_center("third")));
+    advance_by(&mut h, Duration::from_millis(80));
+    assert_eq!(h.segment("third").kind, SegmentKind::Compact);
+    h.input(Input::Fullscreen(true));
+    advance_by(&mut h, Duration::from_millis(150));
+    h.input(Input::FullscreenHide(false));
+    assert_eq!(h.segment("third").kind, SegmentKind::Minimal);
+    enable_prominent(&mut h);
+    h.input(Input::Leave);
+    h.ticks(180);
+    h.input(Input::Move(h.segment_center("third")));
+    advance_by(&mut h, Duration::from_millis(80));
+    assert_eq!(h.segment("third").kind, SegmentKind::Compact);
+    h.input(alert("active", "urgent"));
+    for hide in [false, true] {
+        h.input(Input::FullscreenHide(hide));
+        h.input(Input::Leave);
+        h.ticks(180);
+        assert_eq!(h.segment("third").kind, SegmentKind::Minimal);
+        h.input(Input::Move(h.segment_center("third")));
+        advance_by(&mut h, Duration::from_millis(80));
+        assert_eq!(h.segment("third").kind, SegmentKind::Minimal);
+    }
+}
+
+#[test]
+fn pause_and_resume_preserve_a_pending_fullscreen_edge() {
+    let mut h = Host::new(true);
+    h.input(Input::Fullscreen(true));
+    let deadline = h.stage.next_deadline();
+    h.input(Input::Hidden(true));
+    advance_by(&mut h, Duration::from_millis(100));
+    h.input(Input::Fullscreen(true));
+    assert_eq!(h.stage.next_deadline(), deadline);
+    advance_by(&mut h, Duration::from_millis(50));
+    h.input(Input::Hidden(false));
+    assert!(h.stage.arbiter().hidden());
+    assert_eq!(h.stage.next_deadline(), None);
+    h.input(Input::Hidden(true));
+    h.input(Input::FullscreenHide(false));
+    assert!(h.stage.arbiter().hidden());
+    h.input(Input::Hidden(false));
+    assert!(!h.stage.arbiter().hidden());
+}
+
+#[test]
+fn an_occluded_hide_sleeps_and_reveals_the_exception_from_zero_opacity() {
+    let mut h = Host::new(false);
+    enable_prominent(&mut h);
+    h.upsert(snapshot("main", 1));
+    h.ticks(180);
+    h.input(Input::Fullscreen(true));
+    advance_by(&mut h, Duration::from_millis(150));
+    assert!(!h.stage.is_settled());
+    h.stage.settle_occluded_hidden();
+    assert!(h.stage.frame().blobs.is_empty());
+    assert!(h.stage.is_settled());
+    assert_eq!(h.ticks(4), 0);
+    assert_eq!(h.stage.next_deadline(), None);
+
+    h.input(alert("urgent", "urgent"));
+    assert!(h.stage.frame().blobs.is_empty());
+    h.tick();
+    let partial = h.blob(&BlobId::Anchor(Anchor::Dock)).opacity;
+    assert!(partial > 0. && partial < 1.);
+    h.stage.settle_occluded_hidden();
+    assert_eq!(h.blob(&BlobId::Anchor(Anchor::Dock)).opacity, partial);
+}
+
+#[test]
+fn disabling_fullscreen_hide_cancels_edges_and_reenabling_uses_the_latest_observation() {
+    let confirm = Duration::from_millis(150);
+    let mut h = Host::new(false);
+    h.input(Input::Fullscreen(true));
+    advance_by(&mut h, Duration::from_millis(149));
+    h.input(Input::FullscreenHide(false));
+    assert_eq!(h.stage.next_deadline(), None);
+    advance_by(&mut h, confirm);
+    assert!(!h.stage.arbiter().hidden());
+    h.input(Input::Fullscreen(false));
+    h.input(Input::Fullscreen(true));
+    assert_eq!(h.stage.next_deadline(), None);
+
+    h.input(Input::FullscreenHide(true));
+    assert!(h.stage.arbiter().hidden());
+    assert_eq!(h.stage.next_deadline(), None);
+    h.input(Input::Fullscreen(false));
+    h.input(Input::FullscreenHide(false));
+    assert!(!h.stage.arbiter().hidden());
+    assert_eq!(h.stage.next_deadline(), None);
+    advance_by(&mut h, confirm);
+    h.input(Input::FullscreenHide(true));
+    assert!(!h.stage.arbiter().hidden());
+    assert_eq!(h.stage.next_deadline(), None);
+
+    h.input(Input::FullscreenHide(false));
+    h.input(Input::Fullscreen(true));
+    let deadline = h.now + confirm;
+    advance_by(&mut h, Duration::from_millis(100));
+    h.input(Input::FullscreenHide(true));
+    assert!(!h.stage.arbiter().hidden());
+    assert_eq!(h.stage.next_deadline(), Some(deadline));
+    h.input(Input::Fullscreen(false));
+    assert_eq!(h.stage.next_deadline(), None);
+}
+
+#[test]
+fn motion_overrides_take_effect_on_screen_and_remember_the_system_setting() {
+    use island_core::stage::ReducedMotionPolicy::{Full, Reduced, System};
+    let mut h = Host::new(false);
+    h.upsert(snapshot("main", 1));
+    h.ticks(180);
+    let resting = dock_rect(&h);
+    h.input(Input::Move(resting.midpoint()));
+    for (input, scale) in [
+        (Input::ReducedMotion(false), 1.025),
+        (Input::ReducedMotionPolicy(Reduced), 1.),
+        (Input::ReducedMotion(true), 1.),
+        (Input::ReducedMotionPolicy(Full), 1.025),
+        (Input::ReducedMotion(false), 1.025),
+        (Input::ReducedMotion(true), 1.025),
+        (Input::ReducedMotionPolicy(System), 1.),
+        (Input::ReducedMotion(false), 1.025),
+    ] {
+        h.input(input);
+        h.ticks(180);
+        near(dock_rect(&h).width, resting.width * scale);
+        assert_eq!(h.ticks(2), 0);
+    }
+}
+
+#[test]
 fn compact_waits_twenty_ms_for_idle_and_a_new_activity_cancels_that_shrink() {
     let mut h = Host::new(false);
     h.upsert(snapshot("first", 1));
@@ -340,10 +569,11 @@ fn hidden_prominents_expose_only_the_current_content_even_across_an_interrupted_
         if let Some(anchor) = originally_open {
             h.click(h.segment_center(anchor));
             h.ticks(180);
-            h.input(Input::Hidden(true));
+            h.input(Input::Fullscreen(true));
+            advance_by(&mut h, Duration::from_millis(150));
             h.tick();
         } else {
-            h.input(Input::Hidden(true));
+            h.input(Input::Fullscreen(true));
             h.ticks(180);
         }
         h.input(alert("first", "urgent"));
@@ -399,7 +629,7 @@ fn updating_a_hidden_detached_blob_during_a_settled_prominent_preserves_its_dead
         let original_width = h.blob(&detached).contour.blob.width;
         assert_eq!(original, viewport().restore(placement));
 
-        h.input(Input::Hidden(true));
+        h.input(Input::Fullscreen(true));
         h.ticks(180);
         let active = id("prominent");
         let deadline = Some(h.now + Duration::from_secs(30));
@@ -423,7 +653,7 @@ fn updating_a_hidden_detached_blob_during_a_settled_prominent_preserves_its_dead
         assert_eq!(h.stage.next_deadline(), deadline);
         assert_eq!(h.stage.arbiter().next_deadline(), deadline);
 
-        h.input(Input::Hidden(false));
+        h.input(Input::Fullscreen(false));
         h.ticks(240);
         assert_eq!(h.blob(&detached).contour.center, original);
         assert!(h.blob(&detached).contour.blob.width > original_width);
@@ -465,9 +695,9 @@ fn wheel(h: &mut Host) {
 
 #[test]
 fn on_demand_remains_expanded_while_pointer_is_in_expanded_with_or_without_an_absorbed_anchor() {
-    for absorbed in [false, true] {
-        let mut h = Host::new(true);
-        let mut a = if absorbed {
+    for (reduced, all_ink_migrates) in [(false, false), (false, true), (true, true)] {
+        let mut h = Host::new(reduced);
+        let mut a = if all_ink_migrates {
             keyed_snapshot("manual", 1)
         } else {
             snapshot("manual", 1)
@@ -485,7 +715,7 @@ fn on_demand_remains_expanded_while_pointer_is_in_expanded_with_or_without_an_ab
                 .blobs
                 .iter()
                 .all(|b| b.id != BlobId::Anchor(Anchor::Dock)),
-            absorbed
+            all_ink_migrates && !reduced
         );
         let center = h.blob(&BlobId::Expanded(Anchor::Dock)).contour.center;
         h.input(Input::Move(center));

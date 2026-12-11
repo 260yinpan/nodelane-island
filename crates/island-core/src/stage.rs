@@ -11,7 +11,7 @@ use presentations::Presentations;
 use crate::{
     COLLAPSE_DELAY, HOVER_DELAY, LEAVE_MARGIN, SpringPreset as Preset,
     activity::*,
-    arbiter::{Arbiter, Notice, Owner, PluginPolicy, WheelSeat},
+    arbiter::{Arbiter, Notice, Owner, PluginPolicy, Visibility, WheelSeat},
     content::{Content, ContentPlan, DrawCommand},
     geometry::{Point, Viewport, contour_gap},
     layout::{self, CompactKind, Layout, NodeId, Paint, TextMeasurer, ViewPath},
@@ -36,6 +36,24 @@ pub enum Gesture {
     Right,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReducedMotionPolicy {
+    #[default]
+    System,
+    Reduced,
+    Full,
+}
+
+impl ReducedMotionPolicy {
+    fn effective(self, system_reduced: bool) -> bool {
+        match self {
+            Self::System => system_reduced,
+            Self::Reduced => true,
+            Self::Full => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Input {
     Command(HostCommand),
@@ -45,11 +63,14 @@ pub enum Input {
     /// A previously persisted Placement, including before the first Upsert.
     Restore(DetachedGroup),
     Viewport(Viewport),
+    /// The current Windows animation setting, retained under either override.
     ReducedMotion(bool),
-    /// Confirmed Hidden context (also suitable for manual hiding).
+    ReducedMotionPolicy(ReducedMotionPolicy),
+    /// Manual pause, independent of the desktop fullscreen context.
     Hidden(bool),
     /// Unconfirmed fullscreen edge. Opposite edges inside 150 ms cancel.
     Fullscreen(bool),
+    FullscreenHide(bool),
     IdleVisible(bool),
     Move(Point),
     /// The pointer left the input window (WM_MOUSELEAVE).
@@ -175,6 +196,8 @@ pub struct Stage<M> {
     measurer: M,
     viewport: Viewport,
     arbiter: Arbiter,
+    motion_policy: ReducedMotionPolicy,
+    system_reduced: bool,
     reduced: bool,
     idle_visible: bool,
     cache: HashMap<LayoutKey, Arc<Layout>>,
@@ -193,7 +216,12 @@ pub struct Stage<M> {
     pressed: Option<Press>,
     drag: Option<Drag>,
     collapse_at: Option<Duration>,
-    fullscreen_at: Option<(Duration, bool)>,
+    manual_hidden: bool,
+    fullscreen_hide_enabled: bool,
+    fullscreen_hidden: bool,
+    /// Opposite desktop edge and its confirmation time. While disabled it is
+    /// remembered for re-enabling the policy, without scheduling a wake.
+    fullscreen_edge: Option<(bool, Duration)>,
     wheel_delta: i64,
     dirty: bool,
     last_targets: Vec<Target>,
@@ -212,6 +240,8 @@ impl<M: TextMeasurer> Stage<M> {
             measurer,
             viewport,
             arbiter: Arbiter::default(),
+            motion_policy: ReducedMotionPolicy::System,
+            system_reduced: reduced_motion,
             reduced: reduced_motion,
             idle_visible: true,
             cache: HashMap::new(),
@@ -230,7 +260,10 @@ impl<M: TextMeasurer> Stage<M> {
             pressed: None,
             drag: None,
             collapse_at: None,
-            fullscreen_at: None,
+            manual_hidden: false,
+            fullscreen_hide_enabled: true,
+            fullscreen_hidden: false,
+            fullscreen_edge: None,
             wheel_delta: 0,
             dirty: true,
             last_targets: Vec::new(),
@@ -357,24 +390,29 @@ impl<M: TextMeasurer> Stage<M> {
                 self.sync(None);
             }
             Input::ReducedMotion(reduced) => {
-                if self.reduced != reduced {
-                    self.reduced = reduced;
-                    self.last_targets.clear();
-                    self.content.reduce(reduced, &self.bodies, self.departing);
-                    self.sync(None);
-                }
+                self.system_reduced = reduced;
+                self.set_reduced_motion(self.motion_policy.effective(reduced), now);
+            }
+            Input::ReducedMotionPolicy(policy) => {
+                self.motion_policy = policy;
+                self.set_reduced_motion(policy.effective(self.system_reduced), now);
             }
             Input::Hidden(hidden) => {
-                self.fullscreen_at = None;
-                self.hide(hidden);
+                self.manual_hidden = hidden;
+                self.update_visibility();
             }
             Input::Fullscreen(full) => {
-                if full == self.arbiter.hidden() {
-                    self.fullscreen_at = None;
-                } else if self.fullscreen_at.is_none_or(|(_, h)| h != full) {
-                    self.fullscreen_at =
-                        Some((now.saturating_add(Duration::from_millis(150)), full));
+                if full == self.fullscreen_hidden {
+                    self.fullscreen_edge = None;
+                } else {
+                    self.fullscreen_edge.get_or_insert_with(|| {
+                        (full, now.saturating_add(Duration::from_millis(150)))
+                    });
                 }
+            }
+            Input::FullscreenHide(enabled) => {
+                self.fullscreen_hide_enabled = enabled;
+                self.update_visibility();
             }
             Input::IdleVisible(visible) => {
                 if self.idle_visible != visible {
@@ -438,11 +476,37 @@ impl<M: TextMeasurer> Stage<M> {
                 Notice::UndeclaredChannel(c) => StageEvent::UndeclaredChannel(c),
             }));
     }
-    fn hide(&mut self, hidden: bool) {
-        if self.arbiter.hidden() != hidden {
-            self.last_targets.clear();
+    fn set_reduced_motion(&mut self, reduced: bool, now: Duration) {
+        if self.reduced == reduced {
+            return;
         }
-        if hidden {
+        // Capture the last drawn migration before removing its parent transforms.
+        self.content.reduce(reduced, &self.bodies);
+        self.reduced = reduced;
+        for body in &mut self.bodies {
+            if reduced {
+                body.remove_motion_effects();
+            }
+            body.dirty = true;
+            body.content_revision = body.content_revision.wrapping_add(1);
+        }
+        self.dirty |= !self.frame.blobs.is_empty();
+        self.sync_content(None, Some(now));
+    }
+
+    fn update_visibility(&mut self) {
+        let visibility = if self.manual_hidden {
+            Visibility::Paused
+        } else if self.fullscreen_hide_enabled && self.fullscreen_hidden {
+            Visibility::Fullscreen
+        } else {
+            Visibility::Visible
+        };
+        if visibility == self.arbiter.visibility() {
+            return;
+        }
+        self.last_targets.clear();
+        if visibility != Visibility::Visible {
             self.release(false);
             self.stationary_click = None;
             self.hover = None;
@@ -450,7 +514,7 @@ impl<M: TextMeasurer> Stage<M> {
             self.collapse_at = None;
             self.pressed = None;
         }
-        self.arbiter.set_hidden(hidden, self.now);
+        self.arbiter.set_visibility(visibility, self.now);
         self.sync(None);
     }
     fn close(&mut self) {
@@ -488,7 +552,9 @@ impl<M: TextMeasurer> Stage<M> {
                     .is_some_and(|h| h.button.is_some() || !matches!(h.blob, BlobId::Expanded(_)))
             }),
             self.collapse_at,
-            self.fullscreen_at.map(|(at, _)| at),
+            self.fullscreen_edge
+                .filter(|_| self.fullscreen_hide_enabled)
+                .map(|(_, at)| at),
         ]
         .into_iter()
         .flatten()
@@ -519,11 +585,12 @@ impl<M: TextMeasurer> Stage<M> {
             self.update_parking();
             self.sync(None);
         }
-        if let Some((at, full)) = self.fullscreen_at
+        if let Some((full, at)) = self.fullscreen_edge
             && at <= now
         {
-            self.fullscreen_at = None;
-            self.hide(full);
+            self.fullscreen_edge = None;
+            self.fullscreen_hidden = full;
+            self.update_visibility();
         }
         if self.collapse_at.is_some_and(|at| at <= now) {
             self.collapse_at = None;
@@ -539,8 +606,22 @@ impl<M: TextMeasurer> Stage<M> {
         }
     }
 
-    fn concealed(&self) -> bool {
+    /// The Island is Hidden with no fullscreen exception to display.
+    pub fn concealed(&self) -> bool {
         self.arbiter.hidden() && self.arbiter.decision().expanded.is_none()
+    }
+
+    /// Finish a Hidden transition when the compositor cannot present its remaining
+    /// frames. The next reveal starts from Hidden, including a permitted Alert.
+    pub fn settle_occluded_hidden(&mut self) {
+        if self.concealed() {
+            for body in &mut self.bodies {
+                body.hidden.snap(0.);
+            }
+            self.discard_expansion();
+            self.rebuild_frame();
+            self.dirty = false;
+        }
     }
 
     fn rebuild_frame(&mut self) {
@@ -632,19 +713,28 @@ impl<M: TextMeasurer> Stage<M> {
                 b.content_revision = b.content_revision.wrapping_add(1);
             }
             b.dirty |= !b.settled() || content_moving;
+            let fading_ink = if self.reduced && content_moving {
+                self.content.fading_ink(b)
+            } else {
+                None
+            };
             let waiting = self.departing.is_some_and(|a| b.id == BlobId::Anchor(a));
             b.geom.hold_horizontal(waiting);
             for slot in &mut b.segments {
                 slot.geom.hold_horizontal(waiting);
             }
-            b.advance(dt, self.reduced, self.now);
+            b.advance(dt, self.reduced, self.now, fading_ink);
         }
         self.content
             .advance(dt, self.now, self.reduced, &self.bodies, departure);
         scene::bridges(&mut self.bodies, self.reduced, dt);
         self.finish_flights();
-        self.bodies
-            .retain(|b| b.presence != Presence::Retiring || !b.settled() || b.opacity.value != 0.);
+        self.bodies.retain(|b| {
+            b.presence != Presence::Retiring
+                || !b.settled()
+                || b.opacity.value != 0.
+                || self.reduced && !self.content.blob_settled(&b.id, self.now)
+        });
         if self.concealed() && self.bodies.iter().all(|b| b.hidden.is_settled()) {
             self.discard_expansion();
         }

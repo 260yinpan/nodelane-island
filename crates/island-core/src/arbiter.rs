@@ -14,6 +14,24 @@ pub(crate) enum WheelSeat {
     Activity(ActivityId),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Visibility {
+    #[default]
+    Visible,
+    Fullscreen,
+    Paused,
+}
+
+impl Visibility {
+    fn allows_alert(self, break_fullscreen: bool) -> bool {
+        match self {
+            Self::Visible => true,
+            Self::Fullscreen => break_fullscreen,
+            Self::Paused => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Decision {
     /// Visible Dock members in horizontal order, before density is applied.
@@ -90,7 +108,7 @@ struct Alert {
     snapshot: Box<AlertSnapshot>,
     channel: Arc<str>,
     level: InterruptionLevel,
-    breaks_hidden: bool,
+    break_fullscreen: bool,
     expires: Duration,
     stay: Stay,
 }
@@ -122,7 +140,7 @@ pub struct Arbiter {
     wheel_at: Option<Duration>,
     dock_order: Vec<ActivityId>,
     user_expanded: Option<ActivityId>,
-    hidden: bool,
+    visibility: Visibility,
     notices: Vec<Notice>,
     decision: Decision,
 }
@@ -137,7 +155,7 @@ struct Resolved<'a> {
     name: &'a str,
     policy: ChannelPolicy,
     unknown: bool,
-    breaks_hidden: bool,
+    break_fullscreen: bool,
 }
 
 fn resolve<'a>(
@@ -203,7 +221,7 @@ fn resolve<'a>(
         name,
         policy: effective,
         unknown,
-        breaks_hidden: settings.break_fullscreen == Some(true)
+        break_fullscreen: settings.break_fullscreen == Some(true)
             && matches!(
                 effective,
                 ChannelPolicy::Alert {
@@ -230,7 +248,10 @@ impl Arbiter {
         &self.decision
     }
     pub fn hidden(&self) -> bool {
-        self.hidden
+        self.visibility != Visibility::Visible
+    }
+    pub(crate) fn visibility(&self) -> Visibility {
+        self.visibility
     }
     pub fn activity(&self, id: &ActivityId) -> Option<&ActivitySnapshot> {
         self.activities.get(id).map(|a| a.snapshot.as_ref())
@@ -364,7 +385,7 @@ impl Arbiter {
             name,
             policy,
             unknown,
-            breaks_hidden,
+            break_fullscreen,
         } = resolve(&self.policies, &snapshot.id, &snapshot.channel, Kind::Alert);
         let channel: Arc<str> = name.into();
         if unknown {
@@ -378,7 +399,7 @@ impl Arbiter {
             .iter()
             .position(|a| a.snapshot.id == snapshot.id);
         if !enabled
-            || (self.hidden && !breaks_hidden)
+            || !self.visibility.allows_alert(break_fullscreen)
             || (level == InterruptionLevel::Peek && self.decision.expanded.is_some())
         {
             if let Some(i) = existing {
@@ -396,7 +417,7 @@ impl Arbiter {
                     a.stay = Stay::Until(now.saturating_add(PEEK_DURATION));
                 }
                 a.snapshot = snapshot;
-                a.breaks_hidden = breaks_hidden;
+                a.break_fullscreen = break_fullscreen;
                 return;
             }
             self.alerts.remove(i).expires
@@ -407,7 +428,7 @@ impl Arbiter {
             snapshot,
             channel,
             level,
-            breaks_hidden,
+            break_fullscreen,
             expires,
             stay,
         });
@@ -470,7 +491,7 @@ impl Arbiter {
             let Resolved {
                 name,
                 policy,
-                breaks_hidden,
+                break_fullscreen,
                 ..
             } = resolve(
                 &self.policies,
@@ -481,8 +502,8 @@ impl Arbiter {
             let ChannelPolicy::Alert { level, enabled } = policy else {
                 unreachable!()
             };
-            a.breaks_hidden = breaks_hidden;
-            if !enabled || self.hidden && !a.breaks_hidden {
+            a.break_fullscreen = break_fullscreen;
+            if !enabled || !self.visibility.allows_alert(a.break_fullscreen) {
                 self.notices
                     .push(Notice::ended(&a.snapshot, AlertEndReason::Suppressed));
                 continue;
@@ -524,19 +545,30 @@ impl Arbiter {
         self.reconcile(now);
     }
 
+    /// Apply a confirmed fullscreen context when driving the Arbiter directly.
     pub fn set_hidden(&mut self, hidden: bool, now: Duration) {
+        let visibility = if hidden {
+            Visibility::Fullscreen
+        } else {
+            Visibility::Visible
+        };
+        self.set_visibility(visibility, now);
+    }
+
+    pub(crate) fn set_visibility(&mut self, visibility: Visibility, now: Duration) {
         self.expire(now);
-        self.hidden = hidden;
-        if hidden {
+        self.visibility = visibility;
+        if self.hidden() {
             self.user_expanded = None;
             self.on_demand.clear();
             self.return_at = None;
             self.alerts.retain(|a| {
-                if !a.breaks_hidden {
+                let allowed = visibility.allows_alert(a.break_fullscreen);
+                if !allowed {
                     self.notices
                         .push(Notice::ended(&a.snapshot, AlertEndReason::Suppressed));
                 }
-                a.breaks_hidden
+                allowed
             });
         }
         self.reconcile(now);
@@ -567,7 +599,7 @@ impl Arbiter {
         now: Duration,
     ) -> Option<WheelSeat> {
         self.expire(now);
-        if self.hidden
+        if self.hidden()
             || self.decision.expanded.is_some()
             || self.wheel_at.is_some_and(|at| now < at)
         {
@@ -665,7 +697,7 @@ impl Arbiter {
 
     pub fn click_idle(&mut self, now: Duration) {
         self.expire(now);
-        if !self.hidden && self.decision.dock.is_empty() {
+        if self.allows_anchor_click() && self.decision.dock.is_empty() {
             if self.decision.expanded.is_some() {
                 self.close(now);
             } else {
@@ -674,14 +706,17 @@ impl Arbiter {
         }
     }
 
-    pub fn click_activity(&mut self, id: &ActivityId, now: Duration) {
-        self.expire(now);
-        if self.hidden
-            || self
+    pub(crate) fn allows_anchor_click(&self) -> bool {
+        !self.hidden()
+            && !self
                 .alerts
                 .iter()
                 .any(|a| a.level == InterruptionLevel::Prominent && a.active())
-        {
+    }
+
+    pub fn click_activity(&mut self, id: &ActivityId, now: Duration) {
+        self.expire(now);
+        if !self.allows_anchor_click() {
             return;
         }
         if self.user_expanded.as_ref() == Some(id) {
@@ -845,7 +880,7 @@ impl Arbiter {
         } else {
             self.activate_first(InterruptionLevel::Peek, now)
         };
-        let dock = if self.hidden && expanded.is_none() {
+        let dock = if self.hidden() && expanded.is_none() {
             Vec::new()
         } else {
             peek.into_iter()

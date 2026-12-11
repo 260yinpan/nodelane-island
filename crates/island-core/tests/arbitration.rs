@@ -344,7 +344,7 @@ fn user_expansion_requeues_active_banner_and_original_ttl_survives_update_and_pr
 }
 
 #[test]
-fn hidden_allows_only_opted_in_prominent_and_silent_removal_has_no_callback() {
+fn fullscreen_allows_only_opted_in_prominent_and_silent_removal_has_no_callback() {
     let mut policy = levels(&[
         ("ordinary", InterruptionLevel::Prominent),
         ("permitted", InterruptionLevel::Prominent),

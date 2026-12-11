@@ -5,6 +5,7 @@ use island_core::{
         InterruptionLevel, Residency,
     },
     arbiter::ChannelOverride,
+    stage::ReducedMotionPolicy,
 };
 use serde::Deserialize;
 use std::{
@@ -20,9 +21,21 @@ pub(super) struct Config {
     #[serde(default)]
     pub plugin_dirs: Vec<PathBuf>,
     pub idle_visible: Option<bool>,
+    #[serde(default, with = "MotionPolicy")]
+    pub reduced_motion: ReducedMotionPolicy,
+    pub fullscreen_hide: Option<bool>,
     // Decode each plugin's options separately so a bad override only affects its owner.
     #[serde(default)]
     plugins: BTreeMap<String, Value>,
+}
+
+// Keep the config spelling in the TOML layer and island-core free of Serde.
+#[derive(Deserialize)]
+#[serde(remote = "ReducedMotionPolicy", rename_all = "lowercase")]
+enum MotionPolicy {
+    System,
+    Reduced,
+    Full,
 }
 
 #[derive(Deserialize)]
