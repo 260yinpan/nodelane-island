@@ -9,6 +9,7 @@ members = [
     "libs/island-process",
     "crates/island-script/fixtures/native-dep",
     "crates/island-script/fixtures/native-module",
+    "libs/island-media",
 ]
 resolver = "3"
 
