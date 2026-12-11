@@ -141,6 +141,18 @@ fn install_luals(dir: &Path) {
             ".island/island/utf8.d.lua",
             include_str!("../../../sdk/lua/island/utf8.d.lua"),
         ),
+        (
+            ".island/island/media.d.lua",
+            include_str!("../../../sdk/lua/island/media.d.lua"),
+        ),
+        (
+            ".island/island/power.d.lua",
+            include_str!("../../../sdk/lua/island/power.d.lua"),
+        ),
+        (
+            ".island/island/devices.d.lua",
+            include_str!("../../../sdk/lua/island/devices.d.lua"),
+        ),
     ];
     let modules = dir.join(".island/island");
     if let Err(error) = fs::create_dir_all(&modules) {

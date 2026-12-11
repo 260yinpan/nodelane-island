@@ -29,6 +29,9 @@ fn installs_luals_restores_stale_files_and_preserves_identical_files() {
         "island/http.d.lua",
         "island/process.d.lua",
         "island/utf8.d.lua",
+        "island/media.d.lua",
+        "island/power.d.lua",
+        "island/devices.d.lua",
     ];
     let found = discover(&root).unwrap();
     assert!(found.plugins.is_empty());

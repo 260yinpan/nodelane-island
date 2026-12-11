@@ -1,10 +1,10 @@
 # 插件 API（内核 API 1，原生 ABI 2）
 
-> Phase 2 公开 SDK 契约已落地。插件可见的 Lua 函数签名以 [sdk/lua/island.d.lua](../sdk/lua/island.d.lua) 为唯一真相源。原生 ABI 见 [sdk/include/island.h](../sdk/include/island.h)，术语见 [GLOSSARY.md](../GLOSSARY.md)。
+> Phase 2 标准库与 Phase 3 的媒体、电源、设备官方原生库均通过 `require` 提供。插件可见的 Lua 函数签名以 [sdk/lua/island.d.lua](../sdk/lua/island.d.lua) 为唯一真相源。原生 ABI 见 [sdk/include/island.h](../sdk/include/island.h)，术语见 [GLOSSARY.md](../GLOSSARY.md)。
 
 ## 设计原则
 
-- **一个文件就是一个插件**。复制进插件目录即生效，保存即热重载。
+- **一个文件就是一个插件**。放入插件目录即生效，保存即热重载。
 - **插件只描述“是什么”，宿主负责“怎么动”**。没有动画 API。
 - **插件表达意图，用户与宿主决定显示**。插件声明 Channel 与默认策略，用户逐项覆盖，Arbiter 决定此刻显示什么。
 - **宿主是微内核**。`island` 全局表只提供机制；媒体、电池、HTTP 等业务能力是用 `require` 加载的官方库，第三方库与它们地位相同。
@@ -22,6 +22,9 @@
       http.d.lua           require 的类型入口，引用 island.d.lua 中的签名
       process.d.lua
       utf8.d.lua
+      media.d.lua
+      power.d.lua
+      devices.d.lua
   pomodoro.lua             单文件插件
   cpu-meter\               目录插件
     init.lua
@@ -96,7 +99,7 @@ low = 15                   # 插件键：与宿主键隔离，永不冲突
 
 | 时机 | 行为 |
 |---|---|
-| 加载 | 目录插件递归复制全部 `*.dll` 到本代影子目录并保留相对路径。单文件插件只复制同级、文件名不以 `.` 开头的 `*.dll`。插件线程随后在独立 LuaJIT VM 中执行顶层代码，此时 `island.settings` 已就绪 |
+| 加载 | 宿主将目录插件中的全部 `*.dll` 按相对路径拷贝到本代影子目录。对单文件插件，只拷贝同级、文件名不以 `.` 开头的 `*.dll`。插件线程随后在独立 LuaJIT VM 中执行顶层代码，此时 `island.settings` 已就绪 |
 | 设置变更 | 若注册了 `island.on("settings", fn)` 则回调；否则整插件热重载。Channel 策略变更无需插件参与，宿主直接生效 |
 | 热重载 / 卸载 | 宿主调用 `island.on("unload", fn)` 注册的回调，限时 1 s。热重载时，仍活跃的 Activity 有 1 s 宽限期供新一代以同 `id` 接管，到期仍未接管的 Activity 结束。已调用 `act:finish()` 的 Activity 立即结束。停用或删除插件时，其 Activity 与 Alert 全部结束。若旧线程 1 s 内未退出，宿主放弃旧线程并启动新一代 |
 | 出错 | 宿主记录普通 Lua 错误，插件继续运行。原生代码抛出 `"C++ exception"` 时，宿主停用该代插件，并通过一次 Alert 报告首次致命错误 |
@@ -144,11 +147,11 @@ Alert 的 `view` 可以直接传表，也可以传返回该表的函数。同一
 }
 ```
 
-任何字段都可以省略；缺失的 Slot 留空。`expanded.size` 取 `"s"`（无 bottom）、`"m"`、`"l"` 三档，默认 `"m"`；`prominent` Alert 固定使用宿主的 XL 档。宽度固定，插件不能自定尺寸（数值见视觉规格）。`peek` 使用 `compact`，`banner` / `prominent` 使用 `expanded`，缺失时宿主按视觉规格 2.8 回退。`view` 在插件线程上执行，结果转换为宿主的 View 数据后合并送往 UI 线程。
+任何字段都可以省略；缺失的 Slot 留空。`expanded.size` 取 `"s"`（无 bottom）、`"m"`、`"l"` 三档，默认 `"m"`；`prominent` Alert 固定使用宿主的 XL 档。宽度由视觉规格固定，插件只能选择档位。`peek` 使用 `compact`，`banner` / `prominent` 使用 `expanded`，缺失时宿主按视觉规格 2.8 回退。`view` 在插件线程上执行，结果转换为宿主的 View 数据后合并送往 UI 线程。
 
 - **附着展开与迁移**：展开时，被点击单元所在的胶囊 Blob 留作锚点，展开体对准该单元中心附着在下方。Compact 与 Expanded 中**同一元素**（相同 `key`；未写 `key` 时内容相同的图像或同名同色图标）只显示一份，由宿主在两者之间迁移。插件照常分别写 Compact 和 Expanded 即可；希望文本参与迁移时，给两处写相同的 `key`。
 - **多页操作**：用 `state` 切换 `view` 即可（如播控 ↔ 播放列表），`size` 可随之切换档位，宿主负责形变。
-- **拖动与无缝融合**：多个 Activity 在 Dock 或桌面任意位置的 Detached Blob 中会自动无缝融合成单条连续胶囊（超宽时低 Priority 项自动以 `minimal` 单元同舱呈现）。用户可以把 `always` 或临时显示中的 `on_demand` Activity 单独拖出，或在桌面任意位置与其他 Detached Blob 无缝合体，宿主按分组持久化 Placement 与排列顺序。插件对此零感知，也不能读取或设置位置。Alert 不可拖动。
+- **拖动与无缝融合**：多个 Activity 在 Dock 或桌面任意位置的 Detached Blob 中会自动无缝融合成单条连续胶囊（超宽时低 Priority 项自动以 `minimal` 单元同舱呈现）。用户可以把 `always` 或临时显示中的 `on_demand` Activity 单独拖出，或在桌面任意位置与其他 Detached Blob 无缝合体。宿主为每个 Detached Blob 持久化 Placement，其中包含 Activity 排列顺序。插件对此零感知，也不能读取或设置位置。Alert 不可拖动。
 - **Presentation 变化**：`island.on("presentation", fn(id, p))` 在 Activity 的 Presentation 变化时回调，`p` 取 `"compact" | "minimal" | "expanded"`，不可见时（排队、Hidden、`off`）为 `nil`，便于插件只在展开时加载重资源。热重载保留可见 Activity 时，新一代会收到它当前的 Presentation。
 
 ## View 词汇
@@ -169,7 +172,7 @@ local ui = island.ui
 | `ui.canvas(w, h, draw, opts?)` | 插件线程调用 `draw(g)` 记录本地 DIP 绘制指令。使用 `g:line(x1, y1, x2, y2, opts?)` 画线、`g:rect(x, y, w, h, opts?)` 填充圆角矩形、`g:path(points, opts?)` 描边、`g:fill(points, opts?)` 填充。点列中的每个点可写成 `{x=8, y=4}` 或 `{8, 4}`。指令可指定 `color`，描边可指定 `width`，矩形可指定 `corner`，路径可指定 `closed` |
 | `ui.button(child, on_click, opts?)` | 接受通用选项与可选的 `accent`。宿主按节点 `key`（或树路径）保留最新一棵 View 的回调表，点击到达插件线程时回调最新 `on_click`。回调内通过 `act.state` 读取当前状态 |
 
-所有构造器都接受通用选项：`key`（稳定身份，用于过渡匹配与跨 Presentation 迁移）、`padding`、`frame = { w=, h= }`、`opacity`。尺寸单位为 DIP；颜色为 `#RRGGBB` / `#RRGGBBAA`。对黑底对比度不足 4.5:1 的强调色会被宿主自动提亮。
+所有构造器都接受通用选项：`key`（稳定身份，用于过渡匹配与跨 Presentation 迁移）、`padding`、`frame = { w=, h= }`、`opacity`。长度单位为 DIP；颜色为 `#RRGGBB` / `#RRGGBBAA`。对黑底对比度不足 4.5:1 的强调色会被宿主自动提亮。
 
 `padding = 4` 设置四边。`padding = {8, 4}` 和 `padding = {x=8, y=4}` 都将左右设为 8、上下设为 4。表中可用 `left`、`right`、`top`、`bottom` 单独覆盖对应边。
 
@@ -188,12 +191,12 @@ local ui = island.ui
 | `island.native(path)` | 返回该 DLL 在本代影子目录中的绝对路径供 `ffi.load` 使用（同目录附属 DLL 一并位于影子目录，允许边运行边重编译） |
 | `island.native_api()` / `island.native_handle()` | 传给原生模块的 `IslandApi*` 与插件句柄，见下文 |
 
-业务能力由**官方库**提供，用 `require` 加载，各自独立版本化，并且只用公开契约实现。Phase 2 提供前三个标准库，后续阶段补齐媒体、电源和设备等官方原生库。
+业务能力由**官方库**提供。插件用 `require` 加载 Phase 2 的三个标准库和 Phase 3 的媒体、电源、设备三个官方原生库。各库独立版本化，只使用公开契约。
 
 | 官方库 | 用途 |
 |---|---|
 | `require "island.http"` | 同步 HTTP（默认 10 s 超时；等待期间暂停 CPU 看门狗） |
-| `require "island.process"` | 无控制台窗口启动进程（`os.execute` 会闪黑框；等待期间暂停看门狗） |
+| `require "island.process"` | 启动进程时不创建控制台，避免 `os.execute` 闪出黑框，等待期间暂停看门狗 |
 | `require "island.utf8"` | UTF-8 工具（LuaJIT 无内置 `utf8`） |
 | `require "island.media"` | 正在播放：标题、艺术家、封面、进度、播放控制、变更事件 |
 | `require "island.power"` | 电量、充电状态、变更事件 |
@@ -205,8 +208,27 @@ local ui = island.ui
 
 - `island.utf8` 提供 Lua 5.3 的 `charpattern`、`char`、`codes`、`codepoint`、`len` 和 `offset`。位置从第一个字节起按 1 计数，负数从末尾倒数。区间按字符的起始字节选取。`len` 遇到非法编码时返回 `nil, 首个出错字节的位置`。
 - `island.http.request { url=..., method=..., headers=..., body=..., timeout_ms=... }` 同步访问 HTTP 或 HTTPS。默认方法为 `GET`，整次请求（含响应体读取）的默认超时为 10000 ms。`get(url, opts?)` 和 `post(url, body?, opts?)` 接受相同的请求头和超时选项。请求体和响应体均为字节串。收到响应即返回 `{ status, body, headers }`，包括 4xx、5xx。响应头以小写名称索引，同名取最后一个值。网络失败返回 `nil, err`，参数类型错误触发 Lua 错误。
-- `island.process.run(cmd, opts?)` 无窗口启动进程。传入 `{ prog, arg1, ... }` 时每项作为一个原样参数。传入字符串时按 Windows 命令行解析。需要 shell 内置命令时显式运行 `cmd.exe`。可设置 `cwd`、覆盖继承环境的 `env`、字节串 `stdin` 与 `timeout_ms`（默认 10000）。结果为 `{ ok, code, stdout, stderr }`，后两项保留原始字节，`ok` 表示退出码为零。超时终止本次调用的进程树并返回 `nil, "timeout"`，其他启动或 I/O 错误返回 `nil, err`。
+- `island.process.run(cmd, opts?)` 启动进程时不创建控制台。传入 `{ prog, arg1, ... }` 时每项作为一个原样参数。传入字符串时按 Windows 命令行解析。需要 shell 内置命令时显式运行 `cmd.exe`。可设置 `cwd`、覆盖继承环境的 `env`、字节串 `stdin` 与 `timeout_ms`（默认 10000）。结果为 `{ ok, code, stdout, stderr }`，后两项保留原始字节，`ok` 表示退出码为零。超时终止本次调用的进程树并返回 `nil, "timeout"`，其他启动或 I/O 错误返回 `nil, err`。
 - `island.process.spawn(cmd, opts?)` 接受相同的命令、工作目录、环境和标准输入。创建子进程后即返回 `{ pid = ... }`，启动失败返回 `nil, err`。`http` 和 `process.run` 在插件线程上成对调用 ABI 2 的 `busy_begin` / `busy_end`，覆盖等待期间的成功与失败路径。
+
+### Phase 3 官方原生库
+
+三个 Lua C 模块分别安装为宿主目录下的 `lib/island/{media,power,devices}.dll`。三个库的 `watch(event?)` 都接受可选的事件名，默认与模块名相同。成功时返回可 `:cancel()` 的 `IslandSubscription`，失败时返回 `nil, err`。插件用 `island.on(event, fn)` 接收事件。
+
+- **`island.media`** 的 `current()` 返回当前媒体会话的 `IslandMediaState`，无会话时返回 `nil`，读取失败时返回 `nil, err`。`position` 和 `duration` 以非负秒数表示，时长未知时为 0。若有封面，将编码字节串传给 `ui.image { bytes = state.cover }`。`watch()` 在媒体状态变化时投递 `"island.media"`，回调中可再次调用 `current()`。按状态中的 `can_*` 字段选用 `play()`、`pause()`、`toggle()`、`next()`、`previous()` 或 `seek(seconds)`。这些操作返回布尔值表示是否成功，并可返回错误字符串。`seek` 的参数是以秒计的播放位置。
+- **`island.power`** 的 `status()` 返回 `IslandPowerStatus`，读取失败时返回 `nil, err`。状态含电池是否存在、供电、充电与节电状态。有电池且系统报告电量时才提供 `percent`（0–100），可估算剩余放电时间时提供 `remaining_seconds`（正整数秒）。`watch()` 在电源状态变化时投递 `"island.power"`，回调中用 `status()` 读取新状态。
+- **`island.devices`** 的 `list()` 返回 `IslandDevice[]`，读取失败时返回 `nil, err`。初始枚举不投递事件。`watch()` 只在枚举完成后的连接或断开事件入队时投递 `"island.devices"`。回调中调用 `poll()` 一次取走当前队列中的 `IslandDeviceEvent[]`，队列为空时返回空数组。每项含设备字段及 `action`（`"connected"` 或 `"disconnected"`）。
+
+```lua
+local devices = require "island.devices"
+island.on("island.devices", function()
+  for _, device in ipairs(devices.poll()) do
+    island.log.info(device.action, device.name)
+  end
+end)
+local watch = assert(devices.watch())
+island.on("unload", function() watch:cancel() end)
+```
 
 ## 调用 C / C++
 
@@ -224,7 +246,7 @@ ffi.C.GetSystemPowerStatus(st)
 island.log.info("battery", st.BatteryLifePercent)
 ```
 
-自己的 C/C++ DLL：导出 `extern "C"` 函数，`ffi.load(island.native("meter.dll"))`。插件线程自带 Win32 消息泵（`MsgWaitForMultipleObjectsEx` + `QS_ALLINPUT`），因此通过 FFI 注册 `SetWinEventHook(WINEVENT_OUTOFCONTEXT)`、隐藏消息窗口 `WndProc` 等均能正常收到消息分发。
+自己的 C/C++ DLL：导出 `extern "C"` 函数，`ffi.load(island.native("meter.dll"))`。插件线程自带 Win32 消息泵（`MsgWaitForMultipleObjectsEx` + `QS_ALLINPUT`），因此通过 FFI 注册的 `SetWinEventHook(WINEVENT_OUTOFCONTEXT)` 回调和隐藏 `HWND` 的 `WndProc` 均能正常收到消息分发。
 
 **LuaJIT FFI 回调三条铁律**：
 1. 只能在创建该回调的同一插件线程上被调用（例如上述 Win32 消息泵分发的回调）；跨线程绝不可调。
@@ -241,11 +263,11 @@ island.log.info("battery", st.BatteryLifePercent)
 
 ### 3. 原生线程回调宿主：`island.h`
 
-原生代码**不能**在自己的线程里调用 Lua 或 FFI 回调（会破坏 VM）。需要异步通知时，用宿主提供的线程安全投递：
+原生代码**不能**在自己的线程里调用 Lua 或 FFI 回调（会破坏 VM）。宿主提供线程安全的异步事件投递。
 
 包含 `island.h`，通过 `native_api()` 取得指向 `IslandApi` 的 lightuserdata，通过 `native_handle()` 取得可由 Lua number 精确表示的带代次 `uint64_t` 句柄。插件卸载后旧句柄失效。访问 ABI 2 字段前须确认 `api->abi_version >= 2 && api->size >= sizeof(IslandApi)`。后续版本只追加字段。
 
-任意线程都可调用 `api->post(plugin, event, payload, len)`。宿主在返回前复制数据，返回 0 表示成功，负数表示失败。`payload == NULL && len == 0` 向 `island.on(event, fn)` 传 `nil`，非空指针传指定长度的字节串（包括长度为 0 的空串）。`api->log` 的 UTF-8 消息按 `ISLAND_LOG_DEBUG/INFO/WARN/ERROR`（0、1、2、3）分级。`busy_begin` 与 `busy_end` 必须在插件线程配对，可嵌套。
+任意线程都可调用 `api->post(plugin, event, payload, len)`。宿主在返回前拷贝数据，返回 0 表示成功，负数表示失败。`payload == NULL && len == 0` 向 `island.on(event, fn)` 传 `nil`，非空指针传指定长度的字节串（包括长度为 0 的空串）。`api->log` 的 UTF-8 消息按 `ISLAND_LOG_DEBUG/INFO/WARN/ERROR`（0、1、2、3）分级。`busy_begin` 与 `busy_end` 必须在插件线程配对，可嵌套。
 
 ```lua
 ffi.cdef [[ void meter_start(const void* api, uint64_t plugin); void meter_stop(void); ]]
@@ -257,7 +279,7 @@ island.on("unload", function() meter.meter_stop() end)   -- 必须在卸载前�
 
 ## 完整示例：番茄钟
 
-以下源码同步收录于 [pomodoro.lua](../sdk/examples/pomodoro.lua)。另有直接读取 Win32 电源状态的 [FFI 示例](../sdk/examples/power_ffi.lua)，以及通过后台线程投递事件、卸载时等待线程结束的 [Native Module 示例](../sdk/examples/native_counter/init.lua)。在 x64 Native Tools 命令行按 [counter.c](../sdk/examples/native_counter/counter.c) 首行说明构建 DLL 后，把整个 `native_counter` 目录复制到插件目录即可运行。
+以下源码同步收录于 [pomodoro.lua](../sdk/examples/pomodoro.lua)。另有直接读取 Win32 电源状态的 [FFI 示例](../sdk/examples/power_ffi.lua)，以及通过后台线程投递事件、卸载时等待线程结束的 [Native Module 示例](../sdk/examples/native_counter/init.lua)。在 x64 Native Tools 命令行按 [counter.c](../sdk/examples/native_counter/counter.c) 首行说明构建 DLL 后，把整个 `native_counter` 目录放入插件目录即可运行。
 
 ```lua
 --[[

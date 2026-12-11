@@ -90,7 +90,7 @@ fn prepare_development_libs(profile: &Path) -> io::Result<()> {
                 Some(target.join(triple).join(name))
             }
         });
-    for name in ["utf8", "http", "process"] {
+    for name in ["utf8", "http", "process", "media", "power", "devices"] {
         let installed = lib.join(format!("{name}.dll"));
         let managed = lib.join(format!(".cargo-{name}"));
         let was_managed = managed.is_file();
@@ -141,7 +141,9 @@ mod tests {
             let explicit = root.join("x86_64-pc-windows-msvc").join(name);
             fs::create_dir_all(implicit.join("deps"))?;
             fs::create_dir_all(explicit.join("deps"))?;
-            fs::write(implicit.join("deps/island_process.dll"), b"process")?;
+            for module in ["process", "media", "power", "devices"] {
+                fs::write(implicit.join(format!("deps/island_{module}.dll")), module)?;
+            }
             fs::write(explicit.join("island_utf8.dll"), name)?;
             fs::write(explicit.join("deps/island_http.dll"), b"http")?;
             for profile in [&implicit, &explicit] {
@@ -149,9 +151,13 @@ mod tests {
                 fs::create_dir_all(&lib)?;
                 fs::write(lib.join("http.dll"), b"installed")?;
                 prepare_development_libs(profile)?;
-                assert_eq!(fs::read(lib.join("process.dll"))?, b"process");
+                for module in ["process", "media", "power", "devices"] {
+                    let installed = fs::read_to_string(lib.join(format!("{module}.dll")))?;
+                    assert_eq!(installed, module);
+                    assert!(lib.join(format!(".cargo-{module}")).is_file());
+                }
                 assert_eq!(fs::read_to_string(lib.join("utf8.dll"))?, name);
-                assert!(lib.join(".cargo-process").is_file() && lib.join(".cargo-utf8").is_file());
+                assert!(lib.join(".cargo-utf8").is_file());
                 assert_eq!(fs::read(lib.join("http.dll"))?, b"installed");
                 assert!(!lib.join(".cargo-http").exists());
             }
@@ -170,7 +176,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("Island distribution {}", std::process::id()));
         let profile = root.join("release");
         fs::create_dir_all(&profile)?;
-        for name in ["utf8", "http", "process"] {
+        for name in ["utf8", "http", "process", "media", "power", "devices"] {
             fs::write(profile.join(format!("island_{name}.dll")), b"unrelated")?;
         }
         prepare_development_libs(&profile)?;

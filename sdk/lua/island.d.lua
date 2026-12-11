@@ -243,3 +243,65 @@ function http.post(url, body, opts) end
 ---@class IslandProcess
 ---@field run fun(cmd: IslandCommand, opts?: IslandRunOptions): IslandProcessResult?, string?
 ---@field spawn fun(cmd: IslandCommand, opts?: IslandSpawnOptions): { pid: integer }?, string?
+
+---@alias IslandMediaStatus "closed"|"opened"|"changing"|"stopped"|"playing"|"paused"
+
+---@class IslandMediaState
+---@field app_id string
+---@field title string
+---@field artist string
+---@field album string
+---@field status IslandMediaStatus
+---@field playing boolean
+---@field cover? string # Encoded image bytes for ui.image { bytes = ... }.
+---@field position number # Elapsed playback position in nonnegative seconds.
+---@field duration number # Track duration in nonnegative seconds, 0 when unknown.
+---@field can_play boolean
+---@field can_pause boolean
+---@field can_toggle boolean
+---@field can_next boolean
+---@field can_previous boolean
+---@field can_seek boolean
+
+---@class IslandMedia
+---@field current fun(): IslandMediaState?, string?
+---@field watch fun(event?: string): IslandSubscription?, string? # Posts event (default "island.media") when state changes.
+---@field play fun(): boolean, string?
+---@field pause fun(): boolean, string?
+---@field toggle fun(): boolean, string?
+---@field next fun(): boolean, string?
+---@field previous fun(): boolean, string?
+---@field seek fun(seconds: number): boolean, string?
+
+---@alias IslandBatteryStatus "not_present"|"discharging"|"idle"|"charging"
+
+---@class IslandPowerStatus
+---@field has_battery boolean
+---@field status IslandBatteryStatus
+---@field plugged boolean
+---@field charging boolean
+---@field percent? integer # 0–100 when a battery is present and reported.
+---@field saver boolean
+---@field remaining_seconds? integer # Estimated remaining discharge time in positive seconds.
+
+---@class IslandPower
+---@field status fun(): IslandPowerStatus?, string?
+---@field watch fun(event?: string): IslandSubscription?, string? # Posts event (default "island.power") when power state changes.
+
+---@alias IslandDeviceKind "headphones"|"speaker"|"microphone"|"phone"|"camera"|"bluetooth"
+
+---@class IslandDevice
+---@field id string
+---@field name string
+---@field kind IslandDeviceKind
+---@field connected boolean
+---@field bluetooth boolean
+---@field battery? integer # 0–100 when reported by the device.
+
+---@class IslandDeviceEvent: IslandDevice
+---@field action "connected"|"disconnected"
+
+---@class IslandDevices
+---@field list fun(): IslandDevice[]?, string?
+---@field watch fun(event?: string): IslandSubscription?, string? # Posts event (default "island.devices") when events are queued.
+---@field poll fun(): IslandDeviceEvent[]
