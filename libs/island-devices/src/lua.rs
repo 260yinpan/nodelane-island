@@ -153,10 +153,10 @@ impl Lua {
             let data = lua_tolstring(self, index, &mut len);
             slice::from_raw_parts(data, len)
         };
-        if bytes.is_empty() {
-            None
-        } else {
+        if !bytes.is_empty() && std::str::from_utf8(bytes).is_ok() {
             CString::new(bytes).ok()
+        } else {
+            None
         }
     }
 
@@ -188,12 +188,12 @@ impl Lua {
         }
     }
 
-    fn devices(self, devices: Vec<Device>, events: bool) -> c_int {
+    fn devices(self, devices: &[Device], events: bool) -> c_int {
         // SAFETY: Lua copies every field into fresh tables. Only one element at a time
         // occupies stack slots; each rawseti consumes it into the 1-based array.
         unsafe {
             lua_createtable(self, devices.len() as c_int, 0);
-            for (i, d) in devices.into_iter().enumerate() {
+            for (i, d) in devices.iter().enumerate() {
                 lua_createtable(self, 0, if events { 7 } else { 6 });
                 self.push(d.id.as_bytes());
                 self.set(c"id");
@@ -226,7 +226,7 @@ impl Lua {
 
 extern "C-unwind" fn list(lua: Lua) -> c_int {
     match lua.state(|module| module.list()) {
-        Some(Ok(devices)) => lua.devices(devices, false),
+        Some(Ok(devices)) => lua.devices(&devices, false),
         Some(Err(e)) => lua.failure(&e.to_string()),
         None => lua.failure("devices module is closed"),
     }
@@ -239,9 +239,9 @@ extern "C-unwind" fn poll(lua: Lua) -> c_int {
             .lock()
             .expect("event queue lock")
             .drain(..)
-            .collect()
+            .collect::<Vec<_>>()
     });
-    lua.devices(events.unwrap_or_default(), true)
+    lua.devices(&events.unwrap_or_default(), true)
 }
 
 extern "C-unwind" fn watch(lua: Lua) -> c_int {
@@ -250,7 +250,7 @@ extern "C-unwind" fn watch(lua: Lua) -> c_int {
     } else if let Some(name) = lua.event(1) {
         name
     } else {
-        return lua.error(c"watch event must be a nonempty string without NUL bytes");
+        return lua.error(c"watch event must be a nonempty UTF-8 string without NUL bytes");
     };
     // SAFETY: Create the subscription and anchor it before starting any native resources.
     unsafe { lua_createtable(lua, 0, 1) };

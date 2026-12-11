@@ -6,6 +6,7 @@ use std::{
     ffi::c_void,
     marker::PhantomData,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    panic::{AssertUnwindSafe, catch_unwind},
     ptr,
     sync::Arc,
     time::Duration,
@@ -14,7 +15,10 @@ use windows::{
     Devices::Enumeration::DeviceWatcher,
     Foundation::TypedEventHandler,
     Win32::{
-        Foundation::{E_NOINTERFACE, E_POINTER, FreeLibrary, HANDLE, HMODULE, S_OK, WAIT_OBJECT_0},
+        Foundation::{
+            E_NOINTERFACE, E_POINTER, E_UNEXPECTED, FreeLibrary, HANDLE, HMODULE, S_OK,
+            WAIT_OBJECT_0,
+        },
         System::{
             Com::{
                 CO_MTA_USAGE_COOKIE, COWAIT_DISPATCH_CALLS, COWAIT_DISPATCH_WINDOW_MESSAGES,
@@ -97,7 +101,7 @@ unsafe extern "system" fn run_sta<F: FnOnce(Result<()>) + Send + 'static>(arg: *
     // SAFETY: This new thread has never entered a COM apartment.
     let initialized = unsafe { RoInitialize(RO_INIT_SINGLETHREADED) };
     let uninitialize = initialized.is_ok();
-    run(initialized);
+    let failed = catch_unwind(AssertUnwindSafe(|| run(initialized))).is_err();
     if uninitialize {
         // SAFETY: All worker-owned COM objects have dropped on this STA. Uninitializing
         // disconnects its remaining standard proxies before our last loader ref goes away.
@@ -106,7 +110,7 @@ unsafe extern "system" fn run_sta<F: FnOnce(Result<()>) + Send + 'static>(arg: *
     drop(mta);
     // SAFETY: All Rust task state has dropped. Release this thread's loader reference
     // and exit atomically, even if the plugin timed out and already closed its VM.
-    unsafe { FreeLibraryAndExitThread(module, 0) }
+    unsafe { FreeLibraryAndExitThread(module, u32::from(failed)) }
 }
 
 pub(crate) struct Worker(OwnedHandle);
@@ -221,8 +225,11 @@ impl<I: Interface, A: 'static, F: Fn(A) -> Result<()>> Delegate<I, A, F> {
     }
 
     unsafe extern "system" fn invoke(this: *mut c_void, _: *mut c_void, arg: A) -> HRESULT {
-        // SAFETY: The source holds a reference through Invoke; the constructor matches A to I.
-        unsafe { ((*this.cast::<Self>()).call)(arg).into() }
+        catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: The source holds a reference through Invoke; the constructor matches A to I.
+            unsafe { ((*this.cast::<Self>()).call)(arg).into() }
+        }))
+        .unwrap_or(E_UNEXPECTED)
     }
 
     unsafe fn into_interface(call: F) -> I {
@@ -259,6 +266,25 @@ mod tests {
         Win32::System::{Com::CoDisconnectObject, WinRT::RO_INIT_MULTITHREADED},
         core::{AgileReference, IInspectable},
     };
+
+    #[test]
+    fn panicking_delegate_returns_an_hresult() {
+        let delegate = handler(|_: Option<&IInspectable>| panic!("test delegate panic"));
+        assert_eq!(
+            delegate.Invoke(None, None).unwrap_err().code(),
+            E_UNEXPECTED
+        );
+    }
+
+    #[test]
+    fn panicking_sta_task_releases_its_mta_lease_and_exits() -> Result<()> {
+        let mta = Mta::acquire()?;
+        let lease = Arc::downgrade(&mta);
+        let worker = Worker::spawn(mta, |_| panic!("test worker panic"))?;
+        assert!(worker.join(Duration::from_secs(5)));
+        assert!(lease.upgrade().is_none());
+        Ok(())
+    }
 
     #[test]
     fn late_winrt_proxy_cannot_enter_the_dll_after_its_sta_exits() -> Result<()> {

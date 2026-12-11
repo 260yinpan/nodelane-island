@@ -59,12 +59,12 @@ impl Module {
         }
     }
 
-    fn list(&mut self) -> Result<Vec<Device>> {
+    fn list(&mut self) -> Result<Arc<Vec<Device>>> {
         if let Some(snapshot) = self.watch.as_ref().and_then(Watch::snapshot) {
             return Ok(snapshot);
         }
         let _busy = self.host.map(Host::busy);
-        discovery::list(self.mta()?)
+        discovery::list(self.mta()?).map(Arc::new)
     }
 
     fn subscribe(&mut self, name: CString) -> std::result::Result<(), String> {

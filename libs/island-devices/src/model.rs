@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 use windows::core::GUID;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -87,7 +87,7 @@ pub(crate) struct Endpoint {
     pub battery: Option<u8>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Device {
     pub id: String,
     pub name: String,
@@ -116,7 +116,7 @@ fn aggregate<'a>(
         battery: None,
     };
     let mut found = false;
-    let mut battery_revision = 0;
+    let mut battery_priority = (false, 0);
     for (source, observation) in endpoints {
         let endpoint = &observation.endpoint;
         found = true;
@@ -127,8 +127,10 @@ fn aggregate<'a>(
         device.kind = device.kind.max(endpoint.kind);
         device.connected |= endpoint.connected;
         device.bluetooth |= source == Source::Paired;
-        if endpoint.battery.is_some() && observation.battery_revision > battery_revision {
-            battery_revision = observation.battery_revision;
+        // A disconnected AEP can retain an old charge even when enumerated last.
+        let priority = (endpoint.connected, observation.battery_revision);
+        if endpoint.battery.is_some() && priority > battery_priority {
+            battery_priority = priority;
             device.battery = endpoint.battery;
         }
     }
@@ -143,19 +145,25 @@ pub(crate) struct Inventory {
     endpoints: BTreeMap<(Source, String), Observation>,
     battery_revision: u64,
     enumerated: [bool; Source::ALL.len()],
+    // Sorted by physical ID. Present only after every source has supplied its baseline.
+    snapshot: Option<Arc<Vec<Device>>>,
 }
 
 impl Inventory {
     pub fn complete(&mut self, source: Source) {
         self.enumerated[source as usize] = true;
+        if self.snapshot.is_none() && self.enumerated == [true; Source::ALL.len()] {
+            self.snapshot = Some(Arc::new(self.online()));
+        }
     }
 
     pub fn stopped(&mut self, source: Source) {
         self.enumerated[source as usize] = false;
+        self.snapshot = None;
     }
 
-    pub fn ready(&self) -> bool {
-        self.enumerated == [true; Source::ALL.len()]
+    pub fn snapshot(&self) -> Option<Arc<Vec<Device>>> {
+        self.snapshot.clone()
     }
 
     pub fn online(&self) -> Vec<Device> {
@@ -174,15 +182,6 @@ impl Inventory {
             .collect()
     }
 
-    fn device(&self, id: &str) -> Option<Device> {
-        aggregate(
-            id,
-            self.endpoints.iter().filter_map(|((source, _), observed)| {
-                (observed.endpoint.physical_id == id).then_some((*source, observed))
-            }),
-        )
-    }
-
     /// A changed ContainerId can affect both the old and new physical device.
     /// Event action is completely determined by the resulting connected bit.
     pub fn change(
@@ -191,16 +190,9 @@ impl Inventory {
         endpoint: Option<Endpoint>,
         mut emit: impl FnMut(Device),
     ) {
-        let mut affected = Vec::new();
-        let previous = self.endpoints.get(&key);
-        if self.ready() {
-            let old = previous.map(|e| &e.endpoint.physical_id);
-            let new = endpoint.as_ref().map(|e| &e.physical_id);
-            for id in old.into_iter().chain(new.filter(|id| Some(*id) != old)) {
-                affected.push((id.clone(), self.device(id)));
-            }
-        }
-        if let Some(endpoint) = endpoint {
+        let new_id = endpoint.as_ref().map(|e| e.physical_id.clone());
+        let previous = if let Some(endpoint) = endpoint {
+            let previous = self.endpoints.get(&key);
             let mut battery_revision = previous.map_or(0, |e| e.battery_revision);
             if endpoint.battery.is_some()
                 && previous.and_then(|e| e.endpoint.battery) != endpoint.battery
@@ -214,26 +206,36 @@ impl Inventory {
                     endpoint,
                     battery_revision,
                 },
-            );
+            )
         } else {
-            self.endpoints.remove(&key);
-        }
-        for (id, before) in affected {
-            let was_online = before.as_ref().is_some_and(|d| d.connected);
-            match self.device(&id) {
-                Some(after)
-                    if after.connected != was_online
-                        || (after.connected
-                            && after.battery.is_some()
-                            && before.as_ref().and_then(|d| d.battery) != after.battery) =>
-                {
+            self.endpoints.remove(&key)
+        };
+        let Some(snapshot) = &mut self.snapshot else {
+            return;
+        };
+        let old_id = previous.map(|e| e.endpoint.physical_id);
+        let new_id = new_id.filter(|id| Some(id) != old_id.as_ref());
+        for id in old_id.into_iter().chain(new_id) {
+            let after = aggregate(
+                &id,
+                self.endpoints.iter().filter_map(|((source, _), observed)| {
+                    (observed.endpoint.physical_id == id).then_some((*source, observed))
+                }),
+            );
+            let position = snapshot.binary_search_by(|d| d.id.cmp(&id));
+            match (position, after) {
+                (Ok(i), Some(after)) if snapshot[i] == after => {}
+                (Ok(i), Some(after)) if after.connected => {
+                    Arc::make_mut(snapshot)[i] = after;
+                }
+                (Err(i), Some(after)) if after.connected => {
+                    Arc::make_mut(snapshot).insert(i, after.clone());
                     emit(after);
                 }
-                None if was_online => {
-                    if let Some(mut removed) = before {
-                        removed.connected = false;
-                        emit(removed);
-                    }
+                (Ok(i), after) => {
+                    let mut removed = Arc::make_mut(snapshot).remove(i);
+                    removed.connected = false;
+                    emit(after.unwrap_or(removed));
                 }
                 _ => {}
             }
@@ -292,7 +294,7 @@ mod tests {
     }
 
     #[test]
-    fn enumeration_is_silent_and_only_physical_edges_or_known_battery_changes_notify() {
+    fn enumeration_is_silent_and_only_physical_connection_changes_notify() {
         let mut inventory = Inventory::default();
         let mut events = Vec::new();
         let aep = (Source::Paired, "aep".to_owned());
@@ -306,17 +308,18 @@ mod tests {
         inventory.complete(Source::Render);
         inventory.change(mic.clone(), headset(true, None), |d| events.push(d));
         inventory.complete(Source::Capture);
-        assert!(inventory.ready() && events.is_empty());
+        assert!(inventory.snapshot().is_some() && events.is_empty());
         inventory.change(mic, None, |d| events.push(d));
         inventory.change(aep.clone(), headset(false, None), |d| events.push(d));
         assert!(events.is_empty());
         inventory.change(audio.clone(), None, |d| events.push(d)); // last online endpoint
-        assert!(inventory.online().is_empty());
+        assert!(inventory.snapshot().unwrap().is_empty());
         inventory.change(audio.clone(), headset(true, None), |d| events.push(d));
         inventory.change(aep.clone(), headset(true, None), |d| events.push(d));
-        inventory.change(aep.clone(), headset(true, Some(80)), |d| events.push(d));
-        inventory.change(aep.clone(), headset(true, Some(80)), |d| events.push(d));
-        inventory.change(aep.clone(), headset(true, Some(79)), |d| events.push(d));
+        for charge in [80, 80, 79, 78] {
+            inventory.change(aep.clone(), headset(true, Some(charge)), |d| events.push(d));
+            assert_eq!(inventory.snapshot().unwrap()[0].battery, Some(charge));
+        }
         inventory.change(aep, None, |d| events.push(d));
         inventory.change(audio, None, |d| events.push(d)); // remove last record
         assert_eq!(
@@ -324,13 +327,7 @@ mod tests {
                 .iter()
                 .map(|d| (d.connected, d.battery))
                 .collect::<Vec<_>>(),
-            [
-                (false, None),
-                (true, None),
-                (true, Some(80)),
-                (true, Some(79)),
-                (false, None),
-            ]
+            [(false, None), (true, None), (false, None)]
         );
         assert!(
             events
@@ -357,7 +354,7 @@ mod tests {
         assert_eq!(events[0].name, "bluetooth");
         assert!(!events[0].connected);
         assert!(events[1].connected);
-        assert_eq!(inventory.online(), &events[1..]);
+        assert_eq!(inventory.snapshot().unwrap().as_slice(), &events[1..]);
     }
 
     #[test]
@@ -378,19 +375,43 @@ mod tests {
         for source in Source::ALL {
             inventory.complete(source);
         }
-        let mut charges = Vec::new();
-        for (key, value) in [
-            (le.clone(), 89),
-            (classic.clone(), 90),
-            (classic, 88),
-            (le, 89),
+        for (key, value, expected) in [
+            (le.clone(), 89, 89),
+            (classic.clone(), 90, 89),
+            (classic, 88, 88),
+            (le, 89, 88),
         ] {
-            inventory.change(key, Some(endpoint("Buds", true, Some(value))), |d| {
-                charges.push(d.battery)
+            inventory.change(key, Some(endpoint("Buds", true, Some(value))), |_| {
+                panic!("charge update queued a connection event")
             });
+            assert_eq!(inventory.snapshot().unwrap()[0].battery, Some(expected));
         }
-        assert_eq!(charges, [Some(89), Some(88)]);
-        assert_eq!(inventory.online()[0].battery, Some(88));
+    }
+
+    #[test]
+    fn connected_classic_charge_precedes_a_later_disconnected_le_reading() {
+        let mut inventory = Inventory::default();
+        let classic = (Source::Paired, "classic".to_owned());
+        let silent = |_| panic!("unexpected connection event");
+        inventory.change(
+            classic.clone(),
+            Some(endpoint("Buds", true, Some(80))),
+            silent,
+        );
+        inventory.change(
+            (Source::Paired, "le".into()),
+            Some(endpoint("Buds", false, Some(30))),
+            silent,
+        );
+        assert_eq!(inventory.online()[0].battery, Some(80));
+        for source in Source::ALL {
+            inventory.complete(source);
+        }
+        let baseline = inventory.snapshot().unwrap();
+        assert!(Arc::ptr_eq(&baseline, &inventory.snapshot().unwrap()));
+        inventory.change(classic, Some(endpoint("Buds", true, None)), silent);
+        assert_eq!(inventory.snapshot().unwrap()[0].battery, Some(30));
+        assert_eq!(baseline[0].battery, Some(80));
     }
 
     #[test]

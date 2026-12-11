@@ -151,6 +151,7 @@ struct Api {
 const PLUGIN: u64 = (1 << 32) + 7;
 const OWNER: u64 = PLUGIN + 1;
 const SURVIVOR: u64 = PLUGIN + 2;
+const MULTI: u64 = PLUGIN + 3;
 const API: Api = Api {
     abi_version: 2,
     size: size_of::<Api>() as u32,
@@ -163,12 +164,13 @@ const API: Api = Api {
 static BAD_POST: AtomicBool = AtomicBool::new(false);
 static BUSY: Mutex<Vec<(ThreadId, u64, i32)>> = Mutex::new(Vec::new());
 
-fn event_name(plugin: u64) -> Option<&'static CStr> {
+fn event_names(plugin: u64) -> &'static [&'static CStr] {
     match plugin {
-        PLUGIN => Some(c"island.devices"),
-        OWNER => Some(c"devices.owner"),
-        SURVIVOR => Some(c"devices.survivor"),
-        _ => None,
+        PLUGIN => &[c"island.devices"],
+        OWNER => &[c"devices.owner"],
+        SURVIVOR => &[c"devices.survivor"],
+        MULTI => &[c"devices.shared", c"设备.变化"],
+        _ => &[],
     }
 }
 
@@ -179,7 +181,7 @@ unsafe extern "C" fn post(
     len: usize,
 ) -> c_int {
     // SAFETY: Per island.h a non-null event points to a C string for the duration of post.
-    let named = !event.is_null() && Some(unsafe { CStr::from_ptr(event) }) == event_name(plugin);
+    let named = !event.is_null() && event_names(plugin).contains(&unsafe { CStr::from_ptr(event) });
     if named && payload.is_null() && len == 0 {
         0
     } else {
@@ -355,18 +357,19 @@ fn watch_survives_collection_until_cancel_and_balances_watchdog_calls() -> Resul
         local function invalid(name, reason)
             local ok, err = pcall(devices.watch, name)
             assert(not ok and type(err) == "string", "expected a watch argument error")
-            local msg = err:lower()
-            assert(msg:find(reason, 1, true) or msg:find("event name", 1, true), err)
+            assert(err:lower():find(reason, 1, true), err)
         end
         invalid(7, "string")
         invalid(false, "string")
         invalid({}, "string")
         invalid("", "empty")
         invalid("device\0change", "nul")
+        invalid("\xff", "utf-8")
+        invalid("\xc3\x28", "utf-8")
     "#,
     )
     .exec()?;
-    busy_pairs(PLUGIN, "require and argument checks");
+    assert_eq!(busy_pairs(PLUGIN, "require and argument checks"), 0);
     lua.load(
         r#"
         weak = setmetatable({}, {__mode="v"})
@@ -435,7 +438,7 @@ fn watching_vm(files: &Files, plugin: u64) -> Result<Lua> {
     let lua = vm(files)?;
     mock_host(&lua, &API, plugin)?;
     lua.globals()
-        .set("event", event_name(plugin).unwrap().to_str()?)?;
+        .set("event", event_names(plugin)[0].to_str()?)?;
     lua.load(CHECK_ROWS).exec()?;
     lua.load(
         r#"
@@ -468,6 +471,48 @@ fn assert_hot_watch(lua: &Lua, plugin: u64, phase: &str) -> mlua::Result<()> {
     )
     .exec()?;
     assert_eq!(busy_pairs(plugin, phase), 0, "{phase}: expected a hot list");
+    Ok(())
+}
+
+#[test]
+fn same_vm_keeps_watching_until_the_last_subscription_is_cancelled() -> Result {
+    let files = module_files()?;
+    let lua = watching_vm(&files, MULTI)?;
+    lua.load(
+        r#"
+        local duplicate = assert(devices.watch(event))
+        other = assert(devices.watch("设备.变化"))
+        duplicate:cancel()
+        duplicate:cancel()
+        other:cancel()
+        other:cancel()
+    "#,
+    )
+    .exec()?;
+    assert_hot_watch(&lua, MULTI, "original same-name subscription remains")?;
+
+    lua.load(
+        r#"
+        local original = assert(weak[1])
+        weak[1] = assert(devices.watch("设备.变化"))
+        original:cancel()
+        original:cancel()
+        other:cancel()
+    "#,
+    )
+    .exec()?;
+    assert_hot_watch(&lua, MULTI, "replacement with a different event remains")?;
+
+    lua.load("local last = assert(weak[1]); last:cancel(); last:cancel()")
+        .exec()?;
+    busy_pairs(MULTI, "final cancellation");
+    lua.load("check_rows(assert(devices.list()), false)")
+        .exec()?;
+    assert!(busy_pairs(MULTI, "cold list after final cancellation") > 0);
+    assert!(
+        !BAD_POST.load(Ordering::Relaxed),
+        "invalid device notification"
+    );
     Ok(())
 }
 

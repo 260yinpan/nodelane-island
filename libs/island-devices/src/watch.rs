@@ -142,9 +142,12 @@ impl Watch {
         feed.names.is_empty()
     }
 
-    pub fn snapshot(&self) -> Option<Vec<Device>> {
-        let feed = self.feed.lock().expect("watch feed lock");
-        feed.inventory.ready().then(|| feed.inventory.online())
+    pub fn snapshot(&self) -> Option<Arc<Vec<Device>>> {
+        self.feed
+            .lock()
+            .expect("watch feed lock")
+            .inventory
+            .snapshot()
     }
 }
 
