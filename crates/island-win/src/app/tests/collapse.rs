@@ -156,6 +156,7 @@ fn on_desktop(inputs: Vec<Input>, test: impl FnOnce(&Desktop)) -> Result<(), Err
                 Options {
                     stats: false,
                     probe: Some(&mut probe),
+                    ..Options::default()
                 },
                 move |out| {
                     for input in inputs {

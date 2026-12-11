@@ -163,7 +163,7 @@ impl App {
         &mut self,
         rx: &Receiver<Input>,
         start: Instant,
-        events: &mut impl FnMut(StageEvent),
+        dispatch: &mut impl FnMut(&mut Stage<TextLayouts>),
     ) -> Result<bool, Error> {
         for input in rx.try_iter() {
             let now = start.elapsed();
@@ -205,7 +205,7 @@ impl App {
         let now = start.elapsed();
         self.check_cursor_deadline(now)?;
         self.stage.expire(now);
-        self.stage.drain_events().for_each(events);
+        dispatch(&mut self.stage);
         self.sync_hook()?;
         Ok(true)
     }
@@ -631,7 +631,7 @@ pub fn run<F: FnMut(StageEvent)>(
 
 fn run_app<F: FnMut(StageEvent)>(
     mut app: App,
-    options: Options<'_>,
+    mut options: Options<'_>,
     connect: impl FnOnce(InputSender) -> Result<F, Error>,
 ) -> Result<(), Error> {
     let mut probe = options.probe;
@@ -639,12 +639,21 @@ fn run_app<F: FnMut(StageEvent)>(
     let mut events = connect(out)?;
     // On every exit unblock producers before the event sink joins its workers.
     let rx = receiver;
+    let mut dispatch = |stage: &mut Stage<TextLayouts>| {
+        stage.drain_events().for_each(&mut events);
+        let changes = stage.drain_presentations();
+        if let Some(notify) = &mut options.presentations {
+            for (id, presentation) in changes {
+                notify(id, presentation);
+            }
+        }
+    };
     let start = Instant::now();
     let mut previous = None;
     let mut offscreen = false;
     let mut retry = DeviceRetry::default();
     loop {
-        if !app.messages(&rx, start, &mut events)? {
+        if !app.messages(&rx, start, &mut dispatch)? {
             break;
         }
         if app.stage.frame().blobs.is_empty() && app.stage.is_settled() {
@@ -695,7 +704,7 @@ fn run_app<F: FnMut(StageEvent)>(
                 )
                 .into());
             }
-            if !app.messages(&rx, start, &mut events)? {
+            if !app.messages(&rx, start, &mut dispatch)? {
                 break;
             }
         }
@@ -712,7 +721,7 @@ fn run_app<F: FnMut(StageEvent)>(
             app.stats.dropped += (dt * app.display.hz as f32).round().max(1.) as u64 - 1;
         }
         let changed = app.advance(elapsed.as_secs_f32(), start.elapsed())?;
-        app.stage.drain_events().for_each(&mut events);
+        dispatch(&mut app.stage);
         if changed || app.redraw || app.renderer.is_none() && !app.stage.frame().blobs.is_empty() {
             match app.draw(options.stats, start.elapsed()) {
                 Err(Error::Windows(e)) if device_loss(&e) => {

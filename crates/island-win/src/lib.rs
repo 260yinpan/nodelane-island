@@ -14,10 +14,14 @@ pub use mailbox::InputSender;
 pub use probe::{DesktopProbe, Sample, export_frames, process_cpu};
 pub use spike::{hit_test_spike, spike_backdrop};
 
+use island_core::activity::{ActivityId, Presentation};
+
 #[derive(Default)]
 pub struct Options<'a> {
     pub stats: bool,
     pub probe: Option<&'a mut dyn DesktopProbe>,
+    /// Receives coalesced Activity Presentation changes on the UI thread.
+    pub presentations: Option<&'a mut dyn FnMut(ActivityId, Option<Presentation>)>,
 }
 
 #[derive(Debug, thiserror::Error)]

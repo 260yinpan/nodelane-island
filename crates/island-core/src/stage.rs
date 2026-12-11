@@ -3,7 +3,10 @@
 mod composition;
 mod parking;
 mod pointer;
+mod presentations;
 mod segments;
+
+use presentations::Presentations;
 
 use crate::{
     COLLAPSE_DELAY, HOVER_DELAY, LEAVE_MARGIN, SpringPreset as Preset,
@@ -183,6 +186,7 @@ pub struct Stage<M> {
     content: Content,
     frame: Frame,
     events: Vec<StageEvent>,
+    presentations: Presentations,
     cursor: Option<Point>,
     hover: Option<Hit>,
     hover_at: Option<Duration>,
@@ -219,6 +223,7 @@ impl<M: TextMeasurer> Stage<M> {
             content: Content::default(),
             frame: Frame::default(),
             events: Vec::new(),
+            presentations: Presentations::default(),
             cursor: None,
             hover: None,
             hover_at: None,
@@ -247,6 +252,17 @@ impl<M: TextMeasurer> Stage<M> {
     }
     pub fn drain_events(&mut self) -> impl Iterator<Item = StageEvent> + '_ {
         self.events.drain(..)
+    }
+    /// The Activity's Presentation in the current layout target, before motion settles.
+    pub fn presentation(&self, id: &ActivityId) -> Option<Presentation> {
+        self.presentations.get(id)
+    }
+    /// Net changes since the previous drain. Losing visibility yields `None`.
+    /// Unloading a plugin discards its pending changes. Dropping the iterator drains the batch.
+    pub fn drain_presentations(
+        &mut self,
+    ) -> impl Iterator<Item = (ActivityId, Option<Presentation>)> + '_ {
+        self.presentations.drain()
     }
     pub fn capturing(&self) -> bool {
         self.drag.is_some()
@@ -313,6 +329,7 @@ impl<M: TextMeasurer> Stage<M> {
                 self.sync(None);
             }
             Input::Unload(plugin) => {
+                self.presentations.forget(&plugin);
                 self.arbiter.unload(&plugin, now);
                 self.update_parking();
                 self.sync(None);

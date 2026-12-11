@@ -46,6 +46,24 @@ impl ActivityId {
 /// Alerts share the identity shape of Activities but live in a separate namespace.
 pub type AlertId = ActivityId;
 
+/// The effective Presentation of a visible Activity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Presentation {
+    Compact,
+    Minimal,
+    Expanded,
+}
+
+impl Presentation {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Minimal => "minimal",
+            Self::Expanded => "expanded",
+        }
+    }
+}
+
 /// Plugin id plus Channel name. Channel names are unique within a plugin across kinds.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ChannelId {

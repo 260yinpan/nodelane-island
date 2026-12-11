@@ -439,6 +439,7 @@ impl<M: TextMeasurer> Stage<M> {
             Owner::Alert(id) => self.arbiter.alert(id).is_some(),
         });
         if self.concealed() {
+            self.presentations.update(&[]);
             self.departing = None;
             self.last_targets.clear();
             self.collapse_at = None;
@@ -474,6 +475,9 @@ impl<M: TextMeasurer> Stage<M> {
             self.collect_notices();
             return;
         }
+        // Even a prominent Alert breaking fullscreen reveals no Activities.
+        self.presentations
+            .update(if fullscreen { &[] } else { &targets });
         // Background snapshots stay current through a fullscreen exception,
         // without submitting the two visible Blobs again.
         let visible_changed = !fullscreen
