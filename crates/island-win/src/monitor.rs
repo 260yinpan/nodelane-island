@@ -1,32 +1,34 @@
 //! Event sources for choosing the Island's single target monitor.
 use crate::{Error, native::primary_monitor};
 use island_core::MonitorPolicy;
-use std::cell::Cell;
+use std::{
+    cell::OnceCell,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread,
+};
 use windows::{
     Win32::{
         Devices::HumanInterfaceDevice::{HID_USAGE_GENERIC_MOUSE, HID_USAGE_PAGE_GENERIC},
         Foundation::*,
         Graphics::{Dwm::*, Gdi::*},
+        System::Threading::GetCurrentThreadId,
         UI::{Accessibility::*, Input::*, WindowsAndMessaging::*},
     },
     core::Owned,
 };
 
 const FOREGROUND_CHANGED: u32 = WM_APP + 15;
-const EVENTS: [u32; 3] = [
-    EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MOVESIZEEND,
-    EVENT_OBJECT_LOCATIONCHANGE,
-];
 
-// OUTOFCONTEXT delivers on the registering UI thread. Taking the destination
-// coalesces callbacks until the pump consumes the notification.
 thread_local! {
-    static FOREGROUND_WAKE: Cell<Option<HWND>> = const { Cell::new(None) };
+    static DESTINATION: OnceCell<(HWND, Arc<ForegroundWake>)> = const { OnceCell::new() };
 }
 
 fn foreground_hook(event: u32) -> Result<Owned<HWINEVENTHOOK>, Error> {
-    // SAFETY: The static callback runs on this pumping UI thread. Its Owned guard unhooks here.
+    // SAFETY: OUTOFCONTEXT runs the static callback on this worker. Owned unhooks here.
     let hook = unsafe {
         SetWinEventHook(
             event,
@@ -45,6 +47,7 @@ fn foreground_hook(event: u32) -> Result<Owned<HWINEVENTHOOK>, Error> {
     Ok(unsafe { Owned::new(hook) })
 }
 
+// SAFETY: USER32 calls this static procedure on the thread that installed the hooks.
 unsafe extern "system" fn win_event(
     _: HWINEVENTHOOK,
     event: u32,
@@ -54,10 +57,16 @@ unsafe extern "system" fn win_event(
     _: u32,
     _: u32,
 ) {
-    foreground_event(event, hwnd, object, child, || {
-        // SAFETY: These queries only compare USER32 window identities.
+    if foreground_event(event, hwnd, object, child, || {
+        // SAFETY: Both queries compare opaque handles without messaging their owners.
         unsafe { GetForegroundWindow() == hwnd && GetAncestor(hwnd, GA_ROOT) == hwnd }
-    });
+    }) {
+        DESTINATION.with(|destination| {
+            if let Some((hwnd, wake)) = destination.get() {
+                wake.post(*hwnd);
+            }
+        });
+    }
 }
 
 fn foreground_event(
@@ -66,44 +75,126 @@ fn foreground_event(
     object: i32,
     child: i32,
     current_root: impl FnOnce() -> bool,
-) {
-    if FOREGROUND_WAKE.get().is_some()
-        && EVENTS.contains(&event)
-        && !hwnd.is_invalid()
-        && object == OBJID_WINDOW.0
-        && child == CHILDID_SELF as i32
-        && current_root()
-        && let Some(dest) = FOREGROUND_WAKE.take()
-    {
-        // SAFETY: The registration is dropped before the UI destroys its destination.
-        if unsafe { PostMessageW(Some(dest), FOREGROUND_CHANGED, WPARAM(0), LPARAM(0)) }.is_err() {
-            FOREGROUND_WAKE.set(Some(dest));
+) -> bool {
+    if object != OBJID_WINDOW.0 || child != CHILDID_SELF as i32 {
+        return false;
+    }
+    match event {
+        // Activation may already have changed again. The UI samples the live foreground.
+        EVENT_SYSTEM_FOREGROUND => true,
+        EVENT_SYSTEM_MOVESIZEEND | EVENT_OBJECT_LOCATIONCHANGE => {
+            !hwnd.is_invalid() && current_root()
+        }
+        _ => false,
+    }
+}
+
+struct ForegroundWake {
+    generation: usize,
+    pending: AtomicBool,
+    stopping: AtomicBool,
+}
+
+impl ForegroundWake {
+    fn post(&self, dest: HWND) {
+        if self.stopping.load(Ordering::Acquire) || self.pending.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let generation = WPARAM(self.generation);
+        // SAFETY: The UI retains dest until the worker joins. Only a generation ID is posted.
+        if unsafe { PostMessageW(Some(dest), FOREGROUND_CHANGED, generation, LPARAM(0)) }.is_err() {
+            self.pending.store(false, Ordering::Release);
         }
     }
 }
 
 struct ForegroundEvents {
-    _hooks: [Owned<HWINEVENTHOOK>; EVENTS.len()],
+    wake: Arc<ForegroundWake>,
+    id: u32,
+    thread: Option<thread::JoinHandle<Result<(), Error>>>,
 }
 
 impl ForegroundEvents {
     fn new(hwnd: HWND) -> Result<Self, Error> {
-        let [foreground, end, location] = EVENTS;
-        let hooks = Self {
-            _hooks: [
-                foreground_hook(foreground)?,
-                foreground_hook(end)?,
-                foreground_hook(location)?,
-            ],
+        static NEXT_GENERATION: AtomicUsize = AtomicUsize::new(1);
+        let generation = NEXT_GENERATION
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| Error::Check("foreground monitor generation IDs exhausted"))?;
+        let wake = Arc::new(ForegroundWake {
+            generation,
+            pending: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
+        });
+        let worker_wake = Arc::clone(&wake);
+        let dest = hwnd.0 as usize;
+        let (ready, started) = mpsc::channel();
+        #[cfg(test)]
+        // SAFETY: The fixture retains its UI desktop until the worker has joined.
+        let desktop = unsafe {
+            windows::Win32::System::StationsAndDesktops::GetThreadDesktop(GetCurrentThreadId())?
+        }
+        .0 as usize;
+        let thread = thread::Builder::new()
+            .name("Island foreground monitor".into())
+            .spawn(move || {
+                #[cfg(test)]
+                {
+                    use windows::Win32::System::StationsAndDesktops::{HDESK, SetThreadDesktop};
+                    // SAFETY: Select the UI fixture's desktop before creating this worker's queue.
+                    unsafe { SetThreadDesktop(HDESK(desktop as *mut _))? };
+                }
+                DESTINATION.with(|cell| {
+                    cell.get_or_init(|| (HWND(dest as *mut _), Arc::clone(&worker_wake)));
+                });
+                let _hooks = [
+                    foreground_hook(EVENT_SYSTEM_FOREGROUND)?,
+                    foreground_hook(EVENT_SYSTEM_MOVESIZEEND)?,
+                    foreground_hook(EVENT_OBJECT_LOCATIONCHANGE)?,
+                ];
+                let mut msg = MSG::default();
+                // SAFETY: Publish the ID only after creating the worker's queue and installing
+                // all hooks. The worker owns no HWND and only posts asynchronously to the UI.
+                unsafe {
+                    let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+                    if ready.send(GetCurrentThreadId()).is_ok() {
+                        while !worker_wake.stopping.load(Ordering::Acquire)
+                            && GetMessageW(&mut msg, None, 0, 0).0 > 0
+                        {
+                            DispatchMessageW(&msg);
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        let Ok(id) = started.recv() else {
+            thread
+                .join()
+                .map_err(|_| Error::Check("foreground monitor thread panicked"))??;
+            return Err(Error::Check("foreground monitor failed to start"));
         };
-        FOREGROUND_WAKE.set(Some(hwnd));
-        Ok(hooks)
+        Ok(Self {
+            wake,
+            id,
+            thread: Some(thread),
+        })
+    }
+
+    fn take(&self, msg: &MSG) -> bool {
+        msg.wParam.0 == self.wake.generation && self.wake.pending.swap(false, Ordering::AcqRel)
     }
 }
 
 impl Drop for ForegroundEvents {
     fn drop(&mut self) {
-        FOREGROUND_WAKE.set(None);
+        // If a full queue rejects WM_QUIT, its next message also ends the pump.
+        self.wake.stopping.store(true, Ordering::Release);
+        // SAFETY: Startup confirmed the queue. WM_QUIT wakes an idle GetMessageW.
+        unsafe {
+            let _ = PostThreadMessageW(self.id, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -163,9 +254,7 @@ enum Source {
     #[default]
     Primary,
     Cursor(RawMouse),
-    Foreground {
-        _events: ForegroundEvents,
-    },
+    Foreground(ForegroundEvents),
 }
 
 #[derive(Default)]
@@ -179,7 +268,7 @@ impl Tracker {
         match self.source {
             Source::Primary => MonitorPolicy::Primary,
             Source::Cursor(_) => MonitorPolicy::Cursor,
-            Source::Foreground { .. } => MonitorPolicy::Foreground,
+            Source::Foreground(_) => MonitorPolicy::Foreground,
         }
     }
 
@@ -188,9 +277,7 @@ impl Tracker {
             self.source = match policy {
                 MonitorPolicy::Primary => Source::Primary,
                 MonitorPolicy::Cursor => Source::Cursor(RawMouse::new(hwnd)?),
-                MonitorPolicy::Foreground => Source::Foreground {
-                    _events: ForegroundEvents::new(hwnd)?,
-                },
+                MonitorPolicy::Foreground => Source::Foreground(ForegroundEvents::new(hwnd)?),
             };
             self.request();
         }
@@ -205,11 +292,8 @@ impl Tracker {
                 self.request();
                 true
             }
-            (Source::Foreground { .. }, FOREGROUND_CHANGED) => {
-                // A posted wake can outlive a switch away from and back to this policy.
-                if FOREGROUND_WAKE.replace(Some(msg.hwnd)).is_none() {
-                    self.request();
-                }
+            (Source::Foreground(events), FOREGROUND_CHANGED) if events.take(msg) => {
+                self.request();
                 false
             }
             _ => false,
@@ -279,6 +363,8 @@ fn sample(policy: MonitorPolicy, cursor: impl FnOnce() -> Option<POINT>) -> Opti
         MonitorPolicy::Foreground => {
             // SAFETY: The HWND is opaque and may disappear between these queries.
             let hwnd = unsafe { GetForegroundWindow() };
+            #[cfg(test)]
+            tests::record_foreground(hwnd);
             external_window(hwnd)?;
             // SAFETY: USER32 chooses the nearest monitor even for an offscreen window.
             // Recheck activation after the visibility and geometry queries.
@@ -351,4 +437,4 @@ pub(super) fn external_window(hwnd: HWND) -> Option<WINDOWINFO> {
 
 #[cfg(test)]
 #[path = "app/tests/monitor_events.rs"]
-mod tests;
+pub(super) mod tests;

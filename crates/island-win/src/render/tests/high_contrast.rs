@@ -2,6 +2,7 @@ use super::*;
 use island_core::{activity::ExpandedViews, geometry::smooth_min, view::HighContrastPalette};
 use std::path::Path;
 
+mod absorption;
 mod segments;
 
 type TestResult = std::result::Result<(), crate::Error>;

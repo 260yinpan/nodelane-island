@@ -30,7 +30,6 @@ use windows::{
 };
 
 pub(crate) const CANCEL_PRESS: u32 = WM_APP + 4;
-const CURSOR_RECHECK: Duration = Duration::from_millis(50);
 
 fn cursor_position() -> Option<POINT> {
     #[cfg(test)]
@@ -60,6 +59,7 @@ struct App {
     redraw: bool,
     captured: Option<Gesture>,
     tracking_leave: bool,
+    #[cfg(test)]
     cursor_checked: Duration,
     stats: Stats,
     burst: Option<(usize, u32)>,
@@ -104,6 +104,7 @@ impl App {
             redraw: true,
             captured: None,
             tracking_leave: false,
+            #[cfg(test)]
             cursor_checked: Duration::ZERO,
             stats: Stats::default(),
             burst: None,
@@ -276,15 +277,8 @@ impl App {
             let now = start.elapsed();
             self.check_cursor_deadline(now)?;
             if let Input::MonitorPolicy(policy) = input {
-                let previous = self.tracker.policy();
                 if let Err(error) = self.tracker.set_policy(policy, self.render_window.0) {
                     tracing::warn!(%error, "monitor policy subscription failed");
-                } else if policy == MonitorPolicy::Cursor
-                    && previous != policy
-                    && self.user_expanded()
-                {
-                    // Cover the last motion before raw input registration took effect.
-                    self.sync_cursor(now)?;
                 }
             } else {
                 self.stage.handle(input, now);
@@ -327,11 +321,16 @@ impl App {
                     self.discard_renderer();
                 }
             }
-            if msg.hwnd == self.input_window.0 {
-                cursor_moved |= self
-                    .hook
-                    .as_ref()
-                    .is_some_and(|hook| hook.take_reading_cursor(&msg));
+            if msg.hwnd == self.input_window.0
+                || msg.hwnd.is_invalid()
+                    && matches!(
+                        msg.message,
+                        hook::MOVE
+                            | hook::DOWN
+                            | hook::POINTER_INTERACTION
+                            | hook::WINDOW_INTERACTION
+                    )
+            {
                 self.pointer_message(&msg, now)?;
             }
             // SAFETY: MSG came from this thread's queue.
@@ -340,6 +339,10 @@ impl App {
             }
         }
         let now = start.elapsed();
+        if let Some(hook) = &self.hook {
+            // Only the current activation can contribute a sample or an installation error.
+            cursor_moved |= hook.take_cursor_update()?;
+        }
         if cursor_moved && self.user_expanded() {
             self.sync_cursor(now)?;
         }
@@ -361,7 +364,7 @@ impl App {
     fn sync_hook(&mut self, now: Duration) -> Result<(), Error> {
         let expanded = self.stage.arbiter().decision().expanded.is_some();
         if expanded && self.hook.is_none() {
-            self.hook = Some(hook::OutsideHook::start(self.input_window.0)?);
+            self.hook = Some(hook::OutsideHook::start()?);
         }
         if !expanded {
             self.hook = None;
@@ -378,7 +381,6 @@ impl App {
 
     fn needs_reading_cursor(&self) -> bool {
         !self.test
-            && self.tracker.policy() == MonitorPolicy::Cursor
             && !self.tracking_leave
             && self.captured.is_none()
             && !self.stage.capturing()
@@ -387,48 +389,36 @@ impl App {
 
     fn sync_reading_cursor(&mut self, now: Duration) -> Result<(), Error> {
         let needed = self.needs_reading_cursor();
-        let Some(hook) = &mut self.hook else {
+        let Some(hook) = &self.hook else {
             return Ok(());
         };
         if needed == hook.reading_cursor() {
             return Ok(());
         }
-        hook.set_reading_cursor(needed)?;
+        hook.set_reading_cursor(needed);
         if needed {
-            // The hook thread has installed the registration. Sample once to cover
-            // motion since the lost TME, including reentry during the grace period.
+            // Publish interest before sampling. Installation supplies one more sample
+            // if the cursor moved before the worker's subscription was live.
             self.sync_cursor(now)?;
             if !self.needs_reading_cursor()
-                && let Some(hook) = &mut self.hook
+                && let Some(hook) = &self.hook
             {
-                hook.set_reading_cursor(false)?;
+                hook.set_reading_cursor(false);
             }
         }
         Ok(())
     }
 
-    fn cursor_deadline(&self) -> Option<Duration> {
-        if self.test || self.captured.is_some() || !self.user_expanded() {
-            return None;
-        }
-        // A pending collapse gets one final position check at its own deadline.
-        // Cursor has event-driven motion even outside the input HWND.
-        self.stage.collapse_deadline().or_else(|| {
-            (!self.tracking_leave && self.tracker.policy() != MonitorPolicy::Cursor)
-                .then_some(self.cursor_checked.saturating_add(CURSOR_RECHECK))
-        })
-    }
-
     fn input_deadline(&self) -> Option<Duration> {
-        self.stage
-            .next_deadline()
-            .into_iter()
-            .chain(self.cursor_deadline())
-            .min()
+        self.stage.next_deadline()
     }
 
     fn check_cursor_deadline(&mut self, now: Duration) -> Result<(), Error> {
-        if self.cursor_deadline().is_some_and(|at| at <= now) {
+        if !self.test
+            && self.captured.is_none()
+            && self.user_expanded()
+            && self.stage.collapse_deadline().is_some_and(|at| at <= now)
+        {
             self.sync_cursor(now)?;
             self.stage.expire(now);
             self.sync_hook(now)?;
@@ -459,7 +449,10 @@ impl App {
         if self.test || self.captured.is_some() {
             return Ok(());
         }
-        self.cursor_checked = now;
+        #[cfg(test)]
+        {
+            self.cursor_checked = now;
+        }
         let screen = cursor_position();
         let inside = screen.is_some_and(|p| self.input_at(p));
         self.track_leave(inside)?;
@@ -479,7 +472,6 @@ impl App {
     fn pointer_motion(&mut self, screen: POINT, now: Duration) -> Result<(), Error> {
         let p = self.display.point(screen);
         if !self.test && self.captured.is_none() {
-            self.cursor_checked = now;
             let inside = self.input_at(screen);
             if !inside && self.stage.frame().hit(p).is_some() {
                 // A covering HWND can receive the mouse while the global hook still reports moves.

@@ -145,7 +145,8 @@ fn monitor_move_inside_advance_consumes_new_geometry_before_the_next_idle_wake()
 }
 
 #[test]
-fn cursor_reading_uses_motion_and_only_the_one_shot_collapse_deadline() -> Result<(), Error> {
+fn reading_under_every_monitor_policy_uses_only_the_one_shot_collapse_deadline() -> Result<(), Error>
+{
     let _device = raw_mouse();
     let _desktop = init_desktop()?;
     let mut app = App::new(false)?;
@@ -166,7 +167,10 @@ fn cursor_reading_uses_motion_and_only_the_one_shot_collapse_deadline() -> Resul
             .screen(Point::new(rect.midpoint().x, rect.bottom() + offset))
     };
     let (margin, outside) = (point(6.), point(40.));
-    assert!(app.cursor_deadline().is_some());
+    assert!(app.input_deadline().is_none());
+    CURSOR.set(Some(Some(margin)));
+    app.sync_hook(now)?;
+    assert!(app.hook.as_ref().unwrap().reading_cursor());
     app.tracker
         .set_policy(MonitorPolicy::Cursor, app.render_window.0)?;
     CURSOR.set(Some(Some(margin)));
@@ -184,8 +188,8 @@ fn cursor_reading_uses_motion_and_only_the_one_shot_collapse_deadline() -> Resul
     app.tracker
         .set_policy(MonitorPolicy::Foreground, app.render_window.0)?;
     app.sync_hook(now)?;
-    assert!(!app.hook.as_ref().unwrap().reading_cursor());
-    assert_eq!(app.cursor_deadline(), Some(now + CURSOR_RECHECK));
+    assert!(app.hook.as_ref().unwrap().reading_cursor());
+    assert!(app.input_deadline().is_none());
     CURSOR.set(None);
     Ok(())
 }
@@ -247,6 +251,62 @@ fn unplug_falls_back_during_capture_updates_both_windows_pointer_and_fullscreen(
     }
     let _region = OwnedRegion::from_window(app.input_window.0);
     CURSOR.set(None);
+    Ok(())
+}
+
+#[test]
+fn hidden_monitor_move_and_unplug_keep_both_hwnds_asleep() -> Result<(), Error> {
+    let _desktop = init_desktop()?;
+    let mut app = App::new(false)?;
+    let mut now = Duration::ZERO;
+    settle(&mut app.stage, &mut now);
+    app.draw(false, now)?;
+    assert_eq!(visible_windows(&app), (true, true));
+    app.stage.handle(Input::Hidden(true), now);
+    settle(&mut app.stage, &mut now);
+    app.draw(false, now)?;
+    let presents = app.renderer.as_ref().unwrap().presents;
+    let frames = app.stats.frame;
+    assert!(presents > 0);
+    let assert_hidden = |app: &App| {
+        assert!(!app.windows_visible);
+        assert_eq!(visible_windows(app), (false, false));
+        assert!(app.stage.frame().blobs.is_empty());
+        assert_eq!(app.renderer.as_ref().unwrap().presents, presents);
+        assert_eq!(app.stats.frame, frames);
+    };
+    assert_hidden(&app);
+
+    let primary = app.display;
+    let mut secondary = primary;
+    let width = primary.rect.right - primary.rect.left;
+    for rect in [&mut secondary.rect, &mut secondary.work] {
+        rect.left -= width;
+        rect.right -= width;
+    }
+    // Use an unattached monitor identity with real HWNDs, including on single-screen hosts.
+    let unplugged = HMONITOR(std::ptr::without_provenance_mut(1));
+    assert!(!monitor_attached(unplugged));
+    app.apply_display(unplugged, secondary, now)?;
+    assert_eq!(app.target, unplugged);
+    assert_hidden(&app);
+    app.advance(0., now)?;
+    app.draw(false, now)?;
+    assert_hidden(&app);
+
+    app.environment(
+        &MSG {
+            wParam: WPARAM(WM_DISPLAYCHANGE as usize),
+            ..Default::default()
+        },
+        now,
+    )?;
+    assert_eq!(app.target, primary_monitor());
+    assert!(app.display == primary);
+    assert_hidden(&app);
+    app.advance(0., now)?;
+    app.draw(false, now)?;
+    assert_hidden(&app);
     Ok(())
 }
 

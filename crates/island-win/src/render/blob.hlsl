@@ -69,7 +69,8 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
                 shade = s + shade*(1-s);
             }
             float t = saturate(0.5 + p.y / max(2*b.half_size.y,1e-4));
-            strokes[i] = b.stroke.rgb * lerp(b.stroke.a,b.bottom,t) * b.opacity;
+            strokes[i] = high_contrast ? b.stroke.rgb
+                                       : b.stroke.rgb * lerp(b.stroke.a,b.bottom,t) * b.opacity;
             opacities[i] = b.opacity;
             if (d.x <= nearest) {
                 nearest = d.x;
@@ -93,16 +94,16 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
         }
         float d = distance_px(field);
         float cover = coverage(d);
+        float fill = max(base,cover*opacity);
         float4 ink = content.Load(int4(position.xy,group,0));
         float4 layer;
         if (high_contrast) {
-            // Partition the connected silhouette so even edge-to-edge ink leaves the solid rim visible.
+            // The rim takes its opacity from the whole connected silhouette.
             float inner = coverage(d + stroke_width);
-            float4 body = ink + float4(window_rgb,1)*max(base,opacity)*(1-ink.a);
-            layer = body*inner + float4(stroke,opacity)*(cover-inner);
+            float4 body = ink + float4(window_rgb,1)*fill*(1-ink.a);
+            layer = body*inner + float4(stroke,1)*fill*(1-inner);
         } else {
             float rim = cover-coverage(d+1);
-            float fill = max(base,cover*opacity);
             float alpha = fill + (1-fill)*shade;
             // Content carries its own animated opacity (including anchor absorption).
             float ink_a = ink.a*cover;

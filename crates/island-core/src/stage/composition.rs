@@ -102,7 +102,7 @@ impl<M: TextMeasurer> Stage<M> {
         // Hidden has no visible layout, but its Blobs must also reveal on the new monitor.
         let hidden_targets = self.concealed().then(|| self.targets());
         let targets = hidden_targets.as_deref().unwrap_or(&self.last_targets);
-        for body in &mut self.bodies {
+        self.bodies.retain_mut(|body| {
             if let Some(target) = targets.iter().find(|t| t.id == body.id) {
                 body.geom = BoxMotion::new(target.rect, target.radius);
                 // A narrower capsule can fold Segments into +K on this same frame.
@@ -115,12 +115,13 @@ impl<M: TextMeasurer> Stage<M> {
                 // Finish the in-flight handoff to its destination Segment on this monitor.
                 body.geom.snap_to_target();
             } else {
-                body.opacity.snap(0.);
+                return false;
             }
             body.remove_motion_effects();
             body.content_revision = body.content_revision.wrapping_add(1);
             body.dirty = true;
-        }
+            true
+        });
         self.content.move_to_monitor(&self.bodies);
         scene::bridges(&mut self.bodies, self.reduced, 0.);
         self.dirty = true;

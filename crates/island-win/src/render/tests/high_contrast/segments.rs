@@ -138,3 +138,74 @@ fn pointer_feedback_repaints_the_cached_segment_at_144_dpi() -> TestResult {
     }
     export(scale, "", frames)
 }
+
+#[test]
+fn reduced_idle_and_single_segment_hover_keep_the_rim_and_invert_the_content() -> TestResult {
+    for (scene, occupied) in [("reduced/idle", false), ("reduced/single", true)] {
+        let mut d = Desktop::new(2., true)?;
+        if occupied {
+            d.activity(
+                "audio",
+                1,
+                ActivityViews {
+                    compact_leading: Some(View::text("Audio", TextStyle::Label)),
+                    ..Default::default()
+                },
+            );
+        }
+        d.settle();
+        let dock = BlobId::Anchor(Anchor::Dock);
+        let contour = d.blob(dock).contour;
+        let normal = d.capture(None)?;
+        assert_eq!(d.pixel(&normal, contour.center), [0, 0, 0, 255]);
+        d.input(Input::Move(contour.center));
+        d.settle();
+        let normal_hover = d.capture(None)?;
+        assert_eq!(d.pixel(&normal_hover, contour.center), [41, 41, 41, 255]);
+        d.input(Input::Leave);
+        d.settle();
+
+        let rest = switch_palette(&mut d, Some(DARK))?;
+        d.input(Input::Move(contour.center));
+        d.advance(Duration::from_millis(79));
+        assert_restored(&rest, &d.capture(None)?);
+        d.settle();
+        let hover = d.capture(None)?;
+        assert_eq!(d.blob(dock).contour, contour, "reduced hover geometry");
+        for (image, bg, ink) in [
+            (&rest, DARK.window, DARK.window_text),
+            (&hover, DARK.highlight, DARK.highlight_text),
+        ] {
+            let r = contour.rect();
+            assert_outer_rim(&d, image, r, DARK);
+            for at in [
+                Point::new(contour.center.x, r.y + 1.),
+                Point::new(r.x + 1., contour.center.y),
+                Point::new(r.right() - 1., contour.center.y),
+            ] {
+                assert_eq!(d.pixel(image, at), bgra(DARK.window_text));
+            }
+            assert_eq!(d.pixel(image, contour.center), bgra(bg));
+            if occupied {
+                assert_text(&d, image, "Audio", bg, ink);
+            }
+        }
+        let restored_hover = switch_palette(&mut d, None)?;
+        assert_restored(&normal_hover, &restored_hover);
+        d.input(Input::Leave);
+        d.settle();
+        assert_restored(&normal, &d.capture(None)?);
+        export(
+            d.scale,
+            scene,
+            vec![
+                ("normal", normal),
+                ("normal-hover", normal_hover),
+                ("dark", rest),
+                ("dark-hover", hover),
+                ("restored-hover", restored_hover),
+            ],
+        )?;
+    }
+    Ok(())
+}

@@ -368,7 +368,7 @@ fn cursor_monitor_winevent_in_the_reading_margin_cancels_reentry_and_has_zero_id
                     (margin, Point::new(margin.x, r.bottom() + 13.))
                 })
             });
-            let first = cross_margin(desktop, outside, Some(margin), CursorMove::WinEvent);
+            let first = cross_margin(desktop, outside, Some(margin));
             // Reentry must cancel the deadline before expiry, without entering the HWND.
             desktop.until(move |s| {
                 assert!(is_open(s));
@@ -380,7 +380,7 @@ fn cursor_monitor_winevent_in_the_reading_margin_cancels_reentry_and_has_zero_id
             });
             idle_second(desktop, true);
             check_background_window_locations(desktop);
-            let next = cross_margin(desktop, outside, None, CursorMove::WinEvent);
+            let next = cross_margin(desktop, outside, None);
             await_collapse(desktop, next);
         },
     )
@@ -426,58 +426,85 @@ struct Countdown {
     missed_periods: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CursorMove {
-    Silent,
-    WinEvent,
+fn cursor_event(s: &Sample<'_>, point: Point) {
+    set_cursor(s, point);
+    // SAFETY: Notify the real hook for the private desktop's system cursor.
+    // Only the fixture's sampled point changes; no hardware input is injected.
+    unsafe {
+        NotifyWinEvent(
+            EVENT_OBJECT_LOCATIONCHANGE,
+            s.input,
+            OBJID_CURSOR.0,
+            CHILDID_SELF as i32,
+        )
+    };
 }
 
-impl CursorMove {
-    fn send(self, s: &Sample<'_>, point: Point) {
-        set_cursor(s, point);
-        if self == Self::WinEvent {
-            // SAFETY: Notify the real hook for the private desktop's system cursor.
-            // Only the fixture's sampled point changes; no hardware input is injected.
-            unsafe {
-                NotifyWinEvent(
-                    EVENT_OBJECT_LOCATIONCHANGE,
-                    s.input,
-                    OBJID_CURSOR.0,
-                    CHILDID_SELF as i32,
-                )
-            };
-        }
-    }
+#[test]
+fn late_hook_install_samples_the_last_motion_after_a_policy_switch() -> Result<(), Error> {
+    on_desktop(vec![activity("first", 1)], |desktop| {
+        let (entered, blocked) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let mut before = Some(Box::new(move || {
+            entered.send(hook::tests::current_worker()).unwrap();
+            let _ = gate.recv_timeout(Duration::from_secs(10));
+        }) as Box<dyn FnOnce() + Send>);
+        desktop.read(move |_| hook::tests::BEFORE_INSTALL.set(before.take()));
+        click_first(desktop);
+        let worker = blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+        let outside = desktop.until(|s| {
+            (is_open(s) && settled(s)).then(|| {
+                let r = contour(s, BlobId::Expanded(Anchor::Dock));
+                let x = r.midpoint().x;
+                mouse_message(s, WM_MOUSELEAVE, Point::new(x, r.bottom() + 6.));
+                Point::new(x, r.bottom() + 13.)
+            })
+        });
+        desktop
+            .input
+            .send(Input::MonitorPolicy(MonitorPolicy::Foreground))
+            .unwrap();
+        let mut release = Some(release);
+        let countdown = desktop.until(move |s| {
+            if let Some(resume) = release.take() {
+                assert!(is_open(s) && settled(s));
+                // No cursor event will follow this move. Only installation can sample it.
+                set_cursor(s, outside);
+                resume.send(()).expect("UI waited for hook setup");
+                return None;
+            }
+            Some(Countdown {
+                deadline: s.stage.collapse_deadline()?,
+                frames: s.stats.frame,
+                presents: s.presents(),
+                missed_periods: s.stats.dropped,
+            })
+        });
+        await_collapse(desktop, countdown);
+        hook::tests::assert_exited(worker);
+    })
 }
 
-fn cross_margin(
-    desktop: &Desktop,
-    outside: Point,
-    return_to: Option<Point>,
-    movement: CursorMove,
-) -> Countdown {
+fn cross_margin(desktop: &Desktop, outside: Point, return_to: Option<Point>) -> Countdown {
     let mut moved = None;
     desktop.until(move |s| {
         assert!(is_open(s));
         let Some((at, timeouts)) = moved else {
             assert!(s.stage.collapse_deadline().is_none());
-            movement.send(s, outside);
+            cursor_event(s, outside);
             moved = Some((s.now, WAITS.get().timeouts));
             return None;
         };
         let deadline = s.stage.collapse_deadline()?;
-        assert_eq!(
-            WAITS.get().timeouts > timeouts,
-            movement == CursorMove::Silent
-        );
+        assert_eq!(WAITS.get().timeouts, timeouts);
         assert!(deadline >= at + COLLAPSE_DELAY && deadline <= s.now + COLLAPSE_DELAY);
         assert!(s.stage.is_settled(), "measure from the settled Expanded");
         if let Some(p) = return_to {
             assert!(s.now < deadline && !in_region(s, p));
-            movement.send(s, p);
+            cursor_event(s, p);
         }
         eprintln!(
-            "{movement:?}_exit_ms={} collapse_remaining_ms={}",
+            "cursor_event_exit_ms={} collapse_remaining_ms={}",
             (s.now - at).as_millis(),
             deadline.saturating_sub(s.now).as_millis()
         );
@@ -510,8 +537,7 @@ fn await_collapse(desktop: &Desktop, start: Countdown) {
 }
 
 #[test]
-fn silent_exit_from_the_input_region_rechecks_the_margin_and_cancels_on_return() -> Result<(), Error>
-{
+fn primary_reading_margin_is_idle_and_the_deadline_samples_a_silent_return() -> Result<(), Error> {
     on_desktop(vec![activity("first", 1)], |desktop| {
         click_first(desktop);
         let (inside, margin, return_to, outside) = desktop.until(|s| {
@@ -550,48 +576,45 @@ fn silent_exit_from_the_input_region_rechecks_the_margin_and_cancels_on_return()
             Some((inside, margin, return_to, outside))
         });
         idle_second(desktop, true);
-        let (left_at, timeouts) = desktop.read(move |s| {
+        desktop.read(move |s| {
             assert!(in_region(s, inside));
             mouse_message(s, WM_MOUSELEAVE, margin);
-            (s.now, WAITS.get().timeouts)
         });
-        desktop.until(move |s| {
-            assert!(is_open(s) && s.stage.collapse_deadline().is_none());
-            if s.now - left_at < COLLAPSE_DELAY {
-                return None;
-            }
-            assert!(WAITS.get().timeouts > timeouts);
-            eprintln!(
-                "margin_hold_ms={} expanded=true",
-                (s.now - left_at).as_millis()
-            );
-            Some(())
+        idle_second(desktop, true);
+        let old = cross_margin(desktop, outside, None);
+        desktop.read(move |s| {
+            assert!(s.now < old.deadline);
+            set_cursor(s, return_to);
         });
-        let old = cross_margin(desktop, outside, Some(return_to), CursorMove::Silent);
         desktop.until(move |s| {
             assert!(is_open(s), "return to the margin failed to cancel collapse");
             (s.now >= old.deadline && s.stage.collapse_deadline().is_none()).then_some(())
         });
-        let next = cross_margin(desktop, outside, None, CursorMove::Silent);
+        let next = cross_margin(desktop, outside, None);
         await_collapse(desktop, next);
         idle_second(desktop, false);
     })
 }
 
 #[test]
-fn fully_migrated_left_segment_keeps_a_stationary_click_then_collapses_on_a_silent_move()
--> Result<(), Error> {
-    stationary_click(MonitorPolicy::Primary, CursorMove::Silent)
+fn primary_winevent_observes_exit_from_a_migrated_segments_original_click() -> Result<(), Error> {
+    stationary_click(MonitorPolicy::Primary)
 }
 
 #[test]
 fn cursor_monitor_winevent_observes_exit_from_a_migrated_segments_original_click()
 -> Result<(), Error> {
     let _device = super::monitor::raw_mouse();
-    stationary_click(MonitorPolicy::Cursor, CursorMove::WinEvent)
+    stationary_click(MonitorPolicy::Cursor)
 }
 
-fn stationary_click(policy: MonitorPolicy, movement: CursorMove) -> Result<(), Error> {
+#[test]
+fn foreground_winevent_observes_exit_from_a_migrated_segments_original_click() -> Result<(), Error>
+{
+    stationary_click(MonitorPolicy::Foreground)
+}
+
+fn stationary_click(policy: MonitorPolicy) -> Result<(), Error> {
     let mut first = activity("first", 2);
     let Input::Command(HostCommand::Upsert(a)) = &mut first else {
         unreachable!()
@@ -636,8 +659,72 @@ fn stationary_click(policy: MonitorPolicy, movement: CursorMove) -> Result<(), E
                 );
             });
             let outside = Point::new(click.x - 24., click.y);
-            let deadline = cross_margin(desktop, outside, None, movement);
+            let deadline = cross_margin(desktop, outside, None);
             await_collapse(desktop, deadline);
+        },
+    )
+}
+
+#[test]
+fn foreground_monitor_external_locations_leave_the_idle_ui_asleep() -> Result<(), Error> {
+    use crate::monitor::tests::{FOREGROUND_SAMPLE, external_events};
+
+    let _device = super::monitor::raw_mouse();
+    on_desktop(
+        vec![
+            Input::MonitorPolicy(MonitorPolicy::Foreground),
+            Input::MonitorPolicy(MonitorPolicy::Cursor),
+            Input::MonitorPolicy(MonitorPolicy::Foreground),
+            activity("first", 1),
+        ],
+        |desktop| {
+            idle_second(desktop, false);
+            let snapshot = |s: &Sample<'_>| {
+                (
+                    WAITS.get(),
+                    REMOVED_MESSAGES.get(),
+                    FOREGROUND_SAMPLE.get().0,
+                    s.stats.frame,
+                    s.presents(),
+                )
+            };
+            let (before, messages, samples, frames, presents) = desktop.read(snapshot);
+            assert!(
+                samples >= 2,
+                "the UI did not sample both Foreground installations"
+            );
+            external_events(desktop.ui, None).unwrap();
+            let (after, received, sampled, drawn, presented) = desktop.read(snapshot);
+            // The end observation is the only UI message and the only completed wait.
+            assert_eq!(
+                after.infinite,
+                before.infinite + 1,
+                "{before:?} -> {after:?}"
+            );
+            assert_eq!(after.queue_wakes, before.queue_wakes + 1);
+            assert_eq!(after.mailbox_wakes, before.mailbox_wakes);
+            assert_eq!(
+                (after.finite, after.timeouts),
+                (before.finite, before.timeouts)
+            );
+            assert_eq!(received, messages + 1);
+            assert_eq!((sampled, drawn, presented), (samples, frames, presents));
+
+            // A subsequent activation from the same desktop must wake the production
+            // loop. Its event HWND already lost activation when the worker observes it.
+            external_events(desktop.ui, Some(EVENT_SYSTEM_FOREGROUND)).unwrap();
+            desktop.until(move |s| {
+                let (count, observed) = FOREGROUND_SAMPLE.get();
+                (count > samples).then(|| {
+                    assert_eq!(count, samples + 1);
+                    // SAFETY: Read the same desktop as the production UI's foreground sample.
+                    assert_eq!(observed, unsafe { GetForegroundWindow() });
+                    assert_eq!((s.stats.frame, s.presents()), (frames, presents));
+                })
+            });
+            eprintln!(
+                "external_locations=72 extra_ui_wakes=0 frames={frames}->{drawn} presents={presents}->{presented} activation_resamples=1"
+            );
         },
     )
 }

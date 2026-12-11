@@ -240,10 +240,12 @@ impl Track {
         for s in [&mut self.alpha, &mut self.scale, &mut self.blur] {
             s.advance(dt, preset, Limits::NORMALIZED);
         }
-        if self.alpha.value == 0.
-            && self.alpha.is_settled()
-            && let Some(next) = self.handoff.take()
-        {
+        if self.alpha.value == 0. && self.alpha.is_settled() {
+            self.finish_handoff();
+        }
+    }
+    fn finish_handoff(&mut self) {
+        if let Some(next) = self.handoff.take() {
             self.geom = BoxMotion::new(next.local, next.item.radius);
             self.alpha.target = next.item.opacity;
             self.progress.snap(value(&next.item.paint));
@@ -286,16 +288,25 @@ pub(crate) struct Content {
 
 impl Content {
     pub fn move_to_monitor(&mut self, bodies: &[Body]) {
-        for track in &mut self.tracks {
-            track.geom.snap_to_target();
-            // Frozen source and destination centers belong to the previous monitor.
-            track.fixed_center = None;
-            if let Some(next) = &mut track.handoff
-                && let Some(body) = bodies.iter().find(|b| b.id == next.blob)
-            {
-                next.center = body.geom.center();
+        self.tracks.retain_mut(|track| {
+            let source_survives = bodies.iter().any(|b| b.id == track.blob);
+            if let Some(next) = &mut track.handoff {
+                let Some(dest) = bodies.iter().find(|b| b.id == next.blob) else {
+                    return false;
+                };
+                next.center = dest.geom.center();
+                if !source_survives {
+                    // Only the incoming half of this reduced-motion fade survives the move.
+                    track.alpha.snap(0.);
+                    track.finish_handoff();
+                }
+            } else if !source_survives {
+                return false;
             }
-        }
+            track.geom.snap_to_target();
+            track.fixed_center = None;
+            true
+        });
     }
 
     pub fn discard_expansion(&mut self) {

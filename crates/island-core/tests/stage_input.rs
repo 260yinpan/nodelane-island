@@ -290,12 +290,16 @@ fn saved_placement_restores_after_end_fullscreen_and_work_area_change() {
     assert!(h.stage.drain_events().next().is_none());
 }
 
-#[test]
-fn switching_monitors_reflows_detached_groups_before_the_first_frame() {
-    let next = Viewport {
+fn small_monitor() -> Viewport {
+    Viewport {
         monitor: Rect::new(0., 0., 640., 400.),
         work: Rect::new(48., 0., 592., 360.),
-    };
+    }
+}
+
+#[test]
+fn switching_monitors_reflows_detached_groups_before_the_first_frame() {
+    let next = small_monitor();
     for hidden in [false, true] {
         let mut h = Host::new(false);
         // Well-separated on the original monitor, these Placements collide on the smaller one.
@@ -345,6 +349,82 @@ fn switching_monitors_reflows_detached_groups_before_the_first_frame() {
             assert_eq!(h.blob(&id).contour.center, center);
         }
         assert!(h.stage.drain_events().next().is_none());
+    }
+}
+
+#[test]
+fn switching_monitors_discards_a_retiring_detached_blob_and_its_animation() {
+    let dock = BlobId::Anchor(Anchor::Dock);
+    for reduced in [true, false] {
+        let mut h = Host::new(reduced);
+        h.input(restore(id("parked"), Placement::clamped(0.9, 0.9)));
+        h.upsert(snapshot("parked", 1));
+        h.ticks(240);
+        let parked = BlobId::Anchor(h.anchor("parked"));
+        h.input(Input::Command(HostCommand::End(id("parked"))));
+        h.tick();
+        assert!(h.blob(&parked).opacity > 0.);
+
+        h.stage.move_to_monitor(small_monitor(), h.now);
+        let frame = h.stage.frame();
+        assert_eq!(frame.blobs.len(), 1);
+        assert_eq!(frame.blobs[0].id, dock);
+        assert_eq!(frame.clusters.len(), 1);
+        assert!(
+            h.stage.is_settled(),
+            "the removed Detached Blob still requests frames"
+        );
+        assert_eq!(h.ticks(120), 1, "only the new viewport needs a frame");
+    }
+}
+
+#[test]
+fn switching_monitors_during_collapse_keeps_the_keyed_destination_only() {
+    let dock = BlobId::Anchor(Anchor::Dock);
+    let expanded = BlobId::Expanded(Anchor::Dock);
+    for reduced in [true, false] {
+        let mut h = Host::new(reduced);
+        let mut activity = snapshot("music", 1);
+        activity.views.compact_leading = Some(View::text("title", TextStyle::Label).key("title"));
+        activity.views.expanded.center = Some(View::text("title", TextStyle::Title).key("title"));
+        activity.views.expanded.trailing = Some(View::text("details", TextStyle::Label));
+        h.upsert(activity);
+        h.ticks(240);
+        h.click(h.segment_center("music"));
+        h.ticks(240);
+        let mut source = Vec::new();
+        h.stage.draw_commands(|c| {
+            if let Paint::Text(run) = c.paint {
+                assert_eq!(c.blob, &expanded);
+                assert_eq!(c.opacity, 1.);
+                source.push(run.text.content.as_ref());
+            }
+        });
+        assert!(source.contains(&"title") && source.contains(&"details"));
+        h.input(Input::OutsideDown);
+        h.tick();
+        assert!(h.blob(&expanded).opacity > 0.);
+
+        h.stage.move_to_monitor(small_monitor(), h.now);
+        let mut title_opacity = None;
+        for _ in 0..180 {
+            let frame = h.stage.frame();
+            assert_eq!(frame.blobs.len(), 1);
+            assert_eq!(frame.blobs[0].id, dock);
+            assert_eq!(frame.clusters.len(), 1);
+            title_opacity = None;
+            h.stage.draw_commands(|c| {
+                if let Paint::Text(run) = c.paint {
+                    assert_eq!(run.text.content.as_ref(), "title");
+                    assert_eq!(c.path.slot, Slot::CompactLeading);
+                    assert!(h.blob(&dock).contour.sdf(c.rect.midpoint()) <= 0.);
+                    assert!(title_opacity.replace(c.opacity).is_none());
+                }
+            });
+            h.tick();
+        }
+        assert_eq!(title_opacity, Some(1.));
+        assert_eq!(h.ticks(120), 0);
     }
 }
 

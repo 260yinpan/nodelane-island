@@ -2,6 +2,7 @@ use crate::Error;
 use std::{
     cell::OnceCell,
     num::NonZeroU32,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -14,7 +15,10 @@ use windows::{
         Foundation::*,
         System::{
             LibraryLoader::GetModuleHandleW,
-            Threading::{GetCurrentProcessId, GetCurrentThreadId},
+            Threading::{
+                CreateEventW, GetCurrentProcessId, GetCurrentThreadId, INFINITE, OpenThread,
+                SetEvent, THREAD_QUERY_LIMITED_INFORMATION,
+            },
         },
         UI::{
             Accessibility::{HWINEVENTHOOK, SetWinEventHook},
@@ -29,7 +33,7 @@ pub(crate) const DOWN: u32 = WM_APP + 3;
 pub(crate) const POINTER_INTERACTION: u32 = WM_APP + 9;
 pub(crate) const WINDOW_INTERACTION: u32 = WM_APP + 10;
 const READING_CURSOR: u32 = WM_APP + 16;
-const SET_READING_CURSOR: u32 = WM_APP + 17;
+pub(super) const INSTALLED: u32 = WM_APP + 17;
 const _: () = assert!(isize::BITS == 64, "hook points require a 64-bit LPARAM");
 const INTERACTION_EVENTS: [u32; 5] = [
     EVENT_SYSTEM_FOREGROUND,
@@ -40,7 +44,7 @@ const INTERACTION_EVENTS: [u32; 5] = [
 ];
 
 thread_local! {
-    static DESTINATION: OnceCell<(HWND, Arc<HookMessages>)> = const { OnceCell::new() };
+    static DESTINATION: OnceCell<Arc<HookMessages>> = const { OnceCell::new() };
 }
 
 fn pack_point(point: POINT) -> u64 {
@@ -76,11 +80,8 @@ impl HookInput {
 
     fn post(self) {
         DESTINATION.with(|destination| {
-            if let Some((window, messages)) = destination.get() {
-                messages.forward(self, |msg, w, l| {
-                    // SAFETY: The UI retains the HWND until unhook and all payloads are integers.
-                    unsafe { PostMessageW(Some(*window), msg, w, l) }.is_ok()
-                });
+            if let Some(messages) = destination.get() {
+                messages.forward(self, |msg, w, l| messages.post(msg, w, l));
             }
         });
     }
@@ -141,6 +142,8 @@ impl InteractionEvent {
     }
 
     fn input(self, hwnd: HWND) -> Option<HookInput> {
+        #[cfg(test)]
+        tests::window_query(hwnd);
         let source_pid = visible_window_pid(hwnd)?;
         // SAFETY: USER32 validates these window handles. All calls query window state or
         // write the current screen coordinates to local storage on the hook thread.
@@ -173,6 +176,11 @@ fn visible_window_pid(hwnd: HWND) -> Option<NonZeroU32> {
 
 struct HookMessages {
     activation: usize,
+    ui: u32,
+    _ui_thread: OwnedHandle,
+    stop: OwnedHandle,
+    stopped: AtomicBool,
+    reading: AtomicBool,
     latest_move: AtomicU64,
     pending: AtomicBool,
     reading_pending: AtomicBool,
@@ -184,12 +192,36 @@ impl HookMessages {
         let activation = NEXT_ACTIVATION
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| Error::Check("outside hook activation IDs exhausted"))?;
+        // SAFETY: Pin the calling UI thread object while its ID is a post target. The unnamed
+        // stop event belongs to this activation, including before the worker has a queue.
+        let (ui, thread, stop) = unsafe {
+            let ui = GetCurrentThreadId();
+            let thread = OwnedHandle::from_raw_handle(
+                OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, ui)?.0,
+            );
+            let stop = OwnedHandle::from_raw_handle(CreateEventW(None, true, false, None)?.0);
+            (ui, thread, stop)
+        };
         Ok(Self {
             activation,
+            ui,
+            _ui_thread: thread,
+            stop,
+            stopped: AtomicBool::new(false),
+            reading: AtomicBool::new(false),
             latest_move: AtomicU64::new(0),
             pending: AtomicBool::new(false),
             reading_pending: AtomicBool::new(false),
         })
+    }
+
+    fn post(&self, msg: u32, w: WPARAM, l: LPARAM) -> bool {
+        if self.stopped.load(Ordering::Acquire) {
+            return false;
+        }
+        // SAFETY: Only scalar thread messages are posted. No UI HWND or borrowed data can
+        // outlive the expansion. The receiver checks the activation before accepting input.
+        unsafe { PostThreadMessageW(self.ui, msg, w, l) }.is_ok()
     }
 
     fn forward(&self, input: HookInput, post: impl FnOnce(u32, WPARAM, LPARAM) -> bool) {
@@ -207,9 +239,13 @@ impl HookMessages {
                 return;
             }
             HookInput::ReadingCursor => {
-                post_once(&self.reading_pending, || {
-                    post(READING_CURSOR, WPARAM(self.activation), LPARAM(0))
-                });
+                // The UI consumes the flag after draining its queue. Keep it set even
+                // if the wake could not be posted because the queue was already full.
+                if self.reading.load(Ordering::Acquire)
+                    && !self.reading_pending.swap(true, Ordering::AcqRel)
+                {
+                    post(READING_CURSOR, WPARAM(self.activation), LPARAM(0));
+                }
                 return;
             }
             HookInput::Down(point) => (DOWN, point),
@@ -238,8 +274,8 @@ impl HookMessages {
         Some(unpack_point(self.latest_move.load(Ordering::Relaxed)))
     }
 
-    fn take_reading_cursor(&self, msg: &MSG) -> bool {
-        self.matches(msg, READING_CURSOR) && self.reading_pending.swap(false, Ordering::Acquire)
+    fn take_reading_cursor(&self) -> bool {
+        self.reading_pending.swap(false, Ordering::Acquire) && self.reading.load(Ordering::Acquire)
     }
 
     fn take_down(&self, msg: &MSG) -> Option<POINT> {
@@ -253,6 +289,7 @@ impl HookMessages {
     }
 }
 
+// SAFETY: USER32 invokes this low-level mouse hook on its installing thread.
 unsafe extern "system" fn mouse(code: i32, key: WPARAM, data: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         // SAFETY: USER32 supplies a live MSLLHOOKSTRUCT for the duration of HC_ACTION.
@@ -265,6 +302,7 @@ unsafe extern "system" fn mouse(code: i32, key: WPARAM, data: LPARAM) -> LRESULT
     unsafe { CallNextHookEx(None, code, key, data) }
 }
 
+// SAFETY: OUTOFCONTEXT delivers these scalar WinEvent arguments to the installing thread.
 unsafe extern "system" fn window_interaction(
     _: HWINEVENTHOOK,
     event: u32,
@@ -281,6 +319,7 @@ unsafe extern "system" fn window_interaction(
     }
 }
 
+// SAFETY: Only scalar cursor identities from the OUTOFCONTEXT callback are inspected.
 unsafe extern "system" fn reading_cursor(
     _: HWINEVENTHOOK,
     event: u32,
@@ -321,15 +360,13 @@ fn reading_cursor_hook() -> Result<Owned<HWINEVENTHOOK>, Error> {
     Ok(unsafe { Owned::new(hook) })
 }
 
-fn run_hook_thread(
-    ready: &mpsc::SyncSender<Result<u32, Error>>,
-    reading_ack: &mpsc::SyncSender<Result<(), Error>>,
-) -> Result<(), Error> {
-    // SAFETY: This thread owns the queue and both callbacks run on it. Each successful
-    // registration has a unique Owned guard dropped on this thread, including on setup errors.
+fn run_hook_thread(messages: &HookMessages, installed: impl FnOnce()) -> Result<(), Error> {
+    if messages.stopped.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    // SAFETY: All registrations and their callbacks belong to this pumping thread. Every
+    // successful registration has an Owned guard, including on partial setup failure.
     unsafe {
-        let mut msg = MSG::default();
-        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
         let module = GetModuleHandleW(None)?;
         let _mouse = Owned::new(SetWindowsHookExW(
             WH_MOUSE_LL,
@@ -355,101 +392,100 @@ fn run_hook_thread(
             }
             events.push(Owned::new(hook));
         }
-        if ready.send(Ok(GetCurrentThreadId())).is_ok() {
-            let mut reading = None;
-            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-                if msg.hwnd.is_invalid() && msg.message == SET_READING_CURSOR {
-                    let next = if msg.wParam.0 == 0 {
-                        Ok(None)
-                    } else {
-                        reading_cursor_hook().map(Some)
-                    };
-                    let _ = reading_ack.send(next.map(|hook| reading = hook));
-                } else {
-                    DispatchMessageW(&msg);
+        let _reading = reading_cursor_hook()?;
+        installed();
+        let mut msg = MSG::default();
+        let stop = [HANDLE(messages.stop.as_raw_handle())];
+        while !messages.stopped.load(Ordering::Acquire) {
+            match MsgWaitForMultipleObjectsEx(
+                Some(&stop),
+                INFINITE,
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            ) {
+                WAIT_OBJECT_0 => break,
+                WAIT_FAILED => return Err(windows::core::Error::from_thread().into()),
+                _ => {
+                    if PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        if msg.message == WM_QUIT {
+                            break;
+                        }
+                        DispatchMessageW(&msg);
+                    }
                 }
             }
-            drop(reading);
         }
     }
     Ok(())
 }
 
 pub(crate) struct OutsideHook {
-    id: u32,
     messages: Arc<HookMessages>,
-    reading: bool,
-    reading_ack: mpsc::Receiver<Result<(), Error>>,
-    thread: Option<thread::JoinHandle<()>>,
+    installation: mpsc::Receiver<Result<(), Error>>,
 }
 
 impl OutsideHook {
-    pub fn start(window: HWND) -> Result<Self, Error> {
-        let target = window.0 as usize;
+    #[cfg(test)]
+    pub fn activation(&self) -> usize {
+        self.messages.activation
+    }
+
+    pub fn start() -> Result<Self, Error> {
         let messages = Arc::new(HookMessages::new()?);
-        let sender = Arc::clone(&messages);
-        let (ready, rx) = mpsc::sync_channel(1);
-        let (ack, reading_ack) = mpsc::sync_channel(1);
+        let worker = Arc::clone(&messages);
+        let (status, installation) = mpsc::channel();
         #[cfg(test)]
-        // SAFETY: The test UI owns its desktop until the hook thread has joined.
-        let desktop = unsafe {
-            windows::Win32::System::StationsAndDesktops::GetThreadDesktop(GetCurrentThreadId())?.0
-                as usize
-        };
-        let thread = thread::Builder::new()
+        let desktop = tests::WorkerDesktop::current()?;
+        #[cfg(test)]
+        let before_install = tests::BEFORE_INSTALL.take();
+        thread::Builder::new()
             .name("Island outside click".into())
             .spawn(move || {
-                #[cfg(test)]
-                {
-                    use windows::Win32::System::StationsAndDesktops::{HDESK, SetThreadDesktop};
-                    // SAFETY: Attach this fresh thread to the fixture's UI desktop before creating a queue.
-                    if let Err(error) = unsafe { SetThreadDesktop(HDESK(desktop as *mut _)) } {
-                        let _ = ready.send(Err(error.into()));
-                        return;
-                    }
-                }
-                DESTINATION.with(|destination| {
-                    destination.get_or_init(|| (HWND(target as *mut _), sender));
+                DESTINATION.with(|dest| {
+                    dest.get_or_init(|| Arc::clone(&worker));
                 });
-                if let Err(error) = run_hook_thread(&ready, &ack) {
-                    let _ = ready.send(Err(error));
+                let report = |result| {
+                    // Publish before waking. Even a full posted-message queue already wakes
+                    // the UI, which drains the active installation's status after its batch.
+                    if status.send(result).is_ok() {
+                        worker.post(INSTALLED, WPARAM(worker.activation), LPARAM(0));
+                    }
+                };
+                let run = || run_hook_thread(&worker, || report(Ok(())));
+                #[cfg(test)]
+                let run = || {
+                    desktop.enter(|| {
+                        if let Some(before) = before_install {
+                            before();
+                        }
+                        run()
+                    })
+                };
+                if let Err(error) = run() {
+                    report(Err(error));
                 }
             })?;
-        let id = rx
-            .recv()
-            .map_err(|_| Error::Check("outside hook thread exited during setup"))??;
         Ok(Self {
-            id,
             messages,
-            reading: false,
-            reading_ack,
-            thread: Some(thread),
+            installation,
         })
     }
 
     pub fn reading_cursor(&self) -> bool {
-        self.reading
+        self.messages.reading.load(Ordering::Acquire)
     }
 
-    pub fn set_reading_cursor(&mut self, enabled: bool) -> Result<(), Error> {
-        // SAFETY: start confirmed this dedicated queue. Only the UI requests changes.
-        unsafe {
-            PostThreadMessageW(
-                self.id,
-                SET_READING_CURSOR,
-                WPARAM(usize::from(enabled)),
-                LPARAM(0),
-            )?
-        };
-        self.reading_ack
-            .recv()
-            .map_err(|_| Error::Check("outside hook thread exited during cursor registration"))??;
-        self.reading = enabled;
-        Ok(())
+    pub fn set_reading_cursor(&self, enabled: bool) {
+        self.messages.reading.store(enabled, Ordering::Release);
     }
 
-    pub fn take_reading_cursor(&self, msg: &MSG) -> bool {
-        self.messages.take_reading_cursor(msg) && self.reading
+    pub fn take_cursor_update(&self) -> Result<bool, Error> {
+        let mut sample = self.messages.take_reading_cursor();
+        for result in self.installation.try_iter() {
+            result?;
+            sample = true;
+        }
+        Ok(sample)
     }
 
     /// Consumes this installation's MOVE and returns the latest signed screen coordinates.
@@ -470,33 +506,109 @@ impl OutsideHook {
 
 impl Drop for OutsideHook {
     fn drop(&mut self) {
-        // SAFETY: start confirms creation of this dedicated thread's message queue.
+        self.messages.stopped.store(true, Ordering::Release);
+        // SAFETY: Both ends retain this event until the worker's RAII unhooks are done.
         unsafe {
-            let _ = PostThreadMessageW(self.id, WM_QUIT, WPARAM(0), LPARAM(0));
-        }
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            let _ = SetEvent(HANDLE(self.messages.stop.as_raw_handle()));
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::native::{Window, init_desktop};
-    use windows::core::w;
+    use std::cell::Cell;
+    use windows::{
+        Win32::System::{
+            StationsAndDesktops::*,
+            Threading::{GetCurrentProcess, THREAD_SYNCHRONIZE, WaitForSingleObject},
+        },
+        core::w,
+    };
+
+    type Probe = Box<dyn FnOnce() + Send>;
+    thread_local! {
+        pub(crate) static BEFORE_INSTALL: Cell<Option<Probe>> = const { Cell::new(None) };
+        pub(crate) static WINDOW_QUERY: Cell<Option<(usize, Probe)>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn window_query(hwnd: HWND) {
+        if let Some((source, query)) = WINDOW_QUERY.take() {
+            if source == hwnd.0 as usize {
+                query();
+            } else {
+                WINDOW_QUERY.set(Some((source, query)));
+            }
+        }
+    }
+
+    pub(crate) fn current_worker() -> OwnedHandle {
+        // SAFETY: This test observer takes its own synchronizable handle to the calling worker.
+        unsafe {
+            OwnedHandle::from_raw_handle(
+                OpenThread(THREAD_SYNCHRONIZE, false, GetCurrentThreadId())
+                    .unwrap()
+                    .0,
+            )
+        }
+    }
+
+    pub(crate) fn assert_exited(worker: OwnedHandle) {
+        // SAFETY: The test controller owns the thread handle throughout this bounded wait.
+        assert_eq!(
+            unsafe { WaitForSingleObject(HANDLE(worker.as_raw_handle()), 5000) },
+            WAIT_OBJECT_0
+        );
+    }
+
+    pub(super) struct WorkerDesktop(Owned<HDESK>);
+
+    // SAFETY: This unique duplicate is transferred to one fresh thread. The worker
+    // restores its original desktop before closing the duplicate.
+    unsafe impl Send for WorkerDesktop {}
+
+    impl WorkerDesktop {
+        pub(super) fn current() -> Result<Self, Error> {
+            // SAFETY: Duplicate this UI thread's desktop while it is still live. The
+            // fixture may destroy its windows and close its own handle before setup runs.
+            unsafe {
+                let process = GetCurrentProcess();
+                let desktop = GetThreadDesktop(GetCurrentThreadId())?;
+                let mut copy = HANDLE::default();
+                DuplicateHandle(
+                    process,
+                    HANDLE(desktop.0),
+                    process,
+                    &mut copy,
+                    0,
+                    false,
+                    DUPLICATE_SAME_ACCESS,
+                )?;
+                Ok(Self(Owned::new(HDESK(copy.0))))
+            }
+        }
+
+        pub(super) fn enter(self, run: impl FnOnce() -> Result<(), Error>) -> Result<(), Error> {
+            // SAFETY: The fresh thread owns no windows or hooks yet. run releases all its
+            // registrations on return, before restoring this thread's original desktop.
+            unsafe {
+                let previous = GetThreadDesktop(GetCurrentThreadId())?;
+                SetThreadDesktop(*self.0)?;
+                let result = run();
+                SetThreadDesktop(previous)?;
+                result
+            }
+        }
+    }
 
     #[test]
     fn reading_cursor_events_accept_only_cursor_self_and_coalesce_until_consumption()
     -> Result<(), Error> {
         let _desktop = init_desktop()?;
-        let window = Window::new(
-            w!("Island reading cursor"),
-            WINDOW_EX_STYLE(0),
-            RECT::default(),
-        )?;
         let messages = Arc::new(HookMessages::new()?);
-        DESTINATION.with(|dest| assert!(dest.set((window.0, Arc::clone(&messages))).is_ok()));
+        messages.reading.store(true, Ordering::Release);
+        DESTINATION.with(|dest| assert!(dest.set(Arc::clone(&messages)).is_ok()));
         let send = |event, object, child| {
             // SAFETY: Only scalar MSAA identities are supplied. The system cursor needs no source HWND.
             unsafe {
@@ -513,18 +625,10 @@ mod tests {
         };
         let take = || {
             let mut msg = MSG::default();
-            // SAFETY: Drain only this fixture's private notification on its live destination HWND.
-            unsafe {
-                PeekMessageW(
-                    &mut msg,
-                    Some(window.0),
-                    READING_CURSOR,
-                    READING_CURSOR,
-                    PM_REMOVE,
-                )
-            }
-            .as_bool()
-            .then_some(msg)
+            // SAFETY: Drain only this fixture thread's private notification.
+            unsafe { PeekMessageW(&mut msg, None, READING_CURSOR, READING_CURSOR, PM_REMOVE) }
+                .as_bool()
+                .then_some(msg)
         };
         send(EVENT_OBJECT_SHOW, OBJID_CURSOR.0, 0);
         send(EVENT_OBJECT_LOCATIONCHANGE, OBJID_CARET.0, 0);
@@ -539,9 +643,10 @@ mod tests {
                 );
             }
             let msg = take().expect("cursor motion posted a recheck");
+            assert!(messages.matches(&msg, READING_CURSOR));
             assert!(take().is_none());
-            assert!(messages.take_reading_cursor(&msg));
-            assert!(!messages.take_reading_cursor(&msg));
+            assert!(messages.take_reading_cursor());
+            assert!(!messages.take_reading_cursor());
         }
         Ok(())
     }

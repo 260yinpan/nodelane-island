@@ -889,7 +889,7 @@ fn dpi_monitor_change_moves_full_monitor_render_and_work_area_input() -> Result<
 }
 
 #[test]
-fn motion_in_the_leave_margin_postpones_the_next_cursor_check() -> Result<(), Error> {
+fn motion_in_the_reading_margin_keeps_primary_idle_without_a_deadline() -> Result<(), Error> {
     let _desktop = init_desktop()?;
     let mut app = App::new(false)?;
     let mut now = Duration::ZERO;
@@ -911,11 +911,11 @@ fn motion_in_the_leave_margin_postpones_the_next_cursor_check() -> Result<(), Er
     let margin = app
         .display
         .screen(Point::new(rect.midpoint().x, rect.bottom() + 6.));
-    assert!(app.input_deadline().unwrap() < now);
+    CURSOR.set(Some(Some(margin)));
+    assert!(app.input_deadline().is_none());
     app.pointer_motion(margin, now)?;
-    let first_check = now + CURSOR_RECHECK;
-    assert_eq!(app.input_deadline(), Some(first_check));
-    now += CURSOR_RECHECK / 2;
+    assert!(app.input_deadline().is_none());
+    now += Duration::from_secs(1);
     app.pointer_motion(
         POINT {
             x: margin.x + 1,
@@ -923,9 +923,9 @@ fn motion_in_the_leave_margin_postpones_the_next_cursor_check() -> Result<(), Er
         },
         now,
     )?;
-    app.check_cursor_deadline(first_check)?;
-    assert_eq!(app.input_deadline(), Some(now + CURSOR_RECHECK));
-    assert!(app.stage.collapse_deadline().is_none());
+    assert!(app.input_deadline().is_none());
+    assert!(app.hook.as_ref().unwrap().reading_cursor());
+    CURSOR.set(None);
     Ok(())
 }
 
