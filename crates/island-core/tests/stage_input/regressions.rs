@@ -1463,6 +1463,8 @@ fn pruning_during_a_whole_blob_drag_preserves_live_and_remembered_neighbors() {
 fn owners(h: &Host, anchor: Anchor) -> Vec<Owner> {
     h.stage
         .segments(&BlobId::Anchor(anchor))
+        // n/N 是宿主入口，不属于参与轮换和归位的 Activity。
+        .filter(|s| s.kind != SegmentKind::Selector)
         .map(|s| s.owner.clone())
         .collect()
 }

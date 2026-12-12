@@ -132,6 +132,10 @@ pub(super) struct Menu {
 }
 
 impl Menu {
+    pub(super) fn pointer_pressed(&self) -> bool {
+        matches!(self.press, Some(RowPress::Pointer(_)))
+    }
+
     pub(super) fn place(&mut self, work: Rect, cursor: Option<Point>) {
         let width = self.width.min(work.width.max(0.));
         let height =

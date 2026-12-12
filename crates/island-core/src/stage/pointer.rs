@@ -32,10 +32,18 @@ impl<M: TextMeasurer> Stage<M> {
                     };
                     r.contains(p.x, p.y)
                 })
-                .min_by_key(|s| s.rect.width >= 4.);
+                .min_by_key(|s| {
+                    (
+                        s.owner != &Owner::Overflow(Anchor::Dock),
+                        s.rect.width >= 4.,
+                    )
+                });
             owner = slot.map(|s| s.owner.clone());
         }
-        if let Some(body) = self.body(&b.id) {
+        // 重排时正文的按钮可能经过三点入口，入口内始终由宿主接管。
+        if !matches!(owner, Some(Owner::Overflow(_)))
+            && let Some(body) = self.body(&b.id)
+        {
             self.content.draw(body, self.reduced, |cmd| {
                 if cmd.interactive
                     && matches!(cmd.paint, Paint::Button(_))
@@ -128,7 +136,11 @@ impl<M: TextMeasurer> Stage<M> {
             }
             for segment in &mut b.segments {
                 let hit = |h: &Hit| {
-                    anchor_click && h.blob == b.id && h.owner.as_ref() == Some(&segment.owner)
+                    // Detached Blob 的三点仅提示滚轮轮换，不响应单击。
+                    anchor_click
+                        && !matches!(segment.owner, Owner::Overflow(Anchor::Detached(_)))
+                        && h.blob == b.id
+                        && h.owner.as_ref() == Some(&segment.owner)
                 };
                 let down = multi && pressed.is_some_and(hit);
                 let level = if down {
@@ -152,6 +164,7 @@ impl<M: TextMeasurer> Stage<M> {
     pub fn keeps_user_expansion(&self, p: Point) -> bool {
         self.menu_open()
             || self.navigating()
+            || self.selector_open() && self.capturing()
             || self.within_expanded(p)
             || self.at_stationary_click(p)
     }
@@ -187,7 +200,10 @@ impl<M: TextMeasurer> Stage<M> {
         {
             press.clickable = false;
         }
-        let user_expanded = matches!(self.arbiter.decision().expanded, Some(Owner::Activity(_)));
+        let user_expanded = matches!(
+            self.arbiter.decision().expanded,
+            Some(Owner::Activity(_) | Owner::Overflow(_))
+        );
         let reading = if user_expanded {
             self.keeps_user_expansion(p)
         } else {
@@ -198,6 +214,7 @@ impl<M: TextMeasurer> Stage<M> {
         });
         self.arbiter.dock_hover(
             self.navigating()
+                || self.selector_open()
                 || hit.as_ref().is_some_and(|h| h.blob.dock())
                 || dock_expansion && reading,
             self.now,
@@ -244,14 +261,17 @@ impl<M: TextMeasurer> Stage<M> {
         {
             press.clickable = false;
         }
-        if self.menu_open() || self.navigating() {
+        if self.menu_open() || self.navigating() || self.selector_open() && self.capturing() {
             self.hold_reading();
             self.feedback();
             return;
         }
-        self.arbiter.dock_hover(false, self.now);
+        self.arbiter.dock_hover(self.selector_open(), self.now);
         self.arbiter.banner_hover(false, self.now);
-        if matches!(self.arbiter.decision().expanded, Some(Owner::Activity(_))) {
+        if matches!(
+            self.arbiter.decision().expanded,
+            Some(Owner::Activity(_) | Owner::Overflow(_))
+        ) {
             self.collapse_at
                 .get_or_insert(self.now.saturating_add(COLLAPSE_DELAY));
         } else {
@@ -504,6 +524,19 @@ impl<M: TextMeasurer> Stage<M> {
                 return;
             }
             if hit == press.hit {
+                if hit.owner == Some(Owner::Overflow(Anchor::Dock)) {
+                    if press.gesture == Gesture::Left {
+                        if !hit.blob.dock() {
+                            self.confirm_selector(p);
+                        } else if self.selector_open() {
+                            self.close();
+                        } else {
+                            self.open_selector(p);
+                        }
+                    }
+                    self.feedback();
+                    return;
+                }
                 self.activate_hit(hit, Some(p));
                 return;
             }

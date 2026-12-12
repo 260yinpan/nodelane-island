@@ -270,6 +270,8 @@ extra = true
         ))
     );
     assert_eq!(plugin.channel_meta["live"].label.as_deref(), Some("状态"));
+    assert_eq!(&*plugin.policy.channel_labels["live"], "状态");
+    assert!(!plugin.policy.channel_labels.contains_key("message"));
     assert_eq!(
         plugin.channel_meta["live"].description.as_deref(),
         Some("显示当前状态")
