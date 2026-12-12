@@ -21,6 +21,7 @@ use windows::{
 
 mod high_contrast;
 mod navigation;
+mod preview;
 mod regressions;
 
 struct Desktop {

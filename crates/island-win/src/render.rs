@@ -1,17 +1,20 @@
 mod content;
 mod navigation;
+mod preview;
 mod surface;
 #[cfg(test)]
 mod tests;
 mod text;
 
 use super::{Pixels, Stats};
-use content::{Layers, Painter};
+use content::Layers;
+pub(crate) use content::Painter;
 use island_core::{
     Stage, TextMeasurer,
-    scene::{Anchor, BlobId, Frame, MAX_CLUSTER_BLOBS},
+    scene::{Anchor, BlobId, Cluster, Frame, MAX_CLUSTER_BLOBS},
 };
 use navigation::{MenuCache, Overlay};
+pub(crate) use preview::Previews;
 use std::{
     slice,
     time::{Duration, Instant},
@@ -20,7 +23,7 @@ use surface::{Constants, Surface, offset};
 pub(crate) use text::TextLayouts;
 use windows::{
     Win32::{
-        Foundation::{D2DERR_RECREATE_TARGET, E_POINTER, HWND},
+        Foundation::{D2DERR_RECREATE_TARGET, E_POINTER, HWND, RECT},
         Graphics::{
             Direct3D::{
                 D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0,
@@ -76,6 +79,7 @@ pub(crate) struct Renderer {
     pixel: ID3D11PixelShader,
     constants: ID3D11Buffer,
     painter: Painter,
+    page: Option<Box<preview::Page>>,
     layouts: TextLayouts,
     scale: f32,
     capture: bool,
@@ -92,6 +96,16 @@ pub(crate) struct Renderer {
 
 impl Renderer {
     pub fn new(hwnd: HWND, scale: f32, layouts: TextLayouts, capture: bool) -> Result<Self> {
+        Self::create(hwnd, scale, layouts, capture, true)
+    }
+
+    fn create(
+        hwnd: HWND,
+        scale: f32,
+        layouts: TextLayouts,
+        capture: bool,
+        above_children: bool,
+    ) -> Result<Self> {
         // SAFETY: The live HWND, immediate context, D2D device and composition
         // tree are confined to the UI apartment. All outputs are initialized by COM.
         unsafe {
@@ -112,7 +126,7 @@ impl Renderer {
             let dxgi: IDXGIDevice = device.cast()?;
             let factory = dxgi.GetAdapter()?.GetParent()?;
             let composition: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
-            let target = composition.CreateTargetForHwnd(hwnd, true)?;
+            let target = composition.CreateTargetForHwnd(hwnd, above_children)?;
             let root = composition.CreateVisual()?;
             target.SetRoot(&root)?;
             composition.Commit()?;
@@ -153,6 +167,7 @@ impl Renderer {
                 pixel,
                 constants,
                 painter,
+                page: None,
                 layouts,
                 scale,
                 capture,
@@ -289,6 +304,7 @@ impl Renderer {
                     &self.device,
                     &self.composition,
                     size,
+                    DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 )?);
                 if let Some(m) = &mut self.measurements {
                     m.creates.push(t.elapsed());
@@ -474,14 +490,34 @@ impl Renderer {
             self.scale,
             self.capture,
         )?;
-        let layers = buffers.content_layers();
-        // SAFETY: Every BeginDraw is paired with EndDraw before binding the SRV.
-        // Diagnostic copies precede the flip. No back-buffer references escape paint.
+        self.painter.cluster(
+            stage,
+            c,
+            constants,
+            origin,
+            buffers.content_layers(),
+            overlay,
+        )?;
+        self.present_surface(i, constants)
+    }
+}
+
+impl Painter {
+    fn cluster<M: TextMeasurer>(
+        &mut self,
+        stage: &Stage<M>,
+        c: &Cluster,
+        constants: &Constants,
+        origin: (f32, f32),
+        layers: &Layers,
+        overlay: Option<(&Stats, usize)>,
+    ) -> Result<()> {
+        // SAFETY: 同一设备上的每个内容层均在绑定为着色器输入前结束绘制并解绑。
         unsafe {
             for group in 0..constants.groups as usize {
-                self.painter.dc.SetTarget(&layers.targets[group]);
-                self.painter.dc.BeginDraw();
-                self.painter.dc.Clear(None);
+                self.dc.SetTarget(&layers.targets[group]);
+                self.dc.BeginDraw();
+                self.dc.Clear(None);
                 for (slot, &j) in c.blobs().iter().enumerate() {
                     if constants.blobs[slot].group as usize == group {
                         let id = &stage.frame().blobs[j].id;
@@ -491,7 +527,7 @@ impl Renderer {
                             .filter(|_| stage.segments(id).nth(1).is_some())
                             .map(|p| p.button_text);
                         stage.segment_surfaces(id, |rect, alpha| {
-                            self.painter.segment(rect, alpha, origin, border)
+                            self.segment(rect, alpha, origin, border)
                         });
                     }
                 }
@@ -503,7 +539,7 @@ impl Renderer {
                             constants.blobs[slot].group as usize == group && id == cmd.blob
                         })
                     {
-                        result = self.painter.command(cmd, origin, layers, group);
+                        result = self.command(cmd, origin, layers, group);
                     }
                 });
                 if let Some((stats, slot)) = overlay
@@ -513,21 +549,33 @@ impl Renderer {
                     let mut r = stage.frame().blobs[c.blobs()[slot]].contour.rect();
                     r.x -= origin.0;
                     r.y -= origin.1;
-                    result = self.painter.stats(r, stats);
+                    result = self.stats(r, stats);
                 }
-                let end = self.painter.dc.EndDraw(None, None);
-                self.painter.dc.SetTarget(None);
+                let end = self.dc.EndDraw(None, None);
+                self.dc.SetTarget(None);
                 finish_draw(result, end)?;
             }
         }
-        self.present_surface(i, constants)
+        Ok(())
+    }
+}
+
+impl Renderer {
+    fn present_surface(&mut self, i: usize, constants: &Constants) -> Result<()> {
+        let s = &self.pool[i];
+        let buffers = s.buffers.as_ref().expect("prepared swap-chain buffers");
+        self.composite(s.size, &buffers.output, buffers.layers.as_ref(), constants);
+        self.present(i, None)
     }
 
-    fn present_surface(&mut self, i: usize, constants: &Constants) -> Result<()> {
-        let s = &mut self.pool[i];
-        let buffers = s.buffers.as_ref().expect("prepared swap-chain buffers");
-        // SAFETY: All D2D draws have ended. Unbind the SRV before the next draw
-        // and take any diagnostic copy before flipping this premultiplied surface.
+    fn composite(
+        &self,
+        size: (u32, u32),
+        output: &ID3D11RenderTargetView,
+        layers: Option<&Layers>,
+        constants: &Constants,
+    ) {
+        // SAFETY: 内容层已 EndDraw；全屏三角形覆写整个预乘 BGRA 目标，随后解绑输入。
         unsafe {
             self.context.UpdateSubresource(
                 &self.constants,
@@ -544,23 +592,65 @@ impl Renderer {
             self.context
                 .PSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
             self.context.RSSetViewports(Some(&[D3D11_VIEWPORT {
-                Width: s.size.0 as f32,
-                Height: s.size.1 as f32,
+                Width: size.0 as f32,
+                Height: size.1 as f32,
                 MaxDepth: 1.,
                 ..Default::default()
             }]));
             self.context
-                .OMSetRenderTargets(Some(&[Some(buffers.output.clone())]), None);
-            self.context.PSSetShaderResources(
-                0,
-                Some(&[buffers.layers.as_ref().map(|layers| layers.view.clone())]),
-            );
+                .OMSetRenderTargets(Some(&[Some(output.clone())]), None);
+            self.context
+                .PSSetShaderResources(0, Some(&[layers.map(|layers| layers.view.clone())]));
             self.context.Draw(3, 0);
             self.context.PSSetShaderResources(0, Some(&[None]));
-            if let Some(staging) = &buffers.readback {
-                self.context.CopyResource(staging, &buffers.back);
+        }
+    }
+
+    fn present(&mut self, i: usize, dirty: Option<RECT>) -> Result<()> {
+        let s = &mut self.pool[i];
+        let buffers = s.buffers.as_ref().expect("prepared swap-chain buffers");
+        // SAFETY: 绘制已结束；局部更新的矩形已裁至交换链内，并在 Present1 调用期间存活。
+        unsafe {
+            if let Some(mut r) = dirty {
+                #[cfg(test)]
+                if let Some(staging) = &buffers.readback {
+                    // 翻转后脏区外的后备缓冲可能来自更早帧；测试截图只合入本次提交的像素。
+                    let region = D3D11_BOX {
+                        left: r.left as u32,
+                        top: r.top as u32,
+                        right: r.right as u32,
+                        bottom: r.bottom as u32,
+                        front: 0,
+                        back: 1,
+                    };
+                    self.context.CopySubresourceRegion(
+                        staging,
+                        0,
+                        region.left,
+                        region.top,
+                        0,
+                        &buffers.back,
+                        0,
+                        Some(&region),
+                    );
+                }
+                s.chain
+                    .Present1(
+                        1,
+                        DXGI_PRESENT(0),
+                        &DXGI_PRESENT_PARAMETERS {
+                            DirtyRectsCount: 1,
+                            pDirtyRects: &mut r,
+                            ..Default::default()
+                        },
+                    )
+                    .ok()?;
+            } else {
+                if let Some(staging) = &buffers.readback {
+                    self.context.CopyResource(staging, &buffers.back);
+                }
+                s.chain.Present(1, DXGI_PRESENT(0)).ok()?;
             }
-            s.chain.Present(1, DXGI_PRESENT(0)).ok()?;
             s.presents += 1;
             self.presents += 1;
         }
