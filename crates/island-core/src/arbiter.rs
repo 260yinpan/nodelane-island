@@ -161,21 +161,45 @@ struct Resolved<'a> {
     break_fullscreen: bool,
 }
 
+impl PluginPolicy {
+    /// 诊断与紧凑菜单使用同一套回退和覆盖规则，不把插件的原始引用当成可配置的渠道。
+    pub fn activity_channel(&self, requested: &Arc<str>) -> (Arc<str>, Residency) {
+        let resolved = resolve_channel(Some(self), requested, Kind::Activity, false);
+        let ChannelPolicy::Activity { resident } = resolved.policy else {
+            unreachable!()
+        };
+        let channel = if resolved.unknown {
+            resolved.name.into()
+        } else {
+            requested.clone()
+        };
+        (channel, resident)
+    }
+}
+
 fn resolve<'a>(
-    policies: &'a BTreeMap<Arc<str>, PluginPolicy>,
+    policies: &BTreeMap<Arc<str>, PluginPolicy>,
     id: &ActivityId,
     requested: &'a str,
     kind: Kind,
 ) -> Resolved<'a> {
-    let plugin = policies.get(&id.plugin);
+    let host = matches!(kind, Kind::Alert)
+        && id.plugin.as_ref() == HOST_ALERT_CHANNEL
+        && requested == HOST_ALERT_CHANNEL;
+    resolve_channel(policies.get(&id.plugin), requested, kind, host)
+}
+
+fn resolve_channel<'a>(
+    plugin: Option<&PluginPolicy>,
+    requested: &'a str,
+    kind: Kind,
+    host: bool,
+) -> Resolved<'a> {
     let enabled = plugin.is_none_or(|p| p.enabled);
     let default = match kind {
         Kind::Activity => DEFAULT_ACTIVITY_CHANNEL,
         Kind::Alert => DEFAULT_ALERT_CHANNEL,
     };
-    let host = matches!(kind, Kind::Alert)
-        && id.plugin.as_ref() == HOST_ALERT_CHANNEL
-        && requested == HOST_ALERT_CHANNEL;
     let declared = |name: &str| {
         plugin
             .and_then(|p| p.channels.get(name))

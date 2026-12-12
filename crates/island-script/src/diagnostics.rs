@@ -6,7 +6,7 @@ use crate::{
 };
 use island_core::{
     HotkeyConfig, MonitorPolicy, ReducedMotionPolicy,
-    activity::{DetachedGroup, HostCommand, Presentation},
+    activity::{DetachedGroup, HostCommand, Presentation, Residency},
     prefs::PluginHealth,
 };
 use std::{
@@ -42,8 +42,10 @@ pub struct PluginLogEntry {
 #[derive(Clone, Debug)]
 pub struct ActivityStatus {
     pub id: Arc<str>,
+    /// Arbiter 回退后的实际 Channel。
     pub channel: Arc<str>,
     pub presentation: Option<Presentation>,
+    /// 关闭渠道保留 Placement，但不再是活跃的 Detached Blob 成员。
     pub detached: bool,
 }
 
@@ -481,11 +483,18 @@ impl PluginRouter {
                             .lock()
                             .expect("published Activities")
                             .iter()
-                            .map(|(local, channel)| ActivityStatus {
-                                id: local.clone(),
-                                channel: channel.clone(),
-                                detached: detached.contains(&(id.as_str(), local.as_ref())),
-                                presentation: visible.get(local).copied(),
+                            .map(|(local, requested)| {
+                                let (channel, resident) =
+                                    entry.spec.policy.activity_channel(requested);
+                                // 折叠或 Hidden 时也可能没有 Presentation，不能据此丢弃有效分组。
+                                let enabled = resident != Residency::Off;
+                                ActivityStatus {
+                                    id: local.clone(),
+                                    channel,
+                                    detached: enabled
+                                        && detached.contains(&(id.as_str(), local.as_ref())),
+                                    presentation: visible.get(local).copied().filter(|_| enabled),
+                                }
                             })
                             .collect()
                     })
