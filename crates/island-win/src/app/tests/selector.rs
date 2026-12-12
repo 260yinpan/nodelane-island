@@ -95,6 +95,8 @@ fn check_selector(name: &str) -> Result<(), Error> {
     enum Exit {
         Escape,
         Foreground,
+        HostForeground,
+        DuringInstall,
         Outside,
         CaptureLost,
         HookFailure,
@@ -113,6 +115,8 @@ fn check_selector(name: &str) -> Result<(), Error> {
     for (exit, expected) in [
         (Exit::Escape, "1"),
         (Exit::Foreground, "1"),
+        (Exit::HostForeground, "1"),
+        (Exit::DuringInstall, "1"),
         (Exit::Outside, "1"),
         (Exit::CaptureLost, "1"),
         (Exit::HookFailure, "1"),
@@ -135,7 +139,7 @@ fn check_selector(name: &str) -> Result<(), Error> {
         click(&mut app, more, now)?;
         assert!(app.stage.selector_open() && !app.stage.menu_open() && !app.stage.navigating());
         let worker = worker.recv_timeout(Duration::from_secs(5)).unwrap();
-        if !fail {
+        if !fail && !matches!(exit, Exit::DuringInstall) {
             installed(&mut app, now)?;
         }
         settle(&mut app.stage, &mut now);
@@ -163,7 +167,10 @@ fn check_selector(name: &str) -> Result<(), Error> {
             assert_ne!(GetFocus(), input);
         }
         let beyond = Point::new(card.right(), app.display.viewport().work.midpoint().y);
-        if !matches!(exit, Exit::Wheel | Exit::HookFailure) {
+        if matches!(
+            exit,
+            Exit::Escape | Exit::Foreground | Exit::Outside | Exit::CaptureLost | Exit::Release
+        ) {
             scrub(&mut app, beyond, now)?;
         }
         match exit {
@@ -179,6 +186,48 @@ fn check_selector(name: &str) -> Result<(), Error> {
                 foreground = source.sibling;
                 keyboard::tests::FOREGROUND.set(Some(foreground));
                 app.pointer_message(&change, now)?;
+            }
+            Exit::HostForeground => {
+                pointer(&mut app, WM_MOUSEMOVE, card.midpoint(), now)?;
+                assert!(app.tracking_leave && app.stage.collapse_deadline().is_none());
+                parent.visible(true);
+                // 私有桌面无法取得系统前台；仅替代前台授权，通知仍经过真实 WinEvent 钩子。
+                let activate = |hwnd| {
+                    keyboard::tests::FOREGROUND.set(Some(hwnd));
+                    // SAFETY: 两个顶层窗均在当前私有桌面，不激活实际窗口或注入输入。
+                    unsafe { NotifyWinEvent(EVENT_SYSTEM_FOREGROUND, hwnd, OBJID_WINDOW.0, 0) };
+                    receive(
+                        THREAD_MESSAGES,
+                        hook::HOST_FOREGROUND,
+                        hook::HOST_FOREGROUND,
+                    )
+                };
+                app.pointer_message(&activate(input), now)?;
+                assert!(app.stage.selector_open());
+                foreground = parent.0;
+                let change = activate(foreground);
+                assert_eq!(change.wParam.0, activation);
+                app.pointer_message(
+                    &MSG {
+                        wParam: WPARAM(activation - 1),
+                        ..change
+                    },
+                    now,
+                )?;
+                assert!(app.stage.selector_open());
+                keyboard::tests::FOREGROUND.set(Some(source.window));
+                app.pointer_message(&change, now)?;
+                assert!(app.stage.selector_open());
+                app.pointer_message(&activate(foreground), now)?;
+            }
+            Exit::DuringInstall => {
+                // 订阅生效前切走时收不到 WinEvent，安装回执是最后一次复核机会。
+                parent.visible(true);
+                foreground = parent.0;
+                keyboard::tests::FOREGROUND.set(Some(foreground));
+                let installed = receive(THREAD_MESSAGES, hook::INSTALLED, hook::INSTALLED);
+                assert_eq!(installed.wParam.0, activation);
+                app.pointer_message(&installed, now)?;
             }
             Exit::Outside => app.pointer_message(&event(hook::DOWN), now)?,
             Exit::CaptureLost => {

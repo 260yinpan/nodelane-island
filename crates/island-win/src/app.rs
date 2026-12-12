@@ -374,6 +374,8 @@ impl App {
                             | hook::DOWN
                             | hook::POINTER_INTERACTION
                             | hook::WINDOW_INTERACTION
+                            | hook::HOST_FOREGROUND
+                            | hook::INSTALLED
                     )
             {
                 self.pointer_message(&msg, now)?;
@@ -836,6 +838,13 @@ impl App {
                     return Ok(());
                 };
                 return self.pointer_motion(p, now);
+            }
+            hook::HOST_FOREGROUND | hook::INSTALLED
+                if self.hook.as_ref().is_some_and(|hook| {
+                    hook.selector_foreground_changed(msg, self.input_window.0)
+                }) =>
+            {
+                Input::Key(NavigationKey::Escape)
             }
             hook::DOWN | hook::POINTER_INTERACTION | hook::WINDOW_INTERACTION if !self.test => {
                 let Some(input) = self.outside_input(msg) else {
