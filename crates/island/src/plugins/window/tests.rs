@@ -1,5 +1,8 @@
 use super::*;
-use crate::plugins::{Request, Services, preferences};
+use crate::plugins::{
+    Request, Services,
+    tests::{isolated_installation, start_runtime},
+};
 use island_core::{
     MonitorPolicy, ReducedMotionPolicy,
     activity::{ChannelId, InterruptionLevel, Residency},
@@ -10,7 +13,7 @@ use island_core::{
     stage::MenuAction,
     view::Color,
 };
-use island_script::{Credentials, PluginRouter, Supervisor};
+use island_script::Credentials;
 use std::{
     env, fs, process, thread,
     time::{Duration, Instant},
@@ -46,7 +49,7 @@ island.preferences {
         remove = function()
           ctx.config.commit {
             settings = {count=1},
-            remove = {title="条目", slots={"missing-" .. os.getenv("ISLAND_WINDOW_TEST_ROOT")}},
+            remove = {title="条目", slots={"missing-" .. os.getenv("APPDATA")}},
           }
         end,
         fail = function() error("action failed") end,
@@ -207,13 +210,11 @@ fn stale_secret_commands(
     reject(window, from_file)
 }
 
-fn exercise(controls: Arc<tray::Tray>) -> Result<()> {
-    let dir = tray::app_dir()?;
+fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     let config = dir.join("config.toml");
     let state = PathBuf::from(env::var_os("LOCALAPPDATA").unwrap()).join("Island/state");
     fs::create_dir_all(&state)?;
     fs::write(state.join("initializing.plugin"), "suspect\n")?;
-    fs::create_dir_all(dir.join("plugins"))?;
     fs::write(dir.join("plugins/probe.lua"), PLUGIN)?;
     let credential_plugin = format!("z-island-window-test-{}", process::id());
     fs::write(
@@ -237,13 +238,7 @@ fn exercise(controls: Arc<tray::Tray>) -> Result<()> {
             "# user comment\n[plugins.probe.channels.live]\nextra = 9 # keep\n[plugins.{credential_plugin}]\nenabled = false\n"
         ),
     )?;
-    let (routes, writers) = preferences::connect(PluginRouter::default())?;
-    let supervisor = Supervisor::installed(routes.clone(), |_| true)?;
-    let runtime = Ok(Arc::new(Runtime {
-        routes,
-        supervisor,
-        writers,
-    }));
+    let runtime = Ok(Arc::new(start_runtime(|_| true)?));
     let services = Services {
         window: installed(controls.clone(), &runtime),
         controls: controls.clone(),
@@ -545,10 +540,7 @@ fn exercise(controls: Arc<tray::Tray>) -> Result<()> {
 
 #[test]
 fn installed_window_tracks_sessions_previews_and_shared_writes() -> Result<()> {
-    isolated_window(
-        "installed_window_tracks_sessions_previews_and_shared_writes",
-        exercise,
-    )
+    isolated_window(exercise)
 }
 
 #[test]
@@ -562,18 +554,10 @@ fn directory_commands_use_latest_config() -> Result<()> {
     };
     use std::os::windows::fs::OpenOptionsExt;
 
-    isolated_window("directory_commands_use_latest_config", |controls| {
-        let dir = tray::app_dir()?;
-        fs::create_dir_all(dir.join("plugins"))?;
+    isolated_window(|controls, dir| {
         let config = dir.join("config.toml");
         fs::write(&config, "plugin_dirs = ['A', 'B', 'C']")?;
-        let (routes, writers) = preferences::connect(PluginRouter::default())?;
-        let supervisor = Supervisor::installed(routes.clone(), |_| true)?;
-        let runtime = Arc::new(Runtime {
-            routes,
-            supervisor,
-            writers,
-        });
+        let runtime = Arc::new(start_runtime(|_| true)?);
         let mut window = Window::connect(controls, runtime.clone())?;
         let snapshot = until(&mut window, |s| s.environment.plugin_dirs.len() == 3);
 
@@ -642,52 +626,26 @@ fn directory_commands_use_latest_config() -> Result<()> {
     })
 }
 
-fn isolated_window(case: &str, exercise: fn(Arc<tray::Tray>) -> Result<()>) -> Result<()> {
-    const ROOT: &str = "ISLAND_WINDOW_TEST_ROOT";
-    if let Some(root) = env::var_os(ROOT) {
-        let root = PathBuf::from(root);
-        assert_eq!(
-            env::var_os("APPDATA"),
-            Some(root.join("roaming").into_os_string())
-        );
-        assert_eq!(
-            env::var_os("LOCALAPPDATA"),
-            Some(root.join("local").into_os_string())
-        );
-        // 只借用消息队列；首帧前退出，既不显示窗口，也不注册快捷键。插件输出交给无头接收端。
-        let mut result = None;
-        island_win::run(
-            island_win::Options {
-                skip_global_hotkey: true,
-                ..Default::default()
-            },
-            |ui| {
-                ui.quit()?;
-                result = Some(
-                    thread::spawn(move || exercise(Arc::new(tray::Tray::new(ui))))
-                        .join()
-                        .unwrap(),
-                );
-                Ok(|_| {})
-            },
-        )?;
-        return result.unwrap();
-    }
-    let root = env::temp_dir().join(format!("Island {case} {}", process::id()));
-    fs::create_dir(&root)?;
-    let child = process::Command::new(env::current_exe()?)
-        .args(["--exact", &format!("plugins::window::tests::{case}")])
-        .env(ROOT, &root)
-        .env("APPDATA", root.join("roaming"))
-        .env("LOCALAPPDATA", root.join("local"))
-        .output();
-    fs::remove_dir_all(&root)?;
-    let output = child?;
-    assert!(
-        output.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Ok(())
+fn isolated_window(exercise: fn(Arc<tray::Tray>, PathBuf) -> Result<()>) -> Result<()> {
+    let Some(dir) = isolated_installation()? else {
+        return Ok(());
+    };
+    // 只借用消息队列；首帧前退出，既不显示窗口，也不注册快捷键。插件输出交给无头接收端。
+    let mut result = None;
+    island_win::run(
+        island_win::Options {
+            skip_global_hotkey: true,
+            ..Default::default()
+        },
+        |ui| {
+            ui.quit()?;
+            result = Some(
+                thread::spawn(move || exercise(Arc::new(tray::Tray::new(ui)), dir))
+                    .join()
+                    .unwrap(),
+            );
+            Ok(|_| {})
+        },
+    )?;
+    result.unwrap()
 }
