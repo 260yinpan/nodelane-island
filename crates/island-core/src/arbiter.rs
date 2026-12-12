@@ -1,6 +1,6 @@
 //! Event-driven arbitration of the Dock and its single attached expansion (ADR-0008).
 use crate::{activity::*, prefs::ChannelMeta, scene::Anchor};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, mem::discriminant, sync::Arc, time::Duration};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Owner {
@@ -58,6 +58,24 @@ pub struct ChannelOverride {
     pub level: Option<InterruptionLevel>,
     pub enabled: Option<bool>,
     pub break_fullscreen: Option<bool>,
+}
+
+impl ChannelOverride {
+    pub fn apply(self, base: ChannelPolicy) -> ChannelPolicy {
+        match base {
+            ChannelPolicy::Activity { resident } => ChannelPolicy::Activity {
+                resident: self.resident.unwrap_or(resident),
+            },
+            ChannelPolicy::Alert { level, enabled } => ChannelPolicy::Alert {
+                level: self.level.unwrap_or(level),
+                enabled: self.enabled.unwrap_or(enabled),
+            },
+        }
+    }
+
+    pub(crate) fn breaks_fullscreen(self, policy: ChannelPolicy) -> bool {
+        self.break_fullscreen == Some(true) && policy.is_prominent()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -151,114 +169,94 @@ pub struct Arbiter {
     decision: Decision,
 }
 
-#[derive(Clone, Copy)]
-enum Kind {
-    Activity,
-    Alert,
+enum Publication<'a> {
+    Activity(&'a Arc<str>),
+    Alert(&'a AlertSnapshot),
 }
 
 struct Resolved<'a> {
+    requested: &'a Arc<str>,
     name: &'a str,
     policy: ChannelPolicy,
-    unknown: bool,
     break_fullscreen: bool,
 }
 
-impl PluginPolicy {
-    /// 诊断与紧凑菜单使用同一套回退和覆盖规则，不把插件的原始引用当成可配置的渠道。
-    pub fn activity_channel(&self, requested: &Arc<str>) -> (Arc<str>, Residency) {
-        let resolved = resolve_channel(Some(self), requested, Kind::Activity, false);
-        let ChannelPolicy::Activity { resident } = resolved.policy else {
-            unreachable!()
-        };
-        let channel = if resolved.unknown {
-            resolved.name.into()
+impl Resolved<'_> {
+    fn channel(&self) -> Arc<str> {
+        if self.name == self.requested.as_ref() {
+            self.requested.clone()
         } else {
-            requested.clone()
-        };
-        (channel, resident)
+            self.name.into()
+        }
     }
 }
 
-fn resolve<'a>(
-    policies: &BTreeMap<Arc<str>, PluginPolicy>,
-    id: &ActivityId,
-    requested: &'a str,
-    kind: Kind,
-) -> Resolved<'a> {
-    let host = matches!(kind, Kind::Alert)
-        && id.plugin.as_ref() == HOST_ALERT_CHANNEL
-        && requested == HOST_ALERT_CHANNEL;
-    resolve_channel(policies.get(&id.plugin), requested, kind, host)
+impl PluginPolicy {
+    /// 编辑和预览按名称取默认值与用户覆盖；同名声明即使类型相反也优先。
+    pub fn channel_config(&self, name: &str) -> Option<(ChannelPolicy, ChannelOverride)> {
+        let base = self.channels.get(name).copied().or_else(|| {
+            ChannelPolicy::IMPLICIT
+                .into_iter()
+                .find_map(|(key, policy)| (key == name).then_some(policy))
+        })?;
+        Some((base, self.channel_override(name)))
+    }
+
+    pub(crate) fn channel_override(&self, name: &str) -> ChannelOverride {
+        self.overrides.get(name).copied().unwrap_or_default()
+    }
+
+    /// 诊断与紧凑菜单使用同一套回退和覆盖规则，不把插件的原始引用当成可配置的渠道。
+    pub fn activity_channel(&self, requested: &Arc<str>) -> (Arc<str>, Residency) {
+        let resolved = resolve(Some(self), Publication::Activity(requested));
+        let ChannelPolicy::Activity { resident } = resolved.policy else {
+            unreachable!()
+        };
+        (resolved.channel(), resident)
+    }
 }
 
-fn resolve_channel<'a>(
-    plugin: Option<&PluginPolicy>,
-    requested: &'a str,
-    kind: Kind,
-    host: bool,
-) -> Resolved<'a> {
-    let enabled = plugin.is_none_or(|p| p.enabled);
-    let default = match kind {
-        Kind::Activity => DEFAULT_ACTIVITY_CHANNEL,
-        Kind::Alert => DEFAULT_ALERT_CHANNEL,
+fn resolve<'a>(plugin: Option<&PluginPolicy>, source: Publication<'a>) -> Resolved<'a> {
+    let (requested, (default, fallback)) = match source {
+        Publication::Activity(key) => (key, ChannelPolicy::IMPLICIT_ACTIVITY),
+        Publication::Alert(alert) => (&alert.channel, ChannelPolicy::IMPLICIT_ALERT),
     };
+    let key = requested.as_ref();
+    let host = key == HOST_ALERT_CHANNEL
+        && matches!(source, Publication::Alert(a) if a.id.plugin.as_ref() == HOST_ALERT_CHANNEL);
+    // 发布只认同类声明；插件引用保留名或未知渠道时，连同用户覆盖一起回退。
     let declared = |name: &str| {
-        plugin
-            .and_then(|p| p.channels.get(name))
+        plugin?
+            .channels
+            .get(name)
             .copied()
-            .filter(|policy| {
-                matches!(
-                    (kind, policy),
-                    (Kind::Activity, ChannelPolicy::Activity { .. })
-                        | (Kind::Alert, ChannelPolicy::Alert { .. })
-                )
-            })
+            .filter(|policy| discriminant(policy) == discriminant(&fallback))
     };
-    let unknown = !host
-        && (requested == HOST_ALERT_CHANNEL
-            || requested != default && declared(requested).is_none());
-    let name = if unknown { default } else { requested };
-    let base = if host { None } else { declared(name) }.unwrap_or(match kind {
-        Kind::Activity => ChannelPolicy::DEFAULT_ACTIVITY,
-        Kind::Alert => ChannelPolicy::DEFAULT_ALERT,
-    });
-    let settings = plugin
-        .and_then(|p| p.overrides.get(name))
-        .copied()
-        .unwrap_or_default();
-    let effective = match base {
-        ChannelPolicy::Activity { resident } => ChannelPolicy::Activity {
-            resident: if enabled {
-                settings.resident.unwrap_or(resident)
-            } else {
-                Residency::Off
-            },
-        },
-        ChannelPolicy::Alert {
-            level,
-            enabled: channel,
-        } => ChannelPolicy::Alert {
-            level: if host {
-                InterruptionLevel::Banner
-            } else {
-                settings.level.unwrap_or(level)
-            },
-            enabled: enabled && settings.enabled.unwrap_or(channel),
-        },
+    let (name, base) = if host {
+        (key, fallback)
+    } else if key != default
+        && key != HOST_ALERT_CHANNEL
+        && let Some(policy) = declared(key)
+    {
+        (key, policy)
+    } else {
+        (default, declared(default).unwrap_or(fallback))
     };
+    // 宿主提示固定为 banner；停用只压制呈现，不改写偏好窗口读取的策略。
+    let mut settings = plugin.map(|p| p.channel_override(name)).unwrap_or_default();
+    if host {
+        settings.level = Some(InterruptionLevel::Banner);
+    }
+    if plugin.is_some_and(|p| !p.enabled) {
+        settings.resident = Some(Residency::Off);
+        settings.enabled = Some(false);
+    }
+    let policy = settings.apply(base);
     Resolved {
+        requested,
         name,
-        policy: effective,
-        unknown,
-        break_fullscreen: settings.break_fullscreen == Some(true)
-            && matches!(
-                effective,
-                ChannelPolicy::Alert {
-                    level: InterruptionLevel::Prominent,
-                    ..
-                }
-            ),
+        policy,
+        break_fullscreen: settings.breaks_fullscreen(policy),
     }
 }
 
@@ -303,24 +301,19 @@ impl Arbiter {
 
     /// Use the same implicit Channel fallback and effective policy as arbitration.
     pub(crate) fn channel(&self, owner: &Owner) -> Option<(ChannelId, ChannelPolicy)> {
-        let (id, requested, kind) = match owner {
-            Owner::Activity(id) => (id, &self.activity(id)?.channel, Kind::Activity),
-            Owner::Alert(id) => (id, &self.alert(id)?.0.channel, Kind::Alert),
+        let (id, source) = match owner {
+            Owner::Activity(id) => (id, Publication::Activity(&self.activity(id)?.channel)),
+            Owner::Alert(id) => (id, Publication::Alert(self.alert(id)?.0)),
             Owner::Overflow(_) => return None,
         };
-        let resolved = resolve(&self.policies, id, requested, kind);
-        if id.plugin.as_ref() == HOST_ALERT_CHANNEL && resolved.name == HOST_ALERT_CHANNEL {
+        let resolved = resolve(self.policies.get(&id.plugin), source);
+        if resolved.name == HOST_ALERT_CHANNEL {
             return None;
         }
-        let channel = if resolved.name == requested.as_ref() {
-            requested.clone()
-        } else {
-            resolved.name.into()
-        };
         Some((
             ChannelId {
                 plugin: id.plugin.clone(),
-                channel,
+                channel: resolved.channel(),
             },
             resolved.policy,
         ))
@@ -362,25 +355,13 @@ impl Arbiter {
     /// Store the snapshot before resolving its saved Placement. The Stage publishes
     /// a single ranking after it knows whether the Activity actually enters the Dock.
     pub(crate) fn upsert(&mut self, snapshot: Box<ActivitySnapshot>) {
-        let Resolved {
-            policy, unknown, ..
-        } = resolve(
-            &self.policies,
-            &snapshot.id,
-            &snapshot.channel,
-            Kind::Activity,
-        );
-        if unknown {
-            self.warn(&snapshot.id, &snapshot.channel);
-        }
-        let ChannelPolicy::Activity { resident } = policy else {
+        let plugin = self.policies.get(&snapshot.id.plugin);
+        let priority = plugin.and_then(|p| p.priority).unwrap_or(snapshot.priority);
+        let resolved = resolve(plugin, Publication::Activity(&snapshot.channel));
+        self.warn_unknown(&snapshot.id, &resolved);
+        let ChannelPolicy::Activity { resident } = resolved.policy else {
             unreachable!()
         };
-        let priority = self
-            .policies
-            .get(&snapshot.id.plugin)
-            .and_then(|p| p.priority)
-            .unwrap_or(snapshot.priority);
         if let Some(a) = self.activities.get_mut(&snapshot.id) {
             if priority != a.priority {
                 self.dock_order.retain(|id| *id != snapshot.id);
@@ -449,26 +430,23 @@ impl Arbiter {
         }
     }
 
-    fn warn(&mut self, id: &ActivityId, channel: &str) {
-        self.notices.push(Notice::UndeclaredChannel(ChannelId::new(
-            &id.plugin, channel,
-        )));
+    fn warn_unknown(&mut self, id: &ActivityId, channel: &Resolved<'_>) {
+        if channel.name != channel.requested.as_ref() {
+            self.notices.push(Notice::UndeclaredChannel(ChannelId {
+                plugin: id.plugin.clone(),
+                channel: channel.requested.clone(),
+            }));
+        }
     }
 
     fn receive_alert(&mut self, snapshot: Box<AlertSnapshot>, now: Duration) {
-        let Resolved {
-            name,
-            policy,
-            unknown,
-            break_fullscreen,
-        } = resolve(&self.policies, &snapshot.id, &snapshot.channel, Kind::Alert);
-        let channel: Arc<str> = name.into();
-        if unknown {
-            self.warn(&snapshot.id, &snapshot.channel);
-        }
-        let ChannelPolicy::Alert { level, enabled } = policy else {
+        let plugin = self.policies.get(&snapshot.id.plugin);
+        let resolved = resolve(plugin, Publication::Alert(&snapshot));
+        self.warn_unknown(&snapshot.id, &resolved);
+        let ChannelPolicy::Alert { level, enabled } = resolved.policy else {
             unreachable!()
         };
+        let break_fullscreen = resolved.break_fullscreen;
         let existing = self
             .alerts
             .iter()
@@ -487,7 +465,7 @@ impl Arbiter {
         let stay = Stay::Queued(duration(&snapshot, level));
         let expires = if let Some(i) = existing {
             let a = &mut self.alerts[i];
-            if a.level == level && a.channel == channel {
+            if a.level == level && a.channel.as_ref() == resolved.name {
                 if level == InterruptionLevel::Peek && a.active() {
                     a.stay = Stay::Until(now.saturating_add(PEEK_DURATION));
                 }
@@ -500,8 +478,8 @@ impl Arbiter {
             now.saturating_add(snapshot.ttl)
         };
         self.enqueue(Alert {
+            channel: resolved.channel(),
             snapshot,
-            channel,
             level,
             break_fullscreen,
             expires,
@@ -533,25 +511,16 @@ impl Arbiter {
     }
 
     pub(crate) fn apply_policy(&mut self, plugin: Arc<str>, policy: PluginPolicy) {
-        self.policies.insert(plugin.clone(), policy);
-
         for a in self
             .activities
             .values_mut()
             .filter(|a| a.snapshot.id.plugin == plugin)
         {
-            let Resolved { policy, .. } = resolve(
-                &self.policies,
-                &a.snapshot.id,
-                &a.snapshot.channel,
-                Kind::Activity,
-            );
-            if let ChannelPolicy::Activity { resident } = policy {
+            let resolved = resolve(Some(&policy), Publication::Activity(&a.snapshot.channel));
+            if let ChannelPolicy::Activity { resident } = resolved.policy {
                 a.resident = resident;
             }
-            let priority = self.policies[&plugin]
-                .priority
-                .unwrap_or(a.snapshot.priority);
+            let priority = policy.priority.unwrap_or(a.snapshot.priority);
             if priority != a.priority {
                 self.dock_order.retain(|id| *id != a.snapshot.id);
                 a.priority = priority;
@@ -563,29 +532,18 @@ impl Arbiter {
                 self.alerts.push(a);
                 continue;
             }
-            let Resolved {
-                name,
-                policy,
-                break_fullscreen,
-                ..
-            } = resolve(
-                &self.policies,
-                &a.snapshot.id,
-                &a.snapshot.channel,
-                Kind::Alert,
-            );
-            let ChannelPolicy::Alert { level, enabled } = policy else {
+            let resolved = resolve(Some(&policy), Publication::Alert(&a.snapshot));
+            let ChannelPolicy::Alert { level, enabled } = resolved.policy else {
                 unreachable!()
             };
-            a.break_fullscreen = break_fullscreen;
+            a.break_fullscreen = resolved.break_fullscreen;
             if !enabled || !self.visibility.allows_alert(a.break_fullscreen) {
                 self.notices
                     .push(Notice::ended(&a.snapshot, AlertEndReason::Suppressed));
                 continue;
             }
-            let moved = level != a.level || a.channel.as_ref() != name;
-            a.channel = name.into();
-            if moved {
+            if level != a.level || a.channel.as_ref() != resolved.name {
+                a.channel = resolved.channel();
                 a.stay = Stay::Queued(duration(&a.snapshot, level));
                 a.level = level;
                 changed.push(a);
@@ -596,6 +554,7 @@ impl Arbiter {
         for a in changed {
             self.enqueue(a);
         }
+        self.policies.insert(plugin, policy);
     }
 
     pub fn reload(&mut self, plugin: &str, now: Duration) {

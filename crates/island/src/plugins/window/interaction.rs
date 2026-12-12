@@ -1,6 +1,6 @@
 use super::Window;
 use island_core::{
-    activity::{ChannelId, ChannelPolicy, DEFAULT_ACTIVITY_CHANNEL, DEFAULT_ALERT_CHANNEL},
+    activity::{ChannelId, ChannelPolicy},
     prefs::{PrefsUpdate, PreviewOutcome, PreviewRequest, PreviewUnavailable, window::Session},
     stage::Input,
 };
@@ -43,34 +43,17 @@ fn resolve(
     {
         return Err(NotImplemented);
     }
-    let channel = id.channel.to_string();
-    // 与渠道编辑入口一致：只有缺少同名声明才采用隐含策略。
-    let policy = spec
+    let (base, prefs) = spec
         .policy
-        .channels
-        .get(&id.channel)
-        .copied()
-        .or(match id.channel.as_ref() {
-            DEFAULT_ACTIVITY_CHANNEL => Some(ChannelPolicy::DEFAULT_ACTIVITY),
-            DEFAULT_ALERT_CHANNEL => Some(ChannelPolicy::DEFAULT_ALERT),
-            _ => None,
-        })
+        .channel_config(&id.channel)
         .ok_or(NotImplemented)?;
-    let request = match (purpose, policy) {
+    let channel = id.channel.to_string();
+    let request = match (purpose, prefs.apply(base)) {
         (Purpose::Trial, ChannelPolicy::Alert { level, enabled }) => {
-            let changes = spec
-                .policy
-                .overrides
-                .get(&id.channel)
-                .copied()
-                .unwrap_or_default();
-            if !changes.enabled.unwrap_or(enabled) {
+            if !enabled {
                 return Err(Failed("此提醒渠道已关闭".into()));
             }
-            PreviewRequest::Alert {
-                channel,
-                level: changes.level.unwrap_or(level),
-            }
+            PreviewRequest::Alert { channel, level }
         }
         (Purpose::Activity | Purpose::FirstActivity, ChannelPolicy::Activity { .. }) => {
             PreviewRequest::Activity { channel }

@@ -148,6 +148,18 @@ impl ChannelPolicy {
         level: InterruptionLevel::Banner,
         enabled: true,
     };
+
+    pub(crate) const IMPLICIT_ACTIVITY: (&str, Self) =
+        (DEFAULT_ACTIVITY_CHANNEL, Self::DEFAULT_ACTIVITY);
+    pub(crate) const IMPLICIT_ALERT: (&str, Self) = (DEFAULT_ALERT_CHANNEL, Self::DEFAULT_ALERT);
+    pub(crate) const IMPLICIT: [(&str, Self); 2] = [Self::IMPLICIT_ACTIVITY, Self::IMPLICIT_ALERT];
+
+    pub fn is_prominent(self) -> bool {
+        match self {
+            Self::Alert { level, .. } => level == InterruptionLevel::Prominent,
+            Self::Activity { .. } => false,
+        }
+    }
 }
 
 /// Discrete Expanded height tier a plugin may request. Width is fixed by the host; the

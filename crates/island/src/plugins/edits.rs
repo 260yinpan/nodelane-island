@@ -4,10 +4,7 @@ use crate::config_writer::ConfigEdit;
 use anyhow::{Context, Result, bail, ensure};
 use island_core::{
     HotkeyConfig, MonitorPolicy, ReducedMotionPolicy,
-    activity::{
-        ChannelId, ChannelPolicy, DEFAULT_ACTIVITY_CHANNEL, DEFAULT_ALERT_CHANNEL,
-        InterruptionLevel, Residency,
-    },
+    activity::{ChannelId, ChannelPolicy, InterruptionLevel, Residency},
     prefs::{
         SettingKind, SettingValue,
         window::{ChannelEdit, DirectoryEdit},
@@ -25,18 +22,7 @@ fn edit(path: &[&str], default: impl Into<Value>, value: impl Into<Value>) -> Co
 fn channel_edits(spec: &PluginSpec, id: &str, change: ChannelEdit) -> Result<Vec<ConfigEdit>> {
     use ChannelEdit::*;
     let field = |key| ["plugins", spec.id.as_str(), "channels", id, key];
-    // 未声明的 Channel 由 Arbiter 回退到隐含渠道，右键菜单也能修改它。
-    let base = spec
-        .policy
-        .channels
-        .get(id)
-        .copied()
-        .or(match id {
-            DEFAULT_ACTIVITY_CHANNEL => Some(ChannelPolicy::DEFAULT_ACTIVITY),
-            DEFAULT_ALERT_CHANNEL => Some(ChannelPolicy::DEFAULT_ALERT),
-            _ => None,
-        })
-        .context("该渠道已不存在")?;
+    let (base, prefs) = spec.policy.channel_config(id).context("该渠道已不存在")?;
     let resident = |value| match value {
         Residency::Always => "always",
         Residency::OnDemand => "on_demand",
@@ -57,15 +43,9 @@ fn channel_edits(spec: &PluginSpec, id: &str, change: ChannelEdit) -> Result<Vec
         (ChannelPolicy::Alert { level: default, .. }, Level(next)) => {
             edit(&field("level"), level(default), level(next))
         }
-        (ChannelPolicy::Alert { level, .. }, BreakFullscreen(next)) => {
-            let effective = spec
-                .policy
-                .overrides
-                .get(id)
-                .and_then(|o| o.level)
-                .unwrap_or(level);
+        (ChannelPolicy::Alert { .. }, BreakFullscreen(next)) => {
             ensure!(
-                !next || effective == InterruptionLevel::Prominent,
+                !next || prefs.apply(base).is_prominent(),
                 "仅强提醒支持全屏穿透"
             );
             edit(&field("break_fullscreen"), false, next)

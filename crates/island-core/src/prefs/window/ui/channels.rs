@@ -1,5 +1,4 @@
 use super::*;
-use crate::activity::{DEFAULT_ACTIVITY_CHANNEL, DEFAULT_ALERT_CHANNEL};
 use crate::prefs::window::Activity;
 
 // 同一插件或渠道发布多个 Activity 时，优先报告已脱离和 Dock 中的单元。
@@ -46,68 +45,51 @@ impl Plugin {
     }
 }
 
-// 手写表可能只有额外键，或只有另一类 Channel 的字段；都不是本行的策略覆盖。
-fn overridden(plugin: &Plugin, key: &str, kind: ChannelPolicy) -> bool {
-    plugin
-        .policy
-        .overrides
-        .get(key)
-        .is_some_and(|o| match kind {
-            ChannelPolicy::Activity { .. } => o.resident.is_some(),
-            ChannelPolicy::Alert { .. } => {
-                o.enabled.is_some() || o.level.is_some() || o.break_fullscreen.is_some()
-            }
-        })
+pub(super) struct ChannelFlags {
+    overridden: bool,
+    fullscreen: bool,
 }
 
 // 停用时仍显示用户保存的策略，而非 Arbiter 为停止呈现而临时计算出的 off。
 pub(super) fn policies<'a>(
     plugin: &'a Plugin,
     target: Option<&ChannelId>,
-) -> impl Iterator<Item = (&'a str, ChannelPolicy, bool)> + use<'a> {
+) -> impl Iterator<Item = (&'a str, ChannelPolicy, ChannelFlags)> + use<'a> {
     let policy = &plugin.policy;
-    let implicit = [
-        (DEFAULT_ACTIVITY_CHANNEL, ChannelPolicy::DEFAULT_ACTIVITY),
-        (DEFAULT_ALERT_CHANNEL, ChannelPolicy::DEFAULT_ALERT),
-    ]
-    .map(|(key, kind)| {
+    let row = move |key: &'a str, base| {
+        let prefs = policy.channel_override(key);
+        let effective = prefs.apply(base);
+        // 手写表可能只有额外键，或只有另一类 Channel 的字段；都不是本行的策略覆盖。
+        let overridden = match base {
+            ChannelPolicy::Activity { .. } => prefs.resident.is_some(),
+            ChannelPolicy::Alert { .. } => {
+                prefs.enabled.is_some() || prefs.level.is_some() || prefs.break_fullscreen.is_some()
+            }
+        };
+        let flags = ChannelFlags {
+            overridden,
+            fullscreen: prefs.breaks_fullscreen(effective),
+        };
+        (key, effective, flags)
+    };
+    let implicit = ChannelPolicy::IMPLICIT.map(|(key, base)| {
         // 有声明时只补实际引用、菜单直达或有覆盖的隐含渠道。同名声明即使类型相反也优先。
+        if policy.channels.contains_key(key) {
+            return None;
+        }
+        let (key, effective, flags) = row(key, base);
         let needed = policy.channels.is_empty()
             || target.is_some_and(|id| id.plugin == plugin.id && &*id.channel == key)
-            || overridden(plugin, key, kind)
-            || key == DEFAULT_ACTIVITY_CHANNEL
+            || flags.overridden
+            || matches!(base, ChannelPolicy::Activity { .. })
                 && plugin.activities.iter().any(|a| &*a.channel == key);
-        (needed && !policy.channels.contains_key(key)).then_some((key, kind))
+        needed.then_some((key, effective, flags))
     });
     policy
         .channels
         .iter()
-        .map(|(key, channel)| (key.as_ref(), *channel))
+        .map(move |(key, &base)| row(key, base))
         .chain(implicit.into_iter().flatten())
-        .map(move |(key, channel)| {
-            let prefs = policy.overrides.get(key).copied().unwrap_or_default();
-            let resolved = match channel {
-                ChannelPolicy::Activity { resident } => ChannelPolicy::Activity {
-                    resident: prefs.resident.unwrap_or(resident),
-                },
-                ChannelPolicy::Alert { enabled, level } => ChannelPolicy::Alert {
-                    enabled: prefs.enabled.unwrap_or(enabled),
-                    level: prefs.level.unwrap_or(level),
-                },
-            };
-            let prominent = matches!(
-                resolved,
-                ChannelPolicy::Alert {
-                    level: InterruptionLevel::Prominent,
-                    ..
-                }
-            );
-            (
-                key,
-                resolved,
-                prominent && prefs.break_fullscreen == Some(true),
-            )
-        })
 }
 
 fn reason(plugin: &Plugin) -> Option<&'static str> {
@@ -149,7 +131,8 @@ impl<'a> Layout<'a> {
             .plugins
             .iter()
             .flat_map(|p| {
-                policies(p, None).filter_map(move |(key, _, allow)| allow.then_some((p, key)))
+                policies(p, None)
+                    .filter_map(move |(key, _, flags)| flags.fullscreen.then_some((p, key)))
             })
             .collect()
     }
@@ -256,12 +239,12 @@ impl<'a> Layout<'a> {
         let mut any = false;
         for plugin in &self.snapshot.plugins {
             let mut group = false;
-            for (key, policy, allow) in policies(plugin, None) {
+            for (key, policy, flags) in policies(plugin, None) {
                 let show = match self.ui.filter {
                     Filter::All => true,
                     Filter::Activity => matches!(policy, ChannelPolicy::Activity { .. }),
                     Filter::Alert => matches!(policy, ChannelPolicy::Alert { .. }),
-                    Filter::Fullscreen => allow,
+                    Filter::Fullscreen => flags.fullscreen,
                 };
                 if !show {
                     continue;
@@ -271,7 +254,7 @@ impl<'a> Layout<'a> {
                     group = true;
                     any = true;
                 }
-                self.channel(plugin, key, policy, allow, false);
+                self.channel(plugin, key, policy, flags, false);
             }
             if group {
                 self.y += 16.;
@@ -291,24 +274,34 @@ impl<'a> Layout<'a> {
 
     pub(super) fn plugin_channels(&mut self, p: &Plugin) {
         self.section("渠道与打扰");
-        for (key, policy, allow) in policies(p, self.ui.highlight.as_ref()) {
-            self.channel(p, key, policy, allow, true);
+        let mut preview = None;
+        for (key, policy, flags) in policies(p, self.ui.highlight.as_ref()) {
+            self.channel(p, key, policy, flags, true);
+            if let Some((channel, Ok(response))) = &self.snapshot.preview
+                && channel.plugin == p.id
+                && channel.channel.as_ref() == key
+                && matches!(policy, ChannelPolicy::Activity { .. })
+            {
+                preview = Some((channel, response));
+            }
         }
         self.y += 16.;
         if let Some(reason) = reason(p) {
             self.caption(reason, self.c.secondary);
-        } else if let Some((channel, Ok(response))) = &self.snapshot.preview
-            && channel.plugin == p.id
-            && policies(p, self.ui.highlight.as_ref()).any(|(key, kind, _)| {
-                key == &*channel.channel && matches!(kind, ChannelPolicy::Activity { .. })
-            })
-        {
+        } else if let Some((channel, response)) = preview {
             self.section(&format!("实景预览 · {}", channel.channel));
             self.island_preview(id(("live", channel)), response.clone());
         }
     }
 
-    fn channel(&mut self, p: &Plugin, key: &str, policy: ChannelPolicy, allow: bool, detail: bool) {
+    fn channel(
+        &mut self,
+        p: &Plugin,
+        key: &str,
+        policy: ChannelPolicy,
+        flags: ChannelFlags,
+        detail: bool,
+    ) {
         let channel = ChannelId {
             plugin: p.id.clone(),
             channel: key.into(),
@@ -337,7 +330,8 @@ impl<'a> Layout<'a> {
                 .filter(|(failed, _)| *failed == channel)
                 .map(|(_, error)| error),
         };
-        let unavailable = reason(p).or(match failed {
+        let plugin_reason = reason(p);
+        let unavailable = plugin_reason.or(match failed {
             Some(PreviewUnavailable::NotImplemented) => Some("此渠道未提供预览视图"),
             Some(PreviewUnavailable::NotRunning) => Some("启用插件后可查看真实预览与试发"),
             _ => None,
@@ -471,7 +465,7 @@ impl<'a> Layout<'a> {
                         );
                         let x = if split { x } else { right - 176. };
                         let y = if split { y + 40. } else { y };
-                        let prominent = level == InterruptionLevel::Prominent;
+                        let prominent = policy.is_prominent();
                         let color = if prominent { l.c.text } else { l.c.disabled };
                         l.icon(Rect::new(x, y, 16., 32.), "\u{ea18}", color);
                         l.text(
@@ -483,8 +477,9 @@ impl<'a> Layout<'a> {
                         l.toggle(
                             id((anchor, "allow")),
                             Rect::new(x + 76., y, 40., 32.),
-                            allow,
-                            prominent.then(|| edit(ChannelEdit::BreakFullscreen(!allow))),
+                            flags.fullscreen,
+                            prominent
+                                .then(|| edit(ChannelEdit::BreakFullscreen(!flags.fullscreen))),
                         );
                         if !prominent {
                             l.hint(
@@ -514,7 +509,7 @@ impl<'a> Layout<'a> {
                 if highlight && l.ui.reveal == Some(anchor) && !l.ui.locked {
                     l.ui.focus = Some(id((select, selected)));
                 }
-                if overridden(p, key, policy) {
+                if flags.overridden {
                     l.reset(
                         id((anchor, "reset")),
                         Rect::new(l.x + l.w - 32., title.y, 32., 32.),
@@ -522,7 +517,7 @@ impl<'a> Layout<'a> {
                     );
                 }
                 if let Some(error) = failed
-                    && reason(p).is_none()
+                    && plugin_reason.is_none()
                 {
                     l.y += 8.;
                     let message = match error {
