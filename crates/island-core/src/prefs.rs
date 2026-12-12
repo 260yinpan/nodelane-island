@@ -3,6 +3,7 @@ mod health;
 mod page;
 mod priority;
 mod validation;
+pub mod window;
 
 pub use crate::view::SymbolId;
 pub use health::*;
