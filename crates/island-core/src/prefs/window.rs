@@ -1,17 +1,22 @@
 //! 偏好窗口和宿主之间的值边界。页面不持有文件、VM、凭据库或窗口句柄。
-pub mod ui;
-
 use super::{
     PluginHealth, PluginIcon, PrefsActionEvent, PrefsPage, PreviewResponse, PreviewUnavailable,
     SettingValue, SettingValues, SettingsSchema,
 };
 use crate::{
     Hotkey, HotkeyConfig, MonitorPolicy, ReducedMotionPolicy,
-    activity::{ActivityId, ChannelId, DetachedGroup, InterruptionLevel, Presentation, Residency},
+    activity::{
+        ActivityId, ChannelId, ChannelPolicy, DetachedGroup, InterruptionLevel, Presentation,
+        Residency,
+    },
     arbiter::PluginPolicy,
     view::DecodedImage,
 };
-use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    sync::Arc,
+};
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub enum Target {
@@ -20,15 +25,6 @@ pub enum Target {
     Home,
     Channel(ChannelId),
     Diagnostic(Arc<str>),
-}
-
-#[derive(Clone)]
-pub enum Preview {
-    Capsule,
-    Island {
-        response: Arc<PreviewResponse>,
-        presentation: Presentation,
-    },
 }
 
 #[derive(Clone, Debug)]
@@ -65,23 +61,91 @@ pub struct Plugin {
     /// 选中插件到收到首个会话快照之间，也能区分已注册动态页和纯静态插件。
     pub dynamic_preferences: bool,
     pub preview: bool,
+    pub settings_revision: u64,
     pub log: String,
+}
+
+#[derive(Clone, Copy)]
+pub struct Channel<'a> {
+    pub name: &'a str,
+    pub policy: ChannelPolicy,
+    pub changed: bool,
+    pub fullscreen: bool,
+}
+
+impl Plugin {
+    pub fn channels<'a>(
+        &'a self,
+        target: Option<&ChannelId>,
+    ) -> impl Iterator<Item = Channel<'a>> + use<'a> {
+        let name = target
+            .filter(|id| id.plugin == self.id)
+            .map(|id| id.channel.as_ref());
+        self.policy.preference_channels(&self.activities, name)
+    }
+}
+
+impl PluginPolicy {
+    /// 顺位校验与卡牌枚举共用同一渠道集合。停用插件仍可编辑保存值，不应用仲裁时的临时 off。
+    pub fn preference_channels<'a>(
+        &'a self,
+        activities: &[Activity],
+        target: Option<&str>,
+    ) -> impl Iterator<Item = Channel<'a>> + use<'a> {
+        let row = |name, base| {
+            let prefs = self.channel_override(name);
+            let policy = prefs.apply(base);
+            // 手写配置中可能只有额外键或另一类渠道的字段，不能据此开放复原。
+            let changed = match base {
+                ChannelPolicy::Activity { .. } => prefs.resident.is_some(),
+                ChannelPolicy::Alert { .. } => {
+                    prefs.enabled.is_some()
+                        || prefs.level.is_some()
+                        || prefs.break_fullscreen.is_some()
+                }
+            };
+            Channel {
+                name,
+                policy,
+                changed,
+                fullscreen: prefs.breaks_fullscreen(policy),
+            }
+        };
+        // 有显式声明时，只补实际用到、被覆盖或从紧凑菜单直达的隐含渠道。
+        let implicit = ChannelPolicy::IMPLICIT.map(|(name, base)| {
+            if self.channels.contains_key(name) {
+                return None;
+            }
+            let item = row(name, base);
+            let needed = self.channels.is_empty()
+                || item.changed
+                || target == Some(name)
+                || matches!(base, ChannelPolicy::Activity { .. })
+                    && activities.iter().any(|a| &*a.channel == name);
+            needed.then_some(item)
+        });
+        self.channels
+            .iter()
+            .map(move |(name, &base)| row(name, base))
+            .chain(implicit.into_iter().flatten())
+    }
 }
 
 #[derive(Clone, Default)]
 pub struct Snapshot {
     /// 仅诊断更新时重建，页面和预览回包共享同一份插件列表。
     pub plugins: Arc<[Plugin]>,
-    pub rejected: Vec<PluginHealth>,
-    pub placements: Vec<DetachedGroup>,
+    pub rejected: Arc<[PluginHealth]>,
+    pub placements: Arc<[DetachedGroup]>,
+    pub scanning: bool,
     pub hidden: bool,
     pub config_error: Option<String>,
     /// 每次失败分配独立 Arc，后续快照只克隆引用；相同文案的重试失败也是新事件。
     pub error: Option<Arc<str>>,
     pub environment: Environment,
     pub session: Option<Session>,
-    /// 试发失败不能覆盖 Activity 预览及其热刷新目标。
-    pub preview: Option<(ChannelId, Result<Arc<PreviewResponse>, PreviewUnavailable>)>,
+    /// 仅保留可见卡牌的真实视图；桌面试发单独返回失败。
+    pub previews: BTreeMap<ChannelId, Result<Arc<PreviewResponse>, PreviewUnavailable>>,
     pub trial_error: Option<(ChannelId, PreviewUnavailable)>,
     pub undo: Option<(u64, String)>,
 }
@@ -152,7 +216,7 @@ pub enum Command {
     Return(Vec<ActivityId>),
     Prune(Vec<ActivityId>),
     Channel(ChannelId, ChannelEdit),
-    Preview(ChannelId),
+    VisibleChannels(Vec<ChannelId>),
     TestAlert(ChannelId),
     Select(Option<Arc<str>>),
     // UI 仍在显示旧页时，迟到的动作不能改写新会话。

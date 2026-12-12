@@ -7,11 +7,8 @@ use island_core::{
     arbiter::Owner,
     geometry::Point,
     layout::{Paint, Slot},
-    prefs::window::ui::{Draw, Font},
     scene::MenuSnapshot,
-    view::{
-        CanvasOp, Color, DecodedImage, HighContrastPalette, Rect, Size, TextStyle, symbol_glyph,
-    },
+    view::{CanvasOp, Color, DecodedImage, Rect, Size, TextStyle, symbol_glyph},
 };
 use std::{
     collections::HashMap,
@@ -41,61 +38,7 @@ fn color(c: Color, opacity: f32) -> D2D1_COLOR_F {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Ink {
-    Text,
-    Symbol,
-    Progress,
-    Canvas,
-}
-
-impl Ink {
-    fn color(
-        self,
-        source: Color,
-        palette: Option<HighContrastPalette>,
-        highlighted: bool,
-    ) -> Color {
-        let Some(p) = palette else { return source };
-        let accent = if highlighted {
-            p.highlight_text
-        } else {
-            p.highlight
-        };
-        match (self, source) {
-            (_, Color { a: 0, .. }) => source,
-            (_, Color::TEXT_DISABLED | Color::ICON_DISABLED) => p.gray_text,
-            (Self::Text, _)
-            | (
-                Self::Symbol | Self::Canvas,
-                Color::TEXT_PRIMARY | Color::TEXT_SECONDARY | Color::TEXT_TERTIARY,
-            ) => {
-                if highlighted {
-                    p.highlight_text
-                } else {
-                    p.window_text
-                }
-            }
-            (Self::Canvas, Color::ISLAND_BG | Color::SURFACE_SUBTLE) => {
-                if highlighted {
-                    p.highlight
-                } else {
-                    p.window
-                }
-            }
-            (Self::Canvas, Color::SURFACE_HOVER | Color::SURFACE_PRESSED) => p.highlight,
-            // Recorded translucent vector fills (for instance a badge behind a Symbol)
-            // retain their coverage. Colors with a host semantic role above use solid ink.
-            (Self::Canvas, _) => Color {
-                a: source.a,
-                ..accent
-            },
-            _ => accent,
-        }
-    }
-}
-
-pub(super) fn rect(r: Rect) -> D2D_RECT_F {
+fn rect(r: Rect) -> D2D_RECT_F {
     D2D_RECT_F {
         left: r.x,
         top: r.y,
@@ -140,7 +83,7 @@ fn snapped_menu_panel(menu: &MenuSnapshot<'_>, dpi: f32) -> Rect {
         (bottom - top).max(0.) / dpi,
     )
 }
-pub(super) fn props(scale: f32, options: D2D1_BITMAP_OPTIONS) -> D2D1_BITMAP_PROPERTIES1 {
+fn props(scale: f32, options: D2D1_BITMAP_OPTIONS) -> D2D1_BITMAP_PROPERTIES1 {
     D2D1_BITMAP_PROPERTIES1 {
         pixelFormat: D2D1_PIXEL_FORMAT {
             format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -156,7 +99,7 @@ pub(super) fn props(scale: f32, options: D2D1_BITMAP_OPTIONS) -> D2D1_BITMAP_PRO
 pub(super) struct Layers {
     pub view: ID3D11ShaderResourceView,
     pub targets: Vec<ID2D1Bitmap1>,
-    scratch: ID2D1Bitmap1,
+    pub(super) scratch: ID2D1Bitmap1,
 }
 
 impl Layers {
@@ -244,9 +187,8 @@ struct CachedImage {
     bitmap: ID2D1Bitmap1,
 }
 
-pub(crate) struct Painter {
+pub(super) struct Painter {
     pub dc: ID2D1DeviceContext,
-    pub high_contrast: Option<HighContrastPalette>,
     solid: ID2D1SolidColorBrush,
     image: ID2D1BitmapBrush1,
     images: HashMap<(u64, u32, u32), CachedImage>,
@@ -307,7 +249,6 @@ impl Painter {
                 )
             };
             Ok(Self {
-                high_contrast: None,
                 solid,
                 image,
                 images: HashMap::new(),
@@ -374,132 +315,17 @@ impl Painter {
         self.paths.retain(|_, p| p.points.strong_count() > 0);
     }
 
-    pub(crate) fn preferences(
-        &mut self,
-        draws: &[Draw],
-        previews: &mut super::Previews<'_>,
-        scale: f32,
-        base: Color,
-        reduced: bool,
-        contrast: Option<HighContrastPalette>,
-    ) -> Result<bool> {
-        let mut moving = false;
-        let mut clips = 0;
-        // SAFETY: 页面回调位于同一 D2D 上下文的 BeginDraw / EndDraw 之间。
-        unsafe { self.dc.Clear(Some(&color(base, 1.))) };
-        let result = draws.iter().try_for_each(|draw| -> Result<()> {
-            // SAFETY: 文本、图像和画刷属于当前设备；各预览使用独立离屏上下文。
-            unsafe {
-                match draw {
-                    Draw::Rect {
-                        rect: r,
-                        radius,
-                        fill,
-                        stroke,
-                    } => {
-                        let border = stroke
-                            .map(|(c, width)| (c, if width == 0. { scale.recip() } else { width }));
-                        self.surface(*r, *radius, *fill, border, 1.);
-                    }
-                    Draw::Text {
-                        rect: r,
-                        text,
-                        font,
-                        color,
-                        center,
-                    } => {
-                        let face = if *font == Font::Icon {
-                            Face::Icon(font.size())
-                        } else {
-                            Face::Preference(*font)
-                        };
-                        let (layout, size) = self.layouts.layout(text, face, r.width, 1)?;
-                        let x = if *center {
-                            r.center().0 - size.width * 0.5
-                        } else {
-                            r.x
-                        };
-                        self.dc.DrawTextLayout(
-                            Vector2::new(x, r.center().1 - size.height * 0.5),
-                            &layout,
-                            self.ink(*color, 1.),
-                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                        );
-                    }
-                    Draw::Image { rect: r, image } => {
-                        self.prepare_image(image)?;
-                        self.dc.DrawBitmap(
-                            &self.image.GetBitmap()?,
-                            Some(&rect(*r)),
-                            1.,
-                            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-                            None,
-                            None,
-                        );
-                        self.image.SetBitmap(None);
-                    }
-                    Draw::Preview { rect, kind } => {
-                        moving |= previews.draw(&self.dc, *rect, kind, reduced, contrast)?;
-                    }
-                    Draw::Edit(_) => {}
-                    Draw::PushClip(r) => {
-                        self.dc
-                            .PushAxisAlignedClip(&rect(*r), D2D1_ANTIALIAS_MODE_ALIASED);
-                        clips += 1;
-                    }
-                    Draw::PopClip => {
-                        self.dc.PopAxisAlignedClip();
-                        clips -= 1;
-                    }
-                }
-            }
-            Ok(())
-        });
-        // 预览或资源上传失败也须还原裁剪栈，避免后续 EndDraw 覆盖原始错误。
-        for _ in 0..clips {
-            // SAFETY: 对应上面尚未配对的 PushAxisAlignedClip。
-            unsafe { self.dc.PopAxisAlignedClip() };
-        }
-        result.map(|()| moving)
-    }
-
-    fn surface(&self, r: Rect, radius: f32, fill: Color, border: Option<(Color, f32)>, alpha: f32) {
-        // SAFETY: Both rounded rectangles use the current DIP transform and live cluster target.
-        unsafe {
-            self.dc
-                .FillRoundedRectangle(&rounded(r, radius), self.ink(fill, alpha));
-            if let Some((border, width)) = border
-                && r.width > 0.
-                && r.height > 0.
-            {
-                // D2D centers its stroke on the geometry. Inset it by half the width.
-                let width = width.min(r.width).min(r.height);
-                let inset = width * 0.5;
-                self.dc.DrawRoundedRectangle(
-                    &rounded(r.outset(-inset), (radius - inset).max(0.)),
-                    self.ink(border, alpha),
-                    width,
-                    None,
-                );
-            }
-        }
-    }
-
-    pub fn segment(&self, mut r: Rect, alpha: f32, origin: (f32, f32), border: Option<Color>) {
+    pub fn segment(&self, mut r: Rect, alpha: f32, origin: (f32, f32)) {
         r.x -= origin.0;
         r.y -= origin.1;
-        // SAFETY: The cluster layer is bound between BeginDraw and EndDraw.
-        unsafe { self.dc.SetTransform(&Matrix3x2::identity()) };
-        let fill = self
-            .high_contrast
-            .map_or(Color::TEXT_PRIMARY, |p| p.highlight);
-        self.surface(
-            r,
-            r.height * 0.5,
-            fill,
-            border.map(|color| (color, 1.)),
-            alpha,
-        );
+        // SAFETY: 簇的内容层已绑定，当前位于 BeginDraw 和 EndDraw 之间。
+        unsafe {
+            self.dc.SetTransform(&Matrix3x2::identity());
+            self.dc.FillRoundedRectangle(
+                &rounded(r, r.height * 0.5),
+                self.ink(Color::TEXT_PRIMARY, alpha),
+            );
+        }
     }
 
     pub fn menu(&self, menu: &MenuSnapshot<'_>, origin: (f32, f32), dpi: f32) -> Result<()> {
@@ -515,27 +341,19 @@ impl Painter {
         // target is transparent and uses the context's grayscale text antialiasing.
         unsafe {
             self.dc.SetTransform(&transform);
-            if let Some(p) = self.high_contrast {
-                // Only WindowText contributes to partial coverage on the outer arc.
-                self.dc.FillRoundedRectangle(
-                    &rounded(panel, menu.radius),
-                    self.ink(p.window_text, 1.),
-                );
-                let stroke = 2.;
-                let inner = panel.outset(-stroke);
-                if inner.width > 0. && inner.height > 0. {
-                    self.dc.FillRoundedRectangle(
-                        &rounded(inner, (menu.radius - stroke).max(0.)),
-                        self.ink(p.window, 1.),
-                    );
-                }
-            } else {
-                self.surface(
-                    panel,
-                    menu.radius,
-                    Color::rgba(0x1414_16F2),
-                    Some((Color::rgba(0xFFFF_FF1F), 1. / (dpi * scale))),
-                    1.,
+            self.dc.FillRoundedRectangle(
+                &rounded(panel, menu.radius),
+                self.ink(Color::rgba(0x1414_16F2), 1.),
+            );
+            if panel.width > 0. && panel.height > 0. {
+                // D2D 沿轮廓居中描边，内缩半个描边宽度，缩放中仍为一个物理像素。
+                let width = (1. / (dpi * scale)).min(panel.width).min(panel.height);
+                let inset = width * 0.5;
+                self.dc.DrawRoundedRectangle(
+                    &rounded(panel.outset(-inset), (menu.radius - inset).max(0.)),
+                    self.ink(Color::rgba(0xFFFF_FF1F), 1.),
+                    width,
+                    None,
                 );
             }
             for (index, label) in menu.labels.iter().enumerate() {
@@ -543,16 +361,12 @@ impl Painter {
                 row.x -= bounds.x;
                 row.y -= bounds.y;
                 let pressed = menu.pressed == Some(index);
-                let highlighted = pressed || menu.selected == Some(index);
-                if highlighted {
-                    let fill = self.high_contrast.map_or(
-                        if pressed {
-                            Color::SURFACE_PRESSED
-                        } else {
-                            Color::SURFACE_HOVER
-                        },
-                        |p| p.highlight,
-                    );
+                if pressed || menu.selected == Some(index) {
+                    let fill = if pressed {
+                        Color::SURFACE_PRESSED
+                    } else {
+                        Color::SURFACE_HOVER
+                    };
                     self.dc.FillRoundedRectangle(
                         &rounded(row, (menu.radius - menu.padding).max(0.)),
                         self.ink(fill, 1.),
@@ -564,17 +378,10 @@ impl Painter {
                     (row.width - 2. * menu.padding).max(0.),
                     1,
                 )?;
-                let ink = self.high_contrast.map_or(Color::TEXT_PRIMARY, |p| {
-                    if highlighted {
-                        p.highlight_text
-                    } else {
-                        p.window_text
-                    }
-                });
                 self.dc.DrawTextLayout(
                     Vector2::new(row.x + menu.padding, row.center().1 - size.height * 0.5),
                     &layout,
-                    self.ink(ink, 1.),
+                    self.ink(Color::TEXT_PRIMARY, 1.),
                     D2D1_DRAW_TEXT_OPTIONS_NO_SNAP | D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 );
             }
@@ -583,9 +390,6 @@ impl Painter {
     }
 
     fn primitive(&mut self, c: &DrawCommand<'_>, r: Rect) -> Result<()> {
-        let palette = self.high_contrast;
-        let ink = |role: Ink, source| role.color(source, palette, c.highlighted);
-        let track = palette.map_or(Color::SURFACE_SUBTLE, |p| p.gray_text);
         // SAFETY: All geometry is local to the current cluster target; transforms are
         // reset on every primitive. The context retains resources until EndDraw.
         unsafe {
@@ -624,7 +428,7 @@ impl Painter {
                     dc.DrawTextLayout(
                         Vector2::zero(),
                         &layout,
-                        self.ink(ink(Ink::Text, run.text.color.unwrap_or(default)), c.opacity),
+                        self.ink(run.text.color.unwrap_or(default), c.opacity),
                         D2D1_DRAW_TEXT_OPTIONS_NO_SNAP | D2D1_DRAW_TEXT_OPTIONS_CLIP,
                     );
                 }
@@ -648,10 +452,7 @@ impl Painter {
                     dc.DrawTextLayout(
                         Vector2::zero(),
                         &layout,
-                        self.ink(
-                            ink(Ink::Symbol, s.color.unwrap_or(Color::TEXT_PRIMARY)),
-                            c.opacity,
-                        ),
+                        self.ink(s.color.unwrap_or(Color::TEXT_PRIMARY), c.opacity),
                         D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
                     );
                 }
@@ -667,10 +468,6 @@ impl Painter {
                     self.dc
                         .FillRoundedRectangle(&rounded(r, c.radius), &self.image);
                     self.image.SetBitmap(None);
-                }
-                Paint::Button(_) if let Some(p) = palette => {
-                    let fill = if c.highlighted { p.highlight } else { p.window };
-                    self.surface(r, c.radius, fill, Some((p.button_text, 1.)), c.opacity);
                 }
                 Paint::Button(accent) => {
                     let (idle, hover, pressed) = accent.map_or(
@@ -695,10 +492,12 @@ impl Painter {
                     );
                 }
                 Paint::Progress(p) => {
-                    dc.FillRoundedRectangle(&rounded(r, c.radius), self.ink(track, c.opacity));
+                    dc.FillRoundedRectangle(
+                        &rounded(r, c.radius),
+                        self.ink(Color::SURFACE_SUBTLE, c.opacity),
+                    );
                     let width = r.width * c.progress.unwrap_or(p.value);
-                    let brush =
-                        self.ink(ink(Ink::Progress, p.color.unwrap_or(c.accent)), c.opacity);
+                    let brush = self.ink(p.color.unwrap_or(c.accent), c.opacity);
                     if width > 0. {
                         dc.FillRoundedRectangle(
                             &rounded(Rect { width, ..r }, c.radius.min(width * 0.5)),
@@ -731,10 +530,14 @@ impl Painter {
                         radiusX: radius,
                         radiusY: radius,
                     };
-                    dc.DrawEllipse(&ellipse, self.ink(track, c.opacity), stroke, None);
+                    dc.DrawEllipse(
+                        &ellipse,
+                        self.ink(Color::SURFACE_SUBTLE, c.opacity),
+                        stroke,
+                        None,
+                    );
                     let value = c.progress.unwrap_or(p.value);
-                    let brush =
-                        self.ink(ink(Ink::Progress, p.color.unwrap_or(c.accent)), c.opacity);
+                    let brush = self.ink(p.color.unwrap_or(c.accent), c.opacity);
                     if value >= 1. {
                         dc.DrawEllipse(&ellipse, brush, stroke, None);
                     } else if value > 0. && radius > 0. {
@@ -786,16 +589,12 @@ impl Painter {
 
     fn canvas(&mut self, ops: &[CanvasOp], c: &DrawCommand<'_>) -> Result<()> {
         let dc = &self.dc;
-        let palette = self.high_contrast;
         let alpha = c.opacity;
         let ink = |color: Color| {
             if c.path.slot != Slot::Overflow {
-                return Ink::Canvas.color(color, palette, c.highlighted);
+                return color;
             }
-            // 三点没有 Highlight 底，高对比度下始终使用 WindowText。
-            if let Some(p) = palette {
-                return p.window_text;
-            }
+            // 更多入口只让三点随交互反馈变亮，不画按钮底。
             let t = c.button_feedback.min(1.);
             let mix = |v: u8| (f32::from(v) + f32::from(255 - v) * t).round() as u8;
             Color {
@@ -995,10 +794,7 @@ impl Painter {
             if !expanded {
                 self.dc.FillRectangle(
                     &rect(Rect::new(r.x, y, r.width, height)),
-                    self.ink(
-                        self.high_contrast.map_or(Color::ISLAND_BG, |p| p.window),
-                        1.,
-                    ),
+                    self.ink(Color::ISLAND_BG, 1.),
                 );
             }
             let mut x = r.x + inset;
@@ -1013,11 +809,7 @@ impl Painter {
                 self.dc.DrawTextLayout(
                     Vector2::new(x, y),
                     &layout,
-                    self.ink(
-                        self.high_contrast
-                            .map_or(Color::TEXT_SECONDARY, |p| p.window_text),
-                        1.,
-                    ),
+                    self.ink(Color::TEXT_SECONDARY, 1.),
                     D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
                 );
                 x += width;
@@ -1041,64 +833,5 @@ impl Painter {
     pub(super) fn has_blur_input(&self) -> bool {
         // SAFETY: The owning test reads the Gaussian Blur effect's sole input slot.
         unsafe { self.blur.GetInput(0).is_ok() }
-    }
-}
-
-#[cfg(test)]
-mod ink_tests {
-    use super::*;
-
-    #[test]
-    fn system_ink_preserves_disabled_roles_vector_coverage_and_normal_colors() {
-        let p = HighContrastPalette {
-            window: Color::rgb(0x101018),
-            window_text: Color::rgb(0xfff4ef),
-            gray_text: Color::rgb(0x8a9085),
-            highlight: Color::rgb(0xffc010),
-            highlight_text: Color::rgb(0x132006),
-            button_text: Color::rgb(0x80eaff),
-        };
-        let custom = Color::rgb(0x1785cb);
-        let tint = custom.with_alpha(0.2);
-        let clear = custom.with_alpha(0.);
-        for (role, source, resting, highlighted) in [
-            (Ink::Text, custom, p.window_text, p.highlight_text),
-            (
-                Ink::Text,
-                Color::TEXT_SECONDARY,
-                p.window_text,
-                p.highlight_text,
-            ),
-            (Ink::Text, Color::TEXT_DISABLED, p.gray_text, p.gray_text),
-            (Ink::Symbol, Color::ICON_DISABLED, p.gray_text, p.gray_text),
-            (
-                Ink::Symbol,
-                Color::TEXT_TERTIARY,
-                p.window_text,
-                p.highlight_text,
-            ),
-            (Ink::Symbol, custom, p.highlight, p.highlight_text),
-            (Ink::Progress, custom, p.highlight, p.highlight_text),
-            (Ink::Canvas, Color::ISLAND_BG, p.window, p.highlight),
-            (
-                Ink::Canvas,
-                Color::TEXT_PRIMARY,
-                p.window_text,
-                p.highlight_text,
-            ),
-            (Ink::Canvas, Color::ICON_DISABLED, p.gray_text, p.gray_text),
-            (
-                Ink::Canvas,
-                tint,
-                p.highlight.with_alpha(0.2),
-                p.highlight_text.with_alpha(0.2),
-            ),
-            (Ink::Canvas, clear, clear, clear),
-        ] {
-            assert_eq!(role.color(source, None, false), source);
-            assert_eq!(role.color(source, None, true), source);
-            assert_eq!(role.color(source, Some(p), false), resting);
-            assert_eq!(role.color(source, Some(p), true), highlighted);
-        }
     }
 }

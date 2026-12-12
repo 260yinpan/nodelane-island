@@ -21,7 +21,7 @@ pub use content::DrawCommand;
 pub use geometry::{Blob, TOP_MARGIN};
 pub use hotkey::{Hotkey, HotkeyConfig};
 pub use layout::TextMeasurer;
-pub use spring::SpringPreset;
+pub use spring::{Limits as SpringLimits, Spring, SpringPreset};
 pub use stage::{MonitorPolicy, ReducedMotionPolicy, Stage};
 
 use std::time::Duration;

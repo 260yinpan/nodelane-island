@@ -1,12 +1,7 @@
 use super::*;
-use island_core::view::Color;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use windows::Win32::{
     Devices::HumanInterfaceDevice::{HID_USAGE_GENERIC_MOUSE, HID_USAGE_PAGE_GENERIC},
-    Graphics::Gdi::{
-        COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW,
-        COLOR_WINDOWTEXT,
-    },
     UI::Input::{GetRegisteredRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK},
 };
 
@@ -331,7 +326,12 @@ fn visible_monitor_move_retires_old_composition_before_presenting_the_new_frame(
     let display = app.display;
     let has_ink = |app: &App| -> Result<bool, Error> {
         let pixels = app.renderer.as_ref().unwrap().capture(display.extent())?;
-        Ok(pixels.bgra.chunks_exact(4).any(|pixel| pixel[3] != 0))
+        Ok(pixels
+            .bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[3] != 0))
     };
     assert!(has_ink(&app)?);
     let presents = app.renderer.as_ref().unwrap().presents;
@@ -344,57 +344,5 @@ fn visible_monitor_move_retires_old_composition_before_presenting_the_new_frame(
     app.draw(false, now)?;
     assert!(has_ink(&app)?);
     assert_eq!(app.renderer.as_ref().unwrap().presents, presents + 1);
-    Ok(())
-}
-
-#[test]
-fn system_colorrefs_map_each_semantic_index_to_opaque_rgb() {
-    let palette = system_palette(|index| {
-        let byte = index.0 as u8;
-        u32::from_le_bytes([byte, byte + 1, byte + 2, 0])
-    });
-    for (actual, index) in [
-        (palette.window, COLOR_WINDOW),
-        (palette.window_text, COLOR_WINDOWTEXT),
-        (palette.gray_text, COLOR_GRAYTEXT),
-        (palette.highlight, COLOR_HIGHLIGHT),
-        (palette.highlight_text, COLOR_HIGHLIGHTTEXT),
-        (palette.button_text, COLOR_BTNTEXT),
-    ] {
-        let r = index.0 as u8;
-        assert_eq!(
-            actual,
-            Color {
-                r,
-                g: r + 1,
-                b: r + 2,
-                a: 255
-            }
-        );
-    }
-}
-
-#[test]
-fn startup_and_both_broadcasts_resample_system_high_contrast_through_the_pump() -> Result<(), Error>
-{
-    let _desktop = init_desktop()?;
-    let mut app = App::new(false)?;
-    let (_, rx) = mailbox::channel(&app.monitor_point)?;
-    let start = Instant::now();
-    assert_eq!(app.stage.frame().high_contrast, high_contrast()?);
-    for message in [WM_SETTINGCHANGE, WM_SYSCOLORCHANGE] {
-        let system = high_contrast()?;
-        let other = system.is_none().then(|| system_palette(|_| 0x00123456));
-        app.stage
-            .handle(Input::HighContrast(other), start.elapsed());
-        assert_ne!(app.stage.frame().high_contrast, system);
-        // SAFETY: Broadcast semantics on just this test HWND; Windows settings are untouched.
-        unsafe {
-            SendMessageW(app.render_window.0, message, None, None);
-        }
-        app.messages(&rx, start, &mut |_| {})?;
-        assert_eq!(app.stage.frame().high_contrast, system);
-    }
-    assert!(App::new(true)?.stage.frame().high_contrast.is_none());
     Ok(())
 }

@@ -30,7 +30,7 @@ use crate::{
         self, Anchor, BlobId, Body, BridgeMotion, Cluster, Frame, GroupId, Presence, Segment,
         SegmentKind, SegmentMotion,
     },
-    view::{Color, HighContrastPalette, Rect, Size},
+    view::{Color, Rect, Size},
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -63,7 +63,7 @@ pub enum ReducedMotionPolicy {
 }
 
 impl ReducedMotionPolicy {
-    fn effective(self, system_reduced: bool) -> bool {
+    pub fn effective(self, system_reduced: bool) -> bool {
         match self {
             Self::System => system_reduced,
             Self::Reduced => true,
@@ -94,7 +94,6 @@ pub enum Input {
     /// The current Windows animation setting, retained under either override.
     ReducedMotion(bool),
     ReducedMotionPolicy(ReducedMotionPolicy),
-    HighContrast(Option<HighContrastPalette>),
     /// Manual pause, independent of the desktop fullscreen context.
     Hidden(bool),
     /// Unconfirmed fullscreen edge. Opposite edges inside 150 ms cancel.
@@ -475,16 +474,6 @@ impl<M: TextMeasurer> Stage<M> {
             Input::ReducedMotionPolicy(policy) => {
                 self.motion_policy = policy;
                 self.set_reduced_motion(policy.effective(self.system_reduced), now);
-            }
-            Input::HighContrast(palette) => {
-                if self.frame.high_contrast != palette {
-                    self.frame.high_contrast = palette;
-                    for body in &mut self.bodies {
-                        body.invalidate_content();
-                    }
-                    self.dirty |= !self.frame.blobs.is_empty();
-                    self.rebuild_frame();
-                }
             }
             Input::Hidden(hidden) => {
                 self.manual_hidden = hidden;

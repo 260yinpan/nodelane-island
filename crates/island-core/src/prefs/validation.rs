@@ -150,6 +150,23 @@ impl SettingsSchema {
         Ok(())
     }
 
+    /// 单项编辑只需检查直接相邻的约束。返回另一端及当前值相对它不允许的大小关系。
+    pub fn numeric_peers<'a>(&'a self, key: &'a str) -> impl Iterator<Item = (&'a str, Ordering)> {
+        self.iter().flat_map(move |(name, spec)| {
+            spec.kind
+                .relations()
+                .filter_map(move |(_, target, invalid)| {
+                    if name == key {
+                        Some((target, invalid))
+                    } else if target == key {
+                        Some((name, invalid.reverse()))
+                    } else {
+                        None
+                    }
+                })
+        })
+    }
+
     /// All keys connected to this setting by numeric constraints, including incoming links.
     pub fn related_keys<'a>(&'a self, key: &'a str) -> BTreeSet<&'a str> {
         let mut keys = BTreeSet::from([key]);
@@ -205,13 +222,26 @@ impl<B: Copy + Into<Option<Number>>> NumericConstraints<B> {
     fn validate_value(&self, key: &str, value: &SettingValue) -> Result<(), ValidationError> {
         let fail = |reason| ValidationError::new(key, "default", reason);
         let n = value.as_number().ok_or_else(|| fail("expected a number"))?;
-        if !in_range(n, self.min.into(), self.max.into()) {
-            return Err(fail("expected a finite number within min/max"));
+        n.validate_range(self.min.into(), self.max.into(), self.step)
+            .map_err(fail)
+    }
+}
+
+impl Number {
+    /// Header 与动态输入共用刻度原点和浮点容差；滑动时无需构造设置声明。
+    pub fn validate_range(
+        self,
+        min: Option<Self>,
+        max: Option<Self>,
+        step: Option<Self>,
+    ) -> Result<(), &'static str> {
+        if !in_range(self, min, max) {
+            return Err("expected a finite number within min/max");
         }
-        if let Some(step) = self.step
-            && !on_grid(n, self.min.into().unwrap_or(Number::Integer(0)), step)
+        if let Some(step) = step
+            && !on_grid(self, min.unwrap_or(Self::Integer(0)), step)
         {
-            return Err(fail("value is not aligned to step"));
+            return Err("value is not aligned to step");
         }
         Ok(())
     }

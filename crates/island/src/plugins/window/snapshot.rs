@@ -117,18 +117,13 @@ fn plugin(diagnostic: PluginDiagnostics, file: Option<&Table>, last: Option<&Plu
         listens_to_settings: diagnostic.listens_to_settings,
         dynamic_preferences: running && diagnostic.capabilities.preferences,
         preview: running && diagnostic.capabilities.preview,
+        settings_revision: diagnostic.settings_revision,
         log,
     }
 }
 
 impl Window {
     pub(super) fn update(&mut self, snapshot: DiagnosticsSnapshot) {
-        if let Some(id) = &self.selected
-            && let Some(diagnostic) = snapshot.plugin(id)
-            && diagnostic.generation == self.generation
-        {
-            self.settings_applied(diagnostic.settings_revision);
-        }
         let state = &mut self.state;
         state.error = snapshot.writer_error;
         state.config_error = snapshot.config_error.map(|e| config_error(e.line));
@@ -176,7 +171,8 @@ impl Window {
             });
         // 到期和撤销都由写入线程主动通知，关窗无需转移计时器。
         state.undo = snapshot.undo.map(|notice| (notice.id, notice.title));
-        state.placements = snapshot.placements;
+        state.scanning = snapshot.scanning;
+        state.placements = snapshot.placements.into();
         state.rejected = snapshot.rejected.into_iter().map(Into::into).collect();
         // 同一快照只取一次含防抖队列的文档，避免跨插件读到不同版本。
         let file = if state.config_error.is_none() {
@@ -195,7 +191,7 @@ impl Window {
         } else {
             None
         };
-        // 新旧列表都按诊断 id 升序，跳过已移除的插件，新增插件不消耗后面的历史。
+        // 新旧列表都按诊断 id 升序，新增插件不消耗后面的历史。
         let mut history = state.plugins.iter().peekable();
         let plugins: Arc<[_]> = snapshot
             .plugins
@@ -218,6 +214,19 @@ impl Window {
                 state.trial_error = None;
             }
         }
+        // 仅在插件已应用 Settings 后才刷新预览；切等级不能复用上一档的视图。
+        let current = |id: &island_core::activity::ChannelId| {
+            let key = |list: &[Plugin]| {
+                let p = list.iter().find(|p| p.id == id.plugin && p.preview)?;
+                let (base, prefs) = p.policy.channel_config(&id.channel)?;
+                Some((p.generation?, p.settings_revision, prefs.apply(base)))
+            };
+            key(&plugins).is_some_and(|k| Some(k) == key(&state.plugins))
+        };
+        state.previews.retain(|id, _| current(id));
+        self.cards.retain(|job| current(&job.channel));
+        // 已发出的试发随输入失效直接撤销，绝不自动重试。
+        self.trial.take_if(|job| !current(&job.channel));
         state.plugins = plugins;
     }
 }

@@ -1,8 +1,8 @@
-use super::{Command, Error, Factory, Signals, Snapshot};
+use super::{Command, Error, Factory, Signals, Snapshot, channels::Tile};
 use crate::native::Apartment;
 use std::{
     os::windows::io::AsRawHandle,
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex, Weak, mpsc},
     thread::{self, JoinHandle},
 };
 use windows::Win32::{
@@ -13,7 +13,9 @@ use windows::Win32::{
 #[derive(Default)]
 struct Exchange {
     commands: Vec<Command>,
-    latest: Option<Snapshot>,
+    sent: u64,
+    raster: Option<Vec<Weak<Tile>>>,
+    latest: Option<(u64, Snapshot)>,
     closed: bool,
 }
 
@@ -37,12 +39,13 @@ impl Service {
                     let mut slot = shared.lock().expect("preferences exchange");
                     slot.closed = true;
                     slot.commands.clear();
-                    slot.latest = Some(Snapshot {
+                    let snapshot = Snapshot {
                         error: Some(format!("偏好服务已停止：{error}").into()),
                         ..Default::default()
-                    });
+                    };
+                    slot.latest = Some((slot.sent, snapshot));
                     drop(slot);
-                    let _ = signals.ui.signal();
+                    signals.notify();
                 }
             })?;
         // 初始显示器在首份快照前交出，使窗口设备初始化与诊断、图像解码并行。
@@ -54,7 +57,7 @@ impl Service {
         })
     }
 
-    pub fn take(&self) -> Option<Snapshot> {
+    pub fn take(&self) -> Option<(u64, Snapshot)> {
         self.data
             .lock()
             .expect("preferences exchange")
@@ -62,13 +65,27 @@ impl Service {
             .take()
     }
 
-    pub fn send(&self, command: Command) -> Result<(), Error> {
+    pub fn rasterize(&self, missing: Vec<Weak<Tile>>) -> Result<(), Error> {
+        // 仅保留当前排版的缺图集合；离开页面后空集合通知后台释放预览设备。
+        self.data.lock().expect("preferences exchange").raster = Some(missing);
+        self.wakes.service.signal()
+    }
+
+    pub fn send(&self, command: Command) -> Result<u64, Error> {
         let mut queue = self.data.lock().expect("preferences exchange");
         if queue.closed {
             return Err(Error::Check("偏好服务已停止，请重新打开窗口"));
         }
-        // 仅合并相邻同字段滑动；切页和离散操作是不可跨越的提交边界。
-        if let (
+        // 连续滚动只保留最终视口；切页和离散操作是不可跨越的提交边界。
+        if matches!(
+            (queue.commands.last(), &command),
+            (
+                Some(Command::VisibleChannels(_)),
+                Command::VisibleChannels(_)
+            )
+        ) {
+            queue.commands.pop();
+        } else if let (
             Some(Command::Setting {
                 plugin: a, key: k, ..
             }),
@@ -85,8 +102,11 @@ impl Service {
             return Err(Error::Check("偏好服务繁忙，操作未提交，请重试"));
         }
         queue.commands.push(command);
+        queue.sent += 1;
+        let serial = queue.sent;
         drop(queue);
-        self.wakes.service.signal()
+        self.wakes.service.signal()?;
+        Ok(serial)
     }
 }
 
@@ -110,12 +130,22 @@ fn serve(
     let mut backend = factory();
     let _ = start.send(backend.monitor_point());
     let mut failure = None;
+    let mut renderer = None;
     loop {
-        let (commands, closed) = {
+        // 取走整批命令时固定确认序号；处理期间新入队的编辑只能由下一份快照确认。
+        let (commands, through, raster, closed) = {
             let mut slot = data.lock().expect("preferences exchange");
-            (std::mem::take(&mut slot.commands), slot.closed)
+            (
+                std::mem::take(&mut slot.commands),
+                slot.sent,
+                slot.raster.take(),
+                slot.closed,
+            )
         };
-        if !commands.is_empty() {
+        if commands
+            .iter()
+            .any(|c| !matches!(c, Command::VisibleChannels(_)))
+        {
             failure = None;
         }
         for command in commands {
@@ -134,6 +164,16 @@ fn serve(
         if closed {
             break;
         }
+        if let Some(jobs) = raster {
+            if jobs.is_empty() {
+                renderer = None;
+            }
+            for job in jobs {
+                if let Some(tile) = job.upgrade() {
+                    tile.draw(&mut renderer);
+                }
+            }
+        }
         let mut snapshot = backend.snapshot();
         if failure.is_some() {
             snapshot.error.clone_from(&failure);
@@ -142,9 +182,9 @@ fn serve(
             .lock()
             .expect("preferences exchange")
             .latest
-            .replace(snapshot);
+            .replace((through, snapshot));
         drop(previous);
-        wakes.ui.signal()?;
+        wakes.notify();
 
         let borrowed = backend.handles();
         let mut handles = vec![wakes.service.handle()];

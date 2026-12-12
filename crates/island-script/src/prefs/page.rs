@@ -162,7 +162,7 @@ fn meter(t: Table) -> Result<Meter> {
 pub(super) struct Actions {
     pub callbacks: HashMap<ActionId, Option<Function>>,
     pub secrets: HashSet<ActionId>,
-    pub subview: bool,
+    pub on_close: Option<ActionId>,
 }
 
 pub(super) fn snapshot(root: AnyUserData, named: Option<Table>) -> Result<(PrefsPage, Actions)> {
@@ -188,10 +188,11 @@ pub(super) fn snapshot(root: AnyUserData, named: Option<Table>) -> Result<(Prefs
         .raw_get::<Option<AnyUserData>>("subview")?
         .map(|v| {
             let t = options(v, "subview")?;
-            decoder.actions.subview = true;
+            let on_close = decoder.key(&t, "on_close")?;
+            decoder.actions.on_close = Some(on_close.clone());
             Ok::<_, Error>(Subview {
                 title: t.raw_get("title")?,
-                on_close: decoder.key(&t, "on_close")?,
+                on_close,
                 children: decoder.children(&t)?,
                 footer_actions: decoder.actions(&t, "footer_actions")?,
             })
@@ -220,9 +221,17 @@ impl Decoder {
                 (ActionId::Named(name.to_owned()), function)
             }
             Value::Function(f) => {
+                // 仅同页启用的取消按钮复用关闭动作。禁用按钮须有独立标记，不能覆盖返回入口。
+                if enabled
+                    && field == "on_click"
+                    && let Some(close @ ActionId::Inline(_)) = &self.actions.on_close
+                    && self.actions.callbacks[close].as_ref() == Some(&f)
+                {
+                    return Ok(Some(close.clone()));
+                }
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 let id = NEXT
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
                     .expect("exhausted all inline preference action keys");
                 (ActionId::Inline(id), f)
             }
@@ -365,7 +374,7 @@ impl Decoder {
                 tone: tone(&t, "tone")?,
                 action: self.optional_action(&t, "action")?,
             },
-            "island_preview" => PrefsNode::IslandPreview(Box::new(preview_views(&t)?)),
+            "island_preview" => PrefsNode::IslandPreview(preview_views(&t)?.into()),
             "collection" => {
                 let items = list(&t, "items", |v| self.entity(options(v, "entity_item")?))?;
                 distinct(items.iter().map(|i| i.id.as_str()))?;
@@ -401,7 +410,7 @@ impl Decoder {
                 }
             }
             // 托管项失焦即写，嵌套在草稿内也会绕过保存与取消。
-            "setting" | "settings_section" if self.actions.subview => {
+            "setting" | "settings_section" if self.actions.on_close.is_some() => {
                 return Err(Error::runtime(
                     "managed Settings cannot be used in p.subview",
                 ));

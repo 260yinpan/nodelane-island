@@ -7,8 +7,9 @@ mod tests;
 use super::{Runtime, tray};
 use crate::autostart;
 use anyhow::{Context, Result, bail, ensure};
-use interaction::{Preview, Purpose};
+use interaction::Preview;
 use island_core::{
+    activity::ChannelId,
     prefs::window::{Command, Open, Snapshot},
     stage::Input,
 };
@@ -125,11 +126,10 @@ struct Window {
     state: Snapshot,
     selected: Option<Arc<str>>,
     generation: Option<u64>,
-    settings_revision: u64,
     session: Option<PrefsSession>,
     sequence: u64,
-    preview_started: bool,
-    activity: Option<Preview>,
+    visible: Vec<ChannelId>,
+    cards: Vec<Preview>,
     trial: Option<Preview>,
 }
 
@@ -148,11 +148,10 @@ impl Window {
             state: Snapshot::default(),
             selected: None,
             generation: None,
-            settings_revision: 0,
             session: None,
             sequence: 0,
-            preview_started: false,
-            activity: None,
+            visible: Vec::new(),
+            cards: Vec::new(),
             trial: None,
         })
     }
@@ -170,7 +169,17 @@ impl Window {
             ),
             Command::Enable(id, enabled) => runtime.enable(&id, enabled)?,
             Command::Priorities(changes) => runtime.priorities(changes)?,
-            Command::Return(members) => self.controls.ui.send(Input::ReturnMembers(members))?,
+            Command::Return(members) => {
+                // 点击后到执行前可能停用或卸载成员；Stage 另行防止归位刚合并的新组。
+                let snapshot = runtime.routes.diagnostics();
+                ensure!(
+                    members.iter().all(|id| snapshot
+                        .plugin(&id.plugin)
+                        .is_some_and(|p| p.health.running())),
+                    "停放组中有插件未运行，请先恢复后再归位"
+                );
+                self.controls.ui.send(Input::ReturnMembers(members))?;
+            }
             Command::Prune(mut members) => {
                 let snapshot = runtime.routes.diagnostics();
                 // 解析失败的文件未必能取到 @id；目录未完整可读时，缺席不足以证明已卸载。
@@ -180,12 +189,7 @@ impl Window {
                         && snapshot.rejected.is_empty(),
                     "请在插件扫描成功后清理失效的停放位置"
                 );
-                members.retain(|id| {
-                    !snapshot
-                        .plugins
-                        .iter()
-                        .any(|p| p.spec.id == id.plugin.as_ref())
-                });
+                members.retain(|id| snapshot.plugin(&id.plugin).is_none());
                 if !members.is_empty() {
                     self.controls.ui.send(Input::PruneMembers(members))?;
                 }
@@ -203,8 +207,8 @@ impl Window {
                     "偏好会话已过期或暂时繁忙"
                 );
             }
-            Command::Preview(id) => self.request(id, Purpose::Activity),
-            Command::TestAlert(id) => self.request(id, Purpose::Trial),
+            Command::VisibleChannels(ids) => self.visible = ids,
+            Command::TestAlert(id) => self.test_alert(id),
             Command::Setting { plugin, key, value } => runtime.setting(&plugin, &key, value)?,
             Command::Secret {
                 plugin,
@@ -260,7 +264,7 @@ impl Backend for Window {
         if let Some(session) = &self.session {
             handles.push(session.wake_handle());
         }
-        for preview in [&self.activity, &self.trial].into_iter().flatten() {
+        for preview in self.cards.iter().chain(&self.trial) {
             handles.push(preview.pending.wake_handle());
         }
         handles

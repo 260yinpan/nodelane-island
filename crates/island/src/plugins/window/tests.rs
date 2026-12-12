@@ -5,7 +5,7 @@ use crate::plugins::{
 };
 use island_core::{
     MonitorPolicy, ReducedMotionPolicy,
-    activity::{ChannelId, InterruptionLevel, Residency},
+    activity::{ActivityId, ChannelId, InterruptionLevel, Residency},
     prefs::{
         ActionId, PluginHealth, PrefsActionEvent, PrefsNode, PreviewUnavailable, SettingValue,
         window::ChannelEdit,
@@ -71,6 +71,9 @@ island.preferences {
       return {view = {expanded = {center = ui.text("隐含试发")}}}
     end
     if r.kind == "alert" then
+      if r.channel == "notice" and r.level == "peek" then
+        return {view = {compact = {leading = ui.text("轻扫")}}}
+      end
       assert(r.channel == "notice" and r.level == "prominent")
       return {view = {expanded = {center = ui.text("试发")}}}
     end
@@ -106,7 +109,10 @@ fn title(snapshot: &Snapshot) -> Option<&str> {
 }
 
 fn accent(snapshot: &Snapshot) -> Option<Color> {
-    snapshot.preview.as_ref()?.1.as_ref().ok()?.accent
+    snapshot
+        .previews
+        .values()
+        .find_map(|r| r.as_ref().ok()?.accent)
 }
 
 fn finish_trial(window: &mut Window) {
@@ -257,7 +263,7 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     });
     assert_eq!(first.plugins[0].health, PluginHealth::Running);
     assert!(
-        matches!(first.rejected.as_slice(), [PluginHealth::Unloaded{reason, ..}] if reason.contains("行"))
+        matches!(first.rejected.as_ref(), [PluginHealth::Unloaded{reason, ..}] if reason.contains("行"))
     );
     assert_eq!(first.environment.default_dir, dir.join("plugins"));
     assert!(first.plugins[0].dynamic_preferences);
@@ -286,12 +292,61 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     window.dispatch(Command::Resume)?;
     assert!(!window.snapshot().hidden);
     let select = Command::Select(Some("probe".into()));
+    let live = ChannelId::new("probe", "live");
+    let empty = ChannelId::new("probe", "empty");
+    let notice = ChannelId::new("probe", "notice");
+    // 在消费回包前滚出前四张，迟到的结果不能进入新视口，也不能占用等待句柄。
+    let visible = [
+        "default",
+        "second",
+        "alert",
+        "unavailable",
+        "live",
+        "empty",
+        "notice",
+    ]
+    .map(|name| ChannelId::new("probe", name));
+    window.dispatch(Command::VisibleChannels(visible.into()))?;
+    window.drain_previews();
+    assert_eq!(window.handles().len(), 1 + 4);
+    window.dispatch(Command::VisibleChannels(vec![
+        live.clone(),
+        empty.clone(),
+        notice.clone(),
+    ]))?;
+    let peek = until(&mut window, |s| s.previews.len() == 3);
+    assert!(
+        peek.previews[&notice]
+            .as_ref()
+            .unwrap()
+            .views
+            .compact_leading
+            .is_some()
+    );
+    assert_eq!(window.handles().len(), 1);
+    window.dispatch(Command::VisibleChannels(vec![live.clone(), empty.clone()]))?;
+    let cards = until(&mut window, |s| s.previews.len() == 2);
+    assert!(cards.session.is_none());
+    assert_eq!(
+        cards.previews[&empty],
+        Err(PreviewUnavailable::NotImplemented)
+    );
+    assert!(cards.previews[&live].is_ok());
+    assert!(!cards.previews.contains_key(&notice));
+    assert!(
+        window
+            .dispatch(Command::Return(vec![
+                ActivityId::new("probe", "ready"),
+                ActivityId::new(&credential_plugin, "hidden")
+            ]))
+            .is_err()
+    );
+    window.dispatch(Command::VisibleChannels(vec![live.clone()]))?;
     window.dispatch(select.clone())?;
     let first = until(&mut window, |s| {
         title(s) == Some("草稿0") && accent(s) == Some(Color::rgb(0x123456))
     });
-    let live = ChannelId::new("probe", "live");
-    assert_eq!(first.preview.unwrap().0, live);
+    assert_eq!(first.previews.len(), 1);
     assert!(Arc::ptr_eq(&first.plugins, &window.state.plugins));
     assert_eq!(window.handles().len(), 2);
     let action = |session, id: &str, payload| Command::Action {
@@ -383,7 +438,10 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
         })
         .unwrap_err();
     assert!(!error.contains(secret));
-    let notice = ChannelId::new("probe", "notice");
+    window.dispatch(Command::VisibleChannels(vec![live.clone(), notice.clone()]))?;
+    until(&mut window, |s| {
+        s.previews.get(&notice).is_some_and(Result::is_ok)
+    });
     services.dispatch(Request::Menu(MenuAction::SetResidency(
         live.clone(),
         Residency::OnDemand,
@@ -422,6 +480,19 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
             Some(Residency::OnDemand)
         );
     }
+    let cards = until(&mut window, |s| {
+        s.previews.get(&notice).is_some_and(Result::is_ok)
+    });
+    assert!(
+        cards.previews[&notice]
+            .as_ref()
+            .unwrap()
+            .views
+            .expanded
+            .center
+            .is_some()
+    );
+    assert!(cards.trial_error.is_none() && window.trial.is_none());
     window.dispatch(Command::TestAlert(notice.clone()))?;
     finish_trial(&mut window);
     assert_eq!(accent(&window.snapshot()), Some(Color::rgb(0xabcdef)));
@@ -433,10 +504,21 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
         failed_trial.trial_error,
         Some((unavailable, PreviewUnavailable::NotImplemented))
     );
+    // 不消费旧试发直到同代 Settings 已生效；撤销后不得重新发起桌面请求。
+    window.dispatch(Command::TestAlert(notice.clone()))?;
+    let generation = window.runtime.routes.generation("probe").unwrap();
+    let revision = generation.settings_revision();
     window.dispatch(setting(5))?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while generation.settings_revision() == revision {
+        assert!(Instant::now() < deadline, "等待插件应用 Settings 超时");
+        thread::yield_now();
+    }
+    window.update(window.runtime.routes.diagnostics());
+    assert!(window.trial.is_none());
     let refreshed = until(&mut window, |s| accent(s) == Some(Color::rgb(0x123456)));
-    assert_eq!(refreshed.preview.unwrap().0, live);
-    assert_eq!(refreshed.trial_error, failed_trial.trial_error);
+    assert!(refreshed.previews.contains_key(&live));
+    assert!(refreshed.trial_error.is_none());
     window.dispatch(setting(7))?;
     until(&mut window, |s| accent(s) == Some(Color::rgb(0xabcdef)));
     services.dispatch(Request::Menu(MenuAction::DisableAlerts(notice.clone())))?;
@@ -480,8 +562,9 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     assert!(window.dispatch(action(before, "remove", None)).is_err());
     global_trial_across_reload(&mut window, &dir.join("plugins/probe.lua"))?;
     window.dispatch(select)?;
-    window.dispatch(Command::Preview(ChannelId::new("probe", "default")))?;
-    let preview = until(&mut window, |s| s.preview.is_some());
+    let implicit = ChannelId::new("probe", "default");
+    window.dispatch(Command::VisibleChannels(vec![implicit.clone()]))?;
+    let preview = until(&mut window, |s| s.previews.contains_key(&implicit));
     assert!(accent(&preview).is_some());
     window.dispatch(Command::TestAlert(ChannelId::new("probe", "alert")))?;
     finish_trial(&mut window);
@@ -490,8 +573,13 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     let offline = until(&mut window, |s| {
         matches!(s.plugins[0].health, PluginHealth::Disabled) && s.session.is_none()
     });
-    assert!(offline.preview.is_none());
+    assert!(offline.previews.is_empty());
     assert!(!offline.plugins[0].dynamic_preferences);
+    assert!(
+        window
+            .dispatch(Command::Priorities(vec![("probe".into(), None)]))
+            .is_err()
+    );
     window.dispatch(setting(3))?;
     assert_eq!(
         window.snapshot().plugins[0].settings["count"],
@@ -544,14 +632,41 @@ fn installed_window_tracks_sessions_previews_and_shared_writes() -> Result<()> {
 }
 
 #[test]
+fn implicit_activity_accepts_the_same_priority_as_a_declared_channel() -> Result<()> {
+    isolated_window(|controls, dir| {
+        fs::write(
+            dir.join("plugins/probe.lua"),
+            r#"--[[
+==IslandPlugin==
+@id probe
+@name 隐含渠道
+@api 1
+@version 1
+==/IslandPlugin==
+==Channels==
+notice = { kind = "alert" }
+==/Channels==
+]]
+island.activity { id = "implicit" }
+"#,
+        )?;
+        let runtime = Arc::new(start_runtime(|_| true)?);
+        let mut window = Window::connect(controls, runtime.clone())?;
+        let shown = until(&mut window, |s| {
+            s.plugins.first().is_some_and(|p| !p.activities.is_empty())
+        });
+        assert!(shown.plugins[0].channels(None).any(|c| c.name == "default"));
+        window.dispatch(Command::Priorities(vec![("probe".into(), Some(73))]))?;
+        until(&mut window, |s| s.plugins[0].policy.priority == Some(73));
+        drop(window);
+        Arc::into_inner(runtime).unwrap().supervisor.shutdown()?;
+        Ok(())
+    })
+}
+
+#[test]
 fn directory_commands_use_latest_config() -> Result<()> {
-    use island_core::{
-        prefs::window::{
-            DirectoryEdit,
-            ui::{Draw, Input, Theme, Ui},
-        },
-        view::Size,
-    };
+    use island_core::prefs::window::DirectoryEdit;
     use std::os::windows::fs::OpenOptionsExt;
 
     isolated_window(|controls, dir| {
@@ -562,25 +677,10 @@ fn directory_commands_use_latest_config() -> Result<()> {
         let snapshot = until(&mut window, |s| s.environment.plugin_dirs.len() == 3);
 
         // 按钮绑定同一份旧快照，后台处理前用户又手写了一个目录。
-        let mut ui = Ui::default();
-        let mut click = |snapshot: &Snapshot, label: &str, row| {
-            let (x, y) = ui
-                .frame(snapshot, Size::new(880., 1800.), Theme::default(), 0.)
-                .iter()
-                .filter_map(|d| match d {
-                    Draw::Text { text, rect, .. } if text == label => Some(rect.center()),
-                    _ => None,
-                })
-                .nth(row)
-                .unwrap();
-            ui.input(snapshot, Input::Down(x, y));
-            ui.input(snapshot, Input::Up(x, y));
-            ui.take_commands().pop()
-        };
-        click(&snapshot, "岛与环境", 0);
-        let remove_a = click(&snapshot, "移除", 0).unwrap();
-        let remove_b = click(&snapshot, "移除", 1).unwrap();
-        let up_c = click(&snapshot, "上移", 2).unwrap();
+        let old = &snapshot.environment.plugin_dirs;
+        let remove_a = Command::PluginDirs(DirectoryEdit::Remove(old[0].clone()));
+        let remove_b = Command::PluginDirs(DirectoryEdit::Remove(old[1].clone()));
+        let up_c = Command::PluginDirs(DirectoryEdit::MoveUp(old[2].clone()));
         fs::write(&config, "plugin_dirs = ['A', '手写', 'B', 'C']")?;
         // 固定磁盘版本，确保后续命令消费的是待写编辑。
         let pinned = fs::File::options().read(true).share_mode(1).open(&config)?;
@@ -608,7 +708,9 @@ fn directory_commands_use_latest_config() -> Result<()> {
         let expected = ["C".into(), "手写".into(), extra.clone()];
         assert_eq!(dirs()?, expected);
         let current = until(&mut window, |s| s.environment.plugin_dirs == expected);
-        window.dispatch(click(&current, "下移", 0).unwrap())?;
+        window.dispatch(Command::PluginDirs(DirectoryEdit::MoveDown(
+            current.environment.plugin_dirs[0].clone(),
+        )))?;
         drop(pinned);
         writer.flush()?;
         assert_eq!(dirs()?, ["手写".into(), "C".into(), extra]);
@@ -618,7 +720,13 @@ fn directory_commands_use_latest_config() -> Result<()> {
         assert!(window.dispatch(remove_a).is_err());
         assert!(window.dispatch(up_c).is_err());
         let repeated = until(&mut window, |s| s.environment.plugin_dirs.len() == 4);
-        assert!(click(&repeated, "移除", 0).is_none());
+        assert!(
+            window
+                .dispatch(Command::PluginDirs(DirectoryEdit::Remove(
+                    repeated.environment.plugin_dirs[0].clone()
+                )))
+                .is_err()
+        );
         assert!(!writer.flush()?);
         drop(window);
         Arc::into_inner(runtime).unwrap().supervisor.shutdown()?;

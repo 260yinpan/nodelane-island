@@ -19,10 +19,15 @@ use windows::{
     core::w,
 };
 
-mod high_contrast;
 mod navigation;
 mod preview;
 mod regressions;
+
+const SCALES: [f32; 5] = [1., 1.25, 1.5, 2., 2.5];
+
+fn bgra(color: Color) -> [u8; 4] {
+    [color.b, color.g, color.r, color.a]
+}
 
 struct Desktop {
     gpu: Renderer,
@@ -298,36 +303,13 @@ fn read_first_layer(d: &Desktop) -> Result<Pixels> {
     let surface = &d.gpu.pool[d.gpu.order[0]];
     let origin = surface.offset.unwrap();
     let view = &surface.buffers.as_ref().unwrap().content_layers().view;
-    let mut desc = D3D11_TEXTURE2D_DESC::default();
-    let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-    // SAFETY: The staging copy owns its storage. Read the selected array slice using
-    // the driver's RowPitch and unmap before releasing its last reference.
-    unsafe {
-        let source: ID3D11Texture2D = view.GetResource()?.cast()?;
-        source.GetDesc(&mut desc);
-        desc.BindFlags = 0;
-        desc.MiscFlags = 0;
-        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-        desc.Usage = D3D11_USAGE_STAGING;
-        let copy = created(|out| d.gpu.device.CreateTexture2D(&desc, None, Some(out)))?;
-        d.gpu.context.CopyResource(&copy, &source);
-        d.gpu
-            .context
-            .Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
-        let mut bgra = Vec::with_capacity((desc.Width * desc.Height * 4) as usize);
-        for y in 0..desc.Height {
-            let row = map.pData.cast::<u8>().add((y * map.RowPitch) as usize);
-            bgra.extend_from_slice(slice::from_raw_parts(row, desc.Width as usize * 4));
-        }
-        d.gpu.context.Unmap(&copy, 0);
-        Ok(Pixels {
-            left: origin.0.round() as i32,
-            top: origin.1.round() as i32,
-            width: desc.Width,
-            height: desc.Height,
-            bgra,
-        })
-    }
+    // SAFETY: 着色器视图持有此设备上的内容纹理。
+    let source = unsafe { view.GetResource()?.cast()? };
+    Ok(Pixels {
+        left: origin.0.round() as i32,
+        top: origin.1.round() as i32,
+        ..d.gpu.pipeline.readback(&source)?
+    })
 }
 
 #[test]
@@ -348,7 +330,10 @@ fn sdf_discards_stats_ink_painted_outside_the_idle_blob() -> Result<()> {
     let mut bound = [None];
     // SAFETY: One output slot receives the shader view currently bound to t0.
     unsafe {
-        d.gpu.context.PSGetShaderResources(0, Some(&mut bound));
+        d.gpu
+            .pipeline
+            .context
+            .PSGetShaderResources(0, Some(&mut bound));
     }
     assert!(bound[0].is_none());
     let mut unmasked = 0;
@@ -643,7 +628,7 @@ fn paint_first_layer(
     // SAFETY: The test paints selected DrawCommands from Stage into its own
     // offscreen target and unbinds it before mapping the D3D11 staging copy.
     unsafe {
-        let painter = &mut d.gpu.painter;
+        let painter = &mut d.gpu.pipeline.painter;
         painter.dc.SetTarget(&layers.targets[0]);
         painter.dc.BeginDraw();
         painter.dc.Clear(None);
@@ -683,7 +668,7 @@ fn digit_layer(d: &mut Desktop, which: usize, mask: bool) -> Result<(Pixels, Rec
 fn gaussian_blur_preserves_the_centroid_of_fixed_white_geometry() -> Result<()> {
     fn centroid(p: &Pixels) -> (f64, f64) {
         let (mut weight, mut x, mut y) = (0., 0., 0.);
-        for (i, px) in p.bgra.chunks_exact(4).enumerate() {
+        for (i, px) in p.bgra.as_chunks::<4>().0.iter().enumerate() {
             let mass = f64::from(px[3]);
             weight += mass;
             x += ((i % p.width as usize) as f64 + 0.5) * mass;
@@ -728,8 +713,10 @@ fn gaussian_blur_preserves_the_centroid_of_fixed_white_geometry() -> Result<()> 
             assert!(
                 blurred
                     .bgra
-                    .chunks_exact(4)
-                    .zip(plain.bgra.chunks_exact(4))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(plain.bgra.as_chunks::<4>().0)
                     .any(|(soft, hard)| soft[3] > 10 && hard[3] == 0),
                 "Gaussian blur should spread beyond the source"
             );
@@ -980,12 +967,12 @@ fn fifty_detach_fuse_cycles_reuse_gpu_pool_and_windows_handles() -> Result<()> {
         // SAFETY: Finish this test's D3D queue and DComp commit before querying
         // the current process and node zero of the same DXGI adapter.
         unsafe {
-            gpu.context.End(fence);
-            gpu.context.Flush();
+            gpu.pipeline.context.End(fence);
+            gpu.pipeline.context.Flush();
             let start = Instant::now();
             let mut done = 0_u32;
             while done == 0 {
-                gpu.context.GetData(
+                gpu.pipeline.context.GetData(
                     fence,
                     Some((&raw mut done).cast()),
                     size_of_val(&done) as u32,
@@ -1004,6 +991,7 @@ fn fifty_detach_fuse_cycles_reuse_gpu_pool_and_windows_handles() -> Result<()> {
             windows::Win32::Graphics::Gdi::GdiFlush().ok()?;
             let process = GetCurrentProcess();
             let adapter = gpu
+                .pipeline
                 .device
                 .cast::<IDXGIDevice>()?
                 .GetAdapter()?
@@ -1066,7 +1054,7 @@ fn fifty_detach_fuse_cycles_reuse_gpu_pool_and_windows_handles() -> Result<()> {
     // SAFETY: This event query uses the fixture's device and immediate context.
     let fence = unsafe {
         created(|out| {
-            d.gpu.device.CreateQuery(
+            d.gpu.pipeline.device.CreateQuery(
                 &D3D11_QUERY_DESC {
                     Query: D3D11_QUERY_EVENT,
                     ..Default::default()

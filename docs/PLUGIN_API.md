@@ -147,7 +147,7 @@ low = 15                   # 插件键：与宿主键隔离，永不冲突
 
 普通 Settings 编辑每 120 ms 至多向监听 `settings` 的插件投递一次快照，在最后一次修改后静默 400 ms 写盘。写盘前会重读文件并按当前 Header 复验，只写差分、保留注释，恢复默认会删除覆盖键。待写期间卸载插件或修改 Header 使提交失效时，其他插件的有效提交仍可落盘。外部编辑造成 TOML 语法错误时，宿主保留原文件并报告错误行号。
 
-**保存实体草稿**：在 `p.subview` 中用会话局部变量保留输入，取消时丢弃；测试连接期间不要调用写入接口。点击保存时调用一次 `ctx.config.commit { settings = { ... }, secrets = { [slot] = bytes } }`。`settings` 是非空的已声明键补丁，实体只保存槽名。可选的 `secrets` 中，字符串替换本插件的凭据，`false` 清除，省略的槽保持原样。不要把凭据放进页面、日志或错误文本。
+**保存实体草稿**：在 `p.subview` 中用会话局部变量保留输入。取消按钮的 `on_click` 应复用 `on_close` 的动作名或同一个内联函数；与返回一样，即使输入无效也能丢弃草稿。测试连接期间不要调用写入接口。点击保存时调用一次 `ctx.config.commit { settings = { ... }, secrets = { [slot] = bytes } }`。`settings` 是非空的已声明键补丁，实体只保存槽名。可选的 `secrets` 中，字符串替换本插件的凭据，`false` 清除，省略的槽保持原样。不要把凭据放进页面、日志或错误文本。
 
 `p.subview` 首次显示时记录生效值。热更新不重置草稿基线；若要保存的同一键已改变，提交报错，取消后重新编辑即可。子视图内（含嵌套行、分节）不能放立即写入的 `p.setting` / `p.settings_section`，请使用 `p.text`、`p.secret` 等输入构件。新建实体时分配未使用的槽，编辑和删除时读取该实体原有的槽。
 
@@ -200,6 +200,8 @@ island.preferences {
 ### 真实业务预览与本机凭据
 
 `preview(request)` 接受 `{kind="activity", channel=id}` 或 `{kind="alert", channel=id, level="peek"|"banner"|"prominent"}`。使用当前状态或模拟数据调用业务 View 构建函数，返回 `{view=IslandViews, accent?="#RRGGBB"}`。某个 Channel 未实现可返回 `nil`。请求从入队起限时 300 ms，宿主分别报告未运行、未实现、超时和 Lua 错误。预览仅返回快照，不发布 Activity 或 Alert。
+
+渠道卡滚入视口、切换打扰等级或插件应用新 Settings 时，宿主可在未调用 `mount` 的情况下请求预览。回调应只构建视图，不依赖偏好会话或产生业务副作用。切换 Activity 呈现复用同一次返回；只有用户手动「试发」才会重新请求 Alert 并交给桌面 Arbiter。
 
 `ctx.secrets` 与全局 `island.secrets` 访问同一个 Windows 本机凭据库。槽位绑定插件 `@id`，目标名为 `Island:<plugin_id>:<slot>`。后台运行也可读取本插件的凭据。
 

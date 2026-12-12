@@ -1,3 +1,5 @@
+mod cargo_profile;
+
 use std::{
     env,
     error::Error,
@@ -71,11 +73,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("Island requires x86_64-pc-windows-msvc".into());
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
-    // shortcut: Cargo shares its build and target directories here, revisit for split build-dir.
-    let profile = out
-        .ancestors()
-        .nth(3)
-        .expect("OUT_DIR is <profile>/build/<package>/out");
+    let profile = cargo_profile::profile(&out);
     let pin = lua_revision()?;
     let mut recipe = DefaultHasher::new();
     include_bytes!("build-luajit.cmd").hash(&mut recipe);

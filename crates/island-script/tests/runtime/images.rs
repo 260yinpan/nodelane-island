@@ -94,7 +94,9 @@ fn wic_file_and_bytes_share_pixels_and_hash_the_encoded_source_before_scaling() 
         small
             .source
             .bgra
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .all(|p| p[0] <= p[3] && p[2] <= p[3]),
         "{:?}",
         small.source.bgra

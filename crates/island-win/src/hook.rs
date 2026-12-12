@@ -295,7 +295,7 @@ impl HookMessages {
     fn new() -> Result<Self, Error> {
         static NEXT_ACTIVATION: AtomicUsize = AtomicUsize::new(1);
         let activation = NEXT_ACTIVATION
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| Error::Check("outside hook activation IDs exhausted"))?;
         // SAFETY: Pin the calling UI thread object while its ID is a post target. The unnamed
         // stop event belongs to this activation, including before the worker has a queue.

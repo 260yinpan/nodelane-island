@@ -535,9 +535,7 @@ impl PluginRouter {
                     reported_priority,
                     recent_log: log,
                     generation: current.map(|g| g.handle),
-                    settings_revision: active.map_or(0, |g| {
-                        g.observations.settings_revision.load(Ordering::Acquire)
-                    }),
+                    settings_revision: active.map_or(0, GenerationState::settings_revision),
                     capabilities: active.map(|g| g.inbox.capabilities()).unwrap_or_default(),
                     listens_to_settings: active
                         .is_some_and(|g| g.settings_listeners.load(Ordering::Acquire) > 0),

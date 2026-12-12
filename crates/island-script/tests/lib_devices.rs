@@ -1,4 +1,6 @@
 //! Exercise the distributed island.devices DLL through LuaJIT and the headless PluginHost.
+#[path = "common/cdylib.rs"]
+mod cdylib;
 #[path = "shadow/files.rs"]
 mod files;
 #[path = "../src/fs_retry.rs"]
@@ -9,13 +11,12 @@ use island_core::activity::HostCommand;
 use island_script::{PluginHost, UnloadResult, trusted_vm};
 use mlua::{LightUserData, Lua, Table};
 use std::{
-    ffi::{CStr, OsStr, c_char, c_int},
+    ffi::{CStr, c_char, c_int},
     fs,
     os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    process::Command,
     sync::{
-        Mutex, OnceLock,
+        LazyLock, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -27,49 +28,12 @@ use windows::{Win32::System::LibraryLoader::GetModuleHandleW, core::HSTRING};
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn install_dll(root: &Path) -> Result<PathBuf> {
-    static DLL: OnceLock<PathBuf> = OnceLock::new();
-    let source = DLL.get_or_init(|| {
-        let exe = std::env::current_exe().unwrap();
-        let profile = exe.ancestors().nth(2).expect("Cargo profile directory");
-        let name = profile.file_name().unwrap();
-        // A shared outer CARGO_TARGET_DIR must not mix DLLs from concurrent worktrees.
-        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .unwrap();
-        let target = workspace.join("target");
-        let mut artifact = target.clone();
-        let mut build = Command::new(env!("CARGO"));
-        build
-            .current_dir(workspace)
-            .args(["build", "--lib", "--locked", "-p", "island-devices"]);
-        const TRIPLE: &str = "x86_64-pc-windows-msvc";
-        if profile.parent().unwrap().ends_with(TRIPLE) {
-            build.args(["--target", TRIPLE]);
-            artifact.push(TRIPLE);
-        }
-        let output = build
-            .arg("--target-dir")
-            .arg(target)
-            .arg("--profile")
-            .arg(if name == "debug" {
-                OsStr::new("dev")
-            } else {
-                name
-            })
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "building island-devices: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        artifact.join(name).join("island_devices.dll")
-    });
+    static DLL: LazyLock<PathBuf> =
+        LazyLock::new(|| cdylib::build(&["devices"], false).join("island_devices.dll"));
     let dir = root.join("lib/island");
     fs::create_dir_all(&dir)?;
     let dll = dir.join("devices.dll");
-    fs::copy(source, &dll)?;
+    fs::copy(&*DLL, &dll)?;
     Ok(dll)
 }
 

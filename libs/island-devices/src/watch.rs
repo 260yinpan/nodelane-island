@@ -338,7 +338,7 @@ mod tests {
         }
         let sent = notices.into_inner().unwrap();
         assert_eq!(sent.len(), (CAPACITY + 3) * 2);
-        for pair in sent.chunks_exact(2) {
+        for pair in sent.as_chunks::<2>().0 {
             assert_eq!(
                 pair,
                 &[(c"one".to_owned(), true), (c"two".to_owned(), true)]

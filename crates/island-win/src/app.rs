@@ -96,14 +96,11 @@ impl App {
         )?;
         let input_window = Window::new(w!("Island input"), WINDOW_EX_STYLE(0), display.work)?;
         let layouts = TextLayouts::new()?;
-        let mut stage = Stage::new(
+        let stage = Stage::new(
             display.viewport(),
             !test && reduced_motion()?,
             layouts.clone(),
         );
-        if !test {
-            stage.handle(Input::HighContrast(high_contrast()?), Duration::ZERO);
-        }
         let power = DisplayPower::subscribe(render_window.0)?;
         Ok(Self {
             fullscreen: None,
@@ -237,17 +234,6 @@ impl App {
 
     fn environment(&mut self, msg: &MSG, now: Duration) -> Result<(), Error> {
         let reason = msg.wParam.0 as u32;
-        if !self.test && matches!(reason, WM_SETTINGCHANGE | WM_SYSCOLORCHANGE) {
-            match high_contrast() {
-                Ok(palette) => self.stage.handle(Input::HighContrast(palette), now),
-                Err(error) => {
-                    tracing::warn!(%error, "high contrast setting temporarily unavailable")
-                }
-            }
-        }
-        if reason == WM_SYSCOLORCHANGE {
-            return Ok(());
-        }
         if !self.test {
             match reduced_motion() {
                 Ok(reduced) => self.stage.handle(Input::ReducedMotion(reduced), now),

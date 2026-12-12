@@ -1,4 +1,6 @@
 //! The shipped devices Plugin, from Header discovery through the snapshots placed by the host.
+#[path = "common/cdylib.rs"]
+mod cdylib;
 #[path = "common/preview.rs"]
 mod preview;
 #[allow(dead_code)]
@@ -18,7 +20,6 @@ use island_script::{PluginEvent, PluginHost, SettingsUpdate, UnloadResult, disco
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -40,33 +41,11 @@ fn installation() -> Fixture {
 }
 
 fn install_devices_dll(files: &Fixture) -> PathBuf {
-    // Standalone cargo test builds no distribution DLL. Pin the artifact to this worktree.
-    let target = workspace().join("target");
-    let triple = "x86_64-pc-windows-msvc";
-    let exe = std::env::current_exe().unwrap();
-    let profile = exe.ancestors().nth(2).expect("Cargo profile directory");
-    let name = profile.file_name().unwrap().to_str().unwrap();
-    let build = Command::new(env!("CARGO"))
-        .current_dir(workspace())
-        .args(["build", "--locked", "--lib", "-p", "island-devices"])
-        .args(["--profile", if name == "debug" { "dev" } else { name }])
-        .args(["--target", triple, "--target-dir"])
-        .arg(&target)
-        .output()
-        .unwrap();
-    assert!(
-        build.status.success(),
-        "{}",
-        String::from_utf8_lossy(&build.stderr)
-    );
+    let target = cdylib::build(&["devices"], false);
     let lib = files.dir.join("lib/island");
     fs::create_dir_all(&lib).unwrap();
     let dll = lib.join("devices.dll");
-    fs::copy(
-        target.join(triple).join(name).join("island_devices.dll"),
-        &dll,
-    )
-    .unwrap();
+    fs::copy(target.join("island_devices.dll"), &dll).unwrap();
     dll
 }
 

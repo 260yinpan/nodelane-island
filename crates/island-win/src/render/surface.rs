@@ -31,7 +31,7 @@ pub(super) struct Blob {
     bottom: f32,
     key: [f32; 3],
     contact: [f32; 3],
-    pad: f32,
+    focus_width: f32,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -47,9 +47,8 @@ struct Edge {
 pub(super) enum Pass {
     #[default]
     Cluster = 0,
-    HighContrastCluster = 1,
-    FocusRing = 2,
-    Menu = 3,
+    FocusRing = 1,
+    Menu = 2,
 }
 
 #[repr(C)]
@@ -59,15 +58,13 @@ pub(super) struct Constants {
     pub groups: u32,
     links: u32,
     pub pass: Pass,
-    window: [f32; 3],
-    stroke_width: f32,
     stack_slot: u32,
     stack_depth: u32,
     stack_step: [f32; 2],
     pub blobs: [Blob; MAX_CLUSTER_BLOBS],
     edges: [Edge; MAX_CLUSTER_BLOBS - 1],
 }
-const _: () = assert!(size_of::<Constants>() == 48 + 8 * 80 + 7 * 16);
+const _: () = assert!(size_of::<Constants>() == 32 + 8 * 80 + 7 * 16);
 
 impl Constants {
     pub fn from_cluster(frame: &Frame, c: &Cluster, scale: f32, offset: (f32, f32)) -> Self {
@@ -75,11 +72,6 @@ impl Constants {
             count: c.blobs().len() as u32,
             ..Default::default()
         };
-        if let Some(p) = frame.high_contrast {
-            result.pass = Pass::HighContrastCluster;
-            result.window = [p.window.r, p.window.g, p.window.b].map(|v| f32::from(v) / 255.);
-            result.stroke_width = 2. * scale;
-        }
         // An explicit edge joins the silhouettes even when its smoothing width is zero.
         // Name each connected component by its highest Z slot, in paint order.
         let mut roots = std::array::from_fn::<_, MAX_CLUSTER_BLOBS, _>(|i| i);
@@ -134,7 +126,7 @@ impl Constants {
                 bottom: b.stroke_alpha.1,
                 key: shadow(b.shadows.key),
                 contact: shadow(b.shadows.contact),
-                pad: 0.,
+                focus_width: 0.,
             };
         }
         for (slot, e) in result.edges.iter_mut().zip(c.folds()) {
@@ -149,11 +141,11 @@ impl Constants {
         result
     }
 
-    pub fn focus(ring: &FocusRing, ink: Color, scale: f32, origin: (f32, f32)) -> Self {
+    pub fn focus(ring: &FocusRing, scale: f32, origin: (f32, f32)) -> Self {
         let c = ring.contour;
+        let ink = Color::TEXT_PRIMARY;
         let mut result = Self {
             pass: Pass::FocusRing,
-            stroke_width: ring.width * scale,
             ..Default::default()
         };
         result.blobs[0] = Blob {
@@ -162,6 +154,7 @@ impl Constants {
             radius: c.blob.radius * scale,
             exponent: c.blob.exponent,
             stroke: [ink.r, ink.g, ink.b, ink.a].map(|v| f32::from(v) / 255.),
+            focus_width: ring.width * scale,
             opacity: ring.opacity,
             ..Default::default()
         };
@@ -208,6 +201,18 @@ impl Buffers {
     }
 }
 
+pub(super) fn staging(
+    device: &ID3D11Device,
+    mut desc: D3D11_TEXTURE2D_DESC,
+) -> Result<ID3D11Texture2D> {
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+    desc.MiscFlags = 0;
+    // SAFETY: 保留源纹理的尺寸、格式与子资源数，副本只供 CPU 读取。
+    unsafe { created(|out| device.CreateTexture2D(&desc, None, Some(out))) }
+}
+
 pub(super) struct Surface {
     pub visual: IDCompositionVisual,
     pub chain: IDXGISwapChain1,
@@ -250,7 +255,6 @@ impl Surface {
         device: &ID3D11Device,
         composition: &IDCompositionDevice,
         size: (u32, u32),
-        swap_effect: DXGI_SWAP_EFFECT,
     ) -> Result<Self> {
         // SAFETY: The chain, visual and device share the UI thread and adapter.
         unsafe {
@@ -265,17 +269,16 @@ impl Surface {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: 3,
                 Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: swap_effect,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
                 ..Default::default()
             };
             let chain = match factory.CreateSwapChainForComposition(device, &desc, None) {
                 Err(e)
-                    if swap_effect == DXGI_SWAP_EFFECT_FLIP_DISCARD
-                        && matches!(
-                            e.code(),
-                            DXGI_ERROR_INVALID_CALL | DXGI_ERROR_UNSUPPORTED | E_INVALIDARG
-                        ) =>
+                    if matches!(
+                        e.code(),
+                        DXGI_ERROR_INVALID_CALL | DXGI_ERROR_UNSUPPORTED | E_INVALIDARG
+                    ) =>
                 {
                     desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
                     factory.CreateSwapChainForComposition(device, &desc, None)?
@@ -357,13 +360,7 @@ impl Surface {
                 let readback = if capture {
                     let mut desc = D3D11_TEXTURE2D_DESC::default();
                     back.GetDesc(&mut desc);
-                    desc.Usage = D3D11_USAGE_STAGING;
-                    desc.BindFlags = 0;
-                    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-                    desc.MiscFlags = 0;
-                    Some(created(|out| {
-                        device.CreateTexture2D(&desc, None, Some(out))
-                    })?)
+                    Some(staging(device, desc)?)
                 } else {
                     None
                 };

@@ -130,7 +130,7 @@ impl SpringPreset {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Limits {
+pub struct Limits {
     pub(crate) displacement: f32,
     pub(crate) speed: f32,
     pub(crate) max_speed: f32,
@@ -150,7 +150,7 @@ impl Limits {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct Spring {
+pub struct Spring {
     pub value: f32,
     pub target: f32,
     velocity: f32,

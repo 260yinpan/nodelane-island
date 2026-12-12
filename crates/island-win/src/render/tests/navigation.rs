@@ -1,7 +1,4 @@
-use super::{
-    high_contrast::{DARK, SCALES, bgra},
-    *,
-};
+use super::*;
 use island_core::{activity::ExpandedViews, arbiter::PluginPolicy, stage::NavigationKey};
 use std::path::Path;
 
@@ -50,13 +47,13 @@ fn assert_idle(d: &mut Desktop) -> Result<()> {
 
 // Find real glyph ink in each expected DirectWrite cell. This checks the
 // run's position, CJK advances, font size and both foreground/background roles.
-fn assert_label(d: &Desktop, image: &Pixels, row: Rect, label: &str, ink: Color, bg: [u8; 4]) {
+fn assert_label(d: &Desktop, image: &Pixels, row: Rect, label: &str, bg: [u8; 4]) {
     let cells = d
         .gpu
         .layouts
         .measure_cells(label, TextStyle::Subtitle, row.width - 8.)
         .unwrap();
-    let foreground = bgra(ink);
+    let foreground = bgra(Color::TEXT_PRIMARY);
     let channel = (0..3)
         .max_by_key(|&i| foreground[i].abs_diff(bg[i]))
         .unwrap();
@@ -74,7 +71,7 @@ fn assert_label(d: &Desktop, image: &Pixels, row: Rect, label: &str, ink: Color,
                 let coverage = (f32::from(px[channel]) - f32::from(bg[channel]))
                     / (f32::from(foreground[channel]) - f32::from(bg[channel]));
                 if coverage > 0.4 {
-                    near(px, over(bg, ink, coverage));
+                    near(px, over(bg, Color::TEXT_PRIMARY, coverage));
                     first = first.min(y);
                     last = last.max(y);
                     visible = true;
@@ -152,7 +149,7 @@ fn menu_readback_dimensions_ink_and_states() -> TestResult {
             d.pixel(&idle, Point::new(r.right() - 6., r.bottom() - 6.)),
             fill
         );
-        assert_label(&d, &idle, row, "重载全部插件", Color::TEXT_PRIMARY, fill);
+        assert_label(&d, &idle, row, "重载全部插件", fill);
         assert_idle(&mut d)?;
 
         let hit = row.midpoint();
@@ -163,40 +160,21 @@ fn menu_readback_dimensions_ink_and_states() -> TestResult {
         d.input(Input::Down(hit, Gesture::Left));
         d.settle();
         let pressed = d.capture(None)?;
-        near(
-            d.pixel(&pressed, probe),
-            over(fill, Color::SURFACE_PRESSED, 1.),
-        );
-        d.input(Input::HighContrast(Some(DARK)));
-        d.settle();
-        let contrast = d.capture(None)?;
-        assert_eq!(d.pixel(&contrast, probe), bgra(DARK.highlight));
-        assert_eq!(
-            d.pixel(&contrast, Point::new(probe.x, probe.y + 30.)),
-            bgra(DARK.window)
-        );
+        let pressed_fill = over(fill, Color::SURFACE_PRESSED, 1.);
+        near(d.pixel(&pressed, probe), pressed_fill);
+        assert_eq!(d.pixel(&pressed, Point::new(probe.x, probe.y + 30.)), fill);
+        assert_label(&d, &pressed, row, "重载全部插件", pressed_fill);
         assert_label(
             &d,
-            &contrast,
-            row,
-            "重载全部插件",
-            DARK.highlight_text,
-            bgra(DARK.highlight),
-        );
-        assert_label(
-            &d,
-            &contrast,
+            &pressed,
             d.stage.menu().unwrap().row_rect(2),
             "隐藏空闲胶囊",
-            DARK.window_text,
-            bgra(DARK.window),
+            fill,
         );
-        assert_eq!(pixel(&contrast, x, bottom - 1), bgra(DARK.window_text));
         assert_idle(&mut d)?;
 
         d.input(Input::OutsideDown);
         d.input(Input::Leave);
-        d.input(Input::HighContrast(None));
         d.settle();
         let closed = d.capture(None)?;
         assert!(d.stage.menu().is_none());
@@ -217,7 +195,6 @@ fn menu_readback_dimensions_ink_and_states() -> TestResult {
                 ("menu", idle),
                 ("menu-hover", hover),
                 ("menu-pressed", pressed),
-                ("menu-high-contrast", contrast),
                 ("menu-closed", closed),
             ],
         )?;
@@ -327,7 +304,7 @@ fn five_row_menu_trims_long_plugin_name_and_repaints_after_monitor_change() -> T
     export(d.scale, vec![("activity-menu-after-dpi", image)])
 }
 
-fn assert_ring(d: &Desktop, image: &Pixels, before: &Pixels, ink: Color) {
+fn assert_ring(d: &Desktop, image: &Pixels, before: &Pixels) {
     let ring = d.stage.focus_ring().expect("active navigation");
     let r = ring.contour.rect();
     let x = (r.center().0 * d.scale) as i32;
@@ -337,12 +314,15 @@ fn assert_ring(d: &Desktop, image: &Pixels, before: &Pixels, ink: Color) {
         let distance = (y as f32 + 0.5 - top).abs() - d.scale;
         let t = (0.5 - distance).clamp(0., 1.);
         let alpha = t * t * (3. - 2. * t) * ring.opacity;
-        near(pixel(image, x, y), over(pixel(before, x, y), ink, alpha));
+        near(
+            pixel(image, x, y),
+            over(pixel(before, x, y), Color::TEXT_PRIMARY, alpha),
+        );
     }
 }
 
 #[test]
-fn focus_readback_outside_blob_and_through_palette_change() -> TestResult {
+fn focus_readback_outside_blob_and_after_keyboard_menu() -> TestResult {
     for scale in SCALES {
         let mut d = Desktop::new(scale, false)?;
         d.settle();
@@ -354,10 +334,10 @@ fn focus_readback_outside_blob_and_through_palette_change() -> TestResult {
         let ring = d.stage.focus_ring().unwrap();
         assert_eq!(ring.contour.rect(), target.outset(3.));
         assert!(ring.opacity > 0. && ring.opacity < 1.);
-        assert_ring(&d, &entering, &before, Color::TEXT_PRIMARY);
+        assert_ring(&d, &entering, &before);
         d.settle();
         let focused = d.capture(None)?;
-        assert_ring(&d, &focused, &before, Color::TEXT_PRIMARY);
+        assert_ring(&d, &focused, &before);
         assert_idle(&mut d)?;
 
         d.input(Input::Key(NavigationKey::ContextMenu));
@@ -368,17 +348,10 @@ fn focus_readback_outside_blob_and_through_palette_change() -> TestResult {
         d.settle();
         assert!(d.capture(None)?.bgra == before.bgra);
         d.input(Input::BeginNavigation);
-        d.input(Input::HighContrast(Some(DARK)));
         d.settle();
-        let contrast = d.capture(None)?;
-        let center = d.stage.focus_ring().unwrap().contour.rect();
-        assert_eq!(
-            d.pixel(&contrast, Point::new(center.center().0, center.y)),
-            bgra(DARK.highlight)
-        );
+        assert!(d.capture(None)?.bgra == focused.bgra);
         assert_idle(&mut d)?;
         d.input(Input::EndNavigation);
-        d.input(Input::HighContrast(None));
         d.settle();
         let closed = d.capture(None)?;
         assert!(closed.bgra == before.bgra);
@@ -389,7 +362,6 @@ fn focus_readback_outside_blob_and_through_palette_change() -> TestResult {
                 ("focus-enter", entering),
                 ("focus", focused),
                 ("keyboard-menu", menu),
-                ("focus-high-contrast", contrast),
                 ("focus-closed", closed),
             ],
         )?;
@@ -424,7 +396,7 @@ fn focus_follows_the_absorbed_expanded_superellipse() -> TestResult {
     let target = d.blob(BlobId::Expanded(Anchor::Dock)).contour;
     assert_eq!(ring.contour.rect(), target.rect().outset(3.));
     assert_eq!(ring.contour.blob.exponent, 3.6);
-    assert_ring(&d, &focused, &before, Color::TEXT_PRIMARY);
+    assert_ring(&d, &focused, &before);
     let r = ring.contour.rect();
     let radius = ring.contour.blob.radius;
     let inset = radius * (1. - 0.5_f32.powf(1. / ring.contour.blob.exponent));

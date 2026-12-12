@@ -6,7 +6,7 @@ use crate::{
     geometry::Point,
     layout::{Layout, NodeId, Paint, Primitive, Slot, ViewPath, selector_track},
     motion::{AxisTransform, BoxMotion, scaled, translated},
-    scene::{Anchor, BlobId, Body, Presence, set_feedback},
+    scene::{Anchor, BlobId, Body, Presence},
     spring::{Limits, Spring},
     view::{Color, ContentTransition, Rect, Size},
 };
@@ -35,8 +35,6 @@ pub struct DrawCommand<'a> {
     pub progress: Option<f32>,
     /// Animated Button or host dots, 0 = resting, 1 = hover, 2 = pressed.
     pub button_feedback: f32,
-    /// High Contrast paints Highlight under this Button or its foreground ink.
-    pub highlighted: bool,
     pub interactive: bool,
     /// This element is being handed between its anchor and attached expansion.
     pub migrating: bool,
@@ -646,7 +644,7 @@ impl Content {
                 Some((i, body, self.sample(t, body, false)))
             })
             .collect();
-        for (i, body, (rect, scale, _)) in samples {
+        for (i, body, (rect, scale)) in samples {
             let t = &mut self.tracks[i];
             t.handoff = Some(Box::new(Handoff {
                 blob: t.blob,
@@ -733,7 +731,6 @@ impl Content {
         hover: Option<(&BlobId, &Owner, &NodeId)>,
         press: Option<(&BlobId, &Owner, &NodeId)>,
         reduced: bool,
-        mut surface_changed: impl FnMut(BlobId),
     ) {
         for t in self
             .tracks
@@ -741,16 +738,13 @@ impl Content {
             .filter(|t| matches!(t.item.paint, Paint::Button(_)))
         {
             let id = Some((&t.blob, &t.owner, &t.item.id));
-            let level = if t.live && id == press {
+            t.feedback.target = if t.live && id == press {
                 2.
             } else if t.live && id == hover {
                 1.
             } else {
                 0.
             };
-            if set_feedback(&mut t.feedback, level) {
-                surface_changed(t.blob);
-            }
             t.button_scale.target = if t.feedback.target == 2. && !reduced {
                 0.94
             } else {
@@ -870,8 +864,8 @@ impl Content {
             .retain(|t| t.live || t.alpha.value != 0. || !t.alpha.is_settled());
     }
 
-    /// Screen-space ink bounds, uniform style scale and the surface behind the ink.
-    fn sample(&self, t: &Track, body: &Body, reduced: bool) -> (Rect, f32, bool) {
+    /// 屏幕坐标下的墨迹范围和继承按钮、单元变换后的样式缩放。
+    fn sample(&self, t: &Track, body: &Body, reduced: bool) -> (Rect, f32) {
         let center = t.center(body, reduced);
         let (_, sx, sy) = body.transform(reduced);
         let local = t.geom.rect();
@@ -882,9 +876,6 @@ impl Content {
             local.height * sy,
         );
         let mut ancestor = t.item.parent_button.as_ref();
-        // Each Button paints its own surface, including a resting Button inside
-        // a highlighted Segment. Its descendants inherit the nearest Button.
-        let mut button = matches!(t.item.paint, Paint::Button(_)).then_some(t.feedback.target > 0.);
         let mut inherited_scale = 1.;
         while let Some(parent) = ancestor
             && let Some(b) = self
@@ -899,7 +890,6 @@ impl Content {
                 b.button_scale.value,
             );
             inherited_scale *= b.button_scale.value;
-            button.get_or_insert(b.feedback.target > 0.);
             ancestor = b.item.parent_button.as_ref();
         }
         let segment = body.segments.iter().find(|s| s.owner == t.owner);
@@ -910,10 +900,7 @@ impl Content {
         }
         let scale = t.scale.value * t.button_scale.value;
         let rect = scaled(rect, rect.midpoint(), scale);
-        let highlighted = button.unwrap_or_else(|| {
-            body.capsule_highlighted || segment.is_some_and(|s| s.feedback.target > 0.)
-        });
-        (rect, scale * sy * inherited_scale, highlighted)
+        (rect, scale * sy * inherited_scale)
     }
 
     pub fn draw<'a>(
@@ -929,7 +916,7 @@ impl Content {
             if alpha <= 0. {
                 continue;
             }
-            let (rect, scale, highlighted) = if matches!(t.owner, Owner::Overflow(_))
+            let (rect, scale) = if matches!(t.owner, Owner::Overflow(_))
                 && matches!(t.item.paint, Paint::Progress(_))
             {
                 let (rect, opacity) = selector_track(body.contour(reduced).rect());
@@ -937,7 +924,7 @@ impl Content {
                     continue;
                 }
                 alpha *= opacity;
-                (rect, 1., false)
+                (rect, 1.)
             } else {
                 self.sample(t, body, reduced)
             };
@@ -973,7 +960,6 @@ impl Content {
                 } else {
                     t.feedback.value.clamp(0., 2.)
                 },
-                highlighted,
                 interactive: t.live
                     && t.handoff.is_none()
                     && body.presence == Presence::Live

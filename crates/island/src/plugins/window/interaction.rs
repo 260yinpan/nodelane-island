@@ -7,107 +7,93 @@ use island_core::{
 use island_script::{PendingPreview, PluginRouter, preview_alert};
 use std::sync::Arc;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Purpose {
-    FirstActivity,
-    Activity,
-    Trial,
-}
-
 pub(super) struct Preview {
-    channel: ChannelId,
+    pub(super) channel: ChannelId,
     generation: u64,
-    request: PreviewRequest,
-    purpose: Purpose,
+    settings_revision: u64,
+    policy: ChannelPolicy,
     pub(super) pending: PendingPreview,
 }
 
+// 读取最新路由，防止在试发排队期间停用插件、关闭渠道或改等级后仍打扰桌面。
 fn resolve(
     routes: &PluginRouter,
     id: &ChannelId,
-    purpose: Purpose,
-) -> Result<(u64, PreviewRequest), PreviewUnavailable> {
+    trial: bool,
+) -> Result<(u64, u64, ChannelPolicy), PreviewUnavailable> {
     use PreviewUnavailable::*;
-    let plugin = &id.plugin;
     let generation = routes
-        .generation(plugin)
+        .generation(&id.plugin)
         .filter(|g| g.is_active())
         .ok_or(NotRunning)?;
     let spec = routes
-        .plugin_spec(plugin)
-        .filter(|spec| spec.policy.enabled)
+        .plugin_spec(&id.plugin)
+        .filter(|s| s.policy.enabled)
         .ok_or(NotRunning)?;
-    if !routes
-        .prefs_capabilities(plugin)
-        .is_some_and(|caps| caps.preview)
-    {
-        return Err(NotImplemented);
-    }
     let (base, prefs) = spec
         .policy
         .channel_config(&id.channel)
         .ok_or(NotImplemented)?;
-    let channel = id.channel.to_string();
-    let request = match (purpose, prefs.apply(base)) {
-        (Purpose::Trial, ChannelPolicy::Alert { level, enabled }) => {
-            if !enabled {
-                return Err(Failed("此提醒渠道已关闭".into()));
-            }
-            PreviewRequest::Alert { channel, level }
+    let policy = prefs.apply(base);
+    match policy {
+        ChannelPolicy::Alert { enabled: false, .. } if trial => {
+            return Err(Failed("此提醒渠道已关闭".into()));
         }
-        (Purpose::Activity | Purpose::FirstActivity, ChannelPolicy::Activity { .. }) => {
-            PreviewRequest::Activity { channel }
-        }
-        _ => return Err(NotImplemented),
-    };
-    Ok((generation.handle, request))
+        ChannelPolicy::Activity { .. } if trial => return Err(NotImplemented),
+        _ => {}
+    }
+    Ok((generation.handle, generation.settings_revision(), policy))
 }
 
 impl Preview {
     fn start(
         routes: &PluginRouter,
-        channel: ChannelId,
-        purpose: Purpose,
+        channel: &ChannelId,
+        trial: bool,
     ) -> Result<Self, PreviewUnavailable> {
-        let (generation, request) = resolve(routes, &channel, purpose)?;
+        let (generation, settings_revision, policy) = resolve(routes, channel, trial)?;
+        let name = channel.channel.to_string();
+        let request = match policy {
+            ChannelPolicy::Alert { level, .. } => PreviewRequest::Alert {
+                channel: name,
+                level,
+            },
+            ChannelPolicy::Activity { .. } => PreviewRequest::Activity { channel: name },
+        };
         let pending = routes
-            .request_preview(&channel.plugin, request.clone())
+            .request_preview(&channel.plugin, request)
             .map_err(|_| PreviewUnavailable::Failed("无法请求插件预览".into()))?;
         Ok(Self {
-            channel,
+            channel: channel.clone(),
             generation,
-            request,
-            purpose,
+            settings_revision,
+            policy,
             pending,
         })
     }
 
-    fn take(slot: &mut Option<Self>, routes: &PluginRouter) -> Option<(Self, PreviewOutcome)> {
-        let reply = slot.as_mut()?.pending.try_take()?;
-        // 一次性句柄在取回后仍处于有信号状态，必须立即移出下一次等待集合。
-        let job = slot.take().expect("已取到当前请求的结果");
-        let reply = match reply {
-            // 不将 Lua 抛出的任意文本（可能含凭据草稿）复制到错误横幅。
+    fn take(&mut self, routes: &PluginRouter, trial: bool) -> Option<PreviewOutcome> {
+        let reply = self.pending.try_take()?;
+        Some(match reply {
+            // Lua 错误可能含有凭据草稿，不复制进窗口。
             Err(PreviewUnavailable::Failed(_)) => Err(PreviewUnavailable::Failed(
                 "插件预览失败，请查看运行与诊断".into(),
             )),
             Err(error) => Err(error),
             Ok(response) => {
-                resolve(routes, &job.channel, job.purpose).and_then(|(generation, request)| {
-                    // 试发期间可能发生重载、停用或等级变更，旧视图不能冒充新策略的结果。
-                    if generation != job.generation {
+                resolve(routes, &self.channel, trial).and_then(|(generation, revision, policy)| {
+                    if generation != self.generation {
                         Err(PreviewUnavailable::NotRunning)
-                    } else if request != job.request {
+                    } else if revision != self.settings_revision || policy != self.policy {
                         Err(PreviewUnavailable::Failed(
-                            "渠道策略已更新，请重新试发".into(),
+                            "设置或渠道策略已更新，请重试".into(),
                         ))
                     } else {
                         Ok(response)
                     }
                 })
             }
-        };
-        Some((job, reply))
+        })
     }
 }
 
@@ -116,40 +102,14 @@ impl Window {
         if self.selected != plugin {
             self.revoke();
             self.selected = plugin;
-            // 同一批命令可以先选中插件再指定预览，首次同步不应撤销该请求。
-            self.generation = self
-                .selected
-                .as_deref()
-                .and_then(|id| self.runtime.routes.generation(id))
-                .filter(|g| g.is_active())
-                .map(|g| g.handle);
         }
     }
 
     fn revoke(&mut self) {
-        // PrefsSession 析构先撤销旧页动作，再由原插件线程清理 Lua 草稿。
+        // 只有选中插件才挂载动态页；卡牌不持有会话。
         self.session = None;
         self.state.session = None;
-        self.state.preview = None;
-        self.state.trial_error = None;
-        self.activity = None;
-        self.trial = None;
-        self.preview_started = false;
         self.generation = None;
-        self.settings_revision = 0;
-    }
-
-    pub(super) fn settings_applied(&mut self, revision: u64) {
-        if revision == self.settings_revision {
-            return;
-        }
-        self.settings_revision = revision;
-        // 等插件线程处理完 Settings 才重新请求同一个 Activity，绝不自动重发 Alert。
-        if let Some(job) = &self.activity {
-            self.request(job.channel.clone(), job.purpose);
-        } else if let Some((id, _)) = &self.state.preview {
-            self.request(id.clone(), Purpose::Activity);
-        }
     }
 
     pub(super) fn sync_selection(&mut self) {
@@ -166,10 +126,13 @@ impl Window {
             self.revoke();
             self.generation = generation;
         }
-        let Some(caps) = self.runtime.routes.prefs_capabilities(&id) else {
-            return;
-        };
-        if caps.preferences && self.state.session.is_none() {
+        if self.state.session.is_none()
+            && self
+                .runtime
+                .routes
+                .prefs_capabilities(&id)
+                .is_some_and(|c| c.preferences)
+        {
             self.sequence += 1;
             let mut session = Session {
                 plugin: id.clone(),
@@ -195,7 +158,7 @@ impl Window {
                         session.error = Some("插件未提供动态偏好页".into());
                     }
                     PrefsUpdate::Failed(_) => {
-                        // 失效回调与重建失败都保留上一有效页，避免回显 Lua 可能携带的输入。
+                        // 失效回调与重建失败都保留上一有效页。
                         session.error = Some("偏好页操作未完成，请重新确认后重试".into());
                     }
                     PrefsUpdate::Closed => {
@@ -205,74 +168,64 @@ impl Window {
                 }
             }
         }
-        if caps.preview && !self.preview_started {
-            self.preview_started = true;
-            if let Some(channel) = self.next_activity(&id, None) {
-                self.request(channel, Purpose::FirstActivity);
-            }
-        }
     }
 
-    fn next_activity(&self, plugin: &str, after: Option<&str>) -> Option<ChannelId> {
-        let spec = self.runtime.routes.plugin_spec(plugin)?;
-        let (id, _) = spec.policy.channels.iter().find(|(name, policy)| {
-            after.is_none_or(|last| name.as_ref() > last)
-                && matches!(policy, ChannelPolicy::Activity { .. })
-        })?;
-        Some(ChannelId::new(plugin, id))
-    }
-
-    pub(super) fn request(&mut self, id: ChannelId, purpose: Purpose) {
-        let next = Preview::start(&self.runtime.routes, id.clone(), purpose);
-        if purpose == Purpose::Trial {
-            // 顶部试发独立于窗内预览，失败不能抢走 Activity 的视图和热刷新目标。
-            self.state.trial_error = None;
-            self.trial = match next {
-                Ok(preview) => Some(preview),
-                Err(error) => {
-                    self.state.trial_error = Some((id, error));
-                    None
-                }
-            };
-            return;
-        }
-        self.preview_started = true;
-        // 等待同一渠道的 Settings 热预览时，保留上一份真实视图，避免闪成空白。
-        if self
-            .state
-            .preview
-            .as_ref()
-            .is_some_and(|(current, reply)| reply.is_err() || current != &id)
-        {
-            self.state.preview = None;
-        }
-        self.activity = match next {
-            Ok(preview) => Some(preview),
+    pub(super) fn test_alert(&mut self, id: ChannelId) {
+        self.state.trial_error = None;
+        self.trial = match Preview::start(&self.runtime.routes, &id, true) {
+            Ok(job) => Some(job),
             Err(error) => {
-                self.state.preview = Some((id, Err(error)));
+                self.state.trial_error = Some((id, error));
                 None
             }
         };
     }
 
     pub(super) fn drain_previews(&mut self) {
-        if let Some((job, reply)) = Preview::take(&mut self.activity, &self.runtime.routes) {
-            if job.purpose == Purpose::FirstActivity
-                && matches!(reply, Err(PreviewUnavailable::NotImplemented))
-                && let Some(next) =
-                    self.next_activity(&job.channel.plugin, Some(&job.channel.channel))
+        let routes = &self.runtime.routes;
+        let results = &mut self.state.previews;
+        results.retain(|id, _| self.visible.contains(id));
+        self.cards.retain_mut(|job| {
+            if !self.visible.contains(&job.channel) {
+                return false;
+            }
+            // 手动复位计时器在取回后仍有信号，必须立即移出等待集合。
+            if let Some(reply) = job.take(routes, false) {
+                results.insert(job.channel.clone(), reply.map(Arc::new));
+                return false;
+            }
+            true
+        });
+        // 同时只请求两排卡，避免快速滚动填满插件信箱或系统等待集合。
+        for id in &self.visible {
+            if self.cards.len() == 4 {
+                break;
+            }
+            if results.contains_key(id)
+                || self.cards.iter().any(|p| &p.channel == id)
+                || !self
+                    .state
+                    .plugins
+                    .iter()
+                    .any(|p| p.id == id.plugin && p.preview)
             {
-                self.request(next, Purpose::FirstActivity);
-            } else {
-                self.state.preview = Some((job.channel, reply.map(Arc::new)));
+                continue;
+            }
+            match Preview::start(routes, id, false) {
+                Ok(job) => self.cards.push(job),
+                Err(error) => {
+                    results.insert(id.clone(), Err(error));
+                }
             }
         }
-        // 诊断快照可能先于旧请求到达，迟到的失败也不能写回新代。
-        if let Some((job, reply)) = Preview::take(&mut self.trial, &self.runtime.routes)
-            && self.state.plugins.iter().any(|p| {
+        // 仅显式试发拥有发布到桌面的路径。
+        if let Some(reply) = self.trial.as_mut().and_then(|job| job.take(routes, true)) {
+            let job = self.trial.take().expect("已取到试发结果");
+            if !self.state.plugins.iter().any(|p| {
                 p.id == job.channel.plugin && p.generation == Some(job.generation) && p.preview
-            })
-        {
+            }) {
+                return;
+            }
             let channel = job.channel;
             let sent = reply.and_then(|response| {
                 let command = preview_alert(&channel.plugin, &channel.channel, response);

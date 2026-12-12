@@ -152,7 +152,7 @@ impl ChannelPolicy {
     pub(crate) const IMPLICIT_ACTIVITY: (&str, Self) =
         (DEFAULT_ACTIVITY_CHANNEL, Self::DEFAULT_ACTIVITY);
     pub(crate) const IMPLICIT_ALERT: (&str, Self) = (DEFAULT_ALERT_CHANNEL, Self::DEFAULT_ALERT);
-    pub(crate) const IMPLICIT: [(&str, Self); 2] = [Self::IMPLICIT_ACTIVITY, Self::IMPLICIT_ALERT];
+    pub const IMPLICIT: [(&str, Self); 2] = [Self::IMPLICIT_ACTIVITY, Self::IMPLICIT_ALERT];
 
     pub fn is_prominent(self) -> bool {
         match self {

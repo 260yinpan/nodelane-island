@@ -177,28 +177,27 @@ fn selector_readback() -> TestResult {
         d.settle();
         frames.push(("selected", d.capture(None)?));
         d.input(Input::ReducedMotion(true));
-        d.input(Input::HighContrast(Some(DARK)));
         d.settle();
         let dots = d.capture(None)?;
-        assert_eq!(d.pixel(&dots, p), bgra(DARK.window_text));
-        assert_eq!(d.pixel(&dots, blank), bgra(DARK.window));
-        frames.push(("dots-high-contrast", dots));
+        assert_eq!(d.pixel(&dots, p), bgra(Color::TEXT_PRIMARY));
+        assert_eq!(d.pixel(&dots, blank), bgra(Color::ISLAND_BG));
+        frames.push(("dots-reduced", dots));
         click(&mut d, p);
         d.settle();
-        let contrast = d.capture(None)?;
+        let reduced = d.capture(None)?;
         assert!(d.stage.frame().hit(bridge).is_none());
-        assert_eq!(d.pixel(&contrast, start), bgra(DARK.highlight));
+        assert!(d.pixel(&reduced, bridge)[3] < 255);
+        assert_eq!(d.pixel(&reduced, start), bgra(Color::TEXT_PRIMARY));
         assert_eq!(
-            d.pixel(&contrast, Point::new(point.x, start.y)),
-            bgra(DARK.gray_text)
+            d.pixel(&reduced, Point::new(point.x, start.y)),
+            [26, 26, 26, 255]
         );
         assert_eq!(
-            d.pixel(&contrast, Point::new(point.x, card.bottom() + 11.)),
-            bgra(DARK.window_text)
+            d.pixel(&reduced, Point::new(point.x, card.bottom() + 9.)),
+            bgra(Color::ISLAND_BG)
         );
-        frames.push(("high-contrast", contrast));
+        frames.push(("reduced", reduced));
         d.input(Input::ReducedMotion(false));
-        d.input(Input::HighContrast(None));
         let work = Rect::new(360., 0., 232., 512.);
         d.input(Input::Viewport(Viewport {
             monitor: work,

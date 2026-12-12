@@ -1,4 +1,6 @@
 //! Black-box tests for the shipped island.power DLL and its per-VM subscriptions.
+#[path = "common/cdylib.rs"]
+mod cdylib;
 #[path = "shadow/files.rs"]
 mod files;
 #[path = "../src/fs_retry.rs"]
@@ -13,7 +15,6 @@ use std::{
     ffi::{c_char, c_int},
     fs,
     path::{Path, PathBuf},
-    process::Command,
     sync::LazyLock,
     time::Duration,
 };
@@ -25,33 +26,8 @@ use windows::{
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn install(files: &Files) -> Result<PathBuf> {
-    // cargo test builds a harness for a cdylib. Ask Cargo for the distribution artifact.
-    static DLL: LazyLock<PathBuf> = LazyLock::new(|| {
-        const TARGET: &str = "x86_64-pc-windows-msvc";
-        let exe = std::env::current_exe().unwrap();
-        let target = exe.ancestors().nth(2).unwrap().join("native-fixtures");
-        let output = Command::new(env!("CARGO"))
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .args([
-                "build",
-                "--locked",
-                "--lib",
-                "-p",
-                "island-power",
-                "--target",
-                TARGET,
-                "--target-dir",
-            ])
-            .arg(&target)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "building island-power: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        target.join(TARGET).join("debug/island_power.dll")
-    });
+    static DLL: LazyLock<PathBuf> =
+        LazyLock::new(|| cdylib::build(&["power"], false).join("island_power.dll"));
     let lib = files.0.join("lib");
     fs::create_dir_all(lib.join("island"))?;
     fs::copy(&*DLL, lib.join("island/power.dll"))?;

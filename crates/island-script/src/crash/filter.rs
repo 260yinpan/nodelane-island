@@ -50,7 +50,7 @@ pub(super) unsafe extern "system" fn exception(info: *const EXCEPTION_POINTERS) 
 }
 
 pub(super) fn with_target(report: impl FnOnce(&Target, &mut [u16; 32768])) {
-    let Ok(active) = ACTIVE.fetch_update(Ordering::AcqRel, Ordering::Acquire, |p| {
+    let Ok(active) = ACTIVE.try_update(Ordering::AcqRel, Ordering::Acquire, |p| {
         (!p.is_null() && p != BORROWED).then_some(BORROWED)
     }) else {
         return;

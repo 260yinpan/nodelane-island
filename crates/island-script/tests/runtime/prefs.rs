@@ -458,14 +458,16 @@ fn subview_opened_by_hot_settings_pins_displayed_values_across_partial_saves() {
         r#"
         island.on("settings", function() end)
         island.preferences { mount = function(ctx)
+            local function cancel() mark("cancel") end
             return { actions = {
                 save = function() ctx.config.commit { settings = { low = 3 } } end,
                 both = function() ctx.config.commit { settings = { low = 4, high = 5 } } end,
             }, view = function()
                 if not ctx.settings.low then return tab("empty") end
                 return p.page { tabs = {{id="a", title="test"}}, subview = p.subview {
-                    title=tostring(ctx.settings.high), on_close=function() end, children={},
-                    footer_actions={p.action{label="one",on_click="save"},p.action{label="both",on_click="both"}}
+                    title=tostring(ctx.settings.high), on_close=cancel, children={},
+                    footer_actions={p.action{label="one",on_click="save"},p.action{label="both",on_click="both"},
+                        p.action{label="back",on_click=cancel}, p.action{label="disabled",disabled=true,on_click=cancel}}
                 } }
             end }
         end }
@@ -488,10 +490,17 @@ fn subview_opened_by_hot_settings_pins_displayed_values_across_partial_saves() {
     unsafe { host.load(spec, None) }.unwrap();
     let s = open(&host);
     assert!(page(&s).subview.is_none());
+    let mut last_close = None;
     for high in [10, 20] {
         // SAFETY: 只替换自有夹具的 Settings，监听器已在挂载前注册。
         unsafe { host.update_settings(PLUGIN, values(1, high), None) }.unwrap();
-        assert_eq!(page(&s).subview.as_ref().unwrap().title, high.to_string());
+        let page = page(&s);
+        let sub = page.subview.as_ref().unwrap();
+        assert_eq!(sub.title, high.to_string());
+        assert_eq!(sub.on_close, sub.footer_actions[2].on_click);
+        assert_ne!(sub.on_close, sub.footer_actions[3].on_click);
+        assert_ne!(last_close.as_ref(), Some(&sub.on_close));
+        last_close = Some(sub.on_close.clone());
     }
     assert!(s.action(named("save"), None));
     assert_eq!(
@@ -503,6 +512,8 @@ fn subview_opened_by_hot_settings_pins_displayed_values_across_partial_saves() {
         rx.recv_timeout(Duration::from_secs(5)).unwrap(),
         values(3, 10)
     );
+    assert!(s.action(last_close.unwrap(), None));
+    assert_eq!(marker(&host), "cancel");
     host.unload(PLUGIN);
 }
 

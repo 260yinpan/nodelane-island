@@ -7,14 +7,13 @@ mod tests;
 mod text;
 
 use super::{Pixels, Stats};
-use content::Layers;
-pub(crate) use content::Painter;
+use content::{Layers, Painter};
 use island_core::{
     Stage, TextMeasurer,
     scene::{Anchor, BlobId, Cluster, Frame, MAX_CLUSTER_BLOBS},
 };
 use navigation::{MenuCache, Overlay};
-pub(crate) use preview::Previews;
+pub(crate) use preview::{PreviewRenderer, render_image};
 use std::{
     slice,
     time::{Duration, Instant},
@@ -23,7 +22,7 @@ use surface::{Constants, Surface, offset};
 pub(crate) use text::TextLayouts;
 use windows::{
     Win32::{
-        Foundation::{D2DERR_RECREATE_TARGET, E_POINTER, HWND, RECT},
+        Foundation::{D2DERR_RECREATE_TARGET, E_POINTER, HWND},
         Graphics::{
             Direct2D::D2D1CreateDevice,
             Direct3D::{
@@ -37,6 +36,18 @@ use windows::{
     },
     core::{Error, Interface, Result},
 };
+
+// D2D/WIC 内部数据是预乘 BGRA，PNG 和 GPUI 均要求直通透明度。
+pub(crate) fn unpremultiply(bgra: &mut [u8]) {
+    for pixel in bgra.as_chunks_mut::<4>().0 {
+        let a = u16::from(pixel[3]);
+        if (1..255).contains(&a) {
+            for channel in &mut pixel[..3] {
+                *channel = ((u16::from(*channel) * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+}
 
 pub(crate) fn device_loss(error: &Error) -> bool {
     matches!(
@@ -69,18 +80,22 @@ pub(crate) struct Measurements {
     pub offsets: Vec<Duration>,
 }
 
-pub(crate) struct Renderer {
-    _target: IDCompositionTarget,
-    root: IDCompositionVisual,
-    composition: IDCompositionDevice,
-    factory: IDXGIFactory2,
+// 桌面与预览分别持有设备，只有桌面需要 DComp 和交换链。
+struct Pipeline {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     vertex: ID3D11VertexShader,
     pixel: ID3D11PixelShader,
     constants: ID3D11Buffer,
     painter: Painter,
-    page: Option<Box<preview::Page>>,
+}
+
+pub(crate) struct Renderer {
+    _target: IDCompositionTarget,
+    root: IDCompositionVisual,
+    composition: IDCompositionDevice,
+    factory: IDXGIFactory2,
+    pipeline: Pipeline,
     layouts: TextLayouts,
     scale: f32,
     capture: bool,
@@ -95,20 +110,9 @@ pub(crate) struct Renderer {
     stats_chain: Option<usize>,
 }
 
-impl Renderer {
-    pub fn new(hwnd: HWND, scale: f32, layouts: TextLayouts, capture: bool) -> Result<Self> {
-        Self::create(hwnd, scale, layouts, capture, true)
-    }
-
-    fn create(
-        hwnd: HWND,
-        scale: f32,
-        layouts: TextLayouts,
-        capture: bool,
-        above_children: bool,
-    ) -> Result<Self> {
-        // SAFETY: The live HWND, immediate context, D2D device and composition
-        // tree are confined to the UI apartment. All outputs are initialized by COM.
+impl Pipeline {
+    fn new(layouts: TextLayouts, scale: f32) -> Result<Self> {
+        // SAFETY: D3D11 和 D2D 共用设备并由创建线程独占，着色器字节码在调用期间有效。
         unsafe {
             let device = created(|out| {
                 D3D11CreateDevice(
@@ -125,12 +129,6 @@ impl Renderer {
             })?;
             let context = device.GetImmediateContext()?;
             let dxgi: IDXGIDevice = device.cast()?;
-            let factory = dxgi.GetAdapter()?.GetParent()?;
-            let composition: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
-            let target = composition.CreateTargetForHwnd(hwnd, above_children)?;
-            let root = composition.CreateVisual()?;
-            target.SetRoot(&root)?;
-            composition.Commit()?;
             let vertex = created(|out| {
                 device.CreateVertexShader(
                     include_bytes!(concat!(env!("OUT_DIR"), "/blob.vs.cso")),
@@ -157,19 +155,37 @@ impl Renderer {
                 )
             })?;
             let d2d = D2D1CreateDevice(&dxgi, None)?;
-            let painter = Painter::new(&d2d, layouts.clone(), scale)?;
+            let painter = Painter::new(&d2d, layouts, scale)?;
             Ok(Self {
-                _target: target,
-                root,
-                composition,
-                factory,
                 device,
                 context,
                 vertex,
                 pixel,
                 constants,
                 painter,
-                page: None,
+            })
+        }
+    }
+}
+
+impl Renderer {
+    pub fn new(hwnd: HWND, scale: f32, layouts: TextLayouts, capture: bool) -> Result<Self> {
+        let pipeline = Pipeline::new(layouts.clone(), scale)?;
+        // SAFETY: 桌面 HWND 和对应设备的合成树均由当前 UI 线程持有。
+        unsafe {
+            let dxgi: IDXGIDevice = pipeline.device.cast()?;
+            let factory = dxgi.GetAdapter()?.GetParent()?;
+            let composition: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
+            let target = composition.CreateTargetForHwnd(hwnd, true)?;
+            let root = composition.CreateVisual()?;
+            target.SetRoot(&root)?;
+            composition.Commit()?;
+            Ok(Self {
+                _target: target,
+                root,
+                composition,
+                factory,
+                pipeline,
                 layouts,
                 scale,
                 capture,
@@ -211,8 +227,8 @@ impl Renderer {
         // SAFETY: No draw is open while handling WM_DPICHANGED. Only the D2D
         // bitmap targets embed the old DPI. Keep the device, chains and visuals.
         unsafe {
-            self.painter.dc.SetDpi(96. * scale, 96. * scale);
-            self.context.OMSetRenderTargets(None, None);
+            self.pipeline.painter.dc.SetDpi(96. * scale, 96. * scale);
+            self.pipeline.context.OMSetRenderTargets(None, None);
         }
         for surface in &mut self.pool {
             surface.buffers = None;
@@ -303,10 +319,9 @@ impl Renderer {
                 let t = Instant::now();
                 self.pool.push(Surface::new(
                     &self.factory,
-                    &self.device,
+                    &self.pipeline.device,
                     &self.composition,
                     size,
-                    DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 )?);
                 if let Some(m) = &mut self.measurements {
                     m.creates.push(t.elapsed());
@@ -321,15 +336,8 @@ impl Renderer {
     pub fn draw<M: TextMeasurer>(&mut self, stage: &Stage<M>, stats: Option<&Stats>) -> Result<()> {
         let frame = stage.frame();
         self.layouts.check()?;
-        if self.painter.high_contrast != frame.high_contrast {
-            self.painter.high_contrast = frame.high_contrast;
-            // Invalidate every pooled raster, including surfaces currently off the visual tree.
-            for surface in &mut self.pool {
-                surface.last = None;
-            }
-        }
         if self.layouts.next_frame() {
-            self.painter.prune_caches();
+            self.pipeline.painter.prune_caches();
         }
         // Back to front, above all complete cluster silhouettes and shadows.
         let overlays = [
@@ -399,7 +407,8 @@ impl Renderer {
                     s.offset = Some(origin);
                     changed = true;
                 }
-                if let Some(elapsed) = s.resize(&self.context, c.bucket(self.scale), c.settled)?
+                if let Some(elapsed) =
+                    s.resize(&self.pipeline.context, c.bucket(self.scale), c.settled)?
                     && let Some(m) = &mut self.measurements
                 {
                     m.resizes.push(elapsed);
@@ -486,13 +495,13 @@ impl Renderer {
         let offset = s.offset.expect("cluster has a visual offset");
         let origin = (offset.0 / self.scale, offset.1 / self.scale);
         let buffers = s.prepare(
-            &self.device,
-            &self.painter.dc,
+            &self.pipeline.device,
+            &self.pipeline.painter.dc,
             constants.groups,
             self.scale,
             self.capture,
         )?;
-        self.painter.cluster(
+        self.pipeline.painter.cluster(
             stage,
             c,
             constants,
@@ -523,14 +532,7 @@ impl Painter {
                 for (slot, &j) in c.blobs().iter().enumerate() {
                     if constants.blobs[slot].group as usize == group {
                         let id = &stage.frame().blobs[j].id;
-                        let border = stage
-                            .frame()
-                            .high_contrast
-                            .filter(|_| stage.segments(id).nth(1).is_some())
-                            .map(|p| p.button_text);
-                        stage.segment_surfaces(id, |rect, alpha| {
-                            self.segment(rect, alpha, origin, border)
-                        });
+                        stage.segment_surfaces(id, |rect, alpha| self.segment(rect, alpha, origin));
                     }
                 }
                 let mut result = Ok(());
@@ -562,14 +564,7 @@ impl Painter {
     }
 }
 
-impl Renderer {
-    fn present_surface(&mut self, i: usize, constants: &Constants) -> Result<()> {
-        let s = &self.pool[i];
-        let buffers = s.buffers.as_ref().expect("prepared swap-chain buffers");
-        self.composite(s.size, &buffers.output, buffers.layers.as_ref(), constants);
-        self.present(i, None)
-    }
-
+impl Pipeline {
     fn composite(
         &self,
         size: (u32, u32),
@@ -608,54 +603,49 @@ impl Renderer {
         }
     }
 
-    fn present(&mut self, i: usize, dirty: Option<RECT>) -> Result<()> {
+    fn readback(&self, source: &ID3D11Texture2D) -> Result<Pixels> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: 仅映射同设备 BGRA 副本的首层；按 RowPitch 跳过行尾填充，在解绑前拷完像素。
+        unsafe {
+            source.GetDesc(&mut desc);
+            let copy = surface::staging(&self.device, desc)?;
+            self.context.CopyResource(&copy, source);
+            let stride = desc.Width as usize * 4;
+            let mut bgra = Vec::with_capacity(stride * desc.Height as usize);
+            self.context
+                .Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+            for y in 0..desc.Height as usize {
+                let row = map.pData.cast::<u8>().add(y * map.RowPitch as usize);
+                bgra.extend_from_slice(slice::from_raw_parts(row, stride));
+            }
+            self.context.Unmap(&copy, 0);
+            Ok(Pixels {
+                left: 0,
+                top: 0,
+                width: desc.Width,
+                height: desc.Height,
+                bgra,
+            })
+        }
+    }
+}
+
+impl Renderer {
+    fn present_surface(&mut self, i: usize, constants: &Constants) -> Result<()> {
         let s = &mut self.pool[i];
         let buffers = s.buffers.as_ref().expect("prepared swap-chain buffers");
-        // SAFETY: 绘制已结束；局部更新的矩形已裁至交换链内，并在 Present1 调用期间存活。
+        self.pipeline
+            .composite(s.size, &buffers.output, buffers.layers.as_ref(), constants);
+        // SAFETY: 全屏三角形已覆盖整个后备缓冲，诊断读取在翻转前复制到同设备暂存纹理。
         unsafe {
-            if let Some(mut r) = dirty {
-                #[cfg(test)]
-                if let Some(staging) = &buffers.readback {
-                    // 翻转后脏区外的后备缓冲可能来自更早帧；测试截图只合入本次提交的像素。
-                    let region = D3D11_BOX {
-                        left: r.left as u32,
-                        top: r.top as u32,
-                        right: r.right as u32,
-                        bottom: r.bottom as u32,
-                        front: 0,
-                        back: 1,
-                    };
-                    self.context.CopySubresourceRegion(
-                        staging,
-                        0,
-                        region.left,
-                        region.top,
-                        0,
-                        &buffers.back,
-                        0,
-                        Some(&region),
-                    );
-                }
-                s.chain
-                    .Present1(
-                        1,
-                        DXGI_PRESENT(0),
-                        &DXGI_PRESENT_PARAMETERS {
-                            DirtyRectsCount: 1,
-                            pDirtyRects: &mut r,
-                            ..Default::default()
-                        },
-                    )
-                    .ok()?;
-            } else {
-                if let Some(staging) = &buffers.readback {
-                    self.context.CopyResource(staging, &buffers.back);
-                }
-                s.chain.Present(1, DXGI_PRESENT(0)).ok()?;
+            if let Some(staging) = &buffers.readback {
+                self.pipeline.context.CopyResource(staging, &buffers.back);
             }
-            s.presents += 1;
-            self.presents += 1;
+            s.chain.Present(1, DXGI_PRESENT(0)).ok()?;
         }
+        s.presents += 1;
+        self.presents += 1;
         Ok(())
     }
 
@@ -695,7 +685,8 @@ impl Renderer {
     pub fn adapter(&self) -> Result<String> {
         // SAFETY: The DXGI adapter description contains a fixed UTF-16 name.
         let name = unsafe {
-            self.device
+            self.pipeline
+                .device
                 .cast::<IDXGIDevice>()?
                 .GetAdapter()?
                 .GetDesc()?
@@ -746,7 +737,8 @@ impl Renderer {
             // SAFETY: Map synchronizes the diagnostic staging copy. Only visible
             // initialized BGRA pixels of each row are read, respecting RowPitch.
             unsafe {
-                self.context
+                self.pipeline
+                    .context
                     .Map(texture, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
                 for row in (-y).max(0)..(height as i32 - y).min(s.size.1 as i32) {
                     let x0 = (-x).max(0);
@@ -760,17 +752,16 @@ impl Renderer {
                         .cast::<u8>()
                         .add(row as usize * map.RowPitch as usize + x0 as usize * 4);
                     let start = (((row + y) as u32 * width + (x + x0) as u32) * 4) as usize;
-                    for (dst, src) in pixels.bgra[start..start + n]
-                        .chunks_exact_mut(4)
-                        .zip(slice::from_raw_parts(ptr, n).chunks_exact(4))
-                    {
+                    let dst = pixels.bgra[start..start + n].as_chunks_mut::<4>().0;
+                    let src = slice::from_raw_parts(ptr, n).as_chunks::<4>().0;
+                    for (dst, src) in dst.iter_mut().zip(src) {
                         let remaining = 255 - u16::from(src[3]);
                         for (d, &v) in dst.iter_mut().zip(src) {
                             *d = v.saturating_add(((u16::from(*d) * remaining + 127) / 255) as u8);
                         }
                     }
                 }
-                self.context.Unmap(texture, 0);
+                self.pipeline.context.Unmap(texture, 0);
             }
         }
         Ok(pixels)

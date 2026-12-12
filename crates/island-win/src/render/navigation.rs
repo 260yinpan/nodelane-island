@@ -5,7 +5,7 @@ use super::{
 use island_core::{
     geometry::{Point, bucket_pixels},
     scene::{FocusRing, Frame, MenuSnapshot},
-    view::{Color, Rect},
+    view::Rect,
 };
 use std::sync::Arc;
 use windows::core::Result;
@@ -122,15 +122,10 @@ impl Renderer {
             }
             s.offset = Some(origin);
         }
-        s.resize(&self.context, overlay.bucket(self.scale), settled)?;
+        let pipeline = &self.pipeline;
+        s.resize(&pipeline.context, overlay.bucket(self.scale), settled)?;
         let constants = match overlay {
-            Overlay::Ring(ring) => {
-                let ink = self
-                    .painter
-                    .high_contrast
-                    .map_or(Color::TEXT_PRIMARY, |p| p.highlight);
-                Constants::focus(ring, ink, self.scale, origin)
-            }
+            Overlay::Ring(ring) => Constants::focus(ring, self.scale, origin),
             Overlay::Menu(menu) => Constants::menu(menu.opacity),
         };
         let paint_menu = match overlay {
@@ -146,8 +141,8 @@ impl Renderer {
         s.members.clear();
         s.has_overlay = false;
         let buffers = s.prepare(
-            &self.device,
-            &self.painter.dc,
+            &pipeline.device,
+            &pipeline.painter.dc,
             constants.groups,
             self.scale,
             self.capture,
@@ -159,12 +154,13 @@ impl Renderer {
             // SAFETY: Draw the complete premultiplied menu before the shader reads it.
             // EndDraw and target release also run on a DirectWrite layout error.
             unsafe {
-                self.painter.dc.SetTarget(&layers.targets[0]);
-                self.painter.dc.BeginDraw();
-                self.painter.dc.Clear(None);
-                let draw = self.painter.menu(menu, origin, self.scale);
-                let end = self.painter.dc.EndDraw(None, None);
-                self.painter.dc.SetTarget(None);
+                let painter = &pipeline.painter;
+                painter.dc.SetTarget(&layers.targets[0]);
+                painter.dc.BeginDraw();
+                painter.dc.Clear(None);
+                let draw = painter.menu(menu, origin, self.scale);
+                let end = painter.dc.EndDraw(None, None);
+                painter.dc.SetTarget(None);
                 finish_draw(draw, end)?;
             }
         }

@@ -5,7 +5,7 @@ use crate::{
     geometry::*,
     motion::BoxMotion,
     spring::{Limits, Spring},
-    view::{Color, HighContrastPalette, Rect, Size},
+    view::{Color, Rect, Size},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -104,13 +104,6 @@ pub(crate) struct SegmentMotion {
     pub geom: BoxMotion,
     pub feedback: Spring,
     pub scale: Spring,
-}
-
-/// Returns whether the solid Highlight surface and its foreground must change on this input.
-pub(crate) fn set_feedback(feedback: &mut Spring, level: f32) -> bool {
-    let changed = (feedback.target > 0.) != (level > 0.);
-    feedback.target = level;
-    changed
 }
 
 impl BlobId {
@@ -225,7 +218,6 @@ pub(crate) struct Body {
     pub scale_x: Spring,
     pub outline: Spring,
     pub surface_alpha: Spring,
-    pub capsule_highlighted: bool,
     pub shadow: Spring,
     pub opacity: Spring,
     pub hidden: Spring,
@@ -276,7 +268,6 @@ impl Body {
             scale_x: Spring::new(1.),
             outline: Spring::new(0.),
             surface_alpha: Spring::new(0.),
-            capsule_highlighted: false,
             shadow: Spring::new(shadow),
             opacity: Spring::new(1.),
             hidden: Spring::new(1.),
@@ -369,11 +360,7 @@ impl Body {
         })
     }
 
-    pub fn snapshot(
-        &self,
-        reduced: bool,
-        palette: Option<HighContrastPalette>,
-    ) -> Option<SceneBlob> {
+    pub fn snapshot(&self, reduced: bool) -> Option<SceneBlob> {
         let opacity = (self.opacity.value * self.hidden.value).clamp(0., 1.);
         // A reappearing anchor or a retiring reduced-motion migration source
         // can still clip visible ink after its own fill reaches zero.
@@ -382,12 +369,7 @@ impl Body {
             return None;
         }
         let hover = self.outline.value.clamp(0., 1.);
-        let mut shadows = shadows(self.shadow.value);
-        let (stroke, stroke_alpha) = if let Some(p) = palette {
-            shadows.key.opacity = 0.;
-            shadows.contact.opacity = 0.;
-            (p.window_text, (1., 1.))
-        } else if let Some(accent) = self.stroke {
+        let (stroke, stroke_alpha) = if let Some(accent) = self.stroke {
             (accent, (0.60, 0.30))
         } else {
             (
@@ -400,7 +382,7 @@ impl Body {
             owner: self.owner.clone(),
             contour: self.contour(reduced),
             opacity,
-            shadows,
+            shadows: shadows(self.shadow.value),
             stroke,
             stroke_alpha,
             z: self.z,
@@ -837,7 +819,6 @@ impl Cluster {
 
 #[derive(Debug, Default)]
 pub struct Frame {
-    pub high_contrast: Option<HighContrastPalette>,
     /// Low to high Z. Unconnected overlapping Blobs retain their own silhouettes.
     pub blobs: Vec<SceneBlob>,
     pub clusters: Vec<Cluster>,
@@ -856,7 +837,7 @@ impl Frame {
             bodies
                 .iter()
                 .filter(|b| !fullscreen_alert || b.id.fullscreen_visible())
-                .filter_map(|b| b.snapshot(reduced, self.high_contrast)),
+                .filter_map(|b| b.snapshot(reduced)),
         );
         self.blobs.sort_unstable_by_key(|b| b.z);
         self.clusters.clear();
@@ -977,7 +958,7 @@ mod tests {
             if y < 0. {
                 b.presence = Presence::Retiring;
             }
-            b.snapshot(false, None).unwrap()
+            b.snapshot(false).unwrap()
         });
         // 绘制时首条边将 0 并入 2；命中时 0 仍须和 1 相连。
         cluster.couple(0, 2, k_attach(6.));

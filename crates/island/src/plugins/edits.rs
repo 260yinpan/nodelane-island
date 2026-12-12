@@ -101,13 +101,13 @@ impl Runtime {
         let mut edits = Vec::with_capacity(changes.len());
         for (id, priority) in changes {
             let plugin = catalog.plugin(&id).context("插件已移除，请重新排列")?;
+            ensure!(plugin.health.running(), "插件已停止，请重新排列");
             ensure!(
                 plugin
                     .spec
                     .policy
-                    .channels
-                    .values()
-                    .any(|c| matches!(c, ChannelPolicy::Activity { .. })),
+                    .preference_channels(&plugin.activities, None)
+                    .any(|c| matches!(c.policy, ChannelPolicy::Activity { .. })),
                 "纯 Alert 插件没有 Dock 顺位"
             );
             ensure!(priority.is_none_or(|p| p <= 100), "Priority 超出 0–100");

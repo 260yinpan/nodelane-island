@@ -1,3 +1,5 @@
+#[path = "../../cargo_profile.rs"]
+mod cargo_profile;
 use super::*;
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -224,7 +226,7 @@ fn shadow_export_beats_thread_registration_and_identifies_native_background_thre
         }
         fs::create_dir_all(&dir).unwrap();
         let dll = dir.join("safe-mode-fixture.dll");
-        fs::copy(exe.parent().unwrap().join("lua51.dll"), &dll).unwrap();
+        fs::copy(cargo_profile::profile(&exe).join("lua51.dll"), &dll).unwrap();
         let wide: Vec<_> = fs::canonicalize(&dll)
             .unwrap()
             .as_os_str()

@@ -445,7 +445,6 @@ impl<M: TextMeasurer> Stage<M> {
             b.dirty |= new_exit;
             if new_exit {
                 b.surface_alpha.target = 0.;
-                b.capsule_highlighted = false;
                 for s in &mut b.segments {
                     s.feedback.target = 0.;
                     s.scale.target = 1.;

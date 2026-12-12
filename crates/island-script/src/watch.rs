@@ -439,8 +439,10 @@ fn parse_changes(root: &Path, interest: &Interest, mut bytes: &[u8]) -> Changes 
             break;
         };
         let units: Vec<_> = name
-            .chunks_exact(2)
-            .map(|u| u16::from_le_bytes([u[0], u[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&u| u16::from_le_bytes(u))
             .collect();
         let relative = PathBuf::from(OsString::from_wide(&units));
         let change = if word(4) == FILE_ACTION_MODIFIED.0 as usize {

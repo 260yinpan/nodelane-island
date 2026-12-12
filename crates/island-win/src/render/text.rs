@@ -1,6 +1,5 @@
 use island_core::{
     TextMeasurer,
-    prefs::window::ui::Font,
     view::{Size, TextStyle},
 };
 use std::{
@@ -17,7 +16,6 @@ use windows::{
 pub(super) enum Face {
     Text(TextStyle, f32),
     Icon(f32),
-    Preference(Font),
 }
 
 impl Face {
@@ -27,7 +25,6 @@ impl Face {
     fn size(self) -> f32 {
         match self {
             Self::Text(_, size) | Self::Icon(size) => size,
-            Self::Preference(font) => font.size(),
         }
     }
 }
@@ -64,22 +61,6 @@ struct Cache {
 pub(crate) struct TextLayouts(Rc<Cache>);
 
 impl TextLayouts {
-    pub(crate) fn mono_family() -> Result<PCWSTR> {
-        // SAFETY: 原生日志框和 DirectWrite 共用同一回退规则，只查询已安装的字体。
-        unsafe {
-            let factory: IDWriteFactory6 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let families = factory
-                .GetSystemFontCollection(false, DWRITE_FONT_FAMILY_MODEL_WEIGHT_STRETCH_STYLE)?;
-            let mut exists = windows::core::BOOL::default();
-            families.FindFamilyName(w!("Cascadia Mono"), &mut 0, &mut exists)?;
-            Ok(if exists.as_bool() {
-                w!("Cascadia Mono")
-            } else {
-                w!("Consolas")
-            })
-        }
-    }
-
     pub fn new() -> Result<Self> {
         // SAFETY: The UI apartment owns the factory. All mappings and family names
         // remain live until DirectWrite has copied them into the fallback builder.
@@ -165,14 +146,6 @@ impl TextLayouts {
                 )
             }
             Face::Icon(size) => (w!("Segoe Fluent Icons"), 400, size, size, 0xe768),
-            Face::Preference(font) => {
-                let family = if font == Font::Mono {
-                    Self::mono_family()?
-                } else {
-                    w!("Segoe UI Variable")
-                };
-                (family, font.weight(), size, font.height(), 0x48)
-            }
         };
         // SAFETY: The factory owns the format and trimming sign. The one-code-unit
         // baseline sample is a glyph from the chosen family.
@@ -266,7 +239,6 @@ impl TextLayouts {
                 (m.line_height * (size / m.size), m.tracking, m.tabular)
             }
             Face::Icon(size) => (size, 0., false),
-            Face::Preference(font) => (font.height(), 0., true),
         };
         let format = self.format(face, lines > 1)?;
         // SAFETY: The layout copies the UTF-16 slice and uses this factory's format.
