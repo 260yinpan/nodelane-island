@@ -96,10 +96,6 @@ fn plugin(diagnostic: PluginDiagnostics, file: Option<&Table>, last: Option<&Plu
             }
         }
     }
-    let running = matches!(
-        diagnostic.health,
-        PluginHealth::Running | PluginHealth::Warning { .. }
-    );
     Plugin {
         id: spec.id.as_str().into(),
         name: spec.name.clone(),
@@ -129,7 +125,7 @@ fn plugin(diagnostic: PluginDiagnostics, file: Option<&Table>, last: Option<&Plu
         health: diagnostic.health,
         generation: diagnostic.generation,
         listens_to_settings: diagnostic.listens_to_settings,
-        preview: running && diagnostic.capabilities.preview,
+        preview: diagnostic.capabilities.preview,
         log,
     }
 }
@@ -221,7 +217,14 @@ impl Window {
         let plugins: Vec<_> = snapshot
             .plugins
             .into_iter()
-            .map(|p| {
+            .map(|mut p| {
+                // 停用策略可能先于旧代退役到达，不能再向窗口公布它的动态页或预览能力。
+                if !matches!(
+                    p.health,
+                    PluginHealth::Running | PluginHealth::Warning { .. }
+                ) {
+                    p.capabilities = Default::default();
+                }
                 let last = state
                     .plugins
                     .iter()
