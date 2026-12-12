@@ -137,7 +137,11 @@ impl Drop for Initialization {
 }
 
 pub(crate) fn remove_shadow(dir: &Path) {
-    if let Err(error) = crate::fs_retry::transient(|| fs::remove_dir_all(dir))
+    remove_shadow_until(dir, Instant::now() + crate::fs_retry::WINDOW);
+}
+
+pub(crate) fn remove_shadow_until(dir: &Path, deadline: Instant) {
+    if let Err(error) = crate::fs_retry::until(deadline, || fs::remove_dir_all(dir))
         && error.kind() != io::ErrorKind::NotFound
     {
         tracing::warn!(path = %dir.display(), %error, "removing retired shadow directory");
@@ -655,10 +659,10 @@ impl Coordinator {
             return Ok(());
         }
 
-        // 首次启动失败也要有诊断入口。已有旧代时等交接再公布新 Header 和凭据来源，
-        // 否则影子拷贝失败会让旧代的偏好会话永久挂在另一来源下。
+        // 首次准备失败也要纳入下轮发现，删除时才能一并撤销诊断。
+        // 已有旧代时等交接再公布新 Header 和凭据来源。
         if running.is_none() {
-            self.host.router.diagnostics.remember(&spec);
+            self.host.remember(spec.clone());
         }
         let launch = self.prepare(spec)?;
         if running.is_none() {

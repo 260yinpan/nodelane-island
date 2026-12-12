@@ -76,6 +76,7 @@ pub(super) fn check_batch(root: &Path) {
         rt.routes.generation("healthy").unwrap().handle,
         healthy.handle
     );
+    rt.wait_for_scan();
     assert_eq!(generation_dirs(root, "healthy").len(), 1);
     let old = blocked.map(|id| rt.routes.generation(id).unwrap());
     let start = Instant::now();
@@ -85,6 +86,54 @@ pub(super) fn check_batch(root: &Path) {
     assert!((SECOND..2 * SECOND).contains(&shutdown));
     assert!(old.iter().all(|g| g.abandoned.load(Ordering::Acquire)));
     assert!(generation_dirs(root, "healthy").is_empty());
+}
+
+#[test]
+fn locked_shadows_share_one_cleanup_window_after_all_handovers_and_on_shutdown() {
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Temp::new();
+    let ids = ["a", "b", "c"];
+    for id in ids {
+        write_entry(
+            &root.0.join("config/plugins"),
+            &format!("{id}.lua"),
+            id,
+            "island.activity {priority=11}",
+        );
+    }
+    let hold_current = || {
+        ids.map(|id| {
+            let file = generation_dirs(&root.0, id)
+                .into_iter()
+                .map(|dir| dir.join("locked"))
+                .find(|path| !path.exists())
+                .unwrap();
+            fs::File::options()
+                .write(true)
+                .create_new(true)
+                .share_mode(FILE_SHARE_READ.0)
+                .open(file)
+                .unwrap()
+        })
+    };
+    let rt = Runtime::open(&root.0);
+    let expected = ids.map(|id| (id, 11));
+    rt.until_upserts(&expected);
+    let _old = hold_current();
+    let start = Instant::now();
+    rt.host.as_ref().unwrap().reload_all();
+    rt.until_upserts(&expected);
+    let handover = start.elapsed();
+    rt.wait_for_scan();
+    let reload = start.elapsed();
+
+    let _current = hold_current();
+    let start = Instant::now();
+    drop(rt);
+    let shutdown = start.elapsed();
+    println!("locked shadows: handover {handover:?}, reload {reload:?}, shutdown {shutdown:?}");
+    assert!(handover < fs_retry::WINDOW, "交接等待了清理重试");
+    assert!(reload < SECOND && shutdown < SECOND, "清理重试按目录累加");
 }
 
 #[test]
@@ -113,11 +162,56 @@ fn a_batch_larger_than_one_windows_wait_set_retires_every_generation() {
         .collect();
     rt.host.as_ref().unwrap().reload_all();
     rt.until_upserts(&expected);
+    rt.wait_for_scan();
     for (id, g) in ids.iter().zip(old) {
         assert!(!g.abandoned.load(Ordering::Acquire));
         assert_ne!(rt.routes.generation(id).unwrap().handle, g.handle);
         assert_eq!(generation_dirs(&root.0, id).len(), 1);
     }
+}
+
+#[test]
+fn callback_exit_during_a_siblings_initialization_identifies_the_callback_owner() {
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Temp::new();
+    assert_eq!(run_child(&root.0, "callback-exit"), 38);
+    assert_eq!(
+        fs::read(root.0.join("state/initializing.plugin")).unwrap(),
+        b"fault\n"
+    );
+    let dir = root.0.join("config/plugins");
+    write_entry(&dir, "a.lua", "a", "island.activity {priority=21}");
+    write_entry(&dir, "fault.lua", "fault", "");
+    let rt = Runtime::open(&root.0);
+    let seen = rt.until(|i| upsert(i, "a", 21));
+    assert!(seen.iter().any(|i| banner(i, &["Safe Mode", "fault"])));
+    assert!(rt.routes.generation("fault").is_none());
+}
+
+pub(super) fn exit_in_callback(root: &Path) {
+    let dir = root.join("config/plugins");
+    write_entry(&dir, "a.lua", "a", BLOCK);
+    write_entry(
+        &dir,
+        "fault.lua",
+        "fault",
+        r#"local ffi = require "ffi"
+           ffi.cdef "void ExitProcess(unsigned int);"
+           island.on("ready", function() island.activity {priority=13} end)
+           island.on("halt", function() ffi.C.ExitProcess(38) end)
+           island.activity {priority=12}"#,
+    );
+    let rt = Runtime::open(root);
+    rt.until_upserts(&[("a", 11), ("fault", 12)]);
+    // 由普通回调确认顶层已返回，此时唯一未完成的入口是 a。
+    rt.post("fault", "ready");
+    rt.until(|i| upsert(i, "fault", 13));
+    assert_eq!(
+        fs::read(root.join("state/initializing.plugin")).unwrap(),
+        b"a\n"
+    );
+    rt.post("fault", "halt");
+    rt.until(|_| false);
 }
 
 #[test]

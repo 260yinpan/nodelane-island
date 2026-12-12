@@ -30,6 +30,8 @@ use windows::Win32::{
     System::{SystemServices::MAXIMUM_WAIT_OBJECTS, Threading::WaitForMultipleObjects},
 };
 
+const UNLOAD_TIMEOUT: Duration = Duration::from_secs(1);
+
 #[derive(Debug, Error)]
 pub enum HostError {
     #[error(transparent)]
@@ -211,7 +213,7 @@ impl PluginHost {
                 .name(format!("island-plugin-{id}"))
                 .spawn(move || {
                     let _shadow_lease = session.as_ref().map(|s| s.shadow_lease.clone());
-                    let _registration = match session
+                    let registration = match session
                         .as_ref()
                         .map(|s| s.crash.enter(&spec.id))
                         .transpose()
@@ -225,8 +227,8 @@ impl PluginHost {
                         }
                     };
                     drop(session);
-                    if let Some(init) = &initialized {
-                        crate::crash::watch_initializer(init.token.clone());
+                    if let (Some(init), Some(thread)) = (&initialized, &registration) {
+                        crate::crash::watch_initializer(init.token.clone(), thread);
                     }
                     worker.run(spec, &worker_native_dir, &lib_dir, initialized);
                 })
@@ -332,7 +334,7 @@ impl PluginHost {
         } else {
             Retirement::Unload
         };
-        let previous = self.stop(&spec.id, Duration::from_secs(1), reason);
+        let previous = self.stop(&spec.id, UNLOAD_TIMEOUT, reason);
         // SAFETY: reload's caller trusts the new plugin generation.
         unsafe { self.load(spec, native_dir)? };
         Ok(previous)
@@ -598,7 +600,7 @@ impl PluginHost {
 
     /// On the lifecycle coordinator thread, allow up to one second for unload and lua_close.
     pub fn unload(&mut self, plugin: &str) -> UnloadResult {
-        self.unload_with_timeout(plugin, Duration::from_secs(1))
+        self.unload_with_timeout(plugin, UNLOAD_TIMEOUT)
     }
 
     pub fn unload_with_timeout(&mut self, plugin: &str, timeout: Duration) -> UnloadResult {
@@ -610,7 +612,13 @@ impl PluginHost {
             return UnloadResult::NotLoaded;
         };
         let exited = wait_any(&[g.handle()], Instant::now(), timeout).is_some();
-        g.finish(exited, self.session.is_some())
+        let Some(dir) = g.finish(exited) else {
+            return UnloadResult::Abandoned;
+        };
+        if self.session.is_some() {
+            crate::supervisor::remove_shadow(&dir);
+        }
+        UnloadResult::Exited
     }
 }
 
@@ -619,52 +627,59 @@ impl Generation {
         HANDLE(self.thread.as_raw_handle())
     }
 
-    fn finish(self, exited: bool, managed: bool) -> UnloadResult {
+    // 只有线程已退出，才交出可回收的目录。
+    fn finish(self, exited: bool) -> Option<PathBuf> {
         let plugin = &self.state.plugin;
         if !exited {
             self.out.abandon();
             tracing::warn!(%plugin, handle = self.state.handle, "abandoned plugin generation");
-            return UnloadResult::Abandoned;
+            return None;
         }
         if self.thread.join().is_err() {
             tracing::error!(%plugin, "plugin thread panicked");
         }
-        if managed {
-            crate::supervisor::remove_shadow(&self.native_dir);
-        }
         tracing::debug!(%plugin, handle = self.state.handle, "plugin generation exited");
-        UnloadResult::Exited
+        Some(self.native_dir)
     }
 
     /// 同批先全部通知，再按线程退出顺序交接，避免卡死的旧代耗尽健康插件的 Activity 宽限期。
     pub(crate) fn finish_batch<T: Send>(batch: Vec<(Self, T)>, mut ready: impl FnMut(T)) {
         let start = Instant::now();
+        let mut retired = Vec::with_capacity(batch.len());
         let mut finish = |(generation, next): (Self, T), exited| {
-            generation.finish(exited, true);
+            if let Some(dir) = generation.finish(exited) {
+                retired.push(dir);
+            }
             ready(next);
         };
         const LIMIT: usize = MAXIMUM_WAIT_OBJECTS as usize;
         if batch.len() <= LIMIT {
-            return Self::wait_group(batch, start, finish);
-        }
-        // Win32 单次最多等待 64 个句柄。超限才分组并行等，所有组仍共用同一起点。
-        thread::scope(|scope| {
-            let (tx, rx) = mpsc::channel();
-            let mut remaining = batch.into_iter();
-            while remaining.len() != 0 {
-                let group = remaining.by_ref().take(LIMIT).collect();
-                let tx = tx.clone();
-                scope.spawn(move || {
-                    Self::wait_group(group, start, |item, exited| {
-                        let _ = tx.send((item, exited));
+            Self::wait_group(batch, start, finish);
+        } else {
+            // Win32 单次最多等待 64 个句柄。超限才分组并行等，所有组仍共用同一起点。
+            thread::scope(|scope| {
+                let (tx, rx) = mpsc::channel();
+                let mut remaining = batch.into_iter();
+                while remaining.len() != 0 {
+                    let group = remaining.by_ref().take(LIMIT).collect();
+                    let tx = tx.clone();
+                    scope.spawn(move || {
+                        Self::wait_group(group, start, |item, exited| {
+                            let _ = tx.send((item, exited));
+                        });
                     });
-                });
-            }
-            drop(tx);
-            for (item, exited) in rx {
-                finish(item, exited);
-            }
-        });
+                }
+                drop(tx);
+                for (item, exited) in rx {
+                    finish(item, exited);
+                }
+            });
+        }
+        // 先交接整批，再共用一次清理重试窗口，且不延长退出期限。
+        let deadline = (start + UNLOAD_TIMEOUT).min(Instant::now() + crate::fs_retry::WINDOW);
+        for dir in retired {
+            crate::supervisor::remove_shadow_until(&dir, deadline);
+        }
     }
 
     fn wait_group<T>(
@@ -674,7 +689,7 @@ impl Generation {
     ) {
         let mut handles: Vec<_> = group.iter().map(|(g, _)| g.handle()).collect();
         while !handles.is_empty() {
-            let Some(index) = wait_any(&handles, start, Duration::from_secs(1)) else {
+            let Some(index) = wait_any(&handles, start, UNLOAD_TIMEOUT) else {
                 // 整组都未退出，只放弃剩余线程，不跨线程关闭 VM 或删除影子目录。
                 for item in group {
                     finish(item, false);

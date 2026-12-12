@@ -143,6 +143,16 @@ impl Runtime {
         })
     }
 
+    fn wait_for_scan(&self) {
+        // 新代可先发布快照，等本轮扫描完成再核对退役目录。
+        let changes = self.routes.subscribe_diagnostics().unwrap();
+        while changes.try_take(None).unwrap().scanning {
+            let handle = HANDLE(changes.wake_handle().as_raw_handle());
+            // SAFETY: 订阅持有事件直至等待结束。
+            assert_eq!(unsafe { WaitForSingleObject(handle, 1000) }, WAIT_OBJECT_0);
+        }
+    }
+
     fn post(&self, id: &str, event: &str) {
         assert!(self.routes.send(
             id,
@@ -240,6 +250,30 @@ fn bundled_entries_win_without_installing_or_overwriting_user_sources() {
         rt.routes.plugin_spec("shared").unwrap().origin.as_ref(),
         "Island-bundled"
     );
+}
+
+#[test]
+fn deleting_a_plugin_after_its_first_shadow_failure_retires_its_diagnostics() {
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Temp::new();
+    let plugins = root.0.join("config/plugins");
+    let bad = plugins.join("bad");
+    write_entry(&bad, "init.lua", "bad", "");
+    fs::write(bad.join("broken.dll"), b"not a DLL").unwrap();
+    let rt = Runtime::open(&root.0);
+    rt.until(|i| banner(i, &["bad", "启动失败"]));
+    assert!(rt.routes.generation("bad").is_none());
+    assert!(matches!(
+        rt.routes.diagnostics().plugin("bad").unwrap().health,
+        island_core::prefs::PluginHealth::Fatal { .. }
+    ));
+    assert!(rt.routes.plugin_spec("bad").is_some());
+
+    fs::remove_file(bad.join("init.lua")).unwrap();
+    write_entry(&plugins, "ok.lua", "ok", "island.activity {priority=21}");
+    rt.until(|i| upsert(i, "ok", 21));
+    assert!(rt.routes.diagnostics().plugin("bad").is_none());
+    assert!(rt.routes.plugin_spec("bad").is_none());
 }
 
 #[test]
@@ -458,6 +492,7 @@ fn overwriting_both_dlls_and_lua_replaces_the_activity_within_300_ms() {
             .iter()
             .any(|i| matches!(i, Input::Unload(_) | Input::Command(HostCommand::End(_))))
     );
+    rt.wait_for_scan();
     assert!(!old.exists());
     let [current]: [PathBuf; 1] = generation_dirs(&root.0, "native").try_into().unwrap();
     for (name, bytes) in &files {
@@ -491,6 +526,7 @@ fn overwriting_both_dlls_and_lua_replaces_the_activity_within_300_ms() {
         seen.iter()
             .any(|i| matches!(i, Input::Reload(id) if &**id == "native"))
     );
+    rt.wait_for_scan();
     assert!(!current.exists());
     let [successor]: [PathBuf; 1] = generation_dirs(&root.0, "native").try_into().unwrap();
     assert_eq!(fs::read(successor.join(name)).unwrap(), dependency);
@@ -527,6 +563,7 @@ fn retirement_retries_a_temporarily_open_file_without_another_save() {
     std::thread::sleep(Duration::from_millis(60));
     drop(reader);
     rt.until(|i| upsert(i, "test", 42));
+    rt.wait_for_scan();
     assert!(!old.exists());
 }
 
@@ -1018,6 +1055,9 @@ fn child_entry() {
     }
     if case == "overlap-init" {
         return batch::interrupt_initializer(&root);
+    }
+    if case == "callback-exit" {
+        return batch::exit_in_callback(&root);
     }
     let rt = Runtime::open(&root);
     rt.until(|i| upsert(i, "healthy", 31));

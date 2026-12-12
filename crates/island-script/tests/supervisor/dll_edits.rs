@@ -158,6 +158,7 @@ fn single_file_plugin_reloads_for_a_sibling_dll_and_ignores_dot_dll() {
             .any(|i| matches!(i, Input::Reload(id) if &**id == "single"))
     );
     assert_ne!(rt.routes.generation("single").unwrap().handle, old);
+    rt.wait_for_scan();
     let [shadow]: [PathBuf; 1] = generation_dirs(&root.0, "single").try_into().unwrap();
     assert!(!shadow.join(".dot.dll").exists());
 }
