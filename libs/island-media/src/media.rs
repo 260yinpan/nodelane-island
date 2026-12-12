@@ -9,14 +9,16 @@ use windows::{
     Media::Control::{
         GlobalSystemMediaTransportControlsSession,
         GlobalSystemMediaTransportControlsSessionManager,
-        GlobalSystemMediaTransportControlsSessionPlaybackControls as PlaybackControls,
+        GlobalSystemMediaTransportControlsSessionMediaProperties as MediaProperties,
         GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
         IGlobalSystemMediaTransportControlsSessionManagerStatics as ManagerStatics,
     },
     Storage::Streams::{
         DataReader, IDataReaderFactory, IRandomAccessStreamReference, InputStreamOptions,
     },
-    Win32::Foundation::{E_ABORT, E_OUTOFMEMORY, E_UNEXPECTED, ERROR_CANCELLED, ERROR_TIMEOUT},
+    Win32::Foundation::{
+        E_ABORT, E_CHANGED_STATE, E_OUTOFMEMORY, E_UNEXPECTED, ERROR_CANCELLED, ERROR_TIMEOUT,
+    },
     core::{Error, HRESULT, Interface, Result, Type, factory},
 };
 
@@ -44,8 +46,47 @@ pub(crate) struct Track {
     pub cover: Option<Vec<u8>>,
 }
 
+pub(crate) struct Target {
+    pub session_id: u64,
+    pub app_id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub status: String,
+}
+
+impl Target {
+    pub fn check(&self, same_session: bool, track: &Track, status: &str) -> Result<()> {
+        // 进度和封面异步更新，不改变播控对象；播放状态变化会改变切换命令的含义。
+        if !same_session
+            || self.app_id != track.app_id
+            || self.title != track.title
+            || self.artist != track.artist
+            || self.album != track.album
+            || self.status != status
+            || status == "closed"
+        {
+            return Err(changed());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn changed() -> Error {
+    Error::new(E_CHANGED_STATE, "media target changed")
+}
+
+// 同一应用可同时播放多份相同曲目。用原管理器和会话的 COM 身份区分，不向 Lua 暴露指针。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Source {
+    System(Manager, Session),
+    #[cfg(test)]
+    Fixture(u32),
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) struct State {
+    pub source: Source,
     pub track: Arc<Track>,
     pub status: &'static str,
     pub can_play: bool,
@@ -95,41 +136,49 @@ pub(crate) fn session(manager: &Manager) -> Result<Option<Session>> {
     nullable(manager.GetCurrentSession())
 }
 
-pub(crate) fn current(wait: &Wait) -> Result<Option<State>> {
-    match session(&manager(wait)?)? {
-        Some(session) => snapshot(&session, wait, &mut None),
+pub(crate) fn current(wait: &Wait, previous: Option<&Source>) -> Result<Option<State>> {
+    // 未订阅时也复用管理器；每次都从它获取当前会话，不能把上次会话当作当前值。
+    let manager = match previous {
+        Some(Source::System(manager, _)) => manager,
+        _ => &manager(wait)?,
+    };
+    match session(manager)? {
+        Some(session) => snapshot(manager, &session, wait, &mut None),
         None => Ok(None),
     }
+}
+
+fn metadata(session: &Session, wait: &Wait) -> Result<(Track, Option<MediaProperties>)> {
+    let properties = nullable(wait_op!(wait, session.TryGetMediaPropertiesAsync()))?;
+    let mut track = Track {
+        app_id: session.SourceAppUserModelId()?.to_string_lossy(),
+        ..Track::default()
+    };
+    if let Some(p) = &properties {
+        track.title = p.Title()?.to_string_lossy();
+        track.artist = p.Artist()?.to_string_lossy();
+        track.album = p.AlbumTitle()?.to_string_lossy();
+    }
+    Ok((track, properties))
 }
 
 fn track(session: &Session, wait: &Wait, cached: &mut Option<Arc<Track>>) -> Result<Arc<Track>> {
     if let Some(track) = cached {
         return Ok(track.clone());
     }
-    let properties = nullable(wait_op!(wait, session.TryGetMediaPropertiesAsync()))?;
-    let app_id = session
-        .SourceAppUserModelId()
-        .unwrap_or_default()
-        .to_string_lossy();
+    let (mut track, properties) = metadata(session, wait)?;
+    // 播放器启动时可能还没有元数据，留待下次事件重新读取。
     let Some(properties) = properties else {
-        // The player may still be starting. Retry metadata on the next session event.
-        return Ok(Arc::new(Track {
-            app_id,
-            ..Track::default()
-        }));
+        return Ok(Arc::new(track));
     };
-    let track = Arc::new(Track {
-        app_id,
-        title: properties.Title()?.to_string_lossy(),
-        artist: properties.Artist()?.to_string_lossy(),
-        album: properties.AlbumTitle()?.to_string_lossy(),
-        cover: optional_cover(properties.Thumbnail(), wait)?,
-    });
+    track.cover = optional_cover(properties.Thumbnail(), wait)?;
+    let track = Arc::new(track);
     *cached = Some(track.clone());
     Ok(track)
 }
 
 pub(crate) fn snapshot(
+    manager: &Manager,
     session: &Session,
     wait: &Wait,
     cached_track: &mut Option<Arc<Track>>,
@@ -142,17 +191,17 @@ pub(crate) fn snapshot(
     let Some(controls) = nullable(playback.Controls())? else {
         return Ok(None);
     };
-    let play_pause = PlayPauseControls::read(&controls)?;
     let Some(timeline) = nullable(session.GetTimelineProperties())? else {
         return Ok(None);
     };
 
     Ok(Some(State {
+        source: Source::System(manager.clone(), session.clone()),
         track,
         status,
-        can_play: play_pause.play,
-        can_pause: play_pause.pause,
-        can_toggle: play_pause.can_toggle(status == "playing"),
+        can_play: controls.IsPlayEnabled()?,
+        can_pause: controls.IsPauseEnabled()?,
+        can_toggle: controls.IsPlayPauseToggleEnabled()?,
         can_next: controls.IsNextEnabled()?,
         can_previous: controls.IsPreviousEnabled()?,
         can_seek: controls.IsPlaybackPositionEnabled()?,
@@ -245,52 +294,24 @@ fn read_cover_bytes(reader: &DataReader, limit: usize, wait: &Wait) -> Result<Op
     Ok((!bytes.is_empty()).then_some(bytes))
 }
 
-struct PlayPauseControls {
-    play: bool,
-    pause: bool,
-    native_toggle: bool,
-}
-
-impl PlayPauseControls {
-    fn read(controls: &PlaybackControls) -> Result<Self> {
-        Ok(Self {
-            play: controls.IsPlayEnabled()?,
-            pause: controls.IsPauseEnabled()?,
-            native_toggle: controls.IsPlayPauseToggleEnabled()?,
-        })
-    }
-
-    fn can_toggle(&self, playing: bool) -> bool {
-        self.native_toggle || if playing { self.pause } else { self.play }
-    }
-}
-
-fn toggle_command(
-    native: bool,
-    status: impl FnOnce() -> Result<PlaybackStatus>,
-) -> Result<Command> {
-    if native {
-        Ok(Command::Toggle)
-    } else if status()? == PlaybackStatus::Playing {
-        Ok(Command::Pause)
-    } else {
-        Ok(Command::Play)
-    }
-}
-
-pub(crate) fn control(command: Command, wait: &Wait) -> Result<Option<bool>> {
-    let Some(session) = session(&manager(wait)?)? else {
+pub(crate) fn control(
+    source: &Source,
+    command: Command,
+    target: &Target,
+    wait: &Wait,
+) -> Result<Option<bool>> {
+    let (manager, bound) = match source {
+        Source::System(manager, bound) => (manager, bound),
+        #[cfg(test)]
+        Source::Fixture(_) => return crate::lua::fixture::send(source, command, target),
+    };
+    // 读取元数据可能异步等待。等待读取完成后再核对当前会话，不重新读取封面。
+    let (track, _) = metadata(bound, wait)?;
+    let Some(session) = session(manager)? else {
         return Ok(None);
     };
-    let command = if let Command::Toggle = command {
-        let playback = required(session.GetPlaybackInfo())?;
-        toggle_command(
-            required(playback.Controls())?.IsPlayPauseToggleEnabled()?,
-            || playback.PlaybackStatus(),
-        )?
-    } else {
-        command
-    };
+    let status = required(bound.GetPlaybackInfo())?.PlaybackStatus()?;
+    target.check(&session == bound, &track, status_name(status)?)?;
     wait_op!(
         wait,
         match command {
@@ -371,6 +392,7 @@ pub(super) mod tests {
 
     pub(crate) fn state(status: &'static str, position: i64, updated: i64) -> State {
         State {
+            source: Source::Fixture(1),
             track: Arc::new(Track {
                 app_id: "test.player".into(),
                 title: "曲名".into(),
@@ -507,37 +529,6 @@ pub(super) mod tests {
         assert_eq!(
             status_name(PlaybackStatus(99)).unwrap_err().code(),
             E_UNEXPECTED
-        );
-    }
-
-    #[test]
-    fn toggle_capability_and_command_follow_the_playback_state() {
-        for play in [false, true] {
-            for pause in [false, true] {
-                let mut controls = PlayPauseControls {
-                    play,
-                    pause,
-                    native_toggle: true,
-                };
-                for playing in [true, false] {
-                    assert!(controls.can_toggle(playing));
-                }
-                controls.native_toggle = false;
-                assert_eq!(controls.can_toggle(true), pause);
-                assert_eq!(controls.can_toggle(false), play);
-            }
-        }
-        assert_eq!(
-            toggle_command(true, || panic!("native toggle needs no playback status")).unwrap(),
-            Command::Toggle
-        );
-        assert_eq!(
-            toggle_command(false, || Ok(PlaybackStatus::Playing)).unwrap(),
-            Command::Pause
-        );
-        assert_eq!(
-            toggle_command(false, || Ok(PlaybackStatus::Paused)).unwrap(),
-            Command::Play
         );
     }
 

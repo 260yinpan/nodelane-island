@@ -18,7 +18,7 @@ use std::{collections::HashSet, time::Duration};
 pub struct DrawCommand<'a> {
     pub blob: &'a BlobId,
     pub owner: &'a Owner,
-    /// The owning snapshot's guarded accent, retained through its exit.
+    /// 退出过渡沿用原快照的强调色。
     pub accent: Color,
     pub node: &'a NodeId,
     pub path: &'a ViewPath,
@@ -28,8 +28,7 @@ pub struct DrawCommand<'a> {
     pub layout_size: Size,
     pub opacity: f32,
     pub scale: f32,
-    /// Physical type size in DIP retained for the source of an interrupted
-    /// text migration. The source is drawn at unit scale until it fades out.
+    /// 符号的当前字号，或切换到降低动态效果时冻结的文本字号（DIP）。
     pub font_size: Option<f32>,
     pub blur: f32,
     pub progress: Option<f32>,
@@ -42,6 +41,14 @@ pub struct DrawCommand<'a> {
     /// the top and bottom 4 DIP inside digit_window.
     pub glyph: Option<char>,
     pub digit_window: Option<Rect>,
+}
+
+fn font_size(paint: &Paint) -> Option<f32> {
+    match paint {
+        Paint::Text(run) => Some(run.text.style.metrics().size),
+        Paint::Symbol(symbol) => symbol.size,
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -89,7 +96,7 @@ struct Track {
     alpha: Spring,
     scale: Spring,
     blur: Spring, // normalized to the 6 DIP maximum
-    font_scale: Spring,
+    font: Spring,
     progress: Spring,
     effect: Effect,
     start: Option<Duration>,
@@ -142,7 +149,7 @@ impl Track {
             alpha: Spring::with_velocity(0., p.opacity, 0.),
             scale: Spring::with_velocity(scale, 1., 0.),
             blur: Spring::with_velocity(blur / 6., 0., 0.),
-            font_scale: Spring::new(1.),
+            font: Spring::new(font_size(&p.paint).unwrap_or_default()),
             progress: Spring::new(value(&p.paint)),
             effect,
             start: (delay > 0).then(|| now.saturating_add(Duration::from_millis(delay))),
@@ -179,7 +186,7 @@ impl Track {
             (&mut self.geom.width, sx.length(), dx.length()),
             (&mut self.geom.height, sy.length(), dy.length()),
             (&mut self.geom.radius, sy.length(), dy.length()),
-            (&mut self.font_scale, sy.length(), dy.length()),
+            (&mut self.font, sy.length(), dy.length()),
         ] {
             from.rebase(s, to);
         }
@@ -207,7 +214,7 @@ impl Track {
             self.morph
         };
         self.geom.advance(dt, morph, morph);
-        self.font_scale.advance(dt, morph, Limits::NORMALIZED);
+        self.font.advance(dt, morph, Limits::DIP);
         self.progress.advance(
             dt,
             if reduced {
@@ -248,6 +255,8 @@ impl Track {
         if let Some(next) = self.handoff.take() {
             self.geom = BoxMotion::new(next.local, next.item.radius);
             self.alpha.target = next.item.opacity;
+            self.font
+                .snap(font_size(&next.item.paint).unwrap_or_default());
             self.progress.snap(value(&next.item.paint));
             self.digits.columns.clear();
             self.item = next.item;
@@ -260,7 +269,7 @@ impl Track {
             && self.geom.settled()
             && self.digits.settled()
             && [
-                &self.font_scale,
+                &self.font,
                 &self.progress,
                 &self.feedback,
                 &self.button_scale,
@@ -389,13 +398,12 @@ impl Content {
                     plan.center.x - layout.size.width * 0.5,
                     plan.center.y - layout.size.height * 0.5,
                 );
+                // 路径包含 Slot，只能在同一 Presentation 内续接；跨呈现须有显式 Key。
                 let same = |t: &Track| {
                     !t.seen
                         && t.owner == *owner
                         && t.item.id == p.id
-                        && (t.blob == *blob
-                            || matches!(owner, Owner::Activity(_))
-                                && (matches!(p.id, NodeId::Stable(_)) || t.item.path == p.path))
+                        && (t.blob == *blob || matches!(owner, Owner::Activity(_)))
                 };
                 let index = self
                     .tracks
@@ -553,16 +561,12 @@ impl Content {
                             } else {
                                 Preset::MORPH_COLLAPSE
                             };
-                            if !reduced
-                                && let (Paint::Text(a), Paint::Text(b)) = (&t.item.paint, &p.paint)
-                            {
-                                let ratio =
-                                    a.text.style.metrics().size / b.text.style.metrics().size;
-                                t.font_scale = Spring::with_velocity(
-                                    t.font_scale.value * ratio,
-                                    1.,
-                                    t.font_scale.velocity() * ratio,
-                                );
+                            // 字号独立于徽标外框。直接续接 DIP 速度，极小目标字号不会放大弹簧行程。
+                            let size = font_size(&p.paint).unwrap_or_default();
+                            if reduced || size == 0. || t.font.target == 0. {
+                                t.font.snap(size);
+                            } else {
+                                t.font.target = size;
                             }
                             t.blob = *blob;
                         } else if let Some(body) = bodies.iter().find(|b| b.id == *blob) {
@@ -651,12 +655,7 @@ impl Content {
                 item: t.item.clone(),
                 local: t.geom.target_rect(),
                 center: body.geom.target_rect().midpoint(),
-                source_font_size: match &t.item.paint {
-                    Paint::Text(run) => {
-                        Some(run.text.style.metrics().size * t.font_scale.value * scale)
-                    }
-                    _ => None,
-                },
+                source_font_size: font_size(&t.item.paint).map(|_| t.font.value.max(0.) * scale),
             }));
             // After the coupled mask splits, only the top containing Blob is visible.
             let source = bodies
@@ -694,7 +693,7 @@ impl Content {
                         t.fixed_center = Some(b.geom.center());
                     }
                 }
-                t.font_scale.snap(1.);
+                t.font.snap(t.font.target);
                 t.scale.snap(1.);
                 t.blur.snap(0.);
                 t.button_scale.snap(1.);
@@ -704,10 +703,9 @@ impl Content {
                 }
             } else {
                 if let Some(size) = t.handoff.take().and_then(|h| h.source_font_size)
-                    && let Paint::Text(run) = &t.item.paint
+                    && let Some(target) = font_size(&t.item.paint)
                 {
-                    t.font_scale =
-                        Spring::with_velocity(size / run.text.style.metrics().size, 1., 0.);
+                    t.font = Spring::with_velocity(size, target, 0.);
                 }
                 if let Some(fixed) = t.fixed_center.take()
                     && let Some(b) = body
@@ -928,10 +926,17 @@ impl Content {
             } else {
                 self.sample(t, body, reduced)
             };
-            let font_size = t.handoff.as_ref().and_then(|h| h.source_font_size);
-            let type_ratio = match (&t.item.paint, font_size) {
-                (Paint::Text(run), Some(size)) => size / run.text.style.metrics().size,
-                _ => 1.,
+            let frozen = t.handoff.as_ref().and_then(|h| h.source_font_size);
+            let (font_size, type_ratio, ink_scale) = match &t.item.paint {
+                Paint::Text(run) => {
+                    let target = run.text.style.metrics().size;
+                    match frozen {
+                        Some(size) => (frozen, size / target, scale),
+                        None => (None, 1., scale * (t.font.value / target)),
+                    }
+                }
+                Paint::Symbol(_) => (Some(frozen.unwrap_or(t.font.value).max(0.)), 1., scale),
+                _ => (None, 1., scale),
             };
             let cmd = DrawCommand {
                 blob: &body.id,
@@ -943,7 +948,7 @@ impl Content {
                 rect,
                 radius: t.geom.radius.value * scale,
                 opacity: alpha,
-                scale: t.font_scale.value * scale,
+                scale: ink_scale,
                 font_size,
                 blur: t.blur.value.clamp(0., 1.) * 6.,
                 layout_size: Size::new(

@@ -112,6 +112,7 @@ impl Host {
                         Paint::Text(run) => {
                             Some(c.font_size.unwrap_or(run.text.style.metrics().size) * c.scale)
                         }
+                        Paint::Symbol(_) => c.font_size.map(|size| size * c.scale),
                         _ => None,
                     },
                     blur: c.blur,
@@ -1260,9 +1261,73 @@ fn a_formerly_migrating_element_uses_the_retiring_detached_blobs_opacity_and_acc
         let stayed = &h.samples("stayed")[0];
         assert!(fill < 1. && moved.alpha <= fill);
         near(moved.alpha, stayed.alpha);
-        assert_eq!(moved.accent, accent.guarded_accent());
+        assert_eq!(moved.accent, accent);
         assert_eq!(stayed.accent, moved.accent);
     }
+}
+
+#[test]
+fn migrating_to_a_tiny_glyph_settles_and_stops_drawing() {
+    let mut h = Host::new(false);
+    h.input(snapshot(
+        "a",
+        1,
+        None,
+        ActivityViews {
+            compact_leading: Some(View::symbol("Timer").key("icon")),
+            expanded: ExpandedViews {
+                leading: Some(View::symbol_with("Timer", Some(1e-7), None).key("icon")),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    ));
+    h.settle();
+    h.open();
+    near(h.samples("icon")[0].font_size.unwrap(), 16.);
+    h.settle();
+    assert_eq!(h.samples("icon")[0].font_size, Some(1e-7));
+    assert!(!h.tick(10));
+}
+
+#[test]
+fn badge_glyph_continues_independently_of_its_cover_when_reversed() {
+    use island_core::view::ViewKind;
+    let mut h = Host::new(false);
+    let icon = View::symbol("Timer").key("icon");
+    let mut badge = icon.clone();
+    let ViewKind::Symbol(s) = &mut badge.kind else {
+        unreachable!()
+    };
+    s.badge = Some(Color::SEMANTIC_WARNING);
+    h.input(snapshot(
+        "a",
+        1,
+        None,
+        ActivityViews {
+            compact_leading: Some(icon),
+            expanded: ExpandedViews {
+                leading: Some(badge),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    ));
+    h.settle();
+    let size = |h: &Host| h.samples("icon")[0].font_size.unwrap();
+    h.open();
+    near(size(&h), 16.);
+    h.tick(40);
+    let current = size(&h);
+    assert!((16. ..24.).contains(&current));
+    h.input(Input::OutsideDown);
+    near(size(&h), current);
+    h.settle();
+    h.open();
+    h.settle();
+    near(size(&h), 24.);
+    h.input(Input::OutsideDown);
+    near(size(&h), 24.);
 }
 
 #[test]
@@ -1277,20 +1342,23 @@ fn an_external_migration_starts_at_the_sibling_outside_the_migrating_container()
         bgra: vec![0; 4].into_boxed_slice(),
     });
     let image = |side| View::image(pixels.clone(), Some(Size::new(side, side)), Some(6.));
-    let group = || View::hstack(6., vec![image(20.), View::symbol("Play")]);
+    let group = View::hstack(6., vec![image(20.), View::symbol("Play")]).key("group");
     h.input(snapshot(
         "a",
         1,
         None,
         ActivityViews {
-            compact_leading: Some(group().key("group")),
-            compact_trailing: Some(group()),
+            compact_leading: Some(group),
+            compact_trailing: Some(View::hstack(
+                6.,
+                vec![image(20.).key("cover"), View::symbol("Play").key("play")],
+            )),
             expanded: ExpandedViews {
                 leading: Some(
                     View::hstack(2., vec![View::text("new", TextStyle::Title)]).key("group"),
                 ),
-                center: Some(image(40.)),
-                trailing: Some(View::symbol("Play")),
+                center: Some(image(40.).key("cover")),
+                trailing: Some(View::symbol("Play").key("play")),
                 ..Default::default()
             },
             ..Default::default()
@@ -1310,6 +1378,7 @@ fn an_external_migration_starts_at_the_sibling_outside_the_migrating_container()
         });
         positions.map(Option::unwrap)
     };
+    assert_eq!(h.measured.get(), 0, "Compact 不应预先测量 Expanded 文本");
     let external = positions(&h.stage, &[Slot::CompactTrailing]);
     h.open();
     let destination = positions(&h.stage, &[Slot::Center, Slot::Trailing]);
@@ -1332,7 +1401,7 @@ fn replacing_a_banner_keeps_each_outgoing_and_incoming_layers_accent() {
     let mut h = Host::new(false);
     let a = ActivityId::new("sample", "first");
     let b = ActivityId::new("sample", "next");
-    let first = Color::rgb(0x163023);
+    let first = Color::rgba(0x1630_2380);
     let next = Color::SEMANTIC_WARNING;
     let alert = |id: &ActivityId, accent| {
         let mut snap = AlertSnapshot::new(
@@ -1364,7 +1433,7 @@ fn replacing_a_banner_keeps_each_outgoing_and_incoming_layers_accent() {
                 .find(|sample| sample.owner == owner)
                 .unwrap()
                 .accent,
-            accent.guarded_accent()
+            accent
         );
     }
 }

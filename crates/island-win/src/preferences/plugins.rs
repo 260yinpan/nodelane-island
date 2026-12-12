@@ -77,7 +77,7 @@ impl Plugins {
         for image in snapshot.plugins.iter().filter_map(|p| p.image.as_ref()) {
             self.icons.entry(image.source_hash).or_insert_with(|| {
                 old.remove(&image.source_hash).unwrap_or_else(|| {
-                    crate::render::render_image(image.width, image.height, image.bgra.to_vec())
+                    super::render_image(image.width, image.height, image.bgra.to_vec())
                         .expect("解码图像已校验像素长度")
                 })
             });

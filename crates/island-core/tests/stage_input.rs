@@ -589,6 +589,7 @@ fn alert_and_expanded_anchor_cannot_be_dragged_and_clicking_a_banner_button_ends
                 owner: Owner::Alert(id("banner")),
                 node: NodeId::Stable(Identity::Key("next".into())),
                 path: ViewPath {
+                    generation: 0,
                     slot: Slot::Center,
                     children: [].into()
                 },
@@ -731,6 +732,7 @@ fn updates_while_holding_a_keyed_button_route_click_to_the_latest_view_path() {
             owner: Owner::Activity(id("owner")),
             node: NodeId::Stable(Identity::Key("action".into())),
             path: ViewPath {
+                generation: 0,
                 slot: Slot::Center,
                 children: [1].into()
             },

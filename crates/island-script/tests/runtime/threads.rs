@@ -171,6 +171,7 @@ fn diagnostics_coalesce_changes_and_route_faults_after_the_generation_exits() {
         owner: Owner::Alert(banner.id),
         node: NodeId::Stable(Identity::Key(button.common.key.unwrap())),
         path: ViewPath {
+            generation: 0,
             slot: Slot::Bottom,
             children: Default::default()
         },
@@ -359,10 +360,11 @@ fn a_continuously_refilled_win32_queue_yields_to_a_timer_and_the_inbox() {
 fn both_mailboxes_coalesce_and_the_outbox_event_tracks_readiness() {
     let (ready, release) = (Gate::new(), Gate::new());
     let f = Fixture::new();
-    plugin(
-        &f,
+    f.plugin_with_header(
+        "test",
+        "==Settings==\nkey = { type='text', label='Key', default='' }\n==/Settings==\n",
         &format!(
-            r#"
+            r#"{SETUP}
         local a = island.activity {{state={{n=0}}, view=function(s)
             return {{minimal=island.ui.text(tostring(s.n))}} end}}
         for i=1,1000 do a:set {{n=i}} end
@@ -389,8 +391,9 @@ fn both_mailboxes_coalesce_and_the_outbox_event_tracks_readiness() {
     assert_eq!(unsafe { WaitForSingleObject(wake, 0) }, WAIT_TIMEOUT);
     let present = |id: &str, p| assert!(host.send("test", PluginEvent::Presentation(id.into(), p)));
     let settings = |value: &str| {
-        let mut t = toml::Table::new();
-        t.insert("key".into(), value.into());
+        let t = host.plugins()[0]
+            .validate_settings(&toml::toml! { key = value })
+            .unwrap();
         assert!(host.send("test", PluginEvent::Settings(t)));
     };
     for i in 0..1000 {
@@ -541,10 +544,11 @@ fn configuration_updates_a_listener_in_place_then_reloads_after_cancellation() {
     let mut host = f.start();
     assert_eq!(text(&host), "first");
     let first = host.generation("test").unwrap().handle;
-    let mut settings = toml::Table::new();
-    settings.insert("value".into(), "second".into());
+    let settings = host.plugins()[0]
+        .validate_settings(&toml::toml! { value = "second" })
+        .unwrap();
     // SAFETY: Only this test's source and native paths participate in either update.
-    let updated = unsafe { host.update_settings("test", settings.clone(), None) }.unwrap();
+    let updated = unsafe { host.update_settings("test", settings, None) }.unwrap();
     assert_eq!(updated, SettingsUpdate::Applied);
     assert_eq!(text(&host), "changed second");
     assert!(custom(&host, "confirm", None));
@@ -553,7 +557,9 @@ fn configuration_updates_a_listener_in_place_then_reloads_after_cancellation() {
     assert_eq!(info.settings_revision, 1);
     assert!(!info.listens_to_settings);
     assert_eq!(host.generation("test").unwrap().handle, first);
-    settings.insert("value".into(), "third".into());
+    let settings = host.plugins()[0]
+        .validate_settings(&toml::toml! { value = "third" })
+        .unwrap();
     // SAFETY: Re-run the same trusted fixture after it cancels its last settings listener.
     let updated = unsafe { host.update_settings("test", settings, None) }.unwrap();
     assert_eq!(updated, SettingsUpdate::Reloaded(UnloadResult::Exited));
@@ -678,8 +684,9 @@ fn settings_reload_reports_an_abandoned_native_generation() {
     let mut host = f.start();
     assert_eq!(text(&host), "old");
     let previous = host.generation("test").unwrap();
-    let mut settings = toml::Table::new();
-    settings.insert("updated".into(), true.into());
+    let settings = host.plugins()[0]
+        .validate_settings(&toml::toml! { updated = true })
+        .unwrap();
     // SAFETY: Both generations use the controlled Lua source and wait handles above.
     let result = unsafe { host.update_settings("test", settings, None) }.unwrap();
     assert_eq!(result, SettingsUpdate::Reloaded(UnloadResult::Abandoned));
@@ -845,7 +852,8 @@ fn a_fatal_callback_after_a_lua_error_reports_and_retires_only_its_generation() 
 #[test]
 fn lua_modules_and_generation_native_paths_resolve_independently() {
     let f = Fixture::new();
-    let source = f.dir.join("plugins/runtime");
+    // 默认根中的分号与 canonicalize 产生的 \\?\ 均是路径字面量，不是 Lua 搜索模板。
+    let source = f.dir.join("plugins/模块;runtime");
     fs::create_dir_all(source.join("inner")).unwrap();
     fs::write(
         source.join("inner/init.lua"),
@@ -859,13 +867,37 @@ fn lua_modules_and_generation_native_paths_resolve_independently() {
             r#"{SETUP}
         local value = require "inner"
         assert(value == 42)
+        assert(require("./sibling") == 21)
+        local ok, err = pcall(require, "missing.child")
+        assert(not ok and tostring(err):find([[模块;runtime\missing\child.lua]], 1, true))
+        local extra = [[{}]]
+        package.path = package.path .. ";" .. extra
+        assert(require([=[.\inner]=]) == 42 and require("mapped") == 21)
+        package.path = extra .. ";" .. package.path
+        package.loaded.sibling = nil
+        assert(require("sibling") == 7)
+        package.path = [[{}]]
+        assert(require("other") == 21)
+        -- 自定义搜索路径不应抢先加载或遮蔽可选的呈现模块。
+        assert(package.loaded["island.presentation"] == nil)
+        local p = require "island.presentation"
+        assert(type(p.activity) == "function" and p == require "island.presentation")
         publish(table.concat({{package.cpath, island.native("./module.dll"),
             island.native("sub/child.dll")}}, "\n"))
-    "#
+    "#,
+            f.dir.join("extra/?.lua").display(),
+            f.dir.join("extra/mapped.lua").display()
         ),
     );
+    fs::create_dir(f.dir.join("extra")).unwrap();
+    fs::write(f.dir.join("extra/mapped.lua"), "return 21").unwrap();
+    fs::write(f.dir.join("extra/sibling.lua"), "return 7").unwrap();
     fs::rename(f.dir.join("plugins/test.lua"), source.join("init.lua")).unwrap();
-    let spec = discover(&f.dir).unwrap().plugins.pop().unwrap();
+    let spec = discover(&f.dir.canonicalize().unwrap())
+        .unwrap()
+        .plugins
+        .pop()
+        .unwrap();
     let native = f.dir.join("shadow").join("test").join("42");
     let lib = f.dir.join("host lib");
     let mut host = PluginHost::new(&lib).unwrap();

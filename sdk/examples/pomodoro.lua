@@ -4,7 +4,7 @@
 @name    番茄钟
 @version 0.1.0
 @api     1
-@icon    Timer
+@icon    Clock
 ==/IslandPlugin==
 ==Settings==
 [minutes]
@@ -12,6 +12,7 @@ type = "number"
 label = "专注时长"
 default = 25
 min = 0
+max = 1000000
 unit = "分钟"
 
 [accent]
@@ -33,38 +34,59 @@ level = "banner"
 ==/Channels==
 ]]
 local ui, cfg = island.ui, island.settings
-local total = cfg.minutes * 60
+local p = require "island.presentation"
+local total = math.floor(cfg.minutes * 60 + 0.5)
 
 local function mmss(s) return string.format("%02d:%02d", math.floor(s / 60), s % 60) end
 
-local act
-local function timer_views(s)
-  local progress = total > 0 and 1 - s.left / total or 1
-  return {
-    compact = {
-      leading  = ui.symbol("Timer", { color = cfg.accent }),
-      trailing = ui.text(mmss(s.left), { key = "left", style = "metric", transition = "numeric" }),
-    },
-    minimal  = ui.ring(progress, { color = cfg.accent }),
-    expanded = {
-      size     = "m",
-      -- 同名同色图标与 key = "left" 的文本从锚点迁移进展开体，屏幕上不会出现两份
-      leading  = ui.symbol("Timer", { size = 28, color = cfg.accent }),
-      center   = ui.text(mmss(s.left), { key = "left", style = "kpi", transition = "numeric" }),
-      bottom   = ui.hstack { spacing = 8,
-        ui.progress(progress, { color = cfg.accent }),
-        ui.button(ui.symbol(s.paused and "Play" or "Pause"), function()
-          act:set { paused = not act.state.paused }
-        end),
-      },
-    },
+local act, tick
+local function done_views()
+  return p.alert {
+    size = "s", icon = "Bell", color = cfg.accent, title = "专注完成", status = ui.text("专注完成"),
   }
 end
 
-local function done_views()
+local function start_tick()
+  tick = island.every(1000, function()
+    local s = act.state
+    if s.left <= 1 then
+      tick:cancel()
+      act:finish()
+      island.alert { channel = "done", accent = cfg.accent, view = done_views }
+    else
+      act:set { left = s.left - 1 }
+    end
+  end)
+end
+
+local function resume()
+  act:set { paused = false }
+  start_tick()
+end
+
+local function pause()
+  tick:cancel()
+  act:set { paused = true }
+end
+
+local function timer_views(s)
+  local progress = total > 0 and 1 - s.left / total or 1
+  local icon = s.paused and "Pause" or "Clock"
   return {
-    compact = { leading = ui.symbol("Timer"), trailing = ui.text("专注完成") },
-    expanded = { size = "s", center = ui.text("专注完成", { style = "title" }) },
+    compact = {
+      leading  = ui.symbol(icon, { key = "icon", color = cfg.accent }),
+      trailing = ui.text(mmss(s.left), { key = "left", style = "metric", transition = "numeric" }),
+    },
+    minimal  = p.dial(icon, cfg.accent, progress, p.size.minimal, 14),
+    expanded = {
+      size     = "m",
+      leading  = p.dial(icon, cfg.accent, progress, 48, 20),
+      center   = ui.text(mmss(s.left), { key = "left", style = "kpi", transition = "numeric" }),
+      bottom   = p.actions {
+        { key = s.paused and "resume" or "pause", icon = s.paused and "Play" or "Pause",
+          on_click = s.paused and resume or pause, accent = cfg.accent },
+      },
+    },
   }
 end
 
@@ -97,18 +119,9 @@ island.preferences {
 act = island.activity {
   channel  = "timer",
   priority = 60,
+  accent = cfg.accent,
   state = { left = total, paused = false },
   view = timer_views,
 }
 
-local tick
-tick = island.every(1000, function()
-  local s = act.state
-  if s.paused then return end
-  if s.left <= 1 then
-    tick:cancel(); act:finish()
-    island.alert { channel = "done", duration = 4, view = done_views }
-  else
-    act:set { left = s.left - 1 }
-  end
-end)
+start_tick()

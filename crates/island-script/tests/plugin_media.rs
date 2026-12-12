@@ -15,7 +15,7 @@ use island_core::{
     arbiter::Owner,
     layout::{self, CompactKind, Identity, Layout, Monospace, NodeId, Paint, Primitive, Slot},
     stage::StageEvent,
-    view::{CanvasOp, Color, Rect, Size, View, ViewKind},
+    view::{CanvasOp, Color, Size, SymbolId},
 };
 use island_script::{PluginEvent, PluginHost, SettingsUpdate, UnloadResult, discover};
 use std::{
@@ -184,7 +184,7 @@ local scenario, position, watched = "INITIAL_SESSION", 64, nil
 island.on("fixture.session", function(name)
     scenario = name
     position = name == "last" and 124.25 or 64
-    if watched then post(watched) end
+    if watched and scenario ~= "before-event" and scenario ~= "session-before-event" then post(watched) end
 end)
 island.on("fixture.position", function(value) position = assert(tonumber(value)) end)
 
@@ -201,21 +201,32 @@ end
 function media.current()
     if scenario == "absent" then return nil end
     if scenario == "error" then return nil, "fixture media read failed" end
-    local playing = scenario ~= "paused" and scenario ~= "closed"
+    local playing = scenario ~= "paused" and scenario ~= "closed" and scenario ~= "toggle-paused"
     local unnamed = scenario == "untitled" or scenario == "album_only"
+    local other = scenario == "before-event" or scenario == "other-player"
     return {
         title = unnamed and "" or scenario:match("^track:(.+)$") or "夜航",
         artist = unnamed and "" or "林声", album = scenario == "untitled" and "" or "潮汐",
-        app_id = "fixture.player", playing = playing,
+        app_id = other and "player.b" or "player.a", playing = playing,
+        session_id = other and "b" or ((scenario == "session-before-event" or scenario == "other-session") and "c" or "a"),
         status = playing and "playing" or (scenario == "closed" and "closed" or "paused"),
         cover = scenario == "png" and png or (scenario == "corrupt" and "bad PNG" or nil),
         position = position, duration = scenario == "live" and 0 or (scenario == "last" and 125.5 or 125),
-        can_play = true, can_pause = scenario ~= "no_toggle", can_toggle = scenario ~= "no_toggle",
+        can_play = scenario ~= "toggle-paused", can_pause = scenario ~= "no_toggle" and scenario ~= "toggle-only",
+        can_toggle = scenario ~= "no_toggle" and scenario ~= "paused",
         can_previous = scenario ~= "no_previous", can_next = scenario ~= "no_next", can_seek = false,
     }
 end
 for _, name in ipairs({"previous", "toggle", "next", "play", "pause", "seek"}) do
-    media[name] = function() record("control " .. name); return true end
+    media[name] = function(target)
+        local current = media.current()
+        if current.session_id ~= target.session_id or current.title ~= target.title or current.status ~= target.status then
+            return false, "media target changed"
+        end
+        record("control " .. name)
+        if scenario == "declined" then return false, "command declined" end
+        return true
+    end
 end
 return media
 "##;
@@ -396,24 +407,11 @@ fn upsert(command: HostCommand) -> ActivitySnapshot {
 }
 
 fn compact(s: &ActivitySnapshot, expanded: Option<&Layout>) -> Layout {
-    layout::compact(
-        &s.views,
-        1280.,
-        CompactKind::Single,
-        expanded,
-        false,
-        &Monospace,
-    )
+    layout::compact(&s.views, 1280., CompactKind::Single, expanded, &Monospace)
 }
 
 fn expanded(s: &ActivitySnapshot) -> Layout {
-    layout::expanded(
-        &s.views,
-        s.views.expanded.size.into(),
-        1280.,
-        false,
-        &Monospace,
-    )
+    layout::expanded(&s.views, s.views.expanded.size.into(), 1280., &Monospace)
 }
 
 fn primitive<'a>(layout: &'a Layout, key: &str) -> &'a Primitive {
@@ -465,7 +463,7 @@ fn assert_folded(snapshot: &ActivitySnapshot, can_expand_details: bool) -> Layou
     assert_eq!(layout.size, Size::new(380., 144.));
     assert_eq!(progress(&layout), None);
     assert!(compact(snapshot, Some(&layout)).primitives.is_empty());
-    let toggle = NodeId::Stable(Identity::Key("toggle_details".into()));
+    let toggle = NodeId::Stable(Identity::Key("expand".into()));
     assert_eq!(
         layout.primitives.iter().any(|p| p.id == toggle),
         can_expand_details
@@ -494,10 +492,10 @@ fn decoded_and_fallback_covers_keep_their_size_and_migrate_with_the_title_and_sp
         assert_eq!(minimal.size, Size::new(26., 26.));
         assert_timeline(&large, 64, 125);
         assert!(has_text(&large, artist));
-        for (layout, image_side, radius, glyph_side) in [
+        for (layout, image_side, radius, icon_side) in [
             (&single, 20., 6., 16.),
             (&minimal, 22., 11., 16.),
-            (&large, 56., 16., 24.),
+            (&large, 56., 16., 56.),
         ] {
             if scenario == "png" {
                 let cover = primitive(layout, "cover");
@@ -517,11 +515,10 @@ fn decoded_and_fallback_covers_keep_their_size_and_migrate_with_the_title_and_sp
                         .any(|p| matches!(p.paint, Paint::Image(_)))
                 );
                 let icon = primitive(layout, "cover_icon");
-                assert!(matches!(&icon.paint, Paint::Symbol(s) if &*s.name == "Music"));
-                assert_eq!(
-                    (icon.rect.width, icon.rect.height),
-                    (glyph_side, glyph_side)
+                assert!(
+                    matches!(&icon.paint, Paint::Symbol(s) if Some(s.id) == SymbolId::parse("Music"))
                 );
+                assert_eq!((icon.rect.width, icon.rect.height), (icon_side, icon_side));
             }
         }
         for layout in [&single, &large] {
@@ -604,19 +601,6 @@ fn spectrum_is_repeatable_per_track_and_flat_while_paused() {
     assert_eq!(playing(&compact(&p.snapshot(), None)), first);
 }
 
-fn keyed_view<'a>(view: &'a View, key: &str) -> Option<&'a View> {
-    if view.common.key.as_ref().is_some_and(|k| &*k.0 == key) {
-        return Some(view);
-    }
-    match &view.kind {
-        ViewKind::HStack(s) | ViewKind::VStack(s) | ViewKind::ZStack(s) => {
-            s.children.iter().find_map(|v| keyed_view(v, key))
-        }
-        ViewKind::Button { child, .. } => keyed_view(child, key),
-        _ => None,
-    }
-}
-
 #[test]
 fn transport_controls_route_to_media_and_disabled_columns_keep_their_geometry() {
     let p = Playback::start();
@@ -624,7 +608,8 @@ fn transport_controls_route_to_media_and_disabled_columns_keep_their_geometry() 
     p.present(Some(Presentation::Expanded));
     let enabled = expanded(&p.snapshot());
     let column = (340. - 2. * 10.) / 3.;
-    for (i, key) in ["prev", "play", "next"].into_iter().enumerate() {
+    let keys = ["1:prev", "1:pause", "1:next"];
+    for (i, key) in keys.into_iter().enumerate() {
         let button = primitive(&enabled, key);
         assert_eq!(button.path.slot, Slot::Bottom);
         near(button.rect.width, column);
@@ -638,11 +623,11 @@ fn transport_controls_route_to_media_and_disabled_columns_keep_their_geometry() 
             .filter_map(|s| s.strip_prefix("control ").map(str::to_owned))
             .collect::<Vec<_>>()
     };
-    assert_eq!(commands(), ["previous", "toggle", "next"]);
+    assert_eq!(commands(), ["previous", "pause", "next"]);
     for (scenario, key, glyph) in [
-        ("no_previous", "prev", "Previous"),
-        ("no_toggle", "play", "Pause"),
-        ("no_next", "next", "Next"),
+        ("no_previous", "1:prev", "Previous"),
+        ("no_toggle", "1:pause", "Pause"),
+        ("no_next", "1:next", "Next"),
     ] {
         p.session(scenario);
         let snapshot = p.snapshot();
@@ -659,36 +644,71 @@ fn transport_controls_route_to_media_and_disabled_columns_keep_their_geometry() 
             .iter()
             .find(|p| {
                 matches!(&p.paint, Paint::Symbol(s)
-            if &*s.name == glyph && s.color == Some(Color::ICON_DISABLED))
+            if Some(s.id) == SymbolId::parse(glyph) && s.color == Some(Color::ICON_DISABLED))
             })
             .expect("disabled glyph");
         assert!(symbol.parent_button.is_none());
         near(symbol.rect.center().0, center.0);
         near(symbol.rect.center().1, center.1);
-        for other in ["prev", "play", "next"].into_iter().filter(|k| *k != key) {
+        for other in keys.into_iter().filter(|k| *k != key) {
             assert!(matches!(primitive(&layout, other).paint, Paint::Button(_)));
             assert_eq!(
                 primitive(&layout, other).rect,
                 primitive(&enabled, other).rect
             );
         }
-        if key == "prev" {
-            // A container does not necessarily emit its own Primitive.
-            let off =
-                keyed_view(snapshot.views.expanded.bottom.as_ref().unwrap(), "prev_off").unwrap();
-            assert!(!matches!(off.kind, ViewKind::Button { .. }));
-            near(off.common.frame.width.unwrap(), column);
-            assert_eq!(off.common.frame.height, Some(38.));
-            assert!(
-                !layout
-                    .buttons()
-                    .any(|p| p.id == NodeId::Stable(Identity::Key("prev_off".into())))
-            );
-        }
         // A click already in flight from the previous layout must not run its old callback.
         p.click(&enabled, key);
-        assert_eq!(commands(), ["previous", "toggle", "next"]);
+        assert_eq!(commands(), ["previous", "pause", "next"]);
     }
+    p.session("track:another");
+    p.click(&enabled, "1:pause");
+    p.session("plain");
+    let current = expanded(&p.snapshot());
+    // 同曲换播放器：覆盖来源已切换、插件尚未收到事件，以及新快照已发布两个时点。
+    p.session("before-event");
+    p.click(&current, "3:pause");
+    assert!(p.trace().contains("warn media target changed"));
+    p.session("other-player");
+    p.click(&current, "3:pause");
+    assert_eq!(commands(), ["previous", "pause", "next"]);
+    for (scenario, key) in [
+        ("paused", "5:play"),
+        ("toggle-only", "5:pause"),
+        ("toggle-paused", "5:play"),
+    ] {
+        p.session(scenario);
+        p.click(&expanded(&p.snapshot()), key);
+    }
+    assert_eq!(
+        commands(),
+        ["previous", "pause", "next", "play", "toggle", "toggle"]
+    );
+    // 同应用、同曲目、同状态，分别在会话切换事件送达前后重放旧点击。
+    p.session("plain");
+    let current = expanded(&p.snapshot());
+    p.session("session-before-event");
+    p.click(&current, "5:pause");
+    assert!(has_text(
+        &expanded(&p.snapshot()),
+        "播控失败，请在播放器中重试"
+    ));
+    p.session("other-session");
+    p.click(&current, "5:pause");
+    p.click(&expanded(&p.snapshot()), "6:pause");
+    assert_eq!(commands()[6..], ["pause"]);
+}
+
+#[test]
+fn declined_control_reports_failure_until_the_next_player_update() {
+    let p = Playback::start();
+    p.session("declined");
+    p.click(&expanded(&p.snapshot()), "1:pause");
+    let failed = expanded(&p.snapshot());
+    assert!(has_text(&failed, "播控失败，请在播放器中重试"));
+    assert!(p.trace().contains("warn command declined"));
+    p.session("plain");
+    assert!(has_text(&expanded(&p.snapshot()), "林声"));
 }
 
 #[test]
@@ -802,6 +822,77 @@ fn wait_for_host_tick(host: &PluginHost, initial: u32, started: Instant) {
 }
 
 #[test]
+fn reload_does_not_transfer_a_press_or_queued_click_to_another_player() {
+    use island_core::{
+        Stage,
+        geometry::Viewport,
+        stage::{Gesture, Input},
+        view::Rect,
+    };
+
+    let mut p = Playback::start();
+    let spec = p.host.plugins()[0].clone();
+    let screen = Rect::new(0., 0., 1920., 1080.);
+    let mut stage = Stage::new(
+        Viewport {
+            monitor: screen,
+            work: screen,
+        },
+        true,
+        Monospace,
+    );
+    let mut now = Duration::ZERO;
+    let settle = |stage: &mut Stage<Monospace>, now: &mut Duration| {
+        for _ in 0..20 {
+            *now += Duration::from_millis(50);
+            stage.advance(0.05, *now);
+        }
+    };
+    p.session("plain");
+    let old = p.snapshot();
+    let old_layout = expanded(&old);
+    stage.handle(Input::Configure("media".into(), spec.policy.clone()), now);
+    stage.handle(Input::Command(HostCommand::Upsert(Box::new(old))), now);
+    settle(&mut stage, &mut now);
+    let dock = stage.frame().blobs[0].contour.center;
+    stage.handle(Input::Down(dock, Gesture::Left), now);
+    stage.handle(Input::Up(dock), now);
+    settle(&mut stage, &mut now);
+    let pause = primitive(&old_layout, "1:pause");
+    let mut point = None;
+    stage.draw_commands(|cmd| {
+        if cmd.node == &pause.id {
+            point = Some(cmd.rect.midpoint());
+        }
+    });
+    let point = point.unwrap();
+    stage.handle(Input::Down(point, Gesture::Left), now);
+
+    // 两代都从 1 开始编号，播放器换了，曲目、暂停键和屏幕位置都没变。
+    stage.handle(Input::Reload("media".into()), now);
+    // SAFETY: 新旧代只加载同一份受信任的插件与测试模块。
+    assert_eq!(
+        unsafe { p.host.reload(spec, None) }.unwrap(),
+        UnloadResult::Exited
+    );
+    p.session("other-player");
+    stage.handle(
+        Input::Command(HostCommand::Upsert(Box::new(p.snapshot()))),
+        now,
+    );
+    stage.handle(Input::Up(point), now);
+    assert!(stage.drain_events().next().is_none());
+    p.click(&old_layout, "1:pause");
+    assert!(!p.trace().contains("control "));
+
+    stage.handle(Input::Down(point, Gesture::Left), now);
+    stage.handle(Input::Up(point), now);
+    assert!(p.host.route(stage.drain_events().next().unwrap()));
+    p.sync();
+    assert!(p.trace().contains("control pause"));
+}
+
+#[test]
 fn expanded_host_timer_resumes_across_reload_and_goes_quiet_in_compact() {
     let mut p = Playback::with_session("plain", Clock::Host, "");
     assert_timeline(&expanded(&p.snapshot()), 64, 125);
@@ -833,36 +924,27 @@ fn details_button_and_live_settings_control_the_timeline_and_accent() {
     p.session("plain");
     p.present(Some(Presentation::Expanded));
     let large = expanded(&p.snapshot());
-    let toggle = primitive(&large, "toggle_details");
+    let toggle = primitive(&large, "fold");
     assert_eq!(toggle.path.slot, Slot::Trailing);
     assert_eq!((toggle.rect.width, toggle.rect.height), (36., 36.));
     p.assert_timers(1);
-    p.click(&large, "toggle_details");
+    p.click(&large, "fold");
     let folded = assert_folded(&p.snapshot(), true);
     p.assert_quiet();
     p.send("fixture.position", Some("71"));
-    p.click(&folded, "toggle_details");
+    p.click(&folded, "expand");
     assert_timeline(&expanded(&p.snapshot()), 71, 125);
     p.assert_timers(1);
 
-    p.settings("#FF9F0A80", false);
+    p.settings("#FF9F0A", false);
     let changed = p.snapshot();
     let folded = assert_folded(&changed, false);
     let amber = Color::SEMANTIC_WARNING;
     assert_eq!(changed.accent, Some(amber));
     bars(&compact(&changed, None), amber);
-    let badge = CanvasOp::Rect {
-        rect: Rect::new(0., 0., 56., 56.),
-        corner: 16.,
-        color: amber.with_alpha(0.2),
-    };
-    assert!(
-        folded
-            .primitives
-            .iter()
-            .any(|p| p.path.slot == Slot::Leading
-                && matches!(&p.paint, Paint::Canvas(c) if c.ops.contains(&badge)))
-    );
+    let badge = primitive(&folded, "cover_icon");
+    assert_eq!((badge.rect.width, badge.radius), (56., 16.));
+    assert!(matches!(&badge.paint, Paint::Symbol(s) if s.badge == Some(amber.with_alpha(0.2))));
     p.assert_quiet();
     p.send("fixture.position", Some("88"));
     p.settings("#30D158", true);
@@ -873,70 +955,50 @@ fn details_button_and_live_settings_control_the_timeline_and_accent() {
 }
 
 #[test]
-fn invalid_settings_warn_and_keep_the_expanded_timeline_running() {
+fn invalid_config_uses_header_defaults_and_keeps_the_expanded_timeline_running() {
     let mut p = Playback::with_session(
         "plain",
         Clock::Virtual,
         "[plugins.media.settings]\naccent = 42\nshow_progress = 'false'\n",
     );
-    let assert_defaults = |p: &Playback, elapsed, warnings| {
-        // snapshot() requires a single playback Upsert, so a host error banner also fails the test.
+    let assert_defaults = |p: &Playback, elapsed| {
         let snapshot = p.snapshot();
         assert_eq!(snapshot.accent, Some(Color::SEMANTIC_POSITIVE));
         assert_timeline(&expanded(&snapshot), elapsed, 125);
-        let trace = p.trace();
-        for field in ["accent", "show_progress"] {
-            assert_eq!(
-                trace
-                    .lines()
-                    .filter(|s| s.starts_with("warn ") && s.contains(field))
-                    .count(),
-                warnings,
-                "{trace}"
-            );
-        }
     };
     let diagnostics = &p.host.plugins()[0].settings_diagnostics;
     assert!(diagnostics.iter().any(|d| d.key == "accent"));
     assert!(diagnostics.iter().any(|d| d.key == "show_progress"));
-    assert_defaults(&p, 64, 0);
+    assert_defaults(&p, 64);
     p.assert_timers(0);
     p.present(Some(Presentation::Expanded));
     p.second();
-    assert_defaults(&p, 65, 0);
+    assert_defaults(&p, 65);
 
     p.settings("#FF9F0A", true);
     assert_eq!(p.snapshot().accent, Some(Color::SEMANTIC_WARNING));
-    for (i, invalid) in ["#FF9F0Axx", "#FF9F0A8"].into_iter().enumerate() {
-        let elapsed = 65 + i as u32;
-        p.advance(920);
-        assert_eq!(p.host.try_recv(), None);
-        p.settings(invalid, 0);
-        assert_defaults(&p, elapsed, 1 + i);
-        p.advance(80);
-        assert_defaults(&p, elapsed + 1, 1 + i);
-    }
     p.assert_timers(1);
 }
 
 #[test]
-fn accents_match_the_host_guardrail_in_the_published_views() {
+fn published_views_keep_the_selected_accent() {
     let mut p = Playback::start();
     p.session("plain");
-    // Include byte rounding at 58% lightness and a color at the f32 contrast threshold.
-    for rgb in [0x102870, 0x0000ff, 0x000000, 0x007e1f, 0x458301] {
+    for rgb in [0x102870, 0x000000] {
         p.settings(format!("#{rgb:06x}"), true);
         let snapshot = p.snapshot();
         let accent = snapshot.accent.unwrap();
-        assert_eq!(accent, Color::rgb(rgb).guarded_accent(), "#{rgb:06x}");
-        assert!(accent.contrast_on_black() >= 4.5);
+        assert_eq!(accent, Color::rgb(rgb));
         let large = expanded(&snapshot);
         bars(&compact(&snapshot, None), accent);
         assert!(matches!(&primitive(&large, "cover_icon").paint,
             Paint::Symbol(s) if s.color == Some(accent)));
         assert!(matches!(primitive(&large, "bar").paint,
             Paint::Progress(p) if p.color == Some(accent)));
-        assert_eq!(primitive(&large, "play").paint, Paint::Button(Some(accent)));
+        assert_eq!(
+            primitive(&large, "1:pause").paint,
+            Paint::Button(Some(accent))
+        );
     }
 }
 

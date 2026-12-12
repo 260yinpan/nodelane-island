@@ -2,7 +2,7 @@
 use super::*;
 use crate::{TOP_MARGIN, prefs::PreviewResponse};
 
-/// Alert 由打扰等级决定呈现和 Slot 回退；只有 Activity 使用指定的 Presentation。
+/// Alert 由打扰等级决定呈现；只有 Activity 使用指定的 Presentation。
 pub fn settled<M: TextMeasurer>(
     response: &PreviewResponse,
     presentation: Presentation,

@@ -370,7 +370,8 @@ impl Body {
         }
         let hover = self.outline.value.clamp(0., 1.);
         let (stroke, stroke_alpha) = if let Some(accent) = self.stroke {
-            (accent, (0.60, 0.30))
+            let alpha = f32::from(accent.a) / 255.;
+            (accent, (0.60 * alpha, 0.30 * alpha))
         } else {
             (
                 Color::TEXT_PRIMARY,

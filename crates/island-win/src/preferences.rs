@@ -34,6 +34,13 @@ use windows::{
     core::{Owned, PWSTR},
 };
 
+// 预览和插件图标都是预乘 BGRA。GPUI 自行预乘，虽借用 RgbaImage 存储，仍按 BGRA 读取。
+fn render_image(width: u32, height: u32, mut bgra: Vec<u8>) -> Option<Arc<RenderImage>> {
+    crate::render::unpremultiply(&mut bgra);
+    let buffer = image::RgbaImage::from_raw(width, height, bgra)?;
+    Some(Arc::new(RenderImage::new([image::Frame::new(buffer)])))
+}
+
 /// 每次开窗在后台线程新建一个连接。snapshot 排空已就绪的通知并交出最新值。
 pub trait Backend: Send {
     fn snapshot(&mut self) -> Snapshot;

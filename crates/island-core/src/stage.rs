@@ -141,18 +141,12 @@ enum Form {
     Selector,
     Expanded(ExpandedTier),
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum LayoutPeer {
-    None,
-    Match(Form),
-    Omit(ExpandedTier),
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct LayoutKey {
     owner: Owner,
     form: Form,
-    peer: LayoutPeer,
+    omit: Option<ExpandedTier>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -184,7 +178,11 @@ impl PartialEq for Hit {
     fn eq(&self, other: &Self) -> bool {
         self.blob == other.blob
             && self.owner == other.owner
-            && self.button.as_ref().map(|b| &b.0) == other.button.as_ref().map(|b| &b.0)
+            && match (&self.button, &other.button) {
+                (Some((a, pa)), Some((b, pb))) => a == b && pa.same_scope(pb),
+                (None, None) => true,
+                _ => false,
+            }
     }
 }
 #[derive(Clone, Copy)]

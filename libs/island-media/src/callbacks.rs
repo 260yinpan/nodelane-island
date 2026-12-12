@@ -215,13 +215,13 @@ mod tests {
             Win32::System::Com::COINIT_MULTITHREADED,
         };
         let _apartment = Apartment::init(COINIT_MULTITHREADED)?;
-        let mut module = crate::Module::new(None);
+        let mut module = crate::Module::new(None)?;
         assert!(module.callbacks.is_none());
-        module.query(|_| Ok(()))?;
+        module.query(|_, _| Ok(()))?;
         let callbacks = module.callbacks.as_ref().unwrap();
         let signal = Event::new(true)?;
         let proxy = callbacks.changed::<Manager, CurrentSessionChangedEventArgs>(signal.clone())?;
-        module.query(|_| Ok(()))?;
+        module.query(|_, _| Ok(()))?;
         proxy.Invoke(None, None)?;
         assert!(signal.signaled());
         drop(module);

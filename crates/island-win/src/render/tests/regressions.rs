@@ -3,7 +3,7 @@ use island_core::{
     activity::ExpandedViews,
     geometry::{Contour, smooth_min},
     scene::Frame,
-    view::{DecodedImage, symbol_glyph},
+    view::{DecodedImage, SymbolId},
 };
 use std::sync::Arc;
 
@@ -1118,13 +1118,9 @@ fn shaped_numeric_width_tolerates_padding_round_trip_and_icons_use_their_glyph_b
     let mut lines = [DWRITE_LINE_METRICS::default(); 3];
     let mut count = 0;
     let (zh, size) = layouts.layout("字形换行测试", text::Face::text(TextStyle::Label), 29., 3)?;
-    let glyph = symbol_glyph("Timer").encode_utf16(&mut [0; 2]).to_vec();
-    let (icon, _) = layouts.layout(
-        &symbol_glyph("Timer").to_string(),
-        text::Face::Icon(18.),
-        f32::MAX,
-        1,
-    )?;
+    let timer = SymbolId::parse("Timer").unwrap().glyph();
+    let glyph = timer.encode_utf16(&mut [0; 2]).to_vec();
+    let (icon, _) = layouts.layout(&timer.to_string(), text::Face::Icon(18.), f32::MAX, 1)?;
     // SAFETY: Reference the same Fluent face and actual PUA character using an
     // unmodified DirectWrite line, then center its natural baseline in 18 DIP.
     unsafe {

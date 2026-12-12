@@ -233,7 +233,7 @@ pub struct ActivitySnapshot {
     pub channel: Arc<str>,
     /// From 0 to 100. Higher values retain the full Compact presentation first.
     pub priority: u8,
-    /// Optional plugin accent color (`#RRGGBB`), guarded against black by the host.
+    /// 插件指定的强调色，缺省时使用 `Color::ACCENT_DEFAULT`。
     pub accent: Option<Color>,
     pub views: ActivityViews,
 }
@@ -249,9 +249,9 @@ pub struct AlertSnapshot {
     pub duration: Option<Duration>,
     /// Longest queueing time behind a user expansion or earlier `banner`.
     pub ttl: Duration,
-    /// Optional plugin accent color (`#RRGGBB`), used for `prominent` stroke and guarded against black.
+    /// 插件指定的强调色，也用于 `prominent` 展开体的描边。
     pub accent: Option<Color>,
-    /// `peek` uses the Compact Slots, `banner` and `prominent` the Expanded Slots (with §2.8 fallbacks).
+    /// `peek` 使用 Compact，`banner` 和 `prominent` 使用 Expanded；缺失的 Slot 留空。
     pub views: ActivityViews,
 }
 

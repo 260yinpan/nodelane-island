@@ -35,6 +35,13 @@ use windows::{
 
 pub(super) type Observer = Box<dyn FnOnce(&mut Panel, &mut Window, &mut Context<Panel>) + Send>;
 
+#[test]
+fn render_image_converts_premultiplied_bgra_to_straight_bgra() {
+    let edge = super::render_image(1, 1, vec![0, 32, 64, 128]).unwrap();
+    assert_eq!(edge.as_bytes(0).unwrap(), [0, 64, 128, 128]);
+    assert!(super::render_image(1, 1, vec![0; 3]).is_none());
+}
+
 pub(super) struct Desktop {
     original: HDESK,
     _owned: Owned<HDESK>,

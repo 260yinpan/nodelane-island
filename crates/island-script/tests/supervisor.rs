@@ -81,9 +81,13 @@ fn entry_with_header(id: &str, sections: &str, body: &str) -> String {
 }
 
 fn write_entry(dir: &Path, filename: &str, id: &str, body: &str) {
+    write_entry_with_header(dir, filename, id, "", body);
+}
+
+fn write_entry_with_header(dir: &Path, filename: &str, id: &str, sections: &str, body: &str) {
     let path = dir.join(filename);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, entry(id, body)).unwrap();
+    fs::write(path, entry_with_header(id, sections, body)).unwrap();
 }
 
 struct Runtime {
@@ -671,11 +675,12 @@ fn settings_edits_leave_a_fatal_generation_offline_until_explicit_reload() {
     let root = Temp::new();
     let config = root.0.join("config");
     let dir = config.join("plugins");
-    write_entry(
+    write_entry_with_header(
         &dir,
         "p.lua",
         "p",
-        "island.on('fail', function() error('C++ exception') end); island.activity { priority=island.settings.n or 8 }",
+        "==Settings==\nn = { type='number', label='Priority', default=8 }\n==/Settings==\n",
+        "island.on('fail', function() error('C++ exception') end); island.activity { priority=island.settings.n }",
     );
     write_entry(&dir, "witness.lua", "witness", "");
     let rt = Runtime::open(&root.0);
@@ -707,7 +712,13 @@ fn unrelated_preferences_do_not_restart_plugins_with_nested_nan_settings() {
     let root = Temp::new();
     let config = root.0.join("config");
     let dir = config.join("plugins");
-    write_entry(&dir, "p.lua", "p", "island.activity {priority=8}");
+    write_entry_with_header(
+        &dir,
+        "p.lua",
+        "p",
+        "==Settings==\ncustom = { type='custom', label='Data', default=[] }\n==/Settings==\n",
+        "island.activity {priority=8}",
+    );
     write_entry(&dir, "witness.lua", "witness", "");
     let file = config.join("config.toml");
     let settings = "[plugins.p.settings]\ncustom=[{ value=nan }]";
@@ -715,7 +726,11 @@ fn unrelated_preferences_do_not_restart_plugins_with_nested_nan_settings() {
     let rt = Runtime::open(&root.0);
     rt.until(|i| upsert(i, "p", 8));
     let first = rt.routes.generation("p").unwrap().handle;
-    fs::write(&file, format!("[plugins.witness]\npriority=11\n{settings}")).unwrap();
+    fs::write(
+        &file,
+        format!("[plugins.witness]\npriority=11\n{settings}\nunknown=true"),
+    )
+    .unwrap();
     rt.until(
         |i| matches!(i, Input::Configure(id, p) if &**id == "witness" && p.priority == Some(11)),
     );

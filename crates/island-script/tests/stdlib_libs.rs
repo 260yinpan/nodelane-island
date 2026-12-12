@@ -642,13 +642,11 @@ fn sdk_examples_run_and_join_the_native_worker_on_unload() -> Result {
     )?;
     f.lua.load(r#"
         callbacks = {}
-        island.settings = {minutes=1, accent='#FF9F0A'}
         island.log = {warn=function(...) error(...) end}
         island.ui = setmetatable({
             button=function(_, click) return {click=click} end,
             hstack=function(t) return t end,
         }, {__index=function(_, kind) return function(...) return {kind=kind, ...} end end})
-        function island.preferences(spec) preferences = spec end
         function island.on(event, fn) callbacks[event] = fn; return {cancel=function() callbacks[event]=nil end} end
         function island.activity(spec)
             current = {state=spec.state}
@@ -660,30 +658,8 @@ fn sdk_examples_run_and_join_the_native_worker_on_unload() -> Result {
             current:set {}
             return current
         end
-        function island.every(_, fn) tick = fn; return {cancel=function() tick=nil end} end
-        function island.alert(spec) alert = spec end
     "#).exec()?;
     let examples = root().join("sdk/examples");
-    let pomodoro = fs::read_to_string(examples.join("pomodoro.lua"))?.replace("\r\n", "\n");
-    let doc = fs::read_to_string(root().join("docs/PLUGIN_API.md"))?.replace("\r\n", "\n");
-    assert!(doc.contains(&pomodoro));
-    f.lua.load(&pomodoro).exec()?;
-    f.lua
-        .load(
-            r#"
-        assert(type(preferences.mount) == "function")
-        local sample = preferences.preview {kind="activity",channel="timer"}
-        assert(sample.accent == island.settings.accent and sample.view.expanded.center[1] == "00:30")
-        assert(preferences.preview {kind="alert",channel="done",level="peek"}.view.compact.trailing[1] == "专注完成")
-        views.expanded.bottom[2].click()
-        tick()
-        assert(current.state.paused and current.state.left == 60)
-        views.expanded.bottom[2].click()
-        for i=1,60 do tick() end
-        assert(current.finished and tick == nil and alert.channel == "done")
-    "#,
-        )
-        .exec()?;
     f.lua
         .load(fs::read(examples.join("power_ffi.lua"))?)
         .exec()?;

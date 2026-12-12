@@ -284,7 +284,7 @@ impl<'a> Services<'a> {
             }
             Ok(())
         });
-        // 窗口线程必须先撤销会话、释放运行时，再让插件执行 on_unload 并清空写队列。
+        // 窗口线程先撤销会话并释放运行时引用，再执行插件的 unload 回调、清空写队列。
         let window = self.window.shutdown();
         let runtime = self.runtime.and_then(|runtime| {
             let runtime =

@@ -37,7 +37,7 @@ _Avoid_: 浮窗、悬浮球、小部件、子岛
 _Avoid_: 坐标、布局、窗口位置
 
 **Presentation（呈现）**:
-一个**Activity**在 **Island** 上的显示形态，取值为 compact、minimal、expanded 之一。
+**Activity** 在 **Island** 上的显示形态：Compact、Minimal 或 Expanded。**Alert** 按打扰等级使用 Compact 或 Expanded。
 _Avoid_: 模式、布局、尺寸
 
 **Compact**:
@@ -68,7 +68,7 @@ _Avoid_: 复制、飞入、Hero
 全屏应用或用户手动隐藏时 **Island** 完全不可见且不可交互的状态，与无 **Activity** 的 **Idle** 不同（唯一例外：用户开启 `break_fullscreen` 的 prominent **Alert** 及其 Dock **锚点**）。
 
 **Slot**:
-一种 **Presentation** 中固定的内容区域，插件只能把 **View** 放进 Slot，不能决定 Slot 的位置与尺寸。
+一种 **Presentation** 中由宿主划定的内容区域，插件可在其中自由编排 **View**。
 _Avoid_: 区域、槽位、面板
 
 ## 活动
@@ -103,7 +103,7 @@ _Avoid_: 调度器、管理器
 _Avoid_: 组件、控件、Widget、DOM
 
 **Key**:
-**View** 节点的稳定身份；前后两棵 View 中 Key 相同的节点被视为同一事物并做过渡动画。
+作者指定的 **View** 节点稳定身份，用于差分、跨 **Presentation** 迁移和动作路由。
 
 **Transition（过渡）**:
 宿主在两棵 **View** 之间、或两种 **Presentation** 之间自动执行的动画；内容过渡标准种类仅限 `numeric`（数字滚动）、`blur`（模糊替换）、`fade`（淡入缩放），插件只能选择种类，不能逐帧驱动。

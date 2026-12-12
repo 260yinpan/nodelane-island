@@ -14,7 +14,7 @@ use island_core::{
     },
     arbiter::{Arbiter, ChannelOverride, Owner},
     layout::{self, CompactKind, Layout, Monospace, Paint, Primitive, Slot},
-    view::{CanvasOp, Color, Rect, Size, TextStyle},
+    view::{Color, Rect, Size, SymbolId, TextStyle},
 };
 use island_script::{PluginEvent, PluginHost, SettingsUpdate, UnloadResult, discover};
 use std::{
@@ -349,7 +349,7 @@ fn check_text(layout: &Layout, slot: Slot, expected: &str, style: TextStyle, col
 fn symbol(layout: &Layout, slot: Slot, name: &str) -> Option<Color> {
     placed(layout, slot)
         .find_map(|p| match &p.paint {
-            Paint::Symbol(s) if s.name.as_ref() == name => Some(s.color),
+            Paint::Symbol(s) if Some(s.id) == SymbolId::parse(name) => Some(s.color),
             _ => None,
         })
         .unwrap_or_else(|| panic!("missing symbol {name} in {slot:?}: {layout:?}"))
@@ -357,8 +357,8 @@ fn symbol(layout: &Layout, slot: Slot, name: &str) -> Option<Color> {
 
 fn layouts(a: &AlertSnapshot) -> (Layout, Layout) {
     let v = &a.views;
-    let compact = layout::compact(v, 320., CompactKind::Single, None, true, &Monospace);
-    let expanded = layout::expanded(v, v.expanded.size.into(), 1920., true, &Monospace);
+    let compact = layout::compact(v, 320., CompactKind::Single, None, &Monospace);
+    let expanded = layout::expanded(v, v.expanded.size.into(), 1920., &Monospace);
     assert_eq!(expanded.size, Size::new(380., 84.));
     for l in [&compact, &expanded] {
         for p in &l.primitives {
@@ -420,16 +420,11 @@ fn check_battery(compact: &Layout, expanded: &Layout, percent: u8, color: Color)
 fn check_icon(compact: &Layout, expanded: &Layout, name: &str, color: Color, background: Color) {
     assert_eq!(symbol(compact, Slot::CompactLeading, name), Some(color));
     assert_eq!(symbol(expanded, Slot::Leading, name), Some(color));
-    let fill = CanvasOp::Rect {
-        rect: Rect::new(0., 0., 52., 52.),
-        corner: 14.,
-        color: background,
-    };
-    assert!(
-        placed(expanded, Slot::Leading)
-            .any(|p| matches!(&p.paint, Paint::Canvas(c) if c.ops.contains(&fill))),
-        "missing badge fill {background:?}"
-    );
+    let badge = placed(expanded, Slot::Leading).next().unwrap();
+    assert_eq!(badge.rect, Rect::new(18., 16., 52., 52.));
+    assert_eq!(badge.radius, 14.);
+    assert!(matches!(&badge.paint, Paint::Symbol(s) if s.badge == Some(background)));
+    assert_eq!(expanded.buttons().count(), 0);
 }
 
 #[test]
@@ -664,7 +659,7 @@ fn settings_suppress_disconnect_dismiss_the_old_alert_and_recolor_the_next_conne
 }
 
 #[test]
-fn invalid_accents_warn_once_per_setting_and_dark_accents_color_both_presentations() {
+fn invalid_config_is_diagnosed_and_dark_accents_reach_both_presentations_unchanged() {
     let files = installation();
     fs::write(
         files.dir.join("config.toml"),
@@ -678,13 +673,10 @@ fn invalid_accents_warn_once_per_setting_and_dark_accents_color_both_presentatio
         "accent"
     );
     assert_eq!(devices.trace().matches("accent").count(), 0);
-    for (index, (setting, rgb, warnings)) in [
-        (None, Color::ACCENT_DEFAULT, 0),
-        (Some("#12345"), Color::ACCENT_DEFAULT, 1),
-        (Some("#123456zz"), Color::ACCENT_DEFAULT, 2),
-        (Some("#102870"), Color::rgb(0x102870), 2),
-        (Some("#0000ff40"), Color::rgb(0x0000FF), 2),
-        (Some("#000000"), Color::rgb(0x000000), 2),
+    for (index, (setting, rgb)) in [
+        (None, Color::ACCENT_DEFAULT),
+        (Some("#102870"), Color::rgb(0x102870)),
+        (Some("#000000"), Color::rgb(0x000000)),
     ]
     .into_iter()
     .enumerate()
@@ -700,12 +692,7 @@ fn invalid_accents_warn_once_per_setting_and_dark_accents_color_both_presentatio
         assert_eq!(commands.len(), 1, "{commands:?}");
         let a = alert(&commands, &id, Connected);
         let accent = a.accent.expect("connected Alert accent");
-        assert_eq!(accent, rgb.guarded_accent());
-        assert!(accent.contrast_on_black() >= 4.5);
-        if rgb.contrast_on_black() < 4.5 {
-            let [r, g, b] = [accent.r, accent.g, accent.b].map(f32::from);
-            assert!((r.min(g).min(b) + r.max(g).max(b)) / 510. >= 0.58);
-        }
+        assert_eq!(accent, rgb);
         let (compact, expanded) = layouts(a);
         check_icon(
             &compact,
@@ -714,7 +701,6 @@ fn invalid_accents_warn_once_per_setting_and_dark_accents_color_both_presentatio
             accent,
             accent.with_alpha(0.20),
         );
-        assert_eq!(devices.trace().matches("accent").count(), warnings);
     }
 }
 

@@ -5,7 +5,7 @@ island.preferences {
     assert(rawequal(ctx.secrets, island.secrets))
     session:set { label = "草稿" }
     local function action(label)
-      return p.action { label = label, on_click = "record", icon = "Save", style = "primary" }
+      return p.action { label = label, on_click = "record", icon = "Refresh", style = "primary" }
     end
     return {
       state = { label = "未打开", result = "" },
@@ -18,13 +18,13 @@ island.preferences {
       view = function(s, current)
         assert(rawequal(current, session) and rawequal(s, session.state))
         local empty = p.empty {
-          title = "尚无账号", description = "添加账号", icon = "Add",
+          title = "尚无账号", description = "添加账号", icon = "Info",
           primary_action = action("新建"), quick_picks = { action("导入") },
         }
         local badge = p.badge { text = "在线", icon = "Check", tone = "positive" }
         local meter = p.meter { value = 70, max = 100, text = "70%", sub = "已用", tone = "warning", markers = { 75, 95 } }
         local entity = p.entity_item {
-          id = "local", title = "本机", subtitle = "CLI", icon = "Terminal", badges = { badge }, meter = meter,
+          id = "local", title = "本机", subtitle = "CLI", icon = "\u{E756}", badges = { badge }, meter = meter,
           status_tone = "accent", enabled = true, on_toggle = "record", on_edit = "record", on_delete = "record",
           quick_actions = { action("同步") },
         }
@@ -36,9 +36,9 @@ island.preferences {
                   modified = true, on_reset = "record", trailing = p.toggle { label = "同步", value = true, on_change = "record" } },
                 p.summary_strip { items = { { label = "已用", value = "70%", sub = "本月", tone = "accent", icon = "Clock" }, { label = "剩余", value = 30 } } },
                 p.collection { items = { entity }, empty = empty, reorderable = true, on_reorder = "record" },
-                p.template_picker { items = { { id = "cli", title = "本机", description = "CLI", icon = "Key" } }, on_select = "record" },
+                p.template_picker { items = { { id = "cli", title = "本机", description = "CLI", icon = "\u{E756}" } }, on_select = "record" },
                 p.island_preview { view = {
-                  compact = { leading = ui.symbol("Key"), trailing = ui.text("70%") },
+                  compact = { leading = ui.symbol("Clock"), trailing = ui.text("70%") },
                   minimal = ui.ring(0.7), expanded = { size = "l", center = ui.text("monthly"), bottom = ui.progress(0.7) },
                 }, accent = "#FF8800" },
               } },

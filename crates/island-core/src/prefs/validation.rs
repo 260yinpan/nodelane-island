@@ -124,8 +124,7 @@ impl SettingsSchema {
         Ok(schema)
     }
 
-    /// Validate the managed values in a complete snapshot. Additional hand-written
-    /// keys remain available to the plugin and have no declaration or managed control.
+    /// 校验完整生效快照中所有声明项及其关联约束。
     pub fn validate(&self, values: &SettingValues) -> Result<(), ValidationError> {
         for (key, spec) in self.iter() {
             let value = values

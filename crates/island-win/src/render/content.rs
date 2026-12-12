@@ -8,7 +8,7 @@ use island_core::{
     geometry::Point,
     layout::{Paint, Slot},
     scene::MenuSnapshot,
-    view::{CanvasOp, Color, DecodedImage, Rect, Size, TextStyle, symbol_glyph},
+    view::{CanvasOp, Color, DecodedImage, Rect, Size, TextStyle},
 };
 use std::{
     collections::HashMap,
@@ -434,14 +434,19 @@ impl Painter {
                 }
                 Paint::Symbol(s) => {
                     let mut utf8 = [0; 4];
-                    let nominal = s.size.unwrap_or(16.);
+                    // 同一字形共用固定字号的排版；只缩放绘制，避免逐帧排版或除以极小目标字号。
+                    const EM: f32 = 16.;
                     let (layout, size) = self.layouts.layout(
-                        symbol_glyph(&s.name).encode_utf8(&mut utf8),
-                        Face::Icon(nominal),
+                        s.id.glyph().encode_utf8(&mut utf8),
+                        Face::Icon(EM),
                         f32::MAX,
                         1,
                     )?;
-                    let scale = r.width.min(r.height) / nominal;
+                    if let Some(bg) = s.badge {
+                        dc.FillRoundedRectangle(&rounded(r, c.radius), self.ink(bg, c.opacity));
+                    }
+                    let glyph = c.font_size.expect("布局已确定字形尺寸") * c.scale;
+                    let scale = glyph.min(r.width).min(r.height) / EM;
                     dc.SetTransform(
                         &(Matrix3x2::scale(scale, scale)
                             * Matrix3x2::translation(

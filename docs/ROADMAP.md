@@ -9,7 +9,7 @@
 - Cargo workspace 与四个 crate 骨架；固定 `third_party/luajit` 子模块，配置 `.cargo/config.toml`（`LUA_INC`/`LUA_LIB`/`LUA_LIB_NAME=lua51`/`LUA_LINK=dylib`）与延迟加载/输出拷贝，使 `cargo test --workspace` 开箱通过（尚不接入插件运行时）。
 - 置顶、不激活、逐像素透明的 DirectComposition 窗口（仅支持 Win11 22000+），位于主显示器顶部居中。
 - D3D11 SDF 胶囊；点击后用弹簧在 compact ↔ expanded 两个尺寸间变形，可中途打断。
-- 命中测试 spike：实测对比 ARCHITECTURE「窗口与输入」中的双窗口分离方案与单窗口 `SetWindowRgn` 方案（检验 48 DIP 阴影出血区裁剪与 DWM 同步开销），选定后写 ADR-0006。
+- 命中测试 spike：对比双窗口分离与单窗口 `SetWindowRgn` 的阴影裁剪、点击穿透和 DWM 同步开销，见 [ADR-0006](adr/0006-split-render-and-input-windows.md)。
 - 帧统计覆盖层（帧时间、是否丢帧）。
 
 退出条件：
@@ -35,14 +35,14 @@
 - 内核 API：`island.activity`、`island.alert`（`on_end` 结局回传）、事件回传（最新 View 按钮回调、`presentation` 变化）、定时器、`island.wait`、日志。标准库 `island.http`、`island.process`、`island.utf8` 作为 workspace 内 `cdylib` 官方库交付（[ADR-0009](adr/0009-microkernel-host.md)）。
 - 无闪烁热重载（1 s Activity 宽限期）、Safe Mode、CPU 看门狗与卡死线程放弃策略、无分配模块地址崩溃归因。
 - 整目录 `*.dll` 影子拷贝（同时覆盖 `require` C 模块与 `island.native`）、`island.h`（ABI 2，含 `busy_begin/end`）、FFI 与 Lua C 模块（workspace 内 `cdylib` 测试夹具）各一个示例。
-- `sdk/lua/island.d.lua`、`sdk/lib/lua51.lib` 与自动释放 `plugins/.luarc.json` + `plugins/.island/island.d.lua`。
+- `sdk/lib/lua51.lib` 与自动同步的 [LuaLS 文件](PLUGIN_API.md#目录与发现)。
 
 退出条件：番茄钟示例原样可跑；故意写死循环 / 抛错 / 原生崩溃的三个夹具插件分别被看门狗、错误恢复、Safe Mode 正确处理（无头集成测试覆盖）；改动插件文件后 ≤ 300 ms 生效。
 
 ## Phase 3 — 官方库与官方插件
 
 - 官方原生库（Rust `cdylib` Lua C 模块，只用公开契约）：`island.media`、`island.power`、`island.devices`。
-- 官方插件：正在播放、充电/电量（含 peek / banner / prominent 三类 Channel）、计时器、设备连接 Alert、麦克风/摄像头占用（纯 FFI 实现，作为示范）。
+- 官方插件：正在播放、充电/电量、计时器、设备连接 Alert、麦克风/摄像头占用（纯 FFI 实现）。可选样式与示例见[插件呈现](design/plugin-presentation.md)。
 
 退出条件：每个官方库与官方插件只用公开契约实现（不得调用宿主内部接口）；内核 crate 的依赖树中不出现 `Windows.Media.*`、`Windows.Devices.*`、`Windows.System.Power`。
 
@@ -56,7 +56,7 @@
 
 ## Phase 5 — 分发
 
-- 分发与信任链：统一动态 UCRT（`/MD`）及 VC++ 运行库检查/随附；便携 zip（`island.exe` + `lua51.dll`）与可选安装器；**代码签名**（降低 `WH_MOUSE_LL` + 动态加载 DLL + 全局热键引发的 SmartScreen / 杀软误报）。
+- 分发与信任链：统一动态 UCRT（`/MD`）及 VC++ 运行库检查/随附；便携 zip 与可选安装器均包含 `island.exe`、`lua51.dll` 和 `lib/island/` 下的官方库；**代码签名**（降低 `WH_MOUSE_LL` + 动态加载 DLL + 全局热键引发的 SmartScreen / 杀软误报）。
 - 可选：基于已签名证书注册 sparse package 获取包身份，解锁 `island.notifications`。
 
 退出条件：便携 zip 与可选安装器在干净 Windows 11 环境中开箱运行、签名校验通过且无缺运行库报错（若启用 sparse package，包身份注册与 `island.notifications` 验证通过）。

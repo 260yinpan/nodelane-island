@@ -124,11 +124,18 @@ fn tone(t: &Table, key: &str) -> Result<PrefsTone> {
     })
 }
 
+fn icon(t: &Table) -> Result<Option<SymbolId>> {
+    t.raw_get::<Option<String>>("icon")?
+        .as_deref()
+        .map(crate::ui::symbol)
+        .transpose()
+}
+
 fn badge(t: Table) -> Result<Badge> {
     Ok(Badge {
         text: t.raw_get("text")?,
         tone: tone(&t, "tone")?,
-        icon: t.raw_get("icon")?,
+        icon: icon(&t)?,
     })
 }
 
@@ -260,7 +267,7 @@ impl Decoder {
         let loading = flag(&t, "loading")?.unwrap_or(false);
         Ok(Action {
             label: t.raw_get("label")?,
-            icon: t.raw_get("icon")?,
+            icon: icon(&t)?,
             style: match t.raw_get::<Option<String>>("style")?.as_deref() {
                 Some("primary") => ActionStyle::Primary,
                 None | Some("secondary") => ActionStyle::Secondary,
@@ -290,7 +297,7 @@ impl Decoder {
         Ok(Empty {
             title: t.raw_get("title")?,
             description: t.raw_get("description")?,
-            icon: t.raw_get("icon")?,
+            icon: crate::ui::symbol(&t.raw_get::<String>("icon")?)?,
             primary_action: self.optional_action(&t, "primary_action")?,
             quick_picks: self.actions(&t, "quick_picks")?,
         })
@@ -301,7 +308,7 @@ impl Decoder {
             id: id(&t, "id")?,
             title: t.raw_get("title")?,
             subtitle: t.raw_get("subtitle")?,
-            icon: t.raw_get("icon")?,
+            icon: icon(&t)?,
             badges: list(&t, "badges", |v| badge(options(v, "badge")?))?,
             meter: t
                 .raw_get::<Option<AnyUserData>>("meter")?
@@ -338,7 +345,7 @@ impl Decoder {
             "row" => PrefsNode::Row {
                 title: t.raw_get("title")?,
                 description: t.raw_get("description")?,
-                icon: t.raw_get("icon")?,
+                icon: icon(&t)?,
                 badge: t
                     .raw_get::<Option<AnyUserData>>("badge")?
                     .map(|v| badge(options(v, "badge")?))
@@ -358,7 +365,7 @@ impl Decoder {
                         value: item.raw_get("value")?,
                         sub: item.raw_get("sub")?,
                         tone: tone(&item, "tone")?,
-                        icon: item.raw_get("icon")?,
+                        icon: icon(&item)?,
                     })
                 })?;
                 if !(2..=4).contains(&items.len()) {
@@ -400,7 +407,7 @@ impl Decoder {
                         id: id(&item, "id")?,
                         title: item.raw_get("title")?,
                         description: item.raw_get("description")?,
-                        icon: item.raw_get("icon")?,
+                        icon: icon(&item)?,
                     })
                 })?;
                 distinct(items.iter().map(|i| i.id.as_str()))?;

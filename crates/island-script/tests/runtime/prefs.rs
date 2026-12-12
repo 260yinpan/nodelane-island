@@ -18,6 +18,11 @@ use windows::Win32::{
 };
 
 const PLUGIN: &str = "test";
+const THRESHOLDS: &str = r#"==Settings==
+low = { type="number", label="Low", default=0 }
+high = { type="number", label="High", default=10 }
+==/Settings==
+"#;
 const PRELUDE: &str = r#"
     local ffi = require "ffi"
     ffi.cdef [[
@@ -39,7 +44,11 @@ const PRELUDE: &str = r#"
 "#;
 
 fn plugin(f: &Fixture, body: &str) {
-    f.plugin(PLUGIN, &format!("{PRELUDE}\n{body}"));
+    plugin_with_header(f, "", body);
+}
+
+fn plugin_with_header(f: &Fixture, header: &str, body: &str) {
+    f.plugin_with_header(PLUGIN, header, &format!("{PRELUDE}\n{body}"));
 }
 
 fn wait(handle: BorrowedHandle<'_>) {
@@ -123,7 +132,7 @@ fn previews_woke_before_deadline(requests: &[&island_script::PendingPreview]) ->
 #[test]
 fn curated_page_preserves_all_controls_real_views_and_the_latest_actions() {
     let f = Fixture::new();
-    plugin(&f, include_str!("prefs/page.lua"));
+    plugin_with_header(&f, THRESHOLDS, include_str!("prefs/page.lua"));
     let mut host = f.start();
     let s = open(&host);
     let initial = page(&s);
@@ -357,8 +366,15 @@ fn loading_is_visible_before_blocking_work_and_switching_revokes_the_old_session
 #[test]
 fn config_writer_receives_typed_intents_on_the_plugin_thread_and_hot_settings_rebuild_the_page() {
     let f = Fixture::new();
-    plugin(
+    plugin_with_header(
         &f,
+        r#"==Settings==
+low = { type="number", label="Low", default=10, min=0 }
+accounts = { type="custom", label="Accounts", default=[] }
+exact = { type="number", label="Exact", default=9223372036854775807 }
+float = { type="number", label="Float", default=1.5 }
+==/Settings==
+"#,
         r#"
         -- The session must share the host-provided credentials table, including methods.
         island.secrets = island.secrets or {}
@@ -403,25 +419,19 @@ fn config_writer_receives_typed_intents_on_the_plugin_thread_and_hot_settings_re
             .lock()
             .unwrap()
             .push((thread, key.to_owned(), value.clone()));
-        match (key, value) {
-            ("low", Some(toml::Value::Integer(n))) if n < 0 => Err("outside schema bounds".into()),
-            ("low", None) => Ok(10.into()),
-            (_, Some(v)) => Ok(v),
-            _ => Err("unknown override".into()),
-        }
+        let mut overrides = spec.settings.clone();
+        match value {
+            Some(value) => overrides.insert(key.into(), value),
+            None => overrides.remove(key),
+        };
+        spec.validate_setting_edits(&overrides, &[key])
+            .map(|effective| effective[key].clone())
+            .map_err(|e| e.to_string())
     });
     let mut host = PluginHost::with_router(&f.dir.join("lib"), router).unwrap();
-    let mut spec = discover(&f.dir).unwrap().plugins.pop().unwrap();
-    // Flattened effective values are the input at the schema/runtime boundary.
-    spec.settings.insert("low".into(), 10.into());
-    spec.settings
-        .insert("accounts".into(), toml::Value::Array(vec![]));
-    spec.settings
-        .insert("exact".into(), toml::Value::Integer(i64::MAX));
-    spec.settings
-        .insert("float".into(), toml::Value::Float(1.5));
+    let spec = discover(&f.dir).unwrap().plugins.pop().unwrap();
     // SAFETY: The test owns the discovered source and all modules available to it.
-    unsafe { host.load(spec.clone(), None) }.unwrap();
+    unsafe { host.load(spec, None) }.unwrap();
     let s = open(&host);
     assert_eq!(page(&s).tabs[0].title, "10/false");
     assert!(intents.lock().unwrap().is_empty());
@@ -442,9 +452,11 @@ fn config_writer_receives_typed_intents_on_the_plugin_thread_and_hot_settings_re
     assert_eq!(writes[4].2, Some(toml::Value::Integer(i64::MAX)));
     assert_eq!(writes[5].2, Some(toml::Value::Float(2.)));
     assert_eq!(writes[6].2, None);
-    spec.settings.insert("low".into(), 18.into());
+    let settings = host.plugins()[0]
+        .validate_settings(&toml::toml! { low = 18 })
+        .unwrap();
     // SAFETY: This fixture installs its settings listener before mount.
-    unsafe { host.update_settings(PLUGIN, spec.settings, None) }.unwrap();
+    unsafe { host.update_settings(PLUGIN, settings, None) }.unwrap();
     assert_eq!(page(&s).tabs[0].title, "18/true");
     host.unload(PLUGIN);
     assert_eq!(s.try_take(), Some(PrefsUpdate::Closed));
@@ -453,8 +465,9 @@ fn config_writer_receives_typed_intents_on_the_plugin_thread_and_hot_settings_re
 #[test]
 fn subview_opened_by_hot_settings_pins_displayed_values_across_partial_saves() {
     let f = Fixture::new();
-    plugin(
+    plugin_with_header(
         &f,
+        THRESHOLDS,
         r#"
         island.on("settings", function() end)
         island.preferences { mount = function(ctx)
@@ -463,7 +476,7 @@ fn subview_opened_by_hot_settings_pins_displayed_values_across_partial_saves() {
                 save = function() ctx.config.commit { settings = { low = 3 } } end,
                 both = function() ctx.config.commit { settings = { low = 4, high = 5 } } end,
             }, view = function()
-                if not ctx.settings.low then return tab("empty") end
+                if ctx.settings.low == 0 then return tab("empty") end
                 return p.page { tabs = {{id="a", title="test"}}, subview = p.subview {
                     title=tostring(ctx.settings.high), on_close=cancel, children={},
                     footer_actions={p.action{label="one",on_click="save"},p.action{label="both",on_click="both"},
@@ -492,8 +505,11 @@ fn subview_opened_by_hot_settings_pins_displayed_values_across_partial_saves() {
     assert!(page(&s).subview.is_none());
     let mut last_close = None;
     for high in [10, 20] {
+        let settings = host.plugins()[0]
+            .validate_settings(&values(1, high))
+            .unwrap();
         // SAFETY: 只替换自有夹具的 Settings，监听器已在挂载前注册。
-        unsafe { host.update_settings(PLUGIN, values(1, high), None) }.unwrap();
+        unsafe { host.update_settings(PLUGIN, settings, None) }.unwrap();
         let page = page(&s);
         let sub = page.subview.as_ref().unwrap();
         assert_eq!(sub.title, high.to_string());
@@ -521,8 +537,9 @@ fn subview_opened_by_hot_settings_pins_displayed_values_across_partial_saves() {
 fn set_and_reset_pause_the_watchdog_only_while_waiting_for_the_writer() {
     let f = Fixture::new();
     let (in_lua, resume_lua) = (Gate::new(), Gate::new());
-    plugin(
+    plugin_with_header(
         &f,
+        THRESHOLDS,
         &format!(
             r#"
         island.preferences {{ mount = function(ctx)
@@ -585,10 +602,13 @@ fn preview_returns_real_activity_and_alert_slots_without_mounting_a_page_or_publ
                 if r.channel == "no-view" then return nil end
                 if r.channel == "bad" then error("preview diagnostic") end
                 if r.channel == "empty" then return { view = {} } end
+                if r.channel == "blank" then
+                    return { view = { compact = { leading = ui.text("peek") }, expanded = { center = ui.hstack {} } } }
+                end
                 if r.channel == "invalid" then return { view = { minimal = "fake" } } end
                 if r.kind == "activity" then
                     assert(r.channel == "now" and r.level == nil)
-                    return { accent = '#123456', view = {
+                    return { accent = '#12345680', view = {
                         compact = { leading = ui.symbol("Music"), trailing = ui.text("playing") },
                         minimal = ui.ring(0.25),
                         expanded = { size = "l", center = ui.text("album"), bottom = ui.button(ui.symbol("Pause"), function() error("preview ran a button") end) },
@@ -604,7 +624,7 @@ fn preview_returns_real_activity_and_alert_slots_without_mounting_a_page_or_publ
     let router = host.router();
     let preview = |request| router.request_preview(PLUGIN, request).unwrap().wait();
     let playing = preview(activity("now")).unwrap();
-    assert_eq!(playing.accent, Some(Color::rgb(0x123456)));
+    assert_eq!(playing.accent, Some(Color::rgba(0x12345680)));
     assert_eq!(text(&playing.views.compact_trailing), "playing");
     assert_eq!(text(&playing.views.expanded.center), "album");
     assert_eq!(playing.views.expanded.size, ExpandedSize::L);
@@ -644,11 +664,15 @@ fn preview_returns_real_activity_and_alert_slots_without_mounting_a_page_or_publ
         panic!("expected existing Worker error diagnostics")
     };
     assert!(text(&banner.views.expanded.center).contains("preview diagnostic"));
+    assert!(matches!(
+        preview(PreviewRequest::Alert {
+            channel: "blank".into(),
+            level: InterruptionLevel::Peek,
+        }),
+        Err(PreviewUnavailable::Failed(message)) if message.contains("both compact and expanded")
+    ));
     // Ordinary callback errors preserve the generation.
-    assert_eq!(
-        preview(activity("now")).unwrap().accent,
-        Some(Color::rgb(0x123456))
-    );
+    assert_eq!(preview(activity("now")).unwrap().accent, playing.accent);
     host.unload(PLUGIN);
     assert_eq!(
         router

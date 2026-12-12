@@ -30,10 +30,10 @@ fn identity(node: &PrefsNode) -> u64 {
     }
 }
 
-fn icon(name: &str) -> Div {
+fn icon(id: SymbolId) -> Div {
     div()
         .font_family("Segoe Fluent Icons")
-        .child(symbol_glyph(name).to_string())
+        .child(id.glyph().to_string())
 }
 
 fn badge(c: Colors, b: &Badge) -> Div {
@@ -49,7 +49,7 @@ fn badge(c: Colors, b: &Badge) -> Div {
         .text_size(px(11.))
         .line_height(px(14.))
         .font_weight(FontWeight::MEDIUM)
-        .children(b.icon.as_deref().map(icon))
+        .children(b.icon.map(icon))
         .child(b.text.clone())
 }
 
@@ -173,10 +173,9 @@ impl Panel {
         let btn = button(id, label)
             .disabled(action.disabled || action.loading || self.snapshot.config_error.is_some())
             .loading(action.loading && !self.reduced)
-            .when_some(
-                action.icon.as_deref().filter(|_| !action.loading),
-                |btn, name| btn.child(icon(name)),
-            )
+            .when_some(action.icon.filter(|_| !action.loading), |btn, id| {
+                btn.child(icon(id))
+            })
             .on_click(cx.listener(move |p, _, window, cx| {
                 if cancel {
                     p.back(window, cx);
@@ -272,7 +271,7 @@ impl Form<'_, '_> {
                 let child = key((id, tail.map(identity)));
                 let mut head = row()
                     .flex_wrap()
-                    .children(symbol.as_deref().map(icon))
+                    .children(symbol.map(icon))
                     .when(*modified, |d| {
                         d.child(div().text_color(c.accent).child("•"))
                     })
@@ -331,7 +330,7 @@ impl Form<'_, '_> {
                             .gap_0()
                             .child(
                                 row()
-                                    .children(m.icon.as_deref().map(icon))
+                                    .children(m.icon.map(icon))
                                     .child(caption(c, m.label.clone())),
                             )
                             .child(
@@ -422,7 +421,7 @@ impl Form<'_, '_> {
                     let value = Value::String(item.id.clone());
                     card(c)
                         .child(
-                            row().children(item.icon.as_deref().map(icon)).child(
+                            row().children(item.icon.map(icon)).child(
                                 button(b.id, item.title.clone())
                                     .disabled(self.locked())
                                     .on_click(self.cx.listener(move |p, _, window, cx| {
@@ -511,7 +510,7 @@ impl Form<'_, '_> {
         card(c)
             .child(
                 row()
-                    .child(icon(&empty.icon))
+                    .child(icon(empty.icon))
                     .child(heading(empty.title.clone())),
             )
             .child(caption(c, empty.description.clone()))
@@ -542,7 +541,7 @@ impl Form<'_, '_> {
             .when_some(list, |el, (list, i)| {
                 el.child(self.grip(list, key((id, "grip")), i, "⠿", &item.title))
             })
-            .children(item.icon.as_deref().map(icon))
+            .children(item.icon.map(icon))
             .child(
                 column()
                     .flex_1()

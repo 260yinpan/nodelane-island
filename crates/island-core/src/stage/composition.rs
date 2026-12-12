@@ -11,32 +11,25 @@ fn at_attachment_edge(mut slot: Rect, expansion: Rect, anchor: Point) -> Rect {
 }
 
 impl<M: TextMeasurer> Stage<M> {
-    pub(super) fn layout(&mut self, owner: &Owner, form: Form, peer: LayoutPeer) -> Arc<Layout> {
+    pub(super) fn layout(
+        &mut self,
+        owner: &Owner,
+        form: Form,
+        omit: Option<ExpandedTier>,
+    ) -> Arc<Layout> {
+        if matches!(form, Form::Overflow(_) | Form::Selector) {
+            return self.more.clone();
+        }
         let key = LayoutKey {
             owner: owner.clone(),
             form,
-            peer,
+            omit,
         };
         if let Some(layout) = self.cache.get(&key) {
             return layout.clone();
         }
-        if let LayoutPeer::Match(other) = peer {
-            let base = self.layout(owner, form, LayoutPeer::None);
-            let scoped = if base.has_keyed_media() {
-                let other = self.layout(owner, other, LayoutPeer::None);
-                base.scoped_to(&other).map(Arc::new)
-            } else {
-                None
-            };
-            let layout = scoped.unwrap_or(base);
-            self.cache.insert(key, layout.clone());
-            return layout;
-        }
-        let expanded = if let LayoutPeer::Omit(tier) = peer {
-            Some(self.layout(owner, Form::Expanded(tier), LayoutPeer::Match(form)))
-        } else {
-            None
-        };
+        // 仅重排锚点时需要展开体中实际可见的 Key，直接复用对应档位的布局。
+        let expanded = omit.map(|tier| self.layout(owner, Form::Expanded(tier), None));
         let v = match owner {
             Owner::Overflow(_) => unreachable!("宿主三点入口没有插件视图"),
             Owner::Activity(id) => {
@@ -57,18 +50,16 @@ impl<M: TextMeasurer> Stage<M> {
         };
         let prune = expanded.as_deref();
         let width = self.viewport.monitor.width;
-        let alert = matches!(owner, Owner::Alert(_));
         let layout = Arc::new(match form {
             // Expanded reserves 32 DIP on the monitor and 8 DIP per work-area edge.
-            Form::Expanded(tier) => layout::expanded_layout(
+            Form::Expanded(tier) => layout::expanded(
                 v,
                 tier,
                 width.min(self.viewport.work.width + 16.),
-                alert,
                 &self.measurer,
             ),
             Form::Compact(kind, limit) => {
-                layout::compact(v, f32::from_bits(limit), kind, prune, alert, &self.measurer)
+                layout::compact(v, f32::from_bits(limit), kind, prune, &self.measurer)
             }
             Form::Minimal => layout::minimal(v, prune, &self.measurer),
             Form::Overflow(_) | Form::Selector => unreachable!("宿主更多入口共用固定布局"),
@@ -84,7 +75,6 @@ impl<M: TextMeasurer> Stage<M> {
             Owner::Alert(id) => self.arbiter.alert(id).and_then(|(a, _)| a.accent),
         }
         .unwrap_or(Color::ACCENT_DEFAULT)
-        .guarded_accent()
     }
 
     /// A new monitor has its own coordinate system. Reflow from the saved Placements before
@@ -210,9 +200,8 @@ impl<M: TextMeasurer> Stage<M> {
                 let origin =
                     local.map_or(rect, |r| crate::motion::translated(r, center.x, center.y));
                 let cx = origin.midpoint().x;
-                let peer = item.map_or(LayoutPeer::None, |p| LayoutPeer::Match(p.form));
                 let layout =
-                    card.unwrap_or_else(|| self.layout(owner, Form::Expanded(*tier), peer));
+                    card.unwrap_or_else(|| self.layout(owner, Form::Expanded(*tier), None));
                 let size = layout.size;
                 let radius = layout.radius;
                 // 背弧只参与工作区避让，前景的轮廓与液桥仍按 Expanded-S 计算。

@@ -1,13 +1,11 @@
-//! 卡牌按需渲染一张静止的 Island，GPUI 只持有读回的像素。
+//! 按需渲染静止的 Island，返回原生预乘 BGRA 像素。
 use super::{Constants, Layers, Pipeline, Pixels, Stage, TextLayouts, created, device_loss};
-use gpui::RenderImage;
 use island_core::{
     activity::{InterruptionLevel, Presentation},
     prefs::PreviewResponse,
     stage::preview,
     view::Rect,
 };
-use std::sync::Arc;
 use windows::{
     Win32::{
         Foundation::{E_INVALIDARG, E_UNEXPECTED},
@@ -21,12 +19,6 @@ pub(crate) struct PreviewRenderer {
     pipeline: Option<Pipeline>,
 }
 
-pub(crate) fn render_image(width: u32, height: u32, mut bgra: Vec<u8>) -> Result<Arc<RenderImage>> {
-    super::unpremultiply(&mut bgra);
-    let buffer = image::RgbaImage::from_raw(width, height, bgra).ok_or(E_UNEXPECTED)?;
-    Ok(Arc::new(RenderImage::new([image::Frame::new(buffer)])))
-}
-
 impl PreviewRenderer {
     pub(crate) fn new() -> Result<Self> {
         Ok(Self {
@@ -35,14 +27,14 @@ impl PreviewRenderer {
         })
     }
 
-    pub(crate) fn image(
+    pub(crate) fn pixels(
         &mut self,
         response: &PreviewResponse,
         presentation: Presentation,
         level: Option<InterruptionLevel>,
         scale: f32,
         max_height: f32,
-    ) -> Result<Arc<RenderImage>> {
+    ) -> Result<Pixels> {
         if !(1.0..=2.0).contains(&scale) || !max_height.is_finite() || max_height < 1. {
             return Err(E_INVALIDARG.into());
         }
@@ -50,12 +42,10 @@ impl PreviewRenderer {
         let stage = preview::settled(response, presentation, level, self.layouts.clone());
         self.layouts.check()?;
         let stage = stage.ok_or(E_UNEXPECTED)?;
-        let pixels = match self.render(&stage, scale, max_height) {
-            Err(error) if device_loss(&error) => self.render(&stage, scale, max_height)?,
-            result => result?,
-        };
-
-        render_image(pixels.width, pixels.height, pixels.bgra)
+        match self.render(&stage, scale, max_height) {
+            Err(error) if device_loss(&error) => self.render(&stage, scale, max_height),
+            result => result,
+        }
     }
 
     fn render(

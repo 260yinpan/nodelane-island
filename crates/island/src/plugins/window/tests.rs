@@ -38,6 +38,10 @@ unavailable = { kind = "alert" }
 ==/Channels==
 ]]
 local ui, p = island.ui, island.prefs
+local function alert(label)
+  local text = ui.text(label)
+  return {view = {compact = {leading = text}, expanded = {center = text}}}
+end
 local count = 1
 island.on("settings", function(s) count = s.count end)
 island.preferences {
@@ -68,14 +72,14 @@ island.preferences {
     if r.channel == "empty" or r.channel == "unavailable" then return nil end
     if r.channel == "alert" then
       assert(r.kind == "alert" and r.level == "banner")
-      return {view = {expanded = {center = ui.text("隐含试发")}}}
+      return alert("隐含试发")
     end
     if r.kind == "alert" then
       if r.channel == "notice" and r.level == "peek" then
-        return {view = {compact = {leading = ui.text("轻扫")}}}
+        return alert("轻扫")
       end
       assert(r.channel == "notice" and r.level == "prominent")
-      return {view = {expanded = {center = ui.text("试发")}}}
+      return alert("试发")
     end
     assert(r.channel == "live" or r.channel == "second" or r.channel == "default")
     return {accent = count == 7 and "#abcdef" or "#123456", view = {minimal = ui.text("预览")}}
@@ -140,7 +144,7 @@ fn global_trial_across_reload(window: &mut Window, source: &std::path::Path) -> 
         PLUGIN.replace(
             r#"if r.channel == "empty" or r.channel == "unavailable" then return nil end"#,
             r#"if r.channel == "empty" then return nil end
-               if r.channel == "unavailable" then return {view={expanded={center=ui.text("已支持")}}} end"#,
+               if r.channel == "unavailable" then return alert("已支持") end"#,
         ),
     )?;
     let loaded = until(window, |s| {

@@ -70,7 +70,7 @@ fn offline_schema_keeps_declaration_order_and_all_nine_typed_defaults() {
 }
 
 #[test]
-fn strict_batch_and_discovery_share_custom_merge_manual_keys_and_linked_constraints() {
+fn discovery_and_edits_merge_only_declared_settings_and_validate_linked_constraints() {
     let f = installation();
     let config = f.dir.join("config.toml");
     let valid = r#"
@@ -82,11 +82,12 @@ fn strict_batch_and_discovery_share_custom_merge_manual_keys_and_linked_constrai
         name = "海岛"
         accounts.meta.value = 2001-02-03T04:05:06Z
         accounts.rows = [{ x = 2 }]
-        historical.setting = false
+        unknown.setting = false
     "#;
     let overrides: toml::Table = valid.parse().unwrap();
     let defaults = spec(&f).settings;
-    fs::write(&config, format!("[plugins.typed.settings]\n{valid}")).unwrap();
+    let source = format!("[plugins.typed.settings]\n{valid}");
+    fs::write(&config, &source).unwrap();
     let p = spec(&f);
     assert!(p.settings_diagnostics.is_empty());
     let effective = p.validate_settings(&overrides).unwrap();
@@ -95,8 +96,17 @@ fn strict_batch_and_discovery_share_custom_merge_manual_keys_and_linked_constrai
     assert!(effective["accounts"]["meta"]["value"].is_datetime());
     assert_eq!(effective["accounts"]["owner"].as_str(), Some("old"));
     assert_eq!(effective["accounts"]["rows"][0]["x"].as_integer(), Some(2));
-    assert_eq!(effective["historical"]["setting"].as_bool(), Some(false));
-    assert!(p.schema.get("historical").is_none());
+    assert!(!effective.contains_key("unknown"));
+    assert_eq!(
+        p.validate_setting_edits(&overrides, &["low", "high"])
+            .unwrap(),
+        effective
+    );
+    let error = p
+        .validate_setting_edits(&overrides, &["unknown"])
+        .unwrap_err();
+    assert_eq!(error.key, "unknown");
+    assert_eq!(fs::read_to_string(config).unwrap(), source);
     assert_eq!(p.validate_settings(&toml::Table::new()).unwrap(), defaults);
     let mut invalid = overrides;
     invalid.insert("high".into(), 20.into());
@@ -126,7 +136,7 @@ fn invalid_external_values_restore_only_their_linked_groups_and_remain_diagnosab
         );
         assert_eq!(p.settings["token"].as_str(), Some(""));
         assert_eq!(p.settings["enabled"].as_bool(), Some(false));
-        assert_eq!(p.settings["manual"].as_str(), Some("ok"));
+        assert!(!p.settings.contains_key("manual"));
         assert_eq!(
             p.settings_diagnostics.len(),
             2,
@@ -386,11 +396,10 @@ fn rejected_header_diagnostics_point_to_the_offending_source_line_in_directory_p
 fn icon_and_channel_metadata_errors_report_the_exact_header_field() {
     let f = Fixture::new();
     let source = f.dir.join("plugins/icon.lua");
-    assert_eq!(island_core::view::symbol_glyph("A"), 'A');
     for (icon, expected) in [
         ("A", PluginIcon::Symbol(SymbolId::parse("A").unwrap())),
         (
-            "Bolt",
+            "BatteryCharging",
             PluginIcon::Symbol(SymbolId::parse("BatteryCharging").unwrap()),
         ),
         (

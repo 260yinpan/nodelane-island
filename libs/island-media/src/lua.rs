@@ -9,7 +9,7 @@ use std::{
 use crate::Module;
 
 #[cfg(test)]
-mod fixture;
+pub(crate) mod fixture;
 
 const GLOBALS: c_int = -10002;
 const OWNER: c_int = GLOBALS - 1;
@@ -247,10 +247,32 @@ impl Lua {
         }
     }
 
+    pub fn target(self) -> Option<crate::Target> {
+        if self.kind(1) != TABLE {
+            return None;
+        }
+        // 只读快照的原始字段，避免在原生播控期间执行 Lua 元方法。
+        let field = |key| {
+            self.field(1, key);
+            if self.kind(-1) != STRING {
+                return None;
+            }
+            String::from_utf8(self.string(-1)).ok()
+        };
+        Some(crate::Target {
+            session_id: field(c"session_id")?.parse().ok()?,
+            app_id: field(c"app_id")?,
+            title: field(c"title")?,
+            artist: field(c"artist")?,
+            album: field(c"album")?,
+            status: field(c"status")?,
+        })
+    }
+
     pub fn seconds(self) -> Result<f64, &'static CStr> {
-        if self.kind(1) == NUMBER {
-            // SAFETY: Argument one is a number. Numeric strings are rejected by the type check.
-            let seconds = unsafe { lua_tonumber(self, 1) };
+        if self.kind(2) == NUMBER {
+            // SAFETY: 第二个参数已验证为数字，不接受数字字符串。
+            let seconds = unsafe { lua_tonumber(self, 2) };
             if seconds.is_finite() && seconds >= 0.0 {
                 return Ok(seconds);
             }

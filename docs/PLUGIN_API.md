@@ -1,12 +1,11 @@
 # 插件 API（内核 API 1，原生 ABI 2）
 
-> Phase 2 标准库与 Phase 3 的媒体、电源、设备官方原生库均通过 `require` 提供。插件可见的 Lua 函数签名以 [sdk/lua/island.d.lua](../sdk/lua/island.d.lua) 为唯一真相源。原生 ABI 见 [sdk/include/island.h](../sdk/include/island.h)，术语见 [GLOSSARY.md](../GLOSSARY.md)。
+> Lua 签名见 [island.d.lua](../sdk/lua/island.d.lua) 和可选的 [island.presentation](../sdk/lua/island/presentation.lua)。原生 ABI 见 [island.h](../sdk/include/island.h)，术语见 [GLOSSARY.md](../GLOSSARY.md)。
 
 ## 设计原则
 
 - **一个文件就是一个插件**。放入插件目录即生效，保存即热重载。
-- **插件只描述“是什么”，宿主负责“怎么动”**。没有动画 API。
-- **插件表达意图，用户与宿主决定显示**。插件声明 Channel 与默认策略，用户逐项覆盖，Arbiter 决定此刻显示什么。
+- **插件自由排版，宿主负责外形与动效**。作者组织 View、指定颜色、状态与动作，声明 Channel 和默认策略。用户可逐项覆盖，Arbiter 决定此刻显示什么。
 - **宿主是微内核**。`island` 全局表只提供机制；媒体、电池、HTTP 等业务能力是用 `require` 加载的官方库，第三方库与它们地位相同。
 - **无条件信任**。`ffi`、`io`、`os`、`debug`、`require` C 模块全部可用，宿主不设限。
 - **阻塞是允许的**。每个插件有自己的线程，`require("island.http").get` 之类的调用直接同步返回。
@@ -17,8 +16,9 @@
 %APPDATA%\Island\plugins\
   .luarc.json              宿主生成，LuaLS 的 workspace.library 指向 .island 目录
   .island\
-    island.d.lua           宿主释放并在每次版本更新时覆盖的类型定义
+    island.d.lua           宿主按内容变化同步的类型定义
     island/
+      presentation.lua     与运行时共用带注解的 Lua 源码
       http.d.lua           require 的类型入口，引用 island.d.lua 中的签名
       process.d.lua
       utf8.d.lua
@@ -33,7 +33,7 @@
 ```
 
 - 发现规则：忽略以 `.` 开头的文件与目录；扫描插件目录下的 `*.lua` 文件及含 `init.lua` 的子目录，**必须带有 `==IslandPlugin==` Header 才会被作为插件加载**（无 Header 的文件记 `warn` 日志并跳过）。`config.toml` 的 `plugin_dirs` 可追加开发目录。
-- `require` 从插件自身目录查找 Lua 源码（`package.path`）。原生模块的搜索顺序（`package.cpath`）为本代**影子拷贝目录**、宿主 `lib\` 目录。宿主从后者直接加载官方库。通过 `require` 或 `ffi.load(island.native(...))` 加载的插件 DLL 均可在原目录中重新编译。
+- `island.presentation` 通过 `package.preload` 按需加载。默认 `package.path` 在插件自身目录查找 Lua 源码，`package.cpath` 依次查本代**影子拷贝目录**和宿主 `lib\`。`require("./helper")` 按模块所在的搜索根解析；在默认模板前后追加的路径按排列顺序查找。通过 `require` 或 `ffi.load(island.native(...))` 加载的插件 DLL 均可在原目录中重新编译。
 
 ## Header
 
@@ -124,7 +124,7 @@ low = 15                   # 插件键：与宿主键隔离，永不冲突
 | `secret_ref` | 字符串，值是 Windows 凭据槽名，空串表示使用该 Settings 键名。可附 `placeholder` |
 | `custom` | 任意 TOML 值，包括实体数组与嵌套表。静态偏好页显示只读摘要，运行期偏好页可编辑结构化值 |
 
-外部覆盖值违反约束时，宿主对该键及其关联数值键恢复 Header 默认值，保留其余有效覆盖，并记录键名、来源行号和原因。手写的未声明键仍可通过 `island.settings` 读取。静态页面只展示显式声明的键。
+`island.settings`、`settings` 事件与偏好会话只接收 Header 声明且通过校验的生效值。外部覆盖违反约束时，该键及其关联数值键使用 Header 默认值，宿主保留其余有效覆盖并记录原因。未声明键不能写入、复原或随草稿提交，磁盘上的无关项保留。
 
 停用插件仍可读取 Header。宿主独占 Channel 治理及运行诊断，插件页面仅负责业务子页。
 
@@ -136,7 +136,7 @@ low = 15                   # 插件键：与宿主键隔离，永不冲突
 | 设置变更 | 若注册了 `island.on("settings", fn)` 则回调；否则整插件热重载。Channel 策略变更无需插件参与，宿主直接生效 |
 | 热重载 / 卸载 | 宿主调用 `island.on("unload", fn)` 注册的回调，限时 1 s。热重载时，仍活跃的 Activity 有 1 s 宽限期供新一代以同 `id` 接管，到期仍未接管的 Activity 结束。已调用 `act:finish()` 的 Activity 立即结束。停用或删除插件时，其 Activity 与 Alert 全部结束。若旧线程 1 s 内未退出，宿主放弃旧线程并启动新一代 |
 | 出错 | 宿主记录普通 Lua 错误，插件继续运行。原生代码抛出 `"C++ exception"` 时，宿主停用该代插件，并通过一次 Alert 报告首次致命错误 |
-| CPU 看门狗 | 插件线程连续执行 2 秒仍未回到消息泵时，宿主在 `host` Channel 发出一次 banner Alert。原生库在本插件线程上用 `busy_begin` 暂停计时，最外层 `busy_end` 返回后重新计满 2 秒才会告警 |
+| CPU 看门狗 | 插件线程连续执行 2 秒仍未回到消息泵时，宿主在 `host` Channel 发出一次 banner Alert。宿主等待通道、配置写入时暂停计时。原生库可在本插件线程上用 `busy_begin` 暂停计时，最外层 `busy_end` 后重新计时 |
 | Safe Mode | 重启时，宿主根据上次的原生崩溃记录或未完成的初始化标记，在本次会话停用对应插件，并通过 `host` Channel 告知插件 ID。宿主健康运行 5 秒后清除启动标记 |
 
 ### 第二层偏好契约
@@ -193,13 +193,13 @@ island.preferences {
 | `action`, `secret`, `range_pair` | 动作使用 `label,icon?,style?,loading?,disabled?,on_click`。凭据输入使用 `label,has_value,masked_hint?,placeholder?,on_change,on_clear`。关联阈值使用 `low,high,min?,max?,step?,unit?,on_change,on_reset?` |
 | `toggle`, `slider`, `number`, `select`, `text`, `tags`, `color` | 共享 `value,label?,on_change`。数值项可设上下限、步长和单位，选择项传 `options`，文本可附 `validation_error`，标签传数组，颜色可附 `presets` |
 
-`tone` 取 `neutral`、`accent`、`positive`、`warning`、`destructive`。`action.style` 取 `primary`、`secondary`、`subtle`、`destructive`。
+`icon` 与 `ui.symbol` 共用符号名或单个字形。`tone` 取 `neutral`、`accent`、`positive`、`warning`、`destructive`。`action.style` 取 `primary`、`secondary`、`subtle`、`destructive`。
 
 运行期 `p.slider` 与 `p.range_pair` 的 `min`、`max` 可省略。`range_pair` 的 `low` 和 `high` 必填且满足 `low <= high`。
 
 ### 真实业务预览与本机凭据
 
-`preview(request)` 接受 `{kind="activity", channel=id}` 或 `{kind="alert", channel=id, level="peek"|"banner"|"prominent"}`。使用当前状态或模拟数据调用业务 View 构建函数，返回 `{view=IslandViews, accent?="#RRGGBB"}`。某个 Channel 未实现可返回 `nil`。请求从入队起限时 300 ms，宿主分别报告未运行、未实现、超时和 Lua 错误。预览仅返回快照，不发布 Activity 或 Alert。
+`preview(request)` 接受 `{kind="activity", channel=id}` 或 `{kind="alert", channel=id, level="peek"|"banner"|"prominent"}`。用当前状态或示例数据调用业务 View 构建函数，返回 `{view=IslandViews, accent?=IslandColor}`，内容要求与发布一致。某个 Channel 未实现可返回 `nil`。请求从入队起限时 300 ms，宿主分别报告未运行、未实现、超时和 Lua 错误。预览只返回快照。
 
 渠道卡滚入视口、切换打扰等级或插件应用新 Settings 时，宿主可在未调用 `mount` 的情况下请求预览。回调应只构建视图，不依赖偏好会话或产生业务副作用。切换 Activity 呈现复用同一次返回；只有用户手动「试发」才会重新请求 Alert 并交给桌面 Arbiter。
 
@@ -217,34 +217,46 @@ island.preferences {
 
 ## Activity 与 Alert
 
-插件只表达**意图**；何时显示、以何种 Presentation 显示，由用户的 Channel 策略与宿主 Arbiter 决定（[ADR-0008](adr/0008-display-model-channels-attached-expansion.md)）。
+用 Activity 承载持续状态，用 Alert 提示一次变化。以下示例使用上文 Header 声明的 Channel：
 
 ```lua
+local ui = island.ui
+local function level(pct)
+  local value = ui.text(pct .. "%", { key = "pct", style = "metric", transition = "numeric" })
+  local icon = ui.symbol("Battery", { key = "icon" })
+  return {
+    compact = { leading = icon, trailing = value },
+    minimal = icon,
+    expanded = { size = "s", leading = icon, center = ui.text("电池"), trailing = value },
+  }
+end
 local act = island.activity {
   id       = "main",      -- 插件内唯一，默认 "main"
   channel  = "level",     -- 默认 "default"
   priority = 50,          -- 0–100
   state    = { pct = 80 },
-  view     = function(s) ... end,   -- 纯函数：state → 各 Presentation 的 View
+  view     = function(s) return level(s.pct) end,
 }
 
 local cur = act.state     -- 只读读取当前最新 state 表
 act:set { pct = 79 }      -- 浅合并到 state，宿主随后调用 view 重新求值
 act:finish()              -- 结束；宿主播放退出过渡
 
+local function low(pct)
+  local text = ui.text("电量不足 " .. pct .. "%")
+  return { compact = { leading = text }, expanded = { size = "s", center = text } }
+end
 local a = island.alert {
   id       = "low",       -- 同 id 原地更新而不重复弹出；默认自动生成
   channel  = "low",       -- 默认 "alert"；打扰等级由 Channel 决定，单次调用不能改
-  duration = 3,           -- 秒；banner 默认 3（悬停暂停），peek 固定 1.5，prominent 等待操作（最长 30）
-  ttl      = 10,          -- 秒；被用户展开态挡住时最多排队多久
-  view     = function() return { expanded = { size = "s", center = ui.text("电量不足 20%") } } end,
+  view     = low(20),
   on_end   = function(reason) end,  -- "timeout" | "user" | "preempted" | "suppressed" | "expired"（含义见 ADR-0008；dismiss() 与卸载不回传）
 }
-a:update { view = { expanded = { center = ui.text("电量不足 10%") } } }
+a:update { view = low(10) }
 a:dismiss()               -- 主动结束
 ```
 
-Alert 的 `view` 可以直接传表，也可以传返回该表的函数。同一 `id` 再次发布或更新后，按钮和 `on_end` 随最新快照生效。宿主只把当前快照的结束原因交给它的 `on_end`。
+Alert 的 `view` 可以传表或返回表的函数。`a:update` 只替换提供的字段；传入 `view` 时整份替换。按钮和 `on_end` 随最新有效快照生效。`duration` 指定 `banner` 或 `prominent` 的停留秒数，`ttl` 指定 `banner` 的排队期限（秒）。默认值、上限和更新计时见[所属等级的时序](adr/0008-display-model-channels-attached-expansion.md#channel)。
 
 `view` 返回的表：
 
@@ -256,9 +268,10 @@ Alert 的 `view` 可以直接传表，也可以传返回该表的函数。同一
 }
 ```
 
-任何字段都可以省略；缺失的 Slot 留空。`expanded.size` 取 `"s"`（无 bottom）、`"m"`、`"l"` 三档，默认 `"m"`；`prominent` Alert 固定使用宿主的 XL 档。宽度由视觉规格固定，插件只能选择档位。`peek` 使用 `compact`，`banner` / `prominent` 使用 `expanded`，缺失时宿主按视觉规格 2.8 回退。`view` 在插件线程上执行，结果转换为宿主的 View 数据后合并送往 UI 线程。
+`view` 在插件线程执行，结果作为不可变快照交给 UI。`expanded.size` 取 `"s"`（无 `bottom`）、`"m"`（默认）、`"l"`；强提醒用 XL。作者在各 Slot 内自由排版，未提供的 Slot 留空。
 
-- **附着展开与迁移**：展开时，被点击单元所在的胶囊 Blob 留作锚点，展开体对准该单元中心附着在下方。Compact 与 Expanded 中**同一元素**（相同 `key`；未写 `key` 时内容相同的图像或同名同色图标）只显示一份，由宿主在两者之间迁移。插件照常分别写 Compact 和 Expanded 即可；希望文本参与迁移时，给两处写相同的 `key`。
+- **Activity** 各呈现可选。**Alert 发布、更新后的快照和预览**必须同时有 Compact 与 Expanded 内容：Compact 至少提供一侧，Expanded 至少提供一个可用 Slot。空容器、占位空白、空字符串和无绘制指令的画布不算内容。`peek` 用 Compact，`banner` / `prominent` 用 Expanded。缺项报错，更新失败保留原快照。
+- **迁移**：同一 Activity 的锚点与展开体之间，只按相同的显式 `key` 和带 Key 容器内的相对子路径迁移。需要同时显示两份时不要共用 Key。重复 Key 只有树序第一项获得稳定身份，详见 [ADR-0008](adr/0008-display-model-channels-attached-expansion.md#附着展开与液态迁移)。
 - **多页操作**：用 `state` 切换 `view` 即可（如播控 ↔ 播放列表），`size` 可随之切换档位，宿主负责形变。
 - **拖动与无缝融合**：多个 Activity 在 Dock 或桌面任意位置的 Detached Blob 中会自动无缝融合成单条连续胶囊（超宽时低 Priority 项自动以 `minimal` 单元同舱呈现）。用户可以把 `always` 或临时显示中的 `on_demand` Activity 单独拖出，或在桌面任意位置与其他 Detached Blob 无缝合体。宿主为每个 Detached Blob 持久化 Placement，其中包含 Activity 排列顺序。插件对此零感知，也不能读取或设置位置。Alert 不可拖动。
 - **Presentation 变化**：`island.on("presentation", fn(id, p))` 在 Activity 的 Presentation 变化时回调，`p` 取 `"compact" | "minimal" | "expanded"`，不可见时（排队、Hidden、`off`）为 `nil`，便于插件只在展开时加载重资源。热重载保留可见 Activity 时，新一代会收到它当前的 Presentation。
@@ -276,14 +289,29 @@ local ui = island.ui
 | `ui.spacer(min?)` | 弹性空白 |
 | `ui.text(str, { style=, color=, lines=, transition= })` | `style` 对应视觉规格的字号阶梯：`label` `metric` `title` `subtitle` `kpi` `caption`（`metric` `kpi` `caption` 自带等宽数字）；`transition`：`numeric`（数字滚动）`blur`（模糊替换）`fade`（淡入缩放） |
 | `ui.image(src, { size=, corner= })` | `src`：插件内相对路径、`{ bytes = s }`、`{ hicon = ptr }`（官方库以字节串交付封面，用 `{ bytes = s }` 传入）；均在插件线程即时通过 WIC 解码拷贝（`HICON` 调用后插件可立即释放） |
-| `ui.symbol(name, { size=, color= })` | `Segoe Fluent Icons` 图标：传宿主内置语义名（完整枚举见 `island.d.lua`）或单字符 UTF-8 码位 |
+| `ui.symbol(name, { size=, color=, badge= })` | 传内置语义名（见 `island.d.lua`）或单个 `Segoe Fluent Icons` 字形；未知名称报错。`size` 为正数字号。可选 `badge` 指定底色，按实际呈现使用封面尺寸、圆角与默认字号 |
 | `ui.progress(v, { color= })` / `ui.ring(v, { color= })` | 线性 / 环形进度，`v ∈ [0,1]` |
 | `ui.canvas(w, h, draw, opts?)` | 插件线程调用 `draw(g)` 记录本地 DIP 绘制指令。使用 `g:line(x1, y1, x2, y2, opts?)` 画线、`g:rect(x, y, w, h, opts?)` 填充圆角矩形、`g:path(points, opts?)` 描边、`g:fill(points, opts?)` 填充。点列中的每个点可写成 `{x=8, y=4}` 或 `{8, 4}`。指令可指定 `color`，描边可指定 `width`，矩形可指定 `corner`，路径可指定 `closed` |
-| `ui.button(child, on_click, opts?)` | 接受通用选项与可选的 `accent`。宿主按节点 `key`（或树路径）保留最新一棵 View 的回调表，点击到达插件线程时回调最新 `on_click`。回调内通过 `act.state` 读取当前状态 |
+| `ui.button(child, on_click, opts?)` | 可选 `accent` 用于浅底。点击只在同一插件代次、同一呈现的最新 View 中按 Key 或树路径查找回调。用不同 Key 区分对象和操作，回调内通过 `act.state` 核对当前状态 |
 
-所有构造器都接受通用选项：`key`（稳定身份，用于过渡匹配与跨 Presentation 迁移）、`padding`、`frame = { w=, h= }`、`opacity`。长度单位为 DIP；颜色为 `#RRGGBB` / `#RRGGBBAA`。对黑底对比度不足 4.5:1 的强调色会被宿主自动提亮。
+通用选项为 `key`、`padding`、`frame = { w=, h= }`、`opacity`。长度以 DIP 计。`frame.w = "fill"` 在水平栈中与其他弹性项平分扣除固定内容和间距后的剩余宽度。View、快照和预览的颜色接受 `#RRGGBB` / `#RRGGBBAA`，原色保留；按钮浅底与强提醒描边透明度叠乘指定的 alpha。Settings 的 `color` 只接受六位 RGB。
 
 `padding = 4` 设置四边。`padding = {8, 4}` 和 `padding = {x=8, y=4}` 都将左右设为 8、上下设为 4。表中可用 `left`、`right`、`top`、`bottom` 单独覆盖对应边。
+
+## 可选呈现模块
+
+`local p = require "island.presentation"` 在当前 VM 首次使用时加载。可只取 `p.color`、`p.gap`、`p.size`，也可组合 `p.badge`、`p.titles`、`p.dial` 与 `p.actions`。`p.activity` 和 `p.alert` 返回普通 `IslandViews` 表，任何 Slot 都能替换：
+
+```lua
+local p, ui = require "island.presentation", island.ui
+local views = p.activity {
+  size = "m", icon = "Download", color = p.color.accent,
+  title = "离线地图", compact_title = true, status = ui.text("64%"),
+}
+views.expanded.bottom = ui.progress(0.64, { key = "progress", color = p.color.accent })
+```
+
+模板中 `status` 放在 Compact 右侧，`trailing`、`bottom` 属于 Expanded。`p.actions` 接收一至三项，每项需要非空 `key`、`label` 或 `icon` 二选一，以及 `on_click`；设 `disabled = true` 时省略回调。签名与完整令牌见[模块源码](../sdk/lua/island/presentation.lua)，实测图与用例见[插件呈现](design/plugin-presentation.md)。
 
 ## 内核 API 与官方库
 
@@ -303,7 +331,7 @@ local ui = island.ui
 | `island.native(path)` | 返回该 DLL 在本代影子目录中的绝对路径供 `ffi.load` 使用（同目录附属 DLL 一并位于影子目录，允许边运行边重编译） |
 | `island.native_api()` / `island.native_handle()` | 传给原生模块的 `IslandApi*` 与插件句柄，见下文 |
 
-业务能力由**官方库**提供。插件用 `require` 加载 Phase 2 的三个标准库和 Phase 3 的媒体、电源、设备三个官方原生库。各库独立版本化，只使用公开契约。
+插件用 `require` 加载标准库与官方原生库。各库独立版本化，只使用公开契约。
 
 | 官方库 | 用途 |
 |---|---|
@@ -314,7 +342,7 @@ local ui = island.ui
 | `require "island.power"` | 电量、充电状态、变更事件 |
 | `require "island.devices"` | 蓝牙/音频设备连接与断开事件 |
 
-### Phase 2 标准库
+### 标准库
 
 `cargo build -p island-utf8 -p island-http -p island-process` 在当前 profile 下生成 `island_utf8.dll`、`island_http.dll`、`island_process.dll`。分发时将这三个 Lua C 模块分别安装为宿主目录下的 `lib/island/{utf8,http,process}.dll`，由 `package.cpath` 中的 `lib/?.dll` 加载。
 
@@ -323,11 +351,13 @@ local ui = island.ui
 - `island.process.run(cmd, opts?)` 启动进程时不创建控制台。传入 `{ prog, arg1, ... }` 时每项作为一个原样参数。传入字符串时按 Windows 命令行解析。需要 shell 内置命令时显式运行 `cmd.exe`。可设置 `cwd`、覆盖继承环境的 `env`、字节串 `stdin` 与 `timeout_ms`（默认 10000）。结果为 `{ ok, code, stdout, stderr }`，后两项保留原始字节，`ok` 表示退出码为零。超时终止本次调用的进程树并返回 `nil, "timeout"`，其他启动或 I/O 错误返回 `nil, err`。
 - `island.process.spawn(cmd, opts?)` 接受相同的命令、工作目录、环境和标准输入。创建子进程后即返回 `{ pid = ... }`，启动失败返回 `nil, err`。`http` 和 `process.run` 在插件线程上成对调用 ABI 2 的 `busy_begin` / `busy_end`，覆盖等待期间的成功与失败路径。
 
-### Phase 3 官方原生库
+### 官方原生库
 
 三个 Lua C 模块分别安装为宿主目录下的 `lib/island/{media,power,devices}.dll`。三个库的 `watch(event?)` 都接受可选的事件名，默认与模块名相同。成功时返回可 `:cancel()` 的 `IslandSubscription`，失败时返回 `nil, err`。插件用 `island.on(event, fn)` 接收事件。
 
-- **`island.media`** 的 `current()` 返回当前媒体会话的 `IslandMediaState`，无会话时返回 `nil`，读取失败时返回 `nil, err`。`position` 和 `duration` 以非负秒数表示，时长未知时为 0。若有封面，将编码字节串传给 `ui.image { bytes = state.cover }`。`watch()` 在媒体状态变化时投递 `"island.media"`，回调中可再次调用 `current()`。按状态中的 `can_*` 字段选用 `play()`、`pause()`、`toggle()`、`next()`、`previous()` 或 `seek(seconds)`。这些操作返回布尔值表示是否成功，并可返回错误字符串。`seek` 的参数是以秒计的播放位置。
+- **`island.media`** 的 `current()` 返回当前媒体会话的 `IslandMediaState`，无会话时返回 `nil`，读取失败时返回 `nil, err`。`position` 和 `duration` 以非负秒数表示，时长未知时为 0。若有封面，将编码字节串传给 `ui.image { bytes = state.cover }`。`watch()` 在媒体状态变化时投递 `"island.media"`，回调中可再次调用 `current()`。
+  - 播控传入生成按钮的快照：`play(state)`、`pause(state)`、`toggle(state)`、`next(state)`、`previous(state)`、`seek(state, seconds)`。各自对应独立的 `can_*` 能力；`can_toggle` 仅表示原生切换。`seek` 的位置以秒计。
+  - `session_id` 只在当前模块内标识系统会话，不持久化。同一应用的不同会话也要更换动作 Key。官方库核对快照所属的实际会话、`app_id`、`title`、`artist`、`album` 和 `status`。成功返回 `true`；会话或状态已变、无会话或命令失败返回 `false, err`。界面按播放器事件更新，见[正在播放](../plugins/media.lua)。
 - **`island.power`** 的 `status()` 返回 `IslandPowerStatus`，读取失败时返回 `nil, err`。状态含电池是否存在、供电、充电与节电状态。有电池且系统报告电量时才提供 `percent`（0–100），可估算剩余放电时间时提供 `remaining_seconds`（正整数秒）。`watch()` 在电源状态变化时投递 `"island.power"`，回调中用 `status()` 读取新状态。
 - **`island.devices`** 的 `list()` 返回 `IslandDevice[]`，读取失败时返回 `nil, err`。初始枚举不投递事件。`watch()` 只在枚举完成后的连接或断开事件入队时投递 `"island.devices"`。回调中调用 `poll()` 一次取走当前队列中的 `IslandDeviceEvent[]`，队列为空时返回空数组。每项含设备字段及 `action`（`"connected"` 或 `"disconnected"`）。
 
@@ -389,130 +419,16 @@ island.on("meter", function(payload) act:set { level = tonumber(payload) } end)
 island.on("unload", function() meter.meter_stop() end)   -- 必须在卸载前停掉自建线程
 ```
 
-## 完整示例：番茄钟
+## 可运行示例
 
-以下源码同步收录于 [pomodoro.lua](../sdk/examples/pomodoro.lua)。另有直接读取 Win32 电源状态的 [FFI 示例](../sdk/examples/power_ffi.lua)，以及通过后台线程投递事件、卸载时等待线程结束的 [Native Module 示例](../sdk/examples/native_counter/init.lua)。在 x64 Native Tools 命令行按 [counter.c](../sdk/examples/native_counter/counter.c) 首行说明构建 DLL 后，把整个 `native_counter` 目录放入插件目录即可运行。
-
-```lua
---[[
-==IslandPlugin==
-@id      pomodoro
-@name    番茄钟
-@version 0.1.0
-@api     1
-@icon    Timer
-==/IslandPlugin==
-==Settings==
-[minutes]
-type = "number"
-label = "专注时长"
-default = 25
-min = 0
-unit = "分钟"
-
-[accent]
-type = "color"
-label = "番茄钟强调色"
-default = "#FF9F0A"
-==/Settings==
-==Channels==
-[timer]
-label = "专注倒计时"
-description = "显示本轮专注的剩余时长。"
-kind     = "activity"
-resident = "always"
-[done]
-label = "专注完成"
-description = "一轮专注计时结束时提醒。"
-kind  = "alert"
-level = "banner"
-==/Channels==
-]]
-local ui, cfg = island.ui, island.settings
-local total = cfg.minutes * 60
-
-local function mmss(s) return string.format("%02d:%02d", math.floor(s / 60), s % 60) end
-
-local act
-local function timer_views(s)
-  local progress = total > 0 and 1 - s.left / total or 1
-  return {
-    compact = {
-      leading  = ui.symbol("Timer", { color = cfg.accent }),
-      trailing = ui.text(mmss(s.left), { key = "left", style = "metric", transition = "numeric" }),
-    },
-    minimal  = ui.ring(progress, { color = cfg.accent }),
-    expanded = {
-      size     = "m",
-      -- 同名同色图标与 key = "left" 的文本从锚点迁移进展开体，屏幕上不会出现两份
-      leading  = ui.symbol("Timer", { size = 28, color = cfg.accent }),
-      center   = ui.text(mmss(s.left), { key = "left", style = "kpi", transition = "numeric" }),
-      bottom   = ui.hstack { spacing = 8,
-        ui.progress(progress, { color = cfg.accent }),
-        ui.button(ui.symbol(s.paused and "Play" or "Pause"), function()
-          act:set { paused = not act.state.paused }
-        end),
-      },
-    },
-  }
-end
-
-local function done_views()
-  return {
-    compact = { leading = ui.symbol("Timer"), trailing = ui.text("专注完成") },
-    expanded = { size = "s", center = ui.text("专注完成", { style = "title" }) },
-  }
-end
-
-local function preview(request)
-  if request.kind == "activity" and request.channel == "timer" then
-    return { view = timer_views { left = math.floor(total / 2), paused = false }, accent = cfg.accent }
-  elseif request.kind == "alert" and request.channel == "done" then
-    return { view = done_views(), accent = cfg.accent }
-  end
-end
-
-island.preferences {
-  preview = preview,
-  mount = function(ctx)
-    local p = island.prefs
-    return {
-      view = function()
-        return p.page { tabs = {{
-          id = "focus", title = "专注",
-          children = {
-            p.island_preview(preview { kind = "activity", channel = "timer" }),
-            p.settings_section { title = "专注设置", keys = { "minutes", "accent" } },
-          },
-        }} }
-      end,
-    }
-  end,
-}
-
-act = island.activity {
-  channel  = "timer",
-  priority = 60,
-  state = { left = total, paused = false },
-  view = timer_views,
-}
-
-local tick
-tick = island.every(1000, function()
-  local s = act.state
-  if s.paused then return end
-  if s.left <= 1 then
-    tick:cancel(); act:finish()
-    island.alert { channel = "done", duration = 4, view = done_views }
-  else
-    act:set { left = s.left - 1 }
-  end
-end)
-```
+- [番茄钟](../sdk/examples/pomodoro.lua)：自组 View、令牌、暂停与继续、完成提醒和偏好预览。
+- [后台任务](../sdk/examples/tasks.lua)：下载、构建、导出三组模拟事件，覆盖批量进度、取消、失败重试与迟到回执。
+- [电源 FFI](../sdk/examples/power_ffi.lua)：直接读取 Win32 电源状态。
+- [原生模块](../sdk/examples/native_counter/init.lua)：后台线程投递事件，卸载时等待线程结束。按 [counter.c](../sdk/examples/native_counter/counter.c) 首行说明构建 DLL 后，将整个 `native_counter` 目录放入插件目录。
 
 ## 给插件作者的注意事项
 
 - 语义是 **Lua 5.1 + LuaJIT**：没有 `//`、没有 `utf8` 库（用 `require "island.utf8"`），64 位整数用 `ffi.new("int64_t", …)`。
 - `view` 应当是 state 的纯函数并且便宜；需要的数据先放进 state。
-- 高频数据（> 30 Hz）用 `ui.canvas`，宿主会按帧合并，只绘制最新快照。
+- 来源事件密集时先在插件侧合并，仅在可见内容变化时更新；动画由宿主驱动。
 - 原生模块自建的线程必须在 `unload` 中停止，否则热重载卸载 DLL 时进程崩溃。

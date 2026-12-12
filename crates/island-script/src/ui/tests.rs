@@ -10,7 +10,7 @@ use std::path::Path;
 fn vm() -> Result<Lua> {
     // SAFETY: These test chunks construct Views and call only the local test callbacks.
     let lua = unsafe { crate::trusted_vm() };
-    lua.globals().set("ui", install(&lua, Path::new("."))?)?;
+    lua.globals().set("ui", install(&lua, Path::new("."), 0)?)?;
     Ok(lua)
 }
 
@@ -198,8 +198,8 @@ fn button_paths_and_explicit_keys_resolve_against_only_the_new_tree() -> Result<
         .eval()?;
     let (old, _) = views(page.call(false)?)?;
     let (_, buttons) = views(page.call(true)?)?;
-    let compact = layout::compact(&old, 500., CompactKind::Single, None, false, &Monospace);
-    let expanded = layout::expanded(&old, ExpandedTier::M, 500., false, &Monospace);
+    let compact = layout::compact(&old, 500., CompactKind::Single, None, &Monospace);
+    let expanded = layout::expanded(&old, ExpandedTier::M, 500., &Monospace);
     let labels = |p: &layout::Primitive| -> Result<Option<String>> {
         buttons.get(&p.id, &p.path).map(|f| f.call(())).transpose()
     };
@@ -239,11 +239,14 @@ fn late_path_clicks_respect_layouts_duplicate_keys_and_keyed_replacements() -> R
                 return ui.button(ui.text("x"), function() return label end, {key=key})
             end
             return {
+                compact={leading=ui.hstack{key="group",button("duplicate","hidden")},
+                         trailing=button("duplicate","visible")},
                 minimal=button("duplicate", "minimal"),
                 expanded={
                     leading=ui.text("first", {key="duplicate"}),
                     center=button("duplicate", "duplicate in center"),
-                    trailing=button(updated and "replacement" or nil, "trailing")
+                    trailing=button(updated and "replacement" or nil, "trailing"),
+                    bottom=ui.hstack{key="group",ui.text("moved")}
                 },
             }
         end
@@ -253,7 +256,7 @@ fn late_path_clicks_respect_layouts_duplicate_keys_and_keyed_replacements() -> R
     let (old, _) = views(page.call(false)?)?;
     let (_, callbacks) = views(page.call(true)?)?;
     let minimal = layout::minimal(&old, None, &Monospace);
-    let expanded = layout::expanded(&old, ExpandedTier::M, 500., false, &Monospace);
+    let expanded = layout::expanded(&old, ExpandedTier::M, 500., &Monospace);
     let button = minimal.buttons().next().unwrap();
     assert!(matches!(button.id, NodeId::Stable(Identity::Key(_))));
     let call = |p: &layout::Primitive| -> Result<Option<String>> {
@@ -263,6 +266,18 @@ fn late_path_clicks_respect_layouts_duplicate_keys_and_keyed_replacements() -> R
             .transpose()
     };
     assert_eq!(call(button)?.as_deref(), Some("minimal"));
+    let anchor = layout::compact(&old, 500., CompactKind::Single, Some(&expanded), &Monospace);
+    let visible = anchor.buttons().next().unwrap();
+    assert_eq!(call(visible)?.as_deref(), Some("visible"));
+    let (_, without_minimal) = views(
+        lua.load(
+            r#"{
+        compact={leading=ui.button(ui.text("other"),function() end,{key="duplicate"})}
+    }"#,
+        )
+        .eval()?,
+    )?;
+    assert!(without_minimal.get(&button.id, &button.path).is_none());
     let duplicate = expanded
         .buttons()
         .find(|p| p.path.slot == Slot::Center)
@@ -285,6 +300,9 @@ fn malformed_views_and_canvas_errors_leave_the_next_evaluation_usable() -> Resul
         r##"
         assert(not pcall(ui.text, "bad", {color="#+abcde"}))
         assert(not pcall(ui.symbol, "Timer", {size=1/0}))
+        assert(not pcall(ui.symbol, "Timer", {size=-1, badge="#101010"}))
+        assert(not pcall(ui.symbol, "Timer", {size=0}))
+        assert(not pcall(ui.symbol, "Timre"))
         assert(not pcall(ui.text, "bad", {lines=1.5}))
         assert(not pcall(ui.text, "bad", {style="Label"}))
         assert(not pcall(ui.hstack, {42}))

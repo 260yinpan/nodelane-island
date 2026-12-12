@@ -13,7 +13,7 @@ use island_core::{
         self, CompactKind, Identity, Layout, Monospace, NodeId, Paint, Primitive, Slot,
         TextMeasurer,
     },
-    view::{CanvasOp, Color, Rect, Size, TextStyle},
+    view::{CanvasOp, Color, Rect, Size, SymbolId, TextStyle},
 };
 use island_script::{PluginEvent, PluginHost, PluginSpec, SettingsUpdate, UnloadResult, discover};
 use std::{
@@ -388,8 +388,8 @@ fn assert_symbol(p: &Primitive, slot: Slot, name: &str, color: Color, size: f32)
     };
     assert_eq!(p.path.slot, slot);
     assert_eq!(
-        (s.name.as_ref(), s.color, s.size),
-        (name, Some(color), Some(size))
+        (s.id, s.color, s.size),
+        (SymbolId::parse(name).unwrap(), Some(color), Some(size))
     );
 }
 
@@ -425,41 +425,23 @@ fn check_minimal(layout: &Layout, name: &str, color: Color, both: bool) {
     }
 }
 
-fn check_pills(layout: &Layout, camera: &str, microphone: &str) {
+fn check_sources(layout: &Layout, camera: &str, microphone: &str) {
     let bottom: Vec<_> = layout
         .primitives
         .iter()
         .filter(|p| p.path.slot == Slot::Bottom)
         .collect();
-    let ([left, right], []) = bottom.as_chunks::<4>() else {
-        panic!("expected a background, dot, caption and app in each pill: {bottom:?}")
+    let ([left, right], []) = bottom.as_chunks::<3>() else {
+        panic!("expected a dot, caption and app in each read-only column: {bottom:?}")
     };
-    let (left_rect, right_rect) = (left[0].rect, right[0].rect);
-    assert_eq!(
-        (right_rect.x - left_rect.right(), right_rect.y),
-        (10., left_rect.y)
-    );
-    for ([background, dot, label, text], sensor, key, value) in [
-        (left, "摄像头", "cam_app", camera),
-        (right, "麦克风", "mic_app", microphone),
+    assert_eq!(layout.buttons().count(), 0);
+    for ([dot, label, text], sensor, key, value, x) in [
+        (left, "摄像头", "cam_app", camera, 20.),
+        (right, "麦克风", "mic_app", microphone, 195.),
     ] {
-        let pill = background.rect;
-        let Paint::Canvas(canvas) = &background.paint else {
-            panic!("missing {sensor} pill background")
-        };
-        assert_eq!((pill.width, pill.height), (165., 38.));
-        assert_eq!((canvas.width, canvas.height), (165., 38.));
-        assert_eq!(
-            canvas.ops.as_ref(),
-            &[CanvasOp::Rect {
-                rect: Rect::new(0., 0., 165., 38.),
-                corner: 19.,
-                color: Color::SURFACE_SUBTLE
-            }]
-        );
         assert!(matches!(&dot.paint, Paint::Canvas(_)));
         assert_eq!((dot.rect.width, dot.rect.height), (6., 6.), "{sensor} dot");
-        assert_eq!(dot.rect.x, pill.x + 14.);
+        assert_eq!(dot.rect.x, x);
         assert!(matches!(&label.paint, Paint::Text(run) if run.text.content.as_ref() == sensor));
         assert_eq!(label.rect.x, dot.rect.right() + 6.);
         assert_eq!(
@@ -470,12 +452,9 @@ fn check_pills(layout: &Layout, camera: &str, microphone: &str) {
         );
         assert_eq!(text.id, NodeId::Stable(Identity::Key(key.into())));
         assert!(matches!(&text.paint, Paint::Text(run) if run.text.content.as_ref() == value));
-        assert_eq!(
-            text.rect.width,
-            Monospace.measure(value, TextStyle::Label, 76., 1).width
-        );
-        assert_eq!(text.rect.right(), pill.right() - 14., "{key} right edge");
-        assert_eq!(text.rect.center().1, pill.center().1);
+        assert_eq!(text.rect.x, label.rect.right() + 6.);
+        assert!(text.rect.right() <= x + 165.);
+        assert_eq!(text.rect.center().1, label.rect.center().1);
     }
 }
 
@@ -517,21 +496,12 @@ fn check(command: HostCommand, capture: Capture<'_>, compact_app: &str, expanded
     };
     assert_eq!(accent, Some(color));
     assert_eq!(views.expanded.size, size);
-    let compact = |anchor| {
-        layout::compact(
-            &views,
-            1280.,
-            CompactKind::Single,
-            anchor,
-            false,
-            &Monospace,
-        )
-    };
+    let compact = |anchor| layout::compact(&views, 1280., CompactKind::Single, anchor, &Monospace);
     let closed = compact(None);
     assert_eq!(closed.primitives.len(), icons.len() + 1);
     assert_eq!(texts(&closed, Slot::CompactTrailing), [compact_app]);
 
-    let expanded = layout::expanded(&views, size.into(), 1280., false, &Monospace);
+    let expanded = layout::expanded(&views, size.into(), 1280., &Monospace);
     let both = matches!(capture, Capture::Both(..));
     check_minimal(
         &layout::minimal(&views, None, &Monospace),
@@ -552,6 +522,9 @@ fn check(command: HostCommand, capture: Capture<'_>, compact_app: &str, expanded
             (Slot::Leading, 24.)
         };
         assert_symbol(target, slot, name, tint, size);
+        assert!(
+            matches!(&target.paint, Paint::Symbol(s) if s.badge.is_some() == (slot == Slot::Leading))
+        );
     }
     let app = NodeId::Stable(Identity::Key("app".into()));
     assert_eq!(closed.primitives.last().unwrap().id, app);
@@ -564,7 +537,7 @@ fn check(command: HostCommand, capture: Capture<'_>, compact_app: &str, expanded
         Capture::Both(camera, microphone) => {
             assert_eq!(expanded.size, Size::new(380., 144.));
             assert!(texts(&expanded, Slot::Trailing).is_empty());
-            check_pills(&expanded, camera, microphone);
+            check_sources(&expanded, camera, microphone);
         }
         _ => {
             assert_eq!(expanded.size, Size::new(380., 84.));

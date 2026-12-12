@@ -11,4 +11,4 @@ Island 仅面向 **Windows 11（Build 22000 及以上）**，且最核心的体�
 
 ## Consequences
 
-所有 `unsafe` 与 COM 代码集中在 `island-win`；纯逻辑放在 `island-core` 以保证可在任何平台测试。
+桌面渲染和输入的 Windows 调用集中在 `island-win`，纯逻辑放在 `island-core`。独立偏好窗口使用 [GPUI](0013-gpui-preferences-window.md)，不参与桌面 Island 的帧循环。

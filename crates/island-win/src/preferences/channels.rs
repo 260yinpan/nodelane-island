@@ -76,16 +76,17 @@ impl Tile {
             if renderer.is_none() {
                 *renderer = PreviewRenderer::new().ok();
             }
-            renderer
+            let pixels = renderer
                 .as_mut()?
-                .image(
+                .pixels(
                     &self.source,
                     self.presentation,
                     self.level,
                     self.scale,
                     STAGE_HEIGHT,
                 )
-                .ok()
+                .ok()?;
+            super::render_image(pixels.width, pixels.height, pixels.bgra)
         });
     }
 }

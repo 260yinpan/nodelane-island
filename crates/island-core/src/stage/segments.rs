@@ -76,28 +76,9 @@ impl<M: TextMeasurer> Stage<M> {
         }
     }
 
-    fn segment_layout(&mut self, owner: &Owner, form: Form) -> Arc<Layout> {
-        if matches!(form, Form::Overflow(_) | Form::Selector) {
-            return self.more.clone();
-        }
-        let peer = match owner {
-            Owner::Activity(id) => LayoutPeer::Match(Form::Expanded(
-                self.arbiter
-                    .activity(id)
-                    .expect("visible Activity")
-                    .views
-                    .expanded
-                    .size
-                    .into(),
-            )),
-            Owner::Alert(_) | Owner::Overflow(_) => LayoutPeer::None,
-        };
-        self.layout(owner, form, peer)
-    }
-
     fn segment_plan(&mut self, owner: Owner, form: Form) -> SegmentPlan {
         SegmentPlan {
-            layout: self.segment_layout(&owner, form),
+            layout: self.layout(&owner, form, None),
             accent: self.accent(&owner),
             owner,
             form,
@@ -106,7 +87,7 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     fn change_form(&mut self, p: &mut SegmentPlan, form: Form) {
-        p.layout = self.segment_layout(&p.owner, form);
+        p.layout = self.layout(&p.owner, form, None);
         p.form = form;
     }
 
@@ -178,7 +159,7 @@ impl<M: TextMeasurer> Stage<M> {
                 };
                 let mut p = self.segment_plan(owners.pop().expect("one Segment"), form);
                 if let Some((_, tier)) = expanded {
-                    p.layout = self.layout(&p.owner, form, LayoutPeer::Omit(tier));
+                    p.layout = self.layout(&p.owner, form, Some(tier));
                 }
                 let size = p.layout.size;
                 if let Some(mut entry) = entry {
@@ -302,7 +283,7 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     fn omit_migrated(&mut self, p: &mut SegmentPlan, tier: ExpandedTier) {
-        p.layout = self.layout(&p.owner, p.form, LayoutPeer::Omit(tier));
+        p.layout = self.layout(&p.owner, p.form, Some(tier));
         if p.form == Form::Minimal && !p.layout.has_elements() {
             Arc::make_mut(&mut p.layout).size.width = 0.;
         }

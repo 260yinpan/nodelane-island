@@ -1,6 +1,6 @@
 //! Slot-constrained View layout. All rectangles are local to the Blob's top-left.
 use crate::{
-    activity::{ActivityViews, ExpandedTier},
+    activity::{ActivityViews, ExpandedTier, Presentation},
     view::*,
 };
 use std::{collections::HashSet, sync::Arc};
@@ -75,14 +75,25 @@ pub enum Slot {
 pub struct ViewPath {
     pub slot: Slot,
     pub children: Arc<[usize]>,
+    pub generation: u64,
+}
+
+impl ViewPath {
+    /// 同一代、同一呈现内可按 Key 重排；重载接管外观时不能接管旧点击。
+    pub fn same_scope(&self, other: &Self) -> bool {
+        let presentation = |slot| match slot {
+            Slot::CompactLeading | Slot::CompactTrailing | Slot::Overflow => Presentation::Compact,
+            Slot::Minimal => Presentation::Minimal,
+            Slot::Leading | Slot::Center | Slot::Trailing | Slot::Bottom => Presentation::Expanded,
+        };
+        self.generation == other.generation && presentation(self.slot) == presentation(other.slot)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Identity {
     Key(Key),
-    Image(u64),
-    Symbol(Arc<str>, Color),
-    /// Relative path inside a migrating keyed container.
+    /// 未指定 Key 的后代按相对路径随最近的带 Key 容器迁移。
     Child(Key, Arc<[usize]>),
 }
 
@@ -143,59 +154,10 @@ pub struct Layout {
     pub size: Size,
     pub radius: f32,
     pub primitives: Vec<Primitive>,
-    identities: HashSet<Identity>,
-    // Automatic identities in paint order and the visible containers that can claim them.
-    media: Vec<usize>,
-    containers: Vec<(Key, ViewPath)>,
+    // 只记录实际排入 Slot 的 Key，避免在锚点上省略被裁掉的目标。
+    keys: HashSet<Key>,
 }
 impl Layout {
-    pub(crate) fn has_keyed_media(&self) -> bool {
-        !self.media.is_empty() && !self.containers.is_empty()
-    }
-
-    /// Resolve automatic identities against visible keyed subtrees in the other
-    /// Presentation. This reuses measured rectangles and cached text runs.
-    pub(crate) fn scoped_to(&self, peer: &Layout) -> Option<Self> {
-        let containers: Vec<_> = self
-            .containers
-            .iter()
-            .filter(|(key, _)| peer.identities.contains(&Identity::Key(key.clone())))
-            .collect();
-        if containers.is_empty() {
-            return None;
-        }
-        let mut layout = self.clone();
-        layout
-            .identities
-            .retain(|id| !matches!(id, Identity::Image(_) | Identity::Symbol(..)));
-        for &index in &self.media {
-            let p = &mut layout.primitives[index];
-            // Containers are in preorder. Among ancestors the last match is the nearest.
-            let scope = containers.iter().rev().find_map(|(key, path)| {
-                if path.slot != p.path.slot {
-                    return None;
-                }
-                p.path
-                    .children
-                    .strip_prefix(path.children.as_ref())
-                    .map(|relative| Identity::Child(key.clone(), relative.into()))
-            });
-            let id = scope.unwrap_or_else(|| match &p.paint {
-                Paint::Image(i) => Identity::Image(i.source_hash),
-                Paint::Symbol(s) => {
-                    Identity::Symbol(s.name.clone(), s.color.unwrap_or(Color::TEXT_PRIMARY))
-                }
-                _ => unreachable!("only automatic Image and Symbol identities are recorded"),
-            });
-            p.id = if layout.identities.insert(id.clone()) {
-                NodeId::Stable(id)
-            } else {
-                NodeId::Path(p.path.clone())
-            };
-        }
-        Some(layout)
-    }
-
     pub fn has_elements(&self) -> bool {
         !self.primitives.is_empty()
     }
@@ -355,8 +317,8 @@ impl Node<'_> {
 struct Measure<'a> {
     text: &'a dyn TextMeasurer,
     tier: Option<ExpandedTier>,
-    seen: HashSet<Identity>,
-    omit: Option<&'a HashSet<Identity>>,
+    seen: HashSet<Key>,
+    omit: Option<&'a HashSet<Key>>,
 }
 impl<'a> Measure<'a> {
     fn new(
@@ -368,11 +330,26 @@ impl<'a> Measure<'a> {
             text,
             tier,
             seen: HashSet::new(),
-            omit: expanded.map(|l| &l.identities),
+            omit: expanded.map(|l| &l.keys),
         }
     }
     fn root<'v>(&mut self, view: Option<&'v View>, slot: Slot, width: f32) -> Option<Node<'v>> {
         self.node(view?, slot, &mut Vec::new(), None, Axis::Horizontal, width)
+    }
+
+    // 迁走的子树不参与测量，但其 Key 仍占原树序，避免重复按钮误接隐藏按钮的回调。
+    fn reserve_descendants(&mut self, view: &View) {
+        let children = match &view.kind {
+            ViewKind::HStack(s) | ViewKind::VStack(s) | ViewKind::ZStack(s) => {
+                s.children.as_slice()
+            }
+            ViewKind::Button { child, .. } => std::slice::from_ref(child.as_ref()),
+            _ => return,
+        };
+        for child in children {
+            self.seen.extend(child.common.key.iter().cloned());
+            self.reserve_descendants(child);
+        }
     }
 
     fn node<'v>(
@@ -384,26 +361,20 @@ impl<'a> Measure<'a> {
         parent_axis: Axis,
         width: f32,
     ) -> Option<Node<'v>> {
-        let identity = if let Some(key) = &view.common.key {
-            Some(Identity::Key(key.clone()))
-        } else {
-            match &view.kind {
-                ViewKind::Image(i) => Some(Identity::Image(i.source.source_hash)),
-                ViewKind::Symbol(s) => Some(Identity::Symbol(
-                    s.name.clone(),
-                    s.color.unwrap_or(Color::TEXT_PRIMARY),
-                )),
-                _ => parent_key
-                    .map(|(key, depth)| Identity::Child(key.clone(), path[depth..].into())),
+        // 与按钮路由一致：同一 Presentation 内只有树序首个 Key 有稳定身份。
+        let stable = match &view.common.key {
+            Some(key) if self.seen.insert(key.clone()) => {
+                if self.omit.is_some_and(|keys| keys.contains(key)) {
+                    self.reserve_descendants(view);
+                    return None;
+                }
+                Some(Identity::Key(key.clone()))
+            }
+            Some(_) => None,
+            None => {
+                parent_key.map(|(key, depth)| Identity::Child(key.clone(), path[depth..].into()))
             }
         };
-        let stable = identity.filter(|id| self.seen.insert(id.clone()));
-        if stable
-            .as_ref()
-            .is_some_and(|id| self.omit.is_some_and(|omit| omit.contains(id)))
-        {
-            return None;
-        }
         let parent_key = match &stable {
             Some(Identity::Key(k)) => Some((k, path.len())),
             _ => parent_key,
@@ -411,11 +382,18 @@ impl<'a> Measure<'a> {
         let full_path = ViewPath {
             slot,
             children: path.as_slice().into(),
+            generation: match view.kind {
+                ViewKind::Button { generation, .. } => generation,
+                _ => 0,
+            },
         };
         let p = view.common.padding;
         let frame = view.common.frame;
-        let width =
-            (frame.width.unwrap_or(width).min(width) - p.left.max(0.) - p.right.max(0.)).max(0.);
+        let width = match frame.width {
+            Width::Fixed(w) => w.min(width),
+            _ => width,
+        };
+        let width = (width - p.left.max(0.) - p.right.max(0.)).max(0.);
         let mut children = Vec::new();
         let mut flex_x = false;
         let mut flex_y = false;
@@ -461,10 +439,13 @@ impl<'a> Measure<'a> {
                 parent_axis.size(min.max(0.), 0.)
             }
             ViewKind::Text(t) => self.text.measure(&t.content, t.style, width, self.lines(t)),
-            ViewKind::Symbol(s) => square(s.size.unwrap_or(16.0)),
-            ViewKind::Image(i) => i.size.unwrap_or_else(|| {
+            ViewKind::Symbol(s) if s.badge.is_none() => square(s.size.unwrap_or(16.)),
+            ViewKind::Image(Image {
+                size: Some(size), ..
+            }) => *size,
+            ViewKind::Image(_) | ViewKind::Symbol(_) => {
                 square(top.unwrap_or(if slot == Slot::Minimal { 22. } else { 20. }))
-            }),
+            }
             ViewKind::Ring(_) => square(22.0),
             ViewKind::Progress(_) => {
                 flex_x = true;
@@ -484,11 +465,14 @@ impl<'a> Measure<'a> {
                 Size::new(inner.width.max(min), inner.height.max(min))
             }
         };
+        // fill 以零为基宽参与栈分配，长文案不会挤占相邻列。
+        let (width, flex_x) = match frame.width {
+            Width::Intrinsic => (natural.width + p.left.max(0.) + p.right.max(0.), flex_x),
+            Width::Fixed(w) => (w, false),
+            Width::Fill => (0., true),
+        };
         let size = Size::new(
-            frame
-                .width
-                .unwrap_or(natural.width + p.left.max(0.) + p.right.max(0.))
-                .max(0.),
+            width.max(0.),
             frame
                 .height
                 .unwrap_or(natural.height + p.top.max(0.) + p.bottom.max(0.))
@@ -503,7 +487,7 @@ impl<'a> Measure<'a> {
             path: full_path,
             children,
             size,
-            flex_x: flex_x && frame.width.is_none(),
+            flex_x,
             flex_y: flex_y && frame.height.is_none(),
         })
     }
@@ -530,21 +514,17 @@ impl<'a> Measure<'a> {
         if rect.width <= 0. || rect.height <= 0. {
             return;
         }
-        if let NodeId::Stable(id) = &n.id {
-            out.identities.insert(id.clone());
-            if let Identity::Key(key) = id
-                && matches!(
-                    n.view.kind,
-                    ViewKind::HStack(_)
-                        | ViewKind::VStack(_)
-                        | ViewKind::ZStack(_)
-                        | ViewKind::Button { .. }
-                )
-            {
-                out.containers.push((key.clone(), n.path.clone()));
-            }
+        if let NodeId::Stable(Identity::Key(key)) = &n.id {
+            out.keys.insert(key.clone());
         }
         let mut radius = 0.;
+        let cover_radius = || match self.tier {
+            Some(ExpandedTier::S) => 14.,
+            Some(ExpandedTier::M | ExpandedTier::L) => 16.,
+            Some(ExpandedTier::Xl) => 20.,
+            None if n.size == square(22.) => concentric_radius(17., 6.),
+            None => 6.,
+        };
         let paint = match &n.view.kind {
             ViewKind::HStack(s) | ViewKind::VStack(s) | ViewKind::ZStack(s) => {
                 let axis = match n.view.kind {
@@ -592,16 +572,24 @@ impl<'a> Measure<'a> {
                 })
             }
             ViewKind::Image(i) => {
-                radius = i.corner.unwrap_or_else(|| match self.tier {
-                    Some(ExpandedTier::S) => 14.,
-                    Some(ExpandedTier::M | ExpandedTier::L) => 16.,
-                    Some(ExpandedTier::Xl) => 20.,
-                    None if n.size == square(22.) => concentric_radius(17., 6.),
-                    None => 6.,
-                });
+                radius = i.corner.unwrap_or_else(cover_radius);
                 Paint::Image(i.source.clone())
             }
-            ViewKind::Symbol(s) => Paint::Symbol(s.clone()),
+            ViewKind::Symbol(s) => {
+                let mut symbol = s.clone();
+                let glyph = if symbol.badge.is_some() {
+                    radius = cover_radius();
+                    match self.tier {
+                        Some(ExpandedTier::Xl) => 28.,
+                        Some(_) => 24.,
+                        None => 16.,
+                    }
+                } else {
+                    16.
+                };
+                symbol.size = Some(s.size.unwrap_or(glyph).min(rect.width).min(rect.height));
+                Paint::Symbol(symbol)
+            }
             ViewKind::Canvas(c) => Paint::Canvas(c.clone()),
             ViewKind::Progress(p) => {
                 radius = rect.height * 0.5;
@@ -616,9 +604,6 @@ impl<'a> Measure<'a> {
                 Paint::Button(*accent)
             }
         };
-        if n.view.common.key.is_none() && matches!(paint, Paint::Image(_) | Paint::Symbol(_)) {
-            out.media.push(out.primitives.len());
-        }
         out.primitives.push(Primitive {
             id: n.id.clone(),
             path: n.path.clone(),
@@ -711,8 +696,17 @@ fn edge_padding(n: &Node<'_>, leading: bool) -> f32 {
         {
             6.
         }
-        ViewKind::Image(i) if n.size == square(22.) && i.corner.is_none() => 6.,
-        ViewKind::Image(_) if n.size == square(20.) => 10.,
+        ViewKind::Image(Image { corner: None, .. })
+        | ViewKind::Symbol(Symbol { badge: Some(_), .. })
+            if n.size == square(22.) =>
+        {
+            6.
+        }
+        ViewKind::Image(_) | ViewKind::Symbol(Symbol { badge: Some(_), .. })
+            if n.size == square(20.) =>
+        {
+            10.
+        }
         _ => 12.,
     }
 }
@@ -738,22 +732,11 @@ pub fn compact(
     max_width: f32,
     kind: CompactKind,
     anchor: Option<&Layout>,
-    peek: bool,
     text: &dyn TextMeasurer,
 ) -> Layout {
     let mut m = Measure::new(text, None, anchor);
-    let fallback = peek && views.compact_leading.is_none() && views.compact_trailing.is_none();
-    let (leading, trailing) = if fallback {
-        (
-            m.root(views.expanded.leading.as_ref(), Slot::Leading, 132.),
-            m.root(views.expanded.center.as_ref(), Slot::Center, 132.),
-        )
-    } else {
-        (
-            m.root(views.compact_leading.as_ref(), Slot::CompactLeading, 132.),
-            m.root(views.compact_trailing.as_ref(), Slot::CompactTrailing, 132.),
-        )
-    };
+    let leading = m.root(views.compact_leading.as_ref(), Slot::CompactLeading, 132.);
+    let trailing = m.root(views.compact_trailing.as_ref(), Slot::CompactTrailing, 132.);
     let slot_width = |n: Option<&Node<'_>>| {
         n.map_or(0., |n| {
             if n.flex_x {
@@ -915,24 +898,6 @@ pub fn expanded(
     views: &ActivityViews,
     tier: ExpandedTier,
     monitor_width: f32,
-    alert: bool,
-    text: &dyn TextMeasurer,
-) -> Layout {
-    let layout = expanded_layout(views, tier, monitor_width, alert, text);
-    if layout.has_keyed_media() {
-        let source = compact(views, monitor_width, CompactKind::Single, None, alert, text);
-        if let Some(scoped) = layout.scoped_to(&source) {
-            return scoped;
-        }
-    }
-    layout
-}
-
-pub(crate) fn expanded_layout(
-    views: &ActivityViews,
-    tier: ExpandedTier,
-    monitor_width: f32,
-    alert: bool,
     text: &dyn TextMeasurer,
 ) -> Layout {
     let v = &views.expanded;
@@ -948,17 +913,18 @@ pub(crate) fn expanded_layout(
     let lw = spec.row.min(room);
     // Reserve the flexible center's 120 DIP minimum while there is room after the leading Slot.
     let max_trailing = (room - lw - 120.).clamp(0., 88.);
-    let fallback = alert
-        && v.leading.is_none()
-        && v.trailing.is_none()
-        && v.center.is_none()
-        && v.bottom.is_none();
     // Tree order across Slots is leading, center, trailing, bottom.
     let center = m.root(v.center.as_ref(), Slot::Center, (room - lw).max(0.));
     let trailing = m.root(v.trailing.as_ref(), Slot::Trailing, max_trailing);
     let tw = trailing
         .as_ref()
-        .map_or(36., |n| n.size.width.clamp(36., 88.))
+        .map_or(36., |n| {
+            if n.flex_x {
+                88.
+            } else {
+                n.size.width.clamp(36., 88.)
+            }
+        })
         .min(max_trailing);
     let center_rect = Rect::new(x + lw + gap, spec.y, (room - lw - tw).max(0.), spec.row);
     m.slot(
@@ -967,38 +933,7 @@ pub(crate) fn expanded_layout(
         Align::Center,
         &mut out,
     );
-    if fallback {
-        // Preserve original snapshot paths for Button callbacks in the synthesized HStack.
-        let l = m.root(
-            views.compact_leading.as_ref(),
-            Slot::CompactLeading,
-            center_rect.width,
-        );
-        let t = m.root(
-            views.compact_trailing.as_ref(),
-            Slot::CompactTrailing,
-            center_rect.width,
-        );
-        let nodes: Vec<_> = l.into_iter().chain(t).collect();
-        let space = StackSpace::new(&nodes, Axis::Horizontal, center_rect.width, 6.);
-        let mut x = center_rect.x;
-        for n in nodes {
-            let width = space.length(&n);
-            m.slot(
-                Some(n),
-                Rect {
-                    x,
-                    width,
-                    ..center_rect
-                },
-                Align::Start,
-                &mut out,
-            );
-            x += width + space.gap;
-        }
-    } else {
-        m.slot(center, center_rect, Align::Start, &mut out);
-    }
+    m.slot(center, center_rect, Align::Start, &mut out);
     m.slot(
         trailing,
         Rect::new(w - x - tw, spec.y, tw, spec.row),

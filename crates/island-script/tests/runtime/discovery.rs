@@ -26,6 +26,7 @@ fn installs_luals_restores_stale_files_and_preserves_identical_files() {
     let sdk = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/lua");
     let files = [
         "island.d.lua",
+        "island/presentation.lua",
         "island/http.d.lua",
         "island/process.d.lua",
         "island/utf8.d.lua",
@@ -221,7 +222,7 @@ assert(s.enabled == "plugin setting" and s.priority == nil and s.channels == nil
 assert(s.options.width == 0.5 and s.options.color == "#123456")
 assert(#s.rows == 1 and s.rows[1].n == 5 and s.rows[1].flag == false)
 assert(s.stamp == "2001-02-03T04:05:06Z" and s.limit == 9223372036854775807LL)
-assert(s.caption == "first\n==/Settings==\nlast" and s.extra == true)
+assert(s.caption == "first\n==/Settings==\nlast" and s.extra == true and s.unknown == nil)
 island.activity { id = "original" }
 "##;
     fs::write(&source, format!("\u{feff}{}", script.replace('\n', "\r\n"))).unwrap();
@@ -244,6 +245,7 @@ break_fullscreen = true
 options.width = 0.5
 rows = [ { n = 5, flag = false } ]
 extra = true
+unknown = "private"
 "#,
     )
     .unwrap();

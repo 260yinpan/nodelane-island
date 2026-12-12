@@ -9,8 +9,8 @@ mod support;
 
 use island_core::{
     activity::{
-        ActivityId, ActivityViews, AlertEndReason, AlertSnapshot, BANNER_DURATION, ChannelPolicy,
-        DEFAULT_ALERT_TTL, ExpandedSize, ExpandedTier, HostCommand, InterruptionLevel, Residency,
+        ActivityId, ActivityViews, AlertEndReason, AlertSnapshot, ChannelPolicy, DEFAULT_ALERT_TTL,
+        ExpandedSize, ExpandedTier, HostCommand, InterruptionLevel, Residency,
     },
     arbiter::Owner,
     layout::{self, CompactKind, Identity, Layout, Monospace, NodeId, Paint, Primitive, Slot},
@@ -268,7 +268,7 @@ impl Battery {
 }
 
 fn compact(views: &ActivityViews, anchor: Option<&Layout>) -> Layout {
-    layout::compact(views, 1920., CompactKind::Single, anchor, false, &Monospace)
+    layout::compact(views, 1920., CompactKind::Single, anchor, &Monospace)
 }
 
 #[track_caller]
@@ -296,21 +296,11 @@ fn alert(commands: Vec<HostCommand>, pct: u8) -> AlertSnapshot {
         Slot::CompactTrailing,
         &format!("{pct}%"),
     );
-    // Disable the Compact fallback to require a real Expanded View, even for peek.
-    let expanded = layout::expanded(
-        &a.views,
-        a.views.expanded.size.into(),
-        1920.,
-        false,
-        &Monospace,
-    );
+    let expanded = layout::expanded(&a.views, a.views.expanded.size.into(), 1920., &Monospace);
     assert!(expanded.has_elements());
     if a.channel.as_ref() == "low" {
         text_at(&expanded, Slot::Center, &format!("剩余 {pct}%"));
-        assert_eq!(
-            (a.duration, a.ttl),
-            (Some(BANNER_DURATION), DEFAULT_ALERT_TTL)
-        );
+        assert_eq!((a.duration, a.ttl), (None, DEFAULT_ALERT_TTL));
         assert_eq!(a.accent, Some(Color::SEMANTIC_WARNING));
     }
     a
@@ -332,7 +322,7 @@ fn check_level(commands: &[HostCommand], pct: u8) -> Layout {
             .any(|p| p.path.slot == Slot::CompactLeading && matches!(p.paint, Paint::Symbol(_)))
     );
     text_at(&source, Slot::CompactTrailing, &format!("{pct}%"));
-    let expanded = layout::expanded(&s.views, ExpandedTier::M, 1920., false, &Monospace);
+    let expanded = layout::expanded(&s.views, ExpandedTier::M, 1920., &Monospace);
     assert!(compact(&s.views, Some(&expanded)).primitives.is_empty());
     assert!(layout::minimal(&s.views, None, &Monospace).has_elements());
     assert!(
@@ -365,15 +355,30 @@ fn check_critical_layout(a: &AlertSnapshot) -> Layout {
         (&*metric.content, metric.color),
         ("8%", Some(Color::SEMANTIC_DESTRUCTIVE))
     );
-    let expanded = layout::expanded(&a.views, ExpandedTier::Xl, 1920., true, &Monospace);
-    assert!(
-        expanded
+    // 用户在横幅与强提醒间切换时，复用同一份快照，徽标与关闭按钮按实际 Slot 排版。
+    for (tier, width, side, radius, glyph, row) in [
+        (ExpandedTier::L, 1920., 56., 16., 24., 340.),
+        (ExpandedTier::L, 320., 56., 16., 24., 248.),
+        (ExpandedTier::Xl, 1920., 64., 20., 28., 432.),
+    ] {
+        let layout = layout::expanded(&a.views, tier, width, &Monospace);
+        let badge = layout
             .primitives
             .iter()
-            .any(|p| p.path.slot == Slot::Leading
-                && matches!(p.paint, Paint::Canvas(_))
-                && p.rect == Rect::new(24., 20., 64., 64.))
-    );
+            .find(|p| p.path.slot == Slot::Leading)
+            .unwrap();
+        assert_eq!(
+            (badge.rect.width, badge.rect.height, badge.radius),
+            (side, side, radius)
+        );
+        assert!(
+            matches!(&badge.paint, Paint::Symbol(s) if s.badge.is_some() && s.size == Some(glyph))
+        );
+        let button = dismiss_button(&layout);
+        assert_eq!(button.paint, Paint::Button(None));
+        assert_eq!((button.rect.width, button.rect.height), (row, 38.));
+    }
+    let expanded = layout::expanded(&a.views, ExpandedTier::Xl, 1920., &Monospace);
     assert!(
         expanded
             .primitives
@@ -420,40 +425,23 @@ fn absent_or_unknown_battery_is_silent_and_withdraws_existing_publications() {
 fn plugged_samples_show_the_supply_state_in_level_and_charging() {
     let (b, _) = Battery::start("dc 80", &[]);
     let idle = "电源供电，未在充电";
-    for (sample, pct, title, sub, label, alert_sub) in [
-        ("idle 80", 80, "电源已接通", idle, "已接通", idle),
-        (
-            "ac-discharging 80",
-            80,
-            "电源已接通",
-            "供电不足，电池仍在放电",
-            "已接通",
-            idle,
-        ),
-        (
-            "ac 80",
-            80,
-            "正在充电",
-            "正在为电池充电",
-            "充电中",
-            "正在充电",
-        ),
-        (
-            "ac 100",
-            100,
-            "电源已接通",
-            "电池已充满",
-            "已充满",
-            "电池已充满",
-        ),
+    for (sample, pct, sub, alert_sub) in [
+        ("idle 80", 80, idle, idle),
+        ("ac-discharging 80", 80, "供电不足，电池仍在放电", idle),
+        ("ac 80", 80, "正在充电", "正在充电"),
+        ("ac 100", 100, "电池已充满", "电池已充满"),
     ] {
         let commands = b.sample(sample, &[Alert("charging")]);
         let expanded = check_level(&commands, pct);
-        text_at(&expanded, Slot::Center, title);
+        text_at(&expanded, Slot::Center, "电源已接通");
         text_at(&expanded, Slot::Center, sub);
         let charging = alert(commands, pct);
-        text_at(&compact(&charging.views, None), Slot::CompactLeading, label);
-        let expanded = layout::expanded(&charging.views, ExpandedTier::S, 1920., false, &Monospace);
+        text_at(
+            &compact(&charging.views, None),
+            Slot::CompactLeading,
+            "已连接电源",
+        );
+        let expanded = layout::expanded(&charging.views, ExpandedTier::S, 1920., &Monospace);
         text_at(&expanded, Slot::Center, alert_sub);
         b.sample("dc 80", &[Dismiss("charging")]);
     }
@@ -477,14 +465,14 @@ fn level_only_publishes_when_the_displayed_estimate_or_other_state_changes() {
 fn acknowledging_a_cold_start_critical_latches_low_until_it_rearms() {
     let (b, startup) = Battery::start("dc 10", &[Alert("critical")]);
     let critical = alert(startup, 10);
-    let expanded = layout::expanded(&critical.views, ExpandedTier::Xl, 1920., true, &Monospace);
+    let expanded = layout::expanded(&critical.views, ExpandedTier::Xl, 1920., &Monospace);
     b.click_dismiss(&critical, &expanded);
     b.sample("dc 11", &[]);
     b.sample("dc 22", &[]);
     b.sample("dc 20", &[]);
     b.sample("dc 23", &[]);
     let low = alert(b.sample("dc 20", &[Alert("low")]), 20);
-    let expanded = layout::expanded(&low.views, ExpandedTier::S, 1920., true, &Monospace);
+    let expanded = layout::expanded(&low.views, ExpandedTier::S, 1920., &Monospace);
     b.click_dismiss(&low, &expanded);
     b.sample("dc 19", &[]);
     b.unload();
@@ -510,7 +498,7 @@ fn low_rearms_at_23_and_critical_can_be_acknowledged_by_its_layout_key() {
         b.sample("dc 10 300", &[Dismiss("low"), Alert("critical")]),
         10,
     );
-    let expanded = layout::expanded(&first.views, ExpandedTier::Xl, 1920., true, &Monospace);
+    let expanded = layout::expanded(&first.views, ExpandedTier::Xl, 1920., &Monospace);
     text_at(&expanded, Slot::Bottom, "预计剩余 5 分钟");
     let updated = alert(b.sample("dc 8", &[Alert("critical")]), 8);
     assert_eq!(first.id, updated.id);
@@ -546,7 +534,7 @@ fn live_settings_reclassify_the_current_sample_and_move_the_critical_rearm_bound
 }
 
 #[test]
-fn settings_normalize_both_thresholds_at_startup_and_on_update() {
+fn header_defaults_recover_invalid_thresholds_and_equal_thresholds_fire_only_critical() {
     let files = fixture();
     fs::write(
         files.dir.join("config.toml"),
@@ -560,14 +548,7 @@ fn settings_normalize_both_thresholds_at_startup_and_on_update() {
         text_at(&expanded, Slot::Bottom, &format!("告急提醒 {critical}%"));
     };
     check(&startup, 20, 10);
-    check(&b.settings("26.9", 3.8, &[]), 26, 3);
-    check(&b.settings(125, -2, &[Alert("low")]), 100, 0);
-    check(
-        &b.settings(f64::INFINITY, f64::NAN, &[Dismiss("low")]),
-        20,
-        10,
-    );
-    check(&b.settings(8, 10, &[]), 10, 10);
+    check(&b.settings(10, 10, &[]), 10, 10);
     b.sample("dc 11", &[]);
     b.sample("dc 10", &[Alert("critical")]);
     b.unload();

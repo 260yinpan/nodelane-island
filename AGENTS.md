@@ -12,6 +12,7 @@ Island：仅面向 **Windows 11（Build 22000+）** 的单实例 Rust 桌面灵�
 | 阶段目标与退出条件 | [docs/ROADMAP.md](docs/ROADMAP.md) |
 | crate 分层、线程、帧循环、渲染、窗口/命中测试、插件运行时与 Windows 陷阱 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
 | 尺寸（DIP）、颜色、字号、弹簧参数、状态转场、交互时序 | [docs/design/visual-and-motion.md](docs/design/visual-and-motion.md)（禁止在代码里自造数值） |
+| 插件自由排版、可选呈现令牌与动作语义 | [docs/design/plugin-presentation.md](docs/design/plugin-presentation.md) · [sdk/lua/island/presentation.lua](sdk/lua/island/presentation.lua) |
 | `Island 插件与偏好` 信息架构、两层偏好契约、视觉 Token 与交互规范 | [docs/design/preferences-and-plugins.md](docs/design/preferences-and-plugins.md) |
 | 插件 Lua 签名 / C ABI / 概念与示例 | [sdk/lua/island.d.lua](sdk/lua/island.d.lua) · [sdk/include/island.h](sdk/include/island.h) · [docs/PLUGIN_API.md](docs/PLUGIN_API.md) |
 | 既有技术选型（推翻须写新 ADR 并删旧文件） | [docs/adr/](docs/adr/) |
