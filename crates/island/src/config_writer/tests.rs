@@ -438,6 +438,45 @@ fn concurrent_writers_merge_from_disk_and_locked_replacement_is_retryable() -> R
 }
 
 #[test]
+fn plugin_dirs_check_the_original_only_at_acceptance() -> Result<()> {
+    let f = Fixture::new()?;
+    let path = f.config();
+    let writer = ConfigWriter::start(path.clone(), thresholds, |_, _| {}, |_| {})?;
+    let directories =
+        |paths: &[&str]| Value::Array(paths.iter().copied().map(Value::from).collect());
+    let change =
+        |paths: &[&str]| ConfigEdit::new(&["plugin_dirs"], None, Some(&directories(paths)));
+    fs::write(&path, "plugin_dirs = ['A', 'B']")?;
+    let original = writer.overrides()?.remove("plugin_dirs");
+    assert_eq!(original, Some(directories(&["A", "B"])));
+    // 模拟后台核对新增路径期间，用户已在文件中移除 A。
+    let stale = change(&["A", "B", "新增"]);
+    fs::write(&path, "plugin_dirs = ['B']")?;
+    let result = writer.submit_if_current(stale, original);
+    assert_eq!(writer.overrides()?["plugin_dirs"], directories(&["B"]));
+    assert!(result.unwrap_err().to_string().contains("重试"));
+    assert!(writer.submit_if_current(change(&["新增"]), None).is_err());
+    assert!(!writer.flush()?);
+
+    // 允许手写，阻止防抖到期时替换文件，确保第二次核对看到的是待写编辑。
+    let pinned = File::options().read(true).share_mode(3).open(&path)?;
+    let current = writer.overrides()?.remove("plugin_dirs");
+    writer.submit_if_current(change(&["B", "新增"]), current.clone())?;
+    assert!(
+        writer
+            .submit_if_current(change(&["其他"]), current)
+            .is_err()
+    );
+    fs::write(&path, "plugin_dirs = ['外改']\nmanual = true")?;
+    drop(pinned);
+    writer.flush()?;
+    let saved: Table = fs::read_to_string(path)?.parse()?;
+    assert_eq!(saved["plugin_dirs"], directories(&["B", "新增"]));
+    assert_eq!(saved["manual"].as_bool(), Some(true));
+    Ok(())
+}
+
+#[test]
 fn policy_rescan_keeps_the_last_delivered_value_until_the_next_push() -> Result<()> {
     let f = Fixture::new()?;
     let path = f.config();

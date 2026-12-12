@@ -552,7 +552,10 @@ fn installed_window_tracks_sessions_previews_and_shared_writes() -> Result<()> {
 #[test]
 fn directory_commands_use_latest_config() -> Result<()> {
     use island_core::{
-        prefs::window::ui::{Draw, Input, Theme, Ui},
+        prefs::window::{
+            DirectoryEdit,
+            ui::{Draw, Input, Theme, Ui},
+        },
         view::Size,
     };
     use std::os::windows::fs::OpenOptionsExt;
@@ -612,14 +615,10 @@ fn directory_commands_use_latest_config() -> Result<()> {
 
         let extra = dir.join("新增");
         fs::create_dir(&extra)?;
-        let add = Command::AddDirectoryPath(extra.clone());
-        window.dispatch(add.clone())?;
-        assert!(window.dispatch(add).is_err());
-        assert!(
-            window
-                .dispatch(Command::AddDirectoryPath(dir.join("plugins")))
-                .is_err()
-        );
+        let add = |path| Command::PluginDirs(DirectoryEdit::Add(path));
+        window.dispatch(add(extra.clone()))?;
+        assert!(window.dispatch(add(extra.clone())).is_err());
+        assert!(window.dispatch(add(dir.join("plugins"))).is_err());
         let expected = ["C".into(), "手写".into(), extra.clone()];
         assert_eq!(dirs()?, expected);
         let current = until(&mut window, |s| s.environment.plugin_dirs == expected);

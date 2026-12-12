@@ -16,7 +16,7 @@ use chrome::{Chrome, PENDING};
 use island_core::{
     ReducedMotionPolicy,
     prefs::window::{
-        Command, Snapshot, Target,
+        Command, DirectoryEdit, Snapshot, Target,
         ui::{EditKind, Input, Ui},
     },
     view::{Color, Rect, Size},
@@ -429,7 +429,7 @@ impl Page {
                     continue;
                 }
                 match chrome::pick_directory(hwnd) {
-                    Ok(Some(path)) => command = Command::AddDirectoryPath(path),
+                    Ok(Some(path)) => command = Command::PluginDirs(DirectoryEdit::Add(path)),
                     Ok(None) => continue,
                     Err(e) => {
                         self.snapshot.error = Some(format!("打开目录选择器失败：{e}").into());

@@ -255,11 +255,9 @@ impl Runtime {
 
     pub(super) fn directory(&self, change: DirectoryEdit) -> Result<()> {
         // 同一快照可连续发出多条命令，每次都在手写配置叠加待写编辑后重新定位。
-        let mut dirs: Vec<PathBuf> = self
-            .writers
-            .config
-            .overrides()?
-            .remove("plugin_dirs")
+        let original = self.writers.config.overrides()?.remove("plugin_dirs");
+        let mut dirs: Vec<PathBuf> = original
+            .clone()
             .map(Value::try_into)
             .transpose()?
             .unwrap_or_default();
@@ -311,10 +309,11 @@ impl Runtime {
                 Ok(Value::from(path))
             })
             .collect::<Result<Vec<_>>>()?;
-        self.submit(vec![edit(
-            &["plugin_dirs"],
-            Value::Array(vec![]),
-            Value::Array(paths),
-        )])
+        // 路径解析可能耗时，留在偏好后台线程；让写入器在受理时再核对原值。
+        let change = edit(&["plugin_dirs"], Value::Array(vec![]), Value::Array(paths));
+        self.writable()?;
+        self.writers.config.submit_if_current(change, original)?;
+        self.supervisor.refresh_preferences();
+        Ok(())
     }
 }
