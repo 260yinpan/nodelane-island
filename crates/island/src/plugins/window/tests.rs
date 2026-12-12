@@ -661,6 +661,45 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
 }
 
 #[test]
+fn write_protection_keeps_delivered_settings_when_reopening_detail() -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    isolated_window(|controls, dir| {
+        let config = dir.join("config.toml");
+        fs::write(&config, "")?;
+        // 允许模拟外部编辑，但阻止写入器在制造语法错误之前用原子替换完成落盘。
+        let pin = fs::File::options().read(true).share_mode(3).open(&config)?;
+        fs::write(dir.join("plugins/probe.lua"), PLUGIN)?;
+        let runtime = Arc::new(start_runtime(|_| true)?);
+        let mut window = Window::connect(controls, runtime.clone())?;
+        let detail = Command::Select(Some("probe".into()));
+        window.dispatch(detail.clone())?;
+        until(&mut window, |s| title(s).is_some());
+        window.dispatch(Command::Setting {
+            plugin: "probe".into(),
+            key: "count".into(),
+            value: Some(SettingValue::Integer(7)),
+        })?;
+        until(&mut window, |s| s.plugins[0].settings_revision > 0);
+        fs::write(&config, "[unfinished")?;
+        until(&mut window, |s| s.config_error.is_some());
+        window.dispatch(Command::Select(None))?;
+        assert!(window.snapshot().plugins[0].settings.is_empty());
+        window.dispatch(detail)?;
+        assert_eq!(
+            window.snapshot().plugins[0].settings["count"],
+            SettingValue::Integer(7)
+        );
+        drop(pin);
+        fs::write(config, "")?;
+        until(&mut window, |s| s.config_error.is_none());
+        drop(window);
+        Arc::into_inner(runtime).unwrap().supervisor.shutdown()?;
+        Ok(())
+    })
+}
+
+#[test]
 fn unavailable_disk_log_keeps_preferences_and_in_memory_diagnostics() -> Result<()> {
     isolated_window(|controls, dir| {
         let local = PathBuf::from(env::var_os("LOCALAPPDATA").unwrap());

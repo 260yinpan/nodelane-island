@@ -266,9 +266,17 @@ fn failed_source_replacement_keeps_the_running_generations_origin() {
     rt.until(|i| banner(i, &["shared", "启动失败"]));
     assert_eq!(rt.routes.generation("shared").unwrap().handle, generation);
     assert_eq!(rt.routes.plugin_spec("shared").unwrap().origin, old.origin);
+    let failed = rt.routes.diagnostics();
+    assert_eq!(failed.rejected.len(), 1);
+    assert_eq!(failed.rejected[0].path, new.join("init.lua"));
+    assert!(failed.rejected[0].reason.contains("old.lua"));
+    assert!(!failed.plugins[0].recent_log.is_empty());
     fs::remove_file(new.join("broken.dll")).unwrap();
     rt.until(|i| upsert(i, "shared", 80));
     assert_ne!(rt.routes.plugin_spec("shared").unwrap().origin, old.origin);
+    let switched = rt.routes.diagnostics();
+    assert_eq!(switched.rejected[0].path, old.source);
+    assert!(switched.plugins[0].recent_log.is_empty());
 }
 
 #[test]

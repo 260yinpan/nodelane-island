@@ -267,7 +267,14 @@ impl Diagnostics {
         let entry = catalog
             .entries
             .entry(spec.id.clone())
-            .and_modify(|entry| entry.spec = Arc::new(spec.clone()))
+            .and_modify(|entry| {
+                // 旧线程即使稍后才被放弃，日志和放弃计数也只归原来源。
+                if entry.spec.origin != spec.origin {
+                    entry.history = Arc::default();
+                    entry.launch_error = None;
+                }
+                entry.spec = Arc::new(spec.clone());
+            })
             .or_insert_with(|| Entry {
                 spec: Arc::new(spec.clone()),
                 history: Arc::default(),
@@ -286,6 +293,21 @@ impl Diagnostics {
             .entries
             .remove(plugin);
         self.changed();
+    }
+
+    pub fn failed_replacement(&self, candidate: &PluginSpec) {
+        let mut catalog = self.catalog.write().expect("plugin catalog");
+        let Catalog {
+            entries, rejected, ..
+        } = &mut *catalog;
+        if let Some(old) = entries.get(&candidate.id)
+            && old.spec.origin != candidate.origin
+        {
+            // 只移除被误列为冲突的在用入口；原文件本身的解析错误仍须展示。
+            let current = &old.spec.source;
+            rejected.retain(|r| r.path != *current || r.retains_source(current));
+            rejected.push(RejectedEntry::failed_replacement(candidate, current));
+        }
     }
 
     pub fn launch_error(&self, plugin: &str, error: Option<Arc<str>>) {
@@ -484,7 +506,10 @@ impl PluginRouter {
             .map(|entry| {
                 let id = &entry.spec.id;
                 let (generation, visible) = self.presentations(id);
-                let current = generation.as_deref();
+                // 目录快照与路由分两次读取。换源交接期间不能把新 VM 的能力挂到旧 Header。
+                let current = generation
+                    .as_deref()
+                    .filter(|g| Arc::ptr_eq(&entry.history, &g.history));
                 let active = current.filter(|g| g.is_active());
                 let activities = active
                     .map(|g| {
@@ -519,7 +544,8 @@ impl PluginRouter {
                 } else {
                     health(current, &entry, &log)
                 };
-                let recent_log = if include_log(id) {
+                let detail = include_log(id);
+                let recent_log = if detail {
                     log.iter().cloned().collect()
                 } else {
                     Vec::new()
@@ -532,8 +558,22 @@ impl PluginRouter {
                     .expect("reported Priorities")
                     .get(id)
                     .copied();
+                let mut spec = entry.spec;
+                // 实时 Settings 可能已送达、但尚未落盘就进入写保护。重进详情也从该代取回生效值。
+                if detail
+                    && snapshot.config_error.is_some()
+                    && let Some(g) = active
+                    && let Some((_, values)) = g
+                        .delivered_settings
+                        .lock()
+                        .expect("delivered Settings")
+                        .as_ref()
+                    && !crate::discovery::same_settings(values, &spec.settings)
+                {
+                    Arc::make_mut(&mut spec).settings.clone_from(values);
+                }
                 PluginDiagnostics {
-                    spec: entry.spec,
+                    spec,
                     health,
                     activities,
                     reported_priority,

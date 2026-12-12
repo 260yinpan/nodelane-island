@@ -687,6 +687,8 @@ impl Coordinator {
             spec.directory_plugin,
         )
         .inspect_err(|error| {
+            // 随后的 launch_error 会唤醒诊断订阅者，先纠正实际未加载的入口。
+            self.host.router.diagnostics.failed_replacement(&spec);
             if !spec.bundled()
                 && error.kind() == io::ErrorKind::InvalidData
                 && fs::read_to_string(&spec.source).is_ok_and(|s| s != spec.script.as_ref())

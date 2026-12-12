@@ -116,6 +116,19 @@ pub struct RejectedEntry {
 }
 
 impl RejectedEntry {
+    pub(crate) fn failed_replacement(candidate: &PluginSpec, current: &Path) -> Self {
+        Self {
+            path: candidate.source.clone(),
+            line: None,
+            reason: format!(
+                "@id {} 接管失败，保留原来源：{}",
+                candidate.id,
+                current.display()
+            ),
+            retain: None,
+        }
+    }
+
     fn new(path: &Path, error: ReadError) -> Self {
         Self {
             path: path.into(),
@@ -419,7 +432,7 @@ fn scan(
                     path: plugin.source,
                     line: Some(plugin.id_line),
                     reason: format!(
-                        "@id {} 冲突，已加载来源：{}",
+                        "@id {} 冲突，优先来源：{}",
                         plugin.id,
                         entry.get().source.display()
                     ),

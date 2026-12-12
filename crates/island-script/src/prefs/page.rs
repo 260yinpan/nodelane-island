@@ -472,7 +472,7 @@ impl Decoder {
                     high,
                     bounds: bounds(&t, low, high)?,
                     on_change: self.key(&t, "on_change")?,
-                on_reset: self.callback(&t, "on_reset", true)?,
+                    on_reset: self.callback(&t, "on_reset", true)?,
                 }
             }
             "page" | "subview" => {
