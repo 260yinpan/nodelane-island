@@ -131,7 +131,7 @@ fn form() -> Snapshot {
                         has_value: false,
                         masked_hint: None,
                         placeholder: None,
-                        on_change: ActionId::Named("secret".into()),
+                        on_change: ActionId::SecretNamed("secret".into()),
                         on_clear: ActionId::Named("clear".into()),
                     },
                 ],
@@ -488,8 +488,13 @@ fn gpui_offline_replacement_cannot_restore_or_submit_a_stale_secret() {
     });
     refresh_form(&prefs, &state);
     assert!(matches!(rx.try_recv(), Ok(Command::Select(Some(id))) if &*id == "offline"));
-    // A → 无设置的同 ID B → A；再分别覆盖只撤掉表单、只更换来源。
-    for (replace, remove) in [(true, true), (false, true), (true, false)] {
+    // A → 无设置的同 ID B → A；再分别覆盖只撤掉表单、只更换路径、只更换来源。
+    for (path, origin, remove) in [
+        (true, true, true),
+        (false, false, true),
+        (true, false, false),
+        (false, true, false),
+    ] {
         type_text(&prefs, true, "stale".into());
         assert!(probe(&prefs, |p, _, _| p
             .fields
@@ -499,8 +504,11 @@ fn gpui_offline_replacement_cannot_restore_or_submit_a_stale_secret() {
         {
             let mut s = state.lock().unwrap();
             let b = Arc::make_mut(&mut s.plugins).last_mut().unwrap();
-            if replace {
+            if path {
                 b.source = "other/offline.lua".into();
+            }
+            if origin {
+                b.origin = "replacement".into();
             }
             if remove {
                 b.schema = SettingsSchema::default();

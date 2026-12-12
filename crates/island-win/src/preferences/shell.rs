@@ -374,12 +374,12 @@ impl Panel {
             let old = self.snapshot.session.as_ref();
             let new = snapshot.session.as_ref();
             let changed = !Arc::ptr_eq(&snapshot.plugins, &self.snapshot.plugins);
-            fn source(s: &Snapshot) -> Option<&std::path::Path> {
+            fn source(s: &Snapshot) -> Option<(&str, &std::path::Path)> {
                 let id = s.detail.as_ref()?;
                 s.plugins
                     .iter()
                     .find(|p| &p.id == id)
-                    .map(|p| p.source.as_path())
+                    .map(|p| (p.origin.as_ref(), p.source.as_path()))
             }
             // 离线插件没有会话；同 ID 换源也必须在下一次排版或关窗前撤销旧凭据草稿。
             if self.snapshot.detail != snapshot.detail
