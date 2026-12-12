@@ -37,6 +37,10 @@ pub fn create_named_mutex(name: &str) -> Result<Option<OwnedHandle>, Error> {
 pub struct Event(OwnedHandle);
 
 impl Event {
+    pub(crate) fn handle(&self) -> HANDLE {
+        HANDLE(self.0.as_raw_handle())
+    }
+
     /// Creates an initially clear auto-reset event, or opens the existing named event.
     pub fn auto_reset(name: Option<&str>) -> Result<Self, Error> {
         let name = name.map(object_name).transpose()?;
@@ -50,7 +54,7 @@ impl Event {
 
     pub fn signal(&self) -> Result<(), Error> {
         // SAFETY: self owns this event throughout the call.
-        Ok(unsafe { SetEvent(HANDLE(self.0.as_raw_handle())) }?)
+        Ok(unsafe { SetEvent(self.handle()) }?)
     }
 
     /// Returns true for this event, false for cancellation. Cancellation wins a tie.
@@ -58,10 +62,7 @@ impl Event {
         if std::ptr::eq(self, cancel) {
             return Err(Error::Check("an event cannot cancel its own wait"));
         }
-        let handles = [
-            HANDLE(cancel.0.as_raw_handle()),
-            HANDLE(self.0.as_raw_handle()),
-        ];
+        let handles = [cancel.handle(), self.handle()];
         // SAFETY: Both distinct event handles stay live for the entire wait.
         let status = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
         match status {

@@ -8,6 +8,7 @@ mod monitor;
 pub mod named_objects;
 mod native;
 mod notification_icon;
+pub mod preferences;
 mod probe;
 mod region;
 pub mod registry;

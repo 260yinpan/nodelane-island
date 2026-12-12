@@ -354,7 +354,7 @@ fn an_existing_failure_banner_does_not_repeatedly_rollback_a_retry_between_mouse
         Kind::Number(Default::default()),
         V::Integer(10),
     )]);
-    s.error = Some("旧错误".into());
+    s.error = Some("写入失败".into());
     let (mut ui, d) = open(&s);
     let field = edit(&d, EditKind::Number).id;
     let (x, y) = label(&d, "+").center();
@@ -366,8 +366,12 @@ fn an_existing_failure_banner_does_not_repeatedly_rollback_a_retry_between_mouse
     setting(&mut ui, "n", Some(V::Integer(30)));
     ui.input(&s, Input::Up(x, y));
     setting(&mut ui, "n", Some(V::Integer(31)));
-    assert_eq!(edit(&draw(&mut ui, &s), EditKind::Number).value, "31");
-    s.error = Some("新错误".into());
+    assert_eq!(
+        edit(&draw(&mut ui, &s.clone()), EditKind::Number).value,
+        "31"
+    );
+    // 重试又被拒绝；中间没有收到清空横幅的帧，失败文案也完全相同。
+    s.error = Some("写入失败".into());
     assert_eq!(edit(&draw(&mut ui, &s), EditKind::Number).value, "10");
 }
 
@@ -395,6 +399,16 @@ fn a_dynamic_edit_stays_visible_until_the_plugin_returns_its_canonical_value() {
     callback(&mut ui, "name", Some(V::String(" 新 ".into())));
     s.session = Some(text("新"));
     assert_eq!(edit(&draw(&mut ui, &s), EditKind::Text).value, "新");
+    for value in ["重试一", "重试二"] {
+        type_in(&mut ui, &s, edit(&d, EditKind::Text).id, value);
+        callback(&mut ui, "name", Some(V::String(value.into())));
+        assert_eq!(
+            edit(&draw(&mut ui, &s.clone()), EditKind::Text).value,
+            value
+        );
+        s.session.as_mut().unwrap().error = Some("请重试".into());
+        assert_eq!(edit(&draw(&mut ui, &s), EditKind::Text).value, "新");
+    }
 }
 
 #[test]

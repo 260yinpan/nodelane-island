@@ -6,6 +6,7 @@ use island_core::{
     DrawCommand,
     geometry::Point,
     layout::Paint,
+    prefs::window::ui::{Draw, Font},
     scene::MenuSnapshot,
     view::{
         CanvasOp, Color, DecodedImage, HighContrastPalette, Rect, Size, TextStyle, symbol_glyph,
@@ -93,7 +94,7 @@ impl Ink {
     }
 }
 
-fn rect(r: Rect) -> D2D_RECT_F {
+pub(super) fn rect(r: Rect) -> D2D_RECT_F {
     D2D_RECT_F {
         left: r.x,
         top: r.y,
@@ -135,7 +136,7 @@ fn snapped_menu_panel(menu: &MenuSnapshot<'_>, dpi: f32) -> Rect {
         (bottom - top).max(0.) / dpi,
     )
 }
-fn props(scale: f32, options: D2D1_BITMAP_OPTIONS) -> D2D1_BITMAP_PROPERTIES1 {
+pub(super) fn props(scale: f32, options: D2D1_BITMAP_OPTIONS) -> D2D1_BITMAP_PROPERTIES1 {
     D2D1_BITMAP_PROPERTIES1 {
         pixelFormat: D2D1_PIXEL_FORMAT {
             format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -239,7 +240,7 @@ struct CachedImage {
     bitmap: ID2D1Bitmap1,
 }
 
-pub(super) struct Painter {
+pub(crate) struct Painter {
     pub dc: ID2D1DeviceContext,
     pub high_contrast: Option<HighContrastPalette>,
     solid: ID2D1SolidColorBrush,
@@ -368,6 +369,95 @@ impl Painter {
     pub fn prune_caches(&mut self) {
         self.images.retain(|_, i| i.source.strong_count() > 0);
         self.paths.retain(|_, p| p.points.strong_count() > 0);
+    }
+
+    pub(crate) fn preferences(
+        &mut self,
+        draws: &[Draw],
+        previews: &mut super::Previews<'_>,
+        scale: f32,
+        base: Color,
+        reduced: bool,
+        contrast: Option<HighContrastPalette>,
+    ) -> Result<bool> {
+        let mut moving = false;
+        let mut clips = 0;
+        // SAFETY: 页面回调位于同一 D2D 上下文的 BeginDraw / EndDraw 之间。
+        unsafe { self.dc.Clear(Some(&color(base, 1.))) };
+        let result = draws.iter().try_for_each(|draw| -> Result<()> {
+            // SAFETY: 文本、图像和画刷属于当前设备；各预览使用独立离屏上下文。
+            unsafe {
+                match draw {
+                    Draw::Rect {
+                        rect: r,
+                        radius,
+                        fill,
+                        stroke,
+                    } => {
+                        let border = stroke
+                            .map(|(c, width)| (c, if width == 0. { scale.recip() } else { width }));
+                        self.surface(*r, *radius, *fill, border, 1.);
+                    }
+                    Draw::Text {
+                        rect: r,
+                        text,
+                        font,
+                        color,
+                        center,
+                    } => {
+                        let face = if *font == Font::Icon {
+                            Face::Icon(font.size())
+                        } else {
+                            Face::Preference(*font)
+                        };
+                        let (layout, size) = self.layouts.layout(text, face, r.width, 1)?;
+                        let x = if *center {
+                            r.center().0 - size.width * 0.5
+                        } else {
+                            r.x
+                        };
+                        self.dc.DrawTextLayout(
+                            Vector2::new(x, r.center().1 - size.height * 0.5),
+                            &layout,
+                            self.ink(*color, 1.),
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        );
+                    }
+                    Draw::Image { rect: r, image } => {
+                        self.prepare_image(image)?;
+                        self.dc.DrawBitmap(
+                            &self.image.GetBitmap()?,
+                            Some(&rect(*r)),
+                            1.,
+                            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                            None,
+                            None,
+                        );
+                        self.image.SetBitmap(None);
+                    }
+                    Draw::Preview { rect, kind } => {
+                        moving |= previews.draw(&self.dc, *rect, kind, reduced, contrast)?;
+                    }
+                    Draw::Edit(_) => {}
+                    Draw::PushClip(r) => {
+                        self.dc
+                            .PushAxisAlignedClip(&rect(*r), D2D1_ANTIALIAS_MODE_ALIASED);
+                        clips += 1;
+                    }
+                    Draw::PopClip => {
+                        self.dc.PopAxisAlignedClip();
+                        clips -= 1;
+                    }
+                }
+            }
+            Ok(())
+        });
+        // 预览或资源上传失败也须还原裁剪栈，避免后续 EndDraw 覆盖原始错误。
+        for _ in 0..clips {
+            // SAFETY: 对应上面尚未配对的 PushAxisAlignedClip。
+            unsafe { self.dc.PopAxisAlignedClip() };
+        }
+        result.map(|()| moving)
     }
 
     fn surface(&self, r: Rect, radius: f32, fill: Color, border: Option<(Color, f32)>, alpha: f32) {
@@ -758,7 +848,7 @@ impl Painter {
         }
     }
 
-    pub fn command(
+    pub(super) fn command(
         &mut self,
         c: DrawCommand<'_>,
         origin: (f32, f32),

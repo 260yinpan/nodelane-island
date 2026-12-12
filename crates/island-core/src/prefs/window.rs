@@ -1,4 +1,6 @@
 //! 偏好窗口和宿主之间的值边界。页面不持有文件、VM、凭据库或窗口句柄。
+pub mod ui;
+
 use super::{
     ChannelMeta, PluginHealth, PluginIcon, PrefsActionEvent, PrefsPage, PreviewResponse,
     PreviewUnavailable, SettingValue, SettingValues, SettingsSchema,
@@ -74,11 +76,13 @@ pub struct Snapshot {
     pub placements: Vec<DetachedGroup>,
     pub hidden: bool,
     pub config_error: Option<String>,
-    pub error: Option<String>,
+    /// 每次失败分配独立 Arc，后续快照只克隆引用；相同文案的重试失败也是新事件。
+    pub error: Option<Arc<str>>,
     pub environment: Environment,
     pub session: Option<Session>,
-    /// Activity 预览或试发失败都绑定到发起请求的 Channel。
+    /// 试发失败不能覆盖 Activity 预览及其热刷新目标。
     pub preview: Option<(ChannelId, Result<Arc<PreviewResponse>, PreviewUnavailable>)>,
+    pub trial_error: Option<(ChannelId, PreviewUnavailable)>,
     pub undo: Option<(u64, String)>,
 }
 
@@ -87,7 +91,8 @@ pub struct Session {
     pub plugin: Arc<str>,
     pub id: u64,
     pub page: Option<Arc<PrefsPage>>,
-    pub error: Option<String>,
+    /// 与 Snapshot::error 一样按事件保留身份，不能按脱敏后的通用提示去重。
+    pub error: Option<Arc<str>>,
 }
 
 #[derive(Clone, Default)]
@@ -128,6 +133,7 @@ pub enum Open {
 #[derive(Clone)]
 pub enum Command {
     Resume,
+    Rescan,
     ReloadAll,
     Reload(Arc<str>),
     Retry(Arc<str>),
@@ -152,6 +158,8 @@ pub enum Command {
     Secret {
         plugin: Arc<str>,
         key: String,
+        /// 绑定时解析的槽名；后台必须与最新引用核对，禁止把旧操作转投另一槽。
+        expected_slot: String,
         value: Option<String>,
     },
     Undo(u64),

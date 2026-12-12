@@ -22,8 +22,8 @@ pub(super) struct State {
     views: HashMap<u64, Arc<PreviewResponse>>,
     settings: HashMap<String, Pending>,
     inputs: HashMap<u64, Value>,
-    service_error: Option<u64>,
-    session_error: Option<u64>,
+    service_error: Option<Arc<str>>,
+    session_error: Option<Arc<str>>,
     errors: HashMap<u64, String>,
     sliding: Option<(u64, Scale)>,
     moving: Option<Moving>,
@@ -42,17 +42,21 @@ impl State {
     }
 
     fn reconcile(&mut self, snapshot: &Snapshot, plugin: &Plugin) {
-        // 一条横幅可跨越许多帧；旧失败不能反复撤销用户重试时刚提交的值。
-        let service = snapshot.error.as_ref().map(id);
-        let session = snapshot
-            .session
-            .as_ref()
-            .and_then(|s| s.error.as_ref())
-            .map(id);
-        let failed = service.is_some() && self.service_error != service;
-        let rejected = session.is_some() && self.session_error != session;
-        self.service_error = service;
-        self.session_error = session;
+        // 一条横幅跨帧只处理一次；重试又失败时，即使没有中间清空帧，也能识别新事件。
+        fn new_failure(seen: &mut Option<Arc<str>>, next: Option<&Arc<str>>) -> bool {
+            if let (Some(old), Some(new)) = (seen.as_ref(), next)
+                && Arc::ptr_eq(old, new)
+            {
+                return false;
+            }
+            *seen = next.cloned();
+            next.is_some()
+        }
+        let failed = new_failure(&mut self.service_error, snapshot.error.as_ref());
+        let rejected = new_failure(
+            &mut self.session_error,
+            snapshot.session.as_ref().and_then(|s| s.error.as_ref()),
+        );
         if snapshot.config_error.is_some() || failed {
             self.settings.clear();
             self.inputs.clear();

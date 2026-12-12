@@ -25,7 +25,7 @@ fn window() -> Result<Window> {
 fn preferences_partial_flips_round_outwards_and_rebuild_after_resize_or_error() -> Result<()> {
     let _apartment = init_desktop()?;
     let window = window()?;
-    let mut gpu = Renderer::preferences(window.0, 1.25)?;
+    let mut gpu = Renderer::preferences(window.0, 1.25, true)?;
     let dirty = Some(Rect::new(7., 5., 18., 10.));
     let fill = |red| {
         move |p: &mut Painter, _: &mut Previews| {
@@ -75,7 +75,7 @@ fn preferences_compose_real_presentations_capsules_and_page_clip()
 -> std::result::Result<(), crate::Error> {
     let _apartment = init_desktop()?;
     let window = window()?;
-    let mut gpu = Renderer::preferences(window.0, 1.)?;
+    let mut gpu = Renderer::preferences(window.0, 1., true)?;
     let accent = Color::rgb(0x5adaba);
     let response = Arc::new(PreviewResponse {
         views: ActivityViews {

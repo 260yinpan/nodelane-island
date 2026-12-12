@@ -37,9 +37,9 @@ pub(super) struct Page {
 }
 
 impl Renderer {
-    pub fn preferences(hwnd: HWND, scale: f32) -> Result<Self> {
-        // 窗口 visual 位于原生 EDIT 下方。仅测试构建保留翻转前的整窗截图。
-        let mut gpu = Self::create(hwnd, scale, TextLayouts::new()?, cfg!(test), false)?;
+    pub fn preferences(hwnd: HWND, scale: f32, capture: bool) -> Result<Self> {
+        // 窗口 visual 位于原生 EDIT 下方。只有截图用例复制后备缓冲，帧统计走正常路径。
+        let mut gpu = Self::create(hwnd, scale, TextLayouts::new()?, capture, false)?;
         gpu.page = Some(Box::new(Page {
             painter: Painter::new(&gpu.device.cast()?, gpu.layouts.clone(), scale)?,
             target: None,

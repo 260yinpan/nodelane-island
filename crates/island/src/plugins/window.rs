@@ -41,7 +41,7 @@ pub(super) fn installed(
             Ok(service) => Box::new(service),
             Err(error) => Box::new(Unavailable {
                 controls: controls.clone(),
-                error,
+                error: error.into(),
                 demo: false,
             }),
         }
@@ -60,7 +60,7 @@ pub(crate) fn demo_preferences(controls: Arc<tray::Tray>) -> Arc<Preferences> {
 
 struct Unavailable {
     controls: Arc<tray::Tray>,
-    error: String,
+    error: Arc<str>,
     demo: bool,
 }
 
@@ -78,7 +78,7 @@ impl Backend for Unavailable {
             Command::Resume => self.controls.set_paused(false),
             Command::Select(_) => Ok(()),
             Command::Open(open) if !self.demo => open_location(open),
-            _ => return Err(self.error.clone()),
+            _ => return Err(self.error.to_string()),
         }
         .map_err(|e| e.to_string())
     }

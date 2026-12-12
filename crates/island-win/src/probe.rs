@@ -150,7 +150,7 @@ pub fn process_cpu() -> Result<Duration, Error> {
     Ok(Duration::from_nanos((ticks(kernel) + ticks(user)) * 100))
 }
 
-fn write_png(path: &Path, mut pixels: Pixels) -> Result<(), Error> {
+pub(crate) fn write_png(path: &Path, mut pixels: Pixels) -> Result<(), Error> {
     // PNG carries straight alpha; the swap chain supplies premultiplied BGRA.
     for px in pixels.bgra.chunks_exact_mut(4) {
         let a = u32::from(px[3]);

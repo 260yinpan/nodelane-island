@@ -207,6 +207,16 @@ fn exercise(controls: Arc<tray::Tray>) -> Result<()> {
     );
     assert_eq!(first.environment.default_dir, dir.join("plugins"));
     assert_eq!(window.handles().len(), 1);
+    // 普通诊断刷新沿用失败事件；相同文案的下一次异步写入失败必须单独通知。
+    let routes = window.runtime.routes.clone();
+    routes.report_writer_error(Some("写入失败".into()));
+    let error = window.snapshot().error.unwrap();
+    routes.notify_diagnostics();
+    assert!(Arc::ptr_eq(&error, &window.snapshot().error.unwrap()));
+    routes.report_writer_error(Some("写入失败".into()));
+    assert!(!Arc::ptr_eq(&error, &window.snapshot().error.unwrap()));
+    routes.report_writer_error(None);
+    assert!(window.snapshot().error.is_none());
     assert!(window.dispatch(Command::Retry("probe".into())).is_err());
     window.dispatch(Command::Retry("suspect".into()))?;
     let retried = until(&mut window, |s| {
@@ -256,10 +266,16 @@ fn exercise(controls: Arc<tray::Tray>) -> Result<()> {
         s.session.as_ref().is_some_and(|p| p.error.is_some())
     });
     assert_eq!(title(&stale), Some("草稿4"));
-    assert_eq!(
-        stale.session.unwrap().error.as_deref(),
-        Some("偏好页操作未完成，请重新确认后重试")
-    );
+    let error = stale.session.unwrap().error.unwrap();
+    assert_eq!(&*error, "偏好页操作未完成，请重新确认后重试");
+    window.dispatch(save.clone())?;
+    let repeated = until(&mut window, |s| {
+        s.session
+            .as_ref()
+            .and_then(|s| s.error.as_ref())
+            .is_some_and(|e| !Arc::ptr_eq(&error, e))
+    });
+    assert_eq!(repeated.session.unwrap().error.unwrap(), error);
     assert_eq!(stale.plugins[0].health, PluginHealth::Running);
     assert!(
         window
