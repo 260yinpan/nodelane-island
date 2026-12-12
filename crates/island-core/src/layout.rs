@@ -851,9 +851,19 @@ pub(crate) fn more(text: &dyn TextMeasurer) -> Layout {
     out
 }
 
-/// 前景内部坐标，绘制与扫选命中共用同一条轴。
-pub(crate) fn selector_track(width: f32) -> Rect {
-    Rect::new(36., 72., (width - 72.).max(0.), 4.)
+/// 轨道和定位点随实时前景内收，避免按终态宽度绘制时被收起中的轮廓裁断。
+pub(crate) fn selector_track(card: Rect) -> (Rect, f32) {
+    let y = card.y + card.height * (74. / 84.);
+    let bar = Rect::new(card.x + 36., y - 2., (card.width - 72.).max(0.), 4.);
+    // 底部留白被压尽前同步淡出轨道与定位点，不能划过副标题。
+    let row = selector_row(card.width);
+    let opacity = crate::geometry::smoothstep(row.height, row.bottom(), card.height);
+    (bar, opacity)
+}
+
+pub(crate) fn selector_row(width: f32) -> Rect {
+    let spec = tier_metrics(ExpandedTier::S);
+    Rect::new(spec.x, spec.y, (width - 2. * spec.x).max(0.), spec.row)
 }
 
 pub(crate) fn selector(
@@ -865,7 +875,6 @@ pub(crate) fn selector(
 ) -> Layout {
     let tier = ExpandedTier::S;
     let (w, h, r) = tier.dimensions(monitor_width);
-    let spec = tier_metrics(tier);
     let mut m = Measure::new(text, Some(tier), None);
     let mut out = blank(Size::new(w, h), r);
     let mut lines = vec![View::text(title, TextStyle::Title)];
@@ -873,12 +882,12 @@ pub(crate) fn selector(
         lines.push(View::text(subtitle, TextStyle::Subtitle));
     }
     let labels = View::vstack(2., lines);
-    let row = Rect::new(spec.x, spec.y, (w - 2. * spec.x).max(0.), spec.row);
+    let row = selector_row(w);
     let node = m.root(Some(&labels), Slot::Center, row.width);
     m.slot(node, row, Align::Center, &mut out);
     if let Some(t) = progress {
         // 宿主进度条借用空闲的 trailing 路径，不占用插件的 bottom Slot。
-        let track = selector_track(w);
+        let (track, _) = selector_track(Rect::new(0., 0., w, h));
         let bar = View::progress(t, Some(Color::TEXT_PRIMARY));
         let node = m.root(Some(&bar), Slot::Trailing, track.width);
         m.slot(node, track, Align::Center, &mut out);

@@ -978,6 +978,114 @@ fn fullscreen_deadline_releases_press_or_drag_and_old_region_while_prominent_sta
 }
 
 #[test]
+fn dock_selector_is_nonactivating_and_sleeps_with_the_stack_open() -> Result<(), Error> {
+    let mut policy = PluginPolicy::default();
+    policy.channels.insert(
+        "default".into(),
+        ChannelPolicy::Activity {
+            resident: Residency::OnDemand,
+        },
+    );
+    let mut inputs = vec![Input::Configure("region".into(), policy)];
+    inputs.extend((1..=20).map(|i| activity(&i.to_string(), 21 - i)));
+    on_desktop(inputs, |desktop| {
+        const DOCK: BlobId = BlobId::Anchor(Anchor::Dock);
+        const CARD: BlobId = BlobId::Expanded(Anchor::Dock);
+        desktop.until(|s| {
+            settled(s).then(|| {
+                let point = contour(s, DOCK).midpoint();
+                set_cursor(s, point);
+                s.click(point).unwrap();
+            })
+        });
+        let start = desktop.until(|s| {
+            let more = s
+                .stage
+                .segments(&DOCK)
+                .find(|seg| seg.owner == &Owner::Overflow(Anchor::Dock))?;
+            settled(s).then(|| {
+                let p = more.rect.midpoint();
+                assert!(in_region(s, p));
+                set_cursor(s, p);
+                s.click(p).unwrap();
+                (s.stats.frame, s.stats.dropped, s.presents())
+            })
+        });
+        let turn = desktop.until(move |s| {
+            (settled(s) && s.stage.selector_open()).then(|| {
+                assert!(s.stats.frame > start.0 && s.presents() > start.2);
+                eprintln!(
+                    "selector_frames={} missed_periods={} presents={}",
+                    s.stats.frame - start.0,
+                    s.stats.dropped - start.1,
+                    s.presents() - start.2
+                );
+                let card = contour(s, CARD);
+                let p = card.midpoint();
+                assert!(in_region(s, p));
+                assert!(!in_region(s, Point::new(p.x, card.bottom() + 3.)));
+                // SAFETY: 私有桌面的输入窗口仅查激活响应，不切换前台。
+                assert_eq!(
+                    unsafe { SendMessageW(s.input, WM_MOUSEACTIVATE, None, None) }.0,
+                    MA_NOACTIVATE as isize
+                );
+                set_cursor(s, p);
+                s.wheel_at(p, 120).unwrap();
+                (s.stats.frame, s.stats.dropped, s.presents())
+            })
+        });
+        desktop.until(move |s| {
+            (s.stats.frame > turn.0 && settled(s) && s.stage.selector_open()).then(|| {
+                eprintln!(
+                    "turn_frames={} missed_periods={} presents={}",
+                    s.stats.frame - turn.0,
+                    s.stats.dropped - turn.1,
+                    s.presents() - turn.2
+                );
+                let card = contour(s, CARD);
+                let p = Point::new(card.right() - 38., card.y + 74.);
+                assert!(in_region(s, p));
+                set_cursor(s, p);
+                s.click(p).unwrap();
+            })
+        });
+        desktop.until(|s| {
+            let mut progress = None;
+            s.stage.draw_commands(|c| {
+                if *c.blob == CARD && c.progress.is_some() {
+                    progress = c.progress;
+                }
+            });
+            (settled(s) && progress == Some(1.) && !s.stage.pointer_captured()).then_some(())
+        });
+        idle_second(desktop, true);
+        let close = desktop.read(|s| {
+            assert!(s.stage.selector_open());
+            let p = contour(s, CARD).midpoint();
+            set_cursor(s, p);
+            s.click(p).unwrap();
+            (s.stats.frame, s.stats.dropped, s.presents())
+        });
+        desktop.until(move |s| {
+            (!s.stage.selector_open() && s.stage.is_settled()).then(|| {
+                eprintln!(
+                    "collapse_frames={} missed_periods={} presents={}",
+                    s.stats.frame - close.0,
+                    s.stats.dropped - close.1,
+                    s.presents() - close.2
+                );
+                assert_eq!(
+                    s.stage.arbiter().decision().dock,
+                    [Owner::Activity(ActivityId::new("region", "20"))]
+                );
+                assert!(s.stage.arbiter().decision().expanded.is_none());
+                assert!(s.stage.next_deadline().is_some());
+            })
+        });
+    })
+}
+
+#[test]
 fn preferences_return_releases_capture_and_reaches_idle_without_a_mouse_up() -> Result<(), Error> {
     let id = ActivityId::new("region", "first");
     let placement = Placement::clamped(0.25, 0.6);
@@ -1065,7 +1173,7 @@ fn idle_second(desktop: &Desktop, expanded: bool) -> (u64, u64) {
     // Consume a known no-op input's wake before starting the idle measurement.
     let input = desktop.input.clone();
     let mailbox = desktop.until(move |s| {
-        (is_open(s) == expanded && settled(s)).then(|| {
+        (s.stage.arbiter().decision().expanded.is_some() == expanded && settled(s)).then(|| {
             let before = WAITS.get().mailbox_wakes;
             input
                 .send(Input::HighContrast(s.stage.frame().high_contrast))
@@ -1078,7 +1186,7 @@ fn idle_second(desktop: &Desktop, expanded: bool) -> (u64, u64) {
     thread::sleep(Duration::from_secs(1));
     let ((end, frames_after, presents_after, after, messages_after), last) =
         desktop.read(move |s| {
-            assert_eq!(is_open(s), expanded);
+            assert_eq!(s.stage.arbiter().decision().expanded.is_some(), expanded);
             (snapshot(s), LAST_MESSAGE.get())
         });
     assert!(end - start >= Duration::from_secs(1));

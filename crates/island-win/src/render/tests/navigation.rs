@@ -6,6 +6,7 @@ use island_core::{activity::ExpandedViews, arbiter::PluginPolicy, stage::Navigat
 use std::path::Path;
 
 mod pixel_grid;
+mod selector;
 
 type TestResult = std::result::Result<(), crate::Error>;
 
