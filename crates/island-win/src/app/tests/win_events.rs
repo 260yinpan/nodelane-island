@@ -7,6 +7,9 @@ use std::{
 };
 use windows::Win32::{System::Threading::CREATE_NO_WINDOW, UI::Accessibility::NotifyWinEvent};
 
+#[path = "selector.rs"]
+mod selector;
+
 const EVENT_SOURCE: &str = "ISLAND_TEST_EXTERNAL_WINEVENT_SOURCE";
 const FOCUS_DESKTOP: &str = "ISLAND_TEST_FOCUS_DESKTOP";
 const READY: u32 = WM_APP + 40;
