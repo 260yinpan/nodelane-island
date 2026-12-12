@@ -17,6 +17,33 @@ use windows::Win32::{Graphics::Imaging::*, System::Com::*, UI::WindowsAndMessagi
 
 type Pixels = (u32, u32);
 
+impl crate::PluginSpec {
+    /// 仅在后台线程调用。离线插件的 Header 图标复用 ui.image 解码，不创建 VM。
+    pub fn decode_icon(
+        &self,
+        size_dip: f32,
+    ) -> std::result::Result<Option<Arc<DecodedImage>>, String> {
+        let Some(island_core::prefs::PluginIcon::Asset(path)) = &self.icon else {
+            return Ok(None);
+        };
+        if !size_dip.is_finite() || size_dip <= 0. {
+            return Err("expected a positive icon size".into());
+        }
+        let path = self.source.with_file_name(path.as_ref());
+        let bytes = fs::read(path).map_err(|e| e.to_string())?;
+        let _com = match crate::pump::Apartment::new() {
+            Ok(apartment) => Some(apartment),
+            // 文件选择等后台服务可能已初始化 STA；复用其 COM，不配对释放调用者的引用。
+            Err(e) if e.code() == windows::Win32::Foundation::RPC_E_CHANGED_MODE => None,
+            Err(e) => return Err(e.to_string()),
+        };
+        Decoder::new()
+            .and_then(|mut decoder| decoder.encoded(&bytes, Some(Size::new(size_dip, size_dip))))
+            .map(Some)
+            .map_err(|e| e.to_string())
+    }
+}
+
 fn image_size(opts: &Options) -> Result<Option<Size>> {
     let size = match opts.get::<Value>("size")? {
         None => return Ok(None),

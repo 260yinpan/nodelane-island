@@ -1,7 +1,8 @@
 use crate::{
-    DisplayCounts, Error, InputSender, Options, Stats, fullscreen, hook,
+    DisplayCounts, Error, HotkeyStatus, InputSender, Options, Stats, fullscreen, hook,
     keyboard::{self, Hotkeys, KeyboardFocus, Registration},
-    mailbox, monitor,
+    mailbox::{self, Message},
+    monitor,
     native::*,
     probe::{self, Sample},
     region::InputRegion,
@@ -16,6 +17,7 @@ use island_core::{
 };
 use std::{
     os::windows::io::{AsRawHandle, OwnedHandle},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use windows::{
@@ -61,6 +63,7 @@ struct App {
     input_window: Window,
     target: HMONITOR,
     display: Display,
+    monitor_point: Arc<Mutex<(i32, i32)>>,
     region: InputRegion,
     stage: Stage<TextLayouts>,
     layouts: TextLayouts,
@@ -114,6 +117,7 @@ impl App {
             input_window,
             target,
             display,
+            monitor_point: Arc::new(Mutex::new((display.work.left, display.work.top))),
             region: InputRegion::default(),
             stage,
             layouts,
@@ -165,6 +169,8 @@ impl App {
         }
         self.target = target;
         self.display = display;
+        *self.monitor_point.lock().unwrap_or_else(|e| e.into_inner()) =
+            (display.work.left, display.work.top);
         if moved {
             self.stage.move_to_monitor(display.viewport(), now);
         } else {
@@ -296,14 +302,32 @@ impl App {
             let now = start.elapsed();
             self.check_cursor_deadline(now)?;
             match input {
-                Input::MonitorPolicy(policy) => {
+                Message::Input(Input::MonitorPolicy(policy)) => {
                     if let Err(error) = self.tracker.set_policy(policy, self.render_window.0) {
                         tracing::warn!(%error, "monitor policy subscription failed");
                     }
                 }
-                Input::Hotkey(config) => self.configure_hotkey(config, rx),
-                Input::BeginNavigation => self.begin_navigation(now)?,
-                other => self.stage.handle(other, now),
+                Message::Input(Input::Hotkey(config)) => {
+                    self.configure_hotkey(config, rx);
+                }
+                Message::ApplyHotkey(config, reply) => {
+                    let status = self
+                        .configure_hotkey(config, rx)
+                        .ok_or(Error::Check("global hotkey registration unavailable"));
+                    // 每个请求独占一个容量为 1 的应答槽；后台退出也不阻塞 UI。
+                    let _ = reply.try_send(status);
+                }
+                Message::Input(Input::BeginNavigation) => self.begin_navigation(now)?,
+                Message::Input(other) => {
+                    let dragging = self.stage.capturing();
+                    self.stage.handle(other, now);
+                    // 偏好归位或卸载可在松手前结束拖动，随即交还系统捕获并恢复命中区。
+                    if dragging && !self.stage.capturing() && self.captured.is_some() {
+                        self.release_capture()?;
+                        self.update_region()?;
+                        self.sync_cursor(now)?;
+                    }
+                }
             }
             self.sync_hook(now)?;
             self.follow_monitor(now)?;
@@ -392,11 +416,16 @@ impl App {
         self.redraw = true;
     }
 
-    fn configure_hotkey(&mut self, config: HotkeyConfig, rx: &mailbox::InputReceiver) {
-        if let Some(keys) = &mut self.hotkeys {
-            let window = self.input_window.0;
-            rx.publish_hotkey(keys.apply(config, |id, key| Registration::new(window, id, key)));
-        }
+    fn configure_hotkey(
+        &mut self,
+        config: HotkeyConfig,
+        rx: &mailbox::InputReceiver,
+    ) -> Option<HotkeyStatus> {
+        let keys = self.hotkeys.as_mut()?;
+        let window = self.input_window.0;
+        let status = keys.apply(config, |id, key| Registration::new(window, id, key));
+        rx.publish_hotkey(status);
+        Some(status)
     }
 
     fn begin_navigation(&mut self, now: Duration) -> Result<(), Error> {
@@ -521,12 +550,14 @@ impl App {
     fn sync_hook(&mut self, now: Duration) -> Result<(), Error> {
         let menu = self.stage.menu_open();
         let navigating = self.stage.navigating();
-        if !navigating && self.keyboard_focus.is_some() {
+        if !navigating && let Some(focus) = self.keyboard_focus.take() {
             if self.captured.is_some() {
                 self.release_capture()?;
                 self.stage.handle(Input::CaptureLost, now);
             }
-            self.keyboard_focus = None;
+            if self.stage.preferences_pending() {
+                focus.allow_preferences();
+            }
         }
         let pointer_menu = menu && !navigating && !self.test;
         let expanded = &self.stage.arbiter().decision().expanded;
@@ -1059,7 +1090,7 @@ fn run_app<F: FnMut(StageEvent)>(
     connect: impl FnOnce(InputSender) -> Result<F, Error>,
 ) -> Result<(), Error> {
     let mut probe = options.probe;
-    let (out, receiver) = mailbox::channel()?;
+    let (out, receiver) = mailbox::channel(&app.monitor_point)?;
     if !cfg!(test) && !options.skip_global_hotkey && probe.is_none() {
         app.hotkeys = Some(Hotkeys::default());
     }

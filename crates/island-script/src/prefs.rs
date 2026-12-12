@@ -5,6 +5,7 @@ mod page;
 
 pub(crate) use channel::{PageSlot, PreviewSlot, Selection};
 pub use channel::{PendingPreview, PrefsCapabilities, PrefsSession, PrefsSessionId, PreviewJob};
+pub use config::{PreferenceDraft, Removal};
 pub use island_core::prefs::PrefsUpdate;
 
 use crate::{
@@ -20,20 +21,27 @@ use island_core::{
 use mlua::{AnyUserData, Error, Function, Lua, Result, Table, Value};
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
     rc::Rc,
     sync::Arc,
 };
 
-pub(crate) type ConfigWriter = dyn Fn(&PluginSpec, &str, Option<toml::Value>) -> std::result::Result<toml::Value, String>
+type Edit = dyn Fn(&PluginSpec, &str, Option<toml::Value>) -> std::result::Result<toml::Value, String>
     + Send
     + Sync;
+type Commit = dyn Fn(PreferenceDraft) -> std::result::Result<toml::Table, String> + Send + Sync;
+
+#[derive(Clone, Default)]
+pub(crate) struct ConfigWriter {
+    pub edit: Option<Arc<Edit>>,
+    pub commit: Option<Arc<Commit>>,
+}
 
 pub(crate) struct Preferences {
     callbacks: Table,
     generation: Arc<GenerationState>,
     spec: Rc<RefCell<PluginSpec>>,
-    writer: Option<Arc<ConfigWriter>>,
+    writer: ConfigWriter,
+    credentials: crate::Credentials,
     mounted: RefCell<Option<Rc<Mounted>>>,
 }
 
@@ -43,7 +51,8 @@ impl Preferences {
         island: &Table,
         generation: Arc<GenerationState>,
         spec: PluginSpec,
-        writer: Option<Arc<ConfigWriter>>,
+        writer: ConfigWriter,
+        credentials: crate::Credentials,
     ) -> Result<Self> {
         island.raw_set("prefs", page::constructors(lua)?)?;
         let callbacks = lua.create_table()?;
@@ -59,6 +68,7 @@ impl Preferences {
                     registry.raw_set("preview", f)?;
                 }
                 state.inbox.register_prefs(true, preview.is_some());
+                state.diagnostics.changed();
                 Ok(())
             })?,
         )?;
@@ -69,6 +79,7 @@ impl Preferences {
             lua.create_function(move |_, f: Function| {
                 registry.raw_set("preview", f)?;
                 state.inbox.register_prefs(false, true);
+                state.diagnostics.changed();
                 Ok(())
             })?,
         )?;
@@ -77,6 +88,7 @@ impl Preferences {
             generation,
             spec: Rc::new(RefCell::new(spec)),
             writer,
+            credentials,
             mounted: RefCell::default(),
         })
     }
@@ -121,14 +133,8 @@ impl Preferences {
                 }
             })?;
             session.raw_set("set", set)?;
-            let ctx = config::context(
-                lua,
-                island,
-                &session,
-                &slot,
-                &self.spec,
-                self.writer.as_ref(),
-            )?;
+            let draft_base = Rc::default();
+            let ctx = config::context(lua, island, &session, &slot, self, &draft_base)?;
             let settings = ctx.raw_get("settings")?;
             let definition: Table = mount.call(ctx)?;
             let initial: Table = session.raw_get("state")?;
@@ -144,7 +150,10 @@ impl Preferences {
                 definition,
                 session,
                 settings,
+                spec: self.spec.clone(),
+                draft_base,
                 actions: RefCell::default(),
+                secret_input: Cell::new(false),
                 rendering: Cell::new(false),
             });
             binding.replace(Rc::downgrade(&live));
@@ -174,7 +183,8 @@ impl Preferences {
     pub fn close(&self) -> Result<()> {
         let old = self.mounted.borrow_mut().take();
         if let Some(old) = old {
-            old.actions.borrow_mut().clear();
+            old.actions.take();
+            old.draft_base.take();
             let result = old
                 .definition
                 .raw_get::<Option<Function>>("close")
@@ -187,9 +197,11 @@ impl Preferences {
     }
 
     pub fn settings(&self, settings: toml::Table, merged: &Table) -> Result<()> {
-        self.spec.borrow_mut().settings = settings;
+        let previous = std::mem::replace(&mut self.spec.borrow_mut().settings, settings);
         let live = self.mounted.borrow().clone();
         if let Some(live) = live.filter(|m| m.slot.is_open()) {
+            // 新视图若构建失败，旧页仍可尝试修复，但不能用旧动作覆盖用户未见过的新值。
+            live.draft_base.borrow_mut().get_or_insert(previous);
             live.settings.clear()?;
             merged.for_each(|key: Value, value: Value| live.settings.raw_set(key, value))?;
         }
@@ -209,16 +221,23 @@ impl Preferences {
         let Some(live) = live.filter(|m| m.slot.id == id && m.slot.is_open()) else {
             return Ok(());
         };
-        let callback = live.actions.borrow().get(&event.id).cloned();
-        if let Some(callback) = callback {
+        let callback = live.actions.borrow().callbacks.get(&event.id).cloned();
+        if let Some(Some(callback)) = callback {
             let payload = event
                 .payload
                 .as_ref()
                 .map(|v| settings_value(lua, &setting_to_toml(v).map_err(Error::external)?))
                 .transpose()?;
-            callback
-                .call::<()>((payload, live.session.clone()))
-                .inspect_err(|e| live.slot.publish(PrefsUpdate::Failed(e.to_string())))?;
+            live.secret_input
+                .set(live.actions.borrow().secrets.contains(&event.id));
+            let result = callback.call::<()>((payload, live.session.clone()));
+            let result = result.map_err(|e| live.action_error(e));
+            live.secret_input.set(false);
+            result.inspect_err(|e| live.slot.publish(PrefsUpdate::Failed(e.to_string())))?;
+        } else if callback.is_none() && matches!(event.id, ActionId::Inline(_)) {
+            // 内联动作仅属于产生它的页面；绝不能把旧点击转投给新页面上的同位置动作。
+            live.slot
+                .publish(PrefsUpdate::Failed("页面已更新，请重新确认后重试".into()));
         }
         Ok(())
     }
@@ -306,11 +325,25 @@ struct Mounted {
     session: Table,
     definition: Table,
     settings: Table,
-    actions: RefCell<HashMap<ActionId, Function>>,
+    spec: Rc<RefCell<PluginSpec>>,
+    draft_base: Rc<RefCell<Option<toml::Table>>>,
+    actions: RefCell<page::Actions>,
+    secret_input: Cell<bool>,
     rendering: Cell<bool>,
 }
 
 impl Mounted {
+    // 输入回调及其同步触发的 view 可能把参数拼入错误。保留原生熔断信号，丢弃其余文本。
+    fn action_error(&self, error: Error) -> Error {
+        if !self.secret_input.get() {
+            error
+        } else if error.to_string().contains("C++ exception") {
+            Error::runtime("C++ exception in credential input")
+        } else {
+            Error::runtime("credential input failed")
+        }
+    }
+
     fn render(&self, state: Table) -> Result<()> {
         if !self.slot.is_open() {
             return Ok(());
@@ -328,12 +361,20 @@ impl Mounted {
         self.rendering.set(false);
         match result {
             Ok((page, actions)) => {
+                // 热更新也能首次打开子视图，取新页的值；已打开的草稿则保留原基线。
+                if !actions.subview {
+                    self.draft_base.take();
+                } else if !self.actions.borrow().subview {
+                    self.draft_base
+                        .replace(Some(self.spec.borrow().settings.clone()));
+                }
                 self.actions.replace(actions);
                 self.slot.publish(PrefsUpdate::Page(Arc::new(page)));
                 Ok(())
             }
             Err(e) => {
                 self.session.raw_set("state", previous)?;
+                let e = self.action_error(e);
                 self.slot.publish(PrefsUpdate::Failed(e.to_string()));
                 Err(e)
             }

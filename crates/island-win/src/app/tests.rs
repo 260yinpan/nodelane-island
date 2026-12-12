@@ -990,7 +990,7 @@ fn dpi_monitor_change_moves_full_monitor_render_and_work_area_input() -> Result<
     }
     let _raw_mouse = monitor::raw_mouse();
     let mut app = App::new(true)?;
-    let (sender, receiver) = mailbox::channel()?;
+    let (sender, receiver) = mailbox::channel(&app.monitor_point)?;
     assert!(monitors.len() >= 2);
     let mut now = Duration::ZERO;
     settle(&mut app.stage, &mut now);

@@ -14,6 +14,21 @@ const PNG: &[u8] = &[
     73, 69, 78, 68, 174, 66, 96, 130,
 ];
 
+#[test]
+fn offline_header_icon_uses_the_source_directory_and_never_starts_lua() {
+    let f = Fixture::new();
+    f.plugin("offline", "error('unexpected VM')");
+    let mut spec = island_script::discover(&f.dir).unwrap().plugins.remove(0);
+    assert!(spec.decode_icon(16.).unwrap().is_none());
+    spec.icon = island_core::prefs::PluginIcon::parse("assets/封面.png");
+    assert!(spec.decode_icon(16.).is_err());
+    fs::create_dir(f.dir.join("plugins/assets")).unwrap();
+    fs::write(f.dir.join("plugins/assets/封面.png"), PNG).unwrap();
+    let icon = spec.decode_icon(16.).unwrap().unwrap();
+    assert_eq!((icon.width, icon.height), (8, 4));
+    assert_eq!(&icon.bgra[..4], &[0, 0, 128, 128]);
+}
+
 fn published(host: &PluginHost) -> ActivityViews {
     match next(host) {
         HostCommand::Upsert(snapshot) => snapshot.views,

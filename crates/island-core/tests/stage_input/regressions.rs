@@ -1207,6 +1207,93 @@ fn group(names: &[&str], point: Point) -> DetachedGroup {
     }
 }
 
+#[test]
+fn preferences_return_complete_placements_once_and_keep_each_live_merge_flight() {
+    let mut h = Host::new(false);
+    let a = group(&["a", "asleep"], Point::new(200., 400.));
+    let b = group(&["b"], Point::new(900., 500.));
+    let offline = group(&["offline"], Point::new(700., 600.));
+    for g in [&a, &b, &offline] {
+        h.input(Input::Restore(g.clone()));
+    }
+    for name in ["a", "b"] {
+        h.upsert(snapshot(name, 1));
+    }
+    h.ticks(240);
+    // 过期请求不应把后来合入同组的成员一起带回。
+    h.input(Input::ReturnMembers(vec![id("a")]));
+    assert!(h.stage.drain_events().next().is_none());
+    h.input(Input::ReturnMembers(offline.members));
+    assert_eq!(
+        h.stage.drain_events().collect::<Vec<_>>(),
+        [StageEvent::Placements(vec![a, b])]
+    );
+    h.upsert(snapshot("offline", 1));
+    assert_eq!(h.anchor("offline"), Anchor::Dock);
+    h.click(h.segment_center("a"));
+    h.ticks(180);
+    assert!(h.stage.arbiter().decision().expanded.is_some());
+    let from = ["a", "b"].map(|name| (h.anchor(name), h.center(h.anchor(name))));
+    let all = Input::ReturnMembers(["b", "a", "asleep", "a"].map(id).into());
+    h.input(all.clone());
+    h.input(all);
+    assert_eq!(
+        h.stage.drain_events().collect::<Vec<_>>(),
+        [StageEvent::Placements(vec![])]
+    );
+    assert!(h.stage.arbiter().decision().expanded.is_none());
+    h.tick();
+    for (anchor, start) in from {
+        let flying = h.blob(&BlobId::Anchor(anchor));
+        assert!(!flying.interactive);
+        assert!(
+            flying.contour.center.distance(viewport().dock()) < start.distance(viewport().dock())
+        );
+    }
+    h.ticks(300);
+    assert_eq!(h.detached().count(), 0);
+    h.upsert(snapshot("asleep", 1));
+    for name in ["a", "b", "asleep"] {
+        assert_eq!(h.anchor(name), Anchor::Dock);
+    }
+}
+
+#[test]
+fn pruning_during_a_whole_blob_drag_preserves_live_and_remembered_neighbors() {
+    let mut h = Host::new(false);
+    let removed = ActivityId::new("removed", "live");
+    let empty = ActivityId::new("removed", "only");
+    let kept = group(&["live", "asleep"], Point::new(200., 400.));
+    let mut mixed = kept.clone();
+    mixed.members.insert(1, removed.clone());
+    h.input(Input::Restore(mixed));
+    h.input(restore(empty.clone(), Placement::clamped(0.75, 0.75)));
+    h.upsert(snapshot("live", 1));
+    h.ticks(240);
+    let to = Point::new(500., 600.);
+    h.begin_drag(h.anchor("live"), to);
+    let prune = Input::PruneMembers(vec![removed, empty, id("live")]);
+    h.input(prune.clone());
+    h.input(prune);
+    assert_eq!(
+        h.stage.drain_events().collect::<Vec<_>>(),
+        [StageEvent::Placements(vec![kept.clone()])]
+    );
+    assert!(h.stage.capturing());
+    h.ticks(240);
+    h.input(Input::Up(to));
+    assert_eq!(
+        h.stage.drain_events().collect::<Vec<_>>(),
+        [StageEvent::Placements(vec![DetachedGroup {
+            placement: viewport().placement(to),
+            ..kept
+        }])]
+    );
+    h.upsert(snapshot("asleep", 1));
+    assert_eq!(h.anchor("asleep"), h.anchor("live"));
+    assert_ne!(h.anchor("live"), Anchor::Dock);
+}
+
 fn owners(h: &Host, anchor: Anchor) -> Vec<Owner> {
     h.stage
         .segments(&BlobId::Anchor(anchor))

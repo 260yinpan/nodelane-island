@@ -240,6 +240,7 @@ impl Surface {
         device: &ID3D11Device,
         composition: &IDCompositionDevice,
         size: (u32, u32),
+        swap_effect: DXGI_SWAP_EFFECT,
     ) -> Result<Self> {
         // SAFETY: The chain, visual and device share the UI thread and adapter.
         unsafe {
@@ -254,16 +255,17 @@ impl Surface {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: 3,
                 Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                SwapEffect: swap_effect,
                 AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
                 ..Default::default()
             };
             let chain = match factory.CreateSwapChainForComposition(device, &desc, None) {
                 Err(e)
-                    if matches!(
-                        e.code(),
-                        DXGI_ERROR_INVALID_CALL | DXGI_ERROR_UNSUPPORTED | E_INVALIDARG
-                    ) =>
+                    if swap_effect == DXGI_SWAP_EFFECT_FLIP_DISCARD
+                        && matches!(
+                            e.code(),
+                            DXGI_ERROR_INVALID_CALL | DXGI_ERROR_UNSUPPORTED | E_INVALIDARG
+                        ) =>
                 {
                     desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
                     factory.CreateSwapChainForComposition(device, &desc, None)?

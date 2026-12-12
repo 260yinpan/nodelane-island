@@ -1,7 +1,7 @@
 use crate::{
     GenerationState, PluginEvent, PluginSpec,
     discovery::settings_table,
-    mailbox::{Sender, host_banner},
+    mailbox::{Sender, diagnostic_banner},
     native,
     prefs::{ConfigWriter, Preferences},
     publication::{self, Publications},
@@ -31,9 +31,9 @@ use windows::Win32::{
 
 type Flow = ControlFlow<()>;
 
-struct Apartment;
+pub(crate) struct Apartment;
 impl Apartment {
-    fn new() -> windows::core::Result<Self> {
+    pub(crate) fn new() -> windows::core::Result<Self> {
         // SAFETY: This freshly spawned OS thread owns its COM initialization through Drop.
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
         Ok(Self)
@@ -58,17 +58,18 @@ pub(crate) struct Worker {
     state: Arc<GenerationState>,
     out: Sender,
     error_alert: Cell<ErrorAlert>,
-    config_writer: Option<Arc<ConfigWriter>>,
+    config_writer: ConfigWriter,
 }
 
 impl Worker {
-    pub fn state(&self) -> &GenerationState {
-        &self.state
+    pub fn start_failed(&self, message: &str) {
+        let _ = self.state.observations.fatal.set(message.into());
+        let _ = self.report(mlua::Error::runtime(message));
     }
     pub fn new(
         state: Arc<GenerationState>,
         out: Sender,
-        config_writer: Option<Arc<ConfigWriter>>,
+        config_writer: ConfigWriter,
         credential_prefix: Arc<str>,
     ) -> Self {
         Self {
@@ -148,10 +149,9 @@ impl Worker {
         let island = lua.create_table()?;
         island.set("settings", settings_table(lua, &spec.settings)?)?;
         install_log(lua, &island, &self.state)?;
-        island.set(
-            "secrets",
-            crate::secrets::table(lua, &self.credential_prefix, &spec.id)?,
-        )?;
+        let credentials = crate::Credentials::with_prefix(&self.credential_prefix, &spec.id)
+            .map_err(mlua::Error::external)?;
+        island.set("secrets", crate::secrets::table(lua, credentials.clone())?)?;
         native::install(lua, &island, native_dir, self.state.handle)?;
         let subs = Subscriptions::install(lua, &island, self.state.clone())?;
         island.set("ui", ui::install(lua, source_dir)?)?;
@@ -164,6 +164,7 @@ impl Worker {
             self.state.clone(),
             spec,
             self.config_writer.clone(),
+            credentials,
         )?;
         lua.globals().set("island", &island)?;
 
@@ -208,7 +209,8 @@ impl Worker {
             let _ = self.state.observations.fatal.set(message.as_str().into());
             self.out.retire();
             if self.error_alert.replace(ErrorAlert::Disabled) != ErrorAlert::Disabled {
-                self.out.send(host_banner(
+                self.out.send(diagnostic_banner(
+                    plugin,
                     plugin,
                     &format!("已停用本代插件 {plugin}。{message}"),
                 ));
@@ -217,8 +219,11 @@ impl Worker {
         }
         if self.error_alert.get() == ErrorAlert::None {
             self.error_alert.set(ErrorAlert::Recoverable);
-            self.out
-                .send(host_banner(plugin, &format!("{plugin}: {message}")));
+            self.out.send(diagnostic_banner(
+                plugin,
+                plugin,
+                &format!("{plugin}: {message}"),
+            ));
         }
         Flow::Continue(())
     }
@@ -379,7 +384,15 @@ impl Pump<'_> {
                 })?;
                 self.prefs.settings(settings, &t)?;
                 match self.emit("settings", t) {
-                    Flow::Continue(()) => self.worker.call(|| self.prefs.refresh()),
+                    Flow::Continue(()) => {
+                        self.worker
+                            .state
+                            .observations
+                            .settings_revision
+                            .fetch_add(1, Ordering::Release);
+                        self.worker.state.diagnostics.changed();
+                        self.worker.call(|| self.prefs.refresh())
+                    }
                     flow => flow,
                 }
             }

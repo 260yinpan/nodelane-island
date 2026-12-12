@@ -6,6 +6,7 @@ mod navigation;
 mod parking;
 mod pointer;
 mod presentations;
+pub mod preview;
 mod segments;
 
 use menu::Menu;
@@ -79,6 +80,10 @@ pub enum Input {
     Restore(DetachedGroup),
     /// Return an entire Detached Blob, including saved members that are currently absent.
     ReturnToDock(GroupId),
+    /// 偏好窗口按成员指定一个或多个完整 Placement，避免依赖本次运行的 GroupId。
+    ReturnMembers(Vec<ActivityId>),
+    /// 只清理宿主已核实插件卸载的成员，混合组保留其余成员与原停放位置。
+    PruneMembers(Vec<ActivityId>),
     /// Consumed by the window host, which sends the resulting Viewport to the Stage.
     MonitorPolicy(MonitorPolicy),
     /// Registration is owned by the window host.
@@ -230,6 +235,8 @@ pub struct Stage<M> {
     system_reduced: bool,
     reduced: bool,
     idle_visible: bool,
+    /// 仅供偏好窗口单独预览 Minimal；桌面单元仍按可用宽度决定呈现。
+    preview_minimal: bool,
     cache: HashMap<LayoutKey, Arc<Layout>>,
     counters: HashMap<usize, Arc<Layout>>,
     placements: BTreeMap<GroupId, DetachedGroup>,
@@ -276,6 +283,7 @@ impl<M: TextMeasurer> Stage<M> {
             system_reduced: reduced_motion,
             reduced: reduced_motion,
             idle_visible: true,
+            preview_minimal: false,
             cache: HashMap::new(),
             counters: HashMap::new(),
             placements: BTreeMap::new(),
@@ -316,6 +324,12 @@ impl<M: TextMeasurer> Stage<M> {
     }
     pub fn frame(&self) -> &Frame {
         &self.frame
+    }
+    /// 宿主在归还键盘焦点前确认交接意图；实际开窗请求仍由 drain_events 分发。
+    pub fn preferences_pending(&self) -> bool {
+        self.events
+            .iter()
+            .any(|e| matches!(e, StageEvent::Menu(MenuAction::Preferences(_))))
     }
     pub fn drain_events(&mut self) -> impl Iterator<Item = StageEvent> + '_ {
         self.events.drain(..)
@@ -415,6 +429,8 @@ impl<M: TextMeasurer> Stage<M> {
                 self.sync(None);
             }
             Input::ReturnToDock(id) => self.return_to_dock(id),
+            Input::ReturnMembers(members) => self.return_members(members),
+            Input::PruneMembers(members) => self.prune_members(members),
             Input::MonitorPolicy(_) | Input::Hotkey(_) => {}
             Input::Viewport(viewport) => {
                 if self.viewport.monitor.y != viewport.monitor.y {

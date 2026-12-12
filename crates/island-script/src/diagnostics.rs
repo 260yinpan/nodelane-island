@@ -1,18 +1,28 @@
 //! Read-only observations. The reader never enters a VM or waits for the lifecycle thread.
-use crate::{GenerationState, PluginRouter, PluginSpec, RejectedEntry};
+use crate::{
+    Discovery, GenerationState, HostError, PluginRouter, PluginSpec, PrefsCapabilities,
+    RejectedEntry,
+    mailbox::{event, signal},
+};
 use island_core::{
-    activity::{ActivityId, DetachedGroup, HostCommand, Presentation},
+    HotkeyConfig, MonitorPolicy, ReducedMotionPolicy,
+    activity::{DetachedGroup, HostCommand, Presentation},
     prefs::PluginHealth,
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, OwnedHandle},
     path::PathBuf,
     sync::{
         Arc, Mutex, OnceLock, RwLock, Weak,
         atomic::{AtomicU64, Ordering},
         mpsc::SyncSender,
     },
-    time::SystemTime,
+    time::{Instant, SystemTime},
+};
+use windows::Win32::{
+    Foundation::{HANDLE, WAIT_OBJECT_0},
+    System::Threading::{ResetEvent, WaitForSingleObject},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +53,9 @@ pub struct PluginDiagnostics {
     pub generation: Option<u64>,
     pub health: PluginHealth,
     pub listens_to_settings: bool,
+    /// 仅在该代插件已处理 Settings 后递增，避免用写入请求时的旧状态生成预览。
+    pub settings_revision: u64,
+    pub capabilities: PrefsCapabilities,
     pub activities: Vec<ActivityStatus>,
     pub recent_log: Vec<PluginLogEntry>,
     /// Last observed default, including the previous session. None means not yet observed.
@@ -56,12 +69,87 @@ pub struct ConfigDiagnostic {
     pub reason: String,
 }
 
+impl From<&crate::DiscoveryError> for ConfigDiagnostic {
+    fn from(error: &crate::DiscoveryError) -> Self {
+        Self {
+            path: error.path().to_owned(),
+            line: error.line(),
+            reason: error.to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlobalPreferences {
+    pub idle_visible: bool,
+    pub monitor_policy: MonitorPolicy,
+    pub reduced_motion: ReducedMotionPolicy,
+    pub fullscreen_hide: bool,
+    pub hotkey: HotkeyConfig,
+    pub hotkey_error: Option<ConfigDiagnostic>,
+    pub plugin_dirs: Vec<PathBuf>,
+    pub luals_synced: bool,
+}
+
+impl Default for GlobalPreferences {
+    fn default() -> Self {
+        Self {
+            idle_visible: true,
+            monitor_policy: MonitorPolicy::default(),
+            reduced_motion: ReducedMotionPolicy::default(),
+            fullscreen_hide: true,
+            hotkey: HotkeyConfig::default(),
+            hotkey_error: None,
+            plugin_dirs: Vec::new(),
+            luals_synced: false,
+        }
+    }
+}
+
+/// 只传撤销条所需的显示信息，凭据及回滚内容留在写入线程。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UndoNotice {
+    pub id: u64,
+    pub title: String,
+    pub expires: Instant,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DiagnosticsSnapshot {
+    pub globals: GlobalPreferences,
+    /// 目录与各插件可能还在分批发布，此时不能断定未见的插件已卸载。
+    pub scanning: bool,
+    pub placements: Vec<DetachedGroup>,
+    pub undo: Option<UndoNotice>,
+    pub writer_error: Option<Arc<str>>,
     pub plugins: Vec<PluginDiagnostics>,
     pub rejected: Vec<RejectedEntry>,
     /// The watcher retains the last valid configuration while this is present.
     pub config_error: Option<ConfigDiagnostic>,
+}
+
+/// 每个订阅独占一个手动复位事件；生产者只置位，由后台订阅读者按需构建快照。
+pub struct DiagnosticsSubscription {
+    router: PluginRouter,
+    ready: Arc<OwnedHandle>,
+}
+
+impl DiagnosticsSubscription {
+    pub fn wake_handle(&self) -> BorrowedHandle<'_> {
+        self.ready.as_handle()
+    }
+
+    pub fn try_take(&self) -> Option<DiagnosticsSnapshot> {
+        let handle = HANDLE(self.ready.as_raw_handle());
+        // SAFETY: 订阅持有事件；先复位再读快照，读到一半发生的变更会留下下一次唤醒。
+        unsafe {
+            if WaitForSingleObject(handle, 0) != WAIT_OBJECT_0 {
+                return None;
+            }
+            ResetEvent(handle).expect("owned diagnostics event");
+        }
+        Some(self.router.diagnostics())
+    }
 }
 
 impl RejectedEntry {
@@ -97,27 +185,31 @@ impl History {
 
 #[derive(Default)]
 pub(crate) struct Observations {
+    pub settings_revision: AtomicU64,
     pub watchdog_hits: AtomicU64,
     pub fatal: OnceLock<Arc<str>>,
     activities: Mutex<BTreeMap<Arc<str>, Arc<str>>>,
 }
 
 impl Observations {
-    pub fn published(&self, command: &HostCommand) {
+    pub fn published(&self, command: &HostCommand) -> bool {
         match command {
+            // 仅内容刷新不改变运行态，避免时钟等连续更新反复唤醒偏好窗口。
             HostCommand::Upsert(a) => {
                 self.activities
                     .lock()
                     .expect("published Activities")
-                    .insert(a.id.id.clone(), a.channel.clone());
+                    .insert(a.id.id.clone(), a.channel.clone())
+                    .as_ref()
+                    != Some(&a.channel)
             }
-            HostCommand::End(id) => {
-                self.activities
-                    .lock()
-                    .expect("published Activities")
-                    .remove(&id.id);
-            }
-            _ => {}
+            HostCommand::End(id) => self
+                .activities
+                .lock()
+                .expect("published Activities")
+                .remove(&id.id)
+                .is_some(),
+            _ => false,
         }
     }
 }
@@ -131,6 +223,10 @@ struct Entry {
 
 #[derive(Default)]
 struct Catalog {
+    scan_complete: bool,
+    globals: GlobalPreferences,
+    undo: Option<UndoNotice>,
+    writer_error: Option<Arc<str>>,
     entries: BTreeMap<String, Entry>,
     rejected: Vec<RejectedEntry>,
     config_error: Option<ConfigDiagnostic>,
@@ -141,11 +237,24 @@ struct Catalog {
 pub(crate) struct Diagnostics {
     catalog: RwLock<Catalog>,
     priorities: RwLock<BTreeMap<String, u8>>,
-    detached: RwLock<BTreeSet<ActivityId>>,
+    placements: RwLock<Vec<DetachedGroup>>,
+    subscribers: Mutex<Vec<Weak<OwnedHandle>>>,
     priority_wake: OnceLock<Weak<SyncSender<()>>>,
 }
 
 impl Diagnostics {
+    pub fn scan_complete(&self, complete: bool) {
+        self.catalog.write().expect("plugin catalog").scan_complete = complete;
+        self.changed();
+    }
+
+    pub fn changed(&self) {
+        let subscribers = self.subscribers.lock().expect("diagnostic subscriptions");
+        for handle in subscribers.iter().filter_map(Weak::upgrade) {
+            signal(&handle);
+        }
+    }
+
     pub fn remember(&self, spec: &PluginSpec) -> Arc<History> {
         let mut catalog = self.catalog.write().expect("plugin catalog");
         let entry = catalog
@@ -157,7 +266,10 @@ impl Diagnostics {
                 history: Arc::default(),
                 launch_error: None,
             });
-        entry.history.clone()
+        let history = entry.history.clone();
+        drop(catalog);
+        self.changed();
+        history
     }
 
     pub fn forget(&self, plugin: &str) {
@@ -166,6 +278,7 @@ impl Diagnostics {
             .expect("plugin catalog")
             .entries
             .remove(plugin);
+        self.changed();
     }
 
     pub fn launch_error(&self, plugin: &str, error: Option<Arc<str>>) {
@@ -181,20 +294,40 @@ impl Diagnostics {
             }
             entry.launch_error = error;
         }
+        self.changed();
     }
 
-    pub fn scanned(&self, entries: Vec<RejectedEntry>) {
+    pub fn scanned(&self, found: &mut Discovery) {
         let mut catalog = self.catalog.write().expect("plugin catalog");
-        catalog.rejected = entries;
+        catalog.globals = GlobalPreferences {
+            idle_visible: found.idle_visible.unwrap_or(true),
+            monitor_policy: found.monitor_policy,
+            reduced_motion: found.reduced_motion,
+            fullscreen_hide: found.fullscreen_hide,
+            // 非法快捷键仅保留上一次请求，单独暴露错误，不锁住其余偏好。
+            hotkey: found
+                .hotkey
+                .as_ref()
+                .copied()
+                .unwrap_or(catalog.globals.hotkey),
+            hotkey_error: found.hotkey.as_ref().err().map(Into::into),
+            plugin_dirs: std::mem::take(&mut found.plugin_dirs),
+            luals_synced: found.luals_synced,
+        };
+        catalog.rejected = std::mem::take(&mut found.rejected);
         catalog.config_error = None;
+        drop(catalog);
+        self.changed();
     }
 
     pub fn config_error(&self, error: ConfigDiagnostic) {
         self.catalog.write().expect("plugin catalog").config_error = Some(error);
+        self.changed();
     }
 
     pub fn quarantine(&self, suspect: Option<(String, PluginHealth)>) {
         self.catalog.write().expect("plugin catalog").quarantine = suspect;
+        self.changed();
     }
     pub fn is_quarantined(&self, id: &str) -> bool {
         let catalog = self.catalog.read().expect("plugin catalog");
@@ -215,6 +348,7 @@ impl Diagnostics {
         }
         priorities.insert(state.plugin.clone(), priority);
         drop(priorities);
+        self.changed();
         if let Some(wake) = wake {
             let _ = wake.try_send(());
         }
@@ -222,6 +356,45 @@ impl Diagnostics {
 }
 
 impl PluginRouter {
+    pub fn subscribe_diagnostics(&self) -> Result<DiagnosticsSubscription, HostError> {
+        let ready = Arc::new(event(true)?);
+        let mut subscribers = self
+            .diagnostics
+            .subscribers
+            .lock()
+            .expect("diagnostic subscriptions");
+        subscribers.retain(|s| s.strong_count() != 0);
+        subscribers.push(Arc::downgrade(&ready));
+        signal(&ready);
+        Ok(DiagnosticsSubscription {
+            router: self.clone(),
+            ready,
+        })
+    }
+
+    pub fn notify_diagnostics(&self) {
+        self.diagnostics.changed();
+    }
+
+    pub fn set_undo(&self, undo: Option<UndoNotice>) {
+        self.diagnostics
+            .catalog
+            .write()
+            .expect("plugin catalog")
+            .undo = undo;
+        self.notify_diagnostics();
+    }
+
+    pub fn report_writer_error(&self, error: Option<String>) {
+        let mut catalog = self.diagnostics.catalog.write().expect("plugin catalog");
+        // 同文案的两次拒绝也要各自撤回一次待确认值；重复读取快照则共享原事件身份。
+        if error.is_some() || catalog.writer_error.is_some() {
+            catalog.writer_error = error.map(Arc::from);
+            drop(catalog);
+            self.notify_diagnostics();
+        }
+    }
+
     pub fn plugin_spec(&self, id: &str) -> Option<Arc<PluginSpec>> {
         self.diagnostics
             .catalog
@@ -253,21 +426,40 @@ impl PluginRouter {
                 overrides,
                 touched.iter().map(String::as_str),
             )?;
-            g.deliver_settings(&values);
+            g.deliver_settings(values, None);
         }
         Ok(())
     }
     pub fn diagnostics(&self) -> DiagnosticsSnapshot {
-        let (entries, quarantine, rejected, config_error) = {
+        let (entries, quarantine, mut snapshot) = {
             let c = self.diagnostics.catalog.read().expect("plugin catalog");
             (
                 c.entries.values().cloned().collect::<Vec<_>>(),
                 c.quarantine.clone(),
-                c.rejected.clone(),
-                c.config_error.clone(),
+                DiagnosticsSnapshot {
+                    scanning: !c.scan_complete,
+                    rejected: c.rejected.clone(),
+                    config_error: c.config_error.clone(),
+                    globals: c.globals.clone(),
+                    undo: c.undo.clone(),
+                    writer_error: c.writer_error.clone(),
+                    ..Default::default()
+                },
             )
         };
-        let plugins = entries
+        snapshot.placements = self
+            .diagnostics
+            .placements
+            .read()
+            .expect("Placements")
+            .clone();
+        let detached: BTreeSet<_> = snapshot
+            .placements
+            .iter()
+            .flat_map(|g| &g.members)
+            .map(|a| (a.plugin.as_ref(), a.id.as_ref()))
+            .collect();
+        snapshot.plugins = entries
             .into_iter()
             .map(|entry| {
                 let id = &entry.spec.id;
@@ -284,11 +476,6 @@ impl PluginRouter {
                 let active = current.filter(|g| g.is_active());
                 let activities = active
                     .map(|g| {
-                        let detached = self
-                            .diagnostics
-                            .detached
-                            .read()
-                            .expect("Detached Blob members");
                         g.observations
                             .activities
                             .lock()
@@ -297,7 +484,7 @@ impl PluginRouter {
                             .map(|(local, channel)| ActivityStatus {
                                 id: local.clone(),
                                 channel: channel.clone(),
-                                detached: detached.contains(&ActivityId::new(id, local)),
+                                detached: detached.contains(&(id.as_str(), local.as_ref())),
                                 presentation: visible.get(local).copied(),
                             })
                             .collect()
@@ -326,16 +513,16 @@ impl PluginRouter {
                     reported_priority,
                     recent_log: log,
                     generation: current.map(|g| g.handle),
+                    settings_revision: active.map_or(0, |g| {
+                        g.observations.settings_revision.load(Ordering::Acquire)
+                    }),
+                    capabilities: active.map(|g| g.inbox.capabilities()).unwrap_or_default(),
                     listens_to_settings: active
                         .is_some_and(|g| g.settings_listeners.load(Ordering::Acquire) > 0),
                 }
             })
             .collect();
-        DiagnosticsSnapshot {
-            plugins,
-            rejected,
-            config_error,
-        }
+        snapshot
     }
 
     /// Supply the remembered defaults before starting the installed plugins.
@@ -345,6 +532,7 @@ impl PluginRouter {
             .priorities
             .write()
             .expect("reported Priorities") = priorities;
+        self.notify_diagnostics();
     }
 
     /// Wake a background reader on change. The publisher never waits for the reader.
@@ -365,15 +553,12 @@ impl PluginRouter {
     }
 
     pub fn set_placements(&self, groups: &[DetachedGroup]) {
-        let members = groups
-            .iter()
-            .flat_map(|g| g.members.iter().cloned())
-            .collect();
-        *self
-            .diagnostics
-            .detached
-            .write()
-            .expect("Detached Blob members") = members;
+        let mut saved = self.diagnostics.placements.write().expect("Placements");
+        if *saved != groups {
+            groups.clone_into(&mut saved);
+            drop(saved);
+            self.notify_diagnostics();
+        }
     }
 }
 
@@ -429,6 +614,42 @@ mod tests {
     use super::*;
     use crate::watchdog::Watchdog;
     use std::sync::mpsc;
+
+    #[test]
+    fn live_settings_win_over_a_scan_already_in_progress_but_not_a_later_external_edit() {
+        let watchdog = Watchdog::start().unwrap();
+        let generation = GenerationState::register(
+            "clock",
+            Default::default(),
+            &watchdog,
+            Arc::default(),
+            Arc::default(),
+        )
+        .unwrap();
+        let values = |n: i64| toml::Table::from_iter([("n".to_owned(), n.into())]);
+        let start = Instant::now();
+        generation.deliver_settings(values(7), None);
+        assert_eq!(
+            generation.deliver_settings(values(1), Some(start)),
+            values(7)
+        );
+        assert!(
+            matches!(generation.inbox.pop(), Some(crate::PluginEvent::Settings(v)) if v == values(7))
+        );
+        assert!(generation.inbox.pop().is_none());
+        let start = Instant::now();
+        generation.deliver_settings(values(7), None);
+        assert_eq!(
+            generation.deliver_settings(values(1), Some(start)),
+            values(7)
+        );
+        assert!(generation.inbox.pop().is_none());
+        generation.deliver_settings(values(1), Some(Instant::now()));
+        assert!(
+            matches!(generation.inbox.pop(), Some(crate::PluginEvent::Settings(v)) if v == values(1))
+        );
+        generation.stop();
+    }
 
     #[test]
     fn a_delayed_priority_notification_reads_the_successor_and_ignores_a_retired_report() {

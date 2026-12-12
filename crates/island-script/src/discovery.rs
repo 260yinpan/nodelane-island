@@ -56,6 +56,8 @@ pub struct Discovery {
     pub fullscreen_hide: bool,
     /// 快捷键单独校验，错误不阻断其他偏好和插件发现。
     pub hotkey: Result<HotkeyConfig, DiscoveryError>,
+    pub plugin_dirs: Vec<PathBuf>,
+    pub luals_synced: bool,
     pub rejected: Vec<RejectedEntry>,
 }
 
@@ -161,18 +163,19 @@ impl DiscoveryError {
 /// Scan the default directory first, then additional directories in configuration order.
 /// For duplicate ids, the first valid entry wins. Entries within a directory are sorted by path.
 pub fn discover(config_dir: &Path) -> Result<Discovery, DiscoveryError> {
-    discover_watching(config_dir, |_| Ok(()))
+    discover_watching(config_dir, None, |_| Ok(()))
 }
 
 pub(crate) fn discover_watching(
     config_dir: &Path,
+    pending: Option<String>,
     mut watch: impl FnMut(&[PathBuf]) -> io::Result<()>,
 ) -> Result<Discovery, DiscoveryError> {
     let root = std::path::absolute(config_dir).map_err(|e| DiscoveryError::at(config_dir, e))?;
     let path = root.join("config.toml");
     let default_dir = root.join("plugins");
     fs::create_dir_all(&default_dir).map_err(|e| DiscoveryError::at(&default_dir, e))?;
-    let config = Config::read(&path).map_err(|e| DiscoveryError::at(&path, e))?;
+    let config = Config::read(&path, pending).map_err(|e| DiscoveryError::at(&path, e))?;
     let mut dirs = vec![default_dir.clone()];
     for extra in &config.plugin_dirs {
         let dir =
@@ -183,7 +186,7 @@ pub(crate) fn discover_watching(
     }
     // Arm the directories before taking a snapshot. A save during the scan stays queued.
     watch(&dirs).map_err(|e| DiscoveryError::at(config_dir, e))?;
-    install_luals(&default_dir);
+    let luals_synced = install_luals(&default_dir);
 
     let mut plugins = BTreeMap::new();
     let mut rejected = Vec::new();
@@ -207,11 +210,13 @@ pub(crate) fn discover_watching(
         hotkey: config
             .hotkey()
             .map_err(|error| DiscoveryError::at(&path, error)),
+        plugin_dirs: config.plugin_dirs,
+        luals_synced,
         rejected,
     })
 }
 
-fn install_luals(dir: &Path) {
+fn install_luals(dir: &Path) -> bool {
     const LUARC: &str = r#"{
   "runtime.version": "LuaJIT",
   "workspace.library": [".island"],
@@ -250,15 +255,19 @@ fn install_luals(dir: &Path) {
         ),
     ];
     let modules = dir.join(".island/island");
+    let mut synced = true;
     if let Err(error) = fs::create_dir_all(&modules) {
+        synced = false;
         warn!(path = %modules.display(), %error, "creating LuaLS directory");
     }
     for &(relative, text) in FILES {
         let path = dir.join(relative);
         if let Err(error) = write_changed(&path, text.as_bytes()) {
+            synced = false;
             warn!(path = %path.display(), %error, "installing LuaLS file");
         }
     }
+    synced
 }
 
 fn write_changed(path: &Path, bytes: &[u8]) -> io::Result<()> {

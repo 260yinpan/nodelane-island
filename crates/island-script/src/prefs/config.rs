@@ -1,15 +1,38 @@
-use super::{ConfigWriter, PageSlot};
+use super::{PageSlot, Preferences};
 use crate::{
-    GenerationState, PluginSpec,
+    Credentials, GenerationState,
     discovery::{settings_table, settings_value},
 };
 use mlua::{Error, Lua, Result, Table, Value};
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     rc::Rc,
     sync::{Arc, Weak},
 };
+
+/// 仅传递纯值。凭据不参与 TOML 转换，也不能通过 Debug 意外写入日志。
+pub struct PreferenceDraft {
+    pub plugin: String,
+    pub base: toml::Table,
+    pub settings: toml::Table,
+    pub credentials: Credentials,
+    pub secrets: BTreeMap<String, Option<Vec<u8>>>,
+    pub remove: Option<Removal>,
+    session: Weak<PageSlot>,
+}
+
+pub struct Removal {
+    pub title: String,
+    pub slots: Vec<String>,
+}
+
+impl PreferenceDraft {
+    /// 排队期间可能发生关窗或换代；写入线程在提交前再次核对。
+    pub fn is_open(&self) -> bool {
+        self.session.upgrade().is_some_and(|s| s.is_open())
+    }
+}
 
 fn check_open(slot: &Weak<PageSlot>) -> Result<Arc<GenerationState>> {
     slot.upgrade()
@@ -22,9 +45,10 @@ pub(super) fn context(
     island: &Table,
     session: &Table,
     slot: &Arc<PageSlot>,
-    spec: &Rc<RefCell<PluginSpec>>,
-    writer: Option<&Arc<ConfigWriter>>,
+    prefs: &Preferences,
+    draft_base: &Rc<RefCell<Option<toml::Table>>>,
 ) -> Result<Table> {
+    let spec = &prefs.spec;
     let ctx = lua.create_table()?;
     ctx.raw_set("session", session)?;
     let settings = settings_table(lua, &spec.borrow().settings)?;
@@ -47,7 +71,7 @@ pub(super) fn context(
     for (name, reset) in [("set", false), ("reset", true)] {
         let slot = Arc::downgrade(slot);
         let spec = spec.clone();
-        let writer = writer.cloned();
+        let writer = prefs.writer.edit.clone();
         let settings = settings.clone();
         config.raw_set(
             name,
@@ -73,6 +97,107 @@ pub(super) fn context(
             })?,
         )?;
     }
+    let session = Arc::downgrade(slot);
+    let spec = spec.clone();
+    let commit = prefs.writer.commit.clone();
+    let credentials = prefs.credentials.clone();
+    let draft_base = draft_base.clone();
+    config.raw_set(
+        "commit",
+        lua.create_function(move |lua, input: Table| {
+            check_open(&session)?;
+            let commit = commit
+                .as_ref()
+                .ok_or_else(|| Error::runtime("draft writeback is unavailable"))?;
+            let mut draft = PreferenceDraft {
+                plugin: spec.borrow().id.clone(),
+                base: toml::Table::new(),
+                settings: toml::Table::new(),
+                credentials: credentials.clone(),
+                secrets: BTreeMap::new(),
+                remove: None,
+                session: session.clone(),
+            };
+            input.for_each(|key: mlua::LuaString, _: Value| {
+                if !matches!(&*key.to_str()?, "settings" | "secrets" | "remove") {
+                    return Err(Error::runtime("unknown draft field"));
+                }
+                Ok(())
+            })?;
+            input
+                .raw_get::<Table>("settings")?
+                .for_each(|key: mlua::LuaString, value| {
+                    let key = key.to_str()?.to_owned();
+                    let base = draft_base
+                        .borrow()
+                        .as_ref()
+                        .unwrap_or(&spec.borrow().settings)
+                        .get(&key)
+                        .cloned()
+                        .ok_or_else(|| Error::runtime("unknown draft Setting"))?;
+                    draft.settings.insert(
+                        key.clone(),
+                        to_toml(lua, value, Some(&base), &mut Vec::new())?,
+                    );
+                    draft.base.insert(key, base);
+                    Ok(())
+                })?;
+            if draft.settings.is_empty() {
+                return Err(Error::runtime("expected at least one draft Setting"));
+            }
+            // CredMan 目标名不区分大小写；同一次提交禁止两个操作命中同一槽。
+            let mut seen = BTreeSet::new();
+            let mut slot_name = |name: Value| {
+                let Value::String(name) = name else {
+                    return Err(Error::runtime("expected credential slot name"));
+                };
+                let name = name.to_str()?.to_owned();
+                if name.is_empty() || name.contains('\0') || !seen.insert(name.to_uppercase()) {
+                    return Err(Error::runtime("invalid or repeated credential slot"));
+                }
+                Ok(name)
+            };
+            if let Some(secrets) = input.raw_get::<Option<Table>>("secrets")? {
+                secrets.for_each(|key, value| {
+                    let bytes = match value {
+                        Value::String(s) => Some(s.as_bytes().to_vec()),
+                        Value::Boolean(false) => None,
+                        _ => return Err(Error::runtime("expected credential bytes or false")),
+                    };
+                    draft.secrets.insert(slot_name(key)?, bytes);
+                    Ok(())
+                })?;
+            }
+            if let Some(remove) = input.raw_get::<Option<Table>>("remove")? {
+                let title = remove.raw_get::<String>("title")?;
+                let slots = super::page::read_array(remove.raw_get("slots")?, slot_name)?;
+                if title.trim().is_empty() || slots.is_empty() || !draft.secrets.is_empty() {
+                    return Err(Error::runtime(
+                        "removal needs a title, slots and no simultaneous credential edits",
+                    ));
+                }
+                draft.remove = Some(Removal { title, slots });
+            }
+            let saved_keys = draft.settings.keys().cloned().collect::<Vec<_>>();
+            let generation = check_open(&session)?;
+            let effective = generation
+                .waiting_for_space(|| commit(draft))
+                .map_err(Error::runtime)?;
+            // 保留 ctx.settings 的表身份；只有完成双端写入后才让当前会话看到结果。
+            let merged = settings_table(lua, &effective)?;
+            if let Some(base) = draft_base.borrow_mut().as_mut() {
+                // 局部保存不代表用户确认了其他键上的并发修改。
+                for key in saved_keys {
+                    if let Some(value) = effective.get(&key) {
+                        base.insert(key, value.clone());
+                    }
+                }
+            }
+            spec.borrow_mut().settings = effective;
+            settings.clear()?;
+            merged.for_each(|k: Value, v: Value| settings.raw_set(k, v))
+        })?,
+    )?;
     ctx.raw_set("config", config)?;
     Ok(ctx)
 }

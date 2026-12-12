@@ -1,6 +1,6 @@
 //! A notification-area icon with its own blocking Win32 message pump.
 
-mod capsule;
+pub(crate) mod capsule;
 mod open;
 mod shell;
 #[cfg(test)]
@@ -34,7 +34,7 @@ use windows::{
     core::{PCWSTR, w},
 };
 
-const CLASS: PCWSTR = w!("Island.NotificationIcon");
+pub(crate) const CLASS: PCWSTR = w!("Island.NotificationIcon");
 const CALLBACK: u32 = WM_APP + 1;
 const ACTIVATE: u32 = WM_APP + 2;
 const ICON_ID: u16 = 1;

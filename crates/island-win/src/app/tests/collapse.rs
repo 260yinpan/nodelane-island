@@ -309,7 +309,7 @@ fn failed_hook_install_cancels_the_interaction_and_keeps_the_pump_alive() -> Res
             settle(&mut app.stage, &mut now);
             app.draw(false, now)?;
             let anchor = app.stage.frame().blobs[0].contour.center;
-            let (_tx, rx) = mailbox::channel()?;
+            let (_tx, rx) = mailbox::channel(&app.monitor_point)?;
             let start = Instant::now() - now;
             enum Interaction {
                 Menu,
@@ -367,7 +367,7 @@ fn failed_hook_install_during_navigation_keeps_prominent_until_timeout() -> Resu
         |app, name| {
             let external = win_events::Source::on_desktop(app.input_window.0, Some(name))?;
             keyboard::tests::FOREGROUND.set(Some(external.window));
-            let (_tx, rx) = mailbox::channel()?;
+            let (_tx, rx) = mailbox::channel(&app.monitor_point)?;
             let start = Instant::now();
             let mut policy = PluginPolicy::default();
             policy.channels.insert(
@@ -408,33 +408,63 @@ fn failed_hook_install_during_navigation_keeps_prominent_until_timeout() -> Resu
 
 #[test]
 fn retrying_a_real_hotkey_conflict_swaps_the_binding_only_after_release() -> Result<(), Error> {
-    use crate::HotkeyStatus;
+    use windows::Win32::System::Threading::WaitForSingleObject;
     desktop_fixture(
         vec![],
         |app, _| {
-            let (tx, rx) = mailbox::channel()?;
+            let (tx, rx) = mailbox::channel(&app.monitor_point)?;
             app.hotkeys = Some(Hotkeys::default());
+            let start = Instant::now();
+            let pump = |app: &mut App| -> Result<(), Error> {
+                // SAFETY: 此私有桌面的接收端在等待期间持有事件；只在测试中等待后台请求到达。
+                let wake = unsafe { WaitForSingleObject(HANDLE(rx.event().as_raw_handle()), 5000) };
+                assert_eq!(wake, WAIT_OBJECT_0);
+                assert!(app.messages(&rx, start, &mut |_| {})?);
+                Ok(())
+            };
+            let apply = |app: &mut App, config| {
+                let worker = tx.clone();
+                let request = thread::spawn(move || worker.apply_hotkey(config));
+                pump(app)?;
+                request.join().unwrap()
+            };
             let original = "Ctrl+Alt+Shift+F23".parse().unwrap();
             let requested = "Ctrl+Alt+Shift+F24".parse().unwrap();
             let config = |binding| HotkeyConfig {
                 enabled: true,
                 binding,
             };
-            app.configure_hotkey(config(original), &rx);
-            assert_eq!(tx.hotkey_status(), HotkeyStatus::Registered(original));
-            let occupied = Registration::new(app.render_window.0, 3, requested)?;
-            app.configure_hotkey(config(requested), &rx);
+            assert!(tx.apply_hotkey(config(original)).is_err());
+            let (changes, observed) = mpsc::channel();
+            let status = tx.clone();
+            let subscription = tx.subscribe_hotkey(move || {
+                changes.send(status.hotkey_status()).unwrap();
+            });
+            tx.send(Input::Hotkey(config(original)))?;
+            pump(app)?;
             assert_eq!(
-                tx.hotkey_status(),
-                HotkeyStatus::Conflict {
-                    requested,
-                    active: Some(original)
-                }
+                observed.try_recv().unwrap(),
+                HotkeyStatus::Registered(original)
             );
+            let occupied = Registration::new(app.render_window.0, 3, requested)?;
+            let conflict = HotkeyStatus::Conflict {
+                requested,
+                active: Some(original),
+            };
+            assert_eq!(apply(app, config(requested))?, conflict);
+            assert_eq!(observed.try_recv().unwrap(), conflict);
+            tx.send(Input::Hotkey(config(requested)))?;
+            pump(app)?;
+            assert!(observed.try_recv().is_err());
             assert!(Registration::new(app.render_window.0, 4, original).is_err());
             drop(occupied);
-            app.configure_hotkey(config(requested), &rx);
+            drop(subscription);
+            assert_eq!(
+                apply(app, config(requested))?,
+                HotkeyStatus::Registered(requested)
+            );
             assert_eq!(tx.hotkey_status(), HotkeyStatus::Registered(requested));
+            assert!(observed.try_recv().is_err());
             let _released = Registration::new(app.render_window.0, 4, original)?;
             Ok(())
         },
@@ -603,6 +633,7 @@ fn navigation_returns_the_external_foreground_and_resumes_infinite_idle_wait() -
             desktop.until(move |s| {
                 (!s.stage.menu_open()).then(|| {
                     assert!(!s.stage.navigating() && !is_open(s) && s.stage.focus_ring().is_none());
+                    assert!(!keyboard::tests::PREFERENCES_GRANTED.get());
                     // SAFETY: Observe the foreground return in the first pump iteration after Esc.
                     unsafe {
                         assert_eq!(keyboard::foreground_window().0 as usize, previous);
@@ -619,6 +650,7 @@ fn navigation_returns_the_external_foreground_and_resumes_infinite_idle_wait() -
             desktop.until(move |s| {
                 (!s.stage.navigating()).then(|| {
                     assert!(!s.stage.menu_open());
+                    assert!(keyboard::tests::PREFERENCES_GRANTED.replace(false));
                     assert_eq!(keyboard::foreground_window().0 as usize, previous);
                 })
             });
@@ -711,6 +743,53 @@ fn mouse_message(s: &Sample<'_>, kind: u32, p: Point) {
 
 fn settled(s: &Sample<'_>) -> bool {
     s.stage.is_settled() && s.stage.next_deadline().is_none() && s.presents() > 0
+}
+
+#[test]
+fn preferences_return_releases_capture_and_reaches_idle_without_a_mouse_up() -> Result<(), Error> {
+    let id = ActivityId::new("region", "first");
+    let placement = Placement::clamped(0.25, 0.6);
+    let group = DetachedGroup {
+        members: vec![id.clone()],
+        placement,
+    };
+    on_desktop(
+        vec![Input::Restore(group), activity("first", 1)],
+        |desktop| {
+            desktop.until(move |s| {
+                settled(s).then(|| {
+                    let p = s.display.viewport().restore(placement);
+                    s.press(p).unwrap();
+                    mouse_message(s, WM_MOUSEMOVE, Point::new(p.x + 80., p.y));
+                })
+            });
+            let start = desktop.until(|s| {
+                (s.stage.capturing() && settled(s)).then(|| {
+                    // SAFETY: 私有桌面消息泵在自己的窗口线程读取系统捕获。
+                    assert_eq!(unsafe { GetCapture() }, s.input);
+                    (s.stats.frame, s.stats.dropped)
+                })
+            });
+            desktop
+                .input
+                .send(Input::ReturnMembers(vec![id.clone()]))
+                .unwrap();
+            desktop.until(move |s| {
+                (!s.stage.capturing() && settled(s)).then(|| {
+                    assert_eq!(s.stage.anchor_for(&id), Some(Anchor::Dock));
+                    // SAFETY: 未注入松手消息，确认归位本身已经交还系统捕获。
+                    assert_ne!(unsafe { GetCapture() }, s.input);
+                    assert!(s.stats.frame > start.0);
+                    eprintln!(
+                        "return_frames={} missed_periods={}",
+                        s.stats.frame - start.0,
+                        s.stats.dropped - start.1
+                    );
+                })
+            });
+            idle_second(desktop, false);
+        },
+    )
 }
 
 fn click_first(desktop: &Desktop) -> Point {

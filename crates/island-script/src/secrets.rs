@@ -1,6 +1,6 @@
 //! Generic credentials belong to the current Windows user and stay on this machine.
 use mlua::{ExternalResult, Lua, LuaString, Table};
-use std::{ptr, slice};
+use std::{collections::BTreeMap, ptr, slice, sync::RwLock};
 use windows::{
     Win32::{
         Foundation::ERROR_NOT_FOUND,
@@ -24,6 +24,9 @@ impl<T> Drop for Allocation<T> {
 #[derive(Clone)]
 pub struct Credentials(String);
 
+// 直接访问和跨存储提交共用这把锁，避免其他 VM 在回滚前读到临时值或覆盖回滚目标。
+static ACCESS: RwLock<()> = RwLock::new(());
+
 #[derive(Debug, thiserror::Error)]
 pub enum CredentialError {
     #[error("invalid credential namespace")]
@@ -36,6 +39,8 @@ pub enum CredentialError {
     Windows(#[from] windows::core::Error),
     #[error("credential target is not valid UTF-16")]
     TargetName,
+    #[error("credential rollback failed: {0}")]
+    Rollback(Box<CredentialError>),
 }
 
 type Result<T> = std::result::Result<T, CredentialError>;
@@ -85,6 +90,11 @@ impl Credentials {
     }
 
     pub fn get(&self, slot: &str) -> Result<Option<Vec<u8>>> {
+        let _guard = ACCESS.read().expect("credential access");
+        self.bytes(slot)
+    }
+
+    fn bytes(&self, slot: &str) -> Result<Option<Vec<u8>>> {
         let Some(credential) = self.read(slot)? else {
             return Ok(None);
         };
@@ -102,6 +112,11 @@ impl Credentials {
     }
 
     pub fn set(&self, slot: &str, bytes: &[u8]) -> Result<()> {
+        let _guard = ACCESS.write().expect("credential access");
+        self.write(slot, bytes)
+    }
+
+    fn write(&self, slot: &str, bytes: &[u8]) -> Result<()> {
         let target = self.target(slot)?;
         let size = bytes.len();
         if size > CRED_MAX_CREDENTIAL_BLOB_SIZE as usize {
@@ -120,10 +135,16 @@ impl Credentials {
     }
 
     pub fn has(&self, slot: &str) -> Result<bool> {
+        let _guard = ACCESS.read().expect("credential access");
         Ok(self.read(slot)?.is_some())
     }
 
     pub fn delete(&self, slot: &str) -> Result<bool> {
+        let _guard = ACCESS.write().expect("credential access");
+        self.erase(slot)
+    }
+
+    fn erase(&self, slot: &str) -> Result<bool> {
         let target = self.target(slot)?;
         // SAFETY: The terminated target stays valid for this call.
         match unsafe { CredDeleteW(&target, CRED_TYPE_GENERIC, None) } {
@@ -133,7 +154,70 @@ impl Credentials {
         }
     }
 
+    fn replace(&self, slot: &str, bytes: Option<&[u8]>) -> Result<()> {
+        match bytes {
+            Some(bytes) => self.write(slot, bytes),
+            None => self.erase(slot).map(drop),
+        }
+    }
+
+    /// 最后一步只发布已校验的文件，不可重入凭据库。写槽或发布失败时逆序恢复所有已改槽。
+    pub fn commit<E: From<CredentialError>>(
+        &self,
+        changes: &BTreeMap<String, Option<Vec<u8>>>,
+        publish: impl FnOnce() -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        if changes.is_empty() {
+            return publish();
+        }
+        let _guard = ACCESS.write().expect("credential access");
+        let mut saved = Vec::new();
+        let result = (|| {
+            for (slot, value) in changes {
+                let previous = self.bytes(slot)?;
+                self.replace(slot, value.as_deref())?;
+                saved.push((slot, previous));
+            }
+            publish()
+        })();
+        if result.is_err() {
+            let mut failed = None;
+            for (slot, old) in saved.into_iter().rev() {
+                if let Err(error) = self.replace(slot, old.as_deref()) {
+                    failed = Some(error);
+                }
+            }
+            if let Some(error) = failed {
+                return Err(CredentialError::Rollback(Box::new(error)).into());
+            }
+        }
+        result
+    }
+
+    fn timestamp(&self, slot: &str) -> Result<Option<u64>> {
+        Ok(self.read(slot)?.map(|entry| {
+            // SAFETY: CredReadW 成功后结构体由 entry 持有，仅读出最后写入时间。
+            let time = unsafe { (*entry.0).LastWritten };
+            (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
+        }))
+    }
+
+    /// 撤销期限内只记版本，不留密钥副本。槽被重新写入后旧删除请求自动失效。
+    pub fn revision(&self, slot: &str) -> Result<Option<u64>> {
+        let _guard = ACCESS.read().expect("credential access");
+        self.timestamp(slot)
+    }
+
+    pub fn delete_if_current(&self, slot: &str, revision: u64) -> Result<bool> {
+        let _guard = ACCESS.write().expect("credential access");
+        if self.timestamp(slot)? != Some(revision) {
+            return Ok(false);
+        }
+        self.erase(slot)
+    }
+
     pub fn list(&self) -> Result<Vec<String>> {
+        let _guard = ACCESS.read().expect("credential access");
         let filter = HSTRING::from(format!("{}*", self.0));
         let (mut count, mut entries) = (0, ptr::null_mut());
         // SAFETY: The filter is terminated. Both writable out parameters live through the call.
@@ -161,8 +245,7 @@ impl Credentials {
     }
 }
 
-pub(crate) fn table(lua: &Lua, prefix: &str, plugin: &str) -> mlua::Result<Table> {
-    let store = Credentials::with_prefix(prefix, plugin).into_lua_err()?;
+pub(crate) fn table(lua: &Lua, store: Credentials) -> mlua::Result<Table> {
     let secrets = lua.create_table()?;
     let s = store.clone();
     secrets.set(
@@ -222,9 +305,28 @@ mod tests {
             }
         }
         let _cleanup = Cleanup(prefix.clone());
+        // 第二个槽超限时，第一个槽已写入；必须在释放写锁前恢复初值，且不能发布文件。
+        let store = Credentials::with_prefix(&prefix, "a").unwrap();
+        store.set("first", b"old").unwrap();
+        let changes = BTreeMap::from([
+            ("first".into(), Some(b"new".to_vec())),
+            (
+                "last".into(),
+                Some(vec![0; CRED_MAX_CREDENTIAL_BLOB_SIZE as usize + 1]),
+            ),
+        ]);
+        let failed: Result<()> = store.commit(&changes, || panic!("invalid batch was published"));
+        assert!(matches!(failed, Err(CredentialError::TooLong)));
+        assert_eq!(store.get("first").unwrap().unwrap(), b"old");
+        let old = store.revision("first").unwrap().unwrap();
+        store.set("first", b"replacement").unwrap();
+        assert!(!store.delete_if_current("first", old).unwrap());
+        assert!(store.delete("first").unwrap());
         let lua = Lua::new();
-        lua.globals().set("a", table(&lua, &prefix, "a")?)?;
-        lua.globals().set("b", table(&lua, &prefix, "ab")?)?;
+        for (name, id) in [("a", "a"), ("b", "ab")] {
+            let store = Credentials::with_prefix(&prefix, id).unwrap();
+            lua.globals().set(name, table(&lua, store)?)?;
+        }
         lua.load(
             r#"
             local slot, secret = "账户:测试", "bytes\0\255"

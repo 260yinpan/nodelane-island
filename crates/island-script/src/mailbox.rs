@@ -10,7 +10,7 @@ use island_core::{
         ActivityId, ActivityViews, AlertId, AlertSnapshot, ExpandedViews, HOST_ALERT_CHANNEL,
         HostCommand,
     },
-    prefs::PreviewUnavailable,
+    prefs::{PreviewResponse, PreviewUnavailable},
     stage::Input,
     view::{TextStyle, View},
 };
@@ -41,15 +41,35 @@ pub(crate) fn next_alert_revision() -> u64 {
 
 /// Build a banner on the reserved host Channel. Reusing a host-local id updates that Alert.
 pub fn host_banner(id: &str, message: &str) -> HostCommand {
-    let mut snapshot = banner_snapshot(id, message);
+    let mut snapshot = banner_snapshot(id, message, None);
     snapshot.revision = next_alert_revision();
     HostCommand::Alert(snapshot)
 }
 
-fn banner_snapshot(id: &str, message: &str) -> Box<AlertSnapshot> {
+/// 宿主诊断动作的目标独立于 Alert id；空目标表示打开宿主诊断入口。
+pub fn diagnostic_banner(id: &str, plugin: &str, message: &str) -> HostCommand {
+    let mut snapshot = banner_snapshot(id, message, Some(plugin));
+    snapshot.revision = next_alert_revision();
+    HostCommand::Alert(snapshot)
+}
+
+/// 试发沿用插件的 Channel 和 Arbiter 策略，不复用业务 Alert 的身份或回调。
+pub fn preview_alert(plugin: &str, channel: &str, response: PreviewResponse) -> HostCommand {
+    let revision = next_alert_revision();
+    let id = AlertId::new(plugin, &format!("\0island/preview/{revision}"));
+    let mut snapshot = AlertSnapshot::new(id, response.views);
+    snapshot.channel = channel.into();
+    snapshot.revision = revision;
+    snapshot.accent = response.accent;
+    HostCommand::Alert(Box::new(snapshot))
+}
+
+fn banner_snapshot(id: &str, message: &str, target: Option<&str>) -> Box<AlertSnapshot> {
     let views = ActivityViews {
         expanded: ExpandedViews {
             center: Some(View::text(message, TextStyle::Label)),
+            bottom: target
+                .map(|plugin| View::button(View::text("查看与处理", TextStyle::Label)).key(plugin)),
             ..Default::default()
         },
         ..Default::default()
@@ -609,6 +629,7 @@ impl Sender {
         let last = banner_snapshot(
             &watchdog_id(handle, episodes.end - 1),
             &format!("插件 {plugin} 已有 2 秒未返回消息泵"),
+            Some(plugin),
         );
         let mut q = out.queue.lock().expect("outbox lock");
         if q.closed || self.retired.load(Ordering::Acquire) {
@@ -623,6 +644,7 @@ impl Sender {
             crate::LogLevel::Warning,
             "插件已有 2 秒未返回消息泵",
         );
+        self.state.diagnostics.changed();
         let empty = q.is_empty();
         if let Some(banners) = q.watchdog.iter_mut().find(|b| b.generation == handle) {
             debug_assert_eq!(banners.episodes.end, episodes.start);
@@ -669,7 +691,9 @@ impl Sender {
         if !writable(&q) {
             return;
         }
-        self.state.observations.published(&command);
+        if self.state.observations.published(&command) {
+            self.state.diagnostics.changed();
+        }
         let empty = q.is_empty();
         let previous = q.pending.insert(key.clone(), (self.state.handle, command));
         if previous.is_none() {
@@ -694,6 +718,7 @@ impl Sender {
             crate::LogLevel::Warning,
             "已放弃未退出的插件旧代线程",
         );
+        self.state.diagnostics.changed();
         q.discard_generation(self.state.handle, false);
         out.consumed(&q);
     }

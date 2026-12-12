@@ -438,6 +438,37 @@ fn concurrent_writers_merge_from_disk_and_locked_replacement_is_retryable() -> R
 }
 
 #[test]
+fn policy_rescan_keeps_the_last_delivered_value_until_the_next_push() -> Result<()> {
+    let f = Fixture::new()?;
+    let path = f.config();
+    fs::write(&path, "[plugins.meter.settings]\nlow=11\n")?;
+    let (tx, rx) = mpsc::channel();
+    let writer = ConfigWriter::start(
+        path.clone(),
+        thresholds,
+        move |_, live| tx.send(live.effective["low"].clone()).unwrap(),
+        |error| panic!("{error:#}"),
+    )?;
+    writer.submit(vec![set_number("low", 17)])?;
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5))?, int(17));
+    writer.submit(vec![set_number("low", 18)])?;
+    writer.submit(vec![set_number("low", 19)])?;
+    let source = writer.policy_source()?.context("lost delivered override")?;
+    assert_eq!(
+        source.parse::<Table>()?["plugins"]["meter"]["settings"]["low"],
+        int(17)
+    );
+    assert_eq!(writer.settings_overrides("meter")?["low"], int(19));
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5))?, int(19));
+    writer.flush()?;
+    assert_eq!(
+        fs::read_to_string(path)?.parse::<Table>()?["plugins"]["meter"]["settings"]["low"],
+        int(19)
+    );
+    Ok(())
+}
+
+#[test]
 fn debounce_merges_keys_reads_pending_and_validates_against_latest_disk() -> Result<()> {
     let f = Fixture::new()?;
     let path = f.config();

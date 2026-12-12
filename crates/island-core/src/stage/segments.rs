@@ -161,10 +161,11 @@ impl<M: TextMeasurer> Stage<M> {
         match owners.len() {
             0 => return (Vec::new(), Size::new(96., 24.)),
             1 => {
-                let form = if self
-                    .drag
-                    .as_ref()
-                    .is_some_and(|d| anchor == Anchor::Detached(d.id) && d.minimal)
+                let form = if self.preview_minimal
+                    || self
+                        .drag
+                        .as_ref()
+                        .is_some_and(|d| anchor == Anchor::Detached(d.id) && d.minimal)
                 {
                     Form::Minimal
                 } else {
@@ -176,7 +177,13 @@ impl<M: TextMeasurer> Stage<M> {
                 }
                 let size = p.layout.size;
                 p.rect = Rect::around(Point::default(), size);
-                return (vec![p], size);
+                // 预览只展示一个同舱单元，仍保留胶囊两侧各 4 DIP 的外缘。
+                let capsule = if self.preview_minimal {
+                    Size::new(size.width + 8., 34.)
+                } else {
+                    size
+                };
+                return (vec![p], capsule);
             }
             _ => {}
         }

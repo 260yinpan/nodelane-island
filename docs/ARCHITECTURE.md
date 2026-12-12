@@ -44,13 +44,13 @@ plugins/             官方插件，同时是插件 API 的狗粮
 
 - `island-core::TextMeasurer` trait：布局需要测量文本；生产实现是 DirectWrite（在 `island-win`），测试实现是等宽假实现。
 - `island-core::Clock`：弹簧推进用的时间源；测试中手动拨动。
-- `island-script` 对外只暴露 `PluginHost`：输入 `PluginEvent`，输出 `HostCommand`。可以不开窗口做“无头”集成测试。
+- `island-script` 的 `PluginHost` 接收 `PluginEvent`、输出 `HostCommand`。`Supervisor` 协调生命周期与重扫，`PluginRouter` 路由动作、订阅诊断和打开偏好会话。均可无头集成测试。
 
 ## 线程模型
 
 ```mermaid
 flowchart LR
-  subgraph UI["UI 线程（唯一）"]
+  subgraph UI["Island UI 线程"]
     pump["Win32 消息泵"] --> arb["Arbiter"]
     arb --> layout["布局 + 差分"]
     layout --> spring["弹簧推进"]
@@ -66,6 +66,13 @@ flowchart LR
   S -- "island_post()" --> P1
   P1 -- "HostCommand（按 Activity / Alert 合并）" --> UI
   UI -- "PluginEvent（点击/展开/Alert 结局）" --> P1
+  prefs["偏好窗口线程（按需）"] -- "命令" --> service["偏好后台服务（按需）"]
+  service -- "不可变快照" --> prefs
+  service -- "PluginEvent（会话/动作/预览）" --> P1
+  P1 -- "页面/预览" --> service
+  service -- "宿主偏好与托管项" --> writer["配置写入线程"]
+  P1 -- "Settings 与实体草稿" --> writer
+  writer -- "PluginEvent（Settings）" --> P1
 ```
 
 规则：
@@ -93,7 +100,7 @@ GPU 设备丢失（`DXGI_ERROR_DEVICE_REMOVED/RESET/HUNG`）时整条管线重�
 
 ## 窗口与输入
 
-- 单实例单 **Island**：同一时刻只位于一个目标显示器上，**Dock** 停靠在其顶部居中，**Detached Blob** 停放在同一显示器工作区内（Phase 0–3 固定主显示器；跟随光标/前台窗口策略归入 Phase 4）。
+- 单实例单 **Island**：按主显示器、光标或前台窗口选择唯一目标显示器。**Dock** 停靠在其顶部居中，**Detached Blob** 依据 Placement 在同一显示器的工作区重排。
 - 渲染窗口覆盖目标显示器整个显示器区域（贴近任务栏的阴影不被裁切），输入窗口覆盖工作区（[ADR-0010](adr/0010-seamless-multi-segment-fusion.md) 修订 ADR-0006 的尺寸）。输入窗区域为全部 Blob 区域的并集；拖动期间输入窗持有 `SetCapture`，不逐帧更新区域，`WM_CAPTURECHANGED` 视为在当前位置松手。
 - **命中测试是第一号技术风险**：DirectComposition 窗口的透明像素默认仍拦截鼠标；同时 Win32 中 `WS_EX_TRANSPARENT` **只有配合 `WS_EX_LAYERED` 才能跨进程点击穿透**，且穿透后窗口收不到 `WM_MOUSEMOVE`（因此“按光标位置切换穿透样式”要么轮询要么常驻全局钩子，直接淘汰）。Phase 0 的 spike 在以下两个可行方案中实测并选定一个，结论写成 ADR-0006：
   - **方案 A（首选验证）：渲染窗口与输入窗口分离**。渲染窗口固定为“最大 Expanded + 48 DIP 阴影出血区”（尺寸已由 ADR-0010 修订为覆盖显示器），带 `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT`，整窗永久穿透、阴影永不被裁切；另建一个不可见的 `WS_POPUP` 输入窗口（`WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP`），矩形随活跃 Blob 并集包围盒更新（现覆盖工作区并以区域并集限定）并转发鼠标消息，core 内再按精确 SDF（`d ≤ 0`）判定悬停/按下/点击语义。
@@ -102,8 +109,8 @@ GPU 设备丢失（`DXGI_ERROR_DEVICE_REMOVED/RESET/HUNG`）时整条管线重�
 - `Hidden` 态：收起弹簧静止后直接 `ShowWindow(SW_HIDE)`，唤醒前 `ShowWindow(SW_SHOWNA)`。
 - Expanded 打开时，专用线程安装 `WH_MOUSE_LL` 并订阅外部 WinEvent。移动消息合并，鼠标按下与窗口交互分别投递，收起时一并卸载钩子。只接受可见外部窗口自身的事件，菜单还可由其菜单或系统菜单对象报告。捕获、移动尺寸和菜单事件的窗口进程必须与光标下根窗口的进程相同。前台激活要求顶层窗口，两者进程不同时再核对当前前台窗口。
 - UI 线程按当帧轮廓和该点的实际窗口判定岛内外。岛外鼠标按下立即收起。用户展开的 Activity 在阅读保护区内会忽略窗口交互，保护区包括锚点与展开体的容错框，以及指针尚未移开时的原点击点。展开中的 Alert 仅响应与光标下进程相关的激活、捕获或移动尺寸，菜单事件保留 Alert 的停留期限。
-- 输入窗释放捕获、区域变化或收到 `WM_MOUSELEAVE` 后，核对当前光标并更新 `TME_LEAVE`。用户展开的 Activity 失去输入窗跟踪、又没有收起倒计时时，消息等待每 `50 ms` 复核一次光标，覆盖 UIPI 下低级钩子无回调的外圈。越出容错框后只等待 `450 ms` 收起期限，到期复核一次。重新进入输入窗即恢复事件驱动。复核本身不请求渲染帧。
-- 键盘导航、自绘右键紧凑菜单与高对比度系统色映射统一归入 Phase 4：平时窗口永不激活（`MA_NOACTIVATE`），绝不抢前台焦点。
+- 输入窗释放捕获、区域变化或收到 `WM_MOUSELEAVE` 后，核对当前光标并更新 `TME_LEAVE`。用户展开的 Activity 失去输入窗跟踪时，合并 `EVENT_OBJECT_LOCATIONCHANGE` 的 `OBJID_CURSOR` 事件，覆盖低级钩子未收到移动的阅读保护区。指针静止时不轮询。越出容错框后只等待 `450 ms` 收起期限，到期复核一次。
+- Island 的指针交互和自绘紧凑菜单不激活窗口（`MA_NOACTIVATE`）。显式全局快捷键进入键盘导航，`Esc` 归还前台焦点，`Ctrl+,` 或应用键向偏好窗口交接焦点。快捷键注册由 Island 消息泵确认，改绑冲突时保留已生效的绑定。
 - Per-Monitor-V2 DPI；处理 `WM_DPICHANGED`、`WM_DISPLAYCHANGE`、显示器热插拔、`TaskbarCreated`（Explorer 重启）、睡眠唤醒。
 - **事件驱动全屏检测**（零轮询）：通过 `SetWinEventHook`（`EVENT_SYSTEM_FOREGROUND`、`EVENT_OBJECT_LOCATIONCHANGE`）与 AppBar 通知 `ABN_FULLSCREENAPP` 触发检查，事件到达时判定前台窗口是否完全覆盖目标显示器并核对 `SHQueryUserNotificationState`。
 
@@ -165,11 +172,16 @@ Arbiter 是 core 中的纯函数：`(Activity 集合, Alert 队列, Channel 用�
 | `%APPDATA%\Island\config.toml` | 全局设置、`[plugins.<id>]`（`enabled`/`priority`）、`[plugins.<id>.channels.<channel>]` Channel 策略覆盖与 `[plugins.<id>.settings]` 设置覆盖、额外插件目录 |
 | `%APPDATA%\Island\plugins\` | 默认插件目录 |
 | `%LOCALAPPDATA%\Island\logs\` | 日志、崩溃记录 |
-| `%LOCALAPPDATA%\Island\state\` | Safe Mode 标记、`placement.toml`（Detached Blob 的 Placement）与易变运行态缓存（最近自报 Priority、插件状态缓存） |
+| `%LOCALAPPDATA%\Island\state\` | Safe Mode 标记、`placement.toml`（Detached Blob 的 Placement）、`credential-cleanup.toml`（正常退出时尚待清理的凭据槽与版本）及最近自报 Priority 等运行态缓存 |
 | `%LOCALAPPDATA%\Island\shadow\` | 原生 DLL 影子拷贝 |
 | Windows 凭据库（CredMan / DPAPI） | 宿主 `island.secrets` 按插件 `@id` 隔离托管的敏感凭据（API Key / Token），绝不明文写入 `config.toml` |
 
-配置文件同样被热重载。用户既可直接编辑 TOML 立即生效，也可通过按需打开、关窗即毁的 **`Island 插件与偏好`** 窗口管理插件生命周期、健康诊断、类手机式 Channel 打扰策略、Dock 顺位与两层契约 Settings（独立按需线程运行、纯原生 Win32 Mica + D2D/DirectWrite/DComp 自绘与原生 `EDIT` 混合，即时生效、保注释差分写回 `config.toml` 并支持单项 `↺` 复原；详见 [ADR-0011](adr/0011-plugin-preferences-two-tier-contract.md)、[ADR-0012](adr/0012-native-d2d-preferences-window.md) 与 [preferences-and-plugins.md](design/preferences-and-plugins.md)）。托盘菜单提供“打开插件与偏好”“重载全部插件”“暂停/恢复显示”“打开插件目录”“编辑 config.toml”“退出”。
+## Island 插件与偏好
+
+- 托盘、紧凑菜单、宿主诊断 Alert、键盘导航和二次启动都向同一窗口投递打开目标。首次打开才创建独立 Win32 消息泵与后台服务，窗口线程负责 Mica、D2D/DirectWrite/DComp 绘制和原生 `EDIT` 输入。关窗释放服务订阅、偏好会话、句柄与图形资源。
+- 后台服务同时等待命令、诊断、选中插件的页面和预览事件。诊断生产者只置位，读者按需构建快照；扫描未完成或有发现错误时禁止据此清理 Placement。离线 `@icon` 在服务线程复用 WIC 解码。插件页面与真实 `preview` 仍在原 VM 线程生成，窗口内用独立 Stage 渲染，试发经桌面 Arbiter 执行现行 Channel 策略。
+- 紧凑菜单和窗口共用后台配置写入器。宿主策略重扫叠加已接受的未落盘编辑；普通 Settings 按 `120 ms` 节流推送，插件处理后才刷新预览，`400 ms` 防抖保注释差分写盘。外部编辑触发重扫，语法错时保留上次有效值并锁定写回。
+- `p.subview` 草稿只在显式 `ctx.config.commit` 时合并校验，凭据与 TOML 分流，文件发布失败时恢复凭据。删除的 `5 s` 撤销期由写入线程管理，独立于偏好窗口。清理失败等下次成功重扫再试；正常退出仅结转插件 ID、槽名、凭据版本和期限，下次启动取得 Header 后再复核。详见 [两层契约](adr/0011-plugin-preferences-two-tier-contract.md)、[原生窗口](adr/0012-native-d2d-preferences-window.md) 与 [交互规范](design/preferences-and-plugins.md)。
 
 ## 测试策略
 

@@ -94,6 +94,7 @@ impl Changes {
 #[derive(Default)]
 struct Pending {
     stop: bool,
+    preferences: bool,
     retry: Option<String>,
     reload_all: bool,
     reload_plugins: BTreeSet<Arc<str>>,
@@ -116,6 +117,7 @@ pub(crate) enum Wake {
     Healthy,
     Rescan {
         changes: Changes,
+        preferences: bool,
         reload_all: bool,
         reload_plugins: BTreeSet<Arc<str>>,
     },
@@ -126,6 +128,11 @@ pub(crate) enum Wake {
 }
 
 impl Notifications {
+    pub fn refresh_preferences(&self) {
+        self.pending.lock().expect("file notifications").preferences = true;
+        self.wake.notify_one();
+    }
+
     pub fn retry(&self, plugin: &str) {
         self.pending.lock().expect("file notifications").retry = Some(plugin.to_owned());
         self.wake.notify_one();
@@ -205,13 +212,15 @@ impl Notifications {
             }
             // A manual reload wakes an idle coordinator immediately. Preserve a pending
             // save's trailing edge so we don't consume its only notification mid-write.
-            if p.due
-                .map_or(p.reload_all || !p.reload_plugins.is_empty(), |at| at <= now)
-            {
+            if p.due.map_or(
+                p.preferences || p.reload_all || !p.reload_plugins.is_empty(),
+                |at| at <= now,
+            ) {
                 p.due = None;
                 p.first_edit = None;
                 return Wake::Rescan {
                     changes: std::mem::take(&mut p.changes),
+                    preferences: std::mem::take(&mut p.preferences),
                     reload_all: std::mem::take(&mut p.reload_all),
                     reload_plugins: std::mem::take(&mut p.reload_plugins),
                 };

@@ -1,10 +1,11 @@
 use super::{
-    ConfigEdit, SyntaxError, Validate, apply, apply_batch, effective_settings, parse, read_file,
-    setting_override, settings, update_config, utf8, values,
+    ConfigEdit, SyntaxError, Validate, apply, apply_batch, draft, effective_settings, parse,
+    read_file, render_config, setting_override, settings, update_config, utf8, values,
 };
 use anyhow::{Context, Result};
+use island_script::{PluginRouter, PreferenceDraft};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fmt, io,
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
@@ -19,6 +20,11 @@ const DISK_DEBOUNCE: Duration = Duration::from_millis(400);
 enum Command {
     Edit(Vec<ConfigEdit>, Sender<Result<Option<Value>>>),
     Settings(String, Sender<Result<Table>>),
+    Overrides(Sender<Result<Table>>),
+    Policy(Sender<Result<Option<String>>>),
+    Scanned,
+    Commit(Box<PreferenceDraft>, Sender<Result<Table>>),
+    Undo(u64, Sender<Result<()>>),
     Flush(Sender<Result<bool>>),
     Stop,
 }
@@ -49,10 +55,38 @@ impl ConfigWriter {
         on_live: impl Fn(&str, LiveSettings) + Send + 'static,
         on_error: impl Fn(anyhow::Error) + Send + 'static,
     ) -> io::Result<Self> {
+        Self::start_with_router(
+            PluginRouter::default(),
+            path,
+            None,
+            validate,
+            on_live,
+            on_error,
+        )
+    }
+
+    pub(crate) fn start_with_router(
+        router: PluginRouter,
+        path: PathBuf,
+        cleanup: Option<PathBuf>,
+        validate: impl Fn(&str, &Table, &[&str]) -> Result<Table> + Send + 'static,
+        on_live: impl Fn(&str, LiveSettings) + Send + 'static,
+        on_error: impl Fn(anyhow::Error) + Send + 'static,
+    ) -> io::Result<Self> {
         let (tx, rx) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("Island preferences writer".into())
-            .spawn(move || run(&path, rx, &validate, on_live, on_error))?;
+            .spawn(move || {
+                run(
+                    &path,
+                    rx,
+                    &validate,
+                    on_live,
+                    on_error,
+                    &router,
+                    cleanup.as_deref(),
+                )
+            })?;
         Ok(Self {
             tx,
             worker: Some(worker),
@@ -88,6 +122,35 @@ impl ConfigWriter {
     pub fn settings_overrides(&self, plugin: &str) -> Result<Table> {
         let (tx, rx) = mpsc::channel();
         self.send(Command::Settings(plugin.to_owned(), tx))?;
+        rx.recv().context("preferences writer stopped")?
+    }
+
+    /// 同一次读取包含手写覆盖与所有已接受、未落盘的编辑。
+    pub fn overrides(&self) -> Result<Table> {
+        let (tx, rx) = mpsc::channel();
+        self.send(Command::Overrides(tx))?;
+        rx.recv().context("preferences writer stopped")?
+    }
+
+    pub(crate) fn policy_source(&self) -> Result<Option<String>> {
+        let (tx, rx) = mpsc::channel();
+        self.send(Command::Policy(tx))?;
+        rx.recv().context("preferences writer stopped")?
+    }
+
+    pub(crate) fn scanned(&self) {
+        let _ = self.send(Command::Scanned);
+    }
+
+    pub(crate) fn commit(&self, draft: PreferenceDraft) -> Result<Table> {
+        let (tx, rx) = mpsc::channel();
+        self.send(Command::Commit(Box::new(draft), tx))?;
+        rx.recv().context("preferences writer stopped")?
+    }
+
+    pub fn undo(&self, id: u64) -> Result<()> {
+        let (tx, rx) = mpsc::channel();
+        self.send(Command::Undo(id, tx))?;
         rx.recv().context("preferences writer stopped")?
     }
 
@@ -200,6 +263,30 @@ fn read_document(path: &Path) -> Result<Table> {
 }
 
 impl Pending {
+    fn overrides(&self, path: &Path) -> Result<Table> {
+        let mut table = read_document(path)?;
+        self.overlay(&mut table, |_, _| true)?;
+        Ok(table)
+    }
+
+    fn policy_source(&self, path: &Path) -> Result<Option<String>> {
+        // 未到实时推送期限的 Settings 不参与策略重扫；已经推送的值不能被同一轮旧文件回退。
+        let include = |i: usize, edit: &ConfigEdit| {
+            edit.setting_key()
+                .is_none_or(|(id, _)| self.transactions[i].delivered.contains(id))
+        };
+        if !self
+            .transactions
+            .iter()
+            .enumerate()
+            .any(|(i, t)| t.edits.iter().any(|e| include(i, e)))
+        {
+            return Ok(None);
+        }
+        let bytes = read_file(path)?.unwrap_or_default();
+        render_config(path, &bytes, |table| self.overlay(table, include))
+    }
+
     fn overlay(
         &self,
         table: &mut Table,
@@ -277,6 +364,8 @@ impl Pending {
                 && let Some(last) = self.transactions.last()
                 && let [previous] = last.edits.as_slice()
                 && previous.keys == one.keys
+                // 后继尚未推送时，策略重扫仍须能重建已推送值。
+                && last.delivered.is_empty()
             {
                 self.transactions.pop();
             }
@@ -407,6 +496,18 @@ impl Pending {
                 Err(e) => on_error(e.context(format!("skipped live Settings for {id}"))),
             }
         }
+        // 连续拖动可能长时间达不到写盘静默期。下一次推送完成后丢掉被取代的同键快照。
+        self.transactions.dedup_by(|new, old| {
+            if !new.delivered.is_empty()
+                && !old.delivered.is_empty()
+                && let ([a], [b]) = (&new.edits[..], &old.edits[..])
+                && a.keys == b.keys
+            {
+                std::mem::swap(new, old);
+                return true;
+            }
+            false
+        });
         Ok(())
     }
 }
@@ -614,8 +715,15 @@ fn run(
     validate: &Validate<'_>,
     on_live: impl Fn(&str, LiveSettings),
     on_error: impl Fn(anyhow::Error),
+    router: &PluginRouter,
+    cleanup_path: Option<&Path>,
 ) {
     let mut pending = Pending::default();
+    let mut deleted = VecDeque::<draft::Deleted>::new();
+    let mut cleanup = draft::Cleanup::default();
+    let mut unread = cleanup_path;
+    let mut restored = false;
+    let mut retry_at = None;
     loop {
         let now = Instant::now();
         if let Err(e) = pending.deliver_live(path, Some(now), validate, &on_live, &on_error)
@@ -628,12 +736,42 @@ fn run(
         {
             on_error(e);
         }
+        // 删除按单调时钟排序，仅最近一项显示横幅。即使关窗，写入线程也会在各自期限醒来。
+        while deleted.front().is_some_and(|d| d.notice.expires <= now) {
+            let item = deleted.pop_front().expect("expired deletion");
+            if deleted.is_empty() {
+                router.set_undo(None);
+            }
+            cleanup.enqueue(item);
+            retry_at = cleanup.deadline();
+        }
+        if retry_at.is_some_and(|at| at <= Instant::now()) {
+            // 失败记录留到下一次成功重扫，不在写保护期间反复唤醒。
+            retry_at = None;
+            let result = read_document(path).and_then(|disk| {
+                let mut live = disk.clone();
+                pending.overlay(&mut live, |_, _| true)?;
+                cleanup.run(&disk, &live, router)
+            });
+            if let Err(error) = result {
+                on_error(error.context("删除到期凭据失败"));
+            }
+            if restored && let Some(file) = cleanup_path {
+                if let Err(error) = cleanup.save(file) {
+                    on_error(error.context("更新待清理凭据记录失败"));
+                } else {
+                    restored = cleanup.deadline().is_some();
+                }
+            }
+        }
 
         let next = pending
             .live
             .values()
             .map(|(due, _)| *due)
             .chain(pending.disk_due)
+            .chain(deleted.front().map(|d| d.notice.expires))
+            .chain(retry_at)
             .min();
         let cmd = match next {
             Some(due) => match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
@@ -643,9 +781,78 @@ fn run(
             },
             None => rx.recv().ok(),
         };
+        // 首轮扫描完成后才有可用 Header。被占用的记录下次重扫或退出时重读，解析失败禁止覆盖。
+        if let Some(file) = unread
+            && matches!(cmd, Some(Command::Scanned | Command::Stop) | None)
+        {
+            match cleanup.restore(file) {
+                Ok(found) => {
+                    unread = None;
+                    restored = found;
+                }
+                Err(error) => on_error(error.context("无法读取待清理凭据记录")),
+            }
+        }
+        // 显式保存和撤销不能被更早的标量写回覆盖；没有同插件挂起编辑时保留原防抖节奏。
+        let flush_related = |plugin: &str, pending: &mut Pending| -> Result<()> {
+            if pending
+                .transactions
+                .iter()
+                .any(|t| t.accepted.contains_key(plugin))
+            {
+                pending.flush(path, validate, &on_live, &on_error)?;
+            }
+            Ok(())
+        };
         match cmd {
             Some(Command::Edit(edits, reply)) => {
-                let _ = reply.send(pending.accept(path, edits, validate));
+                let result = pending.accept(path, edits, validate);
+                if result.is_ok() {
+                    router.report_writer_error(None);
+                    router.notify_diagnostics();
+                }
+                let _ = reply.send(result);
+            }
+            Some(Command::Overrides(reply)) => {
+                let _ = reply.send(pending.overrides(path));
+            }
+            Some(Command::Policy(reply)) => {
+                let _ = reply.send(pending.policy_source(path));
+            }
+            Some(Command::Scanned) => {
+                retry_at = cleanup.deadline();
+            }
+            Some(Command::Commit(draft, reply)) => {
+                let plugin = draft.plugin.clone();
+                let result = flush_related(&plugin, &mut pending)
+                    .and_then(|()| draft::save(path, *draft, router))
+                    .map(|(snapshot, removal)| {
+                        let effective = snapshot.effective.clone();
+                        on_live(&plugin, snapshot);
+                        if let Some(item) = removal {
+                            router.set_undo(Some(item.notice.clone()));
+                            deleted.push_back(item);
+                        }
+                        router.report_writer_error(None);
+                        router.notify_diagnostics();
+                        effective
+                    });
+                let _ = reply.send(result);
+            }
+            Some(Command::Undo(id, reply)) => {
+                let result = (|| {
+                    let item = deleted
+                        .back()
+                        .filter(|d| d.notice.id == id)
+                        .context("撤销请求已过期")?;
+                    flush_related(&item.plugin, &mut pending)?;
+                    let snapshot = item.undo(path, router)?;
+                    on_live(&item.plugin, snapshot);
+                    deleted.pop_back();
+                    router.set_undo(deleted.back().map(|d| d.notice.clone()));
+                    Ok(())
+                })();
+                let _ = reply.send(result);
             }
             Some(Command::Settings(plugin, reply)) => {
                 let scope = ["plugins".to_owned(), plugin.clone(), "settings".to_owned()];
@@ -664,6 +871,16 @@ fn run(
                 }
                 if let Err(e) = pending.flush(path, validate, &on_live, &on_error) {
                     on_error(e);
+                }
+                for item in deleted {
+                    cleanup.enqueue(item);
+                }
+                if let Some(file) = cleanup_path
+                    && unread.is_none()
+                    && (restored || cleanup.deadline().is_some())
+                    && let Err(error) = cleanup.save(file)
+                {
+                    on_error(error.context("保存待清理凭据记录失败"));
                 }
                 return;
             }

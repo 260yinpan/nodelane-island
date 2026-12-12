@@ -9,9 +9,9 @@ use crate::{
     watchdog::Watchdog,
 };
 use island_core::{
-    activity::{AlertEndReason, AlertId, HostCommand, Presentation},
+    activity::{AlertEndReason, AlertId, HOST_ALERT_CHANNEL, HostCommand, Presentation},
     arbiter::Owner,
-    layout::{NodeId, ViewPath},
+    layout::{Identity, NodeId, ViewPath},
     prefs::{PrefsActionEvent, PreviewRequest},
     stage::{Input, StageEvent},
 };
@@ -20,7 +20,7 @@ use std::{
     io,
     os::windows::io::{AsRawHandle, BorrowedHandle},
     path::{Path, PathBuf},
-    sync::{Arc, RwLock, atomic::Ordering},
+    sync::{Arc, OnceLock, RwLock, atomic::Ordering},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -130,14 +130,15 @@ impl PluginHost {
     /// # Safety
     /// All discovered scripts and native modules must be trusted and uphold Rust memory safety.
     pub unsafe fn open(config_dir: &Path, lib_dir: &Path) -> Result<Self, HostError> {
-        let discovery = discover(config_dir)?;
+        let mut discovery = discover(config_dir)?;
         let mut host = Self::new(lib_dir)?;
         host.idle_visible = discovery.idle_visible;
-        host.router.diagnostics.scanned(discovery.rejected);
+        host.router.diagnostics.scanned(&mut discovery);
         for spec in discovery.plugins {
             // SAFETY: open's caller trusts every discovered plugin.
             unsafe { host.load(spec, None)? };
         }
+        host.router.diagnostics.scan_complete(true);
         Ok(host)
     }
 
@@ -221,13 +222,7 @@ impl PluginHost {
                         Ok(registration) => registration,
                         Err(error) => {
                             let message = error.to_string();
-                            let state = worker.state();
-                            let _ = state.observations.fatal.set(message.as_str().into());
-                            state.history.record(
-                                Some(state.handle),
-                                crate::LogLevel::Error,
-                                &message,
-                            );
+                            worker.start_failed(&message);
                             tracing::error!(plugin = %spec.id, %error, "registering plugin thread");
                             return;
                         }
@@ -314,8 +309,7 @@ impl PluginHost {
             return Ok(SettingsUpdate::Applied);
         };
         if g.state.settings_listeners.load(Ordering::Acquire) != 0 {
-            g.state.deliver_settings(&settings);
-            spec.settings = settings;
+            spec.settings = g.state.deliver_settings(settings, None);
             self.router.diagnostics.remember(spec);
             return Ok(SettingsUpdate::Applied);
         }
@@ -383,13 +377,18 @@ impl PluginHost {
     }
 }
 
+type DiagnosticHandler = dyn Fn(Arc<str>) + Send + Sync;
+
 /// UI-thread routes. The lifecycle coordinator only holds this lock to replace
 /// a sender; file operations, plugin shutdown and Lua run outside it.
 #[derive(Clone, Default)]
 pub struct PluginRouter {
     routes: Arc<RwLock<HashMap<String, Route>>>,
     pub(crate) diagnostics: Arc<crate::diagnostics::Diagnostics>,
-    config_writer: Option<Arc<ConfigWriter>>,
+    diagnostic_handler: Arc<OnceLock<Box<DiagnosticHandler>>>,
+    config_writer: ConfigWriter,
+    pub(crate) policy_source: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+    pub(crate) after_scan: Option<Arc<dyn Fn() + Send + Sync>>,
     selection: Selection,
 }
 
@@ -400,6 +399,14 @@ struct Route {
 }
 
 impl PluginRouter {
+    /// 供所有路由副本共用；回调在 Island UI 线程执行，只能投递打开请求。
+    pub fn set_diagnostic_handler(
+        &self,
+        handler: impl Fn(Arc<str>) + Send + Sync + 'static,
+    ) -> bool {
+        self.diagnostic_handler.set(Box::new(handler)).is_ok()
+    }
+
     pub(crate) fn presentations(
         &self,
         plugin: &str,
@@ -436,7 +443,25 @@ impl PluginRouter {
         + Sync
         + 'static,
     ) {
-        self.config_writer = Some(Arc::new(writer));
+        self.config_writer.edit = Some(Arc::new(writer));
+    }
+
+    /// 草稿必须由宿主一次提交，不能降级为多次单键写入。
+    pub fn set_draft_writer(
+        &mut self,
+        writer: impl Fn(crate::PreferenceDraft) -> Result<toml::Table, String> + Send + Sync + 'static,
+    ) {
+        self.config_writer.commit = Some(Arc::new(writer));
+    }
+
+    /// 重扫前读取未写盘的策略；成功发布全部 Header 后通知写入器复核待清理凭据。
+    pub fn set_policy_source(
+        &mut self,
+        source: impl Fn() -> Option<String> + Send + Sync + 'static,
+        after_scan: impl Fn() + Send + Sync + 'static,
+    ) {
+        self.policy_source = Some(Arc::new(source));
+        self.after_scan = Some(Arc::new(after_scan));
     }
 
     pub fn prefs_capabilities(&self, plugin: &str) -> Option<PrefsCapabilities> {
@@ -467,6 +492,8 @@ impl PluginRouter {
             sender.post(PluginEvent::Presentation(id.clone(), Some(*p)));
         }
         route.sender = Some(sender);
+        drop(routes);
+        self.notify_diagnostics();
     }
 
     fn detach(&self, plugin: &str, reason: Retirement) {
@@ -481,6 +508,8 @@ impl PluginRouter {
                 }
             }
         }
+        drop(routes);
+        self.notify_diagnostics();
     }
 
     pub fn send(&self, plugin: &str, event: PluginEvent) -> bool {
@@ -489,12 +518,18 @@ impl PluginRouter {
             let Some(route) = routes.get_mut(plugin) else {
                 return false;
             };
-            if let Some(p) = value {
-                route.visible.insert(id.clone(), *p);
+            let previous = if let Some(p) = value {
+                route.visible.insert(id.clone(), *p)
             } else {
-                route.visible.remove(id);
+                route.visible.remove(id)
+            };
+            let changed = previous != *value;
+            let sent = route.sender.as_ref().is_some_and(|s| s.post(event));
+            drop(routes);
+            if changed {
+                self.notify_diagnostics();
             }
-            return route.sender.as_ref().is_some_and(|s| s.post(event));
+            return sent;
         }
         let sender = self
             .routes
@@ -516,6 +551,18 @@ impl PluginRouter {
 
     pub fn route(&self, event: StageEvent) -> bool {
         match event {
+            // 看门狗的 Alert id 只含代次和序号；按钮 Key 固定指向出错插件，换代后仍可定位。
+            StageEvent::Click {
+                owner: Owner::Alert(id),
+                node: NodeId::Stable(Identity::Key(key)),
+                ..
+            } if id.plugin.as_ref() == HOST_ALERT_CHANNEL => {
+                let Some(open) = self.diagnostic_handler.get() else {
+                    return false;
+                };
+                open(key.0);
+                true
+            }
             StageEvent::Click { owner, node, path } => {
                 let plugin = match &owner {
                     Owner::Activity(id) | Owner::Alert(id) => id.plugin.clone(),

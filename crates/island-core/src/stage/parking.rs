@@ -2,21 +2,47 @@ use super::*;
 
 impl<M: TextMeasurer> Stage<M> {
     pub(super) fn return_to_dock(&mut self, group: GroupId) {
-        let Some(saved) = self.placements.remove(&group) else {
+        self.return_groups(|id, _| id == group);
+    }
+
+    pub(super) fn return_members(&mut self, members: Vec<ActivityId>) {
+        let selected: std::collections::HashSet<_> = members.into_iter().collect();
+        // 偏好快照可能落后于拖动合体；新增了未选成员的组留待刷新后再操作。
+        self.return_groups(|_, group| group.members.iter().all(|id| selected.contains(id)));
+    }
+
+    fn return_groups(&mut self, selected: impl Fn(GroupId, &DetachedGroup) -> bool) {
+        let mut members = Vec::new();
+        let mut groups = Vec::new();
+        for (id, saved) in self.placements.extract_if(.., |id, g| selected(*id, g)) {
+            groups.push(id);
+            members.extend(saved.members);
+        }
+        if groups.is_empty() {
             return;
-        };
-        if matches!(&self.arbiter.decision().expanded, Some(Owner::Activity(id)) if saved.members.contains(id))
+        }
+        // 仅已记忆的组不参与本次 Dock 排序，也无需重算桌面布局。
+        members.retain(|id| self.arbiter.enabled(id));
+        if members.is_empty() {
+            self.publish_placements();
+            return;
+        }
+        if matches!(&self.arbiter.decision().expanded, Some(Owner::Activity(id)) if members.contains(id))
         {
             self.arbiter.close(self.now);
             self.stationary_click = None;
         }
-        // A Segment torn out under capture still belongs to the saved group
-        // until release. Its captured Blob must take part in the same return.
-        let torn = self
+        // 尚未松手的撕出单元仍在原 Placement 中，归位时连同其临时 Blob 一起接回。
+        if let Some(drag) = self
             .drag
-            .take_if(|d| d.members.iter().any(|id| saved.members.contains(id)));
-        self.arbiter.insert_in_dock(&saved.members, None);
-        for id in std::iter::once(group).chain(torn.map(|drag| drag.id).filter(|id| *id != group)) {
+            .take_if(|d| d.members.iter().any(|id| members.contains(id)))
+            && !groups.contains(&drag.id)
+        {
+            groups.push(drag.id);
+        }
+        // 统一更新 Dock 和 Placement；每个活跃 Blob 沿自身的合体弹簧续飞。
+        self.arbiter.insert_in_dock(&members, None);
+        for id in groups {
             if let Some(body) = self.body_mut(&BlobId::Anchor(Anchor::Detached(id)))
                 && body.presence != Presence::Retiring
             {
@@ -26,6 +52,18 @@ impl<M: TextMeasurer> Stage<M> {
         self.update_parking();
         self.publish_placements();
         self.sync(None);
+    }
+
+    pub(super) fn prune_members(&mut self, mut members: Vec<ActivityId>) {
+        // 卸载由宿主核实；处理旧请求时再排除已重新发布的成员（包括关闭的 Channel）。
+        members.retain(|id| self.arbiter.activity(id).is_none());
+        if self.remove_saved_members(&members) {
+            // 整条平移也携带未活跃成员，避免松手时重新写回已清理的记录。
+            if let Some(drag) = &mut self.drag {
+                drag.members.retain(|id| !members.contains(id));
+            }
+            self.publish_placements();
+        }
     }
 
     pub(super) fn publish_placements(&mut self) {
@@ -55,11 +93,15 @@ impl<M: TextMeasurer> Stage<M> {
         self.placements.insert(key, group);
     }
 
-    pub(super) fn remove_saved_members(&mut self, members: &[ActivityId]) {
+    pub(super) fn remove_saved_members(&mut self, members: &[ActivityId]) -> bool {
+        let mut changed = false;
         self.placements.retain(|_, group| {
+            let before = group.members.len();
             group.members.retain(|id| !members.contains(id));
+            changed |= before != group.members.len();
             !group.members.is_empty()
         });
+        changed
     }
 
     pub(super) fn dock_zone(&self) -> Rect {

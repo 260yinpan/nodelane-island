@@ -59,7 +59,7 @@ pub struct GenerationState {
     pub busy_depth: AtomicU32,
     pub abandoned: AtomicBool,
     pub(crate) settings_listeners: AtomicUsize,
-    pub(crate) delivered_settings: Mutex<Option<toml::Table>>,
+    pub(crate) delivered_settings: Mutex<Option<(Instant, toml::Table)>>,
     pub(crate) inbox: Inbox,
     pub(crate) plugin: String,
     active: AtomicBool,
@@ -111,12 +111,29 @@ impl GenerationState {
         self.active.load(Ordering::Acquire)
     }
 
-    /// Coalesce a live edit with its later directory-watch echo.
-    pub(crate) fn deliver_settings(&self, values: &toml::Table) {
+    /// 重扫读配置和发布之间可能已推送新的 Settings。在同一把锁下比较与投递，避免旧扫描覆盖新值。
+    pub(crate) fn deliver_settings(
+        &self,
+        values: toml::Table,
+        scan_start: Option<Instant>,
+    ) -> toml::Table {
         let mut last = self.delivered_settings.lock().expect("delivered Settings");
-        if last.as_ref() != Some(values) && self.inbox.push(PluginEvent::Settings(values.clone())) {
-            *last = Some(values.clone());
+        if let Some((at, current)) = last.as_mut() {
+            if current == &values {
+                // 用户拖回原值仍是一次新提交，只更新时序，不重复投递。
+                if scan_start.is_none() {
+                    *at = Instant::now();
+                }
+                return values;
+            }
+            if scan_start.is_some_and(|start| *at >= start) {
+                return current.clone();
+            }
         }
+        if self.inbox.push(PluginEvent::Settings(values.clone())) {
+            *last = Some((Instant::now(), values.clone()));
+        }
+        values
     }
 
     /// Time spent in this dispatch since its start or the end of its last exempt wait.
@@ -161,6 +178,7 @@ impl GenerationState {
                 watchdog.remove(self.handle);
             }
             self.inbox.unload();
+            self.diagnostics.changed();
             ACTIVE
                 .write()
                 .expect("generation registry lock")
@@ -263,6 +281,9 @@ pub(crate) fn write_log(state: &GenerationState, level: c_int, message: &str) {
             .history
             .record(Some(state.handle), LogLevel::Error, message),
         _ => {}
+    }
+    if matches!(level, 2 | 3) {
+        state.diagnostics.changed();
     }
     match level {
         0 => tracing::debug!(plugin = %plugin, "{message}"),
