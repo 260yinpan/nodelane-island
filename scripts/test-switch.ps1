@@ -69,6 +69,20 @@ try {
         $env:LOCALAPPDATA = $parent
         [IO.Directory]::Delete($link)
     }
+    # 临时映射一个空闲盘符到模拟数据目录，未创建的子目录也必须拒绝。
+    $drive = 90..68 | ForEach-Object { [char]$_ + ':' } |
+        Where-Object { "$_\" -notin [IO.Directory]::GetLogicalDrives() } | Select-Object -First 1
+    if ($drive) {
+        $subst = "$env:SystemRoot\System32\subst.exe"
+        & $subst $drive $parent
+        if ($LASTEXITCODE) { throw 'Cannot create temporary drive alias.' }
+        try {
+            Assert-Rejected 'Expected a local volume root.' -Destination "$drive\Island\New"
+        } finally {
+            & $subst $drive /D
+            if ($LASTEXITCODE) { throw 'Cannot remove temporary drive alias.' }
+        }
+    } else { Write-Warning 'No free drive letter; SUBST test skipped.' }
 
     & $switch @trust -Destination $target -Archive $Previous -Sha256 $old
     Assert-Active $Previous

@@ -32,14 +32,24 @@ function Get-CheckedDirectory($Path) {
     $full
 }
 
+function Get-VolumePath($Path) {
+    # 同一卷可能有多个盘符。只接受真实卷根，拒绝 SUBST 指向子目录的别名。
+    $volume = & "$env:SystemRoot\System32\mountvol.exe" ([IO.Path]::GetPathRoot($Path)) /L
+    if ($LASTEXITCODE -or !$volume -or !$volume.Trim().StartsWith('\\?\Volume{')) {
+        throw 'Expected a local volume root.'
+    }
+    $volume.Trim() + $Path.Substring(3)
+}
+
 # 只切换专用程序目录。保留同一绝对路径，Run 项和 AppData 均不需要迁移。
 $target = Get-CheckedDirectory $Destination
 $parent = [IO.Path]::GetDirectoryName($target)
 if (!$parent -or ![IO.Directory]::Exists($parent)) { throw 'Destination must have an existing parent directory.' }
+$program = Get-VolumePath $target
 foreach ($base in @($env:APPDATA, $env:LOCALAPPDATA)) {
-    $data = Get-CheckedDirectory (Join-Path $base 'Island')
-    if ($target -eq $data -or $target.StartsWith("$data\", 'OrdinalIgnoreCase') -or
-        $data.StartsWith("$target\", 'OrdinalIgnoreCase')) { throw 'Keep the program and user data directories separate.' }
+    $data = Get-VolumePath (Get-CheckedDirectory (Join-Path $base 'Island'))
+    if ($program -eq $data -or $program.StartsWith("$data\", 'OrdinalIgnoreCase') -or
+        $data.StartsWith("$program\", 'OrdinalIgnoreCase')) { throw 'Keep the program and user data directories separate.' }
 }
 $replace = Test-Path -LiteralPath $target
 if ($replace) {

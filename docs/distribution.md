@@ -37,7 +37,7 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\package.
 
 在 **64 位 Windows PowerShell 5.1** 中从仓库根目录执行下列命令。`-ExecutionPolicy RemoteSigned` 只作用于此次子进程。浏览器下载的脚本或从下载的压缩包解出的脚本可能带 Internet 来源标记（`Zone.Identifier`），此时未签脚本会被拦截。优先使用上述 Git 检出；如须解除标记，先与可信提交逐文件核对，再仅对已确认的脚本使用 `Unblock-File -LiteralPath`。
 
-先从托盘退出 Island。脚本在程序目录外运行，目标父目录须已存在，首装时目标目录须不存在。使用本地盘符和完整长目录名；程序目录不得与 `%APPDATA%\Island` 或 `%LOCALAPPDATA%\Island` 相同或相互包含。脚本拒绝各级尾点、尾空格、短名别名及路径上的重解析点（如目录联接）。
+先从托盘退出 Island。脚本在程序目录外运行，目标父目录须已存在，首装时目标目录须不存在。使用本地卷的盘符和完整长目录名；程序目录不得与 `%APPDATA%\Island` 或 `%LOCALAPPDATA%\Island` 相同或相互包含。脚本按卷比较路径，拒绝 `SUBST` 子目录映射、各级尾点、尾空格、短名别名及路径上的重解析点（如目录联接）。
 
 **首装或升级**：将 `$zip`、`$digest`、`$thumbprint` 设为本次正式包路径、独立取得的摘要和指纹。仅在切换进程成功退出后启动 Island。
 
