@@ -59,6 +59,7 @@ impl Preferences {
                     registry.raw_set("preview", f)?;
                 }
                 state.inbox.register_prefs(true, preview.is_some());
+                state.diagnostics.changed();
                 Ok(())
             })?,
         )?;
@@ -69,6 +70,7 @@ impl Preferences {
             lua.create_function(move |_, f: Function| {
                 registry.raw_set("preview", f)?;
                 state.inbox.register_prefs(false, true);
+                state.diagnostics.changed();
                 Ok(())
             })?,
         )?;

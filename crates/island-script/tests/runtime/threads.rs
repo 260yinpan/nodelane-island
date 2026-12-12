@@ -45,6 +45,95 @@ fn text(host: &PluginHost) -> String {
     t.content.to_string()
 }
 
+#[test]
+fn diagnostics_coalesce_changes_and_route_faults_after_the_generation_exits() {
+    use island_core::{
+        activity::{DetachedGroup, Placement},
+        arbiter::Owner,
+        layout::{Identity, NodeId, Slot, ViewPath},
+        prefs::PluginHealth,
+        stage::StageEvent,
+    };
+    let f = Fixture::new();
+    fs::write(
+        f.dir.join("config.toml"),
+        "idle_visible = false\nhotkey = 'Win+L'\nplugin_dirs = ['more']",
+    )
+    .unwrap();
+    plugin(
+        &f,
+        r#"
+        local ticket = island.on("settings", function() end)
+        island.preview(function() return { view={ minimal=island.ui.text("real") } } end)
+        island.on("fail", function()
+            ticket:cancel()
+            error("C++ exception")
+        end)
+        publish("ready")
+    "#,
+    );
+    let mut host = f.start();
+    assert_eq!(text(&host), "ready");
+    let router = host.router();
+    let changes = router.subscribe_diagnostics().unwrap();
+    let handle = HANDLE(changes.wake_handle().as_raw_handle());
+    let next_snapshot = || {
+        // SAFETY: 订阅持有手动复位事件；等待本身不能消费更新。
+        assert_eq!(unsafe { WaitForSingleObject(handle, 5000) }, WAIT_OBJECT_0);
+        changes.try_take().unwrap()
+    };
+    let first = next_snapshot();
+    assert!(!first.scanning && !first.globals.idle_visible);
+    assert_eq!(first.globals.hotkey_error.unwrap().line, Some(2));
+    assert_eq!(first.globals.plugin_dirs[0].to_str(), Some("more"));
+    assert!(first.globals.luals_synced && first.plugins[0].capabilities.preview);
+    assert!(first.plugins[0].listens_to_settings);
+    assert!(changes.try_take().is_none());
+
+    let group = DetachedGroup {
+        members: vec![
+            ActivityId::new("test", "main"),
+            ActivityId::new("offline", "old"),
+        ],
+        placement: Placement::clamped(0.2, 0.8),
+    };
+    router.set_placements(std::slice::from_ref(&group));
+    let present = || PluginEvent::Presentation("main".into(), Some(Presentation::Minimal));
+    assert!(host.send("test", present()));
+    let visible = next_snapshot();
+    assert_eq!(visible.placements, [group]);
+    let main = &visible.plugins[0].activities[0];
+    assert!(main.detached);
+    assert_eq!(main.presentation, Some(Presentation::Minimal));
+    assert!(host.send("test", present()));
+    assert!(changes.try_take().is_none());
+    assert!(custom(&host, "fail", None));
+    let banner = loop {
+        if let HostCommand::Alert(alert) = next(&host) {
+            break alert;
+        }
+    };
+    assert!(matches!(
+        next_snapshot().plugins[0].health,
+        PluginHealth::Fatal { .. }
+    ));
+    assert_eq!(host.unload("test"), UnloadResult::Exited);
+    assert!(next_snapshot().plugins[0].generation.is_none());
+    let (tx, rx) = std::sync::mpsc::channel();
+    assert!(router.set_diagnostic_handler(move |plugin| tx.send(plugin).unwrap()));
+    let button = banner.views.expanded.bottom.unwrap();
+    assert!(matches!(button.kind, ViewKind::Button { .. }));
+    assert!(host.route(StageEvent::Click {
+        owner: Owner::Alert(banner.id),
+        node: NodeId::Stable(Identity::Key(button.common.key.unwrap())),
+        path: ViewPath {
+            slot: Slot::Bottom,
+            children: Default::default()
+        },
+    }));
+    assert_eq!(&*rx.try_recv().unwrap(), "test");
+}
+
 fn custom(host: &PluginHost, name: &str, payload: Option<Vec<u8>>) -> bool {
     host.send(
         "test",
@@ -400,6 +489,7 @@ fn configuration_updates_a_listener_in_place_then_reloads_after_cancellation() {
             assert(s == island.settings)
             publish("changed "..s.value)
         end)
+        island.on("confirm", function() publish("confirmed") end)
         publish(island.settings.value)
     "#
         ),
@@ -413,6 +503,11 @@ fn configuration_updates_a_listener_in_place_then_reloads_after_cancellation() {
     let updated = unsafe { host.update_settings("test", settings.clone(), None) }.unwrap();
     assert_eq!(updated, SettingsUpdate::Applied);
     assert_eq!(text(&host), "changed second");
+    assert!(custom(&host, "confirm", None));
+    assert_eq!(text(&host), "confirmed");
+    let info = &host.diagnostics().plugins[0];
+    assert_eq!(info.settings_revision, 1);
+    assert!(!info.listens_to_settings);
     assert_eq!(host.generation("test").unwrap().handle, first);
     settings.insert("value".into(), "third".into());
     // SAFETY: Re-run the same trusted fixture after it cancels its last settings listener.

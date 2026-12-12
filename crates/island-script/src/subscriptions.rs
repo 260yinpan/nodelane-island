@@ -129,19 +129,26 @@ impl Subscriptions {
                 if let Some(subs) = weak.upgrade()
                     && subs.entries.borrow_mut().remove(&id).is_some()
                     && settings
-                {
-                    subs.state
+                    && subs
+                        .state
                         .settings_listeners
-                        .fetch_sub(1, Ordering::Release);
+                        .fetch_sub(1, Ordering::Release)
+                        == 1
+                {
+                    subs.state.diagnostics.changed();
                 }
                 Ok(())
             })?,
         )?;
         self.entries.borrow_mut().insert(id, (source, f));
-        if settings {
-            self.state
+        if settings
+            && self
+                .state
                 .settings_listeners
-                .fetch_add(1, Ordering::Release);
+                .fetch_add(1, Ordering::Release)
+                == 0
+        {
+            self.state.diagnostics.changed();
         }
         Ok(ticket)
     }

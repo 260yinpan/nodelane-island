@@ -161,6 +161,7 @@ impl GenerationState {
                 watchdog.remove(self.handle);
             }
             self.inbox.unload();
+            self.diagnostics.changed();
             ACTIVE
                 .write()
                 .expect("generation registry lock")
@@ -263,6 +264,9 @@ pub(crate) fn write_log(state: &GenerationState, level: c_int, message: &str) {
             .history
             .record(Some(state.handle), LogLevel::Error, message),
         _ => {}
+    }
+    if matches!(level, 2 | 3) {
+        state.diagnostics.changed();
     }
     match level {
         0 => tracing::debug!(plugin = %plugin, "{message}"),

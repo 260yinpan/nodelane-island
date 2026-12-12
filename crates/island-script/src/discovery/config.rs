@@ -96,8 +96,8 @@ impl Config {
         Ok(config)
     }
 
-    pub(super) fn read(path: &Path) -> Result<Self, ReadError> {
-        let mut source = match super::read_source(path) {
+    pub(super) fn read(path: &Path, pending: Option<String>) -> Result<Self, ReadError> {
+        let mut source = match pending.map_or_else(|| super::read_source(path), Ok) {
             Ok(source) => source,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(error) => return Err(error.into()),

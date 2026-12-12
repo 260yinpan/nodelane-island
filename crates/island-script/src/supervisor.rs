@@ -258,6 +258,11 @@ impl Supervisor {
         self.notifications.reload_all();
     }
 
+    /// 应用写入器已接受的策略与目录顺序，避免重载未受影响的 VM。
+    pub fn refresh_preferences(&self) {
+        self.notifications.refresh_preferences();
+    }
+
     pub fn diagnostics(&self) -> crate::DiagnosticsSnapshot {
         self.router.diagnostics()
     }
@@ -393,12 +398,13 @@ impl Coordinator {
             tracing::warn!(plugin = id, "Safe Mode disabled plugin for this session");
             self.host
                 .out
-                .control(Input::Command(crate::mailbox::host_banner(
+                .control(Input::Command(crate::diagnostic_banner(
                     &format!("safe-mode/{id}"),
+                    id,
                     &format!("Safe Mode 已停用插件 {id}"),
                 )));
         }
-        self.rescan(true);
+        self.rescan(true, true);
         let mut healthy = self
             .session
             .initializing
@@ -429,10 +435,7 @@ impl Coordinator {
                             .get_or_insert_with(Initializers::default)
                             .retry = Some(id.as_str().into());
                         if let Err(error) = self.apply(spec, &Changes::default(), true, true) {
-                            self.host
-                                .router
-                                .diagnostics
-                                .launch_error(&id, Some(error.to_string().into()));
+                            self.launch_error(&id, &error);
                         }
                         healthy = Some(Instant::now() + Duration::from_secs(5));
                     }
@@ -443,13 +446,14 @@ impl Coordinator {
                 }
                 Wake::Rescan {
                     changes,
+                    preferences,
                     reload_all,
                     mut reload_plugins,
                 } => {
                     self.deferred.merge(changes);
                     self.reload_all |= reload_all;
                     self.reload_plugins.append(&mut reload_plugins);
-                    self.rescan(false);
+                    self.rescan(false, preferences);
                 }
                 Wake::Display {
                     channels,
@@ -468,29 +472,31 @@ impl Coordinator {
         }
     }
 
-    fn rescan(&mut self, startup: bool) {
+    fn rescan(&mut self, startup: bool, preferences: bool) {
+        self.host.router.diagnostics.scan_complete(false);
         let config = &self.paths.config_dir;
-        let result = discover_watching(config, |dirs| {
+        let pending = self
+            .host
+            .router
+            .policy_source
+            .as_ref()
+            .and_then(|read| read());
+        let result = discover_watching(config, pending, |dirs| {
             self.watches
                 .update(config, dirs, &self.deferred, &self.changes)
         });
-        let found = match result {
+        let mut found = match result {
             Ok(found) => found,
             Err(error) => {
-                self.host
-                    .router
-                    .report_config_error(crate::ConfigDiagnostic {
-                        path: error.path().to_owned(),
-                        line: error.line(),
-                        reason: error.to_string(),
-                    });
+                self.host.router.report_config_error((&error).into());
+                self.host.router.diagnostics.scan_complete(true);
                 tracing::warn!(%error, "keeping last plugin configuration");
                 self.update_hotkey(None, false);
                 return;
             }
         };
         let edits = std::mem::take(&mut self.deferred);
-        let config_changed = startup
+        let config_changed = preferences
             || self.reload_all
             || edits.affects(|p, _| {
                 p.parent() == Some(config)
@@ -499,12 +505,14 @@ impl Coordinator {
             });
         let hotkey = found
             .hotkey
+            .as_ref()
             .inspect_err(|error| {
                 if config_changed || self.hotkey.is_none() {
                     tracing::warn!(%error, "keeping last valid keyboard shortcut");
                 }
             })
-            .ok();
+            .ok()
+            .copied();
         self.update_hotkey(hotkey, config_changed);
         if self.idle_visible != Some(found.idle_visible) {
             self.host
@@ -548,7 +556,7 @@ impl Coordinator {
             self.host.forget(&id);
             self.channel_edits.remove(id.as_str());
         }
-        self.host.router.diagnostics.scanned(found.rejected);
+        self.host.router.diagnostics.scanned(&mut found);
         for spec in found.plugins {
             if self.changes.stopped() {
                 break;
@@ -556,15 +564,27 @@ impl Coordinator {
             let id = spec.id.clone();
             self.host.router.diagnostics.remember(&spec);
             if let Err(error) = self.apply(spec, &edits, config_changed, startup) {
-                self.host
-                    .router
-                    .diagnostics
-                    .launch_error(&id, Some(error.to_string().into()));
+                self.launch_error(&id, &error);
                 tracing::warn!(plugin = %id, %error, "updating plugin generation");
             }
         }
         self.reload_all = false;
         self.reload_plugins.clear();
+        self.host.router.diagnostics.scan_complete(true);
+    }
+
+    fn launch_error(&self, id: &str, error: &HostError) {
+        self.host
+            .router
+            .diagnostics
+            .launch_error(id, Some(error.to_string().into()));
+        self.host
+            .out
+            .control(Input::Command(crate::diagnostic_banner(
+                id,
+                id,
+                &format!("插件 {id} 启动失败：{error}"),
+            )));
     }
 
     fn update_hotkey(&mut self, requested: Option<HotkeyConfig>, config_changed: bool) {
