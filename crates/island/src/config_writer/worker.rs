@@ -5,6 +5,7 @@ use super::{
 use anyhow::{Context, Result};
 use island_script::{PluginRouter, PreferenceDraft};
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet, VecDeque},
     fmt, io,
     path::{Path, PathBuf},
@@ -43,13 +44,8 @@ pub struct LiveSettings {
 }
 
 impl ConfigWriter {
-    /// validate checks that every supplied key is declared (also on reset), overlays the
-    /// supplied Settings overrides on the current Header defaults, including legacy keys, and
-    /// returns the complete, validated values. Empty overrides and keys return the current
-    /// defaults. on_live forwards these snapshots to listening
-    /// generations. Callbacks run on the writer thread and must not wait on it or enter Lua.
-    /// Retired transactions, timer and shutdown failures go to on_error.
-    pub fn start(
+    #[cfg(test)]
+    pub(super) fn start(
         path: PathBuf,
         validate: impl Fn(&str, &Table, &[&str]) -> Result<Table> + Send + 'static,
         on_live: impl Fn(&str, LiveSettings) + Send + 'static,
@@ -65,6 +61,12 @@ impl ConfigWriter {
         )
     }
 
+    /// validate checks that every supplied key is declared (also on reset), overlays the
+    /// supplied Settings overrides on the current Header defaults, including legacy keys, and
+    /// returns the complete, validated values. Empty overrides and keys return the current
+    /// defaults. on_live forwards these snapshots to listening
+    /// generations. Callbacks run on the writer thread and must not wait on it or enter Lua.
+    /// Retired transactions, timer and shutdown failures go to on_error.
     pub(crate) fn start_with_router(
         router: PluginRouter,
         path: PathBuf,
@@ -254,7 +256,8 @@ fn related(a: &[String], b: &[String]) -> bool {
 struct Pending {
     transactions: Vec<Transaction>,
     disk_due: Option<Instant>,
-    live: BTreeMap<String, (Instant, BTreeSet<String>)>,
+    // 期限为 None 表示已到期但读取失败；即使提前写盘，仍要保留待推送的键。
+    live: BTreeMap<String, (Option<Instant>, BTreeSet<String>)>,
 }
 
 fn read_document(path: &Path) -> Result<Table> {
@@ -352,11 +355,12 @@ impl Pending {
         });
         let now = Instant::now();
         for (id, (_, keys)) in &accepted {
-            if let Some((_, pending)) = self.live.get_mut(id) {
+            if let Some((due, pending)) = self.live.get_mut(id) {
+                due.get_or_insert(now + LIVE_INTERVAL);
                 pending.extend(keys.iter().cloned());
             } else if changed || overlaps_pending {
                 self.live
-                    .insert(id.clone(), (now + LIVE_INTERVAL, keys.clone()));
+                    .insert(id.clone(), (Some(now + LIVE_INTERVAL), keys.clone()));
             }
         }
         if changed || overlaps_pending {
@@ -403,9 +407,10 @@ impl Pending {
             if plan.commits(i) {
                 for id in t.accepted.keys() {
                     if !t.delivered.contains(id)
-                        && !self.live.contains_key(id)
+                        && self.live.get(id).is_none_or(|(due, _)| due.is_none())
                         && let Some(snapshot) = plan.validated.remove(id)
                     {
+                        self.live.remove(id);
                         on_live(id, snapshot);
                     }
                 }
@@ -456,15 +461,24 @@ impl Pending {
         on_live: &impl Fn(&str, LiveSettings),
         on_error: &impl Fn(anyhow::Error),
     ) -> Result<()> {
-        let due: Vec<_> = self
-            .live
-            .extract_if(.., |_, (at, _)| now.is_none_or(|now| *at <= now))
-            .collect();
-        if due.is_empty() {
+        // 先撤下到期的唤醒，读文件与复验成功后再取走键，写保护期间不轮询。
+        let mut ready = false;
+        for (at, _) in self.live.values_mut() {
+            if now.is_none_or(|now| at.is_some_and(|at| at <= now)) {
+                *at = None;
+                ready = true;
+            }
+        }
+        if !ready {
             return Ok(());
         }
         let mut document = read_document(path)?;
         let mut plan = plan_flush(&mut document, &self.transactions, validate)?;
+        let due: Vec<_> = self
+            .live
+            .extract_if(.., |_, (at, _)| at.is_none())
+            .collect();
+        let mut result = Ok(());
         for (id, (_, mut keys)) in due {
             if let Some(snapshot) = plan.validated.remove(&id) {
                 if plan.blocked_plugins.contains(&id)
@@ -479,8 +493,15 @@ impl Pending {
                 // The disk deadline reports the reason once the decision is committed.
                 continue;
             }
-            // The caller may have explicitly flushed an edit before its live deadline.
-            let overrides = settings(&document, &id)?.cloned().unwrap_or_default();
+            // 提前写盘后只能重读文件。外部把某个插件的 Settings 改成非表时，单独保留它的键。
+            let overrides = match settings(&document, &id) {
+                Ok(values) => values.cloned().unwrap_or_default(),
+                Err(error) => {
+                    self.live.insert(id, (None, keys));
+                    result = Err(error);
+                    continue;
+                }
+            };
             match effective_settings(&id, &overrides, &keys, validate) {
                 Ok(effective) => {
                     self.mark_delivered(&id, &plan);
@@ -508,7 +529,7 @@ impl Pending {
             }
             false
         });
-        Ok(())
+        result
     }
 }
 
@@ -724,17 +745,36 @@ fn run(
     let mut unread = cleanup_path;
     let mut restored = false;
     let mut retry_at = None;
+    // 写入错误共用一条横幅。只撤回已恢复的那类错误，不能抹掉后来的 Header 变更等诊断。
+    #[derive(Clone, Copy)]
+    enum Retry {
+        Config,
+        Cleanup,
+    }
+    let failed = Cell::new(None);
+    let report = |retry, error| {
+        failed.set(retry);
+        on_error(error);
+    };
+    let on_error = |error| report(None, error);
+    let cleanup_error = |error| report(Some(Retry::Cleanup), error);
+    let accepted = || {
+        if failed.get().is_none() {
+            router.report_writer_error(None);
+        }
+        router.notify_diagnostics();
+    };
     loop {
         let now = Instant::now();
         if let Err(e) = pending.deliver_live(path, Some(now), validate, &on_live, &on_error)
             && pending.disk_due.is_none()
         {
-            on_error(e);
+            report(Some(Retry::Config), e);
         }
         if pending.disk_due.is_some_and(|due| due <= now)
             && let Err(e) = pending.flush(path, validate, &on_live, &on_error)
         {
-            on_error(e);
+            report(Some(Retry::Config), e);
         }
         // 删除按单调时钟排序，仅最近一项显示横幅。即使关窗，写入线程也会在各自期限醒来。
         while deleted.front().is_some_and(|d| d.notice.expires <= now) {
@@ -754,21 +794,31 @@ fn run(
                 cleanup.run(&disk, &live, router)
             });
             if let Err(error) = result {
-                on_error(error.context("删除到期凭据失败"));
+                cleanup_error(error.context("删除到期凭据失败"));
             }
             if restored && let Some(file) = cleanup_path {
                 if let Err(error) = cleanup.save(file) {
-                    on_error(error.context("更新待清理凭据记录失败"));
+                    cleanup_error(error.context("更新待清理凭据记录失败"));
                 } else {
                     restored = cleanup.deadline().is_some();
                 }
             }
         }
 
+        let recovered = match failed.get() {
+            Some(Retry::Config) => pending.transactions.is_empty() && pending.live.is_empty(),
+            Some(Retry::Cleanup) => unread.is_none() && !restored && cleanup.deadline().is_none(),
+            None => false,
+        };
+        if recovered {
+            failed.set(None);
+            router.report_writer_error(None);
+        }
+
         let next = pending
             .live
             .values()
-            .map(|(due, _)| *due)
+            .filter_map(|(due, _)| *due)
             .chain(pending.disk_due)
             .chain(deleted.front().map(|d| d.notice.expires))
             .chain(retry_at)
@@ -790,7 +840,7 @@ fn run(
                     unread = None;
                     restored = found;
                 }
-                Err(error) => on_error(error.context("无法读取待清理凭据记录")),
+                Err(error) => cleanup_error(error.context("无法读取待清理凭据记录")),
             }
         }
         // 显式保存和撤销不能被更早的标量写回覆盖；没有同插件挂起编辑时保留原防抖节奏。
@@ -808,8 +858,7 @@ fn run(
             Some(Command::Edit(edits, reply)) => {
                 let result = pending.accept(path, edits, validate);
                 if result.is_ok() {
-                    router.report_writer_error(None);
-                    router.notify_diagnostics();
+                    accepted();
                 }
                 let _ = reply.send(result);
             }
@@ -820,7 +869,16 @@ fn run(
                 let _ = reply.send(pending.policy_source(path));
             }
             Some(Command::Scanned) => {
-                retry_at = cleanup.deadline();
+                // 只恢复已到期的工作；正常重扫不能抢在节流或防抖期限之前。
+                let now = Instant::now();
+                for (due, _) in pending.live.values_mut() {
+                    due.get_or_insert(now);
+                }
+                if !pending.transactions.is_empty() {
+                    pending.disk_due.get_or_insert(now);
+                }
+                // 槽已清空但记录文件删除失败时，已没有凭据期限可唤醒写入线程。
+                retry_at = cleanup.deadline().or_else(|| restored.then_some(now));
             }
             Some(Command::Commit(draft, reply)) => {
                 let plugin = draft.plugin.clone();
@@ -833,8 +891,7 @@ fn run(
                             router.set_undo(Some(item.notice.clone()));
                             deleted.push_back(item);
                         }
-                        router.report_writer_error(None);
-                        router.notify_diagnostics();
+                        accepted();
                         effective
                     });
                 let _ = reply.send(result);

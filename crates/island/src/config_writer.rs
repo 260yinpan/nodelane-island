@@ -176,7 +176,8 @@ fn settings<'a>(table: &'a Table, plugin: &str) -> Result<Option<&'a Table>> {
 }
 
 /// Immediate, atomic write. Returns true only when the file was replaced.
-pub fn write_setting(
+#[cfg(test)]
+fn write_setting(
     path: &Path,
     plugin: &str,
     key: &str,
@@ -187,7 +188,8 @@ pub fn write_setting(
 }
 
 /// Apply related overrides in one replacement, e.g. several Priority or Channel changes.
-pub fn write_config(path: &Path, edits: &[ConfigEdit]) -> Result<bool> {
+#[cfg(test)]
+fn write_config(path: &Path, edits: &[ConfigEdit]) -> Result<bool> {
     update_config(path, |table| apply_batch(table, edits).map(drop))
 }
 
