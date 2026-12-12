@@ -1,5 +1,5 @@
 //! Event-driven arbitration of the Dock and its single attached expansion (ADR-0008).
-use crate::{activity::*, scene::Anchor};
+use crate::{activity::*, prefs::ChannelMeta, scene::Anchor};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -67,7 +67,7 @@ pub struct PluginPolicy {
     pub enabled: bool,
     pub priority: Option<u8>,
     pub channels: BTreeMap<Arc<str>, ChannelPolicy>,
-    pub channel_labels: BTreeMap<Arc<str>, Arc<str>>,
+    pub channel_meta: BTreeMap<Arc<str>, ChannelMeta>,
     pub overrides: BTreeMap<Arc<str>, ChannelOverride>,
 }
 
@@ -78,7 +78,7 @@ impl Default for PluginPolicy {
             enabled: true,
             priority: None,
             channels: BTreeMap::new(),
-            channel_labels: BTreeMap::new(),
+            channel_meta: BTreeMap::new(),
             overrides: BTreeMap::new(),
         }
     }
@@ -297,7 +297,7 @@ impl Arbiter {
     pub(crate) fn channel_label<'a>(&'a self, id: &'a ChannelId) -> &'a Arc<str> {
         self.policies
             .get(&id.plugin)
-            .and_then(|p| p.channel_labels.get(&id.channel))
+            .and_then(|p| p.channel_meta.get(&id.channel)?.label.as_ref())
             .unwrap_or(&id.channel)
     }
 

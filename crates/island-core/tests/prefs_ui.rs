@@ -33,7 +33,6 @@ fn plugin(id: &str, priority: u8) -> Plugin {
         icon: None,
         image: None,
         policy: PluginPolicy::default(),
-        channel_meta: Default::default(),
         schema: Default::default(),
         settings: Default::default(),
         secrets: Default::default(),
@@ -673,7 +672,7 @@ fn late_channel_target_scrolls_to_the_named_row_and_protects_both_host_tabs() {
             p.policy
                 .channels
                 .insert(name.as_str().into(), ChannelPolicy::DEFAULT_ALERT);
-            p.channel_meta.insert(
+            p.policy.channel_meta.insert(
                 name.as_str().into(),
                 ChannelMeta {
                     label: Some(format!("提示 {i}").into()),

@@ -8,7 +8,7 @@ pub(crate) use config::validate_edits;
 use island_core::{
     HotkeyConfig, MonitorPolicy,
     arbiter::PluginPolicy,
-    prefs::{ChannelMeta, PluginIcon, SettingValue, SettingsSchema},
+    prefs::{PluginIcon, SettingValue, SettingsSchema},
     stage::ReducedMotionPolicy,
 };
 use mlua::{IntoLua, Lua, Table, Value};
@@ -33,7 +33,6 @@ pub struct PluginSpec {
     pub description: Option<String>,
     pub icon: Option<PluginIcon>,
     pub schema: SettingsSchema,
-    pub channel_meta: BTreeMap<Arc<str>, ChannelMeta>,
     pub settings_diagnostics: Vec<OverrideDiagnostic>,
     id_line: usize,
     /// Absolute path of the single file or directory plugin's init.lua.

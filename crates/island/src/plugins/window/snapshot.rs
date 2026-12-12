@@ -107,7 +107,6 @@ fn plugin(diagnostic: PluginDiagnostics, file: Option<&Table>, last: Option<&Plu
         icon: spec.icon.clone(),
         image,
         policy: spec.policy.clone(),
-        channel_meta: spec.channel_meta.clone(),
         schema: spec.schema.clone(),
         settings,
         secrets,

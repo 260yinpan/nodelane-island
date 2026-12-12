@@ -140,8 +140,8 @@ fn scans_only_entries_in_each_root_and_keeps_the_first_valid_id() {
         );
         assert_eq!(plugin.policy.channels.len(), 2);
         assert!(plugin.schema.is_empty());
-        assert_eq!(plugin.channel_meta["default"].label, None);
-        assert_eq!(plugin.channel_meta["alert"].description, None);
+        assert_eq!(plugin.policy.channel_meta["default"].label, None);
+        assert_eq!(plugin.policy.channel_meta["alert"].description, None);
         assert_eq!(
             plugin.policy.channels["default"],
             ChannelPolicy::DEFAULT_ACTIVITY
@@ -269,14 +269,15 @@ extra = true
             "assets/icon.png".into()
         ))
     );
-    assert_eq!(plugin.channel_meta["live"].label.as_deref(), Some("状态"));
-    assert_eq!(&*plugin.policy.channel_labels["live"], "状态");
-    assert!(!plugin.policy.channel_labels.contains_key("message"));
     assert_eq!(
-        plugin.channel_meta["live"].description.as_deref(),
+        plugin.policy.channel_meta["live"].label.as_deref(),
+        Some("状态")
+    );
+    assert_eq!(
+        plugin.policy.channel_meta["live"].description.as_deref(),
         Some("显示当前状态")
     );
-    assert_eq!(plugin.channel_meta["message"].label, None);
+    assert_eq!(plugin.policy.channel_meta["message"].label, None);
     assert_eq!(plugin.policy.priority, Some(80));
     assert_eq!(plugin.policy.channels.len(), 2);
     assert_eq!(

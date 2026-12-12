@@ -57,25 +57,25 @@ fn fixture() -> Snapshot {
                     ("reminder".into(), ChannelPolicy::DEFAULT_ALERT),
                 ]
                 .into(),
+                channel_meta: [
+                    (
+                        "status".into(),
+                        ChannelMeta {
+                            label: Some(name.into()),
+                            description: Some("显示当前状态".into()),
+                        },
+                    ),
+                    (
+                        "reminder".into(),
+                        ChannelMeta {
+                            label: Some("状态提醒".into()),
+                            description: None,
+                        },
+                    ),
+                ]
+                .into(),
                 ..Default::default()
             },
-            channel_meta: [
-                (
-                    "status".into(),
-                    ChannelMeta {
-                        label: Some(name.into()),
-                        description: Some("显示当前状态".into()),
-                    },
-                ),
-                (
-                    "reminder".into(),
-                    ChannelMeta {
-                        label: Some("状态提醒".into()),
-                        description: None,
-                    },
-                ),
-            ]
-            .into(),
             schema: Default::default(),
             settings: Default::default(),
             secrets: Default::default(),

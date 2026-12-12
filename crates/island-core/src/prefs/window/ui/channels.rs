@@ -314,7 +314,7 @@ impl<'a> Layout<'a> {
             channel: key.into(),
         };
         let anchor = id(("channel", &channel));
-        let meta = p.channel_meta.get(key);
+        let meta = p.policy.channel_meta.get(key);
         let label = meta.and_then(|m| m.label.as_deref()).unwrap_or(key);
         let description = meta.and_then(|m| m.description.as_deref()).unwrap_or("");
         let info = match (key != label, description.is_empty()) {

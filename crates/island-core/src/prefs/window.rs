@@ -2,8 +2,8 @@
 pub mod ui;
 
 use super::{
-    ChannelMeta, PluginHealth, PluginIcon, PrefsActionEvent, PrefsPage, PreviewResponse,
-    PreviewUnavailable, SettingValue, SettingValues, SettingsSchema,
+    PluginHealth, PluginIcon, PrefsActionEvent, PrefsPage, PreviewResponse, PreviewUnavailable,
+    SettingValue, SettingValues, SettingsSchema,
 };
 use crate::{
     Hotkey, HotkeyConfig, MonitorPolicy, ReducedMotionPolicy,
@@ -11,11 +11,7 @@ use crate::{
     arbiter::PluginPolicy,
     view::DecodedImage,
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
-    sync::Arc,
-};
+use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub enum Target {
@@ -55,7 +51,6 @@ pub struct Plugin {
     pub icon: Option<PluginIcon>,
     pub image: Option<Arc<DecodedImage>>,
     pub policy: PluginPolicy,
-    pub channel_meta: BTreeMap<Arc<str>, ChannelMeta>,
     pub schema: SettingsSchema,
     pub settings: SettingValues,
     /// 只投递已保存凭据的 Settings 键名，绝不回传密文或明文。

@@ -41,7 +41,6 @@ fn fixture(settings: Vec<(&str, Kind, V)>) -> Snapshot {
             icon: None,
             image: None,
             policy: Default::default(),
-            channel_meta: Default::default(),
             settings: schema.defaults(),
             schema,
             secrets: Default::default(),

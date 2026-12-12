@@ -18,7 +18,13 @@ fn policy() -> PluginPolicy {
             resident: Residency::OnDemand,
         },
     );
-    p.channel_labels.insert("timer".into(), "计时".into());
+    p.channel_meta.insert(
+        "timer".into(),
+        island_core::prefs::ChannelMeta {
+            label: Some("计时".into()),
+            description: None,
+        },
+    );
     p
 }
 
