@@ -121,7 +121,7 @@ pub struct DiagnosticsSnapshot {
     pub scanning: bool,
     pub placements: Vec<DetachedGroup>,
     pub undo: Option<UndoNotice>,
-    pub writer_error: Option<String>,
+    pub writer_error: Option<Arc<str>>,
     pub plugins: Vec<PluginDiagnostics>,
     pub rejected: Vec<RejectedEntry>,
     /// The watcher retains the last valid configuration while this is present.
@@ -226,7 +226,7 @@ struct Catalog {
     scan_complete: bool,
     globals: GlobalPreferences,
     undo: Option<UndoNotice>,
-    writer_error: Option<String>,
+    writer_error: Option<Arc<str>>,
     entries: BTreeMap<String, Entry>,
     rejected: Vec<RejectedEntry>,
     config_error: Option<ConfigDiagnostic>,
@@ -387,8 +387,9 @@ impl PluginRouter {
 
     pub fn report_writer_error(&self, error: Option<String>) {
         let mut catalog = self.diagnostics.catalog.write().expect("plugin catalog");
-        if catalog.writer_error != error {
-            catalog.writer_error = error;
+        // 同文案的两次拒绝也要各自撤回一次待确认值；重复读取快照则共享原事件身份。
+        if error.is_some() || catalog.writer_error.is_some() {
+            catalog.writer_error = error.map(Arc::from);
             drop(catalog);
             self.notify_diagnostics();
         }
@@ -425,7 +426,7 @@ impl PluginRouter {
                 overrides,
                 touched.iter().map(String::as_str),
             )?;
-            g.deliver_settings(&values);
+            g.deliver_settings(values, None);
         }
         Ok(())
     }
@@ -613,6 +614,42 @@ mod tests {
     use super::*;
     use crate::watchdog::Watchdog;
     use std::sync::mpsc;
+
+    #[test]
+    fn live_settings_win_over_a_scan_already_in_progress_but_not_a_later_external_edit() {
+        let watchdog = Watchdog::start().unwrap();
+        let generation = GenerationState::register(
+            "clock",
+            Default::default(),
+            &watchdog,
+            Arc::default(),
+            Arc::default(),
+        )
+        .unwrap();
+        let values = |n: i64| toml::Table::from_iter([("n".to_owned(), n.into())]);
+        let start = Instant::now();
+        generation.deliver_settings(values(7), None);
+        assert_eq!(
+            generation.deliver_settings(values(1), Some(start)),
+            values(7)
+        );
+        assert!(
+            matches!(generation.inbox.pop(), Some(crate::PluginEvent::Settings(v)) if v == values(7))
+        );
+        assert!(generation.inbox.pop().is_none());
+        let start = Instant::now();
+        generation.deliver_settings(values(7), None);
+        assert_eq!(
+            generation.deliver_settings(values(1), Some(start)),
+            values(7)
+        );
+        assert!(generation.inbox.pop().is_none());
+        generation.deliver_settings(values(1), Some(Instant::now()));
+        assert!(
+            matches!(generation.inbox.pop(), Some(crate::PluginEvent::Settings(v)) if v == values(1))
+        );
+        generation.stop();
+    }
 
     #[test]
     fn a_delayed_priority_notification_reads_the_successor_and_ignores_a_retired_report() {

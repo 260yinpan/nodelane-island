@@ -434,7 +434,9 @@ impl Coordinator {
                             .expect("startup markers")
                             .get_or_insert_with(Initializers::default)
                             .retry = Some(id.as_str().into());
-                        if let Err(error) = self.apply(spec, &Changes::default(), true, true) {
+                        if let Err(error) =
+                            self.apply(spec, &Changes::default(), true, true, Instant::now())
+                        {
                             self.launch_error(&id, &error);
                         }
                         healthy = Some(Instant::now() + Duration::from_secs(5));
@@ -473,6 +475,7 @@ impl Coordinator {
     }
 
     fn rescan(&mut self, startup: bool, preferences: bool) {
+        let started = Instant::now();
         self.host.router.diagnostics.scan_complete(false);
         let config = &self.paths.config_dir;
         let pending = self
@@ -563,7 +566,7 @@ impl Coordinator {
             }
             let id = spec.id.clone();
             self.host.router.diagnostics.remember(&spec);
-            if let Err(error) = self.apply(spec, &edits, config_changed, startup) {
+            if let Err(error) = self.apply(spec, &edits, config_changed, startup, started) {
                 self.launch_error(&id, &error);
                 tracing::warn!(plugin = %id, %error, "updating plugin generation");
             }
@@ -571,6 +574,9 @@ impl Coordinator {
         self.reload_all = false;
         self.reload_plugins.clear();
         self.host.router.diagnostics.scan_complete(true);
+        if let Some(done) = &self.host.router.after_scan {
+            done();
+        }
     }
 
     fn launch_error(&self, id: &str, error: &HostError) {
@@ -629,10 +635,11 @@ impl Coordinator {
 
     fn apply(
         &mut self,
-        spec: PluginSpec,
+        mut spec: PluginSpec,
         edits: &Changes,
         config_changed: bool,
         startup: bool,
+        scan_start: Instant,
     ) -> Result<(), HostError> {
         let old = self.host.plugins().iter().find(|p| p.id == spec.id);
         if let Some(edits) = self.channel_edits.get_mut(spec.id.as_str()) {
@@ -668,7 +675,7 @@ impl Coordinator {
                         .lock()
                         .expect("delivered Settings")
                         .as_ref()
-                        .is_some_and(|s| s != &spec.settings)
+                        .is_some_and(|(_, s)| s != &spec.settings)
                 });
         let listener = running
             .as_ref()
@@ -678,7 +685,7 @@ impl Coordinator {
                 self.host.out.control(self.policy(&spec));
             }
             if settings_changed && let Some(g) = &running {
-                g.deliver_settings(&spec.settings);
+                spec.settings = g.deliver_settings(spec.settings, Some(scan_start));
             }
             self.host.remember(spec);
             return Ok(());

@@ -74,6 +74,7 @@ pub(super) fn connect(mut router: PluginRouter) -> Result<(PluginRouter, Writers
             error.is::<std::io::Error>()
         }
     };
+    let cleanup = priorities.with_file_name("credential-cleanup.toml");
     let priorities = PriorityStore::start(&router, move |snapshot| {
         // If a lock prevented startup from reading the baseline, the snapshot lacks offline
         // plugins. Merge it with the readable cache so their last observations survive.
@@ -90,7 +91,7 @@ pub(super) fn connect(mut router: PluginRouter) -> Result<(PluginRouter, Writers
             tracing::warn!(%error, "writing last reported Priorities");
         }
     })?;
-    let config = install_writer(&mut router, config)?;
+    let config = install_writer(&mut router, config, cleanup)?;
     Ok((
         router,
         Writers {
@@ -100,7 +101,11 @@ pub(super) fn connect(mut router: PluginRouter) -> Result<(PluginRouter, Writers
     ))
 }
 
-fn install_writer(router: &mut PluginRouter, config: PathBuf) -> Result<Arc<ConfigWriter>> {
+fn install_writer(
+    router: &mut PluginRouter,
+    config: PathBuf,
+    cleanup: PathBuf,
+) -> Result<Arc<ConfigWriter>> {
     let catalog = router.clone();
     let live = router.clone();
     let diagnostics = router.clone();
@@ -119,6 +124,7 @@ fn install_writer(router: &mut PluginRouter, config: PathBuf) -> Result<Arc<Conf
     let writer = Arc::new(ConfigWriter::start_with_router(
         router.clone(),
         config,
+        Some(cleanup),
         move |plugin, overrides, touched| {
             let spec = catalog
                 .plugin_spec(plugin)
@@ -139,14 +145,32 @@ fn install_writer(router: &mut PluginRouter, config: PathBuf) -> Result<Arc<Conf
         },
     )?);
     let source = Arc::downgrade(&writer);
-    router.set_policy_source(move || {
-        // 语法错时回到原文件，让发现流程保留错误行号与上次有效配置。
-        source.upgrade()?.policy_source().unwrap_or_else(|error| {
-            tracing::warn!(%error, "reading pending display policy");
-            None
-        })
-    });
+    let scanned = source.clone();
+    router.set_policy_source(
+        move || {
+            // 语法错时回到原文件，让发现流程保留错误行号与上次有效配置。
+            source.upgrade()?.policy_source().unwrap_or_else(|error| {
+                tracing::warn!(%error, "reading pending display policy");
+                None
+            })
+        },
+        move || {
+            if let Some(writer) = scanned.upgrade() {
+                writer.scanned();
+            }
+        },
+    );
     // Revoking the installation also revokes writeback from an abandoned generation.
+    let drafts = Arc::downgrade(&writer);
+    let syntax = report_syntax.clone();
+    router.set_draft_writer(move |draft| {
+        drafts
+            .upgrade()
+            .ok_or("preference writer has stopped")?
+            .commit(draft)
+            .inspect_err(&syntax)
+            .map_err(|e| format!("{e:#}"))
+    });
     let target = Arc::downgrade(&writer);
     router.set_config_writer(move |spec, key, value| {
         let setting = spec
@@ -168,7 +192,7 @@ fn install_writer(router: &mut PluginRouter, config: PathBuf) -> Result<Arc<Conf
 mod tests {
     use super::*;
     use island_core::{activity::HostCommand, prefs::ActionId, stage::Input};
-    use island_script::{PluginEvent, Supervisor};
+    use island_script::{Credentials, PluginEvent, Supervisor};
     use std::{
         fs,
         os::windows::fs::OpenOptionsExt,
@@ -435,8 +459,332 @@ mod tests {
         drop(pinned);
         writers.config.flush()?;
         let saved = fs::read_to_string(&path)?;
-        assert!(saved.starts_with("# user notes"));
+        // 新增全局键须位于首个节之前，原注释仍紧贴它说明的插件节。
+        assert!(saved.contains("# user notes\n[plugins.first]\npriority = 42"));
         assert_eq!(saved.parse::<toml::Table>()?, writers.config.overrides()?);
+        supervisor.shutdown()?;
+        Ok(())
+    }
+
+    struct TestCredentials(Credentials);
+
+    impl Drop for TestCredentials {
+        fn drop(&mut self) {
+            for slot in self.0.list().unwrap() {
+                self.0.delete(&slot).unwrap();
+            }
+        }
+    }
+
+    fn account_store() -> Result<(String, TestCredentials)> {
+        let plugin = format!(
+            "test-account-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        );
+        let store = Credentials::for_plugin(&plugin)?;
+        ensure!(store.list()?.is_empty(), "fixture credential collision");
+        Ok((plugin, TestCredentials(store)))
+    }
+
+    #[test]
+    fn pending_cleanup_survives_exit_and_rechecks_disk_and_live_refs_after_repair() -> Result<()> {
+        let Some(dir) = isolated_installation(
+            "pending_cleanup_survives_exit_and_rechecks_disk_and_live_refs_after_repair",
+        )?
+        else {
+            return Ok(());
+        };
+        let (plugin, cleanup) = account_store()?;
+        let store = &cleanup.0;
+        for slot in ["token", "saved", "pending", "orphan", "earlier"] {
+            store.set(slot, b"private-fixture")?;
+        }
+        // 启动期间独占旧记录，退出时解锁。新旧两批待删槽都必须保留到下次启动。
+        let backlog = runtime_state::priorities_path()?.with_file_name("credential-cleanup.toml");
+        fs::create_dir_all(backlog.parent().unwrap())?;
+        let earlier = store.revision("earlier")?.unwrap();
+        fs::write(&backlog, format!("[plugins.{plugin}]\nearlier={earlier}\n"))?;
+        let lock = fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&backlog)?;
+        fs::create_dir_all(dir.join("plugins"))?;
+        fs::write(dir.join("plugins/cleanup.lua"), r#"--[[
+==IslandPlugin==
+@id fixture-id
+@name cleanup
+@version 1
+@api 1
+==/IslandPlugin==
+==Settings==
+token = {type="secret_ref", label="密钥", default=""}
+other = {type="secret_ref", label="另一个引用", default="elsewhere"}
+name = {type="text", label="名称", default=""}
+==/Settings==
+]]
+local p = island.prefs
+island.on("settings", function() end)
+island.preferences { mount=function(ctx)
+  return { view=function()
+    island.activity {id="mounted"}
+    return p.page {tabs={{id="tab",title="test",children={p.action{label="remove",on_click="remove"}}}}}
+  end, actions={remove=function()
+    local ok, e = pcall(ctx.config.commit, {settings={name=""}, remove={
+      title="private-title", slots={"token","saved","pending","orphan"}}})
+    if not ok then assert(tostring(e):find("凭据仍在使用")) end
+    island.activity {id=ok and "removed" or "blocked"}
+  end}}
+end }
+island.activity {id="ready"}
+"#.replace("fixture-id", &plugin))?;
+        let path = dir.join("config.toml");
+        let section = format!("[plugins.{plugin}.settings]\n");
+        fs::write(&path, format!("{section}name='original'\n"))?;
+        let start = || -> Result<_> {
+            let (routes, writers) = connect(PluginRouter::default())?;
+            let (tx, rx) = mpsc::channel();
+            let supervisor = Supervisor::installed(routes.clone(), move |i| tx.send(i).is_ok())?;
+            wait_activity(&rx, "ready")?;
+            Ok((routes, writers, supervisor, rx))
+        };
+        let (routes, writers, supervisor, rx) = start()?;
+        let session = routes
+            .open_preferences(&plugin)?
+            .context("fixture offline")?;
+        wait_activity(&rx, "mounted")?;
+        assert!(session.action(ActionId::Named("remove".into()), None));
+        wait_activity(&rx, "blocked")?;
+        assert!(routes.diagnostics().undo.is_none());
+        fs::write(&path, format!("{section}name='original'\ntoken='spare'\n"))?;
+        assert!(session.action(ActionId::Named("remove".into()), None));
+        wait_activity(&rx, "removed")?;
+        let expiry = routes.diagnostics().undo.unwrap().expires;
+        drop(session);
+        supervisor.shutdown()?;
+        drop(lock);
+        drop(writers);
+        let queued = fs::read_to_string(&backlog)?;
+        assert!(
+            !queued.contains("private-") && queued.contains("earlier") && queued.contains("orphan")
+        );
+        assert!(store.has("orphan")? && store.has("earlier")?);
+
+        let (routes, writers, supervisor, _rx) = start()?;
+        fs::write(&path, "[plugins.broken\n")?;
+        thread::sleep(expiry.saturating_duration_since(Instant::now()));
+        let limit = Instant::now() + Duration::from_secs(5);
+        while routes.diagnostics().writer_error.is_none() {
+            ensure!(Instant::now() < limit, "missing cleanup error");
+            thread::yield_now();
+        }
+        assert!(store.has("orphan")?);
+        // 恢复空串引用，并用共享锁确保同一键的磁盘引用与待写引用在复核时确实不同。
+        fs::write(&path, format!("{section}token=''\nother='saved'\n"))?;
+        let pinned = fs::File::options().read(true).share_mode(1).open(&path)?;
+        writers.config.set_setting(
+            &plugin,
+            "other",
+            &"elsewhere".into(),
+            Some(&"pending".into()),
+        )?;
+        supervisor.refresh_preferences();
+        let limit = Instant::now() + Duration::from_secs(5);
+        while store.has("orphan")? {
+            ensure!(Instant::now() < limit, "cleanup not retried");
+            thread::yield_now();
+        }
+        // 下一条命令返回后再看文件，避免在 Windows 删除挂起期间探测路径收到拒绝访问。
+        writers.config.overrides()?;
+        assert!(!backlog.try_exists()? && !store.has("earlier")?);
+        assert!(store.has("token")? && store.has("saved")? && store.has("pending")?);
+        drop(pinned);
+        supervisor.shutdown()?;
+        Ok(())
+    }
+
+    #[test]
+    fn account_draft_rolls_back_on_locked_config_and_expires_after_session_close() -> Result<()> {
+        use island_core::prefs::{PrefsNode, PrefsUpdate, SettingValue};
+        let Some(dir) = isolated_installation(
+            "account_draft_rolls_back_on_locked_config_and_expires_after_session_close",
+        )?
+        else {
+            return Ok(());
+        };
+        const SLOT: &str = "account.1";
+        const TOKEN: &str = "fixture-only-credential";
+        let (plugin, cleanup) = account_store()?;
+        let store = &cleanup.0;
+        let script = include_str!("../../../../sdk/examples/account.lua")
+            .replace("example-account", &plugin)
+            + r#"
+island.on("settings", function(s) island.activity {id = s.enabled and "active" or "removed"} end)
+island.on("sync", function() island.activity {id="synced"} end)
+island.activity {id = "ready"}
+"#;
+        let file = dir.join("config.toml");
+        let original = "# 手写配置\n";
+        fs::create_dir_all(dir.join("plugins"))?;
+        fs::write(dir.join("plugins/account.lua"), script)?;
+        fs::write(&file, original)?;
+        let (routes, writers) = connect(PluginRouter::default())?;
+        let (tx, rx) = mpsc::channel();
+        let supervisor = Supervisor::installed(routes.clone(), move |i| tx.send(i).is_ok())?;
+        wait_activity(&rx, "ready")?;
+        let session = routes
+            .open_preferences(&plugin)?
+            .context("fixture not running")?;
+        let update = || -> Result<_> {
+            let end = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(update) = session.try_take() {
+                    ensure!(!format!("{update:?}").contains(TOKEN), "secret in snapshot");
+                    return Ok(update);
+                }
+                ensure!(Instant::now() < end, "no draft response");
+                thread::yield_now();
+            }
+        };
+        let action = |name: &str, text: Option<&str>| {
+            assert!(session.action(
+                ActionId::Named(name.into()),
+                text.map(|s| SettingValue::String(s.into()))
+            ));
+        };
+        let synced_page = || -> Result<_> {
+            // settings 回调先发布 Activity、再重建页面；下一条事件才能确认最新内联动作已生效。
+            assert!(routes.send(
+                &plugin,
+                PluginEvent::Custom {
+                    name: "sync".into(),
+                    payload: None
+                }
+            ));
+            wait_activity(&rx, "synced")?;
+            let PrefsUpdate::Page(page) = update()? else {
+                anyhow::bail!("missing account page")
+            };
+            Ok(page)
+        };
+        let delete_id = || -> Result<_> {
+            let page = synced_page()?;
+            let PrefsNode::Collection { items, .. } = &page.tabs[0].children[0] else {
+                anyhow::bail!("missing accounts")
+            };
+            let id = items[0].on_delete.clone().context("missing delete")?;
+            assert!(matches!(id, ActionId::Inline(_)));
+            Ok(id)
+        };
+        let delete = || -> Result<()> {
+            assert!(session.action(delete_id()?, None));
+            wait_activity(&rx, "removed")
+        };
+        let draft = || -> Result<()> {
+            action("edit", None);
+            assert!(matches!(update()?, PrefsUpdate::Page(p) if p.subview.is_some()));
+            action("name", Some("工作"));
+            assert!(matches!(update()?, PrefsUpdate::Page(_)));
+            action("secret", Some(TOKEN));
+            let PrefsUpdate::Page(p) = update()? else {
+                anyhow::bail!("missing draft")
+            };
+            assert!(matches!(
+                p.subview.as_ref().unwrap().children[1],
+                PrefsNode::SecretInput {
+                    has_value: true,
+                    ..
+                }
+            ));
+            Ok(())
+        };
+        let initial = update()?;
+        assert!(matches!(initial, PrefsUpdate::Page(_)), "{initial:?}");
+        draft()?;
+        action("cancel", None);
+        assert!(matches!(update()?, PrefsUpdate::Page(p) if p.subview.is_none()));
+        assert!(!store.has(SLOT)?);
+        assert_eq!(fs::read_to_string(&file)?, original);
+
+        draft()?;
+        store.set(SLOT, b"prior")?;
+        let external = format!(
+            "{original}[plugins.{plugin}.settings]\naccount = {{ name='外部', slot='{SLOT}' }}\n"
+        );
+        fs::write(&file, &external)?;
+        wait_activity(&rx, "removed")?;
+        assert!(matches!(update()?, PrefsUpdate::Page(p) if p.subview.is_some()));
+        action("save", None);
+        assert!(
+            matches!(update()?, PrefsUpdate::Failed(message) if message.contains("设置已更新"))
+        );
+        assert_eq!(fs::read_to_string(&file)?, external);
+        assert_eq!(store.get(SLOT)?.as_deref(), Some(b"prior".as_slice()));
+        action("cancel", None);
+        assert!(matches!(update()?, PrefsUpdate::Page(p) if p.subview.is_none()));
+        draft()?;
+        // 允许读和校验，在最后的原子替换制造真实共享冲突。
+        let pinned = fs::File::options().read(true).share_mode(1).open(&file)?;
+        action("save", None);
+        assert!(matches!(update()?, PrefsUpdate::Failed(message) if message.contains("replacing")));
+        assert_eq!(store.get(SLOT)?.as_deref(), Some(b"prior".as_slice()));
+        assert_eq!(fs::read_to_string(&file)?, external);
+        drop(pinned);
+        action("save", None);
+        wait_activity(&rx, "active")?;
+        let saved = fs::read_to_string(&file)?;
+        assert!(saved.contains("工作") && saved.contains(SLOT) && !saved.contains(TOKEN));
+        assert_eq!(store.get(SLOT)?.as_deref(), Some(TOKEN.as_bytes()));
+        // TOML 与 custom 值有效，但空实体 ID 会使换页失败，旧页面仍可操作。
+        let stale = delete_id()?;
+        let invalid_page = saved.replace(SLOT, "").replace("工作", "另一个账号");
+        fs::write(&file, &invalid_page)?;
+        wait_activity(&rx, "active")?;
+        assert!(matches!(update()?, PrefsUpdate::Failed(_)));
+        assert!(session.action(stale, None));
+        assert!(
+            matches!(update()?, PrefsUpdate::Failed(message) if message.contains("设置已更新"))
+        );
+        assert_eq!(fs::read_to_string(&file)?, invalid_page);
+        assert!(routes.diagnostics().undo.is_none());
+        fs::write(&file, &saved)?;
+        wait_activity(&rx, "active")?;
+        delete()?;
+        let undo = routes.diagnostics().undo.context("missing undo")?;
+        assert_eq!(undo.title, "工作");
+        assert!(store.has(SLOT)?);
+        assert!(writers.config.undo(undo.id + 1).is_err());
+        writers.config.undo(undo.id)?;
+        wait_activity(&rx, "active")?;
+        assert!(routes.diagnostics().undo.is_none());
+        assert_eq!(saved.parse::<toml::Table>()?, writers.config.overrides()?);
+        delete()?;
+        let last = routes.diagnostics().undo.unwrap();
+        assert_ne!(last.id, undo.id);
+        // 撤销期内添加未填密钥的账号，不能接管已删除账号的凭据。
+        synced_page()?;
+        action("edit", None);
+        assert!(matches!(update()?, PrefsUpdate::Page(p) if p.subview.is_some()));
+        action("name", Some("新账号"));
+        assert!(matches!(update()?, PrefsUpdate::Page(_)));
+        action("save", None);
+        wait_activity(&rx, "active")?;
+        let current = writers.config.overrides()?;
+        let target = current["plugins"][&plugin]["settings"]["account"]["slot"]
+            .as_str()
+            .unwrap();
+        assert_ne!(target, SLOT);
+        assert!(!store.has(target)?);
+        assert!(writers.config.undo(last.id).is_err());
+        drop(session);
+        assert!(store.has(SLOT)?);
+        thread::sleep(last.expires.saturating_duration_since(Instant::now()));
+        assert!(writers.config.undo(last.id).is_err());
+        // 通过下一条命令与到期清理同步，不给计时器额外留固定的时间裕量。
+        assert_eq!(writers.config.overrides()?, current);
+        assert!(routes.diagnostics().undo.is_none() && !store.has(SLOT)?);
         supervisor.shutdown()?;
         Ok(())
     }

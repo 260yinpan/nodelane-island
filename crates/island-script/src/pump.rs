@@ -58,7 +58,7 @@ pub(crate) struct Worker {
     state: Arc<GenerationState>,
     out: Sender,
     error_alert: Cell<ErrorAlert>,
-    config_writer: Option<Arc<ConfigWriter>>,
+    config_writer: ConfigWriter,
 }
 
 impl Worker {
@@ -69,7 +69,7 @@ impl Worker {
     pub fn new(
         state: Arc<GenerationState>,
         out: Sender,
-        config_writer: Option<Arc<ConfigWriter>>,
+        config_writer: ConfigWriter,
         credential_prefix: Arc<str>,
     ) -> Self {
         Self {
@@ -149,10 +149,9 @@ impl Worker {
         let island = lua.create_table()?;
         island.set("settings", settings_table(lua, &spec.settings)?)?;
         install_log(lua, &island, &self.state)?;
-        island.set(
-            "secrets",
-            crate::secrets::table(lua, &self.credential_prefix, &spec.id)?,
-        )?;
+        let credentials = crate::Credentials::with_prefix(&self.credential_prefix, &spec.id)
+            .map_err(mlua::Error::external)?;
+        island.set("secrets", crate::secrets::table(lua, credentials.clone())?)?;
         native::install(lua, &island, native_dir, self.state.handle)?;
         let subs = Subscriptions::install(lua, &island, self.state.clone())?;
         island.set("ui", ui::install(lua, source_dir)?)?;
@@ -165,6 +164,7 @@ impl Worker {
             self.state.clone(),
             spec,
             self.config_writer.clone(),
+            credentials,
         )?;
         lua.globals().set("island", &island)?;
 

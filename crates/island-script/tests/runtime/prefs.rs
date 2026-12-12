@@ -265,6 +265,7 @@ fn curated_page_preserves_all_controls_real_views_and_the_latest_actions() {
     assert_eq!(page(&s).tabs[1].title, "inline");
     // The old inline action must no longer resolve. Named actions resolve against the new page.
     assert!(s.action(inline.on_click.clone(), None));
+    assert!(matches!(update(&s), PrefsUpdate::Failed(e) if e.contains("重试")));
     assert!(s.action(named("record"), Some(SettingValue::String("new".into()))));
     assert_eq!(page(&s).tabs[1].title, "new");
     drop(s);
@@ -447,6 +448,62 @@ fn config_writer_receives_typed_intents_on_the_plugin_thread_and_hot_settings_re
     assert_eq!(page(&s).tabs[0].title, "18/true");
     host.unload(PLUGIN);
     assert_eq!(s.try_take(), Some(PrefsUpdate::Closed));
+}
+
+#[test]
+fn subview_opened_by_hot_settings_pins_displayed_values_across_partial_saves() {
+    let f = Fixture::new();
+    plugin(
+        &f,
+        r#"
+        island.on("settings", function() end)
+        island.preferences { mount = function(ctx)
+            return { actions = {
+                save = function() ctx.config.commit { settings = { low = 3 } } end,
+                both = function() ctx.config.commit { settings = { low = 4, high = 5 } } end,
+            }, view = function()
+                if not ctx.settings.low then return tab("empty") end
+                return p.page { tabs = {{id="a", title="test"}}, subview = p.subview {
+                    title=tostring(ctx.settings.high), on_close=function() end, children={},
+                    footer_actions={p.action{label="one",on_click="save"},p.action{label="both",on_click="both"}}
+                } }
+            end }
+        end }
+    "#,
+    );
+    let values = |low: i64, high: i64| {
+        toml::Table::from_iter([("low".into(), low.into()), ("high".into(), high.into())])
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut router = PluginRouter::default();
+    router.set_draft_writer(move |draft| {
+        tx.send(draft.base).unwrap();
+        let mut effective = values(1, 20);
+        effective.extend(draft.settings);
+        Ok(effective)
+    });
+    let mut host = PluginHost::with_router(&f.dir.join("lib"), router).unwrap();
+    let spec = discover(&f.dir).unwrap().plugins.pop().unwrap();
+    // SAFETY: 测试独占插件目录、脚本及可加载模块。
+    unsafe { host.load(spec, None) }.unwrap();
+    let s = open(&host);
+    assert!(page(&s).subview.is_none());
+    for high in [10, 20] {
+        // SAFETY: 只替换自有夹具的 Settings，监听器已在挂载前注册。
+        unsafe { host.update_settings(PLUGIN, values(1, high), None) }.unwrap();
+        assert_eq!(page(&s).subview.as_ref().unwrap().title, high.to_string());
+    }
+    assert!(s.action(named("save"), None));
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(5)).unwrap()["low"],
+        1.into()
+    );
+    assert!(s.action(named("both"), None));
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        values(3, 10)
+    );
+    host.unload(PLUGIN);
 }
 
 #[test]
@@ -867,6 +924,14 @@ fn invalid_trees_report_inline_errors_and_recover_on_the_same_vm() {
                     return tab(name, children)
                 end
                 if name == "nested" then return tab(name, { tab("nested") }) end
+                if name == "setting" or name == "settings_section" then
+                    local field = p[name] { key = "token" }
+                    return p.page { tabs = {{id="a", title="a"}}, subview = p.subview {
+                        title="draft", on_close=function() end, children = {
+                            p.section { title="section", children={p.row {title="row", trailing=field}} }
+                        }
+                    } }
+                end
                 if name == "action" then return tab(name, { p.action { label="go", on_click="absent" } }) end
                 if name == "boolean" then return tab(name, { p.toggle { value=1, on_change=function() end } }) end
                 return tab(name or "valid", { p.range_pair { low=10, high=20, on_change=function() end } })
@@ -889,6 +954,8 @@ fn invalid_trees_report_inline_errors_and_recover_on_the_same_vm() {
         ("range", "low <= high"),
         ("cycle", "cyclic"),
         ("nested", "nested"),
+        ("setting", "managed Settings"),
+        ("settings_section", "managed Settings"),
         ("action", "absent"),
         ("boolean", "boolean"),
     ] {
@@ -905,6 +972,43 @@ fn invalid_trees_report_inline_errors_and_recover_on_the_same_vm() {
         panic!()
     };
     assert!(text(&banner.views.expanded.center).contains("1 to 3"));
+    host.unload(PLUGIN);
+}
+
+#[test]
+fn secret_callback_errors_never_echo_the_input_in_pages_or_diagnostics() {
+    let f = Fixture::new();
+    plugin(
+        &f,
+        r#"
+        island.preferences { mount = function(ctx)
+            return { actions = { secret = function(value) ctx.session:set {fail = value} end },
+                view = function(s)
+                    if s.fail then error(s.fail) end
+                    return tab("draft", {p.secret {label="token", has_value=false,
+                        on_change="secret", on_clear=function() end}})
+                end }
+        end }
+    "#,
+    );
+    let mut host = f.start();
+    let s = open(&host);
+    page(&s);
+    let secret = "private-fixture-input";
+    assert!(s.action(named("secret"), Some(SettingValue::String(secret.into()))));
+    assert!(
+        matches!(update(&s), PrefsUpdate::Failed(e) if e.contains("credential input failed") && !e.contains(secret))
+    );
+    let HostCommand::Alert(banner) = next(&host) else {
+        panic!()
+    };
+    assert!(!text(&banner.views.expanded.center).contains(secret));
+    let logs = &host.router().diagnostics().plugins[0].recent_log;
+    assert!(
+        logs.iter()
+            .any(|e| e.message.contains("credential input failed"))
+    );
+    assert!(!logs.iter().any(|e| e.message.contains(secret)));
     host.unload(PLUGIN);
 }
 

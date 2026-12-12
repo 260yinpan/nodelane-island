@@ -68,7 +68,10 @@ fn list<T: FromLua, R>(t: &Table, key: &str, read: impl FnMut(T) -> Result<R>) -
     }
 }
 
-fn read_array<T: FromLua, R>(array: Table, mut read: impl FnMut(T) -> Result<R>) -> Result<Vec<R>> {
+pub(super) fn read_array<T: FromLua, R>(
+    array: Table,
+    mut read: impl FnMut(T) -> Result<R>,
+) -> Result<Vec<R>> {
     let len = array.raw_len();
     let mut count = 0;
     array.for_each(|k: Value, _: Value| {
@@ -155,7 +158,12 @@ fn meter(t: Table) -> Result<Meter> {
     })
 }
 
-type Actions = HashMap<ActionId, Function>;
+#[derive(Default)]
+pub(super) struct Actions {
+    pub callbacks: HashMap<ActionId, Option<Function>>,
+    pub secrets: HashSet<ActionId>,
+    pub subview: bool,
+}
 
 pub(super) fn snapshot(root: AnyUserData, named: Option<Table>) -> Result<(PrefsPage, Actions)> {
     let mut decoder = Decoder {
@@ -180,6 +188,7 @@ pub(super) fn snapshot(root: AnyUserData, named: Option<Table>) -> Result<(Prefs
         .raw_get::<Option<AnyUserData>>("subview")?
         .map(|v| {
             let t = options(v, "subview")?;
+            decoder.actions.subview = true;
             Ok::<_, Error>(Subview {
                 title: t.raw_get("title")?,
                 on_close: decoder.key(&t, "on_close")?,
@@ -224,7 +233,10 @@ impl Decoder {
             }
         };
         if enabled {
-            self.actions.insert(key.clone(), function);
+            self.actions.callbacks.insert(key.clone(), Some(function));
+        } else if matches!(key, ActionId::Inline(_)) {
+            // 保留本页禁用标记，与重建后已失效的内联动作区分。
+            self.actions.callbacks.insert(key.clone(), None);
         }
         Ok(Some(key))
     }
@@ -388,6 +400,12 @@ impl Decoder {
                     on_select: self.key(&t, "on_select")?,
                 }
             }
+            // 托管项失焦即写，嵌套在草稿内也会绕过保存与取消。
+            "setting" | "settings_section" if self.actions.subview => {
+                return Err(Error::runtime(
+                    "managed Settings cannot be used in p.subview",
+                ));
+            }
             "setting" => PrefsNode::ManagedSetting {
                 key: id(&t, "key")?,
             },
@@ -405,7 +423,11 @@ impl Decoder {
                     .ok_or_else(|| Error::runtime("missing has_value"))?,
                 masked_hint: t.raw_get("masked_hint")?,
                 placeholder: t.raw_get("placeholder")?,
-                on_change: self.key(&t, "on_change")?,
+                on_change: {
+                    let key = self.key(&t, "on_change")?;
+                    self.actions.secrets.insert(key.clone());
+                    key
+                },
                 on_clear: self.key(&t, "on_clear")?,
             },
             "range_pair" => {

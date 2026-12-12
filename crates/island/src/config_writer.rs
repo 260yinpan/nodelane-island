@@ -1,5 +1,6 @@
 //! Background-thread persistence for host preferences, Channel policy and non-secret Settings.
 
+mod draft;
 mod edit;
 mod worker;
 pub use worker::{ConfigWriter, LiveSettings, TransactionError};
@@ -266,8 +267,9 @@ fn effective_settings(
     Ok(merged)
 }
 
+static CONFIG_WRITERS: Mutex<()> = Mutex::new(());
+
 fn update_config(path: &Path, mut update: impl FnMut(&mut Table) -> Result<()>) -> Result<bool> {
-    static CONFIG_WRITERS: Mutex<()> = Mutex::new(());
     let _guard = CONFIG_WRITERS.lock().unwrap_or_else(|e| e.into_inner());
     update_file(path, |bytes| render_config(path, bytes, &mut update))
 }

@@ -309,8 +309,7 @@ impl PluginHost {
             return Ok(SettingsUpdate::Applied);
         };
         if g.state.settings_listeners.load(Ordering::Acquire) != 0 {
-            g.state.deliver_settings(&settings);
-            spec.settings = settings;
+            spec.settings = g.state.deliver_settings(settings, None);
             self.router.diagnostics.remember(spec);
             return Ok(SettingsUpdate::Applied);
         }
@@ -387,8 +386,9 @@ pub struct PluginRouter {
     routes: Arc<RwLock<HashMap<String, Route>>>,
     pub(crate) diagnostics: Arc<crate::diagnostics::Diagnostics>,
     diagnostic_handler: Arc<OnceLock<Box<DiagnosticHandler>>>,
-    config_writer: Option<Arc<ConfigWriter>>,
+    config_writer: ConfigWriter,
     pub(crate) policy_source: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+    pub(crate) after_scan: Option<Arc<dyn Fn() + Send + Sync>>,
     selection: Selection,
 }
 
@@ -443,15 +443,25 @@ impl PluginRouter {
         + Sync
         + 'static,
     ) {
-        self.config_writer = Some(Arc::new(writer));
+        self.config_writer.edit = Some(Arc::new(writer));
     }
 
-    /// 仅在生命周期线程重扫时读取未写盘的宿主策略。无覆盖时直接读取原文件。
+    /// 草稿必须由宿主一次提交，不能降级为多次单键写入。
+    pub fn set_draft_writer(
+        &mut self,
+        writer: impl Fn(crate::PreferenceDraft) -> Result<toml::Table, String> + Send + Sync + 'static,
+    ) {
+        self.config_writer.commit = Some(Arc::new(writer));
+    }
+
+    /// 重扫前读取未写盘的策略；成功发布全部 Header 后通知写入器复核待清理凭据。
     pub fn set_policy_source(
         &mut self,
         source: impl Fn() -> Option<String> + Send + Sync + 'static,
+        after_scan: impl Fn() + Send + Sync + 'static,
     ) {
         self.policy_source = Some(Arc::new(source));
+        self.after_scan = Some(Arc::new(after_scan));
     }
 
     pub fn prefs_capabilities(&self, plugin: &str) -> Option<PrefsCapabilities> {
