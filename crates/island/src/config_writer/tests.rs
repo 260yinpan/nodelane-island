@@ -3,7 +3,7 @@ use crate::runtime_state::{load_priorities, priorities_path, save_priorities};
 use std::{
     io::Read,
     os::windows::fs::OpenOptionsExt,
-    sync::{Arc, Barrier, mpsc},
+    sync::{Arc, Barrier, atomic::AtomicBool, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -972,22 +972,32 @@ fn external_save_during_validation_is_never_replaced_with_the_stale_candidate() 
     for already_on_disk in [false, true] {
         fs::write(&path, "# initially no override\n")?;
         let editor_path = path.clone();
-        let calls = AtomicU64::new(0);
+        let armed = Arc::new(AtomicBool::new(false));
+        let inject = armed.clone();
+        let (live_tx, live_rx) = mpsc::channel();
         let writer = ConfigWriter::start(
             path.clone(),
             move |_, t, _| {
-                if calls.fetch_add(1, Ordering::Relaxed) == 1 {
+                if inject.swap(false, Ordering::AcqRel) {
                     fs::write(&editor_path, "# external\n[bad")?;
                 }
                 Ok(t.clone())
             },
-            |_, _| {},
-            |e| panic!("{e:#}"),
+            move |_, _| {
+                let _ = live_tx.send(());
+            },
+            |e| {
+                if e.downcast_ref::<SyntaxError>().is_none() {
+                    panic!("{e:#}");
+                }
+            },
         )?;
         writer.submit(vec![set_number("low", 8)])?;
+        live_rx.recv_timeout(Duration::from_secs(2))?;
         if already_on_disk {
             fs::write(&path, "[plugins.meter.settings]\nlow=8\n")?;
         }
+        armed.store(true, Ordering::Release);
         assert_eq!(
             writer
                 .flush()
