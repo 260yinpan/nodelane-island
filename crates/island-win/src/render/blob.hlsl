@@ -11,6 +11,8 @@ cbuffer Scene : register(b0) {
     uint count, groups, links, raster_pass;
     float3 window_rgb;
     float stroke_width;
+    uint stack_slot, stack_depth;
+    float2 stack_step;
     Blob blobs[8];
     Coupling edges[7];
 };
@@ -46,6 +48,23 @@ float3 bridge(float3 a, float3 b, float k, float h) {
     float3 field = lerp(b,a,h);
     field.x -= k*h*(1-h);
     return field;
+}
+
+// 背弧只在前景下沿露出；沿用同一物理像素描边和高对比度配色，不扩展内容遮罩。
+float4 stack_arcs(float2 p, Blob b, bool high_contrast) {
+    float4 arcs = 0;
+    [loop] for (uint i=0; i<stack_depth; ++i) {
+        b.half_size.x -= stack_step.x;
+        if (b.half_size.x <= 0) break;
+        b.radius = min(b.radius, b.half_size.x);
+        p.y -= stack_step.y;
+        float d = distance_px(contour(p,b));
+        float fill = coverage(d);
+        float rim = fill - coverage(d + (high_contrast ? stroke_width : 1));
+        float3 color = window_rgb*(fill-rim) + b.stroke.rgb*b.bottom*rim;
+        arcs += float4(color,fill)*(1-arcs.a);
+    }
+    return arcs*b.opacity;
 }
 
 float4 pixel(float4 position : SV_Position) : SV_Target {
@@ -117,11 +136,17 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
             layer = body*inner + float4(stroke,1)*fill*(1-inner);
         } else {
             float rim = cover-coverage(d+1);
-            float alpha = fill + (1-fill)*shade;
             // Content carries its own animated opacity (including anchor absorption).
             float ink_a = ink.a*cover;
-            layer = float4(ink.rgb*cover + stroke*rim*(1-ink_a), ink_a + alpha*(1-ink_a));
+            layer = float4(ink.rgb*cover + stroke*rim*(1-ink_a), ink_a + fill*(1-ink_a));
         }
+        [branch] if (stack_depth > 0 && blobs[stack_slot].layer == group && cover < 1) {
+            Blob front = blobs[stack_slot];
+            float2 p = position.xy - front.center;
+            // 收起时前景会淡出，仍按完整轮廓遮掉后层，避免透出内部接缝。
+            if (p.y > 0) layer += stack_arcs(p, front, high_contrast)*(1-max(cover,layer.a));
+        }
+        layer.a += shade*(1-layer.a);
         result = layer + result*(1-layer.a);
     }
     return result;
