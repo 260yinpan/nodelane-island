@@ -223,15 +223,15 @@ fn work_area_hover_and_overflow_wheel_report_each_segments_current_form() {
     h.input(Input::Viewport(viewport(232.)));
     h.expect([COMPACT, None, None], &[&mid, &low]);
     h.settle();
-    let counter = h
+    let dots = h
         .stage
         .segments(&DOCK)
         .find(|s| s.kind == SegmentKind::Overflow(2))
-        .expect("two Activities folded into +2")
+        .expect("两个 Activity 折叠后显示三点")
         .rect
         .midpoint();
     h.input(Input::Wheel {
-        point: counter,
+        point: dots,
         delta: -120,
     });
     h.expect([None, None, COMPACT], &[&high, &low]);

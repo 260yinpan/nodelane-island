@@ -623,22 +623,27 @@ impl DesktopProbe for Probe {
                     .stage()
                     .segments(&dock.id)
                     .last()
-                    .ok_or(Error::Check("missing counter"))?;
+                    .ok_or(Error::Check("missing overflow dots"))?;
+                let center = slot.rect.midpoint();
                 let mut centered = false;
                 s.stage().draw_commands(|cmd| {
-                    if let Paint::Text(run) = cmd.paint
-                        && *cmd.owner == Owner::Overflow(Anchor::Dock)
-                    {
-                        centered = run.text.style == island_core::view::TextStyle::Metric
-                            && cmd.rect.midpoint().distance(slot.rect.midpoint()) < 0.05;
+                    if *cmd.owner == Owner::Overflow(Anchor::Dock) {
+                        centered = matches!(cmd.paint, Paint::Canvas(c) if c.ops.len() == 3)
+                            && cmd.rect.midpoint().distance(center) < 0.05;
                     }
                 });
                 if !centered || (dock.contour.rect().right() - slot.rect.right() - 4.).abs() > 0.05
                 {
-                    return Err(Error::Check("overflow metric or end cap inset"));
+                    return Err(Error::Check("overflow dots or end cap inset"));
                 }
                 let p = self.save("Overflow", &s)?;
-                check_ink(&s, &p, &["text"])?;
+                // 相邻正文也会有墨迹，按圆心单独核实三点已经合成到交换链。
+                for dx in [-6., 0., 6.] {
+                    let pixel = pixel_at(&p, s.scale(), Point::new(center.x + dx, center.y));
+                    if pixel[3] != 255 || pixel[..3].iter().all(|&v| v <= 65) {
+                        return Err(Error::Check("overflow dot missing from GPU readback"));
+                    }
+                }
                 self.record("Overflow", p);
                 s.work_width(None)?;
                 Lift(0)

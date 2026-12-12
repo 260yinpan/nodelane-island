@@ -383,7 +383,7 @@ fn restoring_a_wider_work_area_preserves_the_detached_groups_saved_member_order_
 }
 
 #[test]
-fn a_circle_next_to_the_overflow_counter_keeps_the_interior_padding() {
+fn a_circle_next_to_the_overflow_dots_keeps_the_interior_padding() {
     let mut h = Host::new(200.);
     let members: Vec<_> = (1..=6).map(id).collect();
     h.input(Input::Restore(DetachedGroup {
@@ -565,8 +565,8 @@ fn overflow_keeps_its_right_hand_dots_without_a_surface_during_every_wheel_frame
         h.publish(rank, 100.);
     }
     h.settle();
-    let counter = h.stage.segments(&DOCK).last().unwrap().rect;
-    let wheel = counter.midpoint();
+    let dots = h.stage.segments(&DOCK).last().unwrap().rect;
+    let wheel = dots.midpoint();
     h.input(Input::Move(wheel));
     h.settle();
     let start = h.dock();
@@ -576,11 +576,8 @@ fn overflow_keeps_its_right_hand_dots_without_a_surface_during_every_wheel_frame
         let dock = h.dock();
         assert_eq!(s.kind, SegmentKind::Overflow(5));
         assert_eq!(s.owner, &Owner::Overflow(Anchor::Dock));
-        close(
-            s.rect.right() - dock.right(),
-            counter.right() - start.right(),
-        );
-        close(s.rect.width, counter.width);
+        close(s.rect.right() - dock.right(), dots.right() - start.right());
+        close(s.rect.width, dots.width);
         close(s.surface_alpha, 0.);
         h.stage
             .segment_surfaces(&DOCK, |_, _| panic!("三点没有按钮底"));
@@ -770,13 +767,13 @@ fn selector_reserves_three_dots_and_a_clickable_body_in_the_minimum_dock() {
     h.settle();
     assert_eq!(h.kinds(), [SegmentKind::Compact, SegmentKind::Selector]);
     let body = h.member(1).rect;
-    let counter = h.stage.segments(&DOCK).last().unwrap().rect;
+    let dots = h.stage.segments(&DOCK).last().unwrap().rect;
     close(h.dock().width, 168.);
-    close(counter.width, 26.);
-    close(body.right() + 4., counter.x);
+    close(dots.width, 26.);
+    close(body.right() + 4., dots.x);
     assert!(body.width >= 26.);
     for (rect, owner) in [
-        (counter, Owner::Overflow(Anchor::Dock)),
+        (dots, Owner::Overflow(Anchor::Dock)),
         (body, Owner::Activity(id(1))),
     ] {
         assert_eq!(
@@ -815,12 +812,12 @@ fn hovering_a_wide_neighbor_keeps_the_temporary_hit_and_one_shared_entry() {
             .as_ref(),
         Some(temp.owner)
     );
-    let counter = h.stage.segments(&DOCK).last().unwrap().rect.midpoint();
-    h.input(Input::Move(counter));
+    let dots = h.stage.segments(&DOCK).last().unwrap().rect.midpoint();
+    h.input(Input::Move(dots));
     h.settle();
-    let counter = h.stage.segments(&DOCK).last().unwrap().rect.midpoint();
-    h.input(Input::Down(counter, Gesture::Left));
-    h.input(Input::Up(counter));
+    let dots = h.stage.segments(&DOCK).last().unwrap().rect.midpoint();
+    h.input(Input::Down(dots, Gesture::Left));
+    h.input(Input::Up(dots));
     assert!(h.stage.selector_open());
     assert_eq!(
         h.stage
@@ -900,8 +897,8 @@ fn on_demand_overflow_wheel_keeps_the_expanded_slot_but_rotates_the_full_seat() 
     h.input(Input::Up(at));
     h.settle();
     for rank in [1, 2, 3] {
-        let counter = h.stage.segments(&DOCK).last().unwrap().rect.midpoint();
-        h.wheel(counter, -120);
+        let dots = h.stage.segments(&DOCK).last().unwrap().rect.midpoint();
+        h.wheel(dots, -120);
         h.settle();
         assert_eq!(h.stage.presentation(&id(rank)), Some(Presentation::Compact));
         assert_eq!(h.stage.presentation(&id(5)), Some(Presentation::Expanded));
@@ -1009,8 +1006,8 @@ fn narrow_overflow_shares_width_only_between_full_segments_and_reserves_a_minima
         ]
     );
     close(h.member(2).rect.width, 26.);
-    let counter = h.stage.segments(&DOCK).last().unwrap().rect;
-    close(h.member(3).rect.width, 168. - 16. - 26. - counter.width);
+    let dots = h.stage.segments(&DOCK).last().unwrap().rect;
+    close(h.member(3).rect.width, 168. - 16. - 26. - dots.width);
     close(h.dock().width, 168.);
 }
 

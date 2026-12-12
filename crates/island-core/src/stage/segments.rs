@@ -416,7 +416,7 @@ impl<M: TextMeasurer> Stage<M> {
             width -= removed.layout.size.width + 4.;
             end = i;
             count += 1;
-            // The right end now belongs to the counter.
+            // 右端留给三点，最后一个正文不再占用端盖。
             let last = plans.len() - 1;
             for i in [Some(0), (last != 0).then_some(last)].into_iter().flatten() {
                 let p = &mut plans[i];
@@ -431,13 +431,13 @@ impl<M: TextMeasurer> Stage<M> {
                 break;
             }
         }
-        let counter =
+        let entry =
             (count > 0).then(|| self.segment_plan(Owner::Overflow(anchor), Form::Overflow(count)));
-        let extra = counter.as_ref().map_or(0., |p| p.layout.size.width + 4.);
+        let extra = entry.as_ref().map_or(0., |p| p.layout.size.width + 4.);
         if width + extra > budget {
             self.share_width(plans, budget - extra, count == 0);
         }
-        plans.extend(counter);
+        plans.extend(entry);
     }
 
     fn share_width(&mut self, plans: &mut [SegmentPlan], budget: f32, last_at_edge: bool) {
