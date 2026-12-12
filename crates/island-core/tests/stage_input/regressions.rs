@@ -695,6 +695,172 @@ fn wheel(h: &mut Host) {
     });
 }
 
+fn two_on_demand(reduced: bool) -> Host {
+    let mut h = Host::new(reduced);
+    h.input(Input::Configure("test".into(), manual_policy()));
+    for (name, priority) in [("a", 2), ("b", 1)] {
+        let mut a = keyed_snapshot(name, priority);
+        a.channel = "manual".into();
+        a.views.compact_trailing = Some(View::text(name, TextStyle::Metric));
+        h.upsert(a);
+    }
+    h
+}
+
+#[test]
+fn on_demand_wheel_over_a_shrunken_anchor_releases_its_expansion_but_not_over_expanded() {
+    for reduced in [false, true] {
+        let mut h = two_on_demand(reduced);
+        h.click(h.center(Anchor::Dock));
+        h.ticks(180);
+        let initial = dock_rect(&h);
+        h.click(h.segment_center("a"));
+        h.ticks(180);
+        assert!(dock_rect(&h).width < initial.width);
+        let expanded = h.blob(&BlobId::Expanded(Anchor::Dock)).contour.center;
+        h.input(Input::Wheel {
+            point: expanded,
+            delta: 120,
+        });
+        assert_eq!(
+            h.stage.arbiter().decision().expanded,
+            Some(Owner::Activity(id("a")))
+        );
+        wheel(&mut h);
+        assert_eq!(owners(&h, Anchor::Dock), [Owner::Activity(id("b"))]);
+        assert!(h.stage.arbiter().decision().expanded.is_none());
+        h.ticks(180);
+        let p = h.segment_center("b");
+        assert_eq!(
+            h.stage.hit_test(p).unwrap().owner,
+            Some(Owner::Activity(id("b")))
+        );
+        h.click(p);
+        h.ticks(180);
+        assert_eq!(
+            h.stage.arbiter().decision().expanded,
+            Some(Owner::Activity(id("b")))
+        );
+        h.input(Input::Wheel {
+            point: h.center(Anchor::Dock),
+            delta: -120,
+        });
+        assert_eq!(owners(&h, Anchor::Dock), [Owner::Activity(id("a"))]);
+        assert!(h.stage.arbiter().decision().expanded.is_none());
+    }
+}
+
+#[test]
+fn on_demand_wheel_preserves_an_unrelated_expansion_and_the_selected_segment_can_detach() {
+    for detached in [false, true] {
+        let mut h = two_on_demand(false);
+        if detached {
+            h.input(restore(id("reader"), Placement::clamped(0.25, 0.7)));
+        }
+        h.upsert(snapshot("reader", 3));
+        h.ticks(180);
+        h.click(h.segment_center("reader"));
+        h.ticks(180);
+        wheel(&mut h);
+        h.ticks(21);
+        wheel(&mut h);
+        assert_eq!(
+            h.stage.arbiter().decision().expanded,
+            Some(Owner::Activity(id("reader")))
+        );
+        assert_eq!(h.anchor("b"), Anchor::Dock);
+        h.input(Input::OutsideDown);
+        h.ticks(180);
+        let at = h.segment_center("b");
+        let to = Point::new(at.x, 400.);
+        h.input(left_down(at));
+        h.input(Input::Move(to));
+        h.ticks(180);
+        h.input(Input::Up(to));
+        assert!(matches!(h.anchor("b"), Anchor::Detached(_)));
+        h.ticks(180);
+        wheel(&mut h);
+        assert_eq!(h.anchor("a"), Anchor::Dock);
+        h.input(Input::Leave);
+        let due = h.now + Duration::from_secs(3);
+        assert_eq!(h.stage.arbiter().next_deadline(), Some(due));
+        h.stage.expire(due);
+        assert_eq!(h.stage.anchor_for(&id("a")), None);
+        assert!(matches!(h.anchor("b"), Anchor::Detached(_)));
+    }
+}
+
+#[test]
+fn on_demand_wheel_discards_partial_notches_from_cooldown_leave_and_other_blobs() {
+    let mut h = two_on_demand(true);
+    h.input(restore(id("other"), Placement::clamped(0.25, 0.7)));
+    h.upsert(snapshot("other", 3));
+    h.ticks(180);
+    let dock = h.center(Anchor::Dock);
+    let other = h.segment_center("other");
+    let scroll = |h: &mut Host, point, delta| h.input(Input::Wheel { point, delta });
+    scroll(&mut h, dock, 120);
+    advance_by(&mut h, Duration::from_millis(139));
+    scroll(&mut h, dock, -60);
+    advance_by(&mut h, Duration::from_millis(1));
+    scroll(&mut h, dock, 120);
+    assert_eq!(owners(&h, Anchor::Dock), [Owner::Activity(id("b"))]);
+    h.ticks(180);
+    scroll(&mut h, dock, 60);
+    h.input(Input::Leave);
+    scroll(&mut h, dock, 60);
+    assert_eq!(owners(&h, Anchor::Dock), [Owner::Activity(id("b"))]);
+    scroll(&mut h, other, 60);
+    scroll(&mut h, dock, -60);
+    assert_eq!(owners(&h, Anchor::Dock), [Owner::Activity(id("b"))]);
+    scroll(&mut h, dock, -60);
+    assert_eq!(owners(&h, Anchor::Dock), [Owner::Activity(id("a"))]);
+    h.ticks(180);
+    scroll(&mut h, dock, 60);
+    h.input(Input::Hidden(true));
+    h.input(Input::Hidden(false));
+    scroll(&mut h, dock, 60);
+    h.input(Input::Configure("test".into(), manual_policy()));
+    scroll(&mut h, dock, 60);
+    assert!(h.stage.arbiter().decision().dock.is_empty());
+    scroll(&mut h, dock, 60);
+    assert_eq!(owners(&h, Anchor::Dock), [Owner::Activity(id("a"))]);
+}
+
+#[test]
+fn on_demand_keyboard_follows_the_visible_segment_and_an_absorbed_anchor_does_not_scroll() {
+    use island_core::stage::NavigationKey;
+
+    let mut h = two_on_demand(false);
+    let mut b = keyed_snapshot("b", 1);
+    b.channel = "manual".into();
+    h.upsert(b);
+    h.input(Input::BeginNavigation);
+    h.input(Input::Key(NavigationKey::Enter));
+    h.ticks(180);
+    assert_eq!(owners(&h, Anchor::Dock), [Owner::Activity(id("a"))]);
+    wheel(&mut h);
+    h.input(Input::Key(NavigationKey::Space));
+    h.ticks(180);
+    let expanded = BlobId::Expanded(Anchor::Dock);
+    assert_eq!(h.stage.focus_ring().unwrap().outline_of, Some(expanded));
+    let at = viewport().dock();
+    assert_eq!(h.stage.hit_test(at).unwrap().blob, expanded);
+    h.input(Input::Wheel {
+        point: at,
+        delta: 120,
+    });
+    assert_eq!(
+        h.stage.arbiter().decision().expanded,
+        Some(Owner::Activity(id("b")))
+    );
+    h.input(Input::Key(NavigationKey::Escape));
+    h.ticks(180);
+    assert!(h.stage.focus_ring().is_none());
+    wheel(&mut h);
+    assert!(h.stage.arbiter().decision().dock.is_empty());
+}
+
 #[test]
 fn on_demand_remains_expanded_while_pointer_is_in_expanded_with_or_without_an_absorbed_anchor() {
     for (reduced, all_ink_migrates) in [(false, false), (false, true), (true, true)] {

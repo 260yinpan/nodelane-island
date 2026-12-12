@@ -2,7 +2,7 @@ use island_core::{
     Stage,
     activity::{
         ActivityId, ActivitySnapshot, ActivityViews, ChannelPolicy, DetachedGroup, ExpandedViews,
-        HostCommand, Placement, Residency,
+        HostCommand, Placement, Presentation, Residency,
     },
     arbiter::{Owner, PluginPolicy},
     geometry::{Point, Viewport},
@@ -640,6 +640,84 @@ fn a_single_wheel_ring_visits_each_folded_resident_and_temporary_member_once_in_
                 );
             }
         }
+    }
+}
+
+#[test]
+fn on_demand_wheel_over_a_resident_survives_hover_debounce_and_same_pixel_moves() {
+    let mut h = Host::new(300.);
+    for rank in [1, 2] {
+        h.summon_only(rank);
+    }
+    for rank in 1..=8 {
+        h.publish(rank, 100.);
+    }
+    h.settle();
+    let first = h.member(8).rect;
+    let at = Point::new(first.x + 13., first.midpoint().y);
+    h.wheel(at, -120);
+    let selected = Owner::Activity(id(1));
+    assert_eq!(h.stage.presentation(&id(1)), Some(Presentation::Compact));
+    h.settle();
+    assert_eq!(h.stage.presentation(&id(1)), Some(Presentation::Compact));
+    h.input(Input::Move(at));
+    h.settle();
+    assert!(h.stage.arbiter().decision().dock.contains(&selected));
+    assert_eq!(h.stage.presentation(&id(1)), Some(Presentation::Compact));
+    let point = h.member(1).rect.midpoint();
+    assert_eq!(
+        h.stage.hit_test(point).unwrap().owner,
+        Some(selected.clone())
+    );
+    h.input(Input::Down(point, Gesture::Left));
+    h.input(Input::Up(point));
+    assert_eq!(h.stage.arbiter().decision().expanded, Some(selected));
+}
+
+#[test]
+fn on_demand_overflow_focus_ends_when_the_temporary_member_leaves() {
+    let mut h = Host::new(232.);
+    h.summon_only(1);
+    for rank in 1..=5 {
+        h.publish(rank, 100.);
+    }
+    h.settle();
+    h.wheel(h.dock().midpoint(), -120);
+    assert_eq!(h.stage.presentation(&id(1)), Some(Presentation::Compact));
+    h.input(Input::Leave);
+    h.tick(3000);
+    assert_eq!(h.stage.presentation(&id(5)), Some(Presentation::Compact));
+    h.input(Input::Configure(id(1).plugin, PluginPolicy::default()));
+    assert_eq!(h.stage.presentation(&id(5)), Some(Presentation::Compact));
+    h.settle();
+    h.wheel(h.dock().midpoint(), -120);
+    assert_eq!(h.stage.presentation(&id(1)), Some(Presentation::Compact));
+    h.summon_only(1);
+    assert_eq!(h.stage.presentation(&id(1)), None);
+    h.input(Input::Configure(id(1).plugin, PluginPolicy::default()));
+    assert_eq!(h.stage.presentation(&id(5)), Some(Presentation::Compact));
+}
+
+#[test]
+fn on_demand_overflow_wheel_keeps_the_expanded_slot_but_rotates_the_full_seat() {
+    let mut h = Host::new(232.);
+    h.summon_only(1);
+    for rank in 1..=5 {
+        h.publish(rank, 100.);
+    }
+    h.settle();
+    let at = h.member(5).rect.midpoint();
+    h.input(Input::Down(at, Gesture::Left));
+    h.input(Input::Up(at));
+    h.settle();
+    for rank in [1, 2, 3] {
+        let counter = h.stage.segments(&DOCK).last().unwrap().rect.midpoint();
+        h.wheel(counter, -120);
+        h.settle();
+        assert_eq!(h.stage.presentation(&id(rank)), Some(Presentation::Compact));
+        assert_eq!(h.stage.presentation(&id(5)), Some(Presentation::Expanded));
+        assert_eq!(h.member(5).kind, SegmentKind::Minimal);
+        assert!(h.dock().width <= viewport(232.).dock_limit());
     }
 }
 

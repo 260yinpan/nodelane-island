@@ -214,9 +214,17 @@ impl<M: TextMeasurer> Stage<M> {
                 }
             }
         }
-        self.focus.retain(|a, _| match a {
-            Anchor::Dock => true,
-            Anchor::Detached(id) => self.parks.contains_key(id),
+        // 单元离席即失去轮换焦点，切回常驻或重新加入原组时按当前顺序显示。
+        self.focus.retain(|anchor, member| match anchor {
+            Anchor::Dock => self
+                .arbiter
+                .decision()
+                .dock
+                .contains(&Owner::Activity(member.clone())),
+            Anchor::Detached(id) => self
+                .parks
+                .get(id)
+                .is_some_and(|p| p.members.contains(member)),
         });
         self.start_restores();
         self.arbiter.reconcile(self.now);

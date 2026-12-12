@@ -224,6 +224,9 @@ impl<M: TextMeasurer> Stage<M> {
                 if self.hover.as_ref().is_some_and(|old| old.blob == h.blob) {
                     self.hover_at
                 } else {
+                    // 滚轮不足一格的余量只属于本次进入的 Blob。
+                    self.wheel_delta = 0;
+                    self.stationary_wheel = false;
                     Some(self.now.saturating_add(HOVER_DELAY))
                 }
             });
@@ -263,6 +266,9 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn pointer_move(&mut self, p: Point) {
+        if self.cursor != Some(p) {
+            self.stationary_wheel = false;
+        }
         if !self.at_stationary_click(p) {
             self.stationary_click = None;
         }

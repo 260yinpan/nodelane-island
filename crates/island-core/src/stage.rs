@@ -262,6 +262,8 @@ pub struct Stage<M> {
     /// remembered for re-enabling the policy, without scheduling a wake.
     fullscreen_edge: Option<(bool, Duration)>,
     wheel_delta: i64,
+    wheel_at: Duration,
+    stationary_wheel: bool,
     dirty: bool,
     last_targets: Vec<Target>,
     focus: HashMap<Anchor, ActivityId>,
@@ -307,6 +309,8 @@ impl<M: TextMeasurer> Stage<M> {
             fullscreen_hidden: false,
             fullscreen_edge: None,
             wheel_delta: 0,
+            wheel_at: Duration::ZERO,
+            stationary_wheel: false,
             dirty: true,
             last_targets: Vec::new(),
             focus: HashMap::new(),
@@ -409,6 +413,7 @@ impl<M: TextMeasurer> Stage<M> {
                 self.sync(None);
             }
             Input::Configure(plugin, p) => {
+                self.wheel_delta = 0;
                 self.arbiter.apply_policy(plugin, p);
                 self.update_parking();
                 self.sync(None);
@@ -504,6 +509,7 @@ impl<M: TextMeasurer> Stage<M> {
             Input::Move(p) => self.pointer_move(p),
             Input::Leave => self.leave(),
             Input::Down(p, gesture) => {
+                self.wheel_delta = 0;
                 self.pointer_move(p);
                 if let Some(hit) = self.hit_test(p) {
                     self.pressed = Some(Press {
@@ -529,9 +535,12 @@ impl<M: TextMeasurer> Stage<M> {
             }
             Input::Wheel { point, delta } => {
                 self.pointer_move(point);
-                if self.drag.is_none()
-                    && let Some(hit) = self.hit_test(point)
-                    && let BlobId::Anchor(anchor) = hit.blob
+                // 展开体只吞掉落在自身的滚轮。先节流再累积，避免被忽略的半格抵消下一格。
+                if now >= self.wheel_at
+                    && self.drag.is_none()
+                    && self.pressed.is_none()
+                    && self.arbiter.allows_anchor_click()
+                    && let Some(BlobId::Anchor(anchor)) = self.hover.as_ref().map(|h| h.blob)
                 {
                     self.wheel_delta += i64::from(delta);
                     if self.wheel_delta.abs() >= 120 {
