@@ -29,6 +29,8 @@ Windows 11（Build 22000+），尺寸用 DIP，颜色用 sRGB `#RRGGBBAA`。术�
 
 ### 2.1 总览与停靠
 
+没有运行中的 Activity 渠道时，顺位空态保留 Idle 示意和「管理插件」直达入口。
+
 - **Dock 顺位**：镜面条和列表同步，按插件生效 Priority 降序排列。只列拥有 Activity Channel（包括隐含 `default`）的插件。越靠左越优先保留 Compact；超宽时低 Priority 单元先在同一胶囊内收窄为 Minimal。镜面只表示顺位，不请求 `preview`。
 - **排序**：支持拖动、键盘调序、单项复原与恢复全部默认顺位。标明自定义值或最近自报的默认值；从未观测时显示「待运行读取（参考 50）」，不能据此删除覆盖。移动到相邻值 `a ≥ c` 之间取 `floor((a+c)/2)`，首尾分别取 `min(100, 首值+10)`、`max(0, 末值−10)`，仅改移动项。无整数空隙或首尾已达边界时，只重排能容纳此次移动的最小连续区间，步长 `1–10`；无解则提示且不写入。
 - **停放位置**：展示活跃或记忆中的 Detached Blob、内部有序 Activity、插件与工作区归一化位置缩略点。混合成员按上述范围过滤，空组不显示。支持单个和全部归位到 Dock；清除相应 Placement，活跃单元以 `spring.morph.merge` 归位。仅在扫描完整且无发现错误时允许清理已卸载插件的失效记录。
@@ -75,7 +77,7 @@ Activity 状态用文字区分已脱离、Dock 中、待命、未显示、未发
 - **显示**：仅主显示器（默认）/ 跟随鼠标光标 / 跟随前台窗口；切换后 Detached Blob 按新工作区重排，不越界。`idle_visible` 默认开，附 `96 × 24` 微缩示意。关闭仅隐藏空闲 Dock，区别于 Hidden。
 - **动态效果与无障碍**：跟随系统（默认，监听 `SPI_GETCLIENTAREAANIMATION` 与 `WM_SETTINGCHANGE`）/ 始终降低动态 / 始终完整动效。显示系统动画状态，链接 Windows 辅助功能。全屏自动隐藏默认开，事件驱动，链接同一全屏穿透名单及计数。
 - **系统集成**：当前用户登录自启、聚焦快捷键开关（默认开）、录制与复原。Idle 隐藏、无展开体且 Dock 无可聚焦项时，快捷键临时唤出并聚焦首个按需项，不轮换；`Tab` 可继续移至 Detached Blob。Hidden 时不唤出。无可用快捷键及可见 Dock 时，提示恢复空闲胶囊或改为常驻。
-- **目录与版本**：首项固定 `%APPDATA%\Island\plugins\`，可打开并查看 LuaLS 同步状态。`plugin_dirs` 可添加、排序、移除；同 `@id` 先发现者生效。提供编辑 `config.toml`、打开 `logs` 与 `state`，显示宿主、内核 API（1）、原生 ABI（2）及 `lua51.dll` 的 LuaJIT 版本。
+- **高级设置 · 目录与版本**：默认折叠。随包插件目录固定，用户目录首项 `%APPDATA%\Island\plugins\` 可打开并查看 LuaLS 同步状态。`plugin_dirs` 可添加、排序、移除；[来源冲突](../PLUGIN_API.md#目录与发现)在插件页列明。提供编辑 `config.toml`、打开 `logs` 与 `state`，显示宿主、内核 API（1）、原生 ABI（2）及 `lua51.dll` 的 LuaJIT 版本。磁盘日志不可写时在折叠区外提示，可用插件内存诊断。
 
 录制需至少一个主修饰键（`Win`、`Ctrl`、`Alt`）和一个主键（字母、数字、方向键、`Space`、`F1–F24`），禁止仅 `Shift` 加字符、`F12`（含组合）及系统保留键，如 `Ctrl+Alt+Del`、`Win+L`、`Alt+Tab`、`Alt+F4`、`Win+D`、`Ctrl+Shift+Esc`、`PrintScreen`。`Esc` 取消，`Backspace` 清空待录组合，用开关禁用。启用或改绑以 `RegisterHotKey` 成功为准；冲突时就地说明保留的旧组合，无旧绑定则提示「暂无可用快捷键」。
 

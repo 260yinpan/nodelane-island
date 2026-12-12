@@ -117,10 +117,7 @@ impl Panel {
                             .child(
                                 button(
                                     "fullscreen-list",
-                                    format!(
-                                        "全屏穿透白名单（当前 {} 项）→",
-                                        self.fullscreen_channels().count()
-                                    ),
+                                    format!("全屏穿透（{}）→", self.fullscreen_channels().count()),
                                 )
                                 .ghost()
                                 .on_click(cx.listener(|panel, _, _, cx| panel.show_fullscreen(cx))),
@@ -143,7 +140,31 @@ impl Panel {
             .child(displays)
             .child(motion)
             .child(integration)
-            .child(self.directories(cx))
+            .when(self.snapshot.environment.log_failed, |d| {
+                d.child(
+                    caption(
+                        c,
+                        "无法写入日志文件，可在插件的「运行与诊断」查看本次运行记录。",
+                    )
+                    .text_color(c.warning),
+                )
+            })
+            .child(
+                button(
+                    "advanced",
+                    if self.advanced {
+                        "收起高级设置"
+                    } else {
+                        "高级设置 · 目录与版本"
+                    },
+                )
+                .ghost()
+                .on_click(cx.listener(|panel, _, _, cx| {
+                    panel.advanced = !panel.advanced;
+                    cx.notify();
+                })),
+            )
+            .when(self.advanced, |d| d.child(self.directories(cx)))
     }
 
     fn switch_row(
@@ -331,7 +352,10 @@ impl Panel {
         let paths = std::iter::once(&env.default_dir).chain(&env.plugin_dirs);
         column()
             .child(heading("插件目录与配置入口"))
-            .child(caption(c, "同 @id 按自上而下顺位先发现者生效。"))
+            .child(caption(
+                c,
+                "随包插件优先，其次按下列目录顺序加载。同 ID 冲突见「插件」中的未加载文件。",
+            ))
             .children(paths.enumerate().map(|(i, path)| {
                 let id = key((i, path));
                 let duplicate = i != 0 && counts[path] > 1;
@@ -396,15 +420,6 @@ impl Panel {
                     }),
                 ),
             )
-            .when(env.log_failed, |d| {
-                d.child(
-                    caption(
-                        c,
-                        "无法写入日志文件，可在插件的「运行与诊断」查看本次运行记录。",
-                    )
-                    .text_color(c.warning),
-                )
-            })
             .child(
                 caption(
                     c,

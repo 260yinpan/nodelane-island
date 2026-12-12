@@ -106,6 +106,7 @@ pub(super) struct Panel {
     pub reduced: bool,
     pub system_reduced: bool,
     pub recording: bool,
+    pub advanced: bool,
     pub hotkey_error: Option<String>,
     pub error: Option<String>,
     focus: FocusHandle,
@@ -158,6 +159,7 @@ impl Panel {
             reduced: false,
             system_reduced: native::reduced_motion().unwrap_or(false),
             recording: false,
+            advanced: false,
             hotkey_error: None,
             error: None,
             focus,
@@ -403,7 +405,7 @@ impl Panel {
         cx.notify();
     }
 
-    fn navigate(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn navigate(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         if self.page == page {
             return;
         }

@@ -1,4 +1,4 @@
-use super::{Colors, Panel, button, caption, card, column, heading, key, row, title};
+use super::{Colors, Panel, button, caption, card, column, heading, key, row, shell::Page, title};
 use gpui::{prelude::*, *};
 use gpui_component::{Disableable, ElementExt, button::ButtonVariants, tooltip::Tooltip};
 use island_core::{
@@ -266,9 +266,19 @@ impl Panel {
             .rounded(px(8.))
             .bg(c.stage);
         if order.is_empty() {
-            return section
-                .child(stage.child(capsule(window, false)))
-                .child(caption(c, "尚无运行中的插件提供 Activity 渠道。"));
+            return section.child(stage.child(capsule(window, false))).child(
+                row()
+                    .flex_wrap()
+                    .justify_between()
+                    .child(caption(c, "尚无运行中的插件提供 Activity 渠道。"))
+                    .child(
+                        button("open-plugins", "管理插件 →")
+                            .ghost()
+                            .on_click(cx.listener(|panel, _, window, cx| {
+                                panel.navigate(Page::Plugins, window, cx)
+                            })),
+                    ),
+            );
         }
 
         let movement = window.use_state(cx, |_, _| (0usize, 0usize));
