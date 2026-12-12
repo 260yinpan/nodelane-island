@@ -42,9 +42,9 @@ const INITIALIZING: &str = "initializing.plugin";
 thread_local! { static THREAD_SLOT: Cell<Option<usize>> = const { Cell::new(None) }; }
 
 // ExitProcess 只在发起退出的线程上运行 TLS 析构，不能等待已终止的其他线程释放锁。
-pub(crate) fn watch_initializer(pending: Weak<str>, registration: &ThreadRegistration) {
+pub(crate) fn watch_exit(pending: Option<Weak<str>>, registration: &ThreadRegistration) {
     struct Interrupted {
-        pending: Weak<str>,
+        pending: Option<Weak<str>>,
         thread: Weak<Binding>,
     }
     impl Drop for Interrupted {
@@ -56,7 +56,7 @@ pub(crate) fn watch_initializer(pending: Weak<str>, registration: &ThreadRegistr
             filter::with_target(|target, _| {
                 if let Ok(mut file) = target.initializing.try_lock() {
                     // 回调只纠正唯一候选。空文件表示健康窗已关，单独的换行表示没有候选。
-                    if self.pending.strong_count() == 0
+                    if self.pending.as_ref().is_none_or(|p| p.strong_count() == 0)
                         && file.metadata().is_ok_and(|m| m.len() <= 1)
                     {
                         return;

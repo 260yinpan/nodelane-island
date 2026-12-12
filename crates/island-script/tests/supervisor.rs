@@ -1062,8 +1062,8 @@ fn child_entry() {
     if case == "overlap-init" {
         return batch::interrupt_initializer(&root);
     }
-    if case == "callback-exit" {
-        return batch::exit_in_callback(&root);
+    if case == "callback-exit" || case == "reload-exit" {
+        return batch::exit_in_callback(&root, case == "reload-exit");
     }
     let rt = Runtime::open(&root);
     rt.until(|i| upsert(i, "healthy", 31));

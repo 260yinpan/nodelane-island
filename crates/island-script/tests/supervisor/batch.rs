@@ -173,22 +173,24 @@ fn a_batch_larger_than_one_windows_wait_set_retires_every_generation() {
 #[test]
 fn callback_exit_during_a_siblings_initialization_identifies_the_callback_owner() {
     let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
-    let root = Temp::new();
-    assert_eq!(run_child(&root.0, "callback-exit"), 38);
-    assert_eq!(
-        fs::read(root.0.join("state/initializing.plugin")).unwrap(),
-        b"fault\n"
-    );
-    let dir = root.0.join("config/plugins");
-    write_entry(&dir, "a.lua", "a", "island.activity {priority=21}");
-    write_entry(&dir, "fault.lua", "fault", "");
-    let rt = Runtime::open(&root.0);
-    let seen = rt.until(|i| upsert(i, "a", 21));
-    assert!(seen.iter().any(|i| banner(i, &["Safe Mode", "fault"])));
-    assert!(rt.routes.generation("fault").is_none());
+    for case in ["callback-exit", "reload-exit"] {
+        let root = Temp::new();
+        assert_eq!(run_child(&root.0, case), 38);
+        assert_eq!(
+            fs::read(root.0.join("state/initializing.plugin")).unwrap(),
+            b"fault\n"
+        );
+        let dir = root.0.join("config/plugins");
+        write_entry(&dir, "a.lua", "a", "island.activity {priority=21}");
+        write_entry(&dir, "fault.lua", "fault", "");
+        let rt = Runtime::open(&root.0);
+        let seen = rt.until(|i| upsert(i, "a", 21));
+        assert!(seen.iter().any(|i| banner(i, &["Safe Mode", "fault"])));
+        assert!(rt.routes.generation("fault").is_none());
+    }
 }
 
-pub(super) fn exit_in_callback(root: &Path) {
+pub(super) fn exit_in_callback(root: &Path, reload: bool) {
     let dir = root.join("config/plugins");
     write_entry(&dir, "a.lua", "a", BLOCK);
     write_entry(
@@ -203,6 +205,10 @@ pub(super) fn exit_in_callback(root: &Path) {
     );
     let rt = Runtime::open(root);
     rt.until_upserts(&[("a", 11), ("fault", 12)]);
+    if reload {
+        rt.host.as_ref().unwrap().reload_plugin("fault");
+        rt.until(|i| upsert(i, "fault", 12));
+    }
     // 由普通回调确认顶层已返回，此时唯一未完成的入口是 a。
     rt.post("fault", "ready");
     rt.until(|i| upsert(i, "fault", 13));

@@ -227,8 +227,12 @@ impl PluginHost {
                         }
                     };
                     drop(session);
-                    if let (Some(init), Some(thread)) = (&initialized, &registration) {
-                        crate::crash::watch_initializer(init.token.clone(), thread);
+                    if let Some(thread) = &registration {
+                        // 重载或启用不重开健康窗，但退出时仍须纠正其他插件留下的唯一候选。
+                        crate::crash::watch_exit(
+                            initialized.as_ref().map(|i| i.token.clone()),
+                            thread,
+                        );
                     }
                     worker.run(spec, &worker_native_dir, &lib_dir, initialized);
                 })
