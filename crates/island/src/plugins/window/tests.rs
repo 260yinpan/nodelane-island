@@ -259,6 +259,7 @@ fn exercise(controls: Arc<tray::Tray>) -> Result<()> {
         matches!(first.rejected.as_slice(), [PluginHealth::Unloaded{reason, ..}] if reason.contains("行"))
     );
     assert_eq!(first.environment.default_dir, dir.join("plugins"));
+    assert!(first.dynamic_preferences.contains("probe"));
     assert_eq!(window.handles().len(), 1);
     // 普通诊断刷新沿用失败事件；相同文案的下一次异步写入失败必须单独通知。
     let routes = window.runtime.routes.clone();
@@ -466,6 +467,7 @@ fn exercise(controls: Arc<tray::Tray>) -> Result<()> {
         matches!(s.plugins[0].health, PluginHealth::Disabled) && s.session.is_none()
     });
     assert!(offline.preview.is_none());
+    assert!(!offline.dynamic_preferences.contains("probe"));
     window.dispatch(setting(3))?;
     assert_eq!(
         window.snapshot().plugins[0].settings["count"],

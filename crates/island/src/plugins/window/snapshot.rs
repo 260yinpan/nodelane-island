@@ -217,6 +217,7 @@ impl Window {
         } else {
             None
         };
+        state.dynamic_preferences.clear();
         let plugins: Vec<_> = snapshot
             .plugins
             .into_iter()
@@ -225,7 +226,12 @@ impl Window {
                     .plugins
                     .iter()
                     .find(|prev| prev.id.as_ref() == p.spec.id);
-                plugin(p, file.as_ref(), last)
+                let dynamic = p.capabilities.preferences;
+                let plugin = plugin(p, file.as_ref(), last);
+                if dynamic {
+                    state.dynamic_preferences.insert(plugin.id.clone());
+                }
+                plugin
             })
             .collect();
         // 全局「打扰与渠道」没有选中会话；试发失败只随发起它的运行代次保留。

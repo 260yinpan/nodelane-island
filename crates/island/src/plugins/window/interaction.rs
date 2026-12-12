@@ -200,7 +200,10 @@ impl Window {
                         session.page = Some(page);
                         session.error = None;
                     }
-                    PrefsUpdate::NotImplemented => session.page = None,
+                    PrefsUpdate::NotImplemented => {
+                        session.page = None;
+                        session.error = Some("插件未提供动态偏好页".into());
+                    }
                     PrefsUpdate::Failed(_) => {
                         // 失效回调与重建失败都保留上一有效页，避免回显 Lua 可能携带的输入。
                         session.error = Some("偏好页操作未完成，请重新确认后重试".into());
