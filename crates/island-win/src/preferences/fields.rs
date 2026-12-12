@@ -38,7 +38,7 @@ pub(super) struct Fields {
     page: Weak<PrefsPage>,
     collapsed: HashSet<u64>,
     number_tags: HashSet<u64>,
-    visible: HashSet<u64>,
+    pub(super) visible: HashSet<u64>,
     edits: HashMap<u64, Edit>,
     tracks: HashMap<u64, Track>,
     errors: HashMap<u64, String>,
@@ -205,7 +205,6 @@ impl Fields {
             *last = next.cloned();
             changed
         }
-        self.visible.clear();
         if self.scope != scope {
             self.scope = scope;
             self.collapsed.clear();
@@ -236,7 +235,7 @@ impl Fields {
         }
     }
 
-    fn finish(&mut self, window: &mut Window, cx: &mut App) {
+    pub(super) fn finish(&mut self, window: &mut Window, cx: &mut App) {
         self.edits.retain(|id, edit| {
             let keep = self.visible.contains(id);
             if !keep && matches!(edit.kind, Entry::Secret) {
@@ -629,7 +628,8 @@ impl Form<'_, '_> {
             .on_action(self.cx.listener(
                 move |panel, _: &gpui_component::input::Escape, window, cx| {
                     panel.discard(id, window, cx);
-                    window.blur(cx);
+                    // 只退出本次编辑；清空窗口焦点会让下一次 Esc 到不了页面的返回处理。
+                    panel.focus.focus(window, cx);
                     cx.stop_propagation();
                 },
             ))

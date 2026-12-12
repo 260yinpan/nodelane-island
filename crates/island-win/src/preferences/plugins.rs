@@ -27,6 +27,12 @@ pub(super) enum Tab {
     Diagnostics,
 }
 
+enum EntryFocus {
+    Back,
+    Library,
+    Rejected,
+}
+
 pub(super) struct Plugins {
     pub selected: Option<Arc<str>>,
     pub pending: Option<u64>,
@@ -35,7 +41,8 @@ pub(super) struct Plugins {
     tab_layout: Option<u64>,
     origin: Option<(Arc<str>, Tab, FocusHandle)>,
     back: FocusHandle,
-    focus_on_entry: bool,
+    rejected_focus: FocusHandle,
+    entry: Option<EntryFocus>,
     tab: Tab,
     search: Entity<InputState>,
     log: Entity<TextareaState>,
@@ -75,7 +82,8 @@ impl Plugins {
             tab_layout: None,
             origin: None,
             back: cx.focus_handle(),
-            focus_on_entry: false,
+            rejected_focus: cx.focus_handle(),
+            entry: None,
             tab: Tab::First,
             search,
             rejected: false,
@@ -86,6 +94,11 @@ impl Plugins {
 
     pub fn showing_business(&self) -> bool {
         self.selected.is_some() && matches!(self.tab, Tab::First | Tab::Business(_))
+    }
+
+    pub fn reveal_rejected(&mut self) {
+        self.rejected = true;
+        self.entry = Some(EntryFocus::Rejected);
     }
 
     fn query(&self, cx: &App) -> String {
@@ -173,13 +186,20 @@ impl Panel {
         self.cards.reveal = false;
         self.plugins.tab = tab;
         self.plugins.tab_layout = None;
-        self.plugins.focus_on_entry = true;
+        self.plugins.entry = Some(if self.plugins.selected.is_some() {
+            EntryFocus::Back
+        } else {
+            EntryFocus::Library
+        });
         self.reset_scroll();
         cx.notify();
     }
 
     pub fn back(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.plugins.showing_business()
+        if self.snapshot.config_error.is_some() {
+            // 写保护也会拒绝 on_close；撤销选择即可释放会话，不能为退出草稿放开写入。
+            self.discard_fields(w, cx);
+        } else if self.plugins.showing_business()
             && self.plugins.pending.is_none()
             && let Some(session) = &self.snapshot.session
             && self.snapshot.detail.as_ref() == Some(&session.plugin)
@@ -196,10 +216,11 @@ impl Panel {
             // 返回是取消；先发送 on_change 会让同一页面的内联 on_close 失效。
             self.discard_fields(w, cx);
             self.send(command, cx);
+            return;
         } else {
             self.commit_fields(w, cx);
-            self.select_plugin(None, Tab::First, cx);
         }
+        self.select_plugin(None, Tab::First, cx);
     }
 
     fn enable(&self, p: &Plugin, cx: &Context<Self>) -> Switch {
@@ -266,8 +287,8 @@ impl Panel {
                 b.w_full().child(div().flex_1()).child(
                     row()
                         .gap(px(4.))
-                        .child(caption(c, "查看诊断").text_color(c.accent))
-                        .child(icon("\u{e76c}").text_size(px(12.)).text_color(c.accent)),
+                        .child(caption(c, "查看诊断").text_color(c.text))
+                        .child(icon("\u{e76c}").text_size(px(12.)).text_color(c.text)),
                 )
             });
         // 整卡入口、开关和诊断是平级命中区域；后两者不嵌套在可激活按钮内。
@@ -375,6 +396,7 @@ impl Panel {
                 )
                 .ghost()
                 .self_start()
+                .track_focus(&self.plugins.rejected_focus)
                 .child(icon(if self.plugins.rejected {
                     "\u{e70e}"
                 } else {
@@ -447,9 +469,14 @@ impl Panel {
         cx: &mut Context<Self>,
     ) -> Div {
         let snapshot = self.snapshot.clone();
-        let entering = std::mem::take(&mut self.plugins.focus_on_entry);
-        let Some(id) = &self.plugins.selected else {
-            if entering {
+        match self.plugins.entry.take() {
+            Some(EntryFocus::Back) => self.plugins.back.focus(window, cx),
+            Some(EntryFocus::Rejected) if !snapshot.rejected.is_empty() => {
+                let focus = self.plugins.rejected_focus.clone();
+                focus.focus(window, cx);
+                RevealFocus::section().after_layout(focus, window);
+            }
+            Some(EntryFocus::Library | EntryFocus::Rejected) => {
                 let query = self.plugins.query(cx);
                 let focus = self
                     .plugins
@@ -464,19 +491,14 @@ impl Panel {
                     .map(|(_, _, focus)| focus.clone())
                     .unwrap_or_else(|| self.plugins.search.focus_handle(cx));
                 focus.focus(window, cx);
-                // 按新排版复核焦点。宽度和顺序未变时保留原滚动位置。
-                window.on_next_frame(move |w, cx| {
-                    if focus.is_focused(w) {
-                        w.dispatch_action(Box::<RevealFocus>::default(), cx);
-                    }
-                });
+                RevealFocus::default().after_layout(focus, window);
             }
+            None => {}
+        }
+        let Some(id) = &self.plugins.selected else {
             return self.library(width, cx);
         };
         let c = self.colors;
-        if entering {
-            self.plugins.back.focus(window, cx);
-        }
         let mut body = column().gap(px(20.)).child(
             focus_target(Button::new("back-installed"))
                 .ghost()

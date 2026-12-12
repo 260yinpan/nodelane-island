@@ -119,7 +119,6 @@ impl Panel {
             cx,
         };
         let body = form.children(session, scope, nodes);
-        self.fields.finish(window, cx);
         if self.fields.confirm {
             column()
                 .child(

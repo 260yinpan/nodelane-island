@@ -53,7 +53,6 @@ impl Panel {
             }
             page = page.child(form.managed(scope, name));
         }
-        self.fields.finish(window, cx);
         page
     }
 }

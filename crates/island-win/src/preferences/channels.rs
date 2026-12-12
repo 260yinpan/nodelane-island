@@ -1,6 +1,6 @@
 use super::{
     Panel, button, caption, card, column, heading, key, row,
-    shell::{Choices, focus_target},
+    shell::{Choices, RevealFocus, focus_target},
     title,
 };
 use crate::render::PreviewRenderer;
@@ -550,17 +550,34 @@ impl Panel {
                 },
             )));
         }
-        let anchor =
-            (highlight && self.cards.reveal).then(|| ScrollAnchor::for_handle(self.scroll.clone()));
-        if let Some(anchor) = &anchor {
-            self.cards.reveal = false;
-            anchor.scroll_to(window, cx);
-            window.on_next_frame(|w, _| w.refresh());
+        let mut card = body.id(k).role(Role::Group).aria_label(name);
+        if highlight {
+            // 卡本身不增加 Tab 停靠点。没有可用控件时，由带渠道名和焦点描边的组承接焦点。
+            let group = window
+                .use_keyed_state(("channel-focus", k), cx, |_, cx| cx.focus_handle())
+                .read(cx)
+                .clone();
+            card = focus_target(card)
+                .track_focus(&group)
+                .focus(|s| s.border_color(c.text));
+            if std::mem::take(&mut self.cards.reveal) {
+                group.focus(window, cx);
+                window.on_next_frame(move |w, cx| {
+                    if !group.is_focused(w) || !group.is_rendered(w) {
+                        return;
+                    }
+                    group.dispatch_action(&RevealFocus::section(), w, cx);
+                    // 排版后按实际 Tab 顺序进入卡内；跳过禁用项，不能绕回页首或落到相邻卡。
+                    w.focus_next(cx);
+                    if !group.contains_focused(w, cx) {
+                        group.focus(w, cx);
+                    } else if let Some(control) = w.focused(cx) {
+                        RevealFocus::default().after_layout(control, w);
+                    }
+                });
+            }
         }
-        body.id(k)
-            .role(Role::Group)
-            .aria_label(name)
-            .anchor_scroll(anchor)
+        card
     }
 
     fn stage_box(&self) -> Div {

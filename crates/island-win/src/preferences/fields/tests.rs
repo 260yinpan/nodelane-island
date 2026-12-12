@@ -15,7 +15,10 @@ use gpui::{
 };
 use island_core::{
     activity::{ActivityViews, ChannelId, Presentation},
-    prefs::{PrefsInput, PreviewResponse, SettingSpec, SettingsSchema, Subpage, Subview},
+    prefs::{
+        PluginHealth, PrefsInput, PreviewResponse, SettingSpec, SettingsSchema, Subpage, Subview,
+        window::{ChannelEdit, Open},
+    },
     view::{TextStyle, View},
 };
 use std::{
@@ -24,7 +27,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-// 私有桌面只隔离 USER32；同进程并发启停三个 GPUI 应用曾卡住，按实际单实例生命周期验收。
+// 私有桌面只隔离 USER32；同进程并发启停 GPUI 应用曾卡住，按实际单实例生命周期验收。
 static GPUI: Mutex<()> = Mutex::new(());
 
 struct BackendProbe {
@@ -47,7 +50,10 @@ impl Backend for BackendProbe {
     }
 }
 
-fn open_probe(state: Arc<Mutex<Snapshot>>) -> (Preferences, mpsc::Receiver<Command>) {
+fn open_probe(
+    state: Arc<Mutex<Snapshot>>,
+    target: Target,
+) -> (Preferences, mpsc::Receiver<Command>) {
     let (tx, rx) = mpsc::channel();
     let prefs = Preferences::new(move || {
         Box::new(BackendProbe {
@@ -55,7 +61,7 @@ fn open_probe(state: Arc<Mutex<Snapshot>>) -> (Preferences, mpsc::Receiver<Comma
             sent: tx.clone(),
         })
     });
-    prefs.open(Target::Home).unwrap();
+    prefs.open(target).unwrap();
     (prefs, rx)
 }
 
@@ -194,10 +200,13 @@ fn refresh_form(prefs: &Preferences, state: &Mutex<Snapshot>) {
     let deadline = Instant::now() + Duration::from_secs(5);
     prefs.refresh();
     loop {
-        let seen = probe(prefs, |p, _, _| p.snapshot.clone());
+        let (seen, pending) = probe(prefs, |p, _, _| (p.snapshot.clone(), p.plugins.pending));
         frame(prefs);
         let expected = state.lock().unwrap();
-        if seen.detail == expected.detail
+        if pending.is_none()
+            && seen.detail == expected.detail
+            && seen.scanning == expected.scanning
+            && seen.config_error == expected.config_error
             && Arc::ptr_eq(&seen.plugins, &expected.plugins)
             && page(&seen) == page(&expected)
         {
@@ -242,7 +251,7 @@ fn focus_secret(prefs: &Preferences) {
 fn gpui_installed_actions_wait_for_detail_and_restore_the_library() {
     let _window = GPUI.lock().unwrap_or_else(PoisonError::into_inner);
     let state = Arc::new(Mutex::new(Fixture::installed().0));
-    let (prefs, rx) = open_probe(state.clone());
+    let (prefs, rx) = open_probe(state.clone(), Target::Home);
     let next = || {
         rx.recv_timeout(Duration::from_secs(3))
             .expect("未收到偏好命令")
@@ -264,7 +273,7 @@ fn gpui_installed_actions_wait_for_detail_and_restore_the_library() {
     assert!(matches!(next(), Command::Select(Some(id)) if &*id == "devices"));
     detail(Some("devices"));
     // 从返回入口经总开关到更多操作。告警直达诊断，不应先请求渠道预览。
-    for key in ["tab", "tab", "enter", "down", "enter"] {
+    for key in ["tab", "tab", "enter", "escape", "enter", "down", "enter"] {
         press(&prefs, key);
     }
     assert!(matches!(next(), Command::Reload(id) if &*id == "devices"));
@@ -291,6 +300,11 @@ fn gpui_installed_actions_wait_for_detail_and_restore_the_library() {
             matches!(next(), Command::Setting { key, value: Some(Value::Integer(n)), .. } if key == name && n == expected)
         );
     }
+    // 首次 Esc 取消输入而不写回，第二次才从静态设置回库。
+    type_text(&prefs, false, "25".into());
+    press(&prefs, "escape");
+    assert!(probe(&prefs, |p, _, _| p.plugins.selected.is_some()
+        && p.fields.edits.values().all(|e| !e.dirty)));
     press(&prefs, "escape");
     assert!(matches!(next(), Command::Select(None)));
     detail(None);
@@ -341,11 +355,13 @@ fn gpui_installed_actions_wait_for_detail_and_restore_the_library() {
     assert!(probe(&prefs, |p, _, _| p.cards.reveal));
     detail(Some("battery"));
     frame(&prefs);
-    let highlight = probe(&prefs, |p, _, _| {
-        assert!(!p.cards.reveal && p.scroll.offset().y < px(0.));
-        p.cards.highlight.clone()
+    let (highlight, revealed) = probe(&prefs, |p, _, _| {
+        (
+            p.cards.highlight.clone(),
+            !p.cards.reveal && p.scroll.offset().y < px(0.),
+        )
     });
-    assert_eq!(highlight.as_ref(), Some(&target));
+    assert!(revealed && highlight.as_ref() == Some(&target));
     // 首次排版可能先上报顶部可见卡；滚动定位后才轮到目标卡。
     loop {
         let Command::VisibleChannels(ids) = next() else {
@@ -355,14 +371,160 @@ fn gpui_installed_actions_wait_for_detail_and_restore_the_library() {
             break;
         }
     }
+    // 直达末卡后无需再按 Tab 就能切换它的开关；快照刷新不能把后续焦点拉回去。
+    press(&prefs, "space");
+    assert!(matches!(next(), Command::Channel(id, ChannelEdit::Enabled(false)) if id == target));
+    press(&prefs, "tab");
+    refresh_form(&prefs, &state);
+    press(&prefs, "right");
+    assert!(matches!(next(), Command::Channel(id, ChannelEdit::Level(_)) if id == target));
+    assert!(probe(&prefs, |p, _, _| p.scroll.offset().y < px(0.)));
+
+    // 写保护且无可试发预览时，焦点留在有可访问名称的卡组，不绕回页首。
+    state.lock().unwrap().config_error = Some("配置写保护".into());
+    refresh_form(&prefs, &state);
+    prefs.open(Target::Channel(target)).unwrap();
+    frame(&prefs);
+    assert!(probe(&prefs, |p, w, cx| p.scroll.offset().y < px(0.)
+        && w.focused(cx).is_some_and(|h| h != p.focus
+            && !h.tab_stop
+            && h.is_rendered(w))));
+    press(&prefs, "escape");
+    // 写保护横幅缩小了可用高度，焦点仍应回到库中原来的卡体。
+    assert_eq!(before.2, position().2);
     close(&prefs);
+}
+
+#[test]
+fn gpui_scan_preserves_diagnostics_and_health_reveals_rejected_files() {
+    let _window = GPUI.lock().unwrap_or_else(PoisonError::into_inner);
+    let state = Arc::new(Mutex::new(Snapshot {
+        scanning: true,
+        ..Default::default()
+    }));
+    let (prefs, rx) = open_probe(state.clone(), Target::Diagnostic("timer".into()));
+    let next = || rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    refresh_form(&prefs, &state);
+    assert!(matches!(next(), Command::Select(Some(id)) if &*id == "timer"));
+    assert!(probe(&prefs, |p, _, _| p.plugins.selected.as_deref()
+        == Some("timer")
+        && p.error.is_none()));
+
+    let mut scanned = Fixture::new().0;
+    for plugin in Arc::make_mut(&mut scanned.plugins) {
+        plugin.preview = false;
+    }
+    scanned.detail = Some("timer".into());
+    scanned.rejected = (0..6)
+        .map(|i| PluginHealth::Unloaded {
+            path: format!("broken-{i}.lua").into(),
+            reason: "Header 缺失".into(),
+        })
+        .collect();
+    *state.lock().unwrap() = scanned;
+    probe(&prefs, |_, w, _| w.resize(size(px(760.), px(480.))));
+    refresh_form(&prefs, &state);
+    // 从实际诊断页末尾打开日志目录，确认直达没有丢失或落在默认子页。
+    probe(&prefs, |p, w, cx| p.focus.focus(w, cx));
+    press(&prefs, "shift-tab");
+    press(&prefs, "enter");
+    assert!(matches!(next(), Command::Open(Open::Logs)));
+
+    // 先从详情进入，再从已打开的库及其余三个一级页重复直达。
+    for from in [
+        None,
+        Some(Page::Plugins),
+        Some(Page::Channels),
+        Some(Page::Environment),
+        Some(Page::Overview),
+    ] {
+        if let Some(page) = from {
+            probe(&prefs, move |p, w, cx| {
+                p.navigate(page, w, cx);
+                p.plugins.library.set_offset(Default::default());
+                cx.notify();
+            });
+            frame(&prefs);
+        }
+        click(&prefs, 100., 400.);
+        if from.is_none() {
+            assert!(matches!(next(), Command::Select(None)));
+            state.lock().unwrap().detail = None;
+            refresh_form(&prefs, &state);
+        }
+        assert!(probe(&prefs, |p, _, _| p.page == Page::Plugins
+            && p.plugins.selected.is_none()
+            && p.plugins.library.offset().y < px(0.)));
+        // 屏外按键会被裁剪守卫拦截。折叠、展开后下一项必须是第一份文件。
+        let expanded = probe(&prefs, |p, _, _| p.plugins.library.max_offset().y);
+        press(&prefs, "enter");
+        assert!(probe(&prefs, |p, _, _| p.plugins.library.max_offset().y) < expanded);
+        for key in ["space", "tab", "enter"] {
+            press(&prefs, key);
+        }
+        assert!(
+            matches!(next(), Command::Open(Open::Source(path)) if path.ends_with("broken-0.lua"))
+        );
+    }
+    prefs.open(Target::Diagnostic("missing".into())).unwrap();
+    assert!(matches!(next(), Command::Select(Some(id)) if &*id == "missing"));
+    assert!(matches!(next(), Command::Select(None)));
+    assert!(probe(&prefs, |p, _, _| p.plugins.selected.is_none()
+        && p.error.is_some()));
+    close(&prefs);
+}
+
+#[test]
+fn gpui_offline_replacement_cannot_restore_or_submit_a_stale_secret() {
+    let _window = GPUI.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut snapshot = form();
+    snapshot.session = None;
+    snapshot.detail = Some("offline".into());
+    let original = snapshot.plugins.clone();
+    let state = Arc::new(Mutex::new(snapshot));
+    let (prefs, rx) = open_probe(state.clone(), Target::Home);
+    probe(&prefs, |p, _, cx| {
+        p.select_plugin(Some("offline".into()), Tab::First, cx)
+    });
+    refresh_form(&prefs, &state);
+    assert!(matches!(rx.try_recv(), Ok(Command::Select(Some(id))) if &*id == "offline"));
+    // A → 无设置的同 ID B → A；再分别覆盖只撤掉表单、只更换来源。
+    for (replace, remove) in [(true, true), (false, true), (true, false)] {
+        type_text(&prefs, true, "stale".into());
+        assert!(probe(&prefs, |p, _, _| p
+            .fields
+            .edits
+            .values()
+            .any(|e| e.dirty)));
+        {
+            let mut s = state.lock().unwrap();
+            let b = Arc::make_mut(&mut s.plugins).last_mut().unwrap();
+            if replace {
+                b.source = "other/offline.lua".into();
+            }
+            if remove {
+                b.schema = SettingsSchema::default();
+            }
+        }
+        refresh_form(&prefs, &state);
+        if remove {
+            assert!(probe(&prefs, |p, _, _| p.fields.edits.is_empty()));
+        }
+        state.lock().unwrap().plugins = original.clone();
+        refresh_form(&prefs, &state);
+        assert!(probe(&prefs, |p, _, cx| p.fields.edits.values().any(
+            |e| matches!(e.kind, Entry::Secret) && !e.dirty && e.state.read(cx).text().len() == 0
+        )));
+    }
+    close(&prefs);
+    assert!(rx.try_recv().is_err(), "换源或关窗时不应提交旧草稿");
 }
 
 #[test]
 fn gpui_drafts_preview_and_close_use_the_live_form() {
     let _window = GPUI.lock().unwrap_or_else(PoisonError::into_inner);
     let state = Arc::new(Mutex::new(form()));
-    let (prefs, rx) = open_probe(state.clone());
+    let (prefs, rx) = open_probe(state.clone(), Target::Home);
     let refresh = || refresh_form(&prefs, &state);
     let select = |id: &'static str| {
         probe(&prefs, move |p, _, cx| {
@@ -416,6 +578,15 @@ fn gpui_drafts_preview_and_close_use_the_live_form() {
             })
         )
     };
+    assert!(cancelled());
+    frame(&prefs);
+    type_text(&prefs, true, "cancel".into());
+    press(&prefs, "escape");
+    assert!(probe(&prefs, |p, _, cx| p.fields.edits.values().any(
+        |e| matches!(e.kind, Entry::Secret) && !e.dirty && e.state.read(cx).text().len() == 0
+    )));
+    assert!(rx.try_recv().is_err());
+    press(&prefs, "escape");
     assert!(cancelled());
     frame(&prefs);
     type_text(&prefs, true, "draft".into());
@@ -567,18 +738,30 @@ fn gpui_read_only_navigation_respects_the_scroll_mask() {
     assert!(probe(&prefs, |p, _, _| p.scroll.offset().y > px(-100.)));
     // 诊断是最后一项；直达、切换和重新 Tab 到它时，横向子页栏都要把它完整露出。
     let diagnostic_visible = || {
-        probe(&prefs, |p, w, _| {
-            let tabs = &p.plugins.tabs;
-            // GPUI 的滚动上限保留两位小数，分数缩放下按实际设备像素核对两侧边界。
-            let item = tabs.bounds_for_item(4).unwrap();
-            let x = tabs.offset().x;
-            x < px(0.)
-                && w.pixel_snap(item.left() + x) >= w.pixel_snap(tabs.bounds().left())
-                && w.pixel_snap(item.right() + x) <= w.pixel_snap(tabs.bounds().right())
-        })
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            // 一帧不保证后台已处理 Select。只等确认和真实排版，不把可见性本身作为等待条件。
+            if let Some(visible) = probe(&prefs, |p, w, _| {
+                if p.plugins.pending.is_some() || p.snapshot.detail.as_deref() != Some("timer") {
+                    return None;
+                }
+                let tabs = &p.plugins.tabs;
+                let item = tabs.bounds_for_item(4)?;
+                let x = tabs.offset().x;
+                // 分数缩放下按实际设备像素核对两侧边界。
+                Some(
+                    x < px(0.)
+                        && w.pixel_snap(item.left() + x) >= w.pixel_snap(tabs.bounds().left())
+                        && w.pixel_snap(item.right() + x) <= w.pixel_snap(tabs.bounds().right()),
+                )
+            }) {
+                break visible;
+            }
+            assert!(Instant::now() < deadline, "未收到详情或诊断子页未排版");
+            frame(&prefs);
+        }
     };
     probe(&prefs, |p, _, cx| p.inspect("timer".into(), cx));
-    frame(&prefs);
     assert!(diagnostic_visible());
     probe(&prefs, |p, _, cx| {
         p.select_plugin(Some("timer".into()), Tab::First, cx)
@@ -603,5 +786,10 @@ fn gpui_read_only_navigation_respects_the_scroll_mask() {
     assert!(diagnostic_visible());
     press(&prefs, "right");
     assert_eq!(probe(&prefs, |p, _, _| p.fields.edits.len()), 1);
+    // 写保护时 on_close 也被禁止；夹具只接受撤销选择，不接受普通动作。
+    press(&prefs, "escape");
+    assert!(probe(&prefs, |p, _, _| p.page == Page::Plugins
+        && p.plugins.selected.is_none()
+        && p.fields.edits.is_empty()));
     close(&prefs);
 }
