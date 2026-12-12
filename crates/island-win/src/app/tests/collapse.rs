@@ -407,6 +407,99 @@ fn failed_hook_install_during_navigation_keeps_prominent_until_timeout() -> Resu
 }
 
 #[test]
+fn hotkey_reveals_on_demand_from_empty_idle_and_escape_returns_focus() -> Result<(), Error> {
+    desktop_fixture(
+        vec![],
+        |app, name| {
+            let input = app.input_window.0;
+            let external = win_events::Source::on_desktop(input, Some(name))?;
+            keyboard::tests::FOREGROUND.set(Some(external.window));
+            let (_tx, rx) = mailbox::channel(&app.monitor_point)?;
+            app.hotkeys = Some(Hotkeys::default());
+            let config = HotkeyConfig {
+                enabled: true,
+                binding: "Ctrl+Alt+Shift+F22".parse().unwrap(),
+            };
+            assert_eq!(
+                app.configure_hotkey(config, &rx),
+                Some(HotkeyStatus::Registered(config.binding))
+            );
+            let mut now = Duration::ZERO;
+            app.stage.handle(Input::IdleVisible(false), now);
+            let mut policy = PluginPolicy::default();
+            policy.channels.insert(
+                "default".into(),
+                ChannelPolicy::Activity {
+                    resident: Residency::OnDemand,
+                },
+            );
+            app.stage
+                .handle(Input::Configure("region".into(), policy), now);
+            settle(&mut app.stage, &mut now);
+            let start = Instant::now() - now;
+            let send = |app: &mut App, message, w, l| -> Result<(), Error> {
+                // SAFETY: 仅向私有桌面的自有输入窗投递按键标量，走正常消息泵。
+                unsafe { PostMessageW(Some(input), message, WPARAM(w), LPARAM(l))? };
+                assert!(app.messages(&rx, start, &mut |_| {})?);
+                Ok(())
+            };
+            let hotkey = |app: &mut App| {
+                let key = config.binding;
+                send(
+                    app,
+                    WM_HOTKEY,
+                    1,
+                    ((key.vk() << 16) | key.modifiers()) as isize,
+                )
+            };
+            hotkey(app)?;
+            assert!(!app.windows_visible && app.keyboard_focus.is_none());
+            for (name, priority) in [("first", 2), ("second", 1)] {
+                app.stage.handle(activity(name, priority), start.elapsed());
+            }
+            keyboard::tests::DENY_FOREGROUND.set(true);
+            hotkey(app)?;
+            keyboard::tests::DENY_FOREGROUND.set(false);
+            assert!(app.stage.arbiter().decision().dock.is_empty());
+            assert!(app.keyboard_focus.is_none());
+            app.draw(false, start.elapsed())?;
+            assert!(!app.windows_visible);
+            hotkey(app)?;
+            assert!(app.windows_visible && app.stage.navigating() && app.keyboard_focus.is_some());
+            assert!(app.stage.focus_ring().is_some());
+            let first = Owner::Activity(ActivityId::new("region", "first"));
+            assert_eq!(
+                app.stage.arbiter().decision().dock,
+                std::slice::from_ref(&first)
+            );
+            // SAFETY: 只读本测试 UI 线程的实际键盘焦点。
+            assert_eq!(unsafe { GetFocus() }, input);
+            send(app, WM_KEYDOWN, VK_RETURN.0 as usize, 0)?;
+            assert_eq!(app.stage.arbiter().decision().expanded, Some(first));
+            let before = app.stats.frame;
+            send(app, WM_KEYDOWN, VK_ESCAPE.0 as usize, 0)?;
+            assert_eq!(app.stats.frame, before);
+            assert!(!app.stage.navigating() && app.keyboard_focus.is_none());
+            assert_eq!(keyboard::foreground_window(), external.window);
+            // SAFETY: 验证本线程已归还焦点并恢复非激活输入窗样式。
+            unsafe {
+                assert_ne!(GetFocus(), input);
+                assert_ne!(
+                    GetWindowLongPtrW(input, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0,
+                    0
+                );
+            }
+            assert!(app.stage.arbiter().decision().expanded.is_none());
+            let due = app.stage.arbiter().next_deadline().unwrap();
+            app.stage.expire(due);
+            assert!(app.stage.arbiter().decision().dock.is_empty());
+            Ok(external)
+        },
+        |_| {},
+    )
+}
+
+#[test]
 fn retrying_a_real_hotkey_conflict_swaps_the_binding_only_after_release() -> Result<(), Error> {
     use windows::Win32::System::Threading::WaitForSingleObject;
     desktop_fixture(

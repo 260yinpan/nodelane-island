@@ -136,10 +136,12 @@ impl<M: TextMeasurer> Stage<M> {
             .or_else(|| self.focus.get(&anchor))
             .cloned()
             .map(Owner::Activity);
+        // 展开单元由 fold_tail 保留；轮换时仍须把完整单元的位置让给新焦点。
         hover
-            .or(expanded.filter(|_| !minimal))
-            .or(focus.as_ref())
-            .and_then(|o| owners.iter().position(|v| v == o))
+            .into_iter()
+            .chain(focus.as_ref())
+            .chain(expanded.filter(|_| !minimal))
+            .find_map(|o| owners.iter().position(|v| v == o))
             .unwrap_or_else(|| {
                 (0..owners.len())
                     .max_by_key(|&i| (self.arbiter.priority(&owners[i]), std::cmp::Reverse(i)))
@@ -404,6 +406,8 @@ impl<M: TextMeasurer> Stage<M> {
             .as_ref()
             .filter(|h| {
                 self.hover_at.is_none()
+                    // 防抖到期或窗口区域变化产生的同坐标移动，不能把轮换焦点抢回去。
+                    && !self.stationary_wheel
                     && self.drag.is_none()
                     && self.arbiter.allows_anchor_click()
                     && self.stationary_click.is_none_or(|(id, _)| id != h.blob)
@@ -454,14 +458,17 @@ impl<M: TextMeasurer> Stage<M> {
         }
         let Some(seat) =
             self.arbiter
-                .rotate_seat(anchor, residents, current.as_ref(), reverse, self.now)
+                .select_seat(anchor, residents, current.as_ref(), reverse, self.now)
         else {
             return;
         };
+        self.wheel_at = self.now.saturating_add(Duration::from_millis(140));
+        self.stationary_wheel = true;
         self.density_hover = None;
         self.peek_origin = None;
         match seat {
-            WheelSeat::Activity(id) if overflow => {
+            // 临时单元的焦点随 Arbiter 归还，不能在切回常驻后复活。
+            WheelSeat::Activity(id) if overflow && !self.arbiter.on_demand().contains(&id) => {
                 self.focus.insert(anchor, id);
             }
             _ => {

@@ -205,20 +205,30 @@ impl<M: TextMeasurer> Stage<M> {
             .cloned()
     }
 
-    fn entry_focus(&self) -> Option<Hit> {
-        if self.navigating() || self.concealed() || self.capturing() || self.pressed.is_some() {
-            return None;
-        }
-        self.initial_focus(&self.navigation_targets())
+    fn navigation_blocked(&self) -> bool {
+        self.navigating() || self.concealed() || self.capturing() || self.pressed.is_some()
+    }
+
+    fn summon_on_entry(&self) -> bool {
+        !self.idle_visible && self.arbiter.can_summon_on_demand()
     }
 
     /// Whether the window host can start a new navigation session in the current scene.
     pub fn can_navigate(&self) -> bool {
-        self.entry_focus().is_some()
+        !self.navigation_blocked()
+            && (self.summon_on_entry() || !self.navigation_targets().is_empty())
     }
 
     pub(super) fn begin_navigation(&mut self) {
-        if let Some(focus) = self.entry_focus() {
+        if self.navigation_blocked() {
+            return;
+        }
+        // 前台授权前只预检；授权后按单击 Idle 的顺序唤出，再从新布局解析焦点。
+        if self.summon_on_entry() {
+            self.arbiter.click_idle(self.now);
+            self.sync(None);
+        }
+        if let Some(focus) = self.initial_focus(&self.navigation_targets()) {
             self.navigation = Some(Navigation {
                 focus,
                 opacity: Spring::with_velocity(0., 1., 0.),

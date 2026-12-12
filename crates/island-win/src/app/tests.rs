@@ -451,12 +451,15 @@ fn pointer_messages_hit_the_right_activity_with_a_top_or_left_taskbar() -> Resul
     let _desktop = init_desktop()?;
     for (left, top) in [(0, 96), (120, 0)] {
         let mut app = App::new(true)?;
-        // An off-origin monitor also distinguishes wheel screen coordinates from client coordinates.
+        let (_sender, receiver) = mailbox::channel(&app.monitor_point)?;
+        // 先处理建窗时的 WM_MOVE，避免真实显示器覆盖下方的测试工作区。
+        app.messages(&receiver, Instant::now(), &mut |_| {})?;
+        // 负屏幕坐标同时检查滚轮的符号扩展，以及与按键客户区坐标的区别。
         let rect = RECT {
-            left: 90,
-            top: 110,
-            right: 1090,
-            bottom: 810,
+            left: -1090,
+            top: -810,
+            right: -90,
+            bottom: -110,
         };
         let work = RECT {
             left: rect.left + left,
@@ -487,9 +490,9 @@ fn pointer_messages_hit_the_right_activity_with_a_top_or_left_taskbar() -> Resul
         );
         app.stage
             .handle(Input::Configure("region".into(), policy), now);
-        for (id, priority) in [("first", 3), ("second", 2), ("third", 1)] {
+        for (id, priority) in [("first", 3), ("second", 2), ("third", 1), ("fourth", 0)] {
             let mut input = activity(id, priority);
-            if id == "third"
+            if matches!(id, "third" | "fourth")
                 && let Input::Command(HostCommand::Upsert(a)) = &mut input
             {
                 a.channel = "manual".into();
@@ -517,21 +520,25 @@ fn pointer_messages_hit_the_right_activity_with_a_top_or_left_taskbar() -> Resul
             app.stage.arbiter().decision().dock,
             [owner("first"), owner("second")]
         );
-        app.pointer_message(
-            &MSG {
-                hwnd: app.input_window.0,
-                message: WM_MOUSEWHEEL,
-                wParam: WPARAM(120 << 16),
-                lParam: pack(screen(center("first"))),
-                ..Default::default()
-            },
-            now,
-        )?;
-        assert_eq!(
-            app.stage.arbiter().decision().dock,
-            [owner("first"), owner("second"), owner("third")]
-        );
-        settle(&mut app.stage, &mut now);
+        let at = pack(screen(center("first")));
+        for (delta, expected) in [(-120_i16, "fourth"), (-120, "third")] {
+            // SAFETY: 只向测试线程自己的非激活输入窗投递标量，不移动系统指针。
+            unsafe {
+                PostMessageW(
+                    Some(app.input_window.0),
+                    WM_MOUSEWHEEL,
+                    WPARAM(usize::from(delta as u16) << 16),
+                    at,
+                )?;
+            }
+            app.messages(&receiver, Instant::now() - now, &mut |_| {})?;
+            assert_eq!(app.display.work, work);
+            assert_eq!(
+                app.stage.arbiter().decision().dock,
+                [owner("first"), owner("second"), owner(expected)]
+            );
+            settle(&mut app.stage, &mut now);
+        }
         let third = app
             .stage
             .segments(&dock)

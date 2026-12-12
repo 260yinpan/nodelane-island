@@ -157,6 +157,99 @@ fn a_prominent_alerts_inactive_anchor_has_no_press_feedback() {
 }
 
 #[test]
+fn prominent_blocks_compact_buttons_but_its_own_button_accepts_pointer_and_keyboard() {
+    use island_core::stage::NavigationKey;
+
+    for fullscreen in [true, false] {
+        for keyboard in [false, true] {
+            let mut h = Host::new(false);
+            enable_prominent(&mut h);
+            let mut a = snapshot("first", 2);
+            a.views.compact_leading = Some(View::button(View::symbol("Play")).key("play"));
+            h.upsert(a);
+            h.upsert(snapshot("second", 1));
+            h.ticks(180);
+            let p = h.segment_center("first");
+            assert!(h.stage.hit_test(p).unwrap().button.is_some());
+            h.input(Input::Fullscreen(fullscreen));
+            h.ticks(180);
+            let mut urgent = alert("active", "urgent");
+            if let Input::Command(HostCommand::Alert(a)) = &mut urgent {
+                a.views.expanded.center = Some(View::button(View::symbol("Play")).key("answer"));
+            }
+            h.input(urgent);
+            h.ticks(180);
+            let p = h.segment_center("first");
+            h.click(p);
+            assert!(
+                h.stage.drain_events().next().is_none(),
+                "Compact 收到了点击"
+            );
+            assert!(h.stage.hit_test(p).unwrap().button.is_none());
+            h.input(Input::Down(p, Gesture::Right));
+            h.input(Input::Up(p));
+            assert!(!h.stage.menu_open());
+            h.ticks(180);
+            let mut answer = None;
+            h.stage.draw_commands(|c| {
+                if matches!(c.paint, Paint::Button(_)) {
+                    match c.blob {
+                        BlobId::Anchor(_) => near(c.button_feedback, 0.),
+                        BlobId::Expanded(_) => answer = Some(c.rect.midpoint()),
+                    }
+                }
+            });
+            assert_eq!(
+                h.stage.arbiter().decision().expanded,
+                Some(Owner::Alert(id("active")))
+            );
+            if keyboard {
+                h.input(Input::BeginNavigation);
+                assert!(h.stage.focus_ring().is_some());
+                h.input(Input::Key(NavigationKey::Enter));
+            } else {
+                h.click(answer.unwrap());
+            }
+            let events: Vec<_> = h.stage.drain_events().collect();
+            assert!(matches!(&events[..], [
+                StageEvent::Click { owner: Owner::Alert(clicked), .. },
+                StageEvent::AlertEnded(ended, 0, AlertEndReason::User)
+            ] if *clicked == id("active") && clicked == ended));
+            assert_eq!(h.stage.concealed(), fullscreen);
+        }
+    }
+}
+
+#[test]
+fn prominent_cancels_a_pending_press_or_menu_on_a_detached_blob() {
+    let mut h = Host::new(true);
+    enable_prominent(&mut h);
+    h.input(restore(id("parked"), Placement::clamped(0.25, 0.7)));
+    h.upsert(snapshot("parked", 1));
+    h.ticks(180);
+    let p = h.segment_center("parked");
+    h.input(left_down(p));
+    h.input(alert("active", "urgent"));
+    h.input(Input::Move(Point::new(p.x + 5., p.y)));
+    assert!(!h.stage.capturing());
+    h.input(Input::Up(p));
+    h.input(Input::OutsideDown);
+    assert!(h.stage.arbiter().decision().expanded.is_none());
+    h.input(Input::Down(p, Gesture::Right));
+    h.input(Input::Up(p));
+    assert!(h.stage.menu_open());
+    h.input(alert("next", "urgent"));
+    assert!(!h.stage.menu_open());
+    h.input(left_down(p));
+    h.input(Input::Move(Point::new(p.x + 5., p.y)));
+    assert!(!h.stage.capturing());
+    assert_eq!(
+        h.stage.arbiter().decision().expanded,
+        Some(Owner::Alert(id("next")))
+    );
+}
+
+#[test]
 fn fullscreen_and_prominent_clear_the_hover_expansion_of_a_minimal_segment() {
     let mut h = Host::new(true);
     let work = Rect::new(0., 0., 380., 700.);
@@ -693,6 +786,271 @@ fn wheel(h: &mut Host) {
         point: primary,
         delta: 120,
     });
+}
+
+fn two_on_demand(reduced: bool) -> Host {
+    let mut h = Host::new(reduced);
+    h.input(Input::Configure("test".into(), manual_policy()));
+    for (name, priority) in [("a", 2), ("b", 1)] {
+        let mut a = keyed_snapshot(name, priority);
+        a.channel = "manual".into();
+        a.views.compact_trailing = Some(View::text(name, TextStyle::Metric));
+        h.upsert(a);
+    }
+    h
+}
+
+#[test]
+fn on_demand_wheel_over_a_shrunken_anchor_releases_its_expansion_but_not_over_expanded() {
+    for reduced in [false, true] {
+        let mut h = two_on_demand(reduced);
+        h.click(h.center(Anchor::Dock));
+        h.ticks(180);
+        let initial = dock_rect(&h);
+        h.click(h.segment_center("a"));
+        h.ticks(180);
+        assert!(dock_rect(&h).width < initial.width);
+        let expanded = h.blob(&BlobId::Expanded(Anchor::Dock)).contour.center;
+        h.input(Input::Wheel {
+            point: expanded,
+            delta: 120,
+        });
+        assert_eq!(
+            h.stage.arbiter().decision().expanded,
+            Some(Owner::Activity(id("a")))
+        );
+        wheel(&mut h);
+        assert_eq!(owners(&h, Anchor::Dock), [Owner::Activity(id("b"))]);
+        assert!(h.stage.arbiter().decision().expanded.is_none());
+        h.ticks(180);
+        let p = h.segment_center("b");
+        assert_eq!(
+            h.stage.hit_test(p).unwrap().owner,
+            Some(Owner::Activity(id("b")))
+        );
+        h.click(p);
+        h.ticks(180);
+        assert_eq!(
+            h.stage.arbiter().decision().expanded,
+            Some(Owner::Activity(id("b")))
+        );
+        h.input(Input::Wheel {
+            point: h.center(Anchor::Dock),
+            delta: -120,
+        });
+        assert_eq!(owners(&h, Anchor::Dock), [Owner::Activity(id("a"))]);
+        assert!(h.stage.arbiter().decision().expanded.is_none());
+    }
+}
+
+#[test]
+fn on_demand_wheel_preserves_an_unrelated_expansion_and_the_selected_segment_can_detach() {
+    for detached in [false, true] {
+        let mut h = two_on_demand(false);
+        if detached {
+            h.input(restore(id("reader"), Placement::clamped(0.25, 0.7)));
+        }
+        h.upsert(snapshot("reader", 3));
+        h.ticks(180);
+        h.click(h.segment_center("reader"));
+        h.ticks(180);
+        wheel(&mut h);
+        h.ticks(21);
+        wheel(&mut h);
+        assert_eq!(
+            h.stage.arbiter().decision().expanded,
+            Some(Owner::Activity(id("reader")))
+        );
+        assert_eq!(h.anchor("b"), Anchor::Dock);
+        h.input(Input::OutsideDown);
+        h.ticks(180);
+        let at = h.segment_center("b");
+        let to = Point::new(at.x, 400.);
+        h.input(left_down(at));
+        h.input(Input::Move(to));
+        h.ticks(180);
+        h.input(Input::Up(to));
+        assert!(matches!(h.anchor("b"), Anchor::Detached(_)));
+        h.ticks(180);
+        wheel(&mut h);
+        assert_eq!(h.anchor("a"), Anchor::Dock);
+        h.input(Input::Leave);
+        let due = h.now + Duration::from_secs(3);
+        assert_eq!(h.stage.arbiter().next_deadline(), Some(due));
+        h.stage.expire(due);
+        assert_eq!(h.stage.anchor_for(&id("a")), None);
+        assert!(matches!(h.anchor("b"), Anchor::Detached(_)));
+    }
+}
+
+#[test]
+fn on_demand_wheel_discards_partial_notches_from_cooldown_leave_and_other_blobs() {
+    let mut h = two_on_demand(true);
+    h.input(restore(id("other"), Placement::clamped(0.25, 0.7)));
+    h.upsert(snapshot("other", 3));
+    h.ticks(180);
+    let dock = h.center(Anchor::Dock);
+    let other = h.segment_center("other");
+    let scroll = |h: &mut Host, point, delta| h.input(Input::Wheel { point, delta });
+    scroll(&mut h, dock, 120);
+    advance_by(&mut h, Duration::from_millis(139));
+    scroll(&mut h, dock, -60);
+    advance_by(&mut h, Duration::from_millis(1));
+    scroll(&mut h, dock, 120);
+    assert_eq!(owners(&h, Anchor::Dock), [Owner::Activity(id("b"))]);
+    h.ticks(180);
+    scroll(&mut h, dock, 60);
+    h.input(Input::Leave);
+    scroll(&mut h, dock, 60);
+    assert_eq!(owners(&h, Anchor::Dock), [Owner::Activity(id("b"))]);
+    scroll(&mut h, other, 60);
+    scroll(&mut h, dock, -60);
+    assert_eq!(owners(&h, Anchor::Dock), [Owner::Activity(id("b"))]);
+    scroll(&mut h, dock, -60);
+    assert_eq!(owners(&h, Anchor::Dock), [Owner::Activity(id("a"))]);
+    h.ticks(180);
+    scroll(&mut h, dock, 60);
+    h.input(Input::Hidden(true));
+    h.input(Input::Hidden(false));
+    scroll(&mut h, dock, 60);
+    h.input(Input::Configure("test".into(), manual_policy()));
+    scroll(&mut h, dock, 60);
+    assert!(h.stage.arbiter().decision().dock.is_empty());
+    scroll(&mut h, dock, 60);
+    assert_eq!(owners(&h, Anchor::Dock), [Owner::Activity(id("a"))]);
+}
+
+#[test]
+fn on_demand_navigation_with_idle_off_focuses_the_first_available_dock_member() {
+    use island_core::stage::NavigationKey;
+
+    for (reduced, parked, expected) in [(false, false, "a"), (true, true, "b")] {
+        let mut h = two_on_demand(reduced);
+        if parked {
+            h.input(restore(id("a"), Placement::clamped(0.25, 0.7)));
+        }
+        h.input(Input::IdleVisible(false));
+        h.ticks(240);
+        assert!(h.stage.can_navigate());
+        assert!(h.stage.arbiter().decision().dock.is_empty());
+        h.input(Input::BeginNavigation);
+        assert!(!h.stage.can_navigate());
+        h.input(Input::BeginNavigation);
+        assert_eq!(owners(&h, Anchor::Dock), [Owner::Activity(id(expected))]);
+        assert!(h.stage.arbiter().decision().expanded.is_none());
+        h.input(Input::Leave);
+        h.ticks(480);
+        assert_eq!(h.stage.next_deadline(), None);
+        assert_eq!(
+            h.stage.focus_ring().unwrap().outline_of,
+            Some(BlobId::Anchor(Anchor::Dock))
+        );
+        h.input(Input::Key(NavigationKey::Enter));
+        assert_eq!(
+            h.stage.arbiter().decision().expanded,
+            Some(Owner::Activity(id(expected)))
+        );
+        if parked {
+            h.input(Input::Move(h.center(Anchor::Dock)));
+        }
+        h.input(Input::Key(NavigationKey::Escape));
+        assert!(!h.stage.navigating() && h.stage.focus_ring().is_none());
+        assert!(h.stage.arbiter().decision().expanded.is_none());
+        if parked {
+            h.ticks(480);
+            assert_eq!(h.stage.arbiter().next_deadline(), None);
+            assert_eq!(owners(&h, Anchor::Dock), [Owner::Activity(id(expected))]);
+            h.input(Input::Leave);
+        }
+        let due = h.now + Duration::from_secs(3);
+        assert_eq!(h.stage.arbiter().next_deadline(), Some(due));
+        h.stage.expire(due - Duration::from_millis(1));
+        assert_eq!(owners(&h, Anchor::Dock), [Owner::Activity(id(expected))]);
+        h.stage.expire(due);
+        assert!(h.stage.arbiter().decision().dock.is_empty());
+        assert!(h.stage.can_navigate());
+    }
+}
+
+#[test]
+fn on_demand_navigation_respects_hidden_off_and_existing_targets() {
+    let mut h = two_on_demand(false);
+    h.input(Input::IdleVisible(false));
+    let denied = |h: &mut Host| {
+        h.ticks(180);
+        assert!(!h.stage.can_navigate());
+        h.input(Input::BeginNavigation);
+        assert!(!h.stage.navigating());
+        assert!(h.stage.arbiter().decision().dock.is_empty());
+        assert_eq!(h.stage.next_deadline(), None);
+    };
+    h.input(Input::Fullscreen(true));
+    denied(&mut h);
+    h.input(Input::Hidden(true));
+    h.input(Input::Fullscreen(false));
+    denied(&mut h);
+    h.input(Input::Hidden(false));
+    assert!(h.stage.can_navigate());
+    let mut off = manual_policy();
+    off.channels.insert(
+        "manual".into(),
+        ChannelPolicy::Activity {
+            resident: Residency::Off,
+        },
+    );
+    h.input(Input::Configure("test".into(), off));
+    denied(&mut h);
+    h.input(Input::Configure("test".into(), manual_policy()));
+    h.upsert(snapshot("resident", 1));
+    h.input(Input::BeginNavigation);
+    assert_eq!(owners(&h, Anchor::Dock), [Owner::Activity(id("resident"))]);
+    h.input(Input::EndNavigation);
+    h.input(Input::Command(HostCommand::End(id("resident"))));
+    h.input(alert("banner", "alert"));
+    h.input(Input::BeginNavigation);
+    assert!(h.stage.navigating());
+    assert_eq!(
+        h.stage.arbiter().decision().expanded,
+        Some(Owner::Alert(id("banner")))
+    );
+    assert!(h.stage.arbiter().decision().dock.is_empty());
+    h.input(Input::EndNavigation);
+    h.input(Input::Unload("test".into()));
+    denied(&mut h);
+}
+
+#[test]
+fn on_demand_keyboard_follows_the_visible_segment_and_an_absorbed_anchor_does_not_scroll() {
+    use island_core::stage::NavigationKey;
+
+    let mut h = two_on_demand(false);
+    let mut b = keyed_snapshot("b", 1);
+    b.channel = "manual".into();
+    h.upsert(b);
+    h.input(Input::BeginNavigation);
+    h.input(Input::Key(NavigationKey::Enter));
+    h.ticks(180);
+    assert_eq!(owners(&h, Anchor::Dock), [Owner::Activity(id("a"))]);
+    wheel(&mut h);
+    h.input(Input::Key(NavigationKey::Space));
+    h.ticks(180);
+    let expanded = BlobId::Expanded(Anchor::Dock);
+    assert_eq!(h.stage.focus_ring().unwrap().outline_of, Some(expanded));
+    let at = viewport().dock();
+    assert_eq!(h.stage.hit_test(at).unwrap().blob, expanded);
+    h.input(Input::Wheel {
+        point: at,
+        delta: 120,
+    });
+    assert_eq!(
+        h.stage.arbiter().decision().expanded,
+        Some(Owner::Activity(id("b")))
+    );
+    h.input(Input::Key(NavigationKey::Escape));
+    h.ticks(180);
+    assert!(h.stage.focus_ring().is_none());
+    wheel(&mut h);
+    assert!(h.stage.arbiter().decision().dock.is_empty());
 }
 
 #[test]
