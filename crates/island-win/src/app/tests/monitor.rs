@@ -40,7 +40,7 @@ fn mailbox_switches_the_background_mouse_registration_and_drops_it_on_exit() -> 
     let _device = raw_mouse();
     let _desktop = init_desktop()?;
     let mut app = App::new(true)?;
-    let (tx, rx) = mailbox::channel()?;
+    let (tx, rx) = mailbox::channel(&app.monitor_point)?;
     let start = Instant::now();
     assert_eq!(app.tracker.policy(), MonitorPolicy::Primary);
     assert!(registered_mouse().is_none());
@@ -278,6 +278,13 @@ fn hidden_monitor_move_and_unplug_keep_both_hwnds_asleep() -> Result<(), Error> 
     assert_hidden(&app);
 
     let primary = app.display;
+    let (tx, _rx) = mailbox::channel(&app.monitor_point)?;
+    let check_monitor = |work: RECT| {
+        let (x, y) = tx.monitor_point();
+        assert!((work.left..work.right).contains(&x));
+        assert!((work.top..work.bottom).contains(&y));
+    };
+    check_monitor(primary.work);
     let mut secondary = primary;
     let width = primary.rect.right - primary.rect.left;
     for rect in [&mut secondary.rect, &mut secondary.work] {
@@ -289,6 +296,7 @@ fn hidden_monitor_move_and_unplug_keep_both_hwnds_asleep() -> Result<(), Error> 
     assert!(!monitor_attached(unplugged));
     app.apply_display(unplugged, secondary, now)?;
     assert_eq!(app.target, unplugged);
+    check_monitor(secondary.work);
     assert_hidden(&app);
     app.advance(0., now)?;
     app.draw(false, now)?;
@@ -303,6 +311,7 @@ fn hidden_monitor_move_and_unplug_keep_both_hwnds_asleep() -> Result<(), Error> 
     )?;
     assert_eq!(app.target, primary_monitor());
     assert!(app.display == primary);
+    check_monitor(primary.work);
     assert_hidden(&app);
     app.advance(0., now)?;
     app.draw(false, now)?;
@@ -370,7 +379,7 @@ fn startup_and_both_broadcasts_resample_system_high_contrast_through_the_pump() 
 {
     let _desktop = init_desktop()?;
     let mut app = App::new(false)?;
-    let (_, rx) = mailbox::channel()?;
+    let (_, rx) = mailbox::channel(&app.monitor_point)?;
     let start = Instant::now();
     assert_eq!(app.stage.frame().high_contrast, high_contrast()?);
     for message in [WM_SETTINGCHANGE, WM_SYSCOLORCHANGE] {

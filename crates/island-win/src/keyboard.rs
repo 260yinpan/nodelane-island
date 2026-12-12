@@ -170,6 +170,22 @@ impl KeyboardFocus {
         }
         Ok(None)
     }
+
+    pub fn allow_preferences(&self) {
+        if foreground_window() != self.input {
+            return;
+        }
+        #[cfg(test)]
+        if tests::FOREGROUND.get().is_some() {
+            tests::PREFERENCES_GRANTED.set(true);
+            return;
+        }
+        // 偏好窗口在另一线程异步打开。归还焦点前仅授权本进程，避免开窗失败时 Island 滞留前台。
+        // SAFETY: 仅在输入窗仍占前台时，使用系统返回的本进程 PID；最终激活由 USER32 裁决。
+        unsafe {
+            let _ = AllowSetForegroundWindow(GetCurrentProcessId());
+        }
+    }
 }
 
 impl Drop for KeyboardFocus {
@@ -234,6 +250,7 @@ pub(super) mod tests {
     thread_local! {
         pub(crate) static FOREGROUND: Cell<Option<HWND>> = const { Cell::new(None) };
         pub(crate) static DENY_FOREGROUND: Cell<bool> = const { Cell::new(false) };
+        pub(crate) static PREFERENCES_GRANTED: Cell<bool> = const { Cell::new(false) };
     }
 
     fn message(id: usize, key: Hotkey) -> MSG {
