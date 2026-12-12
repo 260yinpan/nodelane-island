@@ -19,7 +19,8 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\package.
 
 ### 构建输入
 
-- `cargo build --release --locked` 仅选择宿主和六个官方库，拒绝 `dev-tools`。按本次 Cargo 报告取 `island.exe`、`island-script` 实际链接的 `lua51.dll` 和六个 `cdylib`，后者装为 `lib/island/{utf8,http,process,media,power,devices}.dll`。宿主 PE 的 `FileVersion`、`ProductVersion` 来自 workspace，数值版为 `主.次.补丁.0`。
+- `cargo build --release --locked` 仅选择宿主和六个官方库。打包脚本固定 Rust 编译参数，拒绝环境里的 `RUSTFLAGS` 等覆盖；开发入口（`dev-tools` 或调试断言）会阻断打包。Rust 源码路径重映射用户目录与仓库根目录，自建 PE 只记录 PDB 文件名。
+- 按本次 Cargo 报告取 `island.exe`、`island-script` 实际链接的 `lua51.dll` 和六个 `cdylib`，后者装为 `lib/island/{utf8,http,process,media,power,devices}.dll`。宿主 PE 的 `FileVersion`、`ProductVersion` 来自 workspace，数值版为 `主.次.补丁.0`。
 - 保留 `plugins/{battery,devices,media,privacy,timer}.lua`。[第三方声明](third-party.md)按锁定发行依赖图离线生成，缺件或输入变更即失败。
 - `dumpbin` 检查 x64 和导入表，按需从正式版 VS 的 `VC\Redist\MSVC\<默认版本>\x64\Microsoft.VC*.CRT` 随附运行库，保留并验证 Microsoft 签名。仅本地未签验收可回退到预览版工具。发布者须具备对应 VS 版本的再分发许可。UCRT 由 Windows 11 提供。
 

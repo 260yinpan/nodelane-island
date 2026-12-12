@@ -1,6 +1,13 @@
 #![windows_subsystem = "windows"]
 #![forbid(unsafe_code)]
 
+// Cargo 的 profile 报告不包含最终 rustc 覆盖；按编译器实际启用的开发入口兜底。
+#[cfg(any(debug_assertions, feature = "dev-tools"))]
+const _: () = assert!(
+    option_env!("ISLAND_PACKAGING").is_none(),
+    "发行包不能包含开发入口"
+);
+
 mod autostart;
 pub mod config_writer;
 // 集成测试启动的是 Cargo 构建的普通 exe，没有 cfg(test)。Debug 默认保留工具，Release 显式开启。

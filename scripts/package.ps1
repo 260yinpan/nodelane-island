@@ -10,6 +10,9 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 
+if ($env:RUSTFLAGS -or $env:CARGO_ENCODED_RUSTFLAGS -or $env:CARGO_BUILD_RUSTFLAGS -or $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS) {
+    throw '打包使用固定编译参数，请移除环境中的 Rust 编译参数覆盖。'
+}
 if (!$Unsigned) {
     if ($CertificateThumbprint -notmatch '^[0-9a-f]{40}$' -or
         !(Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Where-Object {
@@ -80,6 +83,8 @@ if (!(Test-Path -LiteralPath $notices -PathType Leaf)) { throw "缺少许可生�
 
 Push-Location -LiteralPath $root
 $encoding = [Console]::OutputEncoding
+$linkFlags = $env:_LINK_
+$packaging = $env:ISLAND_PACKAGING
 try {
     # Windows PowerShell 默认按 OEM 代码页解码，而 Cargo 总是输出 UTF-8 路径。
     [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
@@ -103,6 +108,13 @@ try {
     if ($LASTEXITCODE) { throw '无法读取 workspace 版本。' }
     $version = ($metadata.packages | Where-Object name -eq 'island').version
     $scriptId = ($metadata.packages | Where-Object name -eq 'island-script').id
+    # 固定最终 rustc 参数，路径含空格也作为单个参数。PDB 仍保留在构建机，PE 只记录文件名。
+    $env:ISLAND_PACKAGING = '1'
+    $env:CARGO_ENCODED_RUSTFLAGS = @(
+        "--remap-path-prefix=$env:USERPROFILE=/build"
+        "--remap-path-prefix=$root=/island"
+    ) -join [char]31
+    $env:_LINK_ = "$linkFlags /PDBALTPATH:%_PDB%"
     $messages = cargo build --release --locked --message-format=json-render-diagnostics -p island @packages
     if ($LASTEXITCODE) { throw '生产构建失败。' }
 
@@ -181,6 +193,9 @@ try {
     Move-Item -LiteralPath "$zip.sha256", $zip -Destination $dist -Force
     Write-Output "$digest  $dist\$stem.zip"
 } finally {
+    $env:_LINK_ = $linkFlags
+    $env:ISLAND_PACKAGING = $packaging
+    $env:CARGO_ENCODED_RUSTFLAGS = $null
     [Console]::OutputEncoding = $encoding
     Pop-Location
     if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Force -Recurse }
