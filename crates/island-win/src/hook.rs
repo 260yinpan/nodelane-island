@@ -49,26 +49,53 @@ const INTERACTION_EVENTS: [u32; 5] = [
 ];
 const MENU_KEYS: [VIRTUAL_KEY; 5] = [VK_RETURN, VK_SPACE, VK_ESCAPE, VK_UP, VK_DOWN];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum KeyOwner {
-    Released,
-    Foreground,
-    Menu,
+// 新钩子在链首，必须把旧菜单已吞下的键交给原钩子排空。0 表示没有菜单占用。
+struct MenuState {
+    owners: [AtomicUsize; MENU_KEYS.len()],
+    shutdown: OwnedHandle,
+}
+
+#[derive(Default)]
+pub(super) struct MenuKeys(Option<Arc<MenuState>>);
+
+impl MenuKeys {
+    fn open(&mut self, foreground: HWND) -> Result<(usize, Arc<MenuState>), Error> {
+        let state = match &self.0 {
+            Some(state) => state,
+            None => self.0.insert(Arc::new(MenuState {
+                owners: Default::default(),
+                // SAFETY: 私有手动复位事件由同一 UI 的所有菜单持有，销毁时一次唤醒全部排空线程。
+                shutdown: unsafe {
+                    OwnedHandle::from_raw_handle(CreateEventW(None, true, false, None)?.0)
+                },
+            })),
+        };
+        Ok((foreground.0 as usize, Arc::clone(state)))
+    }
+}
+
+impl Drop for MenuKeys {
+    fn drop(&mut self) {
+        if let Some(state) = &self.0 {
+            // SAFETY: UI 退出后即使没有收到松开，也要让工作线程自行卸钩。
+            unsafe {
+                let _ = SetEvent(HANDLE(state.shutdown.as_raw_handle()));
+            }
+        }
+    }
 }
 
 thread_local! {
     static DESTINATION: OnceCell<Arc<HookMessages>> = const { OnceCell::new() };
-    static KEY_OWNERS: [Cell<KeyOwner>; MENU_KEYS.len()] =
-        const { [const { Cell::new(KeyOwner::Released) }; MENU_KEYS.len()] };
+    static FOREGROUND_KEYS: [Cell<bool>; MENU_KEYS.len()] =
+        const { [const { Cell::new(false) }; MENU_KEYS.len()] };
 }
 
 fn remember_held_keys(down: impl Fn(VIRTUAL_KEY) -> bool) {
     // 打开菜单前已按住的键，连发和松开都仍属于前台应用。
-    KEY_OWNERS.with(|owners| {
-        for (key, owner) in MENU_KEYS.into_iter().zip(owners) {
-            if down(key) {
-                owner.set(KeyOwner::Foreground);
-            }
+    FOREGROUND_KEYS.with(|keys| {
+        for (key, held) in MENU_KEYS.into_iter().zip(keys) {
+            held.set(down(key));
         }
     });
 }
@@ -230,7 +257,7 @@ struct HookMessages {
     activation: usize,
     ui: u32,
     // Only the foreground at the time a nonactivating pointer menu opened owns its menu keys.
-    menu_foreground: Option<usize>,
+    menu: Option<(usize, Arc<MenuState>)>,
     _ui_thread: OwnedHandle,
     stop: OwnedHandle,
     stopped: AtomicBool,
@@ -259,7 +286,7 @@ impl HookMessages {
         Ok(Self {
             activation,
             ui,
-            menu_foreground: None,
+            menu: None,
             _ui_thread: thread,
             stop,
             stopped: AtomicBool::new(false),
@@ -325,12 +352,9 @@ impl HookMessages {
         foreground: HWND,
         modified: impl FnOnce() -> bool,
     ) -> bool {
-        let Some(owner) = self.menu_foreground else {
+        let Some((owner, menu)) = &self.menu else {
             return false;
         };
-        if self.stopped.load(Ordering::Acquire) {
-            return false;
-        }
         let post = |key: VIRTUAL_KEY, up: bool| {
             self.post(
                 MENU_KEY,
@@ -338,43 +362,42 @@ impl HookMessages {
                 LPARAM(key.0 as isize | ((up as isize) << 16)),
             )
         };
-        if foreground.0 as usize != owner {
-            // A foreground change can precede its WinEvent. Pass this key through immediately.
+        let active = !self.stopped.load(Ordering::Acquire) && foreground.0 as usize == *owner;
+        if foreground.0 as usize != *owner {
+            // 前台切换可早于 WinEvent；此后只吞掉已接管按键的后续消息。
             post(VK_ESCAPE, false);
-            return false;
         }
         let Some(index) = MENU_KEYS.iter().position(|&k| k == key) else {
             return false;
         };
-        // 以首次按下的实际投递结果为准，修饰键的松开顺序不能改变按键归属。
-        KEY_OWNERS.with(|owners| {
-            let owner = &owners[index];
+        let slot = &menu.owners[index];
+        let held = slot.load(Ordering::Acquire);
+        if up {
+            FOREGROUND_KEYS.with(|keys| keys[index].set(false));
+        }
+        if held != 0 {
+            if held != self.activation {
+                return false;
+            }
             if up {
-                if owner.replace(KeyOwner::Released) != KeyOwner::Menu {
-                    return false;
-                }
-                post(key, true);
-                return true;
+                slot.store(0, Ordering::Release);
             }
-            match owner.get() {
-                KeyOwner::Foreground => false,
-                KeyOwner::Menu => {
-                    if matches!(key, VK_UP | VK_DOWN) && !modified() {
-                        post(key, false);
-                    }
-                    true
-                }
-                KeyOwner::Released => {
-                    let handled = !modified() && post(key, false);
-                    owner.set(if handled {
-                        KeyOwner::Menu
-                    } else {
-                        KeyOwner::Foreground
-                    });
-                    handled
-                }
+            if active && (up || matches!(key, VK_UP | VK_DOWN) && !modified()) {
+                post(key, up);
             }
-        })
+            return true;
+        }
+        if !active || up || FOREGROUND_KEYS.with(|keys| keys[index].get()) {
+            return false;
+        }
+        // 低级键盘钩子按事件串行调用，只有首次按下成功投递后才接管。
+        if !modified() && post(key, false) {
+            slot.store(self.activation, Ordering::Release);
+            true
+        } else {
+            FOREGROUND_KEYS.with(|keys| keys[index].set(true));
+            false
+        }
     }
 
     fn take_move(&self, msg: &MSG) -> Option<POINT> {
@@ -482,7 +505,7 @@ fn run_hook_thread(messages: &HookMessages, installed: impl FnOnce()) -> Result<
     // successful registration has an Owned guard, including on partial setup failure.
     unsafe {
         let module = GetModuleHandleW(None)?;
-        let _mouse = Owned::new(SetWindowsHookExW(
+        let mouse = Owned::new(SetWindowsHookExW(
             WH_MOUSE_LL,
             Some(mouse),
             Some(module.into()),
@@ -492,7 +515,7 @@ fn run_hook_thread(messages: &HookMessages, installed: impl FnOnce()) -> Result<
         if tests::FAIL_INSTALL.take() {
             return Err(Error::Check("simulated partial hook installation failure"));
         }
-        let _keys = if messages.menu_foreground.is_some() {
+        let _keys = if messages.menu.is_some() {
             let hook = Owned::new(SetWindowsHookExW(
                 WH_KEYBOARD_LL,
                 Some(menu_key),
@@ -522,17 +545,36 @@ fn run_hook_thread(messages: &HookMessages, installed: impl FnOnce()) -> Result<
             }
             events.push(Owned::new(hook));
         }
-        let _reading = reading_cursor_hook()?;
+        let mut outside = Some((mouse, events, reading_cursor_hook()?));
         installed();
         let mut msg = MSG::default();
-        let stop = [HANDLE(messages.stop.as_raw_handle())];
-        while !messages.stopped.load(Ordering::Acquire) {
+        let mut stop = HANDLE(messages.stop.as_raw_handle());
+        loop {
+            if outside.is_none() {
+                let Some((_, menu)) = &messages.menu else {
+                    break;
+                };
+                if !menu
+                    .owners
+                    .iter()
+                    .any(|key| key.load(Ordering::Acquire) == messages.activation)
+                {
+                    break;
+                }
+                // 普通停止事件已置位，改等 UI 销毁或最后一个松开，避免空转。
+                stop = HANDLE(menu.shutdown.as_raw_handle());
+                #[cfg(test)]
+                if let Some(probe) = tests::DRAINING.take() {
+                    probe();
+                }
+            }
             match MsgWaitForMultipleObjectsEx(
-                Some(&stop),
+                Some(&[stop]),
                 INFINITE,
                 QS_ALLINPUT,
                 MWMO_INPUTAVAILABLE,
             ) {
+                WAIT_OBJECT_0 if outside.is_some() => outside = None,
                 WAIT_OBJECT_0 => break,
                 WAIT_FAILED => return Err(windows::core::Error::from_thread().into()),
                 _ => {
@@ -560,9 +602,9 @@ impl OutsideHook {
         self.messages.activation
     }
 
-    pub fn start(menu_foreground: Option<HWND>) -> Result<Self, Error> {
+    pub fn start(menu_foreground: Option<HWND>, keys: &mut MenuKeys) -> Result<Self, Error> {
         let messages = Arc::new(HookMessages {
-            menu_foreground: menu_foreground.map(|hwnd| hwnd.0 as usize),
+            menu: menu_foreground.map(|hwnd| keys.open(hwnd)).transpose()?,
             ..HookMessages::new()?
         });
         let worker = Arc::clone(&messages);
@@ -594,7 +636,19 @@ impl OutsideHook {
                         run()
                     })
                 };
-                if let Err(error) = run() {
+                let result = run();
+                if let Some((_, menu)) = &worker.menu {
+                    // WM_QUIT 或等待失败时也要撤销本代的占用，不得覆盖新菜单。
+                    for key in &menu.owners {
+                        let _ = key.compare_exchange(
+                            worker.activation,
+                            0,
+                            Ordering::AcqRel,
+                            Ordering::Relaxed,
+                        );
+                    }
+                }
+                if let Err(error) = result {
                     report(Err(error));
                 }
             })?;
@@ -610,12 +664,13 @@ impl OutsideHook {
 
     pub fn menu_foreground(&self) -> Option<HWND> {
         self.messages
-            .menu_foreground
-            .map(|handle| HWND(handle as *mut _))
+            .menu
+            .as_ref()
+            .map(|&(handle, _)| HWND(handle as *mut _))
     }
 
     pub fn take_menu_key(&self, msg: &MSG) -> Option<(VIRTUAL_KEY, bool)> {
-        (self.messages.menu_foreground.is_some() && self.messages.matches(msg, MENU_KEY))
+        (self.messages.menu.is_some() && self.messages.matches(msg, MENU_KEY))
             .then_some((VIRTUAL_KEY(msg.lParam.0 as u16), msg.lParam.0 >> 16 != 0))
     }
 
@@ -674,6 +729,7 @@ pub(super) mod tests {
     type Probe = Box<dyn FnOnce() + Send>;
     thread_local! {
         pub(crate) static BEFORE_INSTALL: Cell<Option<Probe>> = const { Cell::new(None) };
+        pub(super) static DRAINING: Cell<Option<Probe>> = const { Cell::new(None) };
         pub(crate) static FAIL_INSTALL: Cell<bool> = const { Cell::new(false) };
         pub(crate) static WINDOW_QUERY: Cell<Option<(usize, Probe)>> = const { Cell::new(None) };
     }
@@ -816,8 +872,9 @@ pub(super) mod tests {
         // These scalar handles are compared only. No HWND is dereferenced or activated.
         let owner = HWND::default();
         let other = HWND(std::ptr::dangling_mut());
+        let mut keys = MenuKeys::default();
         let messages = HookMessages {
-            menu_foreground: Some(owner.0 as usize),
+            menu: Some(keys.open(owner)?),
             ..HookMessages::new()?
         };
         let posted_key = || {
@@ -852,12 +909,75 @@ pub(super) mod tests {
         }
         assert!(messages.forward_menu_key(VK_UP, false, owner, || false));
         assert_eq!(posted_key(), Some((messages.activation, VK_UP, false)));
+        assert!(messages.forward_menu_key(VK_ESCAPE, false, owner, || false));
+        assert_eq!(posted_key(), Some((messages.activation, VK_ESCAPE, false)));
         assert!(!messages.forward_menu_key(VK_DOWN, false, other, || false));
         assert_eq!(posted_key(), Some((messages.activation, VK_ESCAPE, false)));
         messages.stopped.store(true, Ordering::Release);
-        assert!(!messages.forward_menu_key(VK_UP, false, owner, || false));
-        assert!(!messages.forward_menu_key(VK_ESCAPE, false, owner, || false));
+        // Esc 按下即关菜单。仅排空菜单已接管的连发和松开，不能再投递或接管新键。
+        assert!(!messages.forward_menu_key(VK_RETURN, false, owner, || false));
+        let reopened = HookMessages {
+            menu: Some(keys.open(other)?),
+            ..HookMessages::new()?
+        };
+        for key in [VK_ESCAPE, VK_UP] {
+            // 后装的钩子先收到消息，即使前台已切换也不能抢走旧菜单的键。
+            assert!(!reopened.forward_menu_key(key, false, other, || false));
+            assert!(messages.forward_menu_key(key, false, owner, || false));
+            assert!(!reopened.forward_menu_key(key, true, other, || false));
+            assert!(messages.forward_menu_key(key, true, other, || true));
+            assert!(!messages.forward_menu_key(key, false, owner, || false));
+            assert!(!messages.forward_menu_key(key, true, owner, || false));
+            assert!(posted_key().is_none());
+            for up in [false, true] {
+                assert!(reopened.forward_menu_key(key, up, other, || false));
+                assert_eq!(posted_key(), Some((reopened.activation, key, up)));
+            }
+        }
         assert!(posted_key().is_none());
+        Ok(())
+    }
+
+    pub(crate) fn check_key_drain() -> Result<(), Error> {
+        use std::time::Duration;
+        enum Finish {
+            KeyUp,
+            Shutdown,
+            Quit,
+        }
+        let timeout = Duration::from_secs(5);
+        for finish in [Finish::KeyUp, Finish::Shutdown, Finish::Quit] {
+            let (tx, draining) = mpsc::channel();
+            BEFORE_INSTALL.set(Some(Box::new(move || {
+                DRAINING.set(Some(Box::new(move || {
+                    // SAFETY: 只通知测试控制端当前工作线程的 ID 和等待句柄。
+                    tx.send((unsafe { GetCurrentThreadId() }, current_worker()))
+                        .unwrap();
+                })));
+            })));
+            let mut keys = MenuKeys::default();
+            let owner = HWND::default();
+            let hook = OutsideHook::start(Some(owner), &mut keys)?;
+            hook.installation.recv_timeout(timeout).unwrap()?;
+            let messages = Arc::clone(&hook.messages);
+            assert!(messages.forward_menu_key(VK_ESCAPE, false, owner, || false));
+            drop(hook);
+            let (id, worker) = draining.recv_timeout(timeout).unwrap();
+            match finish {
+                Finish::Shutdown => drop(keys),
+                Finish::KeyUp => {
+                    assert!(messages.forward_menu_key(VK_ESCAPE, true, owner, || false));
+                    // SAFETY: 私有桌面不注入键盘输入，用空消息替代低级钩子对工作线程的唤醒。
+                    unsafe { PostThreadMessageW(id, WM_NULL, WPARAM(0), LPARAM(0))? };
+                }
+                Finish::Quit => {
+                    // SAFETY: 仅要求此测试的工作线程在松开前退出。
+                    unsafe { PostThreadMessageW(id, WM_QUIT, WPARAM(0), LPARAM(0))? };
+                }
+            }
+            assert_exited(worker);
+            assert!(!messages.forward_menu_key(VK_ESCAPE, true, owner, || false));
+        }
         Ok(())
     }
 

@@ -298,6 +298,11 @@ fn fail_next_hook() -> impl FnOnce() {
 }
 
 #[test]
+fn retired_menu_hook_releases_keys_on_last_up_shutdown_or_quit() -> Result<(), Error> {
+    desktop_fixture(vec![], |_, _| hook::tests::check_key_drain(), |_| {})
+}
+
+#[test]
 fn failed_hook_install_cancels_the_interaction_and_keeps_the_pump_alive() -> Result<(), Error> {
     desktop_fixture(
         vec![],
@@ -560,6 +565,43 @@ fn retrying_a_real_hotkey_conflict_swaps_the_binding_only_after_release() -> Res
             assert!(observed.try_recv().is_err());
             let _released = Registration::new(app.render_window.0, 4, original)?;
             Ok(())
+        },
+        |_| {},
+    )
+}
+
+#[test]
+fn escape_returns_the_same_process_foreground_before_the_next_frame() -> Result<(), Error> {
+    desktop_fixture(
+        vec![],
+        |app, _| {
+            let previous = Window::new(
+                w!("Island 插件与偏好"),
+                WINDOW_EX_STYLE(0),
+                app.display.work,
+            )?;
+            previous.visible(true);
+            assert!(crate::monitor::external_window(previous.0).is_none());
+            keyboard::tests::FOREGROUND.set(Some(previous.0));
+            let mut now = Duration::ZERO;
+            app.stage.handle(activity("first", 1), now);
+            settle(&mut app.stage, &mut now);
+            app.begin_navigation(now)?;
+            assert_eq!(keyboard::foreground_window(), app.input_window.0);
+            let before = app.stats.frame;
+            app.keyboard_message(
+                &MSG {
+                    hwnd: app.input_window.0,
+                    message: WM_KEYDOWN,
+                    wParam: WPARAM(VK_ESCAPE.0 as usize),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            assert!(!app.stage.navigating());
+            assert_eq!(keyboard::foreground_window(), previous.0);
+            assert_eq!(app.stats.frame, before);
+            Ok(previous)
         },
         |_| {},
     )
@@ -836,6 +878,71 @@ fn mouse_message(s: &Sample<'_>, kind: u32, p: Point) {
 
 fn settled(s: &Sample<'_>) -> bool {
     s.stage.is_settled() && s.stage.next_deadline().is_none() && s.presents() > 0
+}
+
+#[test]
+fn fullscreen_deadline_releases_drag_and_old_region_while_prominent_stays() -> Result<(), Error> {
+    for in_frame in [false, true] {
+        desktop_fixture(
+            vec![],
+            move |app, _| {
+                let mut now = Duration::ZERO;
+                let placement = Placement::clamped(0.25, 0.6);
+                let p = app.display.viewport().restore(placement);
+                let hit = |app: &App| {
+                    OwnedRegion::from_window(app.input_window.0)
+                        .contains(app.display.screen(p), app.display)
+                };
+                let mut policy = PluginPolicy::default();
+                policy.overrides.insert(
+                    DEFAULT_ALERT_CHANNEL.into(),
+                    ChannelOverride {
+                        level: Some(InterruptionLevel::Prominent),
+                        break_fullscreen: Some(true),
+                        ..Default::default()
+                    },
+                );
+                app.stage
+                    .handle(Input::Configure("region".into(), policy), now);
+                app.stage.handle(
+                    Input::Restore(DetachedGroup {
+                        members: vec![ActivityId::new("region", "first")],
+                        placement,
+                    }),
+                    now,
+                );
+                app.stage.handle(activity("first", 1), now);
+                settle(&mut app.stage, &mut now);
+                app.draw(false, now)?;
+                app.pointer_message(&mouse(app, WM_LBUTTONDOWN, p), now)?;
+                app.pointer_message(&mouse(app, WM_MOUSEMOVE, Point::new(p.x + 80., p.y)), now)?;
+                let id = win_events::push_alert(app, "urgent", DEFAULT_ALERT_CHANNEL, now);
+                app.stage.handle(Input::Fullscreen(true), now);
+                app.advance(0.149, now + Duration::from_millis(149))?;
+                assert!(hit(app) && app.stage.capturing());
+                // SAFETY: 仅在私有桌面上核对本线程输入窗的实际捕获。
+                assert_eq!(unsafe { GetCapture() }, app.input_window.0);
+                now += Duration::from_millis(150);
+                if in_frame {
+                    app.advance(0.001, now)?;
+                } else {
+                    let (_tx, rx) = mailbox::channel(&app.monitor_point)?;
+                    app.messages(&rx, Instant::now() - now, &mut |_| {})?;
+                }
+                assert!(app.stage.arbiter().hidden() && !app.stage.capturing());
+                assert_eq!(
+                    app.stage.arbiter().decision().expanded,
+                    Some(Owner::Alert(id))
+                );
+                // SAFETY: 未注入松手，必须由全屏确认本身归还捕获。
+                assert_ne!(unsafe { GetCapture() }, app.input_window.0);
+                assert!(app.captured.is_none() && !hit(app));
+                Ok(())
+            },
+            |_| {},
+        )?;
+    }
+    Ok(())
 }
 
 #[test]

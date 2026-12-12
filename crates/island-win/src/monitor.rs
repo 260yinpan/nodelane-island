@@ -337,7 +337,8 @@ impl Selection {
     ) -> Option<HMONITOR> {
         let following = policy != MonitorPolicy::Primary;
         if current.is_none() {
-            self.pending = following && (interacting || has_expanded_blob());
+            // 拔屏先回主屏；即使光标和前台都没变，也要在解除固定后按策略重采样一次。
+            self.pending = following;
             return sample(MonitorPolicy::Primary);
         }
         if following && interacting {
@@ -388,15 +389,17 @@ fn shell_class(class: &[u16]) -> bool {
     .any(|name| class.iter().copied().eq(name.encode_utf16()))
 }
 
-fn visible_external(pid: u32, style: WINDOW_STYLE) -> bool {
-    pid != 0
-        && pid != std::process::id()
-        && style.contains(WS_VISIBLE)
-        && (style & (WS_MINIMIZE | WS_CHILD)).0 == 0
+fn visible_top_level(style: WINDOW_STYLE) -> bool {
+    style.contains(WS_VISIBLE) && (style & (WS_MINIMIZE | WS_CHILD)).0 == 0
 }
 
 /// Both monitor following and fullscreen detection observe visible external top-level windows.
 pub(super) fn external_window(hwnd: HWND) -> Option<WINDOWINFO> {
+    let (pid, info) = visible_window(hwnd)?;
+    (pid != std::process::id()).then_some(info)
+}
+
+pub(super) fn visible_window(hwnd: HWND) -> Option<(u32, WINDOWINFO)> {
     let mut info = WINDOWINFO {
         cbSize: size_of::<WINDOWINFO>() as u32,
         ..Default::default()
@@ -409,8 +412,9 @@ pub(super) fn external_window(hwnd: HWND) -> Option<WINDOWINFO> {
     unsafe {
         if hwnd.is_invalid()
             || GetWindowThreadProcessId(hwnd, Some(&mut pid)) == 0
+            || pid == 0
             || GetWindowInfo(hwnd, &mut info).is_err()
-            || !visible_external(pid, info.dwStyle)
+            || !visible_top_level(info.dwStyle)
             || GetAncestor(hwnd, GA_ROOT) != hwnd
             || hwnd == GetDesktopWindow()
             || hwnd == GetShellWindow()
@@ -432,7 +436,7 @@ pub(super) fn external_window(hwnd: HWND) -> Option<WINDOWINFO> {
             return None;
         }
     }
-    Some(info)
+    Some((pid, info))
 }
 
 #[cfg(test)]

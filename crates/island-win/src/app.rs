@@ -53,6 +53,7 @@ fn cursor_position() -> Option<POINT> {
 struct App {
     fullscreen: Option<fullscreen::FullscreenMonitor>,
     hook: Option<hook::OutsideHook>,
+    menu_keys: hook::MenuKeys,
     unobserved_expansion: Option<Owner>,
     hotkeys: Option<Hotkeys<Registration>>,
     keyboard_focus: Option<KeyboardFocus>,
@@ -71,6 +72,7 @@ struct App {
     windows_visible: bool,
     redraw: bool,
     captured: Option<Gesture>,
+    dragging: bool,
     tracking_leave: bool,
     #[cfg(test)]
     cursor_checked: Duration,
@@ -107,6 +109,7 @@ impl App {
         Ok(Self {
             fullscreen: None,
             hook: None,
+            menu_keys: hook::MenuKeys::default(),
             unobserved_expansion: None,
             hotkeys: None,
             keyboard_focus: None,
@@ -125,6 +128,7 @@ impl App {
             windows_visible: false,
             redraw: true,
             captured: None,
+            dragging: false,
             tracking_leave: false,
             #[cfg(test)]
             cursor_checked: Duration::ZERO,
@@ -318,16 +322,7 @@ impl App {
                     let _ = reply.try_send(status);
                 }
                 Message::Input(Input::BeginNavigation) => self.begin_navigation(now)?,
-                Message::Input(other) => {
-                    let dragging = self.stage.capturing();
-                    self.stage.handle(other, now);
-                    // 偏好归位或卸载可在松手前结束拖动，随即交还系统捕获并恢复命中区。
-                    if dragging && !self.stage.capturing() && self.captured.is_some() {
-                        self.release_capture()?;
-                        self.update_region()?;
-                        self.sync_cursor(now)?;
-                    }
-                }
+                Message::Input(other) => self.stage.handle(other, now),
             }
             self.sync_hook(now)?;
             self.follow_monitor(now)?;
@@ -548,6 +543,16 @@ impl App {
     }
 
     fn sync_hook(&mut self, now: Duration) -> Result<(), Error> {
+        // 普通按下也持有捕获。只在已起拖后由归位、卸载或全屏到期中止时提前交还。
+        if self.captured.is_some() {
+            if self.stage.capturing() {
+                self.dragging = true;
+            } else if self.dragging {
+                self.release_capture()?;
+                self.update_region()?;
+                self.sync_cursor(now)?;
+            }
+        }
         let menu = self.stage.menu_open();
         let navigating = self.stage.navigating();
         if !navigating && let Some(focus) = self.keyboard_focus.take() {
@@ -571,7 +576,10 @@ impl App {
                 .is_none_or(|h| h.menu_foreground().is_some() != pointer_menu)
         {
             self.unobserved_expansion = None;
-            match hook::OutsideHook::start(pointer_menu.then(keyboard::foreground_window)) {
+            match hook::OutsideHook::start(
+                pointer_menu.then(keyboard::foreground_window),
+                &mut self.menu_keys,
+            ) {
                 Ok(hook) => self.hook = Some(hook),
                 Err(error) => self.hook_failed(error, now)?,
             }
@@ -879,6 +887,7 @@ impl App {
 
     fn release_capture(&mut self) -> Result<(), Error> {
         self.captured = None;
+        self.dragging = false;
         // SAFETY: Do not release another window's capture.
         unsafe {
             if GetCapture() == self.input_window.0 {

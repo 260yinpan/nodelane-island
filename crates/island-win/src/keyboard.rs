@@ -1,3 +1,4 @@
+use crate::monitor::visible_window;
 use island_core::{Hotkey, HotkeyConfig, stage::NavigationKey};
 use windows::{
     Win32::{
@@ -144,14 +145,11 @@ fn request_foreground(hwnd: HWND) -> bool {
 
 impl KeyboardFocus {
     pub fn enter(input: HWND) -> Result<Option<Self>> {
-        // SAFETY: USER32 supplies the foreground handle. We retain it only as an opaque
-        // identifier, and revalidate it immediately before the eventual return.
-        let previous = unsafe {
-            let hwnd = foreground_window();
-            let mut pid = 0;
-            (GetWindowThreadProcessId(hwnd, Some(&mut pid)) != 0 && pid != GetCurrentProcessId())
-                .then_some((hwnd, pid))
-        };
+        // 偏好窗口与输入窗同进程，也可归还焦点；只排除输入窗自身。
+        let hwnd = foreground_window();
+        let previous = visible_window(hwnd)
+            .filter(|_| hwnd != input)
+            .map(|(pid, _)| (hwnd, pid));
         focusable(input, true)?;
         let mut focus = Self {
             input,
@@ -191,13 +189,10 @@ impl KeyboardFocus {
 impl Drop for KeyboardFocus {
     fn drop(&mut self) {
         let _ = focusable(self.input, false);
-        // SAFETY: 输入窗归本线程所有；外部 HWND 随时可能失效或被复用，归还前复核可见性及 PID。
+        // SAFETY: 输入窗归本线程所有；先前 HWND 随时可能失效或被复用，归还前复核可见性及 PID。
         unsafe {
             let returned = self.previous.is_some_and(|(hwnd, owner)| {
-                let mut pid = 0;
-                crate::monitor::external_window(hwnd).is_some()
-                    && GetWindowThreadProcessId(hwnd, Some(&mut pid)) != 0
-                    && pid == owner
+                visible_window(hwnd).is_some_and(|(pid, _)| pid == owner)
                     // 用户已通过点击或 Alt+Tab 切走时，不从新前台抢回焦点。
                     && foreground_window() == self.input
                     && request_foreground(hwnd)
