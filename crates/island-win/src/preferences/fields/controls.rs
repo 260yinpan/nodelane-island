@@ -106,11 +106,14 @@ impl Form<'_, '_> {
             return caption(c, format!("未声明的设置：{name}")).text_color(c.warning);
         };
         let current = self.plugin.settings.get(name).unwrap_or(&spec.default);
-        let slot = spec.secret_slot(name, current);
+        let slot = spec.secret_slot(name, current).map(|name| SecretSlot {
+            origin: self.plugin.origin.clone(),
+            name: name.into(),
+        });
         // 外部换槽时更换整个编辑器，失焦和迟到的事件都不能把旧凭据转投新槽。
         let b = Binding {
-            id: key((scope, name, discriminant(&spec.kind), slot)),
-            source: Source::Managed(self.plugin.id.clone(), name.into(), slot.map(str::to_owned)),
+            id: key((scope, name, discriminant(&spec.kind), &slot)),
+            source: Source::Managed(self.plugin.id.clone(), name.into(), slot.clone()),
         };
         self.panel.fields.visible.insert(b.id);
         let pending = self.panel.fields.pending(&b).cloned();

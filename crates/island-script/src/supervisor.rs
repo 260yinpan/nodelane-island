@@ -25,6 +25,8 @@ use std::{
 
 pub struct RuntimePaths {
     pub config_dir: PathBuf,
+    /// 只读随包插件，与用户配置目录分离；无随包插件的开发运行可缺失。
+    pub bundled_dir: PathBuf,
     pub lib_dir: PathBuf,
     pub state_dir: PathBuf,
     /// A dedicated directory containing only Island's plugin generations.
@@ -156,9 +158,11 @@ impl Supervisor {
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{var} missing")))
         };
         let local = app_dir("LOCALAPPDATA")?;
+        let exe = std::env::current_exe()?;
         let paths = RuntimePaths {
             config_dir: app_dir("APPDATA")?,
-            lib_dir: std::env::current_exe()?.with_file_name("lib"),
+            bundled_dir: exe.with_file_name("plugins"),
+            lib_dir: exe.with_file_name("lib"),
             state_dir: local.join("state"),
             shadow_root: local.join("shadow"),
         };
@@ -411,10 +415,16 @@ impl Coordinator {
             .as_ref()
             .map_or(Ok(None), |read| read())
             .and_then(|pending| {
-                discover_watching(config, pending, self.host.plugins(), |dirs| {
-                    self.watches
-                        .update(config, dirs, &self.deferred, &self.changes)
-                })
+                discover_watching(
+                    config,
+                    Some(&self.paths.bundled_dir),
+                    pending,
+                    self.host.plugins(),
+                    |dirs| {
+                        self.watches
+                            .update(config, dirs, &self.deferred, &self.changes)
+                    },
+                )
                 .map_err(|error| (&error).into())
             });
         let (mut found, removed) = match result {
@@ -547,7 +557,9 @@ impl Coordinator {
         }
         let source_changed = self.reload_all
             || self.reload_plugins.contains(spec.id.as_str())
-            || old.is_none_or(|p| p.source != spec.source || p.script != spec.script)
+            || old.is_none_or(|p| {
+                p.origin != spec.origin || p.source != spec.source || p.script != spec.script
+            })
             || touched(&spec, edits);
         let settings_changed = old.is_some_and(|p| !same_settings(&p.settings, &spec.settings))
             || config_changed

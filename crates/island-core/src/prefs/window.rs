@@ -40,6 +40,7 @@ pub struct Activity {
 #[derive(Clone)]
 pub struct Plugin {
     pub id: Arc<str>,
+    pub origin: Arc<str>,
     pub name: String,
     pub version: String,
     pub author: Option<String>,
@@ -206,6 +207,13 @@ pub enum Open {
     Directory(PathBuf),
 }
 
+/// 来源和槽名一起绑定，防止迟到的编辑投给同 ID 的另一个来源。
+#[derive(Clone, Hash)]
+pub struct SecretSlot {
+    pub origin: Arc<str>,
+    pub name: String,
+}
+
 // 动作可能含一次性凭据；命令及承载它的输入事件都不能派生 Debug。
 #[derive(Clone)]
 pub enum Command {
@@ -235,8 +243,7 @@ pub enum Command {
     Secret {
         plugin: Arc<str>,
         key: String,
-        /// 绑定时解析的槽名；后台必须与最新引用核对，禁止把旧操作转投另一槽。
-        expected_slot: String,
+        expected_slot: SecretSlot,
         value: Option<String>,
     },
     Undo(u64),

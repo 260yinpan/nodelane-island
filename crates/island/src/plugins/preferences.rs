@@ -589,7 +589,7 @@ mod tests {
         }
     }
 
-    fn account_store() -> Result<(String, TestCredentials)> {
+    fn account_store(source: PathBuf) -> Result<(String, TestCredentials)> {
         // 隔离 APPDATA 的子进程仍共享用户的 CredMan，并行写不同槽也可能读空。
         // 持锁到清理结束；用例内的插件线程和配置写入线程仍并发执行。
         let lock = fs::File::options()
@@ -605,7 +605,7 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_nanos()
         );
-        let store = Credentials::for_plugin(&plugin)?;
+        let store = Credentials::with_prefix(&Credentials::file_origin(&source)?, &plugin)?;
         ensure!(store.list()?.is_empty(), "fixture credential collision");
         Ok((plugin, TestCredentials { store, _lock: lock }))
     }
@@ -615,7 +615,7 @@ mod tests {
         let Some(dir) = isolated_installation()? else {
             return Ok(());
         };
-        let (plugin, cleanup) = account_store()?;
+        let (plugin, cleanup) = account_store(dir.join("plugins/secret.lua"))?;
         let store = &cleanup.store;
         fs::write(dir.join("plugins/secret.lua"), r#"--[[
 ==IslandPlugin==
@@ -648,9 +648,15 @@ island.activity {id="ready"}
             .context("fixture offline")?;
         wait_activity(&rx, "mounted")?;
         let edit = |slot: &str, value| {
-            writers
-                .config
-                .secret(plugin.as_str().into(), "token".into(), slot.into(), value)
+            writers.config.secret(
+                plugin.as_str().into(),
+                "token".into(),
+                island_core::prefs::window::SecretSlot {
+                    origin: routes.plugin_spec(&plugin).unwrap().origin.clone(),
+                    name: slot.into(),
+                },
+                value,
+            )
         };
         edit("token", Some("private-old".into()))?;
         assert!(session.action(ActionId::Named("save".into()), None));
@@ -681,7 +687,9 @@ island.activity {id="ready"}
         let Some(dir) = isolated_installation()? else {
             return Ok(());
         };
-        let (plugin, cleanup) = account_store()?;
+        let source = dir.join("plugins/cleanup.lua");
+        let origin = Credentials::file_origin(&source)?;
+        let (plugin, cleanup) = account_store(source)?;
         let store = &cleanup.store;
         for slot in [
             "token",
@@ -697,7 +705,10 @@ island.activity {id="ready"}
         let backlog = runtime_state::priorities_path()?.with_file_name("credential-cleanup.toml");
         fs::create_dir_all(backlog.parent().unwrap())?;
         let earlier = store.revision("earlier")?.unwrap();
-        fs::write(&backlog, format!("[plugins.{plugin}]\nearlier={earlier}\n"))?;
+        fs::write(
+            &backlog,
+            format!("[plugins.'{plugin}:{origin}']\nearlier={earlier}\n"),
+        )?;
         let lock = fs::File::options()
             .read(true)
             .share_mode(0)
@@ -822,7 +833,7 @@ island.activity {id="ready"}
         };
         const SLOT: &str = "account.1";
         const TOKEN: &str = "fixture-only-credential";
-        let (plugin, cleanup) = account_store()?;
+        let (plugin, cleanup) = account_store(dir.join("plugins/account.lua"))?;
         let store = &cleanup.store;
         let script = include_str!("../../../../sdk/examples/account.lua")
             .replace("example-account", &plugin)

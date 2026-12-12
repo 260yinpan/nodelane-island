@@ -150,6 +150,7 @@
 ---Each ==Channels== entry can set a display label and description.
 ---@alias IslandSettingType "toggle"|"number"|"slider"|"select"|"color"|"text"|"tags"|"secret_ref"|"custom"
 
+---Slots belong to this source and plugin ID. Moving a user entry file changes its source.
 ---Access ends when this generation is retired, before unload callbacks run.
 ---@class IslandSecrets
 ---@field get fun(slot: string): string? # Exact bytes, nil if missing.

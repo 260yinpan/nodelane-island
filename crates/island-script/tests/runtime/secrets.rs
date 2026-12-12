@@ -1,11 +1,7 @@
 use super::support::{Fixture, Gate, next};
 use island_core::activity::HostCommand;
 use island_script::{Credentials, PluginEvent, PluginHost, UnloadResult, discover};
-use std::{
-    fs,
-    sync::Mutex,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{fs, sync::Mutex, time::Duration};
 
 // 真实 CredMan 对同一用户可见，独立前缀的写入测试也串行执行。
 static TEST: Mutex<()> = Mutex::new(());
@@ -21,29 +17,21 @@ impl Drop for Cleanup {
     }
 }
 
-fn prefix() -> String {
-    format!(
-        "IslandTest-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    )
+fn store(f: &Fixture, id: &str) -> Credentials {
+    let origin = Credentials::file_origin(&f.dir.join(format!("plugins/{id}.lua"))).unwrap();
+    let store = Credentials::with_prefix(&origin, id).unwrap();
+    assert!(store.list().unwrap().is_empty());
+    store
 }
 
 #[test]
 fn abandoned_vm_cannot_access_its_successors_credentials() {
     let _guard = TEST.lock().unwrap();
     let f = Fixture::new();
-    let prefix = prefix();
-    let cleanup = Cleanup(vec![Credentials::with_prefix(&prefix, "fixture").unwrap()]);
+    let cleanup = Cleanup(vec![store(&f, "fixture")]);
     let gate = Gate::new();
     let done = Gate::new();
-    let mut host = PluginHost::new(&f.dir.join("lib"))
-        .unwrap()
-        .with_credential_prefix(&prefix)
-        .unwrap();
+    let mut host = PluginHost::new(&f.dir.join("lib")).unwrap();
     f.plugin(
         "fixture",
         &format!(
@@ -80,6 +68,17 @@ fn abandoned_vm_cannot_access_its_successors_credentials() {
     assert!(matches!(next(&host), HostCommand::Upsert(a) if &*a.id.id == "new"));
     gate.open();
     done.wait();
+    // 同一 @id 从其他目录接管时不得读到原凭据，切回原路径仍可访问。
+    assert_eq!(host.unload("fixture"), UnloadResult::Exited);
+    let other = Fixture::new();
+    other.plugin(
+        "fixture",
+        r#"assert(not island.secrets.has("a") and #island.secrets.list()==0); island.activity{id="other"}"#,
+    );
+    // SAFETY: 仅运行上面的无写入探针。
+    unsafe { host.load(discover(&other.dir).unwrap().plugins.remove(0), None) }.unwrap();
+    assert!(matches!(next(&host), HostCommand::End(id) if &*id.id == "new"));
+    assert!(matches!(next(&host), HostCommand::Upsert(a) if &*a.id.id == "other"));
     for slot in ["a", "b"] {
         assert_eq!(cleanup.0[0].get(slot).unwrap().unwrap(), b"current");
     }
@@ -90,16 +89,8 @@ fn abandoned_vm_cannot_access_its_successors_credentials() {
 fn a_secret_ref_resolves_offline_and_two_live_vms_only_access_their_own_slots() {
     let _guard = TEST.lock().unwrap();
     let fixture = Fixture::new();
-    let prefix = prefix();
-    let cleanup = Cleanup(
-        ["first", "second"]
-            .map(|id| Credentials::with_prefix(&prefix, id).unwrap())
-            .to_vec(),
-    );
-    let mut host = PluginHost::new(&fixture.dir.join("lib"))
-        .unwrap()
-        .with_credential_prefix(&prefix)
-        .unwrap();
+    let cleanup = Cleanup(["first", "second"].map(|id| store(&fixture, id)).to_vec());
+    let mut host = PluginHost::new(&fixture.dir.join("lib")).unwrap();
     for id in ["first", "second"] {
         fs::write(
             fixture.dir.join(format!("plugins/{id}.lua")),

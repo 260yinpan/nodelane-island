@@ -637,6 +637,7 @@ mod tests {
     fn hidden_plugins_are_neither_reordered_nor_pruned_as_uninstalled() {
         let plugin = |id: &str, health, priority| Plugin {
             id: id.into(),
+            origin: "fixture".into(),
             name: id.into(),
             health,
             reported_priority: Some(priority),

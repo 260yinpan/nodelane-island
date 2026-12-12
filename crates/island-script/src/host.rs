@@ -94,7 +94,6 @@ struct Generation {
 /// the configured sources and owns Safe Mode for a production installation.
 pub struct PluginHost {
     lib_dir: PathBuf,
-    credential_prefix: Arc<str>,
     plugins: Vec<PluginSpec>,
     running: HashMap<String, Generation>,
     pub(crate) out: Arc<Outbox>,
@@ -113,7 +112,6 @@ impl PluginHost {
     pub fn with_router(lib_dir: &Path, router: PluginRouter) -> Result<Self, HostError> {
         Ok(Self {
             lib_dir: std::path::absolute(lib_dir)?,
-            credential_prefix: "Island".into(),
             plugins: Vec::new(),
             running: HashMap::new(),
             out: Arc::new(Outbox::new()?),
@@ -200,7 +198,6 @@ impl PluginHost {
                 state.clone(),
                 out.clone(),
                 self.router.config_writer.clone(),
-                self.credential_prefix.clone(),
             );
             let spec = spec.clone();
             let id = spec.id.clone();
@@ -343,12 +340,6 @@ impl PluginHost {
 
     pub fn plugins(&self) -> &[PluginSpec] {
         &self.plugins
-    }
-    /// Select an isolated CredMan namespace before loading headless fixtures.
-    pub fn with_credential_prefix(mut self, prefix: &str) -> Result<Self, crate::CredentialError> {
-        crate::secrets::check_prefix(prefix)?;
-        self.credential_prefix = prefix.into();
-        Ok(self)
     }
     pub fn diagnostics(&self) -> crate::DiagnosticsSnapshot {
         self.router.diagnostics()

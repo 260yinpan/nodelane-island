@@ -2,6 +2,10 @@
 use mlua::{ExternalResult, Lua, LuaString, Table};
 use std::{
     collections::BTreeMap,
+    fmt::Write,
+    io,
+    os::windows::ffi::OsStrExt,
+    path::Path,
     ptr, slice,
     sync::{Arc, RwLock},
 };
@@ -12,6 +16,7 @@ use windows::{
             CRED_MAX_CREDENTIAL_BLOB_SIZE, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
             CREDENTIALW, CredDeleteW, CredEnumerateW, CredFree, CredReadW, CredWriteW,
         },
+        Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash},
     },
     core::{HSTRING, PWSTR},
 };
@@ -54,21 +59,34 @@ pub enum CredentialError {
 
 type Result<T> = std::result::Result<T, CredentialError>;
 
-pub(crate) fn check_prefix(prefix: &str) -> Result<()> {
-    if prefix.is_empty() || prefix.contains([':', '*', '\0']) {
-        return Err(CredentialError::Namespace);
-    }
-    Ok(())
-}
-
 impl Credentials {
-    pub fn for_plugin(plugin: &str) -> Result<Self> {
-        Self::with_prefix("Island", plugin)
+    pub fn for_plugin(spec: &crate::PluginSpec) -> Result<Self> {
+        Self::with_prefix(&spec.origin, &spec.id)
+    }
+
+    pub fn file_origin(source: &Path) -> io::Result<Arc<str>> {
+        // 路径而非内容标识用户插件：原地热更保留凭据，换目录的同名插件不能接管。
+        // 用稳定的 UTF-16LE 摘要避免 CredMan 目标名长度、大小写折叠和路径分隔符歧义。
+        let path: Vec<_> = std::path::absolute(source)?
+            .as_os_str()
+            .encode_wide()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let mut digest = [0; 32];
+        // SAFETY: Windows 11 提供 SHA-256 伪句柄，输入和定长输出在同步调用期间均有效。
+        unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, &path, &mut digest) }
+            .ok()
+            .map_err(io::Error::other)?;
+        let mut origin = String::from("Island-file-");
+        for byte in digest {
+            write!(origin, "{byte:02x}").expect("写入 String 不会失败");
+        }
+        Ok(origin.into())
     }
 
     pub fn with_prefix(prefix: &str, plugin: &str) -> Result<Self> {
-        check_prefix(prefix)?;
-        if !crate::crash::valid_id(plugin) {
+        if prefix.is_empty() || prefix.contains([':', '*', '\0']) || !crate::crash::valid_id(plugin)
+        {
             return Err(CredentialError::Namespace);
         }
         Ok(Self {

@@ -10,7 +10,11 @@ pub(crate) fn enabled() -> Result<bool> {
 }
 
 pub(crate) fn set_enabled(enabled: bool) -> Result<()> {
-    set_enabled_in(&CurrentUserKey::new(RUN_KEY)?, &env::current_exe()?, enabled)
+    set_enabled_in(
+        &CurrentUserKey::new(RUN_KEY)?,
+        &env::current_exe()?,
+        enabled,
+    )
 }
 
 fn quoted_exe(exe: &Path) -> OsString {

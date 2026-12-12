@@ -120,7 +120,7 @@ fn scans_only_entries_in_each_root_and_keeps_the_first_valid_id() {
     {
         assert_eq!(diagnostic.path, rejected);
         assert_eq!(diagnostic.line, Some(3));
-        assert!(diagnostic.reason.contains("duplicate @id"));
+        assert!(diagnostic.reason.contains("@id dup 冲突"));
         assert!(
             diagnostic
                 .reason

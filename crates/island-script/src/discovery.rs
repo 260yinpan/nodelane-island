@@ -26,6 +26,8 @@ use tracing::warn;
 #[derive(Clone, Debug)]
 pub struct PluginSpec {
     pub id: String,
+    /// 来源与 @id 共同标识凭据空间。随包来源跨整包升级保持稳定。
+    pub origin: Arc<str>,
     pub name: String,
     pub version: String,
     pub api: u32,
@@ -162,11 +164,12 @@ impl DiscoveryError {
 /// Scan the default directory first, then additional directories in configuration order.
 /// For duplicate ids, the first valid entry wins. Entries within a directory are sorted by path.
 pub fn discover(config_dir: &Path) -> Result<Discovery, DiscoveryError> {
-    discover_watching(config_dir, None, &[], |_| Ok(())).map(|(found, _)| found)
+    discover_watching(config_dir, None, None, &[], |_| Ok(())).map(|(found, _)| found)
 }
 
 pub(crate) fn discover_watching(
     config_dir: &Path,
+    bundled_dir: Option<&Path>,
     pending: Option<String>,
     previous: &[PluginSpec],
     mut watch: impl FnMut(&[PathBuf]) -> io::Result<()>,
@@ -180,7 +183,7 @@ pub(crate) fn discover_watching(
     for extra in &config.plugin_dirs {
         let dir =
             std::path::absolute(root.join(extra)).map_err(|e| DiscoveryError::at(extra, e))?;
-        if !dirs.contains(&dir) {
+        if bundled_dir != Some(&dir) && !dirs.contains(&dir) {
             dirs.push(dir);
         }
     }
@@ -190,8 +193,13 @@ pub(crate) fn discover_watching(
 
     let mut plugins = BTreeMap::new();
     let mut rejected = Vec::new();
-    for dir in &dirs {
-        if let Err(error) = scan(dir, &path, &config, &mut plugins, &mut rejected) {
+    // 随包目录只随整个版本切换，不参与用户目录的重排、写入或热重载监听。
+    for dir in bundled_dir
+        .into_iter()
+        .chain(dirs.iter().map(PathBuf::as_path))
+    {
+        let bundled = bundled_dir == Some(dir);
+        if let Err(error) = scan(dir, bundled, &path, &config, &mut plugins, &mut rejected) {
             if dir == &default_dir {
                 return Err(DiscoveryError::at(dir, error));
             }
@@ -314,6 +322,7 @@ fn write_changed(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 fn scan(
     dir: &Path,
+    bundled: bool,
     config_path: &Path,
     config: &Config,
     plugins: &mut BTreeMap<String, PluginSpec>,
@@ -331,7 +340,7 @@ fn scan(
     }
     paths.sort_unstable();
     for path in &paths {
-        let mut plugin = match read_plugin(path) {
+        let mut plugin = match read_plugin(path, bundled) {
             Ok(Some(plugin)) => plugin,
             Ok(None) => continue,
             Err(error) => {
@@ -358,7 +367,7 @@ fn scan(
                     path: plugin.source,
                     line: Some(plugin.id_line),
                     reason: format!(
-                        "duplicate @id {:?}; first accepted at {}",
+                        "@id {} 冲突，已加载来源：{}",
                         plugin.id,
                         entry.get().source.display()
                     ),
@@ -370,7 +379,7 @@ fn scan(
     Ok(())
 }
 
-fn read_plugin(path: &Path) -> Result<Option<PluginSpec>, RejectedEntry> {
+fn read_plugin(path: &Path, bundled: bool) -> Result<Option<PluginSpec>, RejectedEntry> {
     let metadata = fs::metadata(path).map_err(|e| RejectedEntry::new(path, e.into()))?;
     let source = if metadata.is_dir() {
         let init = path.join("init.lua");
@@ -390,7 +399,13 @@ fn read_plugin(path: &Path) -> Result<Option<PluginSpec>, RejectedEntry> {
         return Ok(None);
     };
     let script = read_source(&source).map_err(|e| RejectedEntry::new(&source, e.into()))?;
-    header::parse(&source, script.into(), metadata.is_dir())
+    let origin = if bundled {
+        "Island-bundled".into()
+    } else {
+        crate::Credentials::file_origin(&source)
+            .map_err(|error| RejectedEntry::new(&source, error.into()))?
+    };
+    header::parse(&source, origin, script.into(), metadata.is_dir())
         .map(Some)
         .map_err(|error| RejectedEntry::new(&source, error))
 }

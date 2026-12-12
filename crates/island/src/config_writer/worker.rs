@@ -3,6 +3,7 @@ use super::{
     read_file, render_config, setting_override, settings, update_config, utf8, values,
 };
 use anyhow::{Context, Result, ensure};
+use island_core::prefs::window::SecretSlot;
 use island_script::{Credentials, PluginRouter, PreferenceDraft, setting_from_toml};
 use std::{
     cell::Cell,
@@ -32,7 +33,7 @@ enum Command {
     Secret {
         plugin: Arc<str>,
         key: String,
-        expected_slot: String,
+        expected_slot: SecretSlot,
         value: Option<String>,
         reply: Sender<Result<()>>,
     },
@@ -154,7 +155,7 @@ impl ConfigWriter {
         &self,
         plugin: Arc<str>,
         key: String,
-        expected_slot: String,
+        expected_slot: SecretSlot,
         value: Option<String>,
     ) -> Result<()> {
         let (reply, rx) = mpsc::channel();
@@ -324,7 +325,7 @@ impl Pending {
         router: &PluginRouter,
         plugin: &str,
         key: &str,
-        expected_slot: String,
+        expected_slot: SecretSlot,
         value: Option<String>,
     ) -> Result<()> {
         // 与草稿、撤销和待写 Settings 串行。核对到写槽之间不能插入同一插件的改指操作。
@@ -333,6 +334,10 @@ impl Pending {
                 .settings_overrides(path, plugin)
                 .map_err(|_| anyhow::anyhow!("无法读取当前凭据引用"))?;
             let spec = router.plugin_spec(plugin).context("插件已移除")?;
+            ensure!(
+                spec.origin == expected_slot.origin,
+                "插件来源已变更，请重新确认后操作"
+            );
             let setting = spec.schema.get(key).context("凭据设置项已移除")?;
             let settings = spec
                 .validate_settings(&overrides)
@@ -342,13 +347,16 @@ impl Pending {
                 .map(setting_from_toml)
                 .context("缺少凭据引用")?;
             let slot = setting.secret_slot(key, &reference).context("凭据槽无效")?;
-            ensure!(slot == expected_slot, "凭据引用已变更，请重新确认后操作");
+            ensure!(
+                slot == expected_slot.name,
+                "凭据引用已变更，请重新确认后操作"
+            );
             Ok(())
         };
         check()?;
         // 外部编辑和 Header 热更不经过写入队列；发布前再核对，变更则由凭据库回滚。
-        let changes = [(expected_slot.clone(), value.map(String::into_bytes))].into();
-        Credentials::for_plugin(plugin)?
+        let changes = [(expected_slot.name.clone(), value.map(String::into_bytes))].into();
+        Credentials::with_prefix(&expected_slot.origin, plugin)?
             .commit(&changes, check)
             .context("无法更新本机凭据，请核对凭据引用和输入长度")?;
         router.notify_diagnostics();

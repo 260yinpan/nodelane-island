@@ -32,7 +32,8 @@
     icon.png
 ```
 
-- 发现规则：忽略以 `.` 开头的文件与目录；扫描插件目录下的 `*.lua` 文件及含 `init.lua` 的子目录，**必须带有 `==IslandPlugin==` Header 才会被作为插件加载**（无 Header 的文件记 `warn` 日志并跳过）。`config.toml` 的 `plugin_dirs` 可追加开发目录。
+- 发行版按顺序发现 `island.exe` 同级的 `plugins\`、上述用户目录、`config.toml` 的 `plugin_dirs`。首个有效 `@id` 生效，冲突文件和已加载来源在「插件」中列出。宿主只读随包目录，整包更新；自行开发请使用用户目录和独立 `@id`。
+- 忽略以 `.` 开头的文件与目录；扫描插件目录下的 `*.lua` 文件及含 `init.lua` 的子目录，**必须带有 `==IslandPlugin==` Header 才会被作为插件加载**（无 Header 的文件记 `warn` 日志并跳过）。
 - `island.presentation` 通过 `package.preload` 按需加载。默认 `package.path` 在插件自身目录查找 Lua 源码，`package.cpath` 依次查本代**影子拷贝目录**和宿主 `lib\`。`require("./helper")` 按模块所在的搜索根解析；在默认模板前后追加的路径按排列顺序查找。通过 `require` 或 `ffi.load(island.native(...))` 加载的插件 DLL 均可在原目录中重新编译。
 
 ## Header
@@ -203,7 +204,9 @@ island.preferences {
 
 渠道卡滚入视口、切换打扰等级或插件应用新 Settings 时，宿主可在未调用 `mount` 的情况下请求预览。回调应只构建视图，不依赖偏好会话或产生业务副作用。切换 Activity 呈现复用同一次返回；只有用户手动「试发」才会重新请求 Alert 并交给桌面 Arbiter。
 
-`ctx.secrets` 与全局 `island.secrets` 访问同一个 Windows 本机凭据库。槽位绑定插件 `@id`，目标名为 `Island:<plugin_id>:<slot>`。运行中的插件可在后台访问；开始卸载后所有旧代调用均抛错，包含 `unload` 回调及超时后恢复的代码。
+`ctx.secrets` 与全局 `island.secrets` 访问同一个 Windows 本机凭据库。运行中的插件可在后台访问；开始卸载后所有旧代调用均抛错，包含 `unload` 回调及超时后恢复的代码。
+
+目标名为 `<来源>:<plugin_id>:<slot>`。随包来源固定为 `Island-bundled`；用户插件为 `Island-file-` 加入口文件绝对路径（UTF-16LE，不含终止符）的 SHA-256 小写十六进制摘要。原地更新保留凭据，改变入口路径或在随包和用户来源间切换时须重新填写。相同路径的脚本替换属于原地更新；这项隔离只防误用，不构成沙箱。非敏感 Settings 和渠道仍按 `@id` 保存。
 
 | 签名 | 行为 |
 |---|---|

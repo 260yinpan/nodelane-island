@@ -98,6 +98,7 @@ impl Fixture {
         .into_iter()
         .map(|(id, name, glyph, priority)| Plugin {
             id: id.into(),
+            origin: "fixture".into(),
             name: name.into(),
             version: "1.2.0".into(),
             author: Some("Island".into()),

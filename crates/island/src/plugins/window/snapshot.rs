@@ -100,7 +100,7 @@ fn plugin(
     for (key, declaration) in schema.iter() {
         // 页面只接收槽是否存在，不读取凭据内容。
         if let Some(slot) = declaration.secret_slot(key, &settings[key]) {
-            match Credentials::for_plugin(&spec.id).and_then(|store| store.has(slot)) {
+            match Credentials::for_plugin(spec).and_then(|store| store.has(slot)) {
                 Ok(true) => {
                     secrets.insert(key.to_owned());
                 }
@@ -115,6 +115,7 @@ fn plugin(
     let running = diagnostic.health.running();
     Plugin {
         id: spec.id.as_str().into(),
+        origin: spec.origin.clone(),
         name: spec.name.clone(),
         version: spec.version.clone(),
         author: spec.author.clone(),

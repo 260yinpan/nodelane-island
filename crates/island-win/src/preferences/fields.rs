@@ -20,7 +20,7 @@ use island_core::{
         NumberBounds, NumericConstraints, PluginHealth, PrefsActionEvent, PrefsInput, PrefsNode,
         PrefsPage, PrefsTag, PrefsTone, SelectOption, SelectStyle, SelectValue, SettingType,
         SettingValue as Value, TagItemType,
-        window::{Command, Open, Plugin, Session, Snapshot},
+        window::{Command, Open, Plugin, SecretSlot, Session, Snapshot},
     },
     view::{Color, SymbolId},
 };
@@ -58,7 +58,7 @@ struct Pending {
 
 #[derive(Clone)]
 enum Source {
-    Managed(Arc<str>, String, Option<String>),
+    Managed(Arc<str>, String, Option<SecretSlot>),
     Action(u64, ActionId),
 }
 
@@ -368,8 +368,9 @@ impl Panel {
             }),
             Source::Managed(_, _, slot) => b.managed(&self.snapshot).is_some_and(|(p, name)| {
                 p.schema.get(name).is_some_and(|spec| {
-                    spec.secret_slot(name, p.settings.get(name).unwrap_or(&spec.default))
-                        == slot.as_deref()
+                    slot.as_ref().is_none_or(|s| s.origin == p.origin)
+                        && spec.secret_slot(name, p.settings.get(name).unwrap_or(&spec.default))
+                            == slot.as_ref().map(|s| s.name.as_str())
                 })
             }),
         }

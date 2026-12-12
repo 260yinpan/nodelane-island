@@ -8,7 +8,7 @@ use island_core::{
     activity::{ActivityId, ChannelId, InterruptionLevel, Residency},
     prefs::{
         ActionId, PluginHealth, PrefsActionEvent, PrefsNode, PreviewUnavailable, SettingValue,
-        window::ChannelEdit,
+        window::{ChannelEdit, SecretSlot},
     },
     stage::MenuAction,
     view::Color,
@@ -177,13 +177,17 @@ fn stale_secret_commands(
     plugin: &str,
     config: &std::path::Path,
 ) -> Result<()> {
-    let store = Credentials::for_plugin(plugin)?;
+    let spec = window.runtime.routes.plugin_spec(plugin).unwrap();
+    let store = Credentials::for_plugin(&spec)?;
     assert!(!store.has("token")? && !store.has("other")?);
     let queued = |slot: &str| {
         [None, Some("private-draft".into())].map(|value| Command::Secret {
             plugin: plugin.into(),
             key: "token".into(),
-            expected_slot: slot.into(),
+            expected_slot: SecretSlot {
+                origin: spec.origin.clone(),
+                name: slot.into(),
+            },
             value,
         })
     };
@@ -199,6 +203,11 @@ fn stale_secret_commands(
     };
     // 空引用解析为键名；两条命令均已入队，外部改指新槽后不消费任何窗口快照。
     let from_header = queued("token");
+    let mut stale = queued("token")[0].clone();
+    if let Command::Secret { expected_slot, .. } = &mut stale {
+        expected_slot.origin = "other".into();
+    }
+    assert!(window.command(stale).unwrap_err().contains("来源已变更"));
     let text = fs::read_to_string(config)?;
     fs::write(
         config,
@@ -444,7 +453,10 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
         .command(Command::Secret {
             plugin: "probe".into(),
             key: "count".into(),
-            expected_slot: "count".into(),
+            expected_slot: SecretSlot {
+                origin: failed.plugins[0].origin.clone(),
+                name: "count".into(),
+            },
             value: Some(secret.into()),
         })
         .unwrap_err();

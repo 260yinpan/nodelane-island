@@ -54,7 +54,6 @@ enum ErrorAlert {
 }
 
 pub(crate) struct Worker {
-    credential_prefix: Arc<str>,
     state: Arc<GenerationState>,
     out: Sender,
     error_alert: Cell<ErrorAlert>,
@@ -66,14 +65,8 @@ impl Worker {
         let _ = self.state.observations.fatal.set(message.into());
         let _ = self.report(mlua::Error::runtime(message));
     }
-    pub fn new(
-        state: Arc<GenerationState>,
-        out: Sender,
-        config_writer: ConfigWriter,
-        credential_prefix: Arc<str>,
-    ) -> Self {
+    pub fn new(state: Arc<GenerationState>, out: Sender, config_writer: ConfigWriter) -> Self {
         Self {
-            credential_prefix,
             state,
             out,
             error_alert: Cell::new(ErrorAlert::None),
@@ -150,8 +143,7 @@ impl Worker {
         let island = lua.create_table()?;
         island.set("settings", settings_table(lua, &spec.settings)?)?;
         install_log(lua, &island, &self.state)?;
-        let credentials = crate::Credentials::with_prefix(&self.credential_prefix, &spec.id)
-            .map_err(mlua::Error::external)?;
+        let credentials = crate::Credentials::for_plugin(&spec).map_err(mlua::Error::external)?;
         island.set("secrets", credentials.lua_table(lua, &self.state)?)?;
         native::install(lua, &island, native_dir, self.state.handle)?;
         let subs = Subscriptions::install(lua, &island, self.state.clone())?;

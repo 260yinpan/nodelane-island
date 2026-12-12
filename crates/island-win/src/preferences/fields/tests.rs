@@ -344,7 +344,7 @@ fn gpui_drafts_preview_and_close_use_the_live_form() {
     close(&prefs);
     assert!(
         matches!(rx.try_recv(), Ok(Command::Secret {plugin, key, expected_slot, value: Some(v)})
-        if &*plugin=="offline" && key=="token" && expected_slot=="token" && v=="draft")
+        if &*plugin=="offline" && key=="token" && expected_slot.name=="token" && v=="draft")
     );
     assert!(rx.try_recv().is_err());
 }

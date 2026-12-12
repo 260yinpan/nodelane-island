@@ -110,6 +110,7 @@ impl Runtime {
     ) -> Self {
         let paths = RuntimePaths {
             config_dir: root.join("config"),
+            bundled_dir: root.join("plugins"),
             lib_dir: root.join("lib"),
             state_dir: root.join("state"),
             shadow_root: root.join("shadow"),
@@ -168,6 +169,44 @@ impl Drop for Runtime {
 
 fn upsert(i: &Input, plugin: &str, priority: u8) -> bool {
     matches!(i, Input::Command(HostCommand::Upsert(a)) if a.id.plugin.as_ref() == plugin && a.priority == priority)
+}
+
+#[test]
+fn bundled_entries_win_without_installing_or_overwriting_user_sources() {
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Temp::new();
+    let package = root.0.join("plugins");
+    let user = root.0.join("config/plugins");
+    write_entry(
+        &package,
+        "one.lua",
+        "shared",
+        "island.activity {priority=80}",
+    );
+    write_entry(
+        &user,
+        "other.lua",
+        "shared",
+        "island.activity {priority=20}",
+    );
+    let original = fs::read(user.join("other.lua")).unwrap();
+    {
+        let rt = Runtime::open(&root.0);
+        rt.until(|i| upsert(i, "shared", 80));
+        let snapshot = rt.routes.diagnostics();
+        assert_eq!(snapshot.plugins.len(), 1);
+        assert_eq!(snapshot.plugins[0].spec.origin.as_ref(), "Island-bundled");
+        assert_eq!(snapshot.rejected[0].path, user.join("other.lua"));
+        assert!(!user.join("one.lua").exists() && !package.join(".island").exists());
+    }
+    assert_eq!(fs::read(user.join("other.lua")).unwrap(), original);
+    fs::remove_dir_all(&package).unwrap();
+    let rt = Runtime::open(&root.0);
+    rt.until(|i| upsert(i, "shared", 20));
+    assert_ne!(
+        rt.routes.plugin_spec("shared").unwrap().origin.as_ref(),
+        "Island-bundled"
+    );
 }
 
 #[test]
@@ -436,6 +475,7 @@ fn startup_reports_an_unusable_state_directory_to_its_caller() {
     let paths = RuntimePaths {
         state_dir,
         config_dir: root.0.join("config"),
+        bundled_dir: root.0.join("plugins"),
         shadow_root: root.0.join("shadow"),
         lib_dir: root.0.join("lib"),
     };
