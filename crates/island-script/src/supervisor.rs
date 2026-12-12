@@ -427,7 +427,7 @@ impl Coordinator {
             Ok(found) => found,
             Err(error) => {
                 tracing::warn!(%error, "keeping last plugin configuration");
-                self.update_hotkey(None);
+                self.update_hotkey(None, false);
                 return;
             }
         };
@@ -447,7 +447,7 @@ impl Coordinator {
                 }
             })
             .ok();
-        self.update_hotkey(hotkey);
+        self.update_hotkey(hotkey, config_changed);
         if self.idle_visible != Some(found.idle_visible) {
             self.host
                 .out
@@ -503,9 +503,11 @@ impl Coordinator {
         self.reload_plugins.clear();
     }
 
-    fn update_hotkey(&mut self, requested: Option<HotkeyConfig>) {
+    fn update_hotkey(&mut self, requested: Option<HotkeyConfig>, config_changed: bool) {
         let hotkey = requested.or(self.hotkey).unwrap_or_default();
-        if self.hotkey != Some(hotkey) {
+        // 注册冲突时 Win32 仍持有旧键。保存配置或重载全部时重发有效请求，由 Win32 按实际绑定去重。
+        let retry = config_changed && requested.is_some_and(|c| c.enabled);
+        if self.hotkey != Some(hotkey) || retry {
             self.host.out.control(Input::Hotkey(hotkey));
             self.hotkey = Some(hotkey);
         }

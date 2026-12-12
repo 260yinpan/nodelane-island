@@ -283,6 +283,10 @@ impl<M: TextMeasurer> Stage<M> {
 
     pub(super) fn navigation_key(&mut self, key: NavigationKey) {
         let Some(nav) = &self.navigation else { return };
+        // 按下到松手或失去捕获期间，菜单不能截走手势的结束事件；Esc 仍可退出导航。
+        if key != NavigationKey::Escape && (self.pressed.is_some() || self.capturing()) {
+            return;
+        }
         match key {
             NavigationKey::Escape => {
                 self.exit_interaction();

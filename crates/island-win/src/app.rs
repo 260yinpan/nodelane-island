@@ -51,6 +51,7 @@ fn cursor_position() -> Option<POINT> {
 struct App {
     fullscreen: Option<fullscreen::FullscreenMonitor>,
     hook: Option<hook::OutsideHook>,
+    unobserved_expansion: Option<Owner>,
     hotkeys: Option<Hotkeys<Registration>>,
     keyboard_focus: Option<KeyboardFocus>,
     tracker: monitor::Tracker,
@@ -103,6 +104,7 @@ impl App {
         Ok(Self {
             fullscreen: None,
             hook: None,
+            unobserved_expansion: None,
             hotkeys: None,
             keyboard_focus: None,
             tracker: monitor::Tracker::default(),
@@ -367,7 +369,10 @@ impl App {
         let now = start.elapsed();
         if let Some(hook) = &self.hook {
             // Only the current activation can contribute a sample or an installation error.
-            cursor_moved |= hook.take_cursor_update()?;
+            match hook.take_cursor_update() {
+                Ok(sample) => cursor_moved |= sample,
+                Err(error) => self.hook_failed(error, now)?,
+            }
         }
         if cursor_moved && self.user_expanded() {
             self.sync_cursor(now)?;
@@ -496,6 +501,23 @@ impl App {
         Ok(true)
     }
 
+    fn hook_failed(&mut self, error: Error, now: Duration) -> Result<(), Error> {
+        tracing::warn!(%error, "outside interaction hook unavailable");
+        self.hook = None;
+        if self.captured.is_some() {
+            self.release_capture()?;
+            self.stage.handle(Input::CaptureLost, now);
+        }
+        let pointer_menu = self.stage.menu_open() && !self.stage.navigating();
+        self.stage.handle(Input::CancelInteraction, now);
+        self.keyboard_focus = None;
+        // 鼠标菜单可退回不含键盘钩子的安装；普通钩子失败后，同一展开体不再逐帧重试。
+        if !pointer_menu {
+            self.unobserved_expansion = self.stage.arbiter().decision().expanded.clone();
+        }
+        Ok(())
+    }
+
     fn sync_hook(&mut self, now: Duration) -> Result<(), Error> {
         let menu = self.stage.menu_open();
         let navigating = self.stage.navigating();
@@ -507,19 +529,26 @@ impl App {
             self.keyboard_focus = None;
         }
         let pointer_menu = menu && !navigating && !self.test;
-        let observe = menu || navigating || self.stage.arbiter().decision().expanded.is_some();
-        if !observe {
+        let expanded = &self.stage.arbiter().decision().expanded;
+        if !menu && !navigating && expanded.is_none() {
             self.hook = None;
-        } else if self
-            .hook
-            .as_ref()
-            .is_none_or(|h| h.menu_foreground().is_some() != pointer_menu)
+            self.unobserved_expansion = None;
+        } else if (menu || navigating || *expanded != self.unobserved_expansion)
+            && self
+                .hook
+                .as_ref()
+                .is_none_or(|h| h.menu_foreground().is_some() != pointer_menu)
         {
-            self.hook = Some(hook::OutsideHook::start(
-                pointer_menu.then(keyboard::foreground_window),
-            )?);
+            self.unobserved_expansion = None;
+            match hook::OutsideHook::start(pointer_menu.then(keyboard::foreground_window)) {
+                Ok(hook) => self.hook = Some(hook),
+                Err(error) => self.hook_failed(error, now)?,
+            }
         }
-        if self.windows_visible && self.captured.is_none() && menu != self.region.has_menu() {
+        if self.windows_visible
+            && self.captured.is_none()
+            && self.stage.menu_open() != self.region.has_menu()
+        {
             self.update_region()?;
             self.sync_cursor(now)?;
         }

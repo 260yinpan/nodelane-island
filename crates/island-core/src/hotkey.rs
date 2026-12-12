@@ -103,7 +103,8 @@ impl FromStr for Hotkey {
             modifiers |= bit;
         }
         let key = key.ok_or(HotkeyError::InvalidKey)?;
-        if matches!(key, "PRINTSCREEN" | "PRTSC")
+        // Windows 为调试器保留 F12，即使带修饰键也不能注册。
+        if matches!(key, "PRINTSCREEN" | "PRTSC" | "F12")
             || modifiers == WIN && matches!(key, "L" | "D")
             || modifiers == ALT && matches!(key, "TAB" | "F4")
             || modifiers == (CTRL | ALT) && matches!(key, "DEL" | "DELETE")
@@ -191,6 +192,9 @@ mod tests {
             "Ctrl+Shift+Esc",
             "PrintScreen",
             "Ctrl+PrintScreen",
+            "F12",
+            "Ctrl+F12",
+            "Win + Alt + Shift + f12",
         ] {
             assert_eq!(
                 reserved.parse::<Hotkey>(),

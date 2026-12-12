@@ -47,10 +47,30 @@ const INTERACTION_EVENTS: [u32; 5] = [
     EVENT_SYSTEM_MENUSTART,
     EVENT_SYSTEM_MENUPOPUPSTART,
 ];
+const MENU_KEYS: [VIRTUAL_KEY; 5] = [VK_RETURN, VK_SPACE, VK_ESCAPE, VK_UP, VK_DOWN];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyOwner {
+    Released,
+    Foreground,
+    Menu,
+}
 
 thread_local! {
     static DESTINATION: OnceCell<Arc<HookMessages>> = const { OnceCell::new() };
-    static MENU_ACTIVATION_KEY: Cell<Option<VIRTUAL_KEY>> = const { Cell::new(None) };
+    static KEY_OWNERS: [Cell<KeyOwner>; MENU_KEYS.len()] =
+        const { [const { Cell::new(KeyOwner::Released) }; MENU_KEYS.len()] };
+}
+
+fn remember_held_keys(down: impl Fn(VIRTUAL_KEY) -> bool) {
+    // 打开菜单前已按住的键，连发和松开都仍属于前台应用。
+    KEY_OWNERS.with(|owners| {
+        for (key, owner) in MENU_KEYS.into_iter().zip(owners) {
+            if down(key) {
+                owner.set(KeyOwner::Foreground);
+            }
+        }
+    });
 }
 
 // SAFETY: USER32 owns the hook payload for this synchronous callback.
@@ -308,6 +328,9 @@ impl HookMessages {
         let Some(owner) = self.menu_foreground else {
             return false;
         };
+        if self.stopped.load(Ordering::Acquire) {
+            return false;
+        }
         let post = |key: VIRTUAL_KEY, up: bool| {
             self.post(
                 MENU_KEY,
@@ -320,16 +343,38 @@ impl HookMessages {
             post(VK_ESCAPE, false);
             return false;
         }
-        let activation = matches!(key, VK_RETURN | VK_SPACE);
-        let releasing = up && activation && MENU_ACTIVATION_KEY.get() == Some(key);
-        if !(activation || matches!(key, VK_ESCAPE | VK_UP | VK_DOWN)) || !releasing && modified() {
+        let Some(index) = MENU_KEYS.iter().position(|&k| k == key) else {
             return false;
-        }
-        let handled = post(key, up);
-        if handled && activation {
-            MENU_ACTIVATION_KEY.set((!up).then_some(key));
-        }
-        handled
+        };
+        // 以首次按下的实际投递结果为准，修饰键的松开顺序不能改变按键归属。
+        KEY_OWNERS.with(|owners| {
+            let owner = &owners[index];
+            if up {
+                if owner.replace(KeyOwner::Released) != KeyOwner::Menu {
+                    return false;
+                }
+                post(key, true);
+                return true;
+            }
+            match owner.get() {
+                KeyOwner::Foreground => false,
+                KeyOwner::Menu => {
+                    if matches!(key, VK_UP | VK_DOWN) && !modified() {
+                        post(key, false);
+                    }
+                    true
+                }
+                KeyOwner::Released => {
+                    let handled = !modified() && post(key, false);
+                    owner.set(if handled {
+                        KeyOwner::Menu
+                    } else {
+                        KeyOwner::Foreground
+                    });
+                    handled
+                }
+            }
+        })
     }
 
     fn take_move(&self, msg: &MSG) -> Option<POINT> {
@@ -443,13 +488,19 @@ fn run_hook_thread(messages: &HookMessages, installed: impl FnOnce()) -> Result<
             Some(module.into()),
             0,
         )?);
+        #[cfg(test)]
+        if tests::FAIL_INSTALL.take() {
+            return Err(Error::Check("simulated partial hook installation failure"));
+        }
         let _keys = if messages.menu_foreground.is_some() {
-            Some(Owned::new(SetWindowsHookExW(
+            let hook = Owned::new(SetWindowsHookExW(
                 WH_KEYBOARD_LL,
                 Some(menu_key),
                 Some(module.into()),
                 0,
-            )?))
+            )?);
+            remember_held_keys(|key| GetAsyncKeyState(i32::from(key.0)) < 0);
+            Some(hook)
         } else {
             None
         };
@@ -623,6 +674,7 @@ pub(super) mod tests {
     type Probe = Box<dyn FnOnce() + Send>;
     thread_local! {
         pub(crate) static BEFORE_INSTALL: Cell<Option<Probe>> = const { Cell::new(None) };
+        pub(crate) static FAIL_INSTALL: Cell<bool> = const { Cell::new(false) };
         pub(crate) static WINDOW_QUERY: Cell<Option<(usize, Probe)>> = const { Cell::new(None) };
     }
 
@@ -781,16 +833,29 @@ pub(super) mod tests {
         };
         assert!(posted_key().is_none()); // Also creates the thread message queue.
         assert!(!messages.forward_menu_key(VIRTUAL_KEY(b'A' as u16), false, owner, || false));
-        assert!(!messages.forward_menu_key(VK_SPACE, false, owner, || true));
-        assert!(posted_key().is_none());
-        assert!(messages.forward_menu_key(VK_RETURN, false, owner, || false));
-        assert!(messages.forward_menu_key(VK_RETURN, true, owner, || true));
-        for up in [false, true] {
-            assert_eq!(posted_key(), Some((messages.activation, VK_RETURN, up)));
+        remember_held_keys(|key| key == VK_SPACE);
+        assert!(!messages.forward_menu_key(VK_SPACE, false, owner, || false));
+        assert!(!messages.forward_menu_key(VK_SPACE, true, owner, || false));
+        for key in MENU_KEYS {
+            assert!(!messages.forward_menu_key(key, true, owner, || false));
+            assert!(!messages.forward_menu_key(key, false, owner, || true));
+            assert!(!messages.forward_menu_key(key, false, owner, || false));
+            assert!(!messages.forward_menu_key(key, true, owner, || false));
         }
+        assert!(posted_key().is_none());
+        // 多键同时按住，先按下修饰键再逐一释放，不能相互覆盖。
+        for up in [false, true] {
+            for key in [VK_RETURN, VK_DOWN, VK_SPACE] {
+                assert!(messages.forward_menu_key(key, up, owner, || up));
+                assert_eq!(posted_key(), Some((messages.activation, key, up)));
+            }
+        }
+        assert!(messages.forward_menu_key(VK_UP, false, owner, || false));
+        assert_eq!(posted_key(), Some((messages.activation, VK_UP, false)));
         assert!(!messages.forward_menu_key(VK_DOWN, false, other, || false));
         assert_eq!(posted_key(), Some((messages.activation, VK_ESCAPE, false)));
         messages.stopped.store(true, Ordering::Release);
+        assert!(!messages.forward_menu_key(VK_UP, false, owner, || false));
         assert!(!messages.forward_menu_key(VK_ESCAPE, false, owner, || false));
         assert!(posted_key().is_none());
         Ok(())

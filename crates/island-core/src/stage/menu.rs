@@ -305,7 +305,6 @@ impl<M: TextMeasurer> Stage<M> {
         self.menu = Some(menu);
         self.hover = None;
         self.hover_at = None;
-        self.pressed = None;
         self.hold_reading();
         self.feedback();
         self.dirty = true;
@@ -394,10 +393,12 @@ impl<M: TextMeasurer> Stage<M> {
                 }
             }
             Input::CaptureLost => menu.press = None,
-            Input::Key(NavigationKey::Escape) => {
+            Input::Key(NavigationKey::Escape) if self.navigation.is_none() => {
                 self.dismiss_menu();
                 return true;
             }
+            // 导航期间由导航会话统一收起展开体、菜单和焦点环。
+            Input::Key(NavigationKey::Escape | NavigationKey::Preferences) => return false,
             Input::Key(key) => match key {
                 NavigationKey::Down
                 | NavigationKey::Tab

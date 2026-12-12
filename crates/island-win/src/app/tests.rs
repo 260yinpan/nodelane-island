@@ -47,6 +47,10 @@ fn escape_returns_the_real_foreground_before_the_next_frame() -> Result<(), Erro
         "the foreground policy must allow the host to activate"
     );
     assert_eq!(keyboard::foreground_window(), app.input_window.0);
+    app.stage.handle(Input::Key(NavigationKey::Enter), now);
+    app.stage
+        .handle(Input::Key(NavigationKey::ContextMenu), now);
+    assert!(app.stage.menu_open() && app.user_expanded());
     let before = app.stats.frame;
     app.keyboard_message(
         &MSG {
@@ -57,7 +61,7 @@ fn escape_returns_the_real_foreground_before_the_next_frame() -> Result<(), Erro
         },
         now,
     )?;
-    assert!(!app.stage.navigating());
+    assert!(!app.stage.navigating() && !app.stage.menu_open() && !app.user_expanded());
     // SAFETY: WM_NULL synchronizes with the target thread's activation message.
     // The UI has already returned focus and the test does not advance the compositor.
     unsafe {
@@ -83,6 +87,28 @@ fn escape_returns_the_real_foreground_before_the_next_frame() -> Result<(), Erro
     assert_eq!(keyboard::foreground_window(), previous);
     assert_eq!(app.stats.frame, before);
     eprintln!("foreground_returned=true frame_delta=0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "briefly activates Island on the input desktop; run alone with a visible external foreground"]
+fn denied_return_yields_the_real_foreground_without_losing_the_input_window() -> Result<(), Error> {
+    let _desktop = init_desktop()?;
+    let mut app = App::new(false)?;
+    app.set_windows_visible(true)?;
+    let input = app.input_window.0;
+    let focus = KeyboardFocus::enter(input)?.expect("desktop allows foreground activation");
+    assert_eq!(keyboard::foreground_window(), input);
+    keyboard::tests::DENY_FOREGROUND.set(true);
+    drop(focus);
+    keyboard::tests::DENY_FOREGROUND.set(false);
+    assert_ne!(keyboard::foreground_window(), input);
+    // SAFETY: 只读取当前线程的输入窗，失去前台后仍能响应鼠标。
+    unsafe {
+        assert_ne!(GetFocus(), input);
+        assert!(IsWindowVisible(input).as_bool());
+    }
+    eprintln!("foreground_released=true input_visible=true");
     Ok(())
 }
 
@@ -601,6 +627,37 @@ fn capture_holds_region_until_release_or_cancel_then_installs_detached_placement
         assert!(!before.contains(app.display.screen(landing), app.display));
     }
     Ok(())
+}
+
+#[test]
+fn right_release_on_the_drag_threshold_at_fractional_dpi_is_not_a_click() {
+    // 跨过 f32 指数边界，两端像素中心分别换算成 DIP 后相减略小于 4。
+    for (dpi, x) in [(120, 1276), (144, 1532), (168, 890)] {
+        let rect = RECT {
+            right: 2 * x + 1,
+            bottom: 1080,
+            ..Default::default()
+        };
+        let display = Display {
+            rect,
+            work: rect,
+            scale: dpi as f32 / 96.,
+            hz: 60,
+        };
+        let mut stage = Stage::new(display.viewport(), true, Monospace);
+        let mut now = Duration::ZERO;
+        stage.handle(activity("first", 1), now);
+        settle(&mut stage, &mut now);
+        let y = display.screen(display.viewport().dock()).y;
+        let point = |x| display.point(POINT { x, y });
+        let end = x + dpi / 24;
+        for (release, menu) in [(end - 1, true), (end, false)] {
+            stage.handle(Input::Down(point(x), Gesture::Right), now);
+            stage.handle(Input::Up(point(release)), now);
+            assert_eq!(stage.menu_open(), menu, "{dpi} DPI: {x} -> {release}");
+            stage.handle(Input::Key(NavigationKey::Escape), now);
+        }
+    }
 }
 
 #[test]

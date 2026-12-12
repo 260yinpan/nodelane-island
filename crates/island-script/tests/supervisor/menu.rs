@@ -158,6 +158,52 @@ fn shortcut_edits_keep_the_binding_while_disabled_and_each_key_reverts_independe
 }
 
 #[test]
+fn only_config_saves_and_reload_all_retry_an_unchanged_shortcut() {
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Temp::new();
+    let config = root.0.join("config");
+    let plugins = config.join("plugins");
+    write_entry(&plugins, "p.lua", "p", "");
+    let rt = Runtime::open(&root.0);
+    let supervisor = rt.host.as_ref().unwrap();
+    // 同一轮重扫先下发快捷键，再下发插件策略，用后者确认这一轮的请求已收齐。
+    let requests = || {
+        rt.until(|i| matches!(i, Input::Configure(..)))
+            .into_iter()
+            .filter_map(|i| match i {
+                Input::Hotkey(c) => Some(c),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(requests(), [HotkeyConfig::default()]);
+    let file = config.join("config.toml");
+    let save = || fs::write(&file, "hotkey = 'Ctrl+Alt+Space'").unwrap();
+    let replacement = HotkeyConfig {
+        enabled: true,
+        binding: "Ctrl+Alt+Space".parse().unwrap(),
+    };
+    save();
+    assert_eq!(requests(), [replacement]);
+
+    supervisor.reload_plugin("p");
+    assert!(requests().is_empty());
+    write_entry(&plugins, "p.lua", "p", "-- edited");
+    assert!(requests().is_empty());
+
+    // 首次改绑可能冲突，原样保存和重载全部都应再次请求同一组合键。
+    save();
+    assert_eq!(requests(), [replacement]);
+    supervisor.reload_all();
+    assert_eq!(requests(), [replacement]);
+
+    fs::write(&file, "hotkey = 'Ctrl+F12'").unwrap();
+    assert!(requests().is_empty());
+    supervisor.reload_all();
+    assert!(requests().is_empty());
+}
+
+#[test]
 fn manual_reload_replaces_only_the_selected_enabled_plugin() {
     let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     let root = Temp::new();

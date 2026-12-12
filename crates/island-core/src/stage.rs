@@ -96,6 +96,8 @@ pub enum Input {
     IdleVisible(bool),
     BeginNavigation,
     EndNavigation,
+    /// 宿主无法继续接收输入时只撤销菜单与导航，不代替用户关闭展开体。
+    CancelInteraction,
     Key(NavigationKey),
     /// Release of a menu activation key (Enter or Space).
     KeyUp(NavigationKey),
@@ -480,6 +482,7 @@ impl<M: TextMeasurer> Stage<M> {
                     self.close();
                 }
             }
+            Input::CancelInteraction => self.exit_interaction(),
             Input::Key(key) => self.navigation_key(key),
             Input::KeyUp(_) => {}
             Input::Move(p) => self.pointer_move(p),

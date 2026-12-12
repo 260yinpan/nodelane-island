@@ -386,6 +386,47 @@ fn right_click_uses_the_release_target_and_remembers_crossing_the_drag_threshold
 }
 
 #[test]
+fn navigation_cannot_steal_a_right_drag_or_its_release() {
+    for lose_capture in [false, true] {
+        let mut h = Host::new(false);
+        h.input(restore(id("parked"), Placement::clamped(0.25, 0.7)));
+        h.upsert(snapshot("parked", 1));
+        h.ticks(240);
+        h.input(Input::BeginNavigation);
+        let anchor = h.anchor("parked");
+        let start = h.center(anchor);
+        let end = Point::new(start.x + 100., start.y);
+        h.input(Input::Down(start, Gesture::Right));
+        h.input(Input::Key(Key::ContextMenu));
+        assert!(!h.stage.menu_open());
+        h.input(Input::Move(end));
+        h.ticks(180);
+        assert!(h.stage.capturing());
+        for key in [Key::ContextMenu, Key::Preferences, Key::Enter] {
+            h.input(Input::Key(key));
+            assert!(h.stage.navigating() && !h.stage.menu_open());
+            assert!(h.stage.arbiter().decision().expanded.is_none());
+        }
+        h.input(if lose_capture {
+            Input::CaptureLost
+        } else {
+            Input::Up(end)
+        });
+        h.input(Input::Move(start));
+        h.ticks(180);
+        assert!(!h.stage.capturing());
+        near(h.center(anchor).x, end.x);
+        assert_eq!(
+            h.stage.drain_events().collect::<Vec<_>>(),
+            [StageEvent::Placements(vec![DetachedGroup {
+                members: vec![id("parked")],
+                placement: viewport().placement(end),
+            }])]
+        );
+    }
+}
+
+#[test]
 fn keyboard_cycles_visible_segments_across_dock_and_detached_and_refocuses_after_removal() {
     for reduced in [false, true] {
         let mut h = Host::new(reduced);
@@ -515,9 +556,12 @@ fn expanded_navigation_uses_layout_order_and_latest_button_path_through_updates(
     assert_eq!(h.stage.menu().unwrap().pressed, Some(0));
     h.input(Input::Key(Key::Escape));
     h.input(Input::KeyUp(Key::Enter));
-    assert!(!h.stage.menu_open() && h.stage.navigating());
-    assert!(h.stage.arbiter().decision().expanded.is_some());
+    assert!(!h.stage.menu_open() && !h.stage.navigating());
+    assert!(h.stage.focus_ring().is_none());
+    assert!(h.stage.arbiter().decision().expanded.is_none());
     assert!(h.stage.drain_events().next().is_none());
+    h.input(Input::BeginNavigation);
+    h.input(Input::Key(Key::ContextMenu));
     h.input(Input::Key(Key::Preferences));
     action(
         &mut h,

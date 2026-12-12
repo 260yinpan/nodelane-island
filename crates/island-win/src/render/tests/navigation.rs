@@ -365,8 +365,8 @@ fn focus_readback_outside_blob_and_through_palette_change() -> TestResult {
         assert!(d.stage.menu_open());
         d.input(Input::Key(NavigationKey::Escape));
         d.settle();
-        let resumed = d.capture(None)?;
-        assert!(resumed.bgra == focused.bgra);
+        assert!(d.capture(None)?.bgra == before.bgra);
+        d.input(Input::BeginNavigation);
         d.input(Input::HighContrast(Some(DARK)));
         d.settle();
         let contrast = d.capture(None)?;

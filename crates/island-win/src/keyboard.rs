@@ -128,12 +128,13 @@ pub(super) fn foreground_window() -> HWND {
 
 fn request_foreground(hwnd: HWND) -> bool {
     #[cfg(test)]
+    if tests::DENY_FOREGROUND.get() {
+        return false;
+    }
+    #[cfg(test)]
     if tests::FOREGROUND.get().is_some() {
         // The private test desktop cannot be the system input desktop. Its HWNDs,
         // styles, process ownership, keyboard focus and message queue are all real.
-        if tests::DENY_FOREGROUND.get() {
-            return false;
-        }
         tests::FOREGROUND.set(Some(hwnd));
         return true;
     }
@@ -174,17 +175,23 @@ impl KeyboardFocus {
 impl Drop for KeyboardFocus {
     fn drop(&mut self) {
         let _ = focusable(self.input, false);
-        // SAFETY: A former foreground HWND may have disappeared or been recycled. Only
-        // request an immediate return to a live, visible window in another process.
+        // SAFETY: 输入窗归本线程所有；外部 HWND 随时可能失效或被复用，归还前复核可见性及 PID。
         unsafe {
-            let mut pid = 0;
-            if let Some((hwnd, owner)) = self.previous
-                && IsWindow(Some(hwnd)).as_bool()
-                && IsWindowVisible(hwnd).as_bool()
-                && GetWindowThreadProcessId(hwnd, Some(&mut pid)) != 0
-                && pid == owner
+            let returned = self.previous.is_some_and(|(hwnd, owner)| {
+                let mut pid = 0;
+                crate::monitor::external_window(hwnd).is_some()
+                    && GetWindowThreadProcessId(hwnd, Some(&mut pid)) != 0
+                    && pid == owner
+                    // 用户已通过点击或 Alt+Tab 切走时，不从新前台抢回焦点。
+                    && foreground_window() == self.input
+                    && request_foreground(hwnd)
+            });
+            // SetFocus(None) 只清除键盘焦点。仅当仍占前台时由系统另选窗口，再无激活地恢复输入窗。
+            if !returned
+                && foreground_window() == self.input
+                && ShowWindow(self.input, SW_HIDE).as_bool()
             {
-                request_foreground(hwnd);
+                let _ = ShowWindow(self.input, SW_SHOWNA);
             }
             if GetFocus() == self.input {
                 let _ = SetFocus(None);
@@ -214,7 +221,7 @@ pub(super) fn navigation_key(
         VK_ESCAPE => Escape,
         VK_SPACE => Space,
         VK_RETURN => Enter,
-        VK_APPS => ContextMenu,
+        VK_APPS => Preferences,
         _ => return None,
     })
 }
@@ -245,7 +252,7 @@ pub(super) mod tests {
         for (key, modifiers, expected) in [
             (VK_TAB, plain, Some(Tab)),
             (VK_TAB, MOD_SHIFT, Some(BackTab)),
-            (VK_APPS, plain, Some(ContextMenu)),
+            (VK_APPS, plain, Some(Preferences)),
             (VK_F10, MOD_SHIFT, Some(ContextMenu)),
             (VK_F10, plain, None),
             (VK_OEM_COMMA, MOD_CONTROL, Some(Preferences)),

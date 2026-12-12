@@ -1,5 +1,16 @@
 use super::*;
 
+impl Press {
+    fn reached_drag_threshold(&self, p: Point) -> bool {
+        // 两端像素中心各自舍入到 f32 DIP，差值可能少一个坐标末位；只在起拖判定时补偿。
+        let delta = |a: f32, b: f32| {
+            let magnitude = a.abs().max(b.abs());
+            (a - b).abs() + (magnitude.next_up() - magnitude)
+        };
+        delta(self.origin.x, p.x).hypot(delta(self.origin.y, p.y)) >= 4.
+    }
+}
+
 impl<M: TextMeasurer> Stage<M> {
     /// Hit the live SDF and the topmost visible Button in the same frame.
     pub fn hit_test(&self, p: Point) -> Option<Hit> {
@@ -269,7 +280,7 @@ impl<M: TextMeasurer> Stage<M> {
         } else if self
             .pressed
             .as_ref()
-            .is_some_and(|press| press.origin.distance(p) >= 4.)
+            .is_some_and(|press| press.reached_drag_threshold(p))
         {
             self.lift(p);
         }

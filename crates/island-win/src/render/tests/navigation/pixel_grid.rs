@@ -183,6 +183,7 @@ fn dark_and_light_menu_outer_arcs_contain_only_window_text_ink() -> TestResult {
             let menu = d.capture(None)?;
             pure_corner_ink(&d, &menu, p);
             d.input(Input::Key(NavigationKey::Escape));
+            d.input(Input::BeginNavigation);
             d.settle();
             let ring = d.capture(None)?;
             let rect = d.stage.focus_ring().unwrap().contour.rect();
