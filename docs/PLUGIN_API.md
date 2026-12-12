@@ -136,7 +136,9 @@ low = 15                   # 插件键：与宿主键隔离，永不冲突
 | 加载 | 宿主将目录插件中的全部 `*.dll` 按相对路径拷贝到本代影子目录。对单文件插件，只拷贝同级、文件名不以 `.` 开头的 `*.dll`。插件线程随后在独立 LuaJIT VM 中执行顶层代码，此时 `island.settings` 已就绪 |
 | 设置变更 | 若注册了 `island.on("settings", fn)` 则回调；否则整插件热重载。Channel 策略变更无需插件参与，宿主直接生效 |
 | 热重载 / 卸载 | 宿主调用 `island.on("unload", fn)` 注册的回调，限时 1 s。热重载时，仍活跃的 Activity 有 1 s 宽限期供新一代以同 `id` 接管，到期仍未接管的 Activity 结束。已调用 `act:finish()` 的 Activity 立即结束。停用或删除插件时，其 Activity 与 Alert 全部结束。若旧线程 1 s 内未退出，宿主放弃旧线程并启动新一代 |
-| 出错 | 宿主记录普通 Lua 错误，插件继续运行。原生代码抛出 `"C++ exception"` 时，宿主停用该代插件，并通过一次 Alert 报告首次致命错误 |
+| 启动失败 | 入口脚本编译失败，或顶层执行（含 `require`）抛出未处理的错误时，宿主停用本代，不再分发事件，仍执行已注册的 `unload` 回调。修复后可在「Island 插件与偏好」的插件详情中点击「重载」，或保存入口脚本触发热重载。仅修改 Settings 不会重启已停用的代次 |
+| 运行中回调失败 | 普通 Lua 错误只中止本次回调。宿主记录错误，首次通过 `host` Channel 发出诊断 Alert。预览和凭据输入的错误处理见下文 |
+| 原生异常 | LuaJIT 捕获的 C++ 异常传到宿主时，即使在预览或凭据输入中，也停用本代，只报告固定摘要。每代首次致命错误（含启动失败）有一次独立的诊断 Alert |
 | CPU 看门狗 | 插件线程连续执行 2 秒仍未回到消息泵时，宿主在 `host` Channel 发出一次 banner Alert。宿主等待通道、配置写入时暂停计时。原生库可在本插件线程上用 `busy_begin` 暂停计时，最外层 `busy_end` 后重新计时 |
 | Safe Mode | 重启时，宿主根据上次的原生崩溃记录或未完成的初始化标记，在本次会话停用对应插件，并通过 `host` Channel 告知插件 ID。宿主健康运行 5 秒后清除启动标记 |
 
@@ -200,7 +202,9 @@ island.preferences {
 
 ### 真实业务预览与本机凭据
 
-`preview(request)` 接受 `{kind="activity", channel=id}` 或 `{kind="alert", channel=id, level="peek"|"banner"|"prominent"}`。用当前状态或示例数据调用业务 View 构建函数，返回 `{view=IslandViews, accent?=IslandColor}`，内容要求与发布一致。某个 Channel 未实现可返回 `nil`。请求从入队起限时 300 ms，宿主分别报告未运行、未实现、超时和 Lua 错误。预览只返回快照。
+`preview(request)` 接受 `{kind="activity", channel=id}` 或 `{kind="alert", channel=id, level="peek"|"banner"|"prominent"}`。用当前状态或示例数据调用业务 View 构建函数，返回 `{view=IslandViews, accent?=IslandColor}`，内容要求与发布一致。某个 Channel 未实现可返回 `nil`。请求从入队起限时 300 ms，宿主分别报告未运行、未实现、超时和调用失败。预览只返回快照。
+
+宿主请求预览时，普通回调错误或无效的 View 只让本次请求失败。窗口收到固定摘要，日志与诊断保留插件和预览类型（Activity / Alert），不含异常文本或堆栈，不触发桌面 Alert。后续请求仍可重试。若因原生异常停代，未完成的请求按未运行处理。
 
 渠道卡滚入视口、切换打扰等级或插件应用新 Settings 时，宿主可在未调用 `mount` 的情况下请求预览。回调应只构建视图，不依赖偏好会话或产生业务副作用。切换 Activity 呈现复用同一次返回；只有用户手动「试发」才会重新请求 Alert 并交给桌面 Arbiter。
 
@@ -216,7 +220,7 @@ island.preferences {
 | `delete(slot) -> boolean` | 删除并报告是否存在 |
 | `list() -> string[]` | 按名称排序返回本插件槽位 |
 
-调用失败会抛出 Lua 错误。配置文件只存槽引用。例如，先用 `local slot = island.settings.api_key` 读取槽名，再用 `island.secrets.get(slot ~= "" and slot or "api_key")` 读取凭据。凭据值只交给实际使用它的调用，避免将其拼入日志、预览或页面快照。
+调用失败会抛出 Lua 错误。宿主报告凭据库错误、`p.secret.on_change` 及其同步触发的 `view` 错误时只使用固定摘要。配置文件只存槽引用。例如，先用 `local slot = island.settings.api_key` 读取槽名，再用 `island.secrets.get(slot ~= "" and slot or "api_key")` 读取凭据。凭据值只交给实际使用它的调用，避免将其拼入日志、异常、预览或页面快照。
 
 ## Activity 与 Alert
 
@@ -376,6 +380,8 @@ island.on("unload", function() watch:cancel() end)
 ```
 
 ## 调用 C / C++
+
+原生模块应在模块内处理 C++ 异常。Windows x64 上，LuaJIT 将越过保护调用边界的 C++ 异常转成裸运行时错误 `"C++ exception"`。宿主只识别解开回调包装后与该值完全相同的错误；Lua 报错带有位置或堆栈时，即使正文相同也不会据此停代。LuaJIT 不提供额外的来源标记，宿主无法区分完全相同的裸错误，也无法识别插件自行捕获并吞掉或改写的异常。
 
 ### 1. LuaJIT FFI —— 无需编译，首选
 

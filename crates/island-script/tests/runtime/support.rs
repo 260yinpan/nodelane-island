@@ -67,6 +67,18 @@ impl Fixture {
         self.plugin_with_header(id, "", body);
     }
 
+    // 必须让 MSVC 的异常真正越过 luaopen_*；Lua 的 error 会走另一条错误处理路径。
+    pub fn install_fault_module(&self) {
+        let dir = self.dir.join("plugins");
+        let fault = dir.join("fault.cpp");
+        fs::write(
+            &fault,
+            r#"extern "C" __declspec(dllexport) int luaopen_fault(struct lua_State*) { throw 42; }"#,
+        )
+        .unwrap();
+        build_test_dll(&dir, &fault);
+    }
+
     pub fn plugin_with_header(&self, id: &str, sections: &str, body: &str) {
         fs::write(self.dir.join("plugins").join(format!("{id}.lua")),
             format!("--[[\n==IslandPlugin==\n@id {id}\n@name {id}\n@version 1\n@api 1\n==/IslandPlugin==\n{sections}]]\n{body}")

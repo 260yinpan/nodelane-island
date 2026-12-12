@@ -1,4 +1,4 @@
-use super::support::{Fixture, Gate, build_test_dll, next};
+use super::support::{Fixture, Gate, next};
 use island_core::{
     activity::{ActivityId, AlertSnapshot, HOST_ALERT_CHANNEL, HostCommand, Presentation},
     view::ViewKind,
@@ -99,6 +99,7 @@ fn diagnostics_coalesce_changes_and_route_faults_after_the_generation_exits() {
         stage::StageEvent,
     };
     let f = Fixture::new();
+    f.install_fault_module();
     fs::write(
         f.dir.join("config.toml"),
         "idle_visible = false\nhotkey = 'Win+L'\nplugin_dirs = ['more']",
@@ -111,7 +112,7 @@ fn diagnostics_coalesce_changes_and_route_faults_after_the_generation_exits() {
         island.preview(function() return { view={ minimal=island.ui.text("real") } } end)
         island.on("fail", function()
             ticket:cancel()
-            error("C++ exception")
+            require "fault"
         end)
         publish("ready")
     "#,
@@ -733,6 +734,74 @@ fn unloading_releases_a_producer_waiting_for_outbox_space() {
 }
 
 #[test]
+fn failed_top_level_stops_dispatch_but_runs_registered_cleanup() {
+    use island_core::prefs::PluginHealth;
+    let f = Fixture::new();
+    let closed = Gate::new();
+    for body in ["local =", "error('incomplete startup')"] {
+        plugin(
+            &f,
+            &format!(
+                r#"
+                island.on("unload", function() signal({}); error("cleanup") end)
+                island.preview(function() return nil end)
+                island.after(0, function() publish("timer") end)
+                {body}
+            "#,
+                closed.raw()
+            ),
+        );
+        let mut host = f.start();
+        let HostCommand::Alert(alert) = next(&host) else {
+            panic!("expected startup failure")
+        };
+        let ViewKind::Text(banner) = &alert.views.expanded.center.unwrap().kind else {
+            panic!()
+        };
+        assert!(banner.content.contains("启动失败") && banner.content.contains("「重载」"));
+        let info = &host.diagnostics().plugins[0];
+        assert!(matches!(&info.health, PluginHealth::Fatal { error }
+            if error.contains("启动失败") && !error.contains("cleanup")));
+        assert!(!info.capabilities.preview);
+        assert!(!custom(&host, "late", None));
+        assert_eq!(host.unload("test"), UnloadResult::Exited);
+        assert!(host.drain().is_empty());
+    }
+    closed.wait();
+}
+
+#[test]
+fn lua_text_and_tracebacks_cannot_turn_a_callback_into_a_native_failure() {
+    use island_core::prefs::PluginHealth;
+    let f = Fixture::new();
+    plugin(
+        &f,
+        r#"
+        island.on("fail", function() error("C++ exception") end)
+        island.on("fail", function() error("C++ exception", 0) end)
+        island.on("fail", function() error("C++ exception\nstack traceback:\nordinary", 0) end)
+        island.on("fail", assert(loadstring([[
+            island.ui.canvas(1, 1, function() error("ordinary") end)
+        ]], "@C++ exception.lua")))
+        island.on("fail", function() publish("still running") end)
+    "#,
+    );
+    let mut host = f.start();
+    assert!(custom(&host, "fail", None));
+    assert!(matches!(next(&host), HostCommand::Alert(_)));
+    assert!(host.generation("test").unwrap().is_active());
+    assert_eq!(text(&host), "still running");
+    assert!(matches!(
+        host.diagnostics().plugins[0].health,
+        PluginHealth::Warning {
+            recent_errors: 4,
+            ..
+        }
+    ));
+    assert_eq!(host.unload("test"), UnloadResult::Exited);
+}
+
+#[test]
 fn a_fatal_callback_after_a_lua_error_reports_and_retires_only_its_generation() {
     fn banner_text(alert: &AlertSnapshot) -> &str {
         assert_eq!(alert.id, ActivityId::new(HOST_ALERT_CHANNEL, "test"));
@@ -745,14 +814,7 @@ fn a_fatal_callback_after_a_lua_error_reports_and_retires_only_its_generation() 
 
     let done = Gate::new();
     let f = Fixture::new();
-    let dir = f.dir.join("plugins");
-    let fault = dir.join("fault.cpp");
-    fs::write(
-        &fault,
-        r#"extern "C" __declspec(dllexport) int luaopen_fault(struct lua_State*) { throw 42; }"#,
-    )
-    .unwrap();
-    build_test_dll(&dir, &fault);
+    f.install_fault_module();
     plugin(
         &f,
         &format!(
@@ -810,7 +872,7 @@ fn a_fatal_callback_after_a_lua_error_reports_and_retires_only_its_generation() 
         let info = host.diagnostics();
         assert!(
             matches!(&info.plugins.iter().find(|p| p.spec.id == "test").unwrap().health,
-            island_core::prefs::PluginHealth::Fatal { error } if error.contains("C++ exception") && !error.contains("secondary cleanup"))
+            island_core::prefs::PluginHealth::Fatal { error } if error.contains("C++ 异常") && !error.contains("secondary cleanup"))
         );
         assert!(
             info.plugins
@@ -833,7 +895,7 @@ fn a_fatal_callback_after_a_lua_error_reports_and_retires_only_its_generation() 
             })
             .expect("fatal host Alert");
         assert!(
-            fatal.contains("已停用") && fatal.contains("C++ exception"),
+            fatal.contains("已停用") && fatal.contains("C++ 异常"),
             "{fatal}"
         );
         assert!(!fatal.contains("secondary cleanup"), "{fatal}");

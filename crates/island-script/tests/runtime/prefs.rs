@@ -600,7 +600,7 @@ fn preview_returns_real_activity_and_alert_slots_without_mounting_a_page_or_publ
             preview = function(r)
                 on_owner()
                 if r.channel == "no-view" then return nil end
-                if r.channel == "bad" then error("preview diagnostic") end
+                if r.channel == "bad" then error("private-preview: C++ exception") end
                 if r.channel == "empty" then return { view = {} } end
                 if r.channel == "blank" then
                     return { view = { compact = { leading = ui.text("peek") }, expanded = { center = ui.hstack {} } } }
@@ -650,29 +650,33 @@ fn preview_returns_real_activity_and_alert_slots_without_mounting_a_page_or_publ
         Err(PreviewUnavailable::NotImplemented)
     );
     assert!(host.try_recv().is_none());
-    for (channel, reason) in [
-        ("bad", "preview diagnostic"),
-        ("empty", "at least one Slot"),
-        ("invalid", "userdata"),
-    ] {
-        assert!(
-            matches!(preview(activity(channel)), Err(PreviewUnavailable::Failed(message)) if message.contains(reason)),
-            "{channel}"
-        );
+    let unavailable = Err(PreviewUnavailable::Failed(
+        "插件预览失败，请查看运行与诊断".into(),
+    ));
+    for channel in ["bad", "empty", "invalid"] {
+        assert_eq!(preview(activity(channel)), unavailable);
     }
-    let HostCommand::Alert(banner) = next(&host) else {
-        panic!("expected existing Worker error diagnostics")
-    };
-    assert!(text(&banner.views.expanded.center).contains("preview diagnostic"));
-    assert!(matches!(
+    assert_eq!(
         preview(PreviewRequest::Alert {
             channel: "blank".into(),
             level: InterruptionLevel::Peek,
         }),
-        Err(PreviewUnavailable::Failed(message)) if message.contains("both compact and expanded")
-    ));
-    // Ordinary callback errors preserve the generation.
+        unavailable
+    );
     assert_eq!(preview(activity("now")).unwrap().accent, playing.accent);
+    assert!(host.try_recv().is_none(), "预览失败不应打扰桌面");
+    let info = &host.diagnostics().plugins[0];
+    assert_eq!(info.health, PluginHealth::Running);
+    assert_eq!(info.recent_log.len(), 4);
+    for (entry, kind) in info
+        .recent_log
+        .iter()
+        .zip(["Activity", "Activity", "Activity", "Alert"])
+    {
+        assert_eq!(entry.level, island_script::LogLevel::Warning);
+        assert!(entry.message.contains(kind) && entry.message.contains("预览失败"));
+        assert!(!entry.message.contains("private-preview") && !entry.message.contains("traceback"));
+    }
     host.unload(PLUGIN);
     assert_eq!(
         router
@@ -681,6 +685,56 @@ fn preview_returns_real_activity_and_alert_slots_without_mounting_a_page_or_publ
             .try_take(),
         Some(Err(PreviewUnavailable::NotRunning))
     );
+}
+
+#[test]
+fn nested_preview_failure_stays_off_the_page_and_leaves_the_callback_alert_available() {
+    let f = Fixture::new();
+    plugin(
+        &f,
+        r#"
+        local session
+        island.preferences {
+            preview = function() session:set { failed = true } end,
+            mount = function(ctx)
+                session = ctx.session
+                return {
+                    view = function(s)
+                        if s.failed then error("private-preview-view") end
+                        return tab("ready", {p.action {label="check", on_click="check"}})
+                    end,
+                    actions = {check = assert(loadstring("island.secrets.get('')", "@private-credential-stack"))},
+                }
+            end,
+        }
+    "#,
+    );
+    let mut host = f.start();
+    let s = open(&host);
+    page(&s);
+    let preview = host
+        .router()
+        .request_preview(PLUGIN, activity("now"))
+        .unwrap();
+    assert!(matches!(preview.wait(), Err(PreviewUnavailable::Failed(_))));
+    assert_eq!(s.try_take(), None);
+    assert!(host.try_recv().is_none());
+
+    // 空槽名在触及凭据库前被拒绝。外层 Lua 堆栈不能随凭据错误进入任何诊断出口。
+    assert!(s.action(named("check"), None));
+    assert_eq!(update(&s), PrefsUpdate::Failed("凭据操作失败".into()));
+    let HostCommand::Alert(alert) = next(&host) else {
+        panic!()
+    };
+    assert_eq!(text(&alert.views.expanded.center), "test: 凭据操作失败");
+    let info = &host.diagnostics().plugins[0];
+    assert!(
+        !info
+            .recent_log
+            .iter()
+            .any(|e| e.message.contains("private-"))
+    );
+    host.unload(PLUGIN);
 }
 
 #[test]
@@ -1013,12 +1067,16 @@ fn invalid_trees_report_inline_errors_and_recover_on_the_same_vm() {
 #[test]
 fn secret_callback_errors_never_echo_the_input_in_pages_or_diagnostics() {
     let f = Fixture::new();
+    f.install_fault_module();
     plugin(
         &f,
         r#"
         island.preferences { mount = function(ctx)
-            return { actions = { secret = function(value) ctx.session:set {fail = value} end },
+            return { actions = { secret = function(value)
+                    assert(loadstring("local s, value = ...; s:set {fail = value}", "@" .. value))(ctx.session, value)
+                end },
                 view = function(s)
+                    if s.fail == "private-native-input" then require "fault" end
                     if s.fail then error(s.fail) end
                     return tab("draft", {p.secret {label="token", has_value=false,
                         on_change="secret", on_clear=function() end}})
@@ -1029,7 +1087,7 @@ fn secret_callback_errors_never_echo_the_input_in_pages_or_diagnostics() {
     let mut host = f.start();
     let s = open(&host);
     page(&s);
-    let secret = "private-fixture-input";
+    let secret = "private-fixture-input C++ exception";
     assert!(s.action(named("secret"), Some(SettingValue::String(secret.into()))));
     assert!(
         matches!(update(&s), PrefsUpdate::Failed(e) if e.contains("credential input failed") && !e.contains(secret))
@@ -1044,6 +1102,25 @@ fn secret_callback_errors_never_echo_the_input_in_pages_or_diagnostics() {
             .any(|e| e.message.contains("credential input failed"))
     );
     assert!(!logs.iter().any(|e| e.message.contains(secret)));
+    assert!(s.action(
+        named("secret"),
+        Some(SettingValue::String("private-native-input".into()))
+    ));
+    let HostCommand::Alert(fatal) = next(&host) else {
+        panic!()
+    };
+    assert!(text(&fatal.views.expanded.center).contains("C++ 异常"));
+    assert!(!text(&fatal.views.expanded.center).contains("private-native-input"));
+    assert_eq!(s.try_take(), Some(PrefsUpdate::Closed));
+    let info = &host.diagnostics().plugins[0];
+    assert!(matches!(&info.health, PluginHealth::Fatal { error }
+        if error.contains("C++ 异常") && !error.contains("private-native-input")));
+    assert!(
+        !info
+            .recent_log
+            .iter()
+            .any(|e| e.message.contains("private-native-input"))
+    );
     host.unload(PLUGIN);
 }
 
@@ -1207,6 +1284,7 @@ fn only_the_latest_snapshot_and_callbacks_survive_a_burst_and_none_survive_close
 fn recoverable_close_errors_allow_reselection_and_fatal_preview_errors_retire_the_generation() {
     let closed = Gate::new();
     let f = Fixture::new();
+    f.install_fault_module();
     plugin(
         &f,
         &r#"
@@ -1220,7 +1298,9 @@ fn recoverable_close_errors_allow_reselection_and_fatal_preview_errors_retire_th
         island.preferences { mount = function()
             n = n + 1
             return definition
-        end, preview = function() error("C++ exception") end }
+        end, preview = assert(loadstring([[
+            island.ui.canvas(1, 1, function() require "fault" end)
+        ]], "@private-preview-stack")) }
         island.on("unload", function() signal(CLOSED) end)
     "#
         .replace("CLOSED", &closed.raw().to_string()),
@@ -1252,6 +1332,16 @@ fn recoverable_close_errors_allow_reselection_and_fatal_preview_errors_retire_th
     let HostCommand::Alert(fatal) = next(&host) else {
         panic!()
     };
-    assert!(text(&fatal.views.expanded.center).contains("C++ exception"));
+    assert!(text(&fatal.views.expanded.center).contains("C++ 异常"));
+    assert!(!text(&fatal.views.expanded.center).contains("private-preview-stack"));
+    let info = &host.diagnostics().plugins[0];
+    assert!(matches!(&info.health, PluginHealth::Fatal { error }
+        if error.contains("C++ 异常") && !error.contains("private-preview-stack")));
+    assert!(
+        !info
+            .recent_log
+            .iter()
+            .any(|e| e.message.contains("private-preview-stack"))
+    );
     host.unload(PLUGIN);
 }

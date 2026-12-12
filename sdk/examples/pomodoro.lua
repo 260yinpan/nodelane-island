@@ -90,6 +90,7 @@ local function timer_views(s)
   }
 end
 
+-- 宿主请求预览时，未支持的 Channel 返回 nil；普通错误只显示摘要，不发桌面 Alert。
 local function preview(request)
   if request.kind == "activity" and request.channel == "timer" then
     return { view = timer_views { left = math.floor(total / 2), paused = false }, accent = cfg.accent }

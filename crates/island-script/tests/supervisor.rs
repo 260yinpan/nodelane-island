@@ -710,7 +710,7 @@ fn check_invalid_display_edits(root: &Path) {
 }
 
 #[test]
-fn settings_edits_leave_a_fatal_generation_offline_until_explicit_reload() {
+fn settings_edits_leave_failed_top_level_require_offline_until_explicit_reload() {
     let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     let root = Temp::new();
     let config = root.0.join("config");
@@ -720,13 +720,13 @@ fn settings_edits_leave_a_fatal_generation_offline_until_explicit_reload() {
         "p.lua",
         "p",
         "==Settings==\nn = { type='number', label='Priority', default=8 }\n==/Settings==\n",
-        "island.on('fail', function() error('C++ exception') end); island.activity { priority=island.settings.n }",
+        "if island.settings.n == 8 then require 'missing' end; island.activity { priority=island.settings.n }",
     );
     write_entry(&dir, "witness.lua", "witness", "");
     let rt = Runtime::open(&root.0);
-    rt.until(|i| upsert(i, "p", 8));
-    rt.post("p", "fail");
-    rt.until(|i| banner(i, &["C++ exception"]));
+    rt.until(|i| banner(i, &["启动失败", "「重载」", "missing"]));
+    let failed = rt.routes.generation("p").unwrap();
+    assert!(!failed.is_active());
     fs::write(
         config.join("config.toml"),
         "[plugins.p.settings]\nn=9\n[plugins.witness]\npriority=11",
@@ -738,12 +738,17 @@ fn settings_edits_leave_a_fatal_generation_offline_until_explicit_reload() {
     assert!(!edited.iter().any(|i| matches!(i, Input::Reload(_))));
     let snapshot = rt.routes.diagnostics();
     assert!(matches!(
-        snapshot.plugins[0].health,
-        island_core::prefs::PluginHealth::Fatal { .. }
+        &snapshot.plugins[0].health,
+        island_core::prefs::PluginHealth::Fatal { error } if error.contains("启动失败")
     ));
     assert_eq!(snapshot.plugins[0].spec.settings["n"].as_integer(), Some(9));
     rt.host.as_ref().unwrap().reload_plugin("p");
     rt.until(|i| upsert(i, "p", 9));
+    assert_ne!(rt.routes.generation("p").unwrap().handle, failed.handle);
+    assert_eq!(
+        rt.routes.diagnostics().plugins[0].health,
+        island_core::prefs::PluginHealth::Running
+    );
 }
 
 #[test]
