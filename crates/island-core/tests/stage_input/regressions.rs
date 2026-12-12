@@ -921,6 +921,105 @@ fn on_demand_wheel_discards_partial_notches_from_cooldown_leave_and_other_blobs(
 }
 
 #[test]
+fn on_demand_navigation_with_idle_off_focuses_the_first_available_dock_member() {
+    use island_core::stage::NavigationKey;
+
+    for (reduced, parked, expected) in [(false, false, "a"), (true, true, "b")] {
+        let mut h = two_on_demand(reduced);
+        if parked {
+            h.input(restore(id("a"), Placement::clamped(0.25, 0.7)));
+        }
+        h.input(Input::IdleVisible(false));
+        h.ticks(240);
+        assert!(h.stage.can_navigate());
+        assert!(h.stage.arbiter().decision().dock.is_empty());
+        h.input(Input::BeginNavigation);
+        assert!(!h.stage.can_navigate());
+        h.input(Input::BeginNavigation);
+        assert_eq!(owners(&h, Anchor::Dock), [Owner::Activity(id(expected))]);
+        assert!(h.stage.arbiter().decision().expanded.is_none());
+        h.input(Input::Leave);
+        h.ticks(480);
+        assert_eq!(h.stage.next_deadline(), None);
+        assert_eq!(
+            h.stage.focus_ring().unwrap().outline_of,
+            Some(BlobId::Anchor(Anchor::Dock))
+        );
+        h.input(Input::Key(NavigationKey::Enter));
+        assert_eq!(
+            h.stage.arbiter().decision().expanded,
+            Some(Owner::Activity(id(expected)))
+        );
+        if parked {
+            h.input(Input::Move(h.center(Anchor::Dock)));
+        }
+        h.input(Input::Key(NavigationKey::Escape));
+        assert!(!h.stage.navigating() && h.stage.focus_ring().is_none());
+        assert!(h.stage.arbiter().decision().expanded.is_none());
+        if parked {
+            h.ticks(480);
+            assert_eq!(h.stage.arbiter().next_deadline(), None);
+            assert_eq!(owners(&h, Anchor::Dock), [Owner::Activity(id(expected))]);
+            h.input(Input::Leave);
+        }
+        let due = h.now + Duration::from_secs(3);
+        assert_eq!(h.stage.arbiter().next_deadline(), Some(due));
+        h.stage.expire(due - Duration::from_millis(1));
+        assert_eq!(owners(&h, Anchor::Dock), [Owner::Activity(id(expected))]);
+        h.stage.expire(due);
+        assert!(h.stage.arbiter().decision().dock.is_empty());
+        assert!(h.stage.can_navigate());
+    }
+}
+
+#[test]
+fn on_demand_navigation_respects_hidden_off_and_existing_targets() {
+    let mut h = two_on_demand(false);
+    h.input(Input::IdleVisible(false));
+    let denied = |h: &mut Host| {
+        h.ticks(180);
+        assert!(!h.stage.can_navigate());
+        h.input(Input::BeginNavigation);
+        assert!(!h.stage.navigating());
+        assert!(h.stage.arbiter().decision().dock.is_empty());
+        assert_eq!(h.stage.next_deadline(), None);
+    };
+    h.input(Input::Fullscreen(true));
+    denied(&mut h);
+    h.input(Input::Hidden(true));
+    h.input(Input::Fullscreen(false));
+    denied(&mut h);
+    h.input(Input::Hidden(false));
+    assert!(h.stage.can_navigate());
+    let mut off = manual_policy();
+    off.channels.insert(
+        "manual".into(),
+        ChannelPolicy::Activity {
+            resident: Residency::Off,
+        },
+    );
+    h.input(Input::Configure("test".into(), off));
+    denied(&mut h);
+    h.input(Input::Configure("test".into(), manual_policy()));
+    h.upsert(snapshot("resident", 1));
+    h.input(Input::BeginNavigation);
+    assert_eq!(owners(&h, Anchor::Dock), [Owner::Activity(id("resident"))]);
+    h.input(Input::EndNavigation);
+    h.input(Input::Command(HostCommand::End(id("resident"))));
+    h.input(alert("banner", "alert"));
+    h.input(Input::BeginNavigation);
+    assert!(h.stage.navigating());
+    assert_eq!(
+        h.stage.arbiter().decision().expanded,
+        Some(Owner::Alert(id("banner")))
+    );
+    assert!(h.stage.arbiter().decision().dock.is_empty());
+    h.input(Input::EndNavigation);
+    h.input(Input::Unload("test".into()));
+    denied(&mut h);
+}
+
+#[test]
 fn on_demand_keyboard_follows_the_visible_segment_and_an_absorbed_anchor_does_not_scroll() {
     use island_core::stage::NavigationKey;
 

@@ -709,6 +709,16 @@ impl Arbiter {
         }
     }
 
+    pub(crate) fn can_summon_on_demand(&self) -> bool {
+        self.decision.dock.is_empty()
+            && self.decision.expanded.is_none()
+            && self.allows_anchor_click()
+            && self
+                .activities
+                .values()
+                .any(|a| !a.detached && a.resident == Residency::OnDemand)
+    }
+
     pub fn click_idle(&mut self, now: Duration) {
         self.expire(now);
         if self.allows_anchor_click() && self.decision.dock.is_empty() {
