@@ -950,8 +950,14 @@ island.activity {id = "ready"}
             action("edit", None);
             assert!(matches!(update()?, PrefsUpdate::Page(p) if p.subview.is_some()));
             action("name", Some("工作"));
-            assert!(matches!(update()?, PrefsUpdate::Page(_)));
-            action("secret", Some(TOKEN));
+            let PrefsUpdate::Page(p) = update()? else {
+                anyhow::bail!("missing account form")
+            };
+            let PrefsNode::SecretInput { on_change, .. } = &p.subview.as_ref().unwrap().children[1]
+            else {
+                anyhow::bail!("missing credential input")
+            };
+            assert!(session.action(on_change.clone(), Some(SettingValue::String(TOKEN.into()))));
             let PrefsUpdate::Page(p) = update()? else {
                 anyhow::bail!("missing draft")
             };

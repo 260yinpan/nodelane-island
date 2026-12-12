@@ -1065,6 +1065,86 @@ fn invalid_trees_report_inline_errors_and_recover_on_the_same_vm() {
 }
 
 #[test]
+fn a_secret_cannot_be_forwarded_to_a_same_named_text_input_after_rebuild() {
+    let f = Fixture::new();
+    plugin(
+        &f,
+        r#"
+        local session
+        island.on("rebuild", function() session:set { plain = true } end)
+        island.preferences { mount = function(ctx)
+            session = ctx.session
+            return { actions = { edit = function(value) error(value) end },
+                view = function(s)
+                    if s.plain then
+                        return tab("plain", {p.text {value="", on_change="edit"}})
+                    end
+                    return tab("private", {p.secret {label="token", has_value=false,
+                        on_change="edit", on_clear=function() end}})
+                end }
+        end }
+    "#,
+    );
+    let mut host = f.start();
+    let s = open(&host);
+    let initial = page(&s);
+    let PrefsNode::SecretInput { on_change, .. } = &initial.tabs[0].children[0] else {
+        panic!()
+    };
+    custom(&host, "rebuild", None);
+    let secret = "old-credential";
+    assert!(s.action(on_change.clone(), Some(SettingValue::String(secret.into()))));
+    assert_eq!(page(&s).tabs[0].title, "plain");
+    assert!(
+        matches!(update(&s), PrefsUpdate::Failed(e) if e.contains("重试") && !e.contains(secret))
+    );
+    host.unload(PLUGIN);
+    assert!(host.drain().is_empty());
+}
+
+#[test]
+fn preferences_cannot_save_past_evicted_input_or_overflow() {
+    let f = Fixture::new();
+    let (entered, release) = (Gate::new(), Gate::new());
+    plugin(&f, &r#"
+        island.on("block", function() signal(ENTERED); wait(RELEASE) end)
+        island.preferences { mount = function(ctx)
+            local changed = false
+            return { actions = {
+                edit = function(value) changed = value == "new" end,
+                save = function() ctx.session:set { result = changed and "new" or "old" } end
+            }, view = function(s) return tab(s.result or "ready", {
+                p.secret {label="token", has_value=false, on_change="edit", on_clear=function() end},
+                p.action {label="save", on_click="save"}
+            }) end }
+        end }
+    "#.replace("ENTERED", &entered.raw().to_string()).replace("RELEASE", &release.raw().to_string()));
+    let mut host = f.start();
+    let s = open(&host);
+    let initial = page(&s);
+    let PrefsNode::SecretInput { on_change, .. } = &initial.tabs[0].children[0] else {
+        panic!()
+    };
+    let edit = || s.action(on_change.clone(), Some(SettingValue::String("new".into())));
+    custom(&host, "block", None);
+    entered.wait();
+    assert!(edit());
+    assert!(s.action(named("save"), None));
+    for _ in 0..512 {
+        custom(&host, "noise", None);
+    }
+    release.open();
+    assert_eq!(page(&s).tabs[0].title, "new");
+    custom(&host, "block", None);
+    entered.wait();
+    assert!((0..=256).any(|_| !edit()));
+    assert!(!s.action(named("save"), None));
+    assert_eq!(update(&s), PrefsUpdate::Closed);
+    release.open();
+    host.unload(PLUGIN);
+}
+
+#[test]
 fn secret_callback_errors_never_echo_the_input_in_pages_or_diagnostics() {
     let f = Fixture::new();
     f.install_fault_module();
@@ -1086,9 +1166,12 @@ fn secret_callback_errors_never_echo_the_input_in_pages_or_diagnostics() {
     );
     let mut host = f.start();
     let s = open(&host);
-    page(&s);
+    let initial = page(&s);
+    let PrefsNode::SecretInput { on_change, .. } = &initial.tabs[0].children[0] else {
+        panic!()
+    };
     let secret = "private-fixture-input C++ exception";
-    assert!(s.action(named("secret"), Some(SettingValue::String(secret.into()))));
+    assert!(s.action(on_change.clone(), Some(SettingValue::String(secret.into()))));
     assert!(
         matches!(update(&s), PrefsUpdate::Failed(e) if e.contains("credential input failed") && !e.contains(secret))
     );
@@ -1103,7 +1186,7 @@ fn secret_callback_errors_never_echo_the_input_in_pages_or_diagnostics() {
     );
     assert!(!logs.iter().any(|e| e.message.contains(secret)));
     assert!(s.action(
-        named("secret"),
+        on_change.clone(),
         Some(SettingValue::String("private-native-input".into()))
     ));
     let HostCommand::Alert(fatal) = next(&host) else {

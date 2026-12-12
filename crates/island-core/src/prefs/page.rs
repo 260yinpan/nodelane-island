@@ -73,6 +73,9 @@ pub struct Subview {
 pub enum ActionId {
     Named(String),
     Inline(u64),
+    // 凭据属性随页面快照和动作一起投递，重建后不能把旧输入转交给同名普通控件。
+    SecretNamed(String),
+    SecretInline(u64),
 }
 
 /// Missing payload denotes a button/reset. Inputs carry plain values, including collections

@@ -30,7 +30,7 @@ island.preferences {
           ctx.session:set { editing = true, name = ctx.settings.account.name or "" }
         end,
         name = function(value) ctx.session:set { name = value } end,
-        -- 宿主只报告输入回调及同步 view 的错误摘要；插件自己也不要记录密钥。
+        -- 重建后只转投同名凭据输入。宿主只报告错误摘要，插件也不要记录密钥。
         secret = function(value) key = value; ctx.session:set {} end,
         clear = function() key = false; ctx.session:set {} end,
         cancel = close,

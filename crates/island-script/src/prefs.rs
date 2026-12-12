@@ -224,22 +224,25 @@ impl Preferences {
             return Ok(());
         };
         let callback = live.actions.borrow().callbacks.get(&event.id).cloned();
+        let secret = matches!(
+            event.id,
+            ActionId::SecretNamed(_) | ActionId::SecretInline(_)
+        );
         if let Some(Some(callback)) = callback {
-            let payload = event
+            if secret {
+                live.error_target.set(ErrorTarget::SecretInput);
+            }
+            let result = event
                 .payload
                 .as_ref()
                 .map(|v| settings_value(lua, &setting_to_toml(v).map_err(Error::external)?))
-                .transpose()?;
-            if live.actions.borrow().secrets.contains(&event.id) {
-                live.error_target.set(ErrorTarget::SecretInput);
-            }
-            let result = callback
-                .call::<()>((payload, live.session.clone()))
+                .transpose()
+                .and_then(|payload| callback.call::<()>((payload, live.session.clone())))
                 .map_err(|e| live.page_error(e));
             live.error_target.set(ErrorTarget::Page);
             result?;
-        } else if callback.is_none() && matches!(event.id, ActionId::Inline(_)) {
-            // 内联动作仅属于产生它的页面；绝不能把旧点击转投给新页面上的同位置动作。
+        } else if callback.is_none() && (secret || matches!(event.id, ActionId::Inline(_))) {
+            // 内联动作只在原页面有效；凭据只允许转投给新页面的同名凭据输入。
             live.slot
                 .publish(PrefsUpdate::Failed("页面已更新，请重新确认后重试".into()));
         }

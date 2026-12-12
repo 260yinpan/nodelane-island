@@ -168,7 +168,6 @@ fn meter(t: Table) -> Result<Meter> {
 #[derive(Default)]
 pub(super) struct Actions {
     pub callbacks: HashMap<ActionId, Option<Function>>,
-    pub secrets: HashSet<ActionId>,
     pub on_close: Option<ActionId>,
 }
 
@@ -214,8 +213,18 @@ struct Decoder {
     ancestors: HashSet<usize>,
 }
 
+enum Binding {
+    Ordinary { enabled: bool },
+    Secret,
+}
+
 impl Decoder {
     fn callback(&mut self, t: &Table, field: &str, enabled: bool) -> Result<Option<ActionId>> {
+        self.bind(t, field, Binding::Ordinary { enabled })
+    }
+
+    fn bind(&mut self, t: &Table, field: &str, binding: Binding) -> Result<Option<ActionId>> {
+        let enabled = !matches!(binding, Binding::Ordinary { enabled: false });
         let (key, function) = match t.raw_get::<Value>(field)? {
             Value::Nil => return Ok(None),
             Value::String(name) => {
@@ -225,7 +234,11 @@ impl Decoder {
                 let function = named
                     .raw_get::<Option<Function>>(&*name)?
                     .ok_or_else(missing)?;
-                (ActionId::Named(name.to_owned()), function)
+                let key = match binding {
+                    Binding::Secret => ActionId::SecretNamed(name.to_owned()),
+                    _ => ActionId::Named(name.to_owned()),
+                };
+                (key, function)
             }
             Value::Function(f) => {
                 // 仅同页启用的取消按钮复用关闭动作。禁用按钮须有独立标记，不能覆盖返回入口。
@@ -240,7 +253,11 @@ impl Decoder {
                 let id = NEXT
                     .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
                     .expect("exhausted all inline preference action keys");
-                (ActionId::Inline(id), f)
+                let key = match binding {
+                    Binding::Secret => ActionId::SecretInline(id),
+                    _ => ActionId::Inline(id),
+                };
+                (key, f)
             }
             _ => {
                 return Err(Error::runtime(format!(
@@ -439,11 +456,9 @@ impl Decoder {
                     .ok_or_else(|| Error::runtime("missing has_value"))?,
                 masked_hint: t.raw_get("masked_hint")?,
                 placeholder: t.raw_get("placeholder")?,
-                on_change: {
-                    let key = self.key(&t, "on_change")?;
-                    self.actions.secrets.insert(key.clone());
-                    key
-                },
+                on_change: self
+                    .bind(&t, "on_change", Binding::Secret)?
+                    .ok_or_else(|| Error::runtime("missing on_change"))?,
                 on_clear: self.key(&t, "on_clear")?,
             },
             "range_pair" => {
@@ -457,7 +472,7 @@ impl Decoder {
                     high,
                     bounds: bounds(&t, low, high)?,
                     on_change: self.key(&t, "on_change")?,
-                    on_reset: self.callback(&t, "on_reset", true)?,
+                on_reset: self.callback(&t, "on_reset", true)?,
                 }
             }
             "page" | "subview" => {

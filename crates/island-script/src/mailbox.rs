@@ -240,9 +240,13 @@ impl Inbox {
 
     pub fn close_prefs(&self, id: PrefsSessionId) -> bool {
         let mut inbox = self.pending.lock().expect("inbox lock");
+        self.revoke(&mut inbox, id)
+    }
+
+    fn revoke(&self, inbox: &mut Incoming, id: PrefsSessionId) -> bool {
         if let Some(slot) = inbox.selected.take_if(|slot| slot.id == id) {
             slot.publish(PrefsUpdate::Closed);
-            return self.enqueue(&mut inbox, PluginEvent::PrefsClose(id));
+            return self.enqueue(inbox, PluginEvent::PrefsClose(id));
         }
         false
     }
@@ -253,6 +257,20 @@ impl Inbox {
         action: island_core::prefs::PrefsActionEvent,
     ) -> bool {
         let mut inbox = self.pending.lock().expect("inbox lock");
+        // 分别给 Settings、会话切换和一个可替换的普通事件留位。
+        // 连偏好动作本身也积压到上限时撤销整份草稿，禁止保存越过被拒绝的输入。
+        const MAX_ACTIONS: usize = CAPACITY - 3;
+        if inbox.queue.len() >= MAX_ACTIONS
+            && inbox
+                .queue
+                .iter()
+                .filter(|(_, e)| matches!(e, PluginEvent::PrefsAction(..)))
+                .count()
+                >= MAX_ACTIONS
+        {
+            self.revoke(&mut inbox, id);
+            return false;
+        }
         inbox.selected.as_ref().is_some_and(|slot| slot.id == id)
             && self.enqueue(&mut inbox, PluginEvent::PrefsAction(id, action))
     }
@@ -302,19 +320,17 @@ impl Inbox {
         }
         let previous = match &event {
             PluginEvent::Presentation(id, _) => queue
-                .iter_mut()
-                .find(|(_, e)| matches!(e, PluginEvent::Presentation(other, _) if other == id)),
+                .iter()
+                .position(|(_, e)| matches!(e, PluginEvent::Presentation(other, _) if other == id)),
             PluginEvent::Settings(_) => queue
-                .iter_mut()
-                .find(|(_, e)| matches!(e, PluginEvent::Settings(_))),
+                .iter()
+                .position(|(_, e)| matches!(e, PluginEvent::Settings(_))),
             _ => None,
         };
-        if let Some((_, slot)) = previous {
-            *slot = event;
-            return;
-        }
-        if queue.len() == CAPACITY {
-            // Settings 和偏好会话各自至多占一项，满队列必有可挤出的普通事件。
+        if let Some(index) = previous {
+            // 合并保留最新投递序号，不能借被覆盖事件的位置越过 Alert 结束回执。
+            queue.remove(index);
+        } else if queue.len() == CAPACITY {
             let index = queue
                 .iter()
                 .position(|(_, e)| {
@@ -323,9 +339,10 @@ impl Inbox {
                         PluginEvent::Settings(_)
                             | PluginEvent::PrefsOpen(_)
                             | PluginEvent::PrefsClose(_)
+                            | PluginEvent::PrefsAction(..)
                     )
                 })
-                .expect("at most two protected inbox events");
+                .expect("队列为可替换事件保留了一个位置");
             if let Some((_, PluginEvent::Preview(job))) = queue.remove(index) {
                 job.complete(Err(PreviewUnavailable::Failed(INBOX_FULL.into())));
             }
@@ -843,6 +860,24 @@ impl Sender {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merged_events_cannot_overtake_an_alert_outcome() {
+        let inbox = Inbox::new().unwrap();
+        let id = AlertId::new("test", "ended");
+        inbox.track_alert(&id, Some(1));
+        let post = || {
+            assert!(inbox.push(PluginEvent::Settings(Default::default())));
+            assert!(inbox.push(PluginEvent::Presentation("activity".into(), None)));
+        };
+        post();
+        assert!(inbox.push(PluginEvent::AlertEnded(id, 1, AlertEndReason::User)));
+        post();
+        assert!(matches!(inbox.pop(), Some(PluginEvent::AlertEnded(..))));
+        assert!(matches!(inbox.pop(), Some(PluginEvent::Settings(_))));
+        assert!(matches!(inbox.pop(), Some(PluginEvent::Presentation(..))));
+        assert!(inbox.pop().is_none());
+    }
 
     #[test]
     fn alert_slots_preserve_order_and_discard_superseded_or_duplicate_outcomes() {
