@@ -401,6 +401,9 @@ mod tests {
             Some(12)
         );
         assert!(router.diagnostics().config_error.is_none());
+        writers.config.scanned();
+        writers.config.overrides()?;
+        assert!(router.diagnostics().writer_error.is_some());
         supervisor.shutdown()?;
         Ok(())
     }
@@ -581,6 +584,12 @@ island.activity {id="ready"}
             thread::yield_now();
         }
         assert!(store.has("orphan")?);
+        // 凭据删完后若记录文件仍被占用，下一次重扫只需补删记录并撤下错误横幅。
+        assert!(writers.config.overrides().is_err());
+        let record = fs::File::options()
+            .read(true)
+            .share_mode(1)
+            .open(&backlog)?;
         // 恢复空串引用，并用共享锁确保同一键的磁盘引用与待写引用在复核时确实不同。
         fs::write(&path, format!("{section}token=''\nother='saved'\n"))?;
         let pinned = fs::File::options().read(true).share_mode(1).open(&path)?;
@@ -598,9 +607,14 @@ island.activity {id="ready"}
         }
         // 下一条命令返回后再看文件，避免在 Windows 删除挂起期间探测路径收到拒绝访问。
         writers.config.overrides()?;
-        assert!(!backlog.try_exists()? && !store.has("earlier")?);
-        assert!(store.has("token")? && store.has("saved")? && store.has("pending")?);
+        assert!(backlog.try_exists()? && routes.diagnostics().writer_error.is_some());
+        drop(record);
         drop(pinned);
+        writers.config.scanned();
+        writers.config.overrides()?;
+        assert!(!backlog.try_exists()? && !store.has("earlier")?);
+        assert!(routes.diagnostics().writer_error.is_none());
+        assert!(store.has("token")? && store.has("saved")? && store.has("pending")?);
         supervisor.shutdown()?;
         Ok(())
     }
@@ -875,7 +889,12 @@ ack("ready")
         );
 
         let broken = "# repairing\r\n[plugins.roundtrip\r\n";
+        writers
+            .config
+            .set_setting("roundtrip", "amount", &5.into(), Some(&14.into()))?;
         fs::write(&file, broken)?;
+        // 让实时推送和写盘都遇到写保护，再只靠 WatchSet 恢复。
+        thread::sleep(Duration::from_millis(400));
         assert!(edit(16));
         wait("refused")?;
         let error = supervisor
@@ -884,7 +903,16 @@ ack("ready")
             .context("missing write protection")?;
         assert_eq!(error.path, file);
         assert_eq!(error.line, Some(2));
+        assert!(writers.config.overrides().is_err());
+        assert!(routes.diagnostics().writer_error.is_some());
         assert_eq!(fs::read(&file)?, broken.as_bytes());
+        fs::write(&file, saved)?;
+        wait("live-14")?;
+        let pending = writers.config.overrides()?;
+        assert_eq!(fs::read_to_string(&file)?.parse::<toml::Table>()?, pending);
+        let recovered = routes.diagnostics();
+        assert!(recovered.config_error.is_none());
+        assert!(recovered.writer_error.is_none());
         fs::write(
             &file,
             "# repaired\r\n[plugins.roundtrip.settings]\r\namount = 18 # note\r\n",

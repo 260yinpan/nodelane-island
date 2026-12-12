@@ -498,6 +498,7 @@ fn debounce_merges_keys_reads_pending_and_validates_against_latest_disk() -> Res
     writer.submit(vec![set_number("critical", 11)])?;
     let last = Instant::now();
     writer.submit(vec![set_number("low", 12)])?;
+    writer.scanned();
     let pending = writer.settings_overrides("meter")?;
     assert_eq!(pending["critical"], int(11));
     assert_eq!(pending["low"], int(12));
@@ -696,7 +697,8 @@ fn a_later_valid_value_cannot_publish_half_an_obsolete_batch_and_io_is_retryable
     assert!(reported.try_recv().is_err());
     drop(lock);
 
-    assert!(writer.flush()?);
+    writer.scanned();
+    writer.overrides()?;
     let error = reported.try_recv()?;
     let Some(TransactionError::SchemaChanged { paths, .. }) = error.downcast_ref() else {
         panic!("{error:#}");
@@ -747,7 +749,8 @@ fn external_conflict_preserves_cross_plugin_transaction_while_independent_edits_
     assert!(saved["plugins"]["b"]["settings"].get("coupled").is_none());
     assert_eq!(writer.settings_overrides("a")?["critical"], int(18));
     write_setting(&path, "a", "low", &int(20), Some(&int(19)))?;
-    assert!(writer.flush()?);
+    writer.scanned();
+    writer.overrides()?;
     let saved: Table = fs::read_to_string(path)?.parse()?;
     assert_eq!(saved["plugins"]["a"]["settings"]["critical"], int(18));
     assert_eq!(saved["plugins"]["b"]["settings"]["coupled"], int(3));
@@ -946,7 +949,13 @@ fn failed_batch_reports_line_or_constraint_and_keeps_pending_until_repair() -> R
         &path,
         "[plugins.meter.settings]\nlow = 11 # manual change\n",
     )?;
-    assert!(format!("{:#}", writer.flush().unwrap_err()).contains("low < critical"));
+    writer.scanned();
+    let error = rx.recv_timeout(Duration::from_secs(5))?;
+    assert!(matches!(
+        error.downcast_ref::<TransactionError>(),
+        Some(TransactionError::ExternalConflict { .. })
+    ));
+    assert!(format!("{error:#}").contains("low < critical"));
     assert_eq!(
         fs::read_to_string(&path)?,
         "[plugins.meter.settings]\nlow = 11 # manual change\n"
@@ -985,14 +994,71 @@ fn repairing_syntax_delivers_settings_withheld_at_the_live_deadline() -> Result<
     );
     assert!(received.try_recv().is_err());
 
-    fs::write(&path, "[plugins.meter.settings]\ncritical=16\n")?;
-    assert!(writer.flush()?);
+    fs::write(&path, "[plugins.meter.settings]\ncritical=16 # 保留\n")?;
+    writer.scanned();
+    // 用下一条只读命令等写入线程处理完重扫，不能靠显式写盘或退出触发恢复。
+    let pending = writer.settings_overrides("meter")?;
+    let saved = fs::read_to_string(&path)?;
+    assert!(saved.contains("critical=16 # 保留"));
+    assert_eq!(
+        saved.parse::<Table>()?["plugins"]["meter"]["settings"],
+        Value::Table(pending)
+    );
     let snapshot = received.try_recv()?;
     assert_eq!(snapshot.touched, ["low"]);
     assert_eq!(snapshot.effective["critical"], int(16));
     assert_eq!(snapshot.overrides["low"], int(18));
-    assert!(!writer.flush()?);
+    writer.scanned();
+    writer.overrides()?;
+    assert!(reported.try_recv().is_err());
     assert!(received.try_recv().is_err());
+    Ok(())
+}
+
+#[test]
+fn repair_retries_only_live_settings_when_disk_was_flushed_early() -> Result<()> {
+    let f = Fixture::new()?;
+    let path = f.config();
+    let (live, received) = mpsc::channel();
+    let (errors, reported) = mpsc::channel();
+    let writer = ConfigWriter::start(
+        path.clone(),
+        thresholds,
+        move |_, snapshot| live.send(snapshot).unwrap(),
+        move |e| errors.send(e).unwrap(),
+    )?;
+    writer.submit(vec![
+        set_number("low", 18),
+        ConfigEdit::setting("second", "low", &int(20), Some(&int(19))),
+    ])?;
+    assert!(writer.flush()?);
+    fs::write(&path, "[unfinished")?;
+    assert!(
+        reported
+            .recv_timeout(Duration::from_secs(5))?
+            .is::<SyntaxError>()
+    );
+    assert!(received.try_recv().is_err());
+
+    // TOML 语法恢复时，一个插件的 Settings 仍可能不是表，不能拖累其余插件。
+    let partial = "plugins.meter.settings = 0\nplugins.second.settings.low = 19\n";
+    fs::write(&path, partial)?;
+    writer.scanned();
+    writer.overrides()?;
+    assert_eq!(received.try_recv()?.effective["low"], int(19));
+    assert!(
+        reported
+            .try_recv()?
+            .to_string()
+            .contains("must be a TOML table")
+    );
+    let repaired = partial.replace("settings = 0", "settings.low = 17 # 外部修改");
+    fs::write(&path, &repaired)?;
+    writer.scanned();
+    writer.overrides()?;
+    assert_eq!(received.try_recv()?.effective["low"], int(17));
+    assert!(received.try_recv().is_err());
+    assert_eq!(fs::read_to_string(path)?, repaired);
     Ok(())
 }
 
@@ -1040,7 +1106,9 @@ fn external_save_during_validation_is_never_replaced_with_the_stale_candidate() 
         );
         assert_eq!(fs::read_to_string(&path)?, "# external\n[bad");
         fs::write(&path, "unrelated = true # repaired\n")?;
-        assert!(writer.flush()?);
+        writer.scanned();
+        writer.overrides()?;
+        assert!(live_rx.try_recv().is_err());
         let saved = fs::read_to_string(&path)?;
         assert!(saved.contains("unrelated = true # repaired\n"));
         assert_eq!(
