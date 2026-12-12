@@ -192,6 +192,33 @@ fn scrubbing_across_and_beyond_both_ends_never_selects_or_tears_out_on_release()
 }
 
 #[test]
+fn a_fading_track_cannot_confirm_the_preview_after_the_sixth_item_ends() {
+    for reduced in [false, true] {
+        let mut h = timers(6, reduced);
+        let card = open(&mut h);
+        let point = Point::new(card.midpoint().x, card.y + 74.);
+        h.input(Input::Command(HostCommand::End(id("T6"))));
+        h.tick();
+        let mut fading = false;
+        h.stage.draw_commands(|cmd| {
+            if *cmd.blob == CARD && cmd.progress.is_some() && cmd.opacity > 0. {
+                assert!(!cmd.interactive);
+                fading = true;
+            }
+        });
+        assert!(fading);
+        h.input(left_down(point));
+        assert!(!h.stage.pointer_captured());
+        h.input(Input::Up(point));
+        assert!(h.stage.selector_open());
+        assert_eq!(h.stage.presentation(&id("T1")), Some(Presentation::Compact));
+        h.ticks(180);
+        h.click(point);
+        assert_eq!(h.stage.presentation(&id("T2")), Some(Presentation::Compact));
+    }
+}
+
+#[test]
 fn cancel_and_external_capture_loss_end_the_whole_gesture() {
     for cancel in [
         Input::OutsideDown,
@@ -434,6 +461,65 @@ fn eliding_an_id_equal_to_the_plugin_or_channel_must_not_make_two_choices_identi
     h.input(Input::Wheel { point, delta: 120 });
     h.ticks(180);
     assert_eq!(labels(&h), ["timer", "clock · test/clock"]);
+}
+
+#[test]
+fn final_labels_distinguish_literal_slashes_and_multiple_differences_after_a_long_prefix() {
+    use island_core::layout::TextMeasurer;
+    for (width, prefix, suffixes) in [
+        (800., "", &["clock", "timer", "test/timer"][..]),
+        (
+            232.,
+            "项目工作日历每日任务",
+            &["甲组早场", "甲组晚场", "乙组早场", "乙组晚场"][..],
+        ),
+        (
+            232.,
+            "workday-tasks/",
+            &[
+                "groupA-morning-meeting-early",
+                "groupA-morning-meeting-late",
+                "groupB-morning-meeting-early",
+                "groupB-morning-meeting-late",
+            ][..],
+        ),
+    ] {
+        let mut h = Host::new(true);
+        let work = Rect::new(0., 0., width, 360.);
+        h.input(Input::Viewport(Viewport {
+            monitor: work,
+            work,
+        }));
+        let mut p = policy();
+        p.name = Some("clock".into());
+        p.channel_meta.clear();
+        h.input(Input::Configure("test".into(), p));
+        for (rank, suffix) in suffixes.iter().enumerate() {
+            let mut a = timer(rank as u8);
+            a.id = id(&format!("{}{suffix}", prefix.repeat(4)));
+            h.upsert(a);
+        }
+        h.ticks(180);
+        h.click(h.center(Anchor::Dock));
+        h.ticks(180);
+        let card = open(&mut h);
+        let mut distinct = std::collections::HashSet::new();
+        for _ in suffixes {
+            let lines = labels(&h);
+            assert!(
+                Monospace
+                    .measure(&lines[1], TextStyle::Subtitle, f32::MAX, 1)
+                    .width
+                    <= card.width - 36.
+            );
+            assert!(distinct.insert(lines.clone()), "{lines:?}");
+            h.input(Input::Wheel {
+                point: card.midpoint(),
+                delta: 120,
+            });
+            h.ticks(180);
+        }
+    }
 }
 
 #[test]

@@ -1,5 +1,6 @@
 use super::*;
 use crate::view::TextStyle;
+use std::collections::HashSet;
 
 const CARD: BlobId = BlobId::Expanded(Anchor::Dock);
 const MORE: Owner = Owner::Overflow(Anchor::Dock);
@@ -19,6 +20,8 @@ impl Choice {
 
 pub(super) struct Selector {
     choices: Vec<Choice>,
+    labels: Vec<(String, String)>,
+    room: f32,
     index: usize,
     pub(super) scrubbing: bool,
 }
@@ -37,94 +40,144 @@ impl Selector {
         (count >= 6).then(|| self.index as f32 / (count - 1) as f32)
     }
 
-    fn subtitle(&self, item: &Choice) -> String {
-        let plugin = if item.plugin == item.channel {
-            ""
-        } else {
-            &item.plugin
-        };
-        let mut same = self
-            .choices
-            .iter()
-            .filter(|other| {
-                other.plugin == item.plugin && other.channel == item.channel && other.id != item.id
-            })
-            .peekable();
-        if same.peek().is_none() {
-            return plugin.to_owned();
+    fn layout(&mut self, width: f32, text: &dyn TextMeasurer) -> Layout {
+        let room = layout::selector_row(ExpandedTier::S.dimensions(width).0).width;
+        // 只在候选或可用宽度变化时重排整组文案，扫选时直接取当前项。
+        if self.labels.is_empty() || self.room != room {
+            self.labels = labels(&self.choices, room, text);
+            self.room = room;
         }
-        // 先去掉与标题或插件名相同的字，再比较可见标识。两项都被省去时也须消歧。
-        let short = item.visible_id();
-        let name = if same.any(|other| other.visible_id() == short) {
-            format!("{}/{}", item.id.plugin, item.id.id)
-        } else if let Some(id) = short {
-            id.to_owned()
-        } else {
-            return plugin.to_owned();
-        };
-        if plugin.is_empty() {
-            name
-        } else {
-            format!("{plugin} · {name}")
+        let (title, subtitle) = &self.labels[self.index];
+        layout::selector(width, title, subtitle, self.progress(), text)
+    }
+}
+
+fn duplicates(rows: &[(String, String)]) -> Vec<Vec<usize>> {
+    let mut groups = BTreeMap::new();
+    for (i, row) in rows.iter().enumerate() {
+        groups.entry(row).or_insert_with(Vec::new).push(i);
+    }
+    groups.into_values().filter(|g| g.len() > 1).collect()
+}
+
+fn common_prefix<'a>(mut names: impl Iterator<Item = &'a str>) -> usize {
+    let first = names.next().unwrap_or_default();
+    let end = names.fold(first.len(), |end, name| {
+        first
+            .bytes()
+            .take(end)
+            .zip(name.bytes())
+            .take_while(|(a, b)| a == b)
+            .count()
+    });
+    first.floor_char_boundary(end)
+}
+
+fn labels(choices: &[Choice], room: f32, text: &dyn TextMeasurer) -> Vec<(String, String)> {
+    let mut raw: Vec<_> = choices
+        .iter()
+        .map(|c| {
+            let plugin = if c.plugin == c.channel { "" } else { &c.plugin };
+            (c.channel.to_string(), plugin.to_owned())
+        })
+        .collect();
+    for group in duplicates(&raw) {
+        // 同组统一使用短标识或完整标识，避免字面量「test/timer」与补全后的标识撞名。
+        let mut seen = HashSet::new();
+        let qualify = group.iter().any(|&i| !seen.insert(choices[i].visible_id()));
+        for i in group {
+            let c = &choices[i];
+            let name = if qualify {
+                format!("{}/{}", c.id.plugin, c.id.id)
+            } else if let Some(id) = c.visible_id() {
+                id.to_owned()
+            } else {
+                continue;
+            };
+            if !raw[i].1.is_empty() {
+                raw[i].1.push_str(" · ");
+            }
+            raw[i].1.push_str(&name);
         }
     }
 
-    fn layout(&self, width: f32, text: &dyn TextMeasurer) -> Layout {
-        let item = self.front();
-        let room = layout::selector_row(ExpandedTier::S.dimensions(width).0).width;
-        let fit = |mut value: String, style| {
-            let measure = |s| text.measure(s, style, f32::MAX, 1).width;
-            if measure(&value) <= room {
-                return value;
+    let fits = |s: &str, style| text.measure(s, style, f32::MAX, 1).width <= room;
+    let fit = |value: &str, style, tail: usize| {
+        if fits(value, style) {
+            return value.to_owned();
+        }
+        // 用最终排版串测量，避免 DirectWrite 再次尾省略掉已保留的差异。
+        let (prefix, suffix) = value.split_at(tail);
+        let split = !suffix.is_empty() && !fits(&format!("…{suffix}"), style);
+        let part = if split { suffix } else { prefix };
+        let mut cuts: Vec<_> = part.char_indices().map(|(i, _)| i).collect();
+        cuts.push(part.len());
+        let candidate = |n: usize| {
+            if split {
+                // 差异段本身也超宽时保留两端，避免只看到组别、看不到场次。
+                let head = &part[..cuts[n.div_ceil(2)]];
+                let tail = &part[cuts[cuts.len() - 1 - n / 2]..];
+                format!("…{head}…{tail}")
+            } else {
+                format!("{}…{suffix}", &prefix[..cuts[n]])
             }
-            // 默认尾省略会截掉同名项的区别。只在超宽时查找最长公共前缀，
-            // 省略其中一段，给首个不同的字及其后缀留位。
-            let common = self
-                .choices
-                .iter()
-                .filter_map(|other| {
-                    let peer = if style == TextStyle::Title {
-                        other.channel.to_string()
-                    } else if other.channel == item.channel {
-                        self.subtitle(other)
-                    } else {
-                        return None;
-                    };
-                    (value != peer).then(|| {
-                        value
-                            .bytes()
-                            .zip(peer.bytes())
-                            .take_while(|(a, b)| a == b)
-                            .count()
-                    })
-                })
-                .max()
-                .unwrap_or(0);
-            let mut tail = value.floor_char_boundary(common);
-            let distinct = value.ceil_char_boundary((tail + 1).min(value.len()));
-            if measure(&value[..distinct]) + measure("…") <= room {
-                return value;
-            }
-            // 插件名很长、标识较短时，保留整个「 · 标识」，而非只留下末字。
-            if style == TextStyle::Subtitle
-                && item.plugin != item.channel
-                && tail > item.plugin.len()
-                && measure("…") + measure(&value[item.plugin.len()..]) <= room
-            {
-                tail = item.plugin.len();
-            }
-            if tail > 0 {
-                let available = room - measure("…") - measure(&value[tail..]);
-                let boundaries: Vec<_> = value[..tail].char_indices().map(|(i, _)| i).collect();
-                let keep = boundaries.partition_point(|&i| measure(&value[..i]) <= available);
-                value.replace_range(boundaries[keep.saturating_sub(1)]..tail, "…");
-            }
-            value
         };
-        let title = fit(item.channel.to_string(), TextStyle::Title);
-        let subtitle = fit(self.subtitle(item), TextStyle::Subtitle);
-        layout::selector(width, &title, &subtitle, self.progress(), text)
+        let mut low = 0;
+        let mut high = cuts.len() - 1;
+        while low < high {
+            let n = (low + high).div_ceil(2);
+            if fits(&candidate(n), style) {
+                low = n;
+            } else {
+                high = n - 1;
+            }
+        }
+        candidate(low)
+    };
+    let mut visible = Vec::with_capacity(raw.len());
+    for (i, (title, sub)) in raw.iter().enumerate() {
+        let c = &choices[i];
+        // 长插件名优先让位给完整的「 · 标识」。
+        let tail = if c.plugin != c.channel
+            && sub.len() > c.plugin.len()
+            && !fits(sub, TextStyle::Subtitle)
+            && fits(&format!("…{}", &sub[c.plugin.len()..]), TextStyle::Subtitle)
+        {
+            c.plugin.len()
+        } else {
+            sub.len()
+        };
+        visible.push((
+            fit(title, TextStyle::Title, title.len()),
+            fit(sub, TextStyle::Subtitle, tail),
+        ));
     }
+    for group in duplicates(&visible) {
+        // 只略去整组共有的部分。逐对找最长前缀会把「甲组早场 / 乙组早场」都缩成「…早场」。
+        let title = common_prefix(group.iter().map(|&i| raw[i].0.as_str()));
+        let sub = common_prefix(group.iter().map(|&i| raw[i].1.as_str()));
+        for i in group {
+            visible[i] = (
+                fit(&raw[i].0, TextStyle::Title, title),
+                fit(&raw[i].1, TextStyle::Subtitle, sub),
+            );
+        }
+    }
+    // 插件名也可能含有「 · 」分隔符；成对文案仍撞名时直接显示唯一的 ActivityId。
+    for group in duplicates(&visible) {
+        let names: Vec<_> = group
+            .iter()
+            .map(|&i| {
+                let id = &choices[i].id;
+                format!("{}/{}", id.plugin, id.id)
+            })
+            .collect();
+        let prefix = common_prefix(names.iter().map(String::as_str));
+        for (i, name) in group.into_iter().zip(names) {
+            visible[i].1 = fit(&name, TextStyle::Subtitle, prefix);
+        }
+    }
+    visible
 }
 
 impl<M: TextMeasurer> Stage<M> {
@@ -193,6 +246,7 @@ impl<M: TextMeasurer> Stage<M> {
                 // 热更重排只跟随原 ActivityId；取消按压与扫选，不能让松手落到新内容。
                 selector.index = choices.iter().position(|c| c.id == selector.front().id)?;
                 selector.choices = choices;
+                selector.labels.clear();
                 self.pressed = None;
                 self.wheel_delta = 0;
                 // 即使重排后前景和进度都没变，也要按拖动结束时的真实位置恢复阅读倒计时。
@@ -208,6 +262,8 @@ impl<M: TextMeasurer> Stage<M> {
                 .map_or(0, |i| (i + 1) % choices.len());
             self.selector = Some(Selector {
                 choices,
+                labels: Vec::new(),
+                room: 0.,
                 index,
                 scrubbing: false,
             });
@@ -217,7 +273,7 @@ impl<M: TextMeasurer> Stage<M> {
             .monitor
             .width
             .min(self.viewport.work.width + 16.);
-        Some(self.selector.as_ref()?.layout(width, &self.measurer))
+        Some(self.selector.as_mut()?.layout(width, &self.measurer))
     }
 
     pub(super) fn turn_card(&mut self, reverse: bool) {
@@ -235,8 +291,18 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     fn track_rect(&self) -> Option<Rect> {
-        self.selector.as_ref()?.progress()?;
-        let (bar, opacity) = layout::selector_track(self.body(&CARD)?.contour(self.reduced).rect());
+        let body = self.body(&CARD)?;
+        if self.selector.as_ref()?.progress().is_none() {
+            // 热删到不足六项后，退场轨道仍遮挡前景；随最后一帧墨迹一起放开热区。
+            let mut fading = false;
+            self.content.draw(body, self.reduced, |cmd| {
+                fading |= *cmd.owner == MORE && cmd.progress.is_some();
+            });
+            if !fading {
+                return None;
+            }
+        }
+        let (bar, opacity) = layout::selector_track(body.contour(self.reduced).rect());
         (bar.width > 0. && opacity > 0.)
             .then(|| Rect::new(bar.x, bar.midpoint().y - 10., bar.width, 20.))
     }
@@ -289,8 +355,12 @@ impl<M: TextMeasurer> Stage<M> {
                     self.close();
                 } else if self.track_rect().is_some_and(|r| r.contains(p.x, p.y)) {
                     self.wheel_delta = 0;
-                    self.selector.as_mut().expect("open selector").scrubbing = true;
-                    self.scrub(p);
+                    if let Some(s) = &mut self.selector
+                        && s.progress().is_some()
+                    {
+                        s.scrubbing = true;
+                        self.scrub(p);
+                    }
                 } else {
                     return false;
                 }
