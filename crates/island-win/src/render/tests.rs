@@ -945,8 +945,9 @@ fn fifty_detach_fuse_cycles_reuse_gpu_pool_and_windows_handles() -> Result<()> {
     use island_core::stage::StageEvent;
     use std::time::SystemTime;
     use windows::Win32::{
+        Foundation::{ERROR_SUCCESS, GetLastError, SetLastError},
         System::Threading::{
-            GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources,
+            GR_GDIOBJECTS, GR_GDIOBJECTS_PEAK, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources,
             GetProcessHandleCount,
         },
         UI::Input::Ime::ImmDisableIME,
@@ -1036,7 +1037,14 @@ fn fifty_detach_fuse_cycles_reuse_gpu_pool_and_windows_handles() -> Result<()> {
             let local = used(DXGI_MEMORY_SEGMENT_GROUP_LOCAL);
             let nonlocal = used(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL);
             drop(adapter);
+            // SetWindowRgn 把 HRGN 交给 USER32 后进程可不持有任何 GDI 对象。
+            // 零值也可能表示查询失败，须核对错误码和本轮进程确实出现过的峰值。
+            SetLastError(ERROR_SUCCESS);
             let gdi = GetGuiResources(process, GR_GDIOBJECTS);
+            if gdi == 0 {
+                GetLastError().ok()?;
+                assert_ne!(GetGuiResources(process, GR_GDIOBJECTS_PEAK), 0);
+            }
             let user = GetGuiResources(process, GR_USEROBJECTS);
             let mut handles = 0;
             GetProcessHandleCount(process, &mut handles)?;
@@ -1201,7 +1209,7 @@ fn fifty_detach_fuse_cycles_reuse_gpu_pool_and_windows_handles() -> Result<()> {
     assert!(
         [&at55, &at105, &at155]
             .iter()
-            .all(|s| s.gdi > 0 && s.user > 0 && s.process > 0)
+            .all(|s| s.user > 0 && s.process > 0)
     );
     assert!(
         at155.process <= at105.process && at155.user <= at105.user,
