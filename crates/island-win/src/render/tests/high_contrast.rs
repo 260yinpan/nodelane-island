@@ -89,6 +89,68 @@ fn export(scale: f32, scene: &str, frames: Vec<(&'static str, Pixels)>) -> TestR
 }
 
 #[test]
+fn decorative_arcs_stay_behind_the_expansion_and_outside_its_hits() -> TestResult {
+    let mut d = Desktop::new(2., false)?;
+    let mut views = ActivityViews::default();
+    views.expanded.size = island_core::activity::ExpandedSize::S;
+    d.activity("front", 1, views);
+    d.settle();
+    d.open();
+    d.settle();
+    for palette in [None, Some(LIGHT)] {
+        d.input(Input::HighContrast(palette));
+        let before = d.capture(None)?;
+        let mut frame = Frame {
+            high_contrast: palette,
+            blobs: d.stage.frame().blobs.clone(),
+            clusters: d.stage.frame().clusters.clone(),
+        };
+        // 只改变装饰层数，使用同一条交换链和同一份前景内容检查背弧。
+        let i = frame
+            .blobs
+            .iter()
+            .position(|b| b.id == BlobId::Expanded(Anchor::Dock))
+            .unwrap();
+        let r = frame.blobs[i].contour.rect();
+        let sample = |y| Point::new(r.midpoint().x, r.bottom() + y);
+        let surface = d.gpu.order[0];
+        let origin = d.gpu.pool[surface].offset.unwrap();
+        let mut shots = vec![("plain", before)];
+        for (depth, reveal, name) in [(1, 1., "one"), (2, 0.5, "turn"), (2, 1., "two")] {
+            frame.blobs[i].stack_depth = depth;
+            frame.blobs[i].stack_reveal = reveal;
+            let c = Constants::from_cluster(&frame, &frame.clusters[0], d.scale, origin);
+            d.gpu.paint(&d.stage, 0, surface, &c, None)?;
+            let image = d.gpu.capture(d.extent)?;
+            let bottom = 6. * f32::from(depth) * reveal;
+            assert!(frame.hit(sample(bottom - 2.5)).is_none());
+            assert_eq!(
+                d.pixel(&image, sample(bottom - 2.5)),
+                palette.map_or([0, 0, 0, 255], |p| bgra(p.window))
+            );
+            assert!(d.pixel(&image, sample(bottom + 1.))[3] < 255);
+            let rim = d.pixel(&image, sample(bottom - 0.5));
+            if let Some(p) = palette {
+                assert_eq!(rim, bgra(p.window_text));
+            } else {
+                assert!((20..=22).contains(&rim[0]), "{rim:?}");
+            }
+            shots.push((name, image));
+        }
+        export(
+            d.scale,
+            if palette.is_some() {
+                "arcs-light"
+            } else {
+                "arcs"
+            },
+            shots,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
 fn normal_expanded_button_and_shadow() -> TestResult {
     for scale in SCALES {
         let mut d = expanded(scale)?;
