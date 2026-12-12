@@ -994,19 +994,23 @@ fn repairing_syntax_delivers_settings_withheld_at_the_live_deadline() -> Result<
     );
     assert!(received.try_recv().is_err());
 
-    fs::write(&path, "[plugins.meter.settings]\ncritical=16 # 保留\n")?;
+    // 同键的两个值均合法时，已接受的界面值优先；其它手写键和原注释必须保留。
+    fs::write(
+        &path,
+        "[plugins.meter.settings]\nlow=15 # 阈值\ncritical=14 # 保留\n",
+    )?;
     writer.scanned();
     // 用下一条只读命令等写入线程处理完重扫，不能靠显式写盘或退出触发恢复。
     let pending = writer.settings_overrides("meter")?;
     let saved = fs::read_to_string(&path)?;
-    assert!(saved.contains("critical=16 # 保留"));
+    assert!(saved.contains("low=18 # 阈值\ncritical=14 # 保留"));
     assert_eq!(
         saved.parse::<Table>()?["plugins"]["meter"]["settings"],
         Value::Table(pending)
     );
     let snapshot = received.try_recv()?;
     assert_eq!(snapshot.touched, ["low"]);
-    assert_eq!(snapshot.effective["critical"], int(16));
+    assert_eq!(snapshot.effective["critical"], int(14));
     assert_eq!(snapshot.overrides["low"], int(18));
     writer.scanned();
     writer.overrides()?;
