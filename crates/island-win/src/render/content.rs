@@ -25,7 +25,7 @@ use windows::{
         Graphics::{
             Direct2D::{Common::*, *},
             Direct3D11::*,
-            Dxgi::{Common::*, IDXGIDevice, IDXGIResource1},
+            Dxgi::{Common::*, IDXGIResource1},
         },
     },
     core::{Interface, Result},
@@ -256,11 +256,10 @@ pub(crate) struct Painter {
 }
 
 impl Painter {
-    pub fn new(dxgi: &IDXGIDevice, layouts: TextLayouts, scale: f32) -> Result<Self> {
+    pub fn new(device: &ID2D1Device, layouts: TextLayouts, scale: f32) -> Result<Self> {
         // SAFETY: Resources share the UI thread's D2D device context.
         unsafe {
-            let dc = D2D1CreateDevice(dxgi, None)?
-                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            let dc = device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             dc.SetDpi(96. * scale, 96. * scale);
             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let solid = dc.CreateSolidColorBrush(&color(Color::TEXT_PRIMARY, 1.), None)?;
