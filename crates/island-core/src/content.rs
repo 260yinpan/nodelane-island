@@ -325,6 +325,24 @@ impl Content {
         self.tracks.retain(|t| &t.owner != owner);
     }
 
+    pub fn snap_selector_labels(&mut self) {
+        // 扫选可能比 blur 的入场延迟更快。清掉旧字，只让当前文案立即就位，保留进度弹簧。
+        self.tracks.retain_mut(|t| {
+            if t.owner != Owner::Overflow(Anchor::Dock) || !matches!(t.item.paint, Paint::Text(_)) {
+                return true;
+            }
+            if !t.live {
+                return false;
+            }
+            t.start = None;
+            t.geom.snap_to_target();
+            t.alpha.snap(t.item.opacity);
+            t.scale.snap(1.);
+            t.blur.snap(0.);
+            true
+        });
+    }
+
     pub fn retain_hidden_owners(&mut self, arbiter: &Arbiter) {
         self.tracks.retain(|t| match &t.owner {
             Owner::Overflow(_) => false,

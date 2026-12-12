@@ -312,13 +312,23 @@ impl<M: TextMeasurer> Stage<M> {
         self.collapse_at = None;
         if let Some(bar) = self.track_rect()
             && let Some(s) = &mut self.selector
+            && s.progress().is_some()
         {
             let t = ((p.x - bar.x) / bar.width).clamp(0., 1.);
             let index = (t * (s.choices.len() - 1) as f32).round() as usize;
+            if s.scrubbing && index == s.index {
+                return;
+            }
+            s.scrubbing = true;
             if index != s.index {
                 s.index = index;
                 self.sync(None);
+            } else if let Some(card) = self.body_mut(&CARD) {
+                // 原位按下也会打断尚未完成的滚轮翻层，此时目标布局没变，需主动刷新文字。
+                card.invalidate_content();
+                self.dirty = true;
             }
+            self.content.snap_selector_labels();
         }
     }
 
@@ -355,12 +365,7 @@ impl<M: TextMeasurer> Stage<M> {
                     self.close();
                 } else if self.track_rect().is_some_and(|r| r.contains(p.x, p.y)) {
                     self.wheel_delta = 0;
-                    if let Some(s) = &mut self.selector
-                        && s.progress().is_some()
-                    {
-                        s.scrubbing = true;
-                        self.scrub(p);
-                    }
+                    self.scrub(p);
                 } else {
                     return false;
                 }
