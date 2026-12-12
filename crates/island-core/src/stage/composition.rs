@@ -38,7 +38,7 @@ impl<M: TextMeasurer> Stage<M> {
             None
         };
         let v = match owner {
-            Owner::Overflow(_) => unreachable!("a host counter has no plugin views"),
+            Owner::Overflow(_) => unreachable!("宿主三点入口没有插件视图"),
             Owner::Activity(id) => {
                 &self
                     .arbiter
@@ -108,7 +108,7 @@ impl<M: TextMeasurer> Stage<M> {
         self.bodies.retain_mut(|body| {
             if let Some(target) = targets.iter().find(|t| t.id == body.id) {
                 body.geom = BoxMotion::new(target.rect, target.radius);
-                // A narrower capsule can fold Segments into +K on this same frame.
+                // 胶囊变窄时，同一帧就可能把单元折叠到三点入口。
                 for segment in &mut body.segments {
                     if let Some(plan) = target.segments.iter().find(|p| p.owner == segment.owner) {
                         segment.geom = BoxMotion::new(plan.rect, plan.rect.height * 0.5);
@@ -543,10 +543,13 @@ impl<M: TextMeasurer> Stage<M> {
         if !matches!(self.arbiter.decision().expanded, Some(Owner::Overflow(_))) {
             self.clear_selector();
         }
-        if !self.arbiter.allows_anchor_click() {
-            // 抢占可能发生在按下与松手之间，旧手势不可继续起拖或打开菜单。
-            self.pressed
-                .take_if(|p| matches!(p.hit.blob, BlobId::Anchor(_)));
+        let anchor_click = self.arbiter.allows_anchor_click();
+        // 展开体可以原位换主，旧按下不能在新内容上松手开菜单，或在抢占后起拖。
+        self.pressed.take_if(|p| match p.hit.blob {
+            BlobId::Anchor(_) => !anchor_click,
+            BlobId::Expanded(_) => p.hit.owner != self.arbiter.decision().expanded,
+        });
+        if !anchor_click {
             self.wheel_delta = 0;
             self.density_hover = None;
             self.peek_origin = None;

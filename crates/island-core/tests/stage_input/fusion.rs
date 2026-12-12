@@ -63,10 +63,7 @@ fn a_merge_into_the_first_folded_slot_keeps_the_counter_on_the_target_capsule() 
             let mut visible_counter = false;
             h.stage.draw_commands(|cmd| {
                 if cmd.path.slot == Slot::Overflow && cmd.opacity > 0. {
-                    assert_eq!(
-                        *cmd.blob, target_blob,
-                        "the target owns its +K throughout the flight"
-                    );
+                    assert_eq!(*cmd.blob, target_blob, "合体飞行期间三点仍属于目标胶囊");
                     visible_counter = true;
                 }
             });

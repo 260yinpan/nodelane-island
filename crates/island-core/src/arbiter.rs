@@ -436,10 +436,12 @@ impl Arbiter {
         self.dock_order.splice(at..at, members.iter().cloned());
         for id in members {
             self.park(id, false);
-            if self
-                .activities
-                .get(id)
-                .is_some_and(|a| a.resident == Residency::OnDemand)
+            // Hidden 时偏好仍可归位，但不能把按需单元带进全屏例外或恢复后的 Dock。
+            if !self.hidden()
+                && self
+                    .activities
+                    .get(id)
+                    .is_some_and(|a| a.resident == Residency::OnDemand)
                 && !self.on_demand.contains(id)
             {
                 self.on_demand.push(id.clone());

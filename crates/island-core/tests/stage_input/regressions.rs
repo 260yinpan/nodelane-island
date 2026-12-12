@@ -55,7 +55,7 @@ fn element(h: &Host, owner: &ActivityId) -> (BlobId, Rect) {
 }
 
 fn enable_prominent(h: &mut Host) {
-    let mut p = PluginPolicy::default();
+    let mut p = manual_policy();
     p.channels.insert(
         "urgent".into(),
         ChannelPolicy::Alert {
@@ -71,6 +71,52 @@ fn enable_prominent(h: &mut Host) {
         },
     );
     h.input(Input::Configure("test".into(), p));
+}
+
+#[test]
+fn returning_hidden_on_demand_members_only_removes_the_placement() {
+    for alert_first in [None, Some(false), Some(true)] {
+        let mut h = Host::new(true);
+        enable_prominent(&mut h);
+        h.input(restore(id("parked"), Placement::clamped(0.25, 0.7)));
+        let mut a = snapshot("parked", 1);
+        a.channel = "manual".into();
+        h.upsert(a);
+        h.ticks(180);
+        assert!(matches!(h.anchor("parked"), Anchor::Detached(_)));
+        if alert_first.is_some() {
+            h.input(Input::Fullscreen(true));
+            advance_by(&mut h, Duration::from_millis(150));
+        } else {
+            h.input(Input::Hidden(true));
+        }
+        if alert_first == Some(true) {
+            h.input(alert("active", "urgent"));
+        }
+        h.input(Input::ReturnMembers(vec![id("parked")]));
+        if alert_first == Some(false) {
+            h.input(alert("active", "urgent"));
+        }
+        assert!(h.stage.arbiter().hidden());
+        assert!(h.stage.arbiter().decision().dock.is_empty());
+        if alert_first.is_some() {
+            h.ticks(180);
+            assert_eq!(
+                h.stage.arbiter().decision().expanded,
+                Some(Owner::Alert(id("active")))
+            );
+            h.stage
+                .draw_commands(|cmd| assert_ne!(*cmd.owner, Owner::Activity(id("parked"))));
+            h.input(Input::OutsideDown);
+            h.input(Input::Fullscreen(false));
+        } else {
+            h.input(Input::Hidden(false));
+        }
+        h.ticks(180);
+        assert_eq!(h.stage.anchor_for(&id("parked")), None);
+        h.click(h.center(Anchor::Dock));
+        assert_eq!(h.anchor("parked"), Anchor::Dock);
+    }
 }
 
 #[test]
@@ -218,6 +264,29 @@ fn prominent_blocks_compact_buttons_but_its_own_button_accepts_pointer_and_keybo
             assert_eq!(h.stage.concealed(), fullscreen);
         }
     }
+}
+
+#[test]
+fn a_replacement_expansion_cannot_inherit_the_previous_context_click() {
+    let mut h = Host::new(false);
+    enable_prominent(&mut h);
+    h.input(alert("first", "alert"));
+    h.ticks(180);
+    let expanded = BlobId::Expanded(Anchor::Dock);
+    let p = h.blob(&expanded).contour.center;
+    h.input(Input::Down(p, Gesture::Right));
+    assert!(h.stage.pointer_captured());
+    h.input(alert("next", "urgent"));
+    assert!(!h.stage.pointer_captured());
+    h.input(Input::Up(p));
+    assert!(!h.stage.menu_open());
+    h.ticks(180);
+    let p = h.blob(&expanded).contour.center;
+    h.input(Input::Down(p, Gesture::Right));
+    h.upsert(snapshot("unrelated", 1));
+    assert!(h.stage.pointer_captured());
+    h.input(Input::Up(p));
+    assert!(h.stage.menu_open());
 }
 
 #[test]
@@ -1661,7 +1730,7 @@ fn pruning_during_a_whole_blob_drag_preserves_live_and_remembered_neighbors() {
 fn owners(h: &Host, anchor: Anchor) -> Vec<Owner> {
     h.stage
         .segments(&BlobId::Anchor(anchor))
-        // n/N 是宿主入口，不属于参与轮换和归位的 Activity。
+        // 三点是宿主入口，不属于参与轮换和归位的 Activity。
         .filter(|s| s.kind != SegmentKind::Selector)
         .map(|s| s.owner.clone())
         .collect()
@@ -1867,7 +1936,7 @@ fn each_wheel_detent_rotates_the_full_overflow_seat_in_both_capsules() {
         for _ in &names {
             let slots: Vec<_> = h.stage.segments(&blob).collect();
             let Some(SegmentKind::Overflow(k)) = slots.last().map(|s| s.kind) else {
-                panic!("expected +K");
+                panic!("应有折叠三点");
             };
             assert_eq!(slots.len() - 1 + k, names.len());
             let full: Vec<_> = slots
