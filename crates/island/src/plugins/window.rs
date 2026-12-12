@@ -211,7 +211,13 @@ impl Window {
                 key,
                 expected_slot,
                 value,
-            } => runtime.secret(&plugin, &key, &expected_slot, value)?,
+            } => {
+                runtime.writable()?;
+                runtime
+                    .writers
+                    .config
+                    .secret(plugin, key, expected_slot, value)?;
+            }
             Command::Undo(id) => {
                 runtime.writable()?;
                 runtime.writers.config.undo(id)?;

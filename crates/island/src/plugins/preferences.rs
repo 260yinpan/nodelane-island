@@ -668,6 +668,79 @@ island.activity { id="a-" .. island.settings.amount }
     }
 
     #[test]
+    fn a_managed_secret_cannot_overwrite_a_draft_that_reassigned_its_slot() -> Result<()> {
+        let Some(dir) = isolated_installation(
+            "a_managed_secret_cannot_overwrite_a_draft_that_reassigned_its_slot",
+        )?
+        else {
+            return Ok(());
+        };
+        let (plugin, cleanup) = account_store()?;
+        let store = &cleanup.0;
+        fs::create_dir_all(dir.join("plugins"))?;
+        fs::write(dir.join("plugins/secret.lua"), r#"--[[
+==IslandPlugin==
+@id fixture-id
+@name 凭据
+@version 1
+@api 1
+==/IslandPlugin==
+==Settings==
+token = {type="secret_ref", label="密钥", default=""}
+other = {type="secret_ref", label="另一密钥", default="spare"}
+==/Settings==
+]]
+local p = island.prefs
+island.on("settings", function() end)
+island.preferences { mount=function(ctx)
+  return { view=function()
+    island.activity {id="mounted"}
+    return p.page {tabs={{id="tab",title="test",children={p.action{label="save",on_click="save"}}}}}
+  end, actions={save=function()
+    ctx.config.commit {settings={token="spare", other="token"}, secrets={token="private-a", spare="private-b"}}
+    island.activity {id="saved"}
+  end}}
+end }
+island.activity {id="ready"}
+"#.replace("fixture-id", &plugin))?;
+        let (routes, writers) = connect(PluginRouter::default())?;
+        let (tx, rx) = mpsc::channel();
+        let supervisor = Supervisor::installed(routes.clone(), move |i| tx.send(i).is_ok())?;
+        wait_activity(&rx, "ready")?;
+        let session = routes
+            .open_preferences(&plugin)?
+            .context("fixture offline")?;
+        wait_activity(&rx, "mounted")?;
+        let edit = |slot: &str, value| {
+            writers
+                .config
+                .secret(plugin.as_str().into(), "token".into(), slot.into(), value)
+        };
+        edit("token", Some("private-old".into()))?;
+        assert!(session.action(ActionId::Named("save".into()), None));
+        // 清除先到可以成功，后到必须拒绝；无论先后都不能抹掉草稿刚交给 other 的槽。
+        if let Err(e) = edit("token", None) {
+            assert!(e.to_string().contains("凭据引用已变更"));
+        }
+        wait_activity(&rx, "saved")?;
+        assert!(edit("token", Some("private-stale".into())).is_err());
+        assert_eq!(
+            store.get("token")?.as_deref(),
+            Some(b"private-a".as_slice())
+        );
+        assert_eq!(
+            store.get("spare")?.as_deref(),
+            Some(b"private-b".as_slice())
+        );
+        edit("spare", None)?;
+        assert!(!store.has("spare")? && store.has("token")?);
+        assert!(!fs::read_to_string(dir.join("config.toml"))?.contains("private-"));
+        drop(session);
+        supervisor.shutdown()?;
+        Ok(())
+    }
+
+    #[test]
     fn pending_cleanup_survives_exit_and_rechecks_disk_and_live_refs_after_repair() -> Result<()> {
         let Some(dir) = isolated_installation(
             "pending_cleanup_survives_exit_and_rechecks_disk_and_live_refs_after_repair",

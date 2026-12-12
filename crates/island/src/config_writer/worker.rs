@@ -3,13 +3,16 @@ use super::{
     read_file, render_config, setting_override, settings, update_config, utf8, values,
 };
 use anyhow::{Context, Result, ensure};
-use island_script::{PluginRouter, PreferenceDraft};
+use island_script::{Credentials, PluginRouter, PreferenceDraft, setting_from_toml};
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet, VecDeque},
     fmt, io,
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -24,7 +27,15 @@ enum Command {
         Option<ConfigEdit>,
         Sender<Result<Option<Value>>>,
     ),
+    #[cfg(test)]
     Settings(String, Sender<Result<Table>>),
+    Secret {
+        plugin: Arc<str>,
+        key: String,
+        expected_slot: String,
+        value: Option<String>,
+        reply: Sender<Result<()>>,
+    },
     Overrides(Sender<Result<Table>>),
     Policy(Sender<Result<Option<String>>>),
     Scanned,
@@ -136,11 +147,28 @@ impl ConfigWriter {
         rx.recv().context("preferences writer stopped")?
     }
 
-    /// Query current overrides including accepted, unflushed edits. Missing keys inherit the
-    /// Header defaults. Use set_setting to couple validation, acceptance and readback.
+    #[cfg(test)]
     pub fn settings_overrides(&self, plugin: &str) -> Result<Table> {
         let (tx, rx) = mpsc::channel();
         self.send(Command::Settings(plugin.to_owned(), tx))?;
+        rx.recv().context("preferences writer stopped")?
+    }
+
+    pub(crate) fn secret(
+        &self,
+        plugin: Arc<str>,
+        key: String,
+        expected_slot: String,
+        value: Option<String>,
+    ) -> Result<()> {
+        let (reply, rx) = mpsc::channel();
+        self.send(Command::Secret {
+            plugin,
+            key,
+            expected_slot,
+            value,
+            reply,
+        })?;
         rx.recv().context("preferences writer stopped")?
     }
 
@@ -283,6 +311,54 @@ fn read_document(path: &Path) -> Result<Table> {
 }
 
 impl Pending {
+    fn settings_overrides(&self, path: &Path, plugin: &str) -> Result<Table> {
+        let scope = [
+            "plugins".to_owned(),
+            plugin.to_owned(),
+            "settings".to_owned(),
+        ];
+        let mut table = read_document(path)?;
+        self.overlay(&mut table, |_, e| overlap(&scope, &e.keys))?;
+        Ok(settings(&table, plugin)?.cloned().unwrap_or_default())
+    }
+
+    fn secret(
+        &self,
+        path: &Path,
+        router: &PluginRouter,
+        plugin: &str,
+        key: &str,
+        expected_slot: String,
+        value: Option<String>,
+    ) -> Result<()> {
+        // 与草稿、撤销和待写 Settings 串行。核对到写槽之间不能插入同一插件的改指操作。
+        let check = || -> Result<()> {
+            let overrides = self
+                .settings_overrides(path, plugin)
+                .map_err(|_| anyhow::anyhow!("无法读取当前凭据引用"))?;
+            let spec = router.plugin_spec(plugin).context("插件已移除")?;
+            let setting = spec.schema.get(key).context("凭据设置项已移除")?;
+            let settings = spec
+                .validate_settings(&overrides)
+                .map_err(|_| anyhow::anyhow!("请先修复插件设置中的无效值"))?;
+            let reference = settings
+                .get(key)
+                .map(setting_from_toml)
+                .context("缺少凭据引用")?;
+            let slot = setting.secret_slot(key, &reference).context("凭据槽无效")?;
+            ensure!(slot == expected_slot, "凭据引用已变更，请重新确认后操作");
+            Ok(())
+        };
+        check()?;
+        // 外部编辑和 Header 热更不经过写入队列；发布前再核对，变更则由凭据库回滚。
+        let changes = [(expected_slot.clone(), value.map(String::into_bytes))].into();
+        Credentials::for_plugin(plugin)?
+            .commit(&changes, check)
+            .context("无法更新本机凭据，请核对凭据引用和输入长度")?;
+        router.notify_diagnostics();
+        Ok(())
+    }
+
     fn overrides(&self, path: &Path, validate: &Validate<'_>) -> Result<Table> {
         let mut table = read_document(path)?;
         // 窗口快照也按事务隔离；冲突由重扫和写盘上报，读取诊断时不能再触发新的诊断。
@@ -972,13 +1048,19 @@ fn run(
                 })();
                 let _ = reply.send(result);
             }
+            #[cfg(test)]
             Some(Command::Settings(plugin, reply)) => {
-                let scope = ["plugins".to_owned(), plugin.clone(), "settings".to_owned()];
-                let result = read_document(path).and_then(|mut table| {
-                    pending.overlay(&mut table, |_, e| overlap(&scope, &e.keys))?;
-                    Ok(settings(&table, &plugin)?.cloned().unwrap_or_default())
-                });
-                let _ = reply.send(result);
+                let _ = reply.send(pending.settings_overrides(path, &plugin));
+            }
+            Some(Command::Secret {
+                plugin,
+                key,
+                expected_slot,
+                value,
+                reply,
+            }) => {
+                let _ =
+                    reply.send(pending.secret(path, router, &plugin, &key, expected_slot, value));
             }
             Some(Command::Flush(reply)) => {
                 let _ = reply.send(pending.flush(path, validate, &on_live, &on_error));

@@ -13,7 +13,7 @@ use island_core::{
         window::{ChannelEdit, DirectoryEdit},
     },
 };
-use island_script::{Credentials, PluginSpec, setting_from_toml, setting_to_toml};
+use island_script::{PluginSpec, setting_to_toml};
 use island_win::{HotkeyStatus, InputSender};
 use std::{path::PathBuf, sync::Arc};
 use toml::Value;
@@ -160,42 +160,6 @@ impl Runtime {
             &setting_to_toml(&setting.default)?,
             value.as_ref(),
         )?;
-        Ok(())
-    }
-
-    pub(super) fn secret(
-        &self,
-        id: &str,
-        key: &str,
-        expected_slot: &str,
-        value: Option<String>,
-    ) -> Result<()> {
-        self.writable()?;
-        let spec = self.spec(id)?;
-        let setting = spec.schema.get(key).context("凭据设置项已移除")?;
-        // 命令入队后，外部编辑或尚未落盘的覆盖都可能让同一个键改指另一个槽。
-        // 不能只查 WatchSet 上次发布的 spec，清除与替换必须在访问凭据库前做相同核对。
-        let overrides = self
-            .writers
-            .config
-            .settings_overrides(id)
-            .map_err(|_| anyhow::anyhow!("无法读取当前凭据引用"))?;
-        let settings = spec
-            .validate_settings(&overrides)
-            .map_err(|_| anyhow::anyhow!("请先修复插件设置中的无效值"))?;
-        let reference = settings
-            .get(key)
-            .map(setting_from_toml)
-            .context("缺少凭据引用")?;
-        let slot = setting.secret_slot(key, &reference).context("凭据槽无效")?;
-        ensure!(slot == expected_slot, "凭据引用已变更，请重新确认后操作");
-        let credentials = Credentials::for_plugin(id)?;
-        match value {
-            Some(secret) => credentials.set(slot, secret.as_bytes()),
-            None => credentials.delete(slot).map(drop),
-        }
-        .map_err(|_| anyhow::anyhow!("无法更新本机凭据，请核对凭据引用和输入长度"))?;
-        self.routes.notify_diagnostics();
         Ok(())
     }
 
