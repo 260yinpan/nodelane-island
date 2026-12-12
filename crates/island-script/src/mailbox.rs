@@ -1,4 +1,4 @@
-//! The UI and native producers only hold the inbox lock to edit its bounded queue.
+//! 普通事件有界合并，Alert 结局按在途版本留存，两者按同一投递顺序消费。
 //! A plugin producing many distinct snapshots can wait for outbox space. Revoking
 //! its generation releases that wait even if the UI never consumes another command.
 use crate::{
@@ -7,8 +7,8 @@ use crate::{
 };
 use island_core::{
     activity::{
-        ActivityId, ActivityViews, AlertId, AlertSnapshot, ExpandedViews, HOST_ALERT_CHANNEL,
-        HostCommand,
+        ActivityId, ActivityViews, AlertEndReason, AlertId, AlertSnapshot, ExpandedViews,
+        HOST_ALERT_CHANNEL, HostCommand,
     },
     prefs::{PreviewResponse, PreviewUnavailable},
     stage::Input,
@@ -101,13 +101,41 @@ pub(crate) fn wait_ms(duration: Duration) -> u32 {
         .min(u128::from(INFINITE - 1)) as u32
 }
 
+// 每代每个在途 Alert 只有一个槽。只有插件发布才能建槽，回执只能把当前版本转为终态。
+enum AlertSlot {
+    Live { revision: u64 },
+    Ended { order: u64 },
+}
+
+#[derive(Default)]
 struct Incoming {
-    queue: VecDeque<PluginEvent>,
+    queue: VecDeque<(u64, PluginEvent)>,
+    next_order: u64,
+    alerts: HashMap<AlertId, AlertSlot>,
+    ended: VecDeque<(u64, AlertId, u64, AlertEndReason)>,
     executing_preview: Weak<PreviewSlot>,
     closed: bool,
     selected: Option<Arc<PageSlot>>,
     capabilities: PrefsCapabilities,
     initialized: bool,
+}
+
+impl Incoming {
+    fn is_empty(&self) -> bool {
+        self.queue.is_empty() && self.ended.is_empty()
+    }
+
+    fn pop(&mut self) -> Option<PluginEvent> {
+        // 共用投递序号，确保按钮点击先于同一次操作产生的 Alert 结局。
+        if let Some((first, ..)) = self.ended.front()
+            && self.queue.front().is_none_or(|(order, _)| first < order)
+        {
+            let (_, id, revision, reason) = self.ended.pop_front().expect("已检查队首");
+            self.alerts.remove(&id);
+            return Some(PluginEvent::AlertEnded(id, revision, reason));
+        }
+        self.queue.pop_front().map(|(_, event)| event)
+    }
 }
 
 pub(crate) struct Inbox {
@@ -118,20 +146,39 @@ pub(crate) struct Inbox {
 impl Inbox {
     pub fn new() -> windows::core::Result<Self> {
         Ok(Self {
-            pending: Mutex::new(Incoming {
-                queue: VecDeque::new(),
-                executing_preview: Weak::new(),
-                closed: false,
-                selected: None,
-                capabilities: PrefsCapabilities::default(),
-                initialized: false,
-            }),
+            pending: Mutex::default(),
             wake: event(false)?,
         })
     }
 
     pub fn handle(&self) -> HANDLE {
         HANDLE(self.wake.as_raw_handle())
+    }
+
+    fn track_alert(&self, id: &AlertId, revision: Option<u64>) {
+        let mut inbox = self.pending.lock().expect("inbox lock");
+        if inbox.closed {
+            return;
+        }
+        // 同名重发、更新或主动 dismiss 都撤销旧版本尚未消费的结局。
+        let previous = match revision {
+            Some(revision) => inbox
+                .alerts
+                .insert(id.clone(), AlertSlot::Live { revision }),
+            None => inbox.alerts.remove(id),
+        };
+        if let Some(AlertSlot::Ended { order }) = previous {
+            let index = inbox
+                .ended
+                .binary_search_by_key(&order, |e| e.0)
+                .expect("终态与队列一一对应");
+            inbox.ended.remove(index);
+        }
+        // 在发布线程按在途数量预留空间；桌面投递结局只追加，不分配树节点或扩容。
+        if inbox.alerts.len() > inbox.ended.capacity() {
+            let additional = inbox.alerts.len() - inbox.ended.len();
+            inbox.ended.reserve(additional);
+        }
     }
 
     pub fn push(&self, event: PluginEvent) -> bool {
@@ -193,11 +240,26 @@ impl Inbox {
 
     pub fn close_prefs(&self, id: PrefsSessionId) -> bool {
         let mut inbox = self.pending.lock().expect("inbox lock");
+        self.revoke(&mut inbox, id)
+    }
+
+    fn revoke(&self, inbox: &mut Incoming, id: PrefsSessionId) -> bool {
         if let Some(slot) = inbox.selected.take_if(|slot| slot.id == id) {
             slot.publish(PrefsUpdate::Closed);
-            return self.enqueue(&mut inbox, PluginEvent::PrefsClose(id));
+            return self.enqueue(inbox, PluginEvent::PrefsClose(id));
         }
         false
+    }
+
+    pub fn reject_input(&self, id: PrefsSessionId, reason: String) {
+        let mut inbox = self.pending.lock().expect("inbox lock");
+        // 与入队共用锁。保留有效页面和其他事件，撤销可能用旧草稿保存的后续动作。
+        inbox
+            .queue
+            .retain(|(_, e)| !matches!(e, PluginEvent::PrefsAction(s, _) if *s == id));
+        if let Some(slot) = inbox.selected.as_ref().filter(|s| s.id == id) {
+            slot.publish(PrefsUpdate::InputFailed(reason));
+        }
     }
 
     pub fn prefs_action(
@@ -206,7 +268,24 @@ impl Inbox {
         action: island_core::prefs::PrefsActionEvent,
     ) -> bool {
         let mut inbox = self.pending.lock().expect("inbox lock");
-        inbox.selected.as_ref().is_some_and(|slot| slot.id == id)
+        // 分别给 Settings、会话切换和一个可替换的普通事件留位。
+        // 连偏好动作本身也积压到上限时撤销整份草稿，禁止保存越过被拒绝的输入。
+        const MAX_ACTIONS: usize = CAPACITY - 3;
+        if inbox.queue.len() >= MAX_ACTIONS
+            && inbox
+                .queue
+                .iter()
+                .filter(|(_, e)| matches!(e, PluginEvent::PrefsAction(..)))
+                .count()
+                >= MAX_ACTIONS
+        {
+            self.revoke(&mut inbox, id);
+            return false;
+        }
+        inbox
+            .selected
+            .as_ref()
+            .is_some_and(|slot| slot.id == id && slot.accepts_action())
             && self.enqueue(&mut inbox, PluginEvent::PrefsAction(id, action))
     }
 
@@ -214,14 +293,37 @@ impl Inbox {
         if inbox.closed {
             return false;
         }
-        let queue = &mut inbox.queue;
+        let empty = inbox.is_empty();
+        let order = inbox.next_order;
+        if let PluginEvent::AlertEnded(id, revision, reason) = event {
+            if let Some(slot) = inbox.alerts.get_mut(&id)
+                && matches!(slot, AlertSlot::Live { revision: current } if *current == revision)
+            {
+                *slot = AlertSlot::Ended { order };
+                debug_assert!(inbox.ended.len() < inbox.ended.capacity());
+                inbox.ended.push_back((order, id, revision, reason));
+            } else {
+                // 路由仍有效，迟到或重复的回执不入队，也不唤醒插件。
+                return true;
+            }
+        } else {
+            Self::enqueue_ordinary(&mut inbox.queue, order, event);
+        }
+        inbox.next_order = order.checked_add(1).expect("exhausted all inbox positions");
+        if empty {
+            signal(&self.wake);
+        }
+        true
+    }
+
+    fn enqueue_ordinary(queue: &mut VecDeque<(u64, PluginEvent)>, order: u64, event: PluginEvent) {
         if matches!(
             event,
             PluginEvent::PrefsOpen(_) | PluginEvent::PrefsClose(_)
         ) {
             // Only the final selection can mount. Release payloads targeting a revoked page,
             // keeping a single non-evictable lifecycle event even under a stalled VM.
-            queue.retain(|event| {
+            queue.retain(|(_, event)| {
                 !matches!(
                     event,
                     PluginEvent::PrefsOpen(_)
@@ -232,56 +334,34 @@ impl Inbox {
         }
         let previous = match &event {
             PluginEvent::Presentation(id, _) => queue
-                .iter_mut()
-                .find(|e| matches!(e, PluginEvent::Presentation(other, _) if other == id)),
+                .iter()
+                .position(|(_, e)| matches!(e, PluginEvent::Presentation(other, _) if other == id)),
             PluginEvent::Settings(_) => queue
-                .iter_mut()
-                .find(|e| matches!(e, PluginEvent::Settings(_))),
+                .iter()
+                .position(|(_, e)| matches!(e, PluginEvent::Settings(_))),
             _ => None,
         };
-        if let Some(slot) = previous {
-            *slot = event;
-        } else {
-            if queue.len() == CAPACITY {
-                // Keep the single merged Settings event, and prefer to deliver Alert
-                // outcomes over ordinary traffic. Unload always goes through unload().
-                let ordinary = queue.iter().position(|e| {
+        if let Some(index) = previous {
+            // 合并保留最新投递序号，不能借被覆盖事件的位置越过 Alert 结束回执。
+            queue.remove(index);
+        } else if queue.len() == CAPACITY {
+            let index = queue
+                .iter()
+                .position(|(_, e)| {
                     !matches!(
                         e,
                         PluginEvent::Settings(_)
-                            | PluginEvent::AlertEnded(..)
                             | PluginEvent::PrefsOpen(_)
                             | PluginEvent::PrefsClose(_)
+                            | PluginEvent::PrefsAction(..)
                     )
-                });
-                let index = match ordinary {
-                    Some(i) => i,
-                    None if matches!(
-                        event,
-                        PluginEvent::Settings(_)
-                            | PluginEvent::AlertEnded(..)
-                            | PluginEvent::PrefsOpen(_)
-                            | PluginEvent::PrefsClose(_)
-                    ) =>
-                    {
-                        queue
-                            .iter()
-                            .position(|e| matches!(e, PluginEvent::AlertEnded(..)))
-                            .expect("a full protected inbox contains Alert outcomes")
-                    }
-                    None => return false,
-                };
-                if let Some(PluginEvent::Preview(job)) = queue.remove(index) {
-                    job.complete(Err(PreviewUnavailable::Failed(INBOX_FULL.into())));
-                }
-            }
-            let empty = queue.is_empty();
-            queue.push_back(event);
-            if empty {
-                signal(&self.wake);
+                })
+                .expect("队列为可替换事件保留了一个位置");
+            if let Some((_, PluginEvent::Preview(job))) = queue.remove(index) {
+                job.complete(Err(PreviewUnavailable::Failed(INBOX_FULL.into())));
             }
         }
-        true
+        queue.push_back((order, event));
     }
 
     pub fn unload(&self) {
@@ -293,15 +373,18 @@ impl Inbox {
         if let Some(slot) = inbox.selected.take() {
             slot.publish(PrefsUpdate::Closed);
         }
-        let queued = std::mem::replace(&mut inbox.queue, [PluginEvent::Unload].into());
+        let queued = std::mem::replace(&mut inbox.queue, [(0, PluginEvent::Unload)].into());
+        let alerts = std::mem::take(&mut inbox.alerts);
+        let ended = std::mem::take(&mut inbox.ended);
         let executing = std::mem::take(&mut inbox.executing_preview);
         signal(&self.wake);
         drop(inbox);
+        drop((alerts, ended));
 
         if let Some(reply) = executing.upgrade() {
             reply.complete(Err(PreviewUnavailable::NotRunning));
         }
-        for event in queued {
+        for (_, event) in queued {
             if let PluginEvent::Preview(job) = event {
                 job.complete(Err(PreviewUnavailable::NotRunning));
             }
@@ -310,7 +393,7 @@ impl Inbox {
 
     pub fn pop(&self) -> Option<PluginEvent> {
         let mut inbox = self.pending.lock().expect("inbox lock");
-        let event = inbox.queue.pop_front()?;
+        let event = inbox.pop()?;
         // The single VM thread can still be inside this callback when the generation retires.
         inbox.executing_preview = match &event {
             PluginEvent::Preview(job) => job.reply.clone(),
@@ -320,13 +403,15 @@ impl Inbox {
     }
 
     pub fn batch_len(&self) -> usize {
-        self.pending.lock().expect("inbox lock").queue.len()
+        // 终态也计入每轮预算，剩余工作由 finish_batch 继续唤醒。
+        let inbox = self.pending.lock().expect("inbox lock");
+        (inbox.queue.len() + inbox.ended.len()).min(CAPACITY)
     }
 
     pub fn finish_batch(&self) {
         let mut inbox = self.pending.lock().expect("inbox lock");
         inbox.executing_preview = Weak::new();
-        if inbox.queue.is_empty() {
+        if inbox.is_empty() {
             // SAFETY: A different ready handle can win the wait while the inbox event
             // is also signaled. Clear that consumed signal under the producers' lock.
             unsafe { ResetEvent(self.handle()) }.expect("owned event is valid");
@@ -669,6 +754,14 @@ impl Sender {
             return;
         };
         let key = Subject::of(&command);
+        // 快照交给 Stage 前先登记版本；不持有收件箱锁等待发件箱空位。
+        match &command {
+            HostCommand::Alert(a) if !key.is_host() => {
+                self.state.inbox.track_alert(&a.id, Some(a.revision));
+            }
+            HostCommand::Dismiss(id) => self.state.inbox.track_alert(id, None),
+            _ => {}
+        }
         // Unload callbacks may still fail and deserve the generation's one host Alert.
         // Once abandoned, even that diagnostic belongs only in the log.
         let writable = |q: &Outgoing| {
@@ -775,5 +868,67 @@ impl Sender {
         out.consumed(&q);
         drop(q);
         self.state.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merged_events_cannot_overtake_an_alert_outcome() {
+        let inbox = Inbox::new().unwrap();
+        let id = AlertId::new("test", "ended");
+        inbox.track_alert(&id, Some(1));
+        let post = || {
+            assert!(inbox.push(PluginEvent::Settings(Default::default())));
+            assert!(inbox.push(PluginEvent::Presentation("activity".into(), None)));
+        };
+        post();
+        assert!(inbox.push(PluginEvent::AlertEnded(id, 1, AlertEndReason::User)));
+        post();
+        assert!(matches!(inbox.pop(), Some(PluginEvent::AlertEnded(..))));
+        assert!(matches!(inbox.pop(), Some(PluginEvent::Settings(_))));
+        assert!(matches!(inbox.pop(), Some(PluginEvent::Presentation(..))));
+        assert!(inbox.pop().is_none());
+    }
+
+    #[test]
+    fn alert_slots_preserve_order_and_discard_superseded_or_duplicate_outcomes() {
+        let inbox = Inbox::new().unwrap();
+        let id = AlertId::new("test", "same");
+        let end = |revision, reason| {
+            assert!(inbox.push(PluginEvent::AlertEnded(id.clone(), revision, reason)));
+        };
+        assert!(inbox.push(PluginEvent::Settings(Default::default())));
+        for revision in 1..=1000 {
+            inbox.track_alert(&id, Some(revision));
+            end(revision - 1, AlertEndReason::Timeout);
+            end(revision, AlertEndReason::User);
+            end(revision, AlertEndReason::Suppressed);
+        }
+        for i in 0..=CAPACITY {
+            assert!(inbox.push(PluginEvent::Presentation(i.to_string().into(), None)));
+        }
+        // 在途版本只占一个终态槽，既不挤出普通事件，也不越过更早的 Settings。
+        assert_eq!(inbox.batch_len(), CAPACITY);
+        assert!(matches!(inbox.pop(), Some(PluginEvent::Settings(_))));
+        assert!(matches!(
+            inbox.pop(),
+            Some(PluginEvent::AlertEnded(_, 1000, AlertEndReason::User))
+        ));
+        assert_eq!(std::iter::from_fn(|| inbox.pop()).count(), CAPACITY - 1);
+
+        inbox.track_alert(&id, Some(1001));
+        end(1001, AlertEndReason::User);
+        inbox.track_alert(&id, None);
+        end(1001, AlertEndReason::Timeout);
+        assert!(inbox.pop().is_none());
+
+        inbox.track_alert(&id, Some(1002));
+        end(1002, AlertEndReason::Timeout);
+        inbox.unload();
+        assert!(matches!(inbox.pop(), Some(PluginEvent::Unload)));
+        assert!(inbox.pop().is_none());
     }
 }

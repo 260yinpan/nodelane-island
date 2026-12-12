@@ -974,6 +974,73 @@ fn settled(s: &Sample<'_>) -> bool {
 }
 
 #[test]
+fn saturated_snapshots_allow_clicks_and_frames_before_the_last_update_then_sleep()
+-> Result<(), Error> {
+    // 首单元固定供点击，其余单元的 Priority 标识轮次。按轮数施压，避免用机器速度判定饥饿。
+    const ROUNDS: u8 = 96;
+    let update = |i, round| activity(&format!("{i}"), if i == 0 { 100 } else { round });
+    on_desktop((0..16).map(|i| update(i, 0)).collect(), |desktop| {
+        let point = desktop.until(|s| {
+            settled(s).then(|| {
+                s.stage
+                    .segments(&BlobId::Anchor(Anchor::Dock))
+                    .next()
+                    .unwrap()
+                    .rect
+                    .midpoint()
+            })
+        });
+        let sender = desktop.input.clone();
+        let writer = thread::spawn(move || {
+            for round in 1..=ROUNDS {
+                for i in 0..16 {
+                    sender.send(update(i, round)).unwrap();
+                }
+            }
+        });
+        let marker = ActivityId::new("region", "15");
+        let mut click = None;
+        let (from, to, frames, presents, elapsed) = desktop.until(move |s| {
+            let round = s.stage.arbiter().activity(&marker).unwrap().priority;
+            if round == 0 {
+                return None;
+            }
+            let (from, frames, presents, at) = *click.get_or_insert_with(|| {
+                s.click(point).unwrap();
+                (round, s.stats.frame, s.presents(), s.now)
+            });
+            (s.stage.arbiter().decision().expanded.is_some() && s.presents() >= presents + 3).then(
+                || {
+                    (
+                        from,
+                        round,
+                        s.stats.frame - frames,
+                        s.presents() - presents,
+                        s.now - at,
+                    )
+                },
+            )
+        });
+        writer.join().unwrap();
+        eprintln!(
+            "updates={from}->{to}/{ROUNDS} frames={frames} presents={presents} elapsed={elapsed:?}"
+        );
+        assert!(from < to && to < ROUNDS && frames >= 3);
+        desktop.input.send(Input::OutsideDown).unwrap();
+        desktop.until(|s| {
+            (settled(s) && s.stage.arbiter().decision().expanded.is_none()).then(|| {
+                for i in 0..16 {
+                    let id = ActivityId::new("region", &i.to_string());
+                    let last = s.stage.arbiter().activity(&id).unwrap();
+                    assert_eq!(last.priority, if i == 0 { 100 } else { ROUNDS });
+                }
+            })
+        });
+        idle_second(desktop, false);
+    })
+}
+
+#[test]
 fn fullscreen_deadline_releases_press_or_drag_and_old_region_while_prominent_stays()
 -> Result<(), Error> {
     for (drag, in_frame) in [(false, false), (false, true), (true, false), (true, true)] {
@@ -1262,18 +1329,11 @@ fn idle_second(desktop: &Desktop, expanded: bool) -> (u64, u64) {
             REMOVED_MESSAGES.get(),
         )
     };
-    // Inputs can be drained during animation while their auto-reset event is still signaled.
-    // Consume a known no-op input's wake before starting the idle measurement.
-    let input = desktop.input.clone();
-    let mailbox = desktop.until(move |s| {
-        (s.stage.arbiter().decision().expanded.is_some() == expanded && settled(s)).then(|| {
-            let before = WAITS.get().mailbox_wakes;
-            input.send(Input::KeyUp(NavigationKey::Enter)).unwrap();
-            before
-        })
+    // 消息泵取批前已复位邮箱。直接从静止开始计量，额外的邮箱唤醒也算失败。
+    let (start, frames, presents, before, messages) = desktop.until(move |s| {
+        (s.stage.arbiter().decision().expanded.is_some() == expanded && settled(s))
+            .then(|| snapshot(s))
     });
-    let (start, frames, presents, before, messages) = desktop
-        .until(move |s| (WAITS.get().mailbox_wakes > mailbox && settled(s)).then(|| snapshot(s)));
     thread::sleep(Duration::from_secs(1));
     let ((end, frames_after, presents_after, after, messages_after), last) =
         desktop.read(move |s| {

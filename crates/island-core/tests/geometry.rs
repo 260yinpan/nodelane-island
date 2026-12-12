@@ -5,8 +5,7 @@ use island_core::{
         Placement,
     },
     geometry::{
-        Contour, Point, Viewport, bleed_bounds, bucket_pixels, contour_gap, k_attach, k_meta,
-        smooth_min, stretch,
+        Contour, Point, Viewport, bucket_pixels, contour_gap, k_attach, k_meta, smooth_min, stretch,
     },
     layout::Monospace,
     placement::clamp_outside,
@@ -259,9 +258,6 @@ fn attachment_flips_clamps_and_keeps_absorbed_top_edges() {
         v.attached_rect(parked, 380., size, false),
         Rect::new(190., 280., 380., 144.)
     );
-    let dock = Rect::new(300., 8., 100., 34.);
-    assert_eq!(bleed_bounds(parked, 0.), parked.outset(48.));
-    assert_eq!(bleed_bounds(dock, 0.), Rect::new(252., 0., 196., 90.));
     assert_eq!(bucket_pixels(128., 1.5), 192);
     assert_eq!(bucket_pixels(128.01, 1.5), 256);
 }
@@ -309,7 +305,7 @@ fn frames_partition_all_blobs_and_only_couple_eligible_pairs() {
                 })
                 .reduce(Rect::union)
                 .unwrap();
-            let expected = bleed_bounds(union, viewport.monitor.y);
+            let expected = union.outset(48.);
             near(cluster.bounds.x, expected.x);
             near(cluster.bounds.y, expected.y);
             near(cluster.bounds.width, expected.width);

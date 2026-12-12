@@ -345,6 +345,81 @@ fn alert_view_tables_publish_and_update_in_place_and_replacement_retires_old_han
     assert!(host.try_recv().is_none());
 }
 
+fn hidden_stage() -> Stage<Monospace> {
+    let screen = Rect::new(0., 0., 1280., 720.);
+    let mut stage = Stage::new(
+        Viewport {
+            monitor: screen,
+            work: screen,
+        },
+        true,
+        Monospace,
+    );
+    stage.handle(Input::Hidden(true), Duration::ZERO);
+    stage
+}
+
+#[test]
+fn a_stalled_plugin_releases_every_suppressed_alert_beyond_inbox_capacity() {
+    let f = Fixture::new();
+    let resume = Gate::new();
+    f.plugin(
+        "burst",
+        &r#"
+        local ui, ffi = island.ui, require "ffi"
+        ffi.cdef [[unsigned long WaitForSingleObject(void*, unsigned long);]]
+        local handles, weak = {}, setmetatable({}, {__mode = "v"})
+        local count, last = 0, 0
+        for i = 1, 300 do
+            local function ended(reason)
+                assert(reason == "suppressed" and i > last)
+                count, last = count + 1, i
+                if i == 300 then island.activity {id = tostring(count)} end
+            end
+            local label = ui.text(tostring(i))
+            local view = {compact = {leading = label}, expanded = {bottom = ui.button(label, ended)}}
+            weak[i], weak[-i] = view, ended
+            handles[i] = island.alert {id = tostring(i), view = view, on_end = ended}
+        end
+        island.on("probe", function()
+            for _, handle in ipairs(handles) do handle:update {} end
+            collectgarbage("collect")
+            collectgarbage("collect")
+            island.activity {id = next(weak) and "retained" or "released"}
+        end)
+        assert(ffi.C.WaitForSingleObject(ffi.cast("void*", GATE), 5000) == 0)
+    "#
+        .replace("GATE", &resume.raw().to_string()),
+    );
+    let host = f.start();
+    let mut stage = hidden_stage();
+    for _ in 0..300 {
+        stage.handle(Input::Command(next(&host)), Duration::ZERO);
+    }
+    // 所有结局都在插件回到消息泵前送达；只靠收件箱唤醒跨批次消费。
+    for event in stage.drain_events() {
+        assert!(host.route(event));
+    }
+    resume.open();
+    let count = activity(&host).id;
+    assert!(host.send(
+        "burst",
+        PluginEvent::Custom {
+            name: "probe".into(),
+            payload: None,
+        }
+    ));
+    let mut revived = 0;
+    let refs = loop {
+        match next(&host) {
+            HostCommand::Alert(a) if &*a.id.plugin == "burst" => revived += 1,
+            HostCommand::Upsert(a) => break a.id,
+            other => panic!("unexpected probe output {other:?}"),
+        }
+    };
+    assert_eq!((&*count.id, revived, &*refs.id), ("300", 0, "released"));
+}
+
 #[test]
 fn named_alert_survives_an_end_already_in_the_inbox() {
     fn stage_event(stage: &mut Stage<Monospace>) -> StageEvent {
@@ -392,17 +467,8 @@ fn named_alert_survives_an_end_already_in_the_inbox() {
             }
         ))
     };
-    let screen = Rect::new(0., 0., 1280., 720.);
-    let mut stage = Stage::new(
-        Viewport {
-            monitor: screen,
-            work: screen,
-        },
-        true,
-        Monospace,
-    );
+    let mut stage = hidden_stage();
     let now = Duration::ZERO;
-    stage.handle(Input::Hidden(true), now);
     let first = alert(&host);
     let id = first.id.clone();
     let revision = first.revision;

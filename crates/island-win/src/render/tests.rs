@@ -221,7 +221,7 @@ fn dpi_changes_reuse_the_compact_chain_and_keep_the_stroke_one_physical_pixel() 
         let image = d.capture(None)?;
         let c = &d.stage.frame().clusters[0];
         let s = &d.gpu.pool[d.gpu.order[0]];
-        let target = &s.buffers.as_ref().unwrap().content_layers().targets[0];
+        let target = s.buffers.as_ref().unwrap().content_layers().target(0);
         let pair = (s.chain.clone(), s.visual.clone());
         assert_eq!(&pair, identity.get_or_insert_with(|| pair.clone()));
         if let Some(previous) = old_target.replace(target.clone()) {
@@ -421,6 +421,36 @@ fn attached_expansion_couples_its_anchor_and_reduced_motion_paints_in_z_order() 
             assert!(cluster.couplings().iter().any(|e| e.k > 0.) && alpha > 245);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn dock_translation_across_the_top_bleed_only_moves_the_visual() -> Result<()> {
+    let mut d = Desktop::new(1.5, false)?;
+    d.input(Input::IdleVisible(true));
+    d.settle();
+    let original = d.capture(None)?;
+    let presents = d.gpu.presents;
+    let monitor = Rect::new(0., 0., 952., 512.);
+    for top in [80., 0.] {
+        d.input(Input::Viewport(Viewport {
+            monitor,
+            work: Rect::new(0., top, monitor.width, monitor.height - top),
+        }));
+        for _ in 0..180 {
+            if d.advance(Duration::from_millis(7)) {
+                d.gpu.draw(&d.stage, None)?;
+            }
+            if d.stage.is_settled() {
+                break;
+            }
+        }
+        assert!(d.stage.is_settled());
+        let s = &d.gpu.pool[d.gpu.order[0]];
+        assert_eq!(s.offset.unwrap().1, (top + 8. - 48.) * d.scale);
+        assert_eq!(d.gpu.presents, presents);
+    }
+    assert_eq!(d.capture(None)?.bgra, original.bgra);
     Ok(())
 }
 
@@ -629,7 +659,7 @@ fn paint_first_layer(
     // offscreen target and unbinds it before mapping the D3D11 staging copy.
     unsafe {
         let painter = &mut d.gpu.pipeline.painter;
-        painter.dc.SetTarget(&layers.targets[0]);
+        painter.dc.SetTarget(layers.target(0));
         painter.dc.BeginDraw();
         painter.dc.Clear(None);
         d.stage.draw_commands(|mut c| {
@@ -915,8 +945,9 @@ fn fifty_detach_fuse_cycles_reuse_gpu_pool_and_windows_handles() -> Result<()> {
     use island_core::stage::StageEvent;
     use std::time::SystemTime;
     use windows::Win32::{
+        Foundation::{ERROR_SUCCESS, GetLastError, SetLastError},
         System::Threading::{
-            GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources,
+            GR_GDIOBJECTS, GR_GDIOBJECTS_PEAK, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources,
             GetProcessHandleCount,
         },
         UI::Input::Ime::ImmDisableIME,
@@ -1006,7 +1037,14 @@ fn fifty_detach_fuse_cycles_reuse_gpu_pool_and_windows_handles() -> Result<()> {
             let local = used(DXGI_MEMORY_SEGMENT_GROUP_LOCAL);
             let nonlocal = used(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL);
             drop(adapter);
+            // SetWindowRgn 把 HRGN 交给 USER32 后进程可不持有任何 GDI 对象。
+            // 零值也可能表示查询失败，须核对错误码和本轮进程确实出现过的峰值。
+            SetLastError(ERROR_SUCCESS);
             let gdi = GetGuiResources(process, GR_GDIOBJECTS);
+            if gdi == 0 {
+                GetLastError().ok()?;
+                assert_ne!(GetGuiResources(process, GR_GDIOBJECTS_PEAK), 0);
+            }
             let user = GetGuiResources(process, GR_USEROBJECTS);
             let mut handles = 0;
             GetProcessHandleCount(process, &mut handles)?;
@@ -1110,7 +1148,7 @@ fn fifty_detach_fuse_cycles_reuse_gpu_pool_and_windows_handles() -> Result<()> {
                     s.visual.as_raw() as usize,
                     s.size,
                     desc.BufferCount,
-                    buffers.content_layers().targets.len(),
+                    buffers.content_layers().groups,
                 ))
             })
             .collect()
@@ -1171,7 +1209,7 @@ fn fifty_detach_fuse_cycles_reuse_gpu_pool_and_windows_handles() -> Result<()> {
     assert!(
         [&at55, &at105, &at155]
             .iter()
-            .all(|s| s.gdi > 0 && s.user > 0 && s.process > 0)
+            .all(|s| s.user > 0 && s.process > 0)
     );
     assert!(
         at155.process <= at105.process && at155.user <= at105.user,

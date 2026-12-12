@@ -7,7 +7,7 @@ use island_core::{
     arbiter::Owner,
     geometry::Point,
     layout::{Paint, Slot},
-    scene::MenuSnapshot,
+    scene::{MAX_CLUSTER_BLOBS, MenuSnapshot},
     view::{CanvasOp, Color, DecodedImage, Rect, Size, TextStyle},
 };
 use std::{
@@ -98,11 +98,19 @@ fn props(scale: f32, options: D2D1_BITMAP_OPTIONS) -> D2D1_BITMAP_PROPERTIES1 {
 
 pub(super) struct Layers {
     pub view: ID3D11ShaderResourceView,
-    pub targets: Vec<ID2D1Bitmap1>,
+    pub groups: u32,
+    // 每个连通分量至少占一个 Blob，换桶时只重建 GPU 资源，不再为目标列表分配堆内存。
+    pub(super) targets: [Option<ID2D1Bitmap1>; MAX_CLUSTER_BLOBS],
     pub(super) scratch: ID2D1Bitmap1,
 }
 
 impl Layers {
+    pub fn target(&self, group: usize) -> &ID2D1Bitmap1 {
+        self.targets[group]
+            .as_ref()
+            .expect("内容层已按簇的分量数创建")
+    }
+
     pub fn new(
         device: &ID3D11Device,
         dc: &ID2D1DeviceContext,
@@ -151,17 +159,16 @@ impl Layers {
                 )
             })?;
             let resource: IDXGIResource1 = texture.cast()?;
-            let targets = (0..count)
-                .map(|i| {
-                    dc.CreateBitmapFromDxgiSurface(
-                        &resource.CreateSubresourceSurface(i)?,
-                        Some(&props(
-                            scale,
-                            D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-                        )),
-                    )
-                })
-                .collect::<Result<_>>()?;
+            let mut targets = [const { None }; MAX_CLUSTER_BLOBS];
+            for (i, target) in targets[..count as usize].iter_mut().enumerate() {
+                *target = Some(dc.CreateBitmapFromDxgiSurface(
+                    &resource.CreateSubresourceSurface(i as u32)?,
+                    Some(&props(
+                        scale,
+                        D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                    )),
+                )?);
+            }
             let scratch = dc.CreateBitmap(
                 D2D_SIZE_U { width, height },
                 None,
@@ -170,6 +177,7 @@ impl Layers {
             )?;
             Ok(Self {
                 view,
+                groups: count,
                 targets,
                 scratch,
             })
@@ -698,7 +706,7 @@ impl Painter {
             ..r
         };
         let r = local(c.rect);
-        let target = &layers.targets[index];
+        let target = layers.target(index);
         // SAFETY: The scratch bitmap is a source only after switching back to the
         // content target. Blur is applied before the fixed screen-space digit mask.
         unsafe {

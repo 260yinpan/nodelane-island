@@ -11,6 +11,7 @@ pub(super) fn decode<T: DeserializeOwned>(item: Item) -> Result<T, toml_edit::de
 
 pub(super) fn parse(
     source: &Path,
+    origin: Arc<str>,
     script: Arc<str>,
     directory_plugin: bool,
 ) -> Result<PluginSpec, ReadError> {
@@ -120,6 +121,7 @@ pub(super) fn parse(
     let (channels, channel_meta) = config::channels(channels.as_ref())?;
     Ok(PluginSpec {
         id: id.to_owned(),
+        origin,
         id_line,
         policy: PluginPolicy {
             name: Some(name.as_str().into()),

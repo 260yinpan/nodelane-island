@@ -77,9 +77,9 @@ Windows 11 Pro x64 Build 28000.2704，Ryzen 7 5800X（8 核 16 线程），AMD R
 复测使用以下命令。
 
 ```powershell
-cargo run --release -p island -- --cluster-spike
-cargo run --release -p island -- --dump-frames target/phase1-frames
-cargo run --release -p island -- --stats --dump-frames target/phase1-stats
-cargo run --release -p island -- --self-test --idle-seconds 600
+cargo run --release -p island --features dev-tools -- --cluster-spike
+cargo run --release -p island --features dev-tools -- --dump-frames target/phase1-frames
+cargo run --release -p island --features dev-tools -- --stats --dump-frames target/phase1-stats
+cargo run --release -p island --features dev-tools -- --self-test --idle-seconds 600
 cargo test --release -p island-win fifty_detach_fuse_cycles_reuse_gpu_pool_and_windows_handles -- --ignored --nocapture --test-threads=1
 ```

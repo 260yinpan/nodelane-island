@@ -9,7 +9,8 @@ use island_core::{
     },
     arbiter::PluginPolicy,
     prefs::{
-        ChannelMeta, PluginHealth, PluginIcon, PreviewResponse,
+        ChannelMeta, Number, NumericConstraints, PluginHealth, PluginIcon, PreviewResponse,
+        SettingSpec, SettingType, SettingValue, SettingsSchema,
         window::{Activity, Plugin},
     },
     view::{Color, TextStyle, View},
@@ -98,6 +99,7 @@ impl Fixture {
         .into_iter()
         .map(|(id, name, glyph, priority)| Plugin {
             id: id.into(),
+            origin: "fixture".into(),
             name: name.into(),
             version: "1.2.0".into(),
             author: Some("Island".into()),
@@ -162,10 +164,98 @@ impl Fixture {
             dynamic_preferences: false,
             preview: id != "offline",
             settings_revision: 0,
-            log: "已载入偏好设置\r\n已启动".into(),
+            log: String::new(),
         })
         .collect();
         Self(snapshot)
+    }
+
+    // 仅复现官方 Header 的显示数据；告警与停用使用测试状态，不读取本机插件或配置。
+    pub fn installed() -> Self {
+        let mut fixture = Self::new();
+        let plugins = Arc::make_mut(&mut fixture.0.plugins);
+        for (p, (id, name, symbol, description)) in plugins.iter_mut().zip([
+            (
+                "battery",
+                "电池",
+                "Battery",
+                "电量按需指示与充电、低电量、电量告急分级提醒",
+            ),
+            (
+                "devices",
+                "设备连接",
+                "Headphones",
+                "蓝牙与音频外设连接、断开提示",
+            ),
+            ("media", "正在播放", "Music", "系统媒体会话曲目状态与播控"),
+            (
+                "privacy",
+                "隐私指示",
+                "Mic",
+                "麦克风与摄像头实时占用隐私指示",
+            ),
+            (
+                "timer",
+                "计时器",
+                "Timer",
+                "常驻倒计时、预设切换、快捷加时与到期提醒",
+            ),
+        ]) {
+            p.id = id.into();
+            p.name = name.into();
+            p.version = "0.1.0".into();
+            p.icon = PluginIcon::parse(symbol);
+            p.description = Some(description.into());
+            p.source = format!(r"C:\Island Test\plugins\{id}.lua").into();
+            p.health = match id {
+                "devices" => PluginHealth::Warning {
+                    recent_errors: 1,
+                    watchdog_hits: 0,
+                    abandoned_generations: 0,
+                },
+                "privacy" => PluginHealth::Disabled,
+                _ => PluginHealth::Running,
+            };
+            p.policy.enabled = p.health.running();
+            p.preview = p.health.running();
+        }
+        let battery = &mut plugins[0];
+        battery.policy.channels = [
+            ("level".into(), ChannelPolicy::DEFAULT_ACTIVITY),
+            ("charging".into(), ChannelPolicy::DEFAULT_ALERT),
+            ("low".into(), ChannelPolicy::DEFAULT_ALERT),
+            ("critical".into(), ChannelPolicy::DEFAULT_ALERT),
+        ]
+        .into();
+        battery.schema = SettingsSchema::new(
+            [
+                ("low", "低电量预警阈值", 20, 5, 60),
+                ("critical", "电量告急阈值", 10, 3, 40),
+            ]
+            .into_iter()
+            .map(|(key, label, value, min, max)| {
+                (
+                    key.into(),
+                    SettingSpec {
+                        label: label.into(),
+                        description: None,
+                        group: None,
+                        default: SettingValue::Integer(value),
+                        kind: SettingType::Slider(NumericConstraints {
+                            min: Number::Integer(min),
+                            max: Number::Integer(max),
+                            step: Some(Number::Integer(1)),
+                            unit: Some("%".into()),
+                            gte: (key == "low").then(|| "critical".into()),
+                            lte: (key == "critical").then(|| "low".into()),
+                        }),
+                    },
+                )
+            })
+            .collect(),
+        )
+        .unwrap();
+        fixture
     }
 }
 
@@ -202,7 +292,18 @@ impl Backend for Fixture {
                     })
                     .collect();
             }
-            Command::Select(_) => {}
+            Command::Select(id) => {
+                for p in Arc::make_mut(&mut self.0.plugins) {
+                    if Some(&p.id) == id.as_ref() {
+                        p.settings = p.schema.defaults();
+                        p.log = "已载入偏好设置\r\n已启动".into();
+                    } else {
+                        p.settings.clear();
+                        p.log.clear();
+                    }
+                }
+                self.0.detail = id;
+            }
             _ => panic!("浏览卡牌不得发布试发或写配置"),
         }
         Ok(())
@@ -252,6 +353,52 @@ fn usage() -> (u32, usize) {
         GetProcessMemoryInfo(process, (&raw mut mem).cast(), size_of_val(&mem) as u32).unwrap();
         (handles, mem.PrivateUsage / 1024)
     }
+}
+
+#[test]
+#[ignore = "在私有桌面导出已安装插件与详情的深浅色实景"]
+fn gpui_installed_plugins() {
+    let output = std::env::var_os("ISLAND_PREFS_SHOTS").map(PathBuf::from);
+    if let Some(dir) = &output {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let prefs = Preferences::new(|| Box::new(Fixture::installed()));
+    prefs.open(Target::Home).unwrap();
+    for (name, width, dark, id, tab) in [
+        ("installed-dark", 880., true, None, Tab::First),
+        ("installed-light", 880., false, None, Tab::First),
+        ("installed-524", 784., false, None, Tab::First),
+        ("installed-narrow", 760., false, None, Tab::First),
+        ("battery-dark", 880., true, Some("battery"), Tab::First),
+        ("battery-light", 880., false, Some("battery"), Tab::First),
+        ("warning", 880., true, Some("devices"), Tab::Diagnostics),
+        ("no-settings", 880., true, Some("media"), Tab::First),
+    ] {
+        probe(&prefs, move |p, w, cx| {
+            w.resize(size(px(width), px(620.)));
+            p.colors = Colors::new(dark, Color::rgb(if dark { 0x60cdff } else { 0x0067c0 }));
+            p.colors.apply(dark, cx);
+            if id.is_some() {
+                p.select_plugin(id.map(Arc::from), tab, cx);
+            } else {
+                p.navigate(Page::Plugins, w, cx);
+            }
+        });
+        thread::sleep(Duration::from_millis(850));
+        let image = probe(&prefs, move |p, w, _| {
+            assert_eq!(p.plugins.selected.as_deref(), id);
+            assert_eq!(p.snapshot.detail.as_deref(), id);
+            assert_eq!(p.snapshot.previews.is_empty(), id != Some("media"));
+            if id == Some("battery") {
+                assert_eq!(p.scroll.max_offset().y, px(0.), "两个阈值都应在首屏内");
+            }
+            w.render_to_image().unwrap()
+        });
+        if let Some(path) = &output {
+            image.save(path.join(format!("{name}.png"))).unwrap();
+        }
+    }
+    close(&prefs);
 }
 
 #[test]

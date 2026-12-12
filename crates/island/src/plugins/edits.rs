@@ -220,9 +220,13 @@ impl Runtime {
                 ensure!(new.is_dir(), "请选择有效的插件目录");
                 let new = new.canonicalize()?;
                 ensure!(
-                    !std::iter::once(root.join("plugins"))
-                        .chain(dirs.iter().map(|d| root.join(d)))
-                        .any(|dir| dir.canonicalize().is_ok_and(|existing| existing == new)),
+                    ![
+                        root.join("plugins"),
+                        std::env::current_exe()?.with_file_name("plugins")
+                    ]
+                    .into_iter()
+                    .chain(dirs.iter().map(|d| root.join(d)))
+                    .any(|dir| dir.canonicalize().is_ok_and(|existing| existing == new)),
                     "已包含此插件目录"
                 );
                 dirs.push(path);

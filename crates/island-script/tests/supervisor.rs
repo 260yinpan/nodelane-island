@@ -1,4 +1,6 @@
 //! Exercise the production coordinator, OS notifications, native loader and outbox.
+#[path = "supervisor/batch.rs"]
+mod batch;
 #[path = "supervisor/dll_edits.rs"]
 mod dll_edits;
 #[path = "../src/fs_retry.rs"]
@@ -110,6 +112,7 @@ impl Runtime {
     ) -> Self {
         let paths = RuntimePaths {
             config_dir: root.join("config"),
+            bundled_dir: root.join("plugins"),
             lib_dir: root.join("lib"),
             state_dir: root.join("state"),
             shadow_root: root.join("shadow"),
@@ -129,6 +132,25 @@ impl Runtime {
 
     fn until(&self, predicate: impl FnMut(&Input) -> bool) -> Vec<Input> {
         receive_until(&self.rx, predicate)
+    }
+
+    // 插件独立初始化，首份快照可以按任意顺序到达。
+    fn until_upserts(&self, expected: &[(&str, u8)]) -> Vec<Input> {
+        let mut pending = expected.to_vec();
+        self.until(|i| {
+            pending.retain(|&(id, priority)| !upsert(i, id, priority));
+            pending.is_empty()
+        })
+    }
+
+    fn wait_for_scan(&self) {
+        // 新代可先发布快照，等本轮扫描完成再核对退役目录。
+        let changes = self.routes.subscribe_diagnostics().unwrap();
+        while changes.try_take(None).unwrap().scanning {
+            let handle = HANDLE(changes.wake_handle().as_raw_handle());
+            // SAFETY: 订阅持有事件直至等待结束。
+            assert_eq!(unsafe { WaitForSingleObject(handle, 1000) }, WAIT_OBJECT_0);
+        }
     }
 
     fn post(&self, id: &str, event: &str) {
@@ -168,6 +190,127 @@ impl Drop for Runtime {
 
 fn upsert(i: &Input, plugin: &str, priority: u8) -> bool {
     matches!(i, Input::Command(HostCommand::Upsert(a)) if a.id.plugin.as_ref() == plugin && a.priority == priority)
+}
+
+#[test]
+fn bundled_entries_win_without_installing_or_overwriting_user_sources() {
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Temp::new();
+    let package = root.0.join("plugins");
+    let user = root.0.join("config/plugins");
+    write_entry(
+        &package,
+        "one.lua",
+        "shared",
+        "island.activity {priority=80}",
+    );
+    write_entry(
+        &user,
+        "other.lua",
+        "shared",
+        "island.activity {priority=20}",
+    );
+    let original = fs::read(user.join("other.lua")).unwrap();
+    let config = root.0.join("config/config.toml");
+    fs::write(&config, "plugin_dirs = ['../PLUGINS']").unwrap();
+    {
+        let rt = Runtime::open(&root.0);
+        rt.until(|i| upsert(i, "shared", 80));
+        let snapshot = rt.routes.diagnostics();
+        assert_eq!(snapshot.plugins.len(), 1);
+        assert_eq!(snapshot.plugins[0].spec.origin.as_ref(), "Island-bundled");
+        assert_eq!(snapshot.rejected.len(), 1);
+        assert_eq!(snapshot.rejected[0].path, user.join("other.lua"));
+        assert!(!user.join("one.lua").exists() && !package.join(".island").exists());
+
+        // 用户保存触发重扫时，即使磁盘中的随包文件被替换也不能顺便热更新。
+        let generation = rt.routes.generation("shared").unwrap().handle;
+        write_entry(
+            &package,
+            "one.lua",
+            "shared",
+            "island.activity {priority=90}",
+        );
+        write_entry(
+            &user,
+            "witness.lua",
+            "witness",
+            "island.activity {priority=50}",
+        );
+        rt.until(|i| upsert(i, "witness", 50));
+        fs::write(&config, "[plugins.shared]\npriority=42").unwrap();
+        rt.until(|i| matches!(i, Input::Configure(id, policy) if &**id == "shared" && policy.priority == Some(42)));
+        assert_eq!(rt.routes.generation("shared").unwrap().handle, generation);
+    }
+    assert_eq!(fs::read(user.join("other.lua")).unwrap(), original);
+    fs::remove_dir_all(&package).unwrap();
+    let rt = Runtime::open(&root.0);
+    rt.until(|i| upsert(i, "shared", 20));
+    assert_ne!(
+        rt.routes.plugin_spec("shared").unwrap().origin.as_ref(),
+        "Island-bundled"
+    );
+}
+
+#[test]
+fn deleting_a_plugin_after_its_first_shadow_failure_retires_its_diagnostics() {
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Temp::new();
+    let plugins = root.0.join("config/plugins");
+    let bad = plugins.join("bad");
+    write_entry(&bad, "init.lua", "bad", "");
+    fs::write(bad.join("broken.dll"), b"not a DLL").unwrap();
+    let rt = Runtime::open(&root.0);
+    rt.until(|i| banner(i, &["bad", "启动失败"]));
+    assert!(rt.routes.generation("bad").is_none());
+    assert!(matches!(
+        rt.routes.diagnostics().plugin("bad").unwrap().health,
+        island_core::prefs::PluginHealth::Fatal { .. }
+    ));
+    assert!(rt.routes.plugin_spec("bad").is_some());
+
+    fs::remove_file(bad.join("init.lua")).unwrap();
+    write_entry(&plugins, "ok.lua", "ok", "island.activity {priority=21}");
+    rt.until(|i| upsert(i, "ok", 21));
+    assert!(rt.routes.diagnostics().plugin("bad").is_none());
+    assert!(rt.routes.plugin_spec("bad").is_none());
+}
+
+#[test]
+fn failed_source_replacement_keeps_the_running_generations_origin() {
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Temp::new();
+    let plugins = root.0.join("config/plugins");
+    write_entry(
+        &plugins,
+        "old.lua",
+        "shared",
+        "island.activity {priority=20}",
+    );
+    let rt = Runtime::open(&root.0);
+    rt.until(|i| upsert(i, "shared", 20));
+    let old = rt.routes.plugin_spec("shared").unwrap();
+    let generation = rt.routes.generation("shared").unwrap().handle;
+
+    // 排序在前的同 ID 目录接管失败；修复 DLL 后才应同时更换代次和凭据空间。
+    let new = plugins.join("new");
+    fs::create_dir(&new).unwrap();
+    fs::write(new.join("broken.dll"), b"not a DLL").unwrap();
+    write_entry(&new, "init.lua", "shared", "island.activity {priority=80}");
+    rt.until(|i| banner(i, &["shared", "启动失败"]));
+    assert_eq!(rt.routes.generation("shared").unwrap().handle, generation);
+    assert_eq!(rt.routes.plugin_spec("shared").unwrap().origin, old.origin);
+    let failed = rt.routes.diagnostics();
+    assert_eq!(failed.rejected.len(), 1);
+    assert_eq!(failed.rejected[0].path, new.join("init.lua"));
+    assert!(failed.rejected[0].reason.contains("old.lua"));
+    assert!(!failed.plugins[0].recent_log.is_empty());
+    fs::remove_file(new.join("broken.dll")).unwrap();
+    rt.until(|i| upsert(i, "shared", 80));
+    assert_ne!(rt.routes.plugin_spec("shared").unwrap().origin, old.origin);
+    let switched = rt.routes.diagnostics();
+    assert_eq!(switched.rejected[0].path, old.source);
+    assert!(switched.plugins[0].recent_log.is_empty());
 }
 
 #[test]
@@ -214,6 +357,12 @@ fn safe_mode_retry_keeps_config_and_rearms_the_five_second_health_window() {
     );
     let witness = scan.plugins[2].generation;
     assert!(!supervisor.clear_safe_mode_and_reload("witness"));
+    // 重试优先于文件通知；错误的 Settings 不能被默认值替代后带出隔离。
+    fs::write(&file, "plugins.suspect.settings = 42\n").unwrap();
+    assert!(supervisor.clear_safe_mode_and_reload("suspect"));
+    rt.until(|i| banner(i, &["suspect", "无效的插件设置"]));
+    assert!(rt.routes.generation("suspect").is_none());
+    fs::write(&file, original).unwrap();
     assert!(supervisor.clear_safe_mode_and_reload("suspect"));
     rt.until(|i| upsert(i, "suspect", 28));
     let scan = supervisor.diagnostics();
@@ -274,13 +423,7 @@ fn reload_all_replaces_unchanged_enabled_generations_and_keeps_disabled_plugins_
     )
     .unwrap();
     let rt = Runtime::open(&root.0);
-    let wait_for_both = || {
-        let mut pending = enabled.to_vec();
-        rt.until(|input| {
-            pending.retain(|id| !upsert(input, id, 41));
-            pending.is_empty()
-        })
-    };
+    let wait_for_both = || rt.until_upserts(&enabled.map(|id| (id, 41)));
     wait_for_both();
     let old = enabled.map(|id| rt.routes.generation(id).unwrap().handle);
     rt.host.as_ref().unwrap().reload_all();
@@ -355,6 +498,7 @@ fn overwriting_both_dlls_and_lua_replaces_the_activity_within_300_ms() {
             .iter()
             .any(|i| matches!(i, Input::Unload(_) | Input::Command(HostCommand::End(_))))
     );
+    rt.wait_for_scan();
     assert!(!old.exists());
     let [current]: [PathBuf; 1] = generation_dirs(&root.0, "native").try_into().unwrap();
     for (name, bytes) in &files {
@@ -388,6 +532,7 @@ fn overwriting_both_dlls_and_lua_replaces_the_activity_within_300_ms() {
         seen.iter()
             .any(|i| matches!(i, Input::Reload(id) if &**id == "native"))
     );
+    rt.wait_for_scan();
     assert!(!current.exists());
     let [successor]: [PathBuf; 1] = generation_dirs(&root.0, "native").try_into().unwrap();
     assert_eq!(fs::read(successor.join(name)).unwrap(), dependency);
@@ -424,6 +569,7 @@ fn retirement_retries_a_temporarily_open_file_without_another_save() {
     std::thread::sleep(Duration::from_millis(60));
     drop(reader);
     rt.until(|i| upsert(i, "test", 42));
+    rt.wait_for_scan();
     assert!(!old.exists());
 }
 
@@ -436,6 +582,7 @@ fn startup_reports_an_unusable_state_directory_to_its_caller() {
     let paths = RuntimePaths {
         state_dir,
         config_dir: root.0.join("config"),
+        bundled_dir: root.0.join("plugins"),
         shadow_root: root.0.join("shadow"),
         lib_dir: root.0.join("lib"),
     };
@@ -670,7 +817,7 @@ fn check_invalid_display_edits(root: &Path) {
 }
 
 #[test]
-fn settings_edits_leave_a_fatal_generation_offline_until_explicit_reload() {
+fn settings_edits_leave_failed_top_level_require_offline_until_explicit_reload() {
     let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     let root = Temp::new();
     let config = root.0.join("config");
@@ -680,13 +827,13 @@ fn settings_edits_leave_a_fatal_generation_offline_until_explicit_reload() {
         "p.lua",
         "p",
         "==Settings==\nn = { type='number', label='Priority', default=8 }\n==/Settings==\n",
-        "island.on('fail', function() error('C++ exception') end); island.activity { priority=island.settings.n }",
+        "if island.settings.n == 8 then require 'missing' end; island.activity { priority=island.settings.n }",
     );
     write_entry(&dir, "witness.lua", "witness", "");
     let rt = Runtime::open(&root.0);
-    rt.until(|i| upsert(i, "p", 8));
-    rt.post("p", "fail");
-    rt.until(|i| banner(i, &["C++ exception"]));
+    rt.until(|i| banner(i, &["启动失败", "「重载」", "missing"]));
+    let failed = rt.routes.generation("p").unwrap();
+    assert!(!failed.is_active());
     fs::write(
         config.join("config.toml"),
         "[plugins.p.settings]\nn=9\n[plugins.witness]\npriority=11",
@@ -698,12 +845,17 @@ fn settings_edits_leave_a_fatal_generation_offline_until_explicit_reload() {
     assert!(!edited.iter().any(|i| matches!(i, Input::Reload(_))));
     let snapshot = rt.routes.diagnostics();
     assert!(matches!(
-        snapshot.plugins[0].health,
-        island_core::prefs::PluginHealth::Fatal { .. }
+        &snapshot.plugins[0].health,
+        island_core::prefs::PluginHealth::Fatal { error } if error.contains("启动失败")
     ));
     assert_eq!(snapshot.plugins[0].spec.settings["n"].as_integer(), Some(9));
     rt.host.as_ref().unwrap().reload_plugin("p");
     rt.until(|i| upsert(i, "p", 9));
+    assert_ne!(rt.routes.generation("p").unwrap().handle, failed.handle);
+    assert_eq!(
+        rt.routes.diagnostics().plugins[0].health,
+        island_core::prefs::PluginHealth::Running
+    );
 }
 
 #[test]
@@ -904,6 +1056,15 @@ fn child_entry() {
     }
     // SAFETY: This disposable child owns its process-wide Windows error-dialog policy.
     unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
+    if case == "batch" {
+        return batch::check_batch(&root);
+    }
+    if case == "overlap-init" {
+        return batch::interrupt_initializer(&root);
+    }
+    if case == "callback-exit" || case == "reload-exit" {
+        return batch::exit_in_callback(&root, case == "reload-exit");
+    }
     let rt = Runtime::open(&root);
     rt.until(|i| upsert(i, "healthy", 31));
     match case.as_str() {
@@ -966,11 +1127,23 @@ fn child_entry() {
             std::thread::sleep(3 * SECOND);
             panic!("expected an unhandled access violation");
         }
-        "slow-init" => {
-            std::thread::sleep(4 * SECOND);
-            panic!("the delayed plugin initializer did not terminate its child");
+        "init" | "slow-init" => {
+            if case == "slow-init" {
+                // 收到回调的快照时 healthy 必已返回，磁盘上应只剩唯一未完成的入口。
+                assert!(rt.routes.send(
+                    "healthy",
+                    PluginEvent::Presentation("main".into(), Some(Presentation::Expanded))
+                ));
+                rt.until(|i| upsert(i, "healthy", 32));
+                assert_eq!(
+                    fs::read(root.join("state/initializing.plugin")).unwrap(),
+                    b"fault\n"
+                );
+            }
+            // healthy 可以先发布；等 fault 自己结束进程，不能提前触发 Runtime 的正常卸载。
+            rt.until(|_| false);
         }
-        _ => panic!("unexpectedly survived startup in {case}"),
+        _ => panic!("unknown child case {case}"),
     }
 }
 
@@ -1079,6 +1252,10 @@ fn check_recovery(case: &str) {
             0xc0000005
         }
     );
+    if case.ends_with("init") {
+        // 即使归因回归也只能让断言失败，不能让夹具在测试主进程里再次执行 ExitProcess。
+        write_entry(&plugin, "init.lua", "fault", "");
+    }
     let rt = Runtime::open(&root);
     let seen = rt.until(|i| upsert(i, "healthy", 31));
     assert!(

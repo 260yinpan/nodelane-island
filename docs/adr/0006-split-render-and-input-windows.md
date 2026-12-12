@@ -23,7 +23,7 @@ Build 26200，主屏 2560 × 1600，150% DPI，165 Hz，Release。独立进程�
 
 每个候选方案测量 60 个形变采样，包括展开与中途收起。A 在展开开始时清除区域，在中途收起时安装 Compact 区域。其余 58 次检查只在必要时调整矩形包围盒，百分位包含这些检查。旧版 A 每帧处理区域，p50 / p95 为 835.9 / 1684.2 µs。DwmFlush 仅用作探针的桌面合成围栏。B 裁掉了出血区，矩形角落也拦截了点击。A 保留可见阴影，两处外形外的点击均到达底板。
 
-从当前工作区复测时运行 `cargo run --release -p island -- --hit-test-spike`。需要可交互的输入桌面，约两秒的探针期间保持鼠标静止。普通启动使用 `cargo run --release -p island -- --stats`。
+从当前工作区复测时运行 `cargo run --release -p island --features dev-tools -- --hit-test-spike`。需要可交互的输入桌面，约两秒的探针期间保持鼠标静止。普通启动使用 `cargo run --release -p island -- --stats`。
 
 ## 165 Hz 呈现与内存
 
@@ -46,4 +46,4 @@ Intel UHD 在 714 × 300 预乘 BGRA 窗口上接受三缓冲 `FLIP_DISCARD`，�
 
 首次绘制统计内容时才分配 D2D 离屏纹理及 DirectWrite 资源。关闭统计，10 次预热后再做 50 次可打断展开与收起，进程 PrivateUsage 前后均为 49,008,640 字节，两个端点均为 276 个句柄。空闲内存另按[架构预算](../ARCHITECTURE.md#目标与预算)测量。
 
-截图与空闲测试可用 `cargo run --release -p island -- --dump-frames target/phase0-screenshots --idle-seconds 600` 复现。命令从后备缓冲回读各场景并核对空闲期前后的累计帧号。本轮另行运行 600 秒空闲探针，实测 600,003 ms 内帧号保持 263，增量 0，进程 CPU 为单核的 0.0000%。
+截图与空闲测试可用 `cargo run --release -p island --features dev-tools -- --dump-frames target/phase0-screenshots --idle-seconds 600` 复现。命令从后备缓冲回读各场景并核对空闲期前后的累计帧号。本轮另行运行 600 秒空闲探针，实测 600,003 ms 内帧号保持 263，增量 0，进程 CPU 为单核的 0.0000%。

@@ -149,11 +149,11 @@ fn install_writer(
     let source = Arc::downgrade(&writer);
     let scanned = source.clone();
     router.set_policy_source(
-        move || {
+        move |retry| {
             source
                 .upgrade()
                 .context("preference writer has stopped")
-                .and_then(|writer| writer.policy_source())
+                .and_then(|writer| writer.policy_source(retry))
                 .map_err(|error| diagnostic(&error))
         },
         move || {
@@ -450,7 +450,7 @@ mod tests {
         island_script::discover(&dir)?;
         let (tx, scans) = mpsc::channel();
         let mut router = PluginRouter::default();
-        router.set_policy_source(|| Ok(None), move || tx.send(()).unwrap());
+        router.set_policy_source(|_| Ok(None), move || tx.send(()).unwrap());
         let supervisor = Supervisor::installed(router, |_| true)?;
         scans.recv_timeout(Duration::from_secs(5))?;
         // 配置目录自身及其父目录都可能被递归监听。写盘失败时只有临时文件变化。
@@ -556,7 +556,7 @@ mod tests {
             .set_setting("a", "amount", &5.into(), Some(&14.into()))?;
         fs::write(&path, "# editing\n[unfinished")?;
         thread::sleep(Duration::from_millis(400));
-        let error = writers.config.policy_source().unwrap_err();
+        let error = writers.config.policy_source(None).unwrap_err();
         assert_eq!(error.downcast_ref::<SyntaxError>().unwrap().line, 2);
         assert!(writers.config.overrides().is_err());
         let diag = router.diagnostics();
@@ -589,7 +589,7 @@ mod tests {
         }
     }
 
-    fn account_store() -> Result<(String, TestCredentials)> {
+    fn account_store(source: PathBuf) -> Result<(String, TestCredentials)> {
         // 隔离 APPDATA 的子进程仍共享用户的 CredMan，并行写不同槽也可能读空。
         // 持锁到清理结束；用例内的插件线程和配置写入线程仍并发执行。
         let lock = fs::File::options()
@@ -605,7 +605,7 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_nanos()
         );
-        let store = Credentials::for_plugin(&plugin)?;
+        let store = Credentials::with_prefix(&Credentials::file_origin(&source)?, &plugin)?;
         ensure!(store.list()?.is_empty(), "fixture credential collision");
         Ok((plugin, TestCredentials { store, _lock: lock }))
     }
@@ -615,7 +615,7 @@ mod tests {
         let Some(dir) = isolated_installation()? else {
             return Ok(());
         };
-        let (plugin, cleanup) = account_store()?;
+        let (plugin, cleanup) = account_store(dir.join("plugins/secret.lua"))?;
         let store = &cleanup.store;
         fs::write(dir.join("plugins/secret.lua"), r#"--[[
 ==IslandPlugin==
@@ -648,9 +648,15 @@ island.activity {id="ready"}
             .context("fixture offline")?;
         wait_activity(&rx, "mounted")?;
         let edit = |slot: &str, value| {
-            writers
-                .config
-                .secret(plugin.as_str().into(), "token".into(), slot.into(), value)
+            writers.config.secret(
+                plugin.as_str().into(),
+                "token".into(),
+                island_core::prefs::window::SecretSlot {
+                    origin: routes.plugin_spec(&plugin).unwrap().origin.clone(),
+                    name: slot.into(),
+                },
+                value,
+            )
         };
         edit("token", Some("private-old".into()))?;
         assert!(session.action(ActionId::Named("save".into()), None));
@@ -677,11 +683,47 @@ island.activity {id="ready"}
     }
 
     #[test]
+    fn cleanup_cannot_delete_a_matching_revision_from_another_source() -> Result<()> {
+        let Some(dir) = isolated_installation()? else {
+            return Ok(());
+        };
+        let source = dir.join("plugins/new.lua");
+        let (plugin, cleanup) = account_store(source.clone())?;
+        fs::write(source, marker(&plugin, "ready"))?;
+        cleanup.store.set("shared", b"fixture")?;
+        let revision = cleanup.store.revision("shared")?.unwrap();
+        // 令同名槽的版本完全相同，确保仅靠来源就能阻断旧记录的清理请求。
+        let original = Credentials::file_origin(&dir.join("plugins/old.lua"))?;
+        let backlog = runtime_state::priorities_path()?.with_file_name("credential-cleanup.toml");
+        fs::create_dir_all(backlog.parent().unwrap())?;
+        fs::write(
+            &backlog,
+            format!("[plugins.'{plugin}:{original}']\nshared={revision}\n"),
+        )?;
+        let (routes, writers, supervisor, _rx) = start("ready")?;
+        writers.config.scanned();
+        writers.config.overrides()?;
+        assert!(
+            routes
+                .diagnostics()
+                .writer_error
+                .is_some_and(|e| e.contains("来源已变更"))
+        );
+        supervisor.shutdown()?;
+        drop(writers);
+        assert!(fs::read_to_string(backlog)?.contains(original.as_ref()));
+        assert!(cleanup.store.has("shared")?);
+        Ok(())
+    }
+
+    #[test]
     fn pending_cleanup_survives_exit_and_rechecks_disk_and_live_refs_after_repair() -> Result<()> {
         let Some(dir) = isolated_installation()? else {
             return Ok(());
         };
-        let (plugin, cleanup) = account_store()?;
+        let source = dir.join("plugins/cleanup.lua");
+        let origin = Credentials::file_origin(&source)?;
+        let (plugin, cleanup) = account_store(source)?;
         let store = &cleanup.store;
         for slot in [
             "token",
@@ -697,7 +739,10 @@ island.activity {id="ready"}
         let backlog = runtime_state::priorities_path()?.with_file_name("credential-cleanup.toml");
         fs::create_dir_all(backlog.parent().unwrap())?;
         let earlier = store.revision("earlier")?.unwrap();
-        fs::write(&backlog, format!("[plugins.{plugin}]\nearlier={earlier}\n"))?;
+        fs::write(
+            &backlog,
+            format!("[plugins.'{plugin}:{origin}']\nearlier={earlier}\n"),
+        )?;
         let lock = fs::File::options()
             .read(true)
             .share_mode(0)
@@ -751,11 +796,28 @@ island.activity {id="ready"}
         fs::write(&path, format!("{section}name='original'\ntoken='spare'\n"))?;
         assert!(session.action(ActionId::Named("remove".into()), None));
         wait_activity(&rx, "removed")?;
-        let expiry = routes.diagnostics().undo.unwrap().expires;
+        let undo = routes.diagnostics().undo.unwrap();
+        let expiry = undo.expires;
         drop(session);
+        // 同一 @id 在撤销期换了入口，仍能看到共享的非敏感设置，但不能撤销旧来源的删除。
+        let original = dir.join("plugins/cleanup.lua");
+        let replacement = dir.join("plugins/replacement.lua");
+        fs::rename(&original, &replacement)?;
+        supervisor.refresh_preferences();
+        wait_activity(&rx, "ready")?;
+        assert_ne!(routes.plugin_spec(&plugin).unwrap().origin, origin);
+        assert!(
+            writers
+                .config
+                .undo(undo.id)
+                .unwrap_err()
+                .to_string()
+                .contains("来源已变更")
+        );
         supervisor.shutdown()?;
         drop(lock);
         drop(writers);
+        fs::rename(&replacement, &original)?;
         let queued = fs::read_to_string(&backlog)?;
         assert!(
             !queued.contains("private-") && queued.contains("earlier") && queued.contains("orphan")
@@ -822,7 +884,7 @@ island.activity {id="ready"}
         };
         const SLOT: &str = "account.1";
         const TOKEN: &str = "fixture-only-credential";
-        let (plugin, cleanup) = account_store()?;
+        let (plugin, cleanup) = account_store(dir.join("plugins/account.lua"))?;
         let store = &cleanup.store;
         let script = include_str!("../../../../sdk/examples/account.lua")
             .replace("example-account", &plugin)
@@ -888,8 +950,14 @@ island.activity {id = "ready"}
             action("edit", None);
             assert!(matches!(update()?, PrefsUpdate::Page(p) if p.subview.is_some()));
             action("name", Some("工作"));
-            assert!(matches!(update()?, PrefsUpdate::Page(_)));
-            action("secret", Some(TOKEN));
+            let PrefsUpdate::Page(p) = update()? else {
+                anyhow::bail!("missing account form")
+            };
+            let PrefsNode::SecretInput { on_change, .. } = &p.subview.as_ref().unwrap().children[1]
+            else {
+                anyhow::bail!("missing credential input")
+            };
+            assert!(session.action(on_change.clone(), Some(SettingValue::String(TOKEN.into()))));
             let PrefsUpdate::Page(p) = update()? else {
                 anyhow::bail!("missing draft")
             };

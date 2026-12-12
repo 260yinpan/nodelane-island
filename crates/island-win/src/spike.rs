@@ -92,7 +92,10 @@ fn white_backdrop(rect: RECT) -> windows::core::Result<Window> {
 pub fn spike_backdrop(owner_thread: u32) -> Result<(), Error> {
     let _desktop = init_desktop()?;
     let display = Display::primary()?;
-    let area = island_core::geometry::bleed_bounds(display.viewport().dock_zone(), 0.);
+    let area = display
+        .viewport()
+        .dock_zone()
+        .outset(island_core::geometry::BLEED);
     let top = display.screen(island_core::geometry::Point::new(area.x, area.y));
     let end = display.screen(island_core::geometry::Point::new(
         area.right(),
@@ -100,7 +103,7 @@ pub fn spike_backdrop(owner_thread: u32) -> Result<(), Error> {
     ));
     let backdrop = white_backdrop(RECT {
         left: top.x,
-        top: top.y,
+        top: top.y.max(display.rect.top),
         right: end.x,
         bottom: end.y,
     })?;

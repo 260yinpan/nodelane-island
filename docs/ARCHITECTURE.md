@@ -13,7 +13,7 @@
 | 空闲（无动画） | 0 帧/秒，CPU < 0.1%，无轮询定时器 | Process Explorer / ETW 观察 10 分钟 |
 | 动画帧 | UI 线程 CPU p99 < 2 ms（4K@200%），Rust 侧稳态逐帧零堆分配（文本布局与解码位图按内容缓存） | `tracing` span + 自带帧统计覆盖层 |
 | 刷新率 | 跟随所在显示器（60–240 Hz），无丢帧 | PresentMon |
-| 冷启动 | 进程启动到 Island 可见 < 300 ms（插件随后异步加载） | 启动日志时间戳 |
+| 冷启动 | 进程启动到 Island 可见 < 300 ms（插件异步加载） | 屏幕可见像素或合成器呈现时间，不能用建窗或插件日志替代 |
 | 宿主私有内存 | Release、0 插件：启动空闲 < 40 MiB；预热后空闲 < 48 MiB | 首次打开偏好前、连续开关 6 次并关窗静置 60–90 s 后，分别记录进程 `PrivateUsage`（[实测](adr/0013-gpui-preferences-window.md)） |
 | 插件内存 | 每个插件 VM 基线 < 2 MB | VMMap |
 | 插件到屏幕 | 快照到达后 ≤ 1 帧开始过渡 | 帧统计覆盖层 |
@@ -80,13 +80,13 @@ flowchart LR
 
 1. **UI 线程从不执行 Lua、从不做文件/图像解码等阻塞工作**。所有图像（文件、字节流、`HICON`、媒体封面）均在插件线程（经 `ui.image`）经 WIC 解码并预缩放到不可变的预乘 BGRA 缓冲 `Arc<DecodedImage>`（按缩放前源数据哈希去重），UI 线程只上传 GPU 纹理。
 2. **一个插件 = 一个 VM = 一个带消息泵的线程**。插件线程阻塞在 `MsgWaitForMultipleObjectsEx` 上，同时等待有界合并 `PluginEvent` 通道、`island.wait(handle, fn)` 注册的内核句柄以及 `QS_ALLINPUT`（分发 Win32 消息），使 FFI 下的 `SetWinEventHook(OUTOFCONTEXT)`、隐藏消息窗口、`RegNotifyChangeKeyValue` 等均无需轮询即可工作。插件写同步阻塞代码只会卡住它自己。
-3. **双向有界合并邮箱**：插件发往 UI 线程的快照按 Activity 合并（1 kHz 刷新也不会淹没 UI）；发往插件线程的 `PluginEvent` 通道同样有界并按事件种类合并，插件卡死时丢弃最旧事件而不会无限积压内存。
+3. **双向有界合并邮箱**：快照按标识合并，不能跨越撤回、重载等控制消息。插件普通队列上限 256，保护 Settings、偏好会话切换和已接收的偏好动作。偏好动作自身积压到上限时拒绝新动作并撤销会话，防止用旧输入保存。合并的 Settings 和 Presentation 按末次投递排序。每个在途 Alert 只接受当前代次及版本的首个结束回执，发布线程预留空间，插件按投递顺序与普通事件合并消费。回执不会挤出点击或彼此覆盖。
 4. **跨线程进入 Lua 只有一条路**：向插件线程的通道投递 `PluginEvent`。原生代码通过 `island.h` 的 `IslandApi::post` 投递；LuaJIT FFI 回调绝不能在其他线程被调用。
 
 ## 帧循环
 
 - 平时 UI 线程阻塞在 `MsgWaitForMultipleObjectsEx` 上：等 Win32 消息或插件快照的事件句柄。**没有动画就没有帧。**
-- 有活动弹簧时以 `DCompositionWaitForCompositorClock` 等待合成器节拍，醒来先排空输入消息，再推进闭式解析弹簧、插值布局、绘制并调用 `Present(1, 0)`。所有弹簧静止后退出动画循环。
+- 有活动弹簧时以 `DCompositionWaitForCompositorClock` 等待合成器节拍，每轮分别消费最多 64 条邮箱输入和 64 条 Win32 消息（退出优先），再推进闭式解析弹簧、插值布局、绘制并调用 `Present(1, 0)`。有余量时保留事件或消息唤醒，不等生产者停下。所有弹簧静止后退出动画循环。
 - 动画全部由宿主的弹簧完成，而不是 DirectComposition 的关键帧动画：弹簧可被随时打断并从当前速度续接（见 [ADR-0004](adr/0004-host-owns-all-animation.md)）。降低动态效果默认跟随系统 `SPI_GETCLIENTAREAANIMATION`（Phase 4 支持在 `Island 插件与偏好` 中按三态覆盖：`跟随系统` / `始终降低动态` / `始终完整动效`），生效时复用同一套弹簧管线，切换为快响应临界阻尼预设（`0.12 s / 1.00`、`k_meta = 0`、无缩放与模糊），不引入第二套动画机制。
 
 ## 渲染管线
@@ -136,15 +136,15 @@ Arbiter 是 core 中的纯函数：`(Activity 集合, Alert 队列, Channel 用�
 详见 [PLUGIN_API.md](PLUGIN_API.md)。架构层面的要点：
 
 - **LuaJIT 动态链接与统一 CRT**：`island.exe`、`lua51.dll` 与插件 C 模块统一使用动态 UCRT（`/MD`）并共享同一份 `lua51.dll`，防止双 Lua 运行时或跨模块 `FILE*` 崩溃（[ADR-0002](adr/0002-luajit-dynamic-lua51-dll.md)）。
-- **发现与隔离目录**：忽略 `.` 开头的文件与目录，以及无 `==IslandPlugin==` Header 的 `.lua` 文件。宿主按内容变化同步 [LuaLS 文件](PLUGIN_API.md#目录与发现)。
+- **发现与隔离目录**：忽略 `.` 开头的文件与目录，以及无 `==IslandPlugin==` Header 的 `.lua` 文件。宿主只更新 `.island/` 内的 [LuaLS 文件](PLUGIN_API.md#目录与发现)，`.luarc.json` 仅缺失时创建。
 - **无条件信任**：VM 用 `Lua::unsafe_new_with(StdLib::ALL, …)` 创建，`ffi`、`debug`、`io`、`os`、`package.loadlib` 全开；不做沙箱、不做权限弹窗（[ADR-0003](adr/0003-trusted-in-process-plugins.md)）。
 - **模块查找**：默认搜索顺序见[目录与发现](PLUGIN_API.md#目录与发现)。宿主直接拼接 Windows 路径，避免 LuaJIT 把目录中的 `;` 和 `\\?\` 当作搜索模板。每代插件将目录内的 DLL 按相对路径复制到 `%LOCALAPPDATA%\Island\shadow\<plugin>\<gen>\`，通过激活上下文和 `LOAD_WITH_ALTERED_SEARCH_PATH` 隔离同名依赖。`island.native()` 指向本代影子目录，原目录可随时重新编译。
 - **健壮性代替安全性**：
-  - 普通 Lua 错误只终止该次回调，记日志并在 Island 上给出一次性 Alert（保留的 `host` Channel，banner），插件继续运行；但在 Windows x64 下被 LuaJIT `pcall` 捕获的原生 `"C++ exception"` 说明 C++ 状态可能已损坏，宿主将其视为致命错误并停用该代插件。
+  - 顶层加载及执行失败会停用该代。运行中普通 Lua 错误只终止当前回调，首次通过 `host` Channel 发出诊断 Alert；预览失败只在本卡反馈。预览和凭据错误使用固定摘要。Windows x64 下 LuaJIT 捕获的原生异常按解包后的完整裸错误值判定，不匹配堆栈子串；错误边界及重试见[插件 API](PLUGIN_API.md)。
   - **无分配崩溃归因**：异常处理程序使用预先打开的状态文件句柄（零堆分配），优先用 `GetModuleHandleExW(FROM_ADDRESS)` 反查故障指令地址所属模块——若路径落在 `shadow\<plugin>\` 下则直接归因给该插件（因此**原生模块自建后台线程**上的崩溃也能准确归因），否则回退查固定容量的 `线程 ID → 插件 ID` 表。
-  - **Safe Mode**：启动期按序记录每个插件的初始化状态位，健康运行 5 秒后清除；下次启动（用户重开、自启或运行满 60 秒后的 `RegisterApplicationRestart`）若发现残留初始化标记或崩溃归因记录，自动停用肇事插件并发 Alert 告知，不会连坐其他插件。
-  - **看门狗与卡死放弃**：计时边界见[插件 API](PLUGIN_API.md)。正常卸载依次执行 `island.on("unload", fn)` 注册的回调、插件线程内 `lua_close`、线程退出和影子目录清理。热重载或卸载等待超过 1 秒时，宿主使旧代通道失效并**放弃（泄漏）卡死线程与 VM**，影子目录留到进程退出后清理。LuaJIT trace 无法从外部安全打断，不能强杀线程或跨线程调用 `lua_close`。
-- **无闪烁热重载**：热重载时旧代已发布的 Activity 保留 1 秒宽限期，新一代在 1 秒内发出同 `id` 快照即原地平滑过渡；超时未重发的 Activity 自动结束。
+  - **Safe Mode**：下次启动（用户重开或开机自启）若发现残留初始化标记或崩溃归因记录，本次会话隔离对应插件并发 Alert 提示。启动健康窗和重试规则见[运行代次](PLUGIN_API.md#运行代次)。
+  - **看门狗与卡死放弃**：计时边界见[插件 API](PLUGIN_API.md)。先备齐新代影子目录，同批退役通知后共享 1 秒截止时间。正常卸载在插件线程内执行 `unload` 回调与 `lua_close`，按退出顺序交接。整批交接后再清理已退出代次的影子目录，重试不延长截止时间。超时**放弃（泄漏）卡死线程与 VM**，影子目录留到进程退出后清理。LuaJIT trace 无法从外部安全打断，不能强杀线程或跨线程调用 `lua_close`。
+- **无闪烁热重载**：Activity 首次失去发布者时设置 1 秒宽限期，重复重载不延长。新一代在期限内发出同 `id` 快照即原地平滑过渡；超时未重发的 Activity 自动结束。
 
 ## 官方库（业务能力在内核之外）
 
@@ -166,20 +166,21 @@ Arbiter 是 core 中的纯函数：`(Activity 集合, Alert 队列, Channel 用�
 | 路径 | 内容 |
 |---|---|
 | `%APPDATA%\Island\config.toml` | 全局设置、`[plugins.<id>]`（`enabled`/`priority`）、`[plugins.<id>.channels.<channel>]` Channel 策略覆盖与 `[plugins.<id>.settings]` 设置覆盖、额外插件目录 |
-| `%APPDATA%\Island\plugins\` | 默认插件目录 |
-| `%LOCALAPPDATA%\Island\logs\` | 日志、崩溃记录 |
+| `island.exe` 同级 `plugins\` | 随包插件，只读优先发现，随版本整体替换 |
+| `%APPDATA%\Island\plugins\` | 默认用户插件目录，另可配置开发目录 |
+| `%LOCALAPPDATA%\Island\logs\` | `island.log` 与上一轮 `.1`，各最多 4 MiB。写线程接收最多 512 条、每条正文最多 16 KiB；不可写时保留插件内存诊断，在「岛与环境」提示，不影响启动或 Safe Mode 归因 |
 | `%LOCALAPPDATA%\Island\state\` | Safe Mode 标记、`placement.toml`（Detached Blob 的 Placement）、`credential-cleanup.toml`（正常退出时尚待清理的凭据槽与版本）及最近自报 Priority 等运行态缓存 |
 | `%LOCALAPPDATA%\Island\shadow\` | 原生 DLL 影子拷贝 |
-| Windows 凭据库（CredMan / DPAPI） | 宿主 `island.secrets` 按插件 `@id` 隔离托管的敏感凭据（API Key / Token），绝不明文写入 `config.toml` |
+| Windows 凭据库（CredMan / DPAPI） | 宿主 `island.secrets` 按[来源和插件 ID](PLUGIN_API.md#真实业务预览与本机凭据)隔离；在访问锁内复核代次，凭据绝不明文写入 `config.toml` |
 
 ## Island 插件与偏好
 
 - 托盘、紧凑菜单、宿主诊断 Alert、键盘导航和二次启动都向同一窗口投递打开目标。首次打开才创建独立 GPUI 消息泵与后台服务。GPUI 负责窗口、控件、输入、裁剪和焦点；关窗释放服务订阅、偏好会话和图形资源。
-- 后台服务同时等待命令、诊断、选中插件的页面和预览事件。快照携带已处理的末条命令序号；托管 Settings 每键只保留最新的待确认值，避免旧快照覆盖连续编辑。诊断生产者只置位，读者按需构建快照；页面和预览回包共享 `Arc<[Plugin]>`。扫描未完成或有发现错误时禁止清理 Placement。离线 `@icon` 在服务线程复用 WIC 解码。
+- 后台服务同时等待命令、诊断、选中插件的页面和预览事件。快照携带已处理的末条命令序号；托管 Settings 每键只保留最新的待确认值，避免旧快照覆盖连续编辑。诊断生产者只置位，列表只取摘要；选中详情才读取待保存的 Settings、查询凭据状态并格式化日志。页面和预览回包共享 `Arc<[Plugin]>`。扫描未完成或有发现错误时禁止清理 Placement。离线 `@icon` 在服务线程复用 WIC 解码。
 - 全局渠道、全屏穿透计数及总览只纳入正在运行的插件（含告警）；离线治理保留在插件详情。可见卡片在原 VM 线程独立请求 `preview`，无需挂载插件偏好页。后台服务通过独立 Stage 与桌面 SDF 渲染并读回静态快照；手动试发另行请求并交给桌面 Arbiter。
 - 偏好窗口打开且静止时要求 0 新增绘制，单独计量官方 Windows 后端的垂直同步唤醒。关窗释放后端，桌面 Island 的空闲预算和零唤醒约束照常执行。
 - 紧凑菜单和窗口共用后台配置写入器。宿主策略重扫叠加已接受的未落盘编辑；普通 Settings 按 `120 ms` 节流推送，插件处理后才刷新预览，`400 ms` 防抖保注释差分写盘。外部编辑触发重扫，语法错时保留上次有效值并锁定写回。
-- `p.subview` 草稿只在显式 `ctx.config.commit` 时合并校验，凭据与 TOML 分流，文件发布失败时恢复凭据。删除的 `5 s` 撤销期由写入线程管理，独立于偏好窗口。清理失败等下次成功重扫再试；正常退出仅结转插件 ID、槽名、凭据版本和期限，下次启动取得 Header 后再复核。详见 [两层契约](adr/0011-plugin-preferences-two-tier-contract.md)、[GPUI 窗口](adr/0013-gpui-preferences-window.md) 与 [交互规范](design/preferences-and-plugins.md)。
+- `p.subview` 草稿只在显式 `ctx.config.commit` 时合并校验，凭据与 TOML 分流，文件发布失败时恢复凭据。删除的 `5 s` 撤销期由写入线程管理，独立于偏好窗口。清理失败等下次成功重扫再试；正常退出仅结转来源、插件 ID、槽名、凭据版本和期限，下次启动取得 Header 后再复核。详见 [两层契约](adr/0011-plugin-preferences-two-tier-contract.md)、[GPUI 窗口](adr/0013-gpui-preferences-window.md) 与 [交互规范](design/preferences-and-plugins.md)。
 
 ## 测试策略
 

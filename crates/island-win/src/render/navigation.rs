@@ -145,6 +145,7 @@ impl Renderer {
             &pipeline.painter.dc,
             constants.groups,
             self.scale,
+            #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
             self.capture,
         )?;
         if let Overlay::Menu(menu) = overlay
@@ -155,7 +156,7 @@ impl Renderer {
             // EndDraw and target release also run on a DirectWrite layout error.
             unsafe {
                 let painter = &pipeline.painter;
-                painter.dc.SetTarget(&layers.targets[0]);
+                painter.dc.SetTarget(layers.target(0));
                 painter.dc.BeginDraw();
                 painter.dc.Clear(None);
                 let draw = painter.menu(menu, origin, self.scale);

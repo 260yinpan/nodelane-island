@@ -2,7 +2,8 @@ use super::{Window, autostart, tray};
 use crate::plugins::edits::active_hotkey;
 use island_core::prefs::window::Plugin;
 use island_script::{
-    Credentials, DiagnosticsSnapshot, LogLevel, PluginDiagnostics, PluginSpec, setting_from_toml,
+    Credentials, DiagnosticsSnapshot, LogLevel, PluginDiagnostics, PluginRouter, PluginSpec,
+    setting_from_toml,
 };
 use island_win::HotkeyStatus;
 use std::{collections::BTreeSet, fmt::Write, sync::Arc, time::UNIX_EPOCH};
@@ -16,8 +17,8 @@ fn config_error(line: Option<usize>) -> String {
     format!("config.toml {reason}，当前沿用上次有效配置")
 }
 
-fn effective(spec: &PluginSpec, file: Option<&Table>) -> Option<Table> {
-    let overrides = file?
+fn effective(spec: &PluginSpec, file: &Table) -> Option<Table> {
+    let overrides = file
         .get("plugins")
         .and_then(|plugins| plugins.get(&spec.id))
         .and_then(|plugin| plugin.get("settings"))
@@ -27,11 +28,19 @@ fn effective(spec: &PluginSpec, file: Option<&Table>) -> Option<Table> {
         .ok()
 }
 
-fn plugin(diagnostic: PluginDiagnostics, file: Option<&Table>, last: Option<&Plugin>) -> Plugin {
+fn plugin(
+    routes: &PluginRouter,
+    diagnostic: PluginDiagnostics,
+    file: Option<&Table>,
+    last: Option<&Plugin>,
+    detail: bool,
+) -> Plugin {
     let spec = &diagnostic.spec;
     let mut log = String::new();
-    for issue in &spec.settings_diagnostics {
-        let _ = writeln!(log, "Settings {}：{}\r", issue.key, issue.reason);
+    if detail {
+        for issue in &spec.settings_diagnostics {
+            let _ = writeln!(log, "Settings {}：{}\r", issue.key, issue.reason);
+        }
     }
     for entry in diagnostic.recent_log.iter().rev() {
         let time = entry.time.duration_since(UNIX_EPOCH).unwrap_or_default();
@@ -55,35 +64,53 @@ fn plugin(diagnostic: PluginDiagnostics, file: Option<&Table>, last: Option<&Plu
         p.generation == diagnostic.generation && p.source == spec.source && p.icon == spec.icon
     }) {
         Some(old) => old.image.clone(),
-        None => spec.decode_icon(32.).unwrap_or_else(|error| {
-            let _ = writeln!(log, "无法读取插件图标：{error}\r");
-            None
-        }),
+        None => spec.decode_icon(32.).unwrap_or_default(),
     };
-    // 语法错误可能落在实时推送和落盘之间，上次窗口接受的值比磁盘对应的 spec 更新。
-    let settings = if file.is_none()
-        && let Some(old) = last.filter(|p| p.schema == spec.schema)
+    if detail
+        && image.is_none()
+        && let Some(island_core::prefs::PluginIcon::Asset(path)) = &spec.icon
     {
-        old.settings.clone()
+        let _ = writeln!(log, "无法读取插件图标：{path}\r");
+    }
+    let schema = if detail {
+        spec.schema.clone()
     } else {
-        let merged = effective(spec, file);
-        let values = merged.as_ref().unwrap_or(&spec.settings);
-        spec.schema
-            .iter()
-            .map(|(key, declaration)| {
-                let value = values
-                    .get(key)
-                    .map(setting_from_toml)
-                    .unwrap_or_else(|| declaration.default.clone());
-                (key.to_owned(), value)
+        Default::default()
+    };
+    let settings = if schema.is_empty() {
+        Default::default()
+    } else {
+        // 详情可能比文件监听先发现语法错误。优先用本代已投递值，离线时才沿用同来源的缓存。
+        let merged = match file {
+            Some(file) => effective(spec, file),
+            None => routes.delivered_settings(&diagnostic),
+        };
+        if file.is_none()
+            && merged.is_none()
+            && let Some(old) = last.filter(|p| {
+                p.origin == spec.origin && p.source == spec.source && p.schema == schema
             })
-            .collect()
+        {
+            old.settings.clone()
+        } else {
+            let values = merged.as_ref().unwrap_or(&spec.settings);
+            schema
+                .iter()
+                .map(|(key, declaration)| {
+                    let value = values
+                        .get(key)
+                        .map(setting_from_toml)
+                        .unwrap_or_else(|| declaration.default.clone());
+                    (key.to_owned(), value)
+                })
+                .collect()
+        }
     };
     let mut secrets = BTreeSet::new();
-    for (key, declaration) in spec.schema.iter() {
+    for (key, declaration) in schema.iter() {
         // 页面只接收槽是否存在，不读取凭据内容。
         if let Some(slot) = declaration.secret_slot(key, &settings[key]) {
-            match Credentials::for_plugin(&spec.id).and_then(|store| store.has(slot)) {
+            match Credentials::for_plugin(spec).and_then(|store| store.has(slot)) {
                 Ok(true) => {
                     secrets.insert(key.to_owned());
                 }
@@ -98,6 +125,7 @@ fn plugin(diagnostic: PluginDiagnostics, file: Option<&Table>, last: Option<&Plu
     let running = diagnostic.health.running();
     Plugin {
         id: spec.id.as_str().into(),
+        origin: spec.origin.clone(),
         name: spec.name.clone(),
         version: spec.version.clone(),
         author: spec.author.clone(),
@@ -107,7 +135,7 @@ fn plugin(diagnostic: PluginDiagnostics, file: Option<&Table>, last: Option<&Plu
         icon: spec.icon.clone(),
         image,
         policy: spec.policy.clone(),
-        schema: spec.schema.clone(),
+        schema,
         settings,
         secrets,
         reported_priority: diagnostic.reported_priority,
@@ -147,6 +175,7 @@ impl Window {
         environment.fullscreen_hide = globals.fullscreen_hide;
         environment.plugin_dirs = globals.plugin_dirs;
         environment.luals_synced = globals.luals_synced;
+        environment.log_failed = crate::logging::Log::failed();
         environment.hotkey = globals.hotkey;
         let hotkey = self.controls.ui.hotkey_status();
         environment.active_hotkey = active_hotkey(hotkey);
@@ -174,8 +203,15 @@ impl Window {
         state.scanning = snapshot.scanning;
         state.placements = snapshot.placements.into();
         state.rejected = snapshot.rejected.into_iter().map(Into::into).collect();
-        // 同一快照只取一次含防抖队列的文档，避免跨插件读到不同版本。
-        let file = if state.config_error.is_none() {
+        // 库、总览和渠道只消费摘要，避免为非选中插件读文档、验证 Settings 或查询 CredMan。
+        let selected = self
+            .selected
+            .as_deref()
+            .and_then(|id| snapshot.plugins.iter().find(|p| p.spec.id == id));
+        state.detail = selected.and(self.selected.clone());
+        let file = if state.config_error.is_none()
+            && selected.is_some_and(|p| !p.spec.schema.is_empty())
+        {
             match self.runtime.writers.config.overrides() {
                 Ok(file) => Some(file),
                 Err(error) => {
@@ -200,7 +236,8 @@ impl Window {
                 let id = p.spec.id.as_str();
                 while history.next_if(|old| old.id.as_ref() < id).is_some() {}
                 let last = history.next_if(|old| old.id.as_ref() == id);
-                plugin(p, file.as_ref(), last)
+                let detail = state.detail.as_deref() == Some(id);
+                plugin(&self.runtime.routes, p, file.as_ref(), last, detail)
             })
             .collect();
         // 全局「打扰与渠道」没有选中会话；试发失败只随发起它的运行代次保留。

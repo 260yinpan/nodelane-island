@@ -17,7 +17,7 @@ local p = island.prefs
 island.on("settings", function() end)
 island.preferences {
   mount = function(ctx)
-    -- 密钥只存于本次会话的闭包，页面快照只看是否填写。
+    -- 密钥只存于本次会话的闭包，页面快照只看是否填写；换来源后槽名仍在，须重新核对凭据。
     local key, slot
     local function close()
       key, slot = nil, nil
@@ -30,6 +30,7 @@ island.preferences {
           ctx.session:set { editing = true, name = ctx.settings.account.name or "" }
         end,
         name = function(value) ctx.session:set { name = value } end,
+        -- 重建后只转投同名凭据输入。输入失败会撤销排队的保存；宿主只报告错误摘要，插件也不要记录密钥。
         secret = function(value) key = value; ctx.session:set {} end,
         clear = function() key = false; ctx.session:set {} end,
         cancel = close,

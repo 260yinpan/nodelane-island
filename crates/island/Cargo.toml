@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[features]
+dev-tools = ["island-win/dev-tools"]
+
 [dependencies]
 island-core = { path = "../island-core" }
 toml = "0.8"
@@ -13,3 +16,7 @@ tracing = "0.1"
 anyhow = "1"
 island-win = { path = "../island-win" }
 island-script = { path = "../island-script" }
+
+[dev-dependencies]
+# 宿主单元测试会借用桌面消息泵，必须能跳过全局快捷键注册。
+island-win = { path = "../island-win", features = ["dev-tools"] }

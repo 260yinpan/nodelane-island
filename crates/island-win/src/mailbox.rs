@@ -1,5 +1,5 @@
 use crate::{Error, HotkeyStatus};
-use island_core::{HotkeyConfig, stage::Input};
+use island_core::{HotkeyConfig, activity::HostCommand, stage::Input};
 use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     sync::{
@@ -12,10 +12,12 @@ use std::{
 use windows::{
     Win32::{
         Foundation::HANDLE,
-        System::Threading::{CreateEventW, SetEvent},
+        System::Threading::{CreateEventW, ResetEvent, SetEvent},
     },
     core::PCWSTR,
 };
+
+pub(crate) const CAPACITY: usize = 64;
 
 /// Background producers may wait for space. The UI only drains the bounded queue.
 #[derive(Clone)]
@@ -120,11 +122,45 @@ impl InputSender {
 }
 
 pub(crate) struct InputReceiver {
-    pub queue: Receiver<Message>,
+    queue: Receiver<Message>,
     wake: Arc<Wake>,
 }
 
 impl InputReceiver {
+    pub fn batch(&self, batch: &mut Vec<Message>) -> Result<(), Error> {
+        // 先复位再取一整个邮箱：此前入队的至多 CAPACITY 条，余下的必由复位后的发送者唤醒。
+        // SAFETY: 接收端持有事件，且只有 UI 线程消费这个唤醒。
+        unsafe { ResetEvent(HANDLE(self.event().as_raw_handle()))? };
+        // 按原始消息计数，持续覆盖同一快照也必须让出。原位替换保留 Activity 首次到达顺序。
+        'input: for message in self.queue.try_iter().take(CAPACITY) {
+            if let Message::Input(Input::Command(next)) = &message {
+                for queued in batch.iter_mut().rev() {
+                    let Message::Input(Input::Command(old)) = queued else {
+                        break;
+                    };
+                    match (&*old, next) {
+                        (HostCommand::Upsert(a), HostCommand::Upsert(b)) if a.id != b.id => {
+                            continue;
+                        }
+                        (HostCommand::Upsert(_), HostCommand::Upsert(_)) => {}
+                        // 不同 Alert 可能相互抢占；只合并相邻且不改变渠道和计时的同一 Alert。
+                        (HostCommand::Alert(a), HostCommand::Alert(b))
+                            if a.id == b.id
+                                && a.channel == b.channel
+                                && a.duration == b.duration
+                                && a.ttl == b.ttl => {}
+                        // 撤回、重载等控制消息两侧的快照必须分别交给 Stage。
+                        _ => break,
+                    }
+                    *queued = message;
+                    continue 'input;
+                }
+            }
+            batch.push(message);
+        }
+        Ok(())
+    }
+
     pub fn publish_hotkey(&self, status: HotkeyStatus) {
         let mut state = self.wake.hotkey.lock().unwrap_or_else(|e| e.into_inner());
         if state.status != status {
@@ -161,7 +197,7 @@ pub(crate) fn channel(
         hotkey: Mutex::default(),
         monitor_point: monitor_point.clone(),
     });
-    let (queue, rx) = mpsc::sync_channel(64);
+    let (queue, rx) = mpsc::sync_channel(CAPACITY);
     Ok((
         InputSender {
             queue,

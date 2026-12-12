@@ -1,4 +1,5 @@
 mod app;
+#[cfg(any(test, debug_assertions, feature = "dev-tools"))]
 mod cluster_spike;
 mod fullscreen;
 mod hook;
@@ -9,22 +10,27 @@ pub mod named_objects;
 mod native;
 mod notification_icon;
 pub mod preferences;
+#[cfg(any(test, debug_assertions, feature = "dev-tools"))]
 mod probe;
 mod region;
 pub mod registry;
 mod render;
+#[cfg(any(test, debug_assertions, feature = "dev-tools"))]
 mod spike;
 
 pub use app::run;
-pub use cluster_spike::cluster_spike;
 pub use keyboard::HotkeyStatus;
 pub use mailbox::InputSender;
 pub use notification_icon::{
     NotificationActivation, NotificationEvent, NotificationIcon, NotificationMenuItem, open_path,
     open_text_file,
 };
-pub use probe::{DesktopProbe, Sample, export_frames, process_cpu};
-pub use spike::{hit_test_spike, spike_backdrop};
+#[cfg(any(test, debug_assertions, feature = "dev-tools"))]
+pub use {
+    cluster_spike::cluster_spike,
+    probe::{DesktopProbe, Sample, export_frames, process_cpu},
+    spike::{hit_test_spike, spike_backdrop},
+};
 
 use island_core::activity::{ActivityId, Presentation};
 
@@ -32,7 +38,9 @@ use island_core::activity::{ActivityId, Presentation};
 pub struct Options<'a> {
     pub stats: bool,
     /// Plugin self-tests run the ordinary host without claiming a desktop-wide shortcut.
+    #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
     pub skip_global_hotkey: bool,
+    #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
     pub probe: Option<&'a mut dyn DesktopProbe>,
     /// Receives coalesced Activity Presentation changes on the UI thread.
     pub presentations: Option<&'a mut dyn FnMut(ActivityId, Option<Presentation>)>,

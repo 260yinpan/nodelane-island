@@ -3,6 +3,7 @@ use super::{
     read_file, render_config, setting_override, settings, update_config, utf8, values,
 };
 use anyhow::{Context, Result, ensure};
+use island_core::prefs::window::SecretSlot;
 use island_script::{Credentials, PluginRouter, PreferenceDraft, setting_from_toml};
 use std::{
     cell::Cell,
@@ -32,12 +33,12 @@ enum Command {
     Secret {
         plugin: Arc<str>,
         key: String,
-        expected_slot: String,
+        expected_slot: SecretSlot,
         value: Option<String>,
         reply: Sender<Result<()>>,
     },
     Overrides(Sender<Result<Table>>),
-    Policy(Sender<Result<Option<String>>>),
+    Policy(Option<String>, Sender<Result<Option<String>>>),
     Scanned,
     Commit(Box<PreferenceDraft>, Sender<Result<Table>>),
     Undo(u64, Sender<Result<()>>),
@@ -154,7 +155,7 @@ impl ConfigWriter {
         &self,
         plugin: Arc<str>,
         key: String,
-        expected_slot: String,
+        expected_slot: SecretSlot,
         value: Option<String>,
     ) -> Result<()> {
         let (reply, rx) = mpsc::channel();
@@ -175,9 +176,9 @@ impl ConfigWriter {
         rx.recv().context("preferences writer stopped")?
     }
 
-    pub(crate) fn policy_source(&self) -> Result<Option<String>> {
+    pub(crate) fn policy_source(&self, retry: Option<&str>) -> Result<Option<String>> {
         let (tx, rx) = mpsc::channel();
-        self.send(Command::Policy(tx))?;
+        self.send(Command::Policy(retry.map(str::to_owned), tx))?;
         rx.recv().context("preferences writer stopped")?
     }
 
@@ -324,7 +325,7 @@ impl Pending {
         router: &PluginRouter,
         plugin: &str,
         key: &str,
-        expected_slot: String,
+        expected_slot: SecretSlot,
         value: Option<String>,
     ) -> Result<()> {
         // 与草稿、撤销和待写 Settings 串行。核对到写槽之间不能插入同一插件的改指操作。
@@ -333,6 +334,10 @@ impl Pending {
                 .settings_overrides(path, plugin)
                 .map_err(|_| anyhow::anyhow!("无法读取当前凭据引用"))?;
             let spec = router.plugin_spec(plugin).context("插件已移除")?;
+            ensure!(
+                spec.origin == expected_slot.origin,
+                "插件来源已变更，请重新确认后操作"
+            );
             let setting = spec.schema.get(key).context("凭据设置项已移除")?;
             let settings = spec
                 .validate_settings(&overrides)
@@ -342,13 +347,16 @@ impl Pending {
                 .map(setting_from_toml)
                 .context("缺少凭据引用")?;
             let slot = setting.secret_slot(key, &reference).context("凭据槽无效")?;
-            ensure!(slot == expected_slot, "凭据引用已变更，请重新确认后操作");
+            ensure!(
+                slot == expected_slot.name,
+                "凭据引用已变更，请重新确认后操作"
+            );
             Ok(())
         };
         check()?;
         // 外部编辑和 Header 热更不经过写入队列；发布前再核对，变更则由凭据库回滚。
-        let changes = [(expected_slot.clone(), value.map(String::into_bytes))].into();
-        Credentials::for_plugin(plugin)?
+        let changes = [(expected_slot.name.clone(), value.map(String::into_bytes))].into();
+        Credentials::with_prefix(&expected_slot.origin, plugin)?
             .commit(&changes, check)
             .context("无法更新本机凭据，请核对凭据引用和输入长度")?;
         router.notify_diagnostics();
@@ -363,16 +371,19 @@ impl Pending {
     }
 
     fn policy_source(
-        &self,
+        &mut self,
         path: &Path,
         validate: &Validate<'_>,
+        retry: Option<&str>,
         on_conflict: impl Fn(anyhow::Error),
     ) -> Result<Option<String>> {
         // 仍在节流期的 Settings 只呈现上次推送；写保护期间已到期的值必须赶在新 VM 启动前合入。
         let now = Instant::now();
         let include = |i: usize, edit: &ConfigEdit| {
             edit.setting_key().is_none_or(|(id, _)| {
-                self.transactions[i].delivered.contains(id)
+                // 解除隔离时目标还没有 VM，不应等实时推送或写盘才使用刚编辑的值。
+                Some(id) == retry
+                    || self.transactions[i].delivered.contains(id)
                     || self
                         .live
                         .get(id)
@@ -389,17 +400,26 @@ impl Pending {
             return Ok(None);
         }
         let bytes = read_file(path)?.unwrap_or_default();
+        let mut plan = FlushPlan::default();
         let source = render_config(path, &bytes, |table| {
-            // 与写盘共用整笔事务和重叠路径的冲突判定。这里只投影，不消耗队列或提前淘汰旧 Header。
-            let plan = plan_flush(&mut table.clone(), &self.transactions, validate)?;
-            self.overlay(table, |i, edit| plan.commits(i) && include(i, edit))?;
-            for error in plan.errors {
-                if matches!(error, TransactionError::ExternalConflict { .. }) {
-                    on_conflict(error.into());
-                }
-            }
-            Ok(())
+            // 与写盘共用冲突判定，读取策略不消耗待写事务。
+            plan = plan_flush(&mut table.clone(), &self.transactions, validate)?;
+            ensure!(
+                !retry.is_some_and(|id| plan.blocked_plugins.contains(id)),
+                "隔离插件的待写设置存在冲突，请核对配置后重试"
+            );
+            self.overlay(table, |i, edit| plan.commits(i) && include(i, edit))
         })?;
+        if let Some(id) = retry {
+            // 重试已把目标的最新值交给启动流程。紧邻的普通重扫也要沿用它，后续编辑仍单独节流。
+            self.mark_delivered(id, &plan);
+            self.live.remove(id);
+        }
+        for error in plan.errors {
+            if matches!(error, TransactionError::ExternalConflict { .. }) {
+                on_conflict(error.into());
+            }
+        }
         // 即使无需改动也要沿用本次复验的文件，避免发现流程再次读取另一个版本。
         Ok(Some(match source {
             Some(source) => source,
@@ -996,10 +1016,13 @@ fn run(
             Some(Command::Overrides(reply)) => {
                 let _ = reply.send(pending.overrides(path, validate));
             }
-            Some(Command::Policy(reply)) => {
-                let _ = reply.send(pending.policy_source(path, validate, |error| {
-                    report(Some(Retry::Config), error);
-                }));
+            Some(Command::Policy(retry, reply)) => {
+                let _ =
+                    reply.send(
+                        pending.policy_source(path, validate, retry.as_deref(), |error| {
+                            report(Some(Retry::Config), error);
+                        }),
+                    );
             }
             Some(Command::Scanned) => {
                 // 只恢复已到期的工作；正常重扫不能抢在节流或防抖期限之前。

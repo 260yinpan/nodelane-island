@@ -14,7 +14,7 @@
 
 ```
 %APPDATA%\Island\plugins\
-  .luarc.json              宿主生成，LuaLS 的 workspace.library 指向 .island 目录
+  .luarc.json              仅缺失时由宿主创建；自定义配置请将 .island 加入 workspace.library
   .island\
     island.d.lua           宿主按内容变化同步的类型定义
     island/
@@ -32,7 +32,8 @@
     icon.png
 ```
 
-- 发现规则：忽略以 `.` 开头的文件与目录；扫描插件目录下的 `*.lua` 文件及含 `init.lua` 的子目录，**必须带有 `==IslandPlugin==` Header 才会被作为插件加载**（无 Header 的文件记 `warn` 日志并跳过）。`config.toml` 的 `plugin_dirs` 可追加开发目录。
+- 发行版按顺序发现 `island.exe` 同级的 `plugins\`、上述用户目录、`config.toml` 的 `plugin_dirs`。首个有效 `@id` 优先，冲突文件和优先来源在「插件」中列出。新来源准备失败时保留在用的旧代，交接成功后运行诊断按新来源重新记录。随包目录只读，入口在启动时发现，用户重扫只更新其配置；退出后整包更新。自行开发请使用用户目录和独立 `@id`。
+- 忽略以 `.` 开头的文件与目录；扫描插件目录下的 `*.lua` 文件及含 `init.lua` 的子目录，**必须带有 `==IslandPlugin==` Header 才会被作为插件加载**（无 Header 的文件记 `warn` 日志并跳过）。
 - `island.presentation` 通过 `package.preload` 按需加载。默认 `package.path` 在插件自身目录查找 Lua 源码，`package.cpath` 依次查本代**影子拷贝目录**和宿主 `lib\`。`require("./helper")` 按模块所在的搜索根解析；在默认模板前后追加的路径按排列顺序查找。通过 `require` 或 `ffi.load(island.native(...))` 加载的插件 DLL 均可在原目录中重新编译。
 
 ## Header
@@ -134,10 +135,12 @@ low = 15                   # 插件键：与宿主键隔离，永不冲突
 |---|---|
 | 加载 | 宿主将目录插件中的全部 `*.dll` 按相对路径拷贝到本代影子目录。对单文件插件，只拷贝同级、文件名不以 `.` 开头的 `*.dll`。插件线程随后在独立 LuaJIT VM 中执行顶层代码，此时 `island.settings` 已就绪 |
 | 设置变更 | 若注册了 `island.on("settings", fn)` 则回调；否则整插件热重载。Channel 策略变更无需插件参与，宿主直接生效 |
-| 热重载 / 卸载 | 宿主调用 `island.on("unload", fn)` 注册的回调，限时 1 s。热重载时，仍活跃的 Activity 有 1 s 宽限期供新一代以同 `id` 接管，到期仍未接管的 Activity 结束。已调用 `act:finish()` 的 Activity 立即结束。停用或删除插件时，其 Activity 与 Alert 全部结束。若旧线程 1 s 内未退出，宿主放弃旧线程并启动新一代 |
-| 出错 | 宿主记录普通 Lua 错误，插件继续运行。原生代码抛出 `"C++ exception"` 时，宿主停用该代插件，并通过一次 Alert 报告首次致命错误 |
+| 热重载 / 卸载 | 同批旧代先全部收到卸载通知，各自在插件线程执行 `island.on("unload", fn)`，共享 1 s 退出期限。旧代退出即交接，超时放弃旧线程。热重载时，仍活跃的 Activity 从首次失去发布者起有 1 s 宽限期，只有同 `id` 重新发布才能接管，连续重载不续期。已调用 `act:finish()` 的 Activity 立即结束。停用或删除插件时，其 Activity 与 Alert 全部结束 |
+| 启动失败 | 入口脚本编译失败，或顶层执行（含 `require`）抛出未处理的错误时，宿主停用本代，不再分发事件，仍执行已注册的 `unload` 回调。修复后可在「Island 插件与偏好」的插件详情中点击「重载」，或保存入口脚本触发热重载。仅修改 Settings 不会重启已停用的代次 |
+| 运行中回调失败 | 普通 Lua 错误只中止本次回调。宿主记录错误，首次通过 `host` Channel 发出诊断 Alert。预览和凭据输入的错误处理见下文 |
+| 原生异常 | LuaJIT 捕获的 C++ 异常传到宿主时，即使在预览或凭据输入中，也停用本代，只报告固定摘要。每代首次致命错误（含启动失败）有一次独立的诊断 Alert |
 | CPU 看门狗 | 插件线程连续执行 2 秒仍未回到消息泵时，宿主在 `host` Channel 发出一次 banner Alert。宿主等待通道、配置写入时暂停计时。原生库可在本插件线程上用 `busy_begin` 暂停计时，最外层 `busy_end` 后重新计时 |
-| Safe Mode | 重启时，宿主根据上次的原生崩溃记录或未完成的初始化标记，在本次会话停用对应插件，并通过 `host` Channel 告知插件 ID。宿主健康运行 5 秒后清除启动标记 |
+| Safe Mode | 各插件独立初始化。下次启动根据原生崩溃记录或可归因的初始化标记，在本次会话隔离对应插件，通过 `host` Channel 告知插件 ID。在插件详情重试时，先复验入口、启用状态与 Settings（含刚接受的待写修改），准备成功才解除隔离。启动和显式重试均在健康运行 5 秒后清除初始化标记 |
 
 ### 第二层偏好契约
 
@@ -155,7 +158,9 @@ low = 15                   # 插件键：与宿主键隔离，永不冲突
 
 **删除与撤销**：用绑定当前实体的内联 `on_delete`，让旧页面上的操作随重建失效。传入移除实体后的 `settings` 和 `remove = { title = "工作账号", slots = { "account.1" } }`，不能同时传 `secrets`。宿主立即更新列表数据，显示 5 秒撤销条；撤销仅恢复本次改动的键，同键已更新时拒绝覆盖。即使关窗，宿主仍在到期时清理未被重新写入、未被磁盘或内存 Settings 引用的槽。配置不可读时等恢复后再试；正常退出后，下次启动继续清理。示例见 [account.lua](../sdk/examples/account.lua)。
 
-`session:set(patch)` 浅合并状态并立即重建和投递不可变页面。视图函数报错或返回非法节点时，偏好窗口显示错误，并保留上一次成功的页面、状态和动作；旧页的 `commit` 不能覆盖尚未成功显示的外部改动。动作可引用 `actions` 中的键，或直接传 `function(payload, session)`。页面重建成功后，命名动作按新页解析，旧内联动作失效并提示重新确认。以下动作会在同步调用官方库之前发出忙碌快照，窗口可继续响应输入。
+`session:set(patch)` 浅合并状态并立即重建和投递不可变页面。视图函数报错或返回非法节点时，偏好窗口显示错误，并保留上一次成功的页面、状态和动作；旧页的 `commit` 不能覆盖尚未成功显示的外部改动。动作可引用 `actions` 中的键，或直接传 `function(payload, session)`。页面重建成功后，命名动作按新页解析，`p.secret` 的 `on_change` 只能转交同名凭据输入，旧内联动作失效并提示重新确认。输入动作失效或回调报错时，宿主撤销该会话已排队的后续动作，防止用旧值保存。
+
+以下动作会在同步调用官方库之前发出忙碌快照，窗口可继续响应输入。
 
 ```lua
 local p = island.prefs
@@ -199,11 +204,15 @@ island.preferences {
 
 ### 真实业务预览与本机凭据
 
-`preview(request)` 接受 `{kind="activity", channel=id}` 或 `{kind="alert", channel=id, level="peek"|"banner"|"prominent"}`。用当前状态或示例数据调用业务 View 构建函数，返回 `{view=IslandViews, accent?=IslandColor}`，内容要求与发布一致。某个 Channel 未实现可返回 `nil`。请求从入队起限时 300 ms，宿主分别报告未运行、未实现、超时和 Lua 错误。预览只返回快照。
+`preview(request)` 接受 `{kind="activity", channel=id}` 或 `{kind="alert", channel=id, level="peek"|"banner"|"prominent"}`。用当前状态或示例数据调用业务 View 构建函数，返回 `{view=IslandViews, accent?=IslandColor}`，内容要求与发布一致。某个 Channel 未实现可返回 `nil`。请求从入队起限时 300 ms，宿主分别报告未运行、未实现、超时和调用失败。预览只返回快照。
+
+宿主请求预览时，普通回调错误或无效的 View 只让本次请求失败。窗口收到固定摘要，日志与诊断保留插件和预览类型（Activity / Alert），不含异常文本或堆栈，不触发桌面 Alert。后续请求仍可重试。若因原生异常停代，未完成的请求按未运行处理。
 
 渠道卡滚入视口、切换打扰等级或插件应用新 Settings 时，宿主可在未调用 `mount` 的情况下请求预览。回调应只构建视图，不依赖偏好会话或产生业务副作用。切换 Activity 呈现复用同一次返回；只有用户手动「试发」才会重新请求 Alert 并交给桌面 Arbiter。
 
-`ctx.secrets` 与全局 `island.secrets` 访问同一个 Windows 本机凭据库。槽位绑定插件 `@id`，目标名为 `Island:<plugin_id>:<slot>`。后台运行也可读取本插件的凭据。
+`ctx.secrets` 与全局 `island.secrets` 访问同一个 Windows 本机凭据库。运行中的插件可在后台访问；开始卸载后所有旧代调用均抛错，包含 `unload` 回调及超时后恢复的代码。
+
+目标名为 `<来源>:<plugin_id>:<slot>`。随包来源固定为 `Island-bundled`；用户插件为 `Island-file-` 加入口文件绝对路径（UTF-16LE，不含终止符）的 SHA-256 小写十六进制摘要。原地更新保留凭据，改变入口路径或在随包和用户来源间切换时须重新填写。相同路径的脚本替换属于原地更新；这项隔离只防误用，不构成沙箱。非敏感 Settings 和渠道仍按 `@id` 保存。
 
 | 签名 | 行为 |
 |---|---|
@@ -213,7 +222,7 @@ island.preferences {
 | `delete(slot) -> boolean` | 删除并报告是否存在 |
 | `list() -> string[]` | 按名称排序返回本插件槽位 |
 
-调用失败会抛出 Lua 错误。配置文件只存槽引用。例如，先用 `local slot = island.settings.api_key` 读取槽名，再用 `island.secrets.get(slot ~= "" and slot or "api_key")` 读取凭据。凭据值只交给实际使用它的调用，避免将其拼入日志、预览或页面快照。
+调用失败会抛出 Lua 错误。宿主报告凭据库错误、`p.secret.on_change` 及其同步触发的 `view` 错误时只使用固定摘要。配置文件只存槽引用。例如，先用 `local slot = island.settings.api_key` 读取槽名，再用 `island.secrets.get(slot ~= "" and slot or "api_key")` 读取凭据。凭据值只交给实际使用它的调用，避免将其拼入日志、异常、预览或页面快照。
 
 ## Activity 与 Alert
 
@@ -373,6 +382,8 @@ island.on("unload", function() watch:cancel() end)
 ```
 
 ## 调用 C / C++
+
+原生模块应在模块内处理 C++ 异常。Windows x64 上，LuaJIT 将越过保护调用边界的 C++ 异常转成裸运行时错误 `"C++ exception"`。宿主只识别解开回调包装后与该值完全相同的错误；Lua 报错带有位置或堆栈时，即使正文相同也不会据此停代。LuaJIT 不提供额外的来源标记，宿主无法区分完全相同的裸错误，也无法识别插件自行捕获并吞掉或改写的异常。
 
 ### 1. LuaJIT FFI —— 无需编译，首选
 

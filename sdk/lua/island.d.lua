@@ -150,6 +150,9 @@
 ---Each ==Channels== entry can set a display label and description.
 ---@alias IslandSettingType "toggle"|"number"|"slider"|"select"|"color"|"text"|"tags"|"secret_ref"|"custom"
 
+---Slots belong to this source and plugin ID. Moving a user entry file changes its source.
+---Access ends when this generation is retired, before unload callbacks run.
+---Credential store errors raise Lua errors. Host diagnostics use a fixed summary.
 ---@class IslandSecrets
 ---@field get fun(slot: string): string? # Exact bytes, nil if missing.
 ---@field set fun(slot: string, value: string) # Replace the slot in this plugin's local Windows credential store.
@@ -161,6 +164,8 @@
 ---@class IslandPreviewResponse
 ---@field view IslandViews # Alert previews require both compact and expanded content.
 ---@field accent? IslandColor
+---Return nil for an unsupported Channel. A failed callback or invalid View gives a
+---generic preview failure without a desktop Alert. Native faults still stop the generation.
 ---@alias IslandPreviewCallback fun(request: IslandPreviewRequest): IslandPreviewResponse?
 
 ---@class IslandPrefsDraft
@@ -252,7 +257,7 @@
 ---@field setting fun(spec: {key: string}): IslandPrefsNode
 ---@field settings_section fun(spec: {keys?: string[], title?: string}): IslandPrefsNode
 ---@field action fun(spec: {label: string, icon?: IslandSymbolName, style?: "primary"|"secondary"|"subtle"|"destructive", loading?: boolean, disabled?: boolean, on_click: IslandActionId}): IslandPrefsAction
----@field secret fun(spec: {label: string, has_value: boolean, masked_hint?: string, placeholder?: string, on_change: IslandActionId, on_clear: IslandActionId}): IslandPrefsNode
+---@field secret fun(spec: {label: string, has_value: boolean, masked_hint?: string, placeholder?: string, on_change: IslandActionId, on_clear: IslandActionId}): IslandPrefsNode # 命名 on_change 只转投同名凭据输入。输入失败撤销后续排队动作，回调和同步 view 错误只显示摘要。
 ---@field range_pair fun(spec: {low: number, high: number, min?: number, max?: number, step?: number, unit?: string, on_change: IslandActionId, on_reset?: IslandActionId}): IslandPrefsNode
 ---@field toggle fun(spec: {value: boolean, label?: string, on_change: IslandActionId}): IslandPrefsNode
 ---@field slider fun(spec: IslandPrefsNumber): IslandPrefsNode
@@ -262,6 +267,9 @@
 ---@field tags fun(spec: {value: (string|number)[], label?: string, on_change: IslandActionId}): IslandPrefsNode
 ---@field color fun(spec: {value: string, presets?: string[], label?: string, on_change: IslandActionId}): IslandPrefsNode
 
+---A failed top-level load, require or execution stops this generation. Reload to retry.
+---Ordinary callback errors are recoverable. A C++ exception reaching the host as
+---LuaJIT's bare runtime error stops the generation, even during a preview.
 ---@class Island
 ---@field ui IslandUI
 ---@field prefs IslandPrefs

@@ -14,6 +14,7 @@ use std::{
 /// 仅传递纯值。凭据不参与 TOML 转换，也不能通过 Debug 意外写入日志。
 pub struct PreferenceDraft {
     pub plugin: String,
+    pub origin: Arc<str>,
     pub base: toml::Table,
     pub settings: toml::Table,
     pub credentials: Credentials,
@@ -111,6 +112,7 @@ pub(super) fn context(
                 .ok_or_else(|| Error::runtime("draft writeback is unavailable"))?;
             let mut draft = PreferenceDraft {
                 plugin: spec.borrow().id.clone(),
+                origin: spec.borrow().origin.clone(),
                 base: toml::Table::new(),
                 settings: toml::Table::new(),
                 credentials: credentials.clone(),

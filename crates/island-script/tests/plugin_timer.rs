@@ -428,18 +428,14 @@ fn invalid_startup_settings_use_defaults_and_empty_presets_use_minutes() {
 }
 
 #[test]
-fn settings_can_publish_the_activity_after_its_first_publication_fails() {
+fn settings_can_publish_the_activity_after_its_first_callback_fails() {
     let files = Fixture::new();
     fs::write(
         files.dir.join("plugins/timer.lua"),
+        // 用缺少时间的状态让首次发布的 View 失败。只有顶层已完成，后续 Settings 才能恢复。
         TIMER_SOURCE.replace(
-            "local act, tick, done_alert",
-            "local act, tick, done_alert
-             local activity = island.activity
-             island.activity = function()
-               island.activity = activity
-               error('first publication failed')
-             end",
+            "publish(preset_state(cfg.minutes))",
+            "island.after(0, function() publish({}) end)",
         ),
     )
     .unwrap();
@@ -449,6 +445,7 @@ fn settings_can_publish_the_activity_after_its_first_publication_fails() {
         panic!("expected a host error Alert")
     };
     assert_eq!(error.id, ActivityId::new("host", "timer"));
+    assert!(host.generation("timer").unwrap().is_active());
     let mut settings = host.plugins()[0].settings.clone();
     settings.insert("minutes".into(), 2.into());
     update_settings(&mut host, settings).assert_preset("2", "02:00");

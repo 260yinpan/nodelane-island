@@ -1,3 +1,6 @@
+// 夹具需绕开桌面单实例，Release 实测请显式开启 dev-tools。
+#![cfg(any(debug_assertions, feature = "dev-tools"))]
+
 #[path = "../../island-script/tests/shadow/official_libs.rs"]
 mod official_libs;
 use std::{
@@ -128,5 +131,8 @@ island.activity {view=function() return {compact={leading=island.ui.text("Island
         fs::read_dir(root.join("local/Island/shadow/desktop"))?.count(),
         0
     );
+    for (name, _) in official_libs::artifacts() {
+        assert!(profile.join(format!("lib/island/.cargo-{name}")).is_file());
+    }
     fs::remove_dir_all(root)
 }

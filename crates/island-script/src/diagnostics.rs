@@ -142,7 +142,8 @@ impl DiagnosticsSubscription {
         self.ready.as_handle()
     }
 
-    pub fn try_take(&self) -> Option<DiagnosticsSnapshot> {
+    /// 窗口只消费选中插件的日志，列表仍按全部插件的历史计算健康状态。
+    pub fn try_take(&self, detail: Option<&str>) -> Option<DiagnosticsSnapshot> {
         let handle = HANDLE(self.ready.as_raw_handle());
         // SAFETY: 订阅持有事件；先复位再读快照，读到一半发生的变更会留下下一次唤醒。
         unsafe {
@@ -151,7 +152,7 @@ impl DiagnosticsSubscription {
             }
             ResetEvent(handle).expect("owned diagnostics event");
         }
-        Some(self.router.diagnostics())
+        Some(self.router.snapshot(|id| detail == Some(id)))
     }
 }
 
@@ -266,7 +267,14 @@ impl Diagnostics {
         let entry = catalog
             .entries
             .entry(spec.id.clone())
-            .and_modify(|entry| entry.spec = Arc::new(spec.clone()))
+            .and_modify(|entry| {
+                // 旧线程即使稍后才被放弃，日志和放弃计数也只归原来源。
+                if entry.spec.origin != spec.origin {
+                    entry.history = Arc::default();
+                    entry.launch_error = None;
+                }
+                entry.spec = Arc::new(spec.clone());
+            })
             .or_insert_with(|| Entry {
                 spec: Arc::new(spec.clone()),
                 history: Arc::default(),
@@ -285,6 +293,21 @@ impl Diagnostics {
             .entries
             .remove(plugin);
         self.changed();
+    }
+
+    pub fn failed_replacement(&self, candidate: &PluginSpec) {
+        let mut catalog = self.catalog.write().expect("plugin catalog");
+        let Catalog {
+            entries, rejected, ..
+        } = &mut *catalog;
+        if let Some(old) = entries.get(&candidate.id)
+            && old.spec.origin != candidate.origin
+        {
+            // 只移除被误列为冲突的在用入口；原文件本身的解析错误仍须展示。
+            let current = &old.spec.source;
+            rejected.retain(|r| r.path != *current || r.retains_source(current));
+            rejected.push(RejectedEntry::failed_replacement(candidate, current));
+        }
     }
 
     pub fn launch_error(&self, plugin: &str, error: Option<Arc<str>>) {
@@ -446,6 +469,23 @@ impl PluginRouter {
         Ok(())
     }
     pub fn diagnostics(&self) -> DiagnosticsSnapshot {
+        self.snapshot(|_| true)
+    }
+
+    /// 仅在详情读配置失败时取回已投递的 Settings，不能把接任代的值套到旧 Header 上。
+    pub fn delivered_settings(&self, plugin: &PluginDiagnostics) -> Option<toml::Table> {
+        let g = self.generation(&plugin.spec.id)?;
+        if Some(g.handle) != plugin.generation || !g.is_active() {
+            return None;
+        }
+        g.delivered_settings
+            .lock()
+            .expect("delivered Settings")
+            .as_ref()
+            .map(|(_, values)| values.clone())
+    }
+
+    fn snapshot(&self, include_log: impl Fn(&str) -> bool) -> DiagnosticsSnapshot {
         let (entries, quarantine, mut snapshot) = {
             let c = self.diagnostics.catalog.read().expect("plugin catalog");
             (
@@ -479,15 +519,10 @@ impl PluginRouter {
             .map(|entry| {
                 let id = &entry.spec.id;
                 let (generation, visible) = self.presentations(id);
-                let log: Vec<_> = entry
-                    .history
-                    .log
-                    .lock()
-                    .expect("plugin log")
-                    .iter()
-                    .cloned()
-                    .collect();
-                let current = generation.as_deref();
+                // 目录快照与路由分两次读取。换源交接期间不能把新 VM 的能力挂到旧 Header。
+                let current = generation
+                    .as_deref()
+                    .filter(|g| Arc::ptr_eq(&entry.history, &g.history));
                 let active = current.filter(|g| g.is_active());
                 let activities = active
                     .map(|g| {
@@ -512,6 +547,7 @@ impl PluginRouter {
                             .collect()
                     })
                     .unwrap_or_default();
+                let log = entry.history.log.lock().expect("plugin log");
                 let health = if !entry.spec.policy.enabled {
                     PluginHealth::Disabled
                 } else if let Some((_, health)) =
@@ -521,6 +557,13 @@ impl PluginRouter {
                 } else {
                     health(current, &entry, &log)
                 };
+                let detail = include_log(id);
+                let recent_log = if detail {
+                    log.iter().cloned().collect()
+                } else {
+                    Vec::new()
+                };
+                drop(log);
                 let reported_priority = self
                     .diagnostics
                     .priorities
@@ -533,7 +576,7 @@ impl PluginRouter {
                     health,
                     activities,
                     reported_priority,
-                    recent_log: log,
+                    recent_log,
                     generation: current.map(|g| g.handle),
                     settings_revision: active.map_or(0, GenerationState::settings_revision),
                     capabilities: active.map(|g| g.inbox.capabilities()).unwrap_or_default(),
@@ -585,7 +628,7 @@ impl PluginRouter {
 fn health(
     generation: Option<&GenerationState>,
     entry: &Entry,
-    log: &[PluginLogEntry],
+    log: &VecDeque<PluginLogEntry>,
 ) -> PluginHealth {
     let fatal = generation
         .and_then(|g| g.observations.fatal.get())

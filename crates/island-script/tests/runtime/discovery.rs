@@ -68,11 +68,12 @@ fn installs_luals_restores_stale_files_and_preserves_identical_files() {
         );
     }
 
-    fs::write(&luarc, "{}").unwrap();
+    let custom = b"{\r\n  \"diagnostics.globals\": [\"local_api\"]\r\n}\r\n";
+    fs::write(&luarc, custom).unwrap();
     let http = plugins.join(".island/island/http.d.lua");
     fs::write(&http, "-- stale").unwrap();
-    discover(&root).unwrap();
-    assert_eq!(fs::read_to_string(luarc).unwrap(), config);
+    assert!(discover(&root).unwrap().luals_synced);
+    assert_eq!(fs::read(luarc).unwrap(), custom);
     assert_eq!(
         fs::read(http).unwrap(),
         fs::read(sdk.join("island/http.d.lua")).unwrap()
@@ -119,7 +120,7 @@ fn scans_only_entries_in_each_root_and_keeps_the_first_valid_id() {
     {
         assert_eq!(diagnostic.path, rejected);
         assert_eq!(diagnostic.line, Some(3));
-        assert!(diagnostic.reason.contains("duplicate @id"));
+        assert!(diagnostic.reason.contains("@id dup 冲突"));
         assert!(
             diagnostic
                 .reason

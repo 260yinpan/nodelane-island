@@ -17,10 +17,10 @@ use gpui_component::{
 use island_core::{
     prefs::{
         Action as PrefsAction, ActionId, ActionStyle, Badge, EntityItem, Meter, Number,
-        NumberBounds, NumericConstraints, PluginHealth, PrefsActionEvent, PrefsInput, PrefsNode,
-        PrefsPage, PrefsTag, PrefsTone, SelectOption, SelectStyle, SelectValue, SettingType,
+        NumberBounds, NumericConstraints, PrefsActionEvent, PrefsInput, PrefsNode, PrefsPage,
+        PrefsTag, PrefsTone, SelectOption, SelectStyle, SelectValue, SettingType,
         SettingValue as Value, TagItemType,
-        window::{Command, Open, Plugin, Session, Snapshot},
+        window::{Command, Open, Plugin, SecretSlot, Session, Snapshot},
     },
     view::{Color, SymbolId},
 };
@@ -38,7 +38,7 @@ pub(super) struct Fields {
     page: Weak<PrefsPage>,
     collapsed: HashSet<u64>,
     number_tags: HashSet<u64>,
-    visible: HashSet<u64>,
+    pub(super) visible: HashSet<u64>,
     edits: HashMap<u64, Edit>,
     tracks: HashMap<u64, Track>,
     errors: HashMap<u64, String>,
@@ -58,7 +58,7 @@ struct Pending {
 
 #[derive(Clone)]
 enum Source {
-    Managed(Arc<str>, String, Option<String>),
+    Managed(Arc<str>, String, Option<SecretSlot>),
     Action(u64, ActionId),
 }
 
@@ -77,10 +77,15 @@ impl Binding {
     }
 
     fn managed<'a>(&'a self, snapshot: &'a Snapshot) -> Option<(&'a Plugin, &'a str)> {
-        let Source::Managed(id, name, _) = &self.source else {
+        let Source::Managed(id, name, slot) = &self.source else {
             return None;
         };
-        Some((snapshot.plugins.iter().find(|p| p.id == *id)?, name))
+        let plugin = snapshot.plugins.iter().find(|p| p.id == *id)?;
+        let spec = plugin.schema.get(name)?;
+        let value = plugin.settings.get(name).unwrap_or(&spec.default);
+        (slot.as_ref().is_none_or(|s| s.origin == plugin.origin)
+            && spec.secret_slot(name, value) == slot.as_ref().map(|s| s.name.as_str()))
+        .then_some((plugin, name))
     }
 
     fn edit_id(&self, upper: bool) -> u64 {
@@ -182,6 +187,27 @@ fn color(text: &str) -> Option<Color> {
 }
 
 impl Fields {
+    pub(super) fn revoke_secrets(
+        &mut self,
+        snapshot: &Snapshot,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        // 最小化时两次刷新之间可能没有排版。声明撤下、换槽或写保护一到达就销毁旧凭据。
+        self.edits.retain(|id, edit| {
+            if matches!(edit.kind, Entry::Secret)
+                && (snapshot.config_error.is_some()
+                    || matches!(edit.binding.source, Source::Managed(..))
+                        && edit.binding.managed(snapshot).is_none())
+            {
+                edit.clear(window, cx);
+                self.errors.remove(id);
+                return false;
+            }
+            true
+        });
+    }
+
     pub(super) fn acknowledge(&mut self, through: u64) {
         self.settings.retain(|_, entries| {
             entries.retain(|_, pending| pending.serial > through);
@@ -205,7 +231,6 @@ impl Fields {
             *last = next.cloned();
             changed
         }
-        self.visible.clear();
         if self.scope != scope {
             self.scope = scope;
             self.collapsed.clear();
@@ -236,7 +261,7 @@ impl Fields {
         }
     }
 
-    fn finish(&mut self, window: &mut Window, cx: &mut App) {
+    pub(super) fn finish(&mut self, window: &mut Window, cx: &mut App) {
         self.edits.retain(|id, edit| {
             let keep = self.visible.contains(id);
             if !keep && matches!(edit.kind, Entry::Secret) {
@@ -366,12 +391,7 @@ impl Panel {
                         .as_ref()
                         .is_some_and(|p| self.fields.page.ptr_eq(&Arc::downgrade(p)))
             }),
-            Source::Managed(_, _, slot) => b.managed(&self.snapshot).is_some_and(|(p, name)| {
-                p.schema.get(name).is_some_and(|spec| {
-                    spec.secret_slot(name, p.settings.get(name).unwrap_or(&spec.default))
-                        == slot.as_deref()
-                })
-            }),
+            Source::Managed(..) => b.managed(&self.snapshot).is_some(),
         }
     }
 
@@ -588,10 +608,6 @@ impl Form<'_, '_> {
             }
         });
         edit.kind = kind;
-        if secret && locked && (edit.dirty || edit.state.read(self.cx).is_composing()) {
-            edit.clear(self.window, self.cx);
-            fields.errors.remove(&id);
-        }
         let state = edit.state.read(self.cx);
         if state.presentation().placeholder().as_str() != placeholder {
             edit.state.update(self.cx, |input, cx| {
@@ -628,7 +644,8 @@ impl Form<'_, '_> {
             .on_action(self.cx.listener(
                 move |panel, _: &gpui_component::input::Escape, window, cx| {
                     panel.discard(id, window, cx);
-                    window.blur(cx);
+                    // 只退出本次编辑；清空窗口焦点会让下一次 Esc 到不了页面的返回处理。
+                    panel.focus.focus(window, cx);
                     cx.stop_propagation();
                 },
             ))

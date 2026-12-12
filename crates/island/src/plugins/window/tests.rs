@@ -8,7 +8,7 @@ use island_core::{
     activity::{ActivityId, ChannelId, InterruptionLevel, Residency},
     prefs::{
         ActionId, PluginHealth, PrefsActionEvent, PrefsNode, PreviewUnavailable, SettingValue,
-        window::ChannelEdit,
+        window::{ChannelEdit, SecretSlot},
     },
     stage::MenuAction,
     view::Color,
@@ -177,13 +177,17 @@ fn stale_secret_commands(
     plugin: &str,
     config: &std::path::Path,
 ) -> Result<()> {
-    let store = Credentials::for_plugin(plugin)?;
+    let spec = window.runtime.routes.plugin_spec(plugin).unwrap();
+    let store = Credentials::for_plugin(&spec)?;
     assert!(!store.has("token")? && !store.has("other")?);
     let queued = |slot: &str| {
         [None, Some("private-draft".into())].map(|value| Command::Secret {
             plugin: plugin.into(),
             key: "token".into(),
-            expected_slot: slot.into(),
+            expected_slot: SecretSlot {
+                origin: spec.origin.clone(),
+                name: slot.into(),
+            },
             value,
         })
     };
@@ -199,12 +203,18 @@ fn stale_secret_commands(
     };
     // 空引用解析为键名；两条命令均已入队，外部改指新槽后不消费任何窗口快照。
     let from_header = queued("token");
+    let mut stale = queued("token")[0].clone();
+    if let Command::Secret { expected_slot, .. } = &mut stale {
+        expected_slot.origin = "other".into();
+    }
+    assert!(window.command(stale).unwrap_err().contains("来源已变更"));
     let text = fs::read_to_string(config)?;
     fs::write(
         config,
         format!("{text}[plugins.{plugin}.settings]\ntoken = \"other\"\n"),
     )?;
     reject(window, from_header)?;
+    window.dispatch(Command::Select(Some(plugin.into())))?;
     until(window, |s| {
         s.plugins.iter().any(|p| {
             p.id.as_ref() == plugin && p.settings["token"] == SettingValue::String("other".into())
@@ -235,8 +245,7 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     )?;
     fs::write(
         dir.join("plugins/suspect.lua"),
-        // 普通 Lua 错误只会告警，用运行时约定的异常标记覆盖致命停用分支。
-        "--[[\n==IslandPlugin==\n@id suspect\n@name 隔离探针\n@api 1\n@version 1\n==/IslandPlugin==\n]]\nerror('C++ exception')",
+        "--[[\n==IslandPlugin==\n@id suspect\n@name 隔离探针\n@api 1\n@version 1\n==/IslandPlugin==\n==Settings==\ncount = {type='number', label='数量', default=8}\n==/Settings==\n]]\nerror('初始化失败:' .. island.settings.count)",
     )?;
     fs::write(
         dir.join("plugins/bad.lua"),
@@ -266,6 +275,13 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
             && s.plugins.iter().any(|p| p.id.as_ref() == credential_plugin)
     });
     assert_eq!(first.plugins[0].health, PluginHealth::Running);
+    assert!(first.detail.is_none() && first.session.is_none());
+    assert!(
+        first
+            .plugins
+            .iter()
+            .all(|p| p.settings.is_empty() && p.secrets.is_empty() && p.log.is_empty())
+    );
     assert!(
         matches!(first.rejected.as_ref(), [PluginHealth::Unloaded{reason, ..}] if reason.contains("行"))
     );
@@ -283,12 +299,22 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     routes.report_writer_error(None);
     assert!(window.snapshot().error.is_none());
     assert!(window.dispatch(Command::Retry("probe".into())).is_err());
+    // 在实时推送和落盘前立即重试；首次执行必须看到刚接受的离线修改。
+    window.dispatch(Command::Setting {
+        plugin: "suspect".into(),
+        key: "count".into(),
+        value: Some(SettingValue::Integer(9)),
+    })?;
     window.dispatch(Command::Retry("suspect".into()))?;
     let retried = until(&mut window, |s| {
         s.plugins
             .iter()
             .any(|p| matches!(p.health, PluginHealth::Fatal { .. }) && !p.preview)
     });
+    assert!(
+        matches!(&retried.plugins[1].health, PluginHealth::Fatal { error }
+        if error.contains("初始化失败:9"))
+    );
     assert_eq!(retried.plugins[0].generation, first.plugins[0].generation);
     stale_secret_commands(&mut window, &credential_plugin, &config)?;
     services.dispatch(Request::Menu(MenuAction::HideIsland))?;
@@ -403,12 +429,30 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     window.dispatch(Command::Select(None))?;
     assert_eq!(window.handles().len(), 1);
     window.dispatch(select.clone())?;
-    let current = until(&mut window, |s| title(s) == Some("草稿0"))
+    let before_rejection = until(&mut window, |s| title(s) == Some("草稿0"))
         .session
         .unwrap()
         .id;
-    assert_ne!(old, current);
+    assert_ne!(old, before_rejection);
     assert!(window.dispatch(save).is_err());
+    // 输入被 VM 拒绝后，即便旧保存仍在偏好服务中排队也不能越过错误。
+    window.dispatch(action(
+        before_rejection,
+        "removed",
+        Some(SettingValue::Integer(1)),
+    ))?;
+    let rejected = until(&mut window, |s| {
+        s.session
+            .as_ref()
+            .is_some_and(|p| p.id != before_rejection && p.error.is_some())
+    });
+    assert_eq!(title(&rejected), Some("草稿0"));
+    assert!(
+        window
+            .dispatch(action(before_rejection, "remove", None))
+            .is_err()
+    );
+    let current = rejected.session.unwrap().id;
     window.dispatch(action(current, "fail", None))?;
     let failed = until(&mut window, |s| {
         s.session.as_ref().is_some_and(|p| p.error.is_some())
@@ -437,7 +481,10 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
         .command(Command::Secret {
             plugin: "probe".into(),
             key: "count".into(),
-            expected_slot: "count".into(),
+            expected_slot: SecretSlot {
+                origin: failed.plugins[0].origin.clone(),
+                name: "count".into(),
+            },
             value: Some(secret.into()),
         })
         .unwrap_err();
@@ -548,11 +595,12 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     window.dispatch(Command::Undo(id))?;
     let restored = window.snapshot();
     assert!(restored.undo.is_none());
+    assert!(restored.detail.is_none() && restored.plugins[0].settings.is_empty());
+    window.dispatch(select.clone())?;
     assert_eq!(
-        restored.plugins[0].settings["count"],
+        window.snapshot().plugins[0].settings["count"],
         SettingValue::Integer(7)
     );
-    window.dispatch(select.clone())?;
     let before = until(&mut window, |s| title(s).is_some())
         .session
         .unwrap()
@@ -628,6 +676,91 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     assert_eq!(fs::read_to_string(config)?, "# broken\nbad = ]\n");
     drop(window);
     services.shutdown()
+}
+
+#[test]
+fn write_protection_keeps_delivered_settings_when_reopening_detail() -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    isolated_window(|controls, dir| {
+        let config = dir.join("config.toml");
+        fs::write(&config, "")?;
+        // 允许模拟外部编辑，但阻止写入器在制造语法错误之前用原子替换完成落盘。
+        let pin = fs::File::options().read(true).share_mode(3).open(&config)?;
+        fs::write(dir.join("plugins/probe.lua"), PLUGIN)?;
+        let runtime = Arc::new(start_runtime(|_| true)?);
+        let mut window = Window::connect(controls, runtime.clone())?;
+        let detail = Command::Select(Some("probe".into()));
+        window.dispatch(detail.clone())?;
+        until(&mut window, |s| title(s).is_some());
+        window.dispatch(Command::Setting {
+            plugin: "probe".into(),
+            key: "count".into(),
+            value: Some(SettingValue::Integer(7)),
+        })?;
+        until(&mut window, |s| s.plugins[0].settings_revision > 0);
+        window.dispatch(Command::Select(None))?;
+        assert!(window.snapshot().plugins[0].settings.is_empty());
+        // 固定监听器尚未报告错误的快照，先让详情自己撞到坏文件。
+        let before = runtime.routes.diagnostics();
+        assert!(before.config_error.is_none());
+        fs::write(&config, "[unfinished")?;
+        window.dispatch(detail.clone())?;
+        window.update(before);
+        assert!(window.state.config_error.is_some());
+        assert_eq!(
+            window.state.plugins[0].settings["count"],
+            SettingValue::Integer(7)
+        );
+        until(&mut window, |_| runtime.routes.has_config_error());
+        assert_eq!(
+            window.snapshot().plugins[0].settings["count"],
+            SettingValue::Integer(7)
+        );
+        window.dispatch(Command::Select(None))?;
+        assert!(window.snapshot().plugins[0].settings.is_empty());
+        window.dispatch(detail)?;
+        assert_eq!(
+            window.snapshot().plugins[0].settings["count"],
+            SettingValue::Integer(7)
+        );
+        drop(pin);
+        fs::write(config, "")?;
+        until(&mut window, |s| s.config_error.is_none());
+        drop(window);
+        Arc::into_inner(runtime).unwrap().supervisor.shutdown()?;
+        Ok(())
+    })
+}
+
+#[test]
+fn unavailable_disk_log_keeps_preferences_and_in_memory_diagnostics() -> Result<()> {
+    isolated_window(|controls, dir| {
+        let local = PathBuf::from(env::var_os("LOCALAPPDATA").unwrap());
+        fs::create_dir_all(local.join("Island/logs/island.log"))?;
+        fs::write(
+            dir.join("plugins/probe.lua"),
+            PLUGIN.replace(
+                "local count = 1",
+                "local count = 1; island.log.warn('memory-only')",
+            ),
+        )?;
+        let runtime = Arc::new(start_runtime(|_| true)?);
+        let routes = runtime.routes.clone();
+        let log = crate::logging::Log::start(move || routes.notify_diagnostics()).unwrap();
+        let mut window = Window::connect(controls, runtime.clone())?;
+        window.dispatch(Command::Select(Some("probe".into())))?;
+        until(&mut window, |s| {
+            s.environment.log_failed
+                && s.plugins
+                    .first()
+                    .is_some_and(|p| p.log.contains("memory-only"))
+                && title(s).is_some()
+        });
+        drop(window);
+        Arc::into_inner(runtime).unwrap().supervisor.shutdown()?;
+        Ok(log.finish()?)
+    })
 }
 
 #[test]

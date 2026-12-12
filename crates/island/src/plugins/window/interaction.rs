@@ -102,6 +102,7 @@ impl Window {
         if self.selected != plugin {
             self.revoke();
             self.selected = plugin;
+            self.runtime.routes.notify_diagnostics();
         }
     }
 
@@ -157,7 +158,12 @@ impl Window {
                         session.page = None;
                         session.error = Some("插件未提供动态偏好页".into());
                     }
-                    PrefsUpdate::Failed(_) => {
+                    PrefsUpdate::Failed(_) | PrefsUpdate::InputFailed(_) => {
+                        if matches!(update, PrefsUpdate::InputFailed(_)) {
+                            // VM 已撤销邮箱内的后续动作；更新窗口序号，拦住偏好服务中还未投递的保存。
+                            self.sequence += 1;
+                            session.id = self.sequence;
+                        }
                         // 失效回调与重建失败都保留上一有效页。
                         session.error = Some("偏好页操作未完成，请重新确认后重试".into());
                     }

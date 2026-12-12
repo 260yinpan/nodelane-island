@@ -46,37 +46,45 @@ impl Drop for Apartment {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ErrorAlert {
-    None,
-    Recoverable,
-    Disabled,
+// Windows x64 上 LuaJIT 捕获 C++ 异常时绕过 mlua 的 traceback 处理器，只留下裸错误。
+// 只认解包后的完整运行时错误；Lua 的 error(..., 0) 仍带堆栈，不能按首行或子串判断。
+pub(crate) fn native_exception(error: &mlua::Error) -> bool {
+    matches!(
+        error.chain().last().and_then(|cause| cause.downcast_ref()),
+        Some(mlua::Error::RuntimeError(message)) if message == "C++ exception"
+    )
+}
+
+pub(crate) fn error_message(error: &mlua::Error) -> String {
+    // 外层回调的堆栈也可能含有插件输入，敏感错误不格式化整条错误链。
+    if native_exception(error) {
+        "原生模块抛出 C++ 异常".into()
+    } else if error.downcast_ref::<crate::CredentialError>().is_some() {
+        "凭据操作失败".into()
+    } else {
+        error.to_string()
+    }
 }
 
 pub(crate) struct Worker {
-    credential_prefix: Arc<str>,
     state: Arc<GenerationState>,
     out: Sender,
-    error_alert: Cell<ErrorAlert>,
+    callback_alerted: Cell<bool>,
     config_writer: ConfigWriter,
 }
 
 impl Worker {
     pub fn start_failed(&self, message: &str) {
-        let _ = self.state.observations.fatal.set(message.into());
-        let _ = self.report(mlua::Error::runtime(message));
+        self.fatal(&format!(
+            "启动失败，修复后请在插件详情中点击「重载」。{message}"
+        ));
     }
-    pub fn new(
-        state: Arc<GenerationState>,
-        out: Sender,
-        config_writer: ConfigWriter,
-        credential_prefix: Arc<str>,
-    ) -> Self {
+
+    pub fn new(state: Arc<GenerationState>, out: Sender, config_writer: ConfigWriter) -> Self {
         Self {
-            credential_prefix,
             state,
             out,
-            error_alert: Cell::new(ErrorAlert::None),
+            callback_alerted: Cell::new(false),
             config_writer,
         }
     }
@@ -91,8 +99,7 @@ impl Worker {
         let _com = match Apartment::new() {
             Ok(com) => com,
             Err(e) => {
-                let _ = self.state.observations.fatal.set(e.to_string().into());
-                let _ = self.report(mlua::Error::external(e));
+                self.start_failed(&e.to_string());
                 return;
             }
         };
@@ -113,8 +120,7 @@ impl Worker {
         // OS thread enters, owns and closes this generation's VM.
         let lua = unsafe { trusted_vm() };
         if let Err(e) = self.run_vm(&lua, spec, native_dir, lib_dir, initialized, &modules) {
-            let _ = self.state.observations.fatal.set(e.to_string().into());
-            let _ = self.report(e);
+            self.start_failed(&error_message(&e));
         }
         self.out.retire();
         self.state.executing(|| {
@@ -150,9 +156,8 @@ impl Worker {
         let island = lua.create_table()?;
         island.set("settings", settings_table(lua, &spec.settings)?)?;
         install_log(lua, &island, &self.state)?;
-        let credentials = crate::Credentials::with_prefix(&self.credential_prefix, &spec.id)
-            .map_err(mlua::Error::external)?;
-        island.set("secrets", crate::secrets::table(lua, credentials.clone())?)?;
+        let credentials = crate::Credentials::for_plugin(&spec).map_err(mlua::Error::external)?;
+        island.set("secrets", credentials.lua_table(lua, &self.state)?)?;
         native::install(lua, &island, native_dir, self.state.handle)?;
         let subs = Subscriptions::install(lua, &island, self.state.clone())?;
         island.set("ui", ui::install(lua, source_dir, self.state.handle)?)?;
@@ -177,19 +182,22 @@ impl Worker {
             publications,
             prefs,
         };
-        let run = self.state.is_active()
-            && self
-                .call(|| {
-                    lua.load(script.trim_start_matches('\u{feff}'))
-                        .set_name(name)
-                        .exec()
-                })
-                .is_continue();
-        self.state.inbox.initialized();
+        // 顶层完整返回后才接收回调。失败也要走下方的卸载路径，让已启动的原生线程退出。
+        if self.state.is_active() {
+            match self.state.executing(|| {
+                lua.load(script.trim_start_matches('\u{feff}'))
+                    .set_name(name)
+                    .exec()
+            }) {
+                Ok(()) => self.state.inbox.initialized(),
+                Err(e) => self.start_failed(&error_message(&e)),
+            }
+        }
         drop(initialized);
-        if run && let Err(e) = pump.run() {
-            let _ = self.state.observations.fatal.set(e.to_string().into());
-            let _ = self.report(e);
+        if self.state.is_active()
+            && let Err(e) = pump.run()
+        {
+            self.fatal(&error_message(&e));
         }
         self.out.retire();
         let _ = self.call(|| pump.prefs.close());
@@ -202,24 +210,30 @@ impl Worker {
         Ok(())
     }
 
+    fn fatal(&self, message: &str) {
+        // 先撤销代次，再通知诊断；卸载期间的后续错误不能覆盖首个致命错误。
+        let first = self.state.observations.fatal.set(message.into()).is_ok();
+        self.out.retire();
+        native::write_log(&self.state, 3, message);
+        if first {
+            let plugin = &self.state.plugin;
+            self.out.send(diagnostic_banner(
+                plugin,
+                plugin,
+                &format!("已停用本代插件 {plugin}。{message}"),
+            ));
+        }
+    }
+
     fn report(&self, error: mlua::Error) -> Flow {
-        let message = error.to_string();
-        let plugin = &self.state.plugin;
-        native::write_log(&self.state, 3, &message);
-        if message.contains("C++ exception") {
-            let _ = self.state.observations.fatal.set(message.as_str().into());
-            self.out.retire();
-            if self.error_alert.replace(ErrorAlert::Disabled) != ErrorAlert::Disabled {
-                self.out.send(diagnostic_banner(
-                    plugin,
-                    plugin,
-                    &format!("已停用本代插件 {plugin}。{message}"),
-                ));
-            }
+        let message = error_message(&error);
+        if native_exception(&error) {
+            self.fatal(&message);
             return Flow::Break(());
         }
-        if self.error_alert.get() == ErrorAlert::None {
-            self.error_alert.set(ErrorAlert::Recoverable);
+        let plugin = &self.state.plugin;
+        native::write_log(&self.state, 3, &message);
+        if self.state.observations.fatal.get().is_none() && !self.callback_alerted.replace(true) {
             self.out.send(diagnostic_banner(
                 plugin,
                 plugin,

@@ -757,7 +757,7 @@ impl<M: TextMeasurer> Stage<M> {
         }
         let fullscreen_alert = self.arbiter.hidden() && self.arbiter.decision().expanded.is_some();
         self.frame
-            .rebuild(&self.bodies, self.viewport, self.reduced, fullscreen_alert);
+            .rebuild(&self.bodies, self.reduced, fullscreen_alert);
         let concealed = self.concealed();
         for c in &mut self.frame.clusters {
             let mut settled = true;

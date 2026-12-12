@@ -13,6 +13,7 @@ fn coordinator_delivers_write_intents_from_a_stage_router_cloned_before_writer_i
     let root = Temp::new();
     let paths = RuntimePaths {
         config_dir: root.0.join("config"),
+        bundled_dir: root.0.join("plugins"),
         lib_dir: root.0.join("lib"),
         state_dir: root.0.join("state"),
         shadow_root: root.0.join("shadow"),

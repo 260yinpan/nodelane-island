@@ -56,11 +56,10 @@
 
 ## Phase 5 — 分发
 
-- 分发与信任链：统一动态 UCRT（`/MD`）及 VC++ 运行库检查/随附；便携 zip 与可选安装器均包含 `island.exe`、`lua51.dll` 和 `lib/island/` 下的官方库；**代码签名**（降低 `WH_MOUSE_LL` + 动态加载 DLL + 全局热键引发的 SmartScreen / 杀软误报）。
-- 可选：基于已签名证书注册 sparse package 获取包身份，解锁 `island.notifications`。
+- 首发 [Windows 11 x64 ZIP](distribution.md)：带版本及签名的宿主、动态 LuaJIT、六个官方库、五个随包插件、VC++ 运行库、第三方许可和完整性清单。整包升级或回退，用户数据单独保留。
 
-退出条件：便携 zip 与可选安装器在干净 Windows 11 环境中开箱运行、签名校验通过且无缺运行库报错（若启用 sparse package，包身份注册与 `island.notifications` 验证通过）。
+退出条件：在干净 Windows 11 环境中通过签名与完整性校验、加载全部随包组件、升级与回退演练，并完成[桌面验收](qa-checklist.md)。
 
 ## 暂不做
 
-插件市场、内置编辑器/编译器、跨平台、Island 内文本输入、插件自定义着色器（候选：信任模型下可开放 HLSL 节点，待核心稳定后评估）。
+安装器、sparse package、插件市场、内置编辑器/编译器、跨平台、Island 内文本输入、插件自定义着色器。

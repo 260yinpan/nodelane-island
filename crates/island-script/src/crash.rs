@@ -20,7 +20,7 @@ use std::{
     ptr,
     rc::Rc,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicPtr, Ordering},
     },
 };
@@ -40,6 +40,44 @@ const INITIALIZING: &str = "initializing.plugin";
 // Native const TLS on Windows x64. A new OS thread cannot inherit the old
 // thread's table index even if Windows gives it the same thread ID.
 thread_local! { static THREAD_SLOT: Cell<Option<usize>> = const { Cell::new(None) }; }
+
+// ExitProcess 只在发起退出的线程上运行 TLS 析构，不能等待已终止的其他线程释放锁。
+pub(crate) fn watch_exit(pending: Option<Weak<str>>, registration: &ThreadRegistration) {
+    struct Interrupted {
+        pending: Option<Weak<str>>,
+        thread: Weak<Binding>,
+    }
+    impl Drop for Interrupted {
+        fn drop(&mut self) {
+            // 顶层返回后普通回调仍有线程归属；正常退出则在 TLS 析构前注销。
+            let Some(thread) = self.thread.upgrade() else {
+                return;
+            };
+            filter::with_target(|target, _| {
+                if let Ok(mut file) = target.initializing.try_lock() {
+                    // 回调只纠正唯一候选。空文件表示健康窗已关，单独的换行表示没有候选。
+                    if self.pending.as_ref().is_none_or(|p| p.strong_count() == 0)
+                        && file.metadata().is_ok_and(|m| m.len() <= 1)
+                    {
+                        return;
+                    }
+                    if file.set_len(0).is_ok()
+                        && file.rewind().is_ok()
+                        && file.write_all(thread.line.as_bytes()).is_ok()
+                    {
+                        return;
+                    }
+                }
+                target.record_thread();
+            });
+        }
+    }
+    thread_local! { static INIT: Cell<Option<Interrupted>> = const { Cell::new(None) }; }
+    INIT.set(Some(Interrupted {
+        pending,
+        thread: Arc::downgrade(&registration.binding),
+    }));
+}
 
 pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty()
@@ -332,8 +370,7 @@ impl CrashState {
         self.write_initializing(line(id)?.as_bytes())
     }
 
-    /// All entry points returned. Keep the health-window marker until five
-    /// seconds have elapsed, without naming an already initialized sibling.
+    /// 多个入口仍在执行或都已返回时，保留健康窗标记，不猜测肇事插件。
     pub fn awaiting_health(&self) -> io::Result<()> {
         self.write_initializing(b"\n")
     }
@@ -394,7 +431,7 @@ impl CrashState {
         Ok(ThreadRegistration {
             target: self.target.clone(),
             index,
-            _binding: binding,
+            binding,
             owner_thread: PhantomData,
         })
     }
@@ -417,7 +454,7 @@ impl Drop for CrashState {
 pub struct ThreadRegistration {
     target: Arc<Target>,
     index: usize,
-    _binding: Arc<Binding>,
+    binding: Arc<Binding>,
     owner_thread: PhantomData<Rc<()>>,
 }
 

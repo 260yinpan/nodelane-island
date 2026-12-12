@@ -15,7 +15,7 @@ use mlua::{IntoLua, Lua, Table, Value};
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     fs, io,
-    io::Read,
+    io::{Read, Write},
     os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::Arc,
@@ -23,9 +23,13 @@ use std::{
 use thiserror::Error;
 use tracing::warn;
 
+const BUNDLED: &str = "Island-bundled";
+
 #[derive(Clone, Debug)]
 pub struct PluginSpec {
     pub id: String,
+    /// 来源与 @id 共同标识凭据空间。随包来源跨整包升级保持稳定。
+    pub origin: Arc<str>,
     pub name: String,
     pub version: String,
     pub api: u32,
@@ -43,6 +47,38 @@ pub struct PluginSpec {
     pub(crate) script: Arc<str>,
     pub settings: toml::Table,
     pub policy: PluginPolicy,
+}
+
+impl PluginSpec {
+    pub(crate) fn bundled(&self) -> bool {
+        &*self.origin == BUNDLED
+    }
+}
+
+// 随包来源只在启动时发现。保留未叠加用户配置的 Header，重扫时仍需重新应用 Settings 和渠道策略。
+pub(crate) struct Bundled {
+    dir: PathBuf,
+    entries: Vec<Result<PluginSpec, RejectedEntry>>,
+}
+
+impl Bundled {
+    pub fn read(dir: &Path) -> Self {
+        let entries = match entries(dir, true) {
+            Ok(entries) => entries.collect(),
+            // 源码构建和零插件测量可以没有随包目录。
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => vec![Err(RejectedEntry::new(dir, error.into()))],
+        };
+        Self {
+            dir: dir.canonicalize().unwrap_or_else(|_| dir.to_owned()),
+            entries,
+        }
+    }
+
+    fn same_dir(&self, dir: &Path) -> bool {
+        // 只用最终路径判重；用户配置显示和凭据来源沿用入口的绝对路径。
+        dir.canonicalize().as_deref().unwrap_or(dir) == self.dir
+    }
 }
 
 #[derive(Debug)]
@@ -80,6 +116,19 @@ pub struct RejectedEntry {
 }
 
 impl RejectedEntry {
+    pub(crate) fn failed_replacement(candidate: &PluginSpec, current: &Path) -> Self {
+        Self {
+            path: candidate.source.clone(),
+            line: None,
+            reason: format!(
+                "@id {} 接管失败，保留原来源：{}",
+                candidate.id,
+                current.display()
+            ),
+            retain: None,
+        }
+    }
+
     fn new(path: &Path, error: ReadError) -> Self {
         Self {
             path: path.into(),
@@ -162,11 +211,12 @@ impl DiscoveryError {
 /// Scan the default directory first, then additional directories in configuration order.
 /// For duplicate ids, the first valid entry wins. Entries within a directory are sorted by path.
 pub fn discover(config_dir: &Path) -> Result<Discovery, DiscoveryError> {
-    discover_watching(config_dir, None, &[], |_| Ok(())).map(|(found, _)| found)
+    discover_watching(config_dir, None, None, &[], |_| Ok(())).map(|(found, _)| found)
 }
 
 pub(crate) fn discover_watching(
     config_dir: &Path,
+    bundled: Option<&Bundled>,
     pending: Option<String>,
     previous: &[PluginSpec],
     mut watch: impl FnMut(&[PathBuf]) -> io::Result<()>,
@@ -175,12 +225,18 @@ pub(crate) fn discover_watching(
     let path = root.join("config.toml");
     let default_dir = root.join("plugins");
     fs::create_dir_all(&default_dir).map_err(|e| DiscoveryError::at(&default_dir, e))?;
+    if bundled.is_some_and(|b| b.same_dir(&default_dir)) {
+        return Err(DiscoveryError::at(
+            &default_dir,
+            io::Error::other("随包插件与用户插件不能共用目录"),
+        ));
+    }
     let config = Config::read(&path, pending).map_err(|e| DiscoveryError::at(&path, e))?;
     let mut dirs = vec![default_dir.clone()];
     for extra in &config.plugin_dirs {
         let dir =
             std::path::absolute(root.join(extra)).map_err(|e| DiscoveryError::at(extra, e))?;
-        if !dirs.contains(&dir) {
+        if !dirs.contains(&dir) && !bundled.is_some_and(|b| b.same_dir(&dir)) {
             dirs.push(dir);
         }
     }
@@ -190,14 +246,24 @@ pub(crate) fn discover_watching(
 
     let mut plugins = BTreeMap::new();
     let mut rejected = Vec::new();
+    if let Some(bundled) = bundled {
+        scan(
+            bundled.entries.iter().cloned(),
+            &path,
+            &config,
+            &mut plugins,
+            &mut rejected,
+        );
+    }
     for dir in &dirs {
-        if let Err(error) = scan(dir, &path, &config, &mut plugins, &mut rejected) {
-            if dir == &default_dir {
-                return Err(DiscoveryError::at(dir, error));
-            }
-            warn!(path = %dir.display(), %error, "skipping plugin directory");
-            if error.kind() != io::ErrorKind::NotFound {
-                rejected.push(RejectedEntry::new(dir, error.into()));
+        match entries(dir, false) {
+            Ok(entries) => scan(entries, &path, &config, &mut plugins, &mut rejected),
+            Err(error) if dir == &default_dir => return Err(DiscoveryError::at(dir, error)),
+            Err(error) => {
+                warn!(path = %dir.display(), %error, "skipping plugin directory");
+                if error.kind() != io::ErrorKind::NotFound {
+                    rejected.push(RejectedEntry::new(dir, error.into()));
+                }
             }
         }
     }
@@ -243,7 +309,6 @@ fn install_luals(dir: &Path) -> bool {
 }
 "#;
     const FILES: &[(&str, &str)] = &[
-        (".luarc.json", LUARC),
         (
             ".island/island.d.lua",
             include_str!("../../../sdk/lua/island.d.lua"),
@@ -279,6 +344,17 @@ fn install_luals(dir: &Path) -> bool {
     ];
     let modules = dir.join(".island/island");
     let mut synced = true;
+    // 仅初始化编辑器配置，重扫只同步 .island 内的 SDK。原子创建避免与用户保存竞争。
+    let config = dir.join(".luarc.json");
+    let created = match fs::File::create_new(&config) {
+        Ok(mut file) => file.write_all(LUARC.as_bytes()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && config.is_file() => Ok(()),
+        Err(e) => Err(e),
+    };
+    if let Err(error) = created {
+        synced = false;
+        warn!(path = %config.display(), %error, "creating LuaLS configuration");
+    }
     if let Err(error) = fs::create_dir_all(&modules) {
         synced = false;
         warn!(path = %modules.display(), %error, "creating LuaLS directory");
@@ -302,13 +378,10 @@ fn write_changed(path: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::write(path, bytes)
 }
 
-fn scan(
+fn entries(
     dir: &Path,
-    config_path: &Path,
-    config: &Config,
-    plugins: &mut BTreeMap<String, PluginSpec>,
-    rejected: &mut Vec<RejectedEntry>,
-) -> io::Result<()> {
+    bundled: bool,
+) -> io::Result<impl Iterator<Item = Result<PluginSpec, RejectedEntry>>> {
     let mut paths = Vec::new();
     for entry in fs::read_dir(dir)? {
         match entry {
@@ -320,10 +393,21 @@ fn scan(
         }
     }
     paths.sort_unstable();
-    for path in &paths {
-        let mut plugin = match read_plugin(path) {
-            Ok(Some(plugin)) => plugin,
-            Ok(None) => continue,
+    Ok(paths
+        .into_iter()
+        .filter_map(move |path| read_plugin(&path, bundled).transpose()))
+}
+
+fn scan(
+    entries: impl Iterator<Item = Result<PluginSpec, RejectedEntry>>,
+    config_path: &Path,
+    config: &Config,
+    plugins: &mut BTreeMap<String, PluginSpec>,
+    rejected: &mut Vec<RejectedEntry>,
+) {
+    for entry in entries {
+        let mut plugin = match entry {
+            Ok(plugin) => plugin,
             Err(error) => {
                 warn!(path = %error.path.display(), line = error.line, reason = %error.reason, "skipping plugin");
                 rejected.push(error);
@@ -348,7 +432,7 @@ fn scan(
                     path: plugin.source,
                     line: Some(plugin.id_line),
                     reason: format!(
-                        "duplicate @id {:?}; first accepted at {}",
+                        "@id {} 冲突，优先来源：{}",
                         plugin.id,
                         entry.get().source.display()
                     ),
@@ -357,10 +441,9 @@ fn scan(
             }
         }
     }
-    Ok(())
 }
 
-fn read_plugin(path: &Path) -> Result<Option<PluginSpec>, RejectedEntry> {
+fn read_plugin(path: &Path, bundled: bool) -> Result<Option<PluginSpec>, RejectedEntry> {
     let metadata = fs::metadata(path).map_err(|e| RejectedEntry::new(path, e.into()))?;
     let source = if metadata.is_dir() {
         let init = path.join("init.lua");
@@ -380,7 +463,13 @@ fn read_plugin(path: &Path) -> Result<Option<PluginSpec>, RejectedEntry> {
         return Ok(None);
     };
     let script = read_source(&source).map_err(|e| RejectedEntry::new(&source, e.into()))?;
-    header::parse(&source, script.into(), metadata.is_dir())
+    let origin = if bundled {
+        BUNDLED.into()
+    } else {
+        crate::Credentials::file_origin(&source)
+            .map_err(|error| RejectedEntry::new(&source, error.into()))?
+    };
+    header::parse(&source, origin, script.into(), metadata.is_dir())
         .map(Some)
         .map_err(|error| RejectedEntry::new(&source, error))
 }

@@ -26,7 +26,28 @@ use std::{cell::Cell, rc::Rc, sync::Arc, time::Instant};
 // GPUI 的 Div 只裁剪绘制，Tab 仍会遍历屏外控件。沿实际焦点路径把最内层控件交给所在滚动区。
 #[derive(Clone, Default, PartialEq, gpui::Action)]
 #[action(no_json, no_register)]
-struct RevealFocus(Cell<Option<Bounds<Pixels>>>);
+pub(super) struct RevealFocus {
+    bounds: Cell<Option<Bounds<Pixels>>>,
+    align_top: bool,
+}
+
+impl RevealFocus {
+    pub fn section() -> Self {
+        Self {
+            align_top: true,
+            ..Self::default()
+        }
+    }
+
+    // 只在排版后复核原焦点；期间切页或移焦时，旧请求不得再滚动新页面。
+    pub fn after_layout(self, focus: FocusHandle, window: &Window) {
+        window.on_next_frame(move |w, cx| {
+            if focus.is_focused(w) {
+                focus.dispatch_action(&self, w, cx);
+            }
+        });
+    }
+}
 
 pub(super) fn focus_target<T: ParentElement + InteractiveElement>(el: T) -> T {
     let last = Rc::new(Cell::new((Bounds::default(), false)));
@@ -43,8 +64,8 @@ pub(super) fn focus_target<T: ParentElement + InteractiveElement>(el: T) -> T {
         layout.set((bounds, bounds.intersects(&w.content_mask().bounds)))
     })
     .on_action(move |reveal: &RevealFocus, _, cx| {
-        if reveal.0.get().is_none() {
-            reveal.0.set(Some(target.get().0));
+        if reveal.bounds.get().is_none() {
+            reveal.bounds.set(Some(target.get().0));
         }
         cx.propagate();
     })
@@ -52,7 +73,7 @@ pub(super) fn focus_target<T: ParentElement + InteractiveElement>(el: T) -> T {
     .capture_key_up(move |e, w, cx| release(&e.keystroke.key, w, cx))
 }
 
-pub(super) fn scroll_area(body: Stateful<Div>, scroll: &ScrollHandle) -> Div {
+fn scroll_area(body: Stateful<Div>, scroll: &ScrollHandle) -> Div {
     let handle = scroll.clone();
     div()
         .relative()
@@ -65,11 +86,18 @@ pub(super) fn scroll_area(body: Stateful<Div>, scroll: &ScrollHandle) -> Div {
                 .overflow_y_scroll()
                 .track_scroll(scroll)
                 .on_action(move |reveal: &RevealFocus, w, _| {
-                    let Some(target) = reveal.0.get() else { return };
+                    let Some(target) = reveal.bounds.get() else {
+                        return;
+                    };
                     let area = handle.bounds();
                     let mut offset = handle.offset();
-                    offset.y += (area.top() - target.top()).max(px(0.))
-                        + (area.bottom() - target.bottom()).min(px(0.));
+                    // 直达时顶部对齐，露出后续内容；Tab 和返回只移动到焦点完整可见。
+                    let top = area.top() - target.top();
+                    offset.y += if reveal.align_top {
+                        top
+                    } else {
+                        top.max(px(0.)) + (area.bottom() - target.bottom()).min(px(0.))
+                    };
                     handle.set_offset(offset);
                     w.refresh();
                 }),
@@ -106,9 +134,10 @@ pub(super) struct Panel {
     pub reduced: bool,
     pub system_reduced: bool,
     pub recording: bool,
+    pub advanced: bool,
     pub hotkey_error: Option<String>,
     pub error: Option<String>,
-    focus: FocusHandle,
+    pub(super) focus: FocusHandle,
     transition: Spring,
     slide: f32,
     undo_motion: Spring,
@@ -158,6 +187,7 @@ impl Panel {
             reduced: false,
             system_reduced: native::reduced_motion().unwrap_or(false),
             recording: false,
+            advanced: false,
             hotkey_error: None,
             error: None,
             focus,
@@ -258,8 +288,10 @@ impl Panel {
             let focus = handles.read(cx)[i].clone();
             button(key((id, i)), label)
                 .compact()
-                .when(tabs, |b| b.flex_shrink_0())
-                .when(!tabs, |b| b.flex_1().min_w_0())
+                .flex_1()
+                // 子页尽量等宽；业务标题过长时保留内容宽度，由外层横向滚动。
+                .when(tabs, |b| b.min_w(auto()))
+                .when(!tabs, |b| b.min_w_0())
                 .selected(i == selected)
                 .toggled(i == selected)
                 .when(i == selected, |b| b.primary())
@@ -336,11 +368,27 @@ impl Panel {
         }
         if let Some((through, snapshot)) = self.service.take() {
             self.fields.acknowledge(through);
+            if self.plugins.pending.is_some_and(|serial| serial <= through) {
+                self.plugins.pending = None;
+            }
             let old = self.snapshot.session.as_ref();
             let new = snapshot.session.as_ref();
-            if old.map(|s| s.id) != new.map(|s| s.id) {
-                // 已撤销的会话不再接收输入，更不能把旧凭据草稿投递给新代。
+            let changed = !Arc::ptr_eq(&snapshot.plugins, &self.snapshot.plugins);
+            fn source(s: &Snapshot) -> Option<(&str, &std::path::Path)> {
+                let id = s.detail.as_ref()?;
+                s.plugins
+                    .iter()
+                    .find(|p| &p.id == id)
+                    .map(|p| (p.origin.as_ref(), p.source.as_path()))
+            }
+            // 离线插件没有会话；同 ID 换源也必须在下一次排版或关窗前撤销旧凭据草稿。
+            if self.snapshot.detail != snapshot.detail
+                || old.map(|s| s.id) != new.map(|s| s.id)
+                || changed && source(&self.snapshot) != source(&snapshot)
+            {
                 self.discard_fields(window, cx);
+            } else if changed || snapshot.config_error.is_some() {
+                self.fields.revoke_secrets(&snapshot, window, cx);
             }
             let subview = |s: &Snapshot| {
                 s.session
@@ -348,11 +396,11 @@ impl Panel {
                     .and_then(|s| s.page.as_ref())
                     .is_some_and(|p| p.subview.is_some())
             };
-            if subview(&self.snapshot) != subview(&snapshot) {
+            if self.plugins.showing_business() && subview(&self.snapshot) != subview(&snapshot) {
                 self.reset_scroll();
                 self.slide = if subview(&snapshot) { 1. } else { -1. };
             }
-            if !Arc::ptr_eq(&snapshot.plugins, &self.snapshot.plugins) {
+            if changed {
                 self.plugins.sync_icons(&snapshot, window);
             }
             self.snapshot = Arc::new(snapshot);
@@ -373,14 +421,13 @@ impl Panel {
             }
             _ => {}
         }
-        if self
-            .plugins
-            .selected
-            .as_ref()
-            .is_some_and(|id| !self.snapshot.plugins.iter().any(|p| &p.id == id))
+        // 首轮扫描的中间快照可能还没有直达目标，保留选择等扫描完成。
+        if !self.snapshot.scanning
+            && let Some(id) = &self.plugins.selected
+            && !self.snapshot.plugins.iter().any(|p| &p.id == id)
         {
             self.select_plugin(None, Tab::First, cx);
-            self.error = Some("该插件已不在清单中，请重新扫描".into());
+            self.error = Some("找不到该插件，请重新扫描".into());
         }
         cx.notify();
     }
@@ -403,16 +450,21 @@ impl Panel {
         cx.notify();
     }
 
-    fn navigate(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn navigate(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         if self.page == page {
+            if page == Page::Plugins && self.plugins.selected.is_some() {
+                self.commit_fields(window, cx);
+                self.select_plugin(None, Tab::First, cx);
+            }
             return;
         }
         self.commit_fields(window, cx);
         self.recording = false;
-        if self.plugins.selected.take().is_some() {
-            self.send(Command::Select(None), cx);
+        if !self.set_selection(None, cx) {
+            return;
         }
         self.cards.highlight = None;
+        self.cards.reveal = false;
         self.focus.focus(window, cx);
         self.page = page;
         self.reset_scroll();
@@ -515,6 +567,10 @@ impl Panel {
                             this.inspect(id.clone(), cx);
                         } else {
                             this.navigate(Page::Plugins, w, cx);
+                            if warning && this.plugins.selected.is_none() {
+                                this.plugins.reveal_rejected();
+                                cx.notify();
+                            }
                         }
                     })),
             )
@@ -574,15 +630,20 @@ impl Panel {
         banners
     }
 
-    pub fn scroll_body(&self, body: Div, compact: bool) -> Div {
+    fn scroll_body(&self, body: Div, compact: bool) -> Div {
         let pad = px(if compact { 16. } else { 24. });
+        let scroll = if self.page == Page::Plugins && self.plugins.selected.is_none() {
+            &self.plugins.library
+        } else {
+            &self.scroll
+        };
         scroll_area(
             column()
                 .id("body")
                 .items_center()
                 .p(pad)
                 .child(body.w_full().max_w(px(680.)).flex_shrink_0()),
-            &self.scroll,
+            scroll,
         )
     }
 
@@ -629,7 +690,7 @@ pub(super) fn icon(glyph: impl Into<SharedString>) -> Div {
         .child(glyph.into())
 }
 
-pub(super) fn indicator(c: Colors) -> Div {
+fn indicator(c: Colors) -> Div {
     div()
         .absolute()
         .left_0()
@@ -666,16 +727,19 @@ impl Render for Panel {
                 .justify_center()
                 .flex_1()
                 .child(caption(c, "正在加载偏好…"))
-        } else if self.page == Page::Plugins {
-            self.plugin_page(compact, window, cx)
         } else {
+            let content_width = width - px(if compact { 80. } else { 260. });
             let body = match self.page {
                 Page::Overview => self.overview(window, cx),
                 Page::Environment => self.environment(window, cx),
-                Page::Channels => {
-                    self.channels(width - px(if compact { 80. } else { 260. }), window, cx)
+                Page::Channels => self.channels(content_width, window, cx),
+                Page::Plugins => {
+                    // 用整个插件页界定可见字段；没有设置而回落到渠道时也要销毁旧编辑器。
+                    self.fields.visible.clear();
+                    let page = self.plugin_page(content_width, window, cx);
+                    self.fields.finish(window, cx);
+                    page
                 }
-                Page::Plugins => unreachable!(),
             };
             self.scroll_body(body, compact)
         };
@@ -695,7 +759,7 @@ impl Render for Panel {
                 }
             }))
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, w, cx| {
-                if e.keystroke.key == "escape" && this.page == Page::Plugins {
+                if e.keystroke.key == "escape" && this.plugins.selected.is_some() {
                     this.back(w, cx);
                     cx.stop_propagation();
                 }

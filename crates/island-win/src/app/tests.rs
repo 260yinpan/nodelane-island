@@ -252,6 +252,140 @@ fn quit_returns_while_all_64_ui_input_slots_are_occupied() -> Result<(), Error> 
 }
 
 #[test]
+fn snapshot_batch_keeps_arrival_order_and_control_boundaries() -> Result<(), Error> {
+    use HostCommand::{Alert, Dismiss, End};
+    let (tx, rx) = mailbox::channel(&Arc::default())?;
+    let update = |name, priority| {
+        let Input::Command(command) = activity(name, priority) else {
+            unreachable!()
+        };
+        command
+    };
+    let id = ActivityId::new("region", "a");
+    let alert = |name, revision| {
+        let mut snapshot = AlertSnapshot::new(ActivityId::new("region", name), Default::default());
+        snapshot.revision = revision;
+        Alert(Box::new(snapshot))
+    };
+    for command in [update("a", 1), update("b", 1), update("a", 2)] {
+        tx.send(Input::Command(command))?;
+    }
+    tx.send(Input::Reload("region".into()))?;
+    for command in [
+        update("a", 3),
+        End(id.clone()),
+        update("a", 4),
+        alert("a", 1),
+        alert("a", 2),
+        alert("b", 3),
+        alert("a", 4),
+        Dismiss(id.clone()),
+        alert("a", 5),
+    ] {
+        tx.send(Input::Command(command))?;
+    }
+    let mut batch = Vec::new();
+    rx.batch(&mut batch)?;
+    let mut inputs = batch.into_iter();
+    let command = |m| match m {
+        Message::Input(Input::Command(c)) => c,
+        _ => panic!("expected a snapshot or withdrawal"),
+    };
+    assert_eq!(command(inputs.next().unwrap()), update("a", 2));
+    assert_eq!(command(inputs.next().unwrap()), update("b", 1));
+    assert!(matches!(
+        inputs.next(),
+        Some(Message::Input(Input::Reload(_)))
+    ));
+    assert_eq!(
+        inputs.map(command).collect::<Vec<_>>(),
+        [
+            update("a", 3),
+            End(id.clone()),
+            update("a", 4),
+            alert("a", 2),
+            alert("b", 3),
+            alert("a", 4),
+            Dismiss(id),
+            alert("a", 5)
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn refilling_a_full_snapshot_batch_leaves_a_wake_for_the_tail() -> Result<(), Error> {
+    use windows::Win32::System::Threading::WaitForSingleObject;
+
+    let (tx, rx) = mailbox::channel(&Arc::default())?;
+    for _ in 0..mailbox::CAPACITY {
+        tx.send(activity("same", 1))?;
+    }
+    // 满队列让末条控制消息只能在取批开始后入队，之后没有其他生产者能再唤醒 UI。
+    let tail = std::thread::spawn(move || tx.send(Input::Hidden(true)));
+    let mut batch = Vec::with_capacity(mailbox::CAPACITY);
+    rx.batch(&mut batch)?;
+    tail.join().unwrap()?;
+    assert_eq!(batch.len(), 1);
+    // SAFETY: 接收端始终持有事件，直接检查它，不借助 USER32 消息唤醒。
+    let wake = || unsafe { WaitForSingleObject(HANDLE(rx.event().as_raw_handle()), 0) };
+    assert_eq!(wake(), WAIT_OBJECT_0);
+    batch.clear();
+    rx.batch(&mut batch)?;
+    assert!(matches!(
+        batch.as_slice(),
+        [Message::Input(Input::Hidden(true))]
+    ));
+    assert_eq!(wake(), WAIT_TIMEOUT);
+    Ok(())
+}
+
+#[test]
+fn window_batch_leaves_input_ready_and_quit_bypasses_the_backlog() -> Result<(), Error> {
+    let _desktop = init_desktop()?;
+    let mut app = App::new(true)?;
+    let (_tx, rx) = mailbox::channel(&app.monitor_point)?;
+    let start = Instant::now();
+    let pump = |app: &mut App| app.messages(&rx, start, &mut |_| {});
+    assert!(pump(&mut app)?);
+    let mut now = Duration::ZERO;
+    settle(&mut app.stage, &mut now);
+    let down = mouse(
+        &app,
+        WM_LBUTTONDOWN,
+        app.stage.frame().blobs[0].contour.center,
+    );
+    let fill = || -> Result<(), Error> {
+        for _ in 0..WINDOW_BATCH {
+            // SAFETY: 只向本测试的隐藏输入窗投递空消息。
+            unsafe { PostMessageW(Some(down.hwnd), WM_NULL, WPARAM(0), LPARAM(0))? };
+        }
+        Ok(())
+    };
+    fill()?;
+    // SAFETY: 坐标来自该窗口，消息中没有借用数据。
+    unsafe { PostMessageW(Some(down.hwnd), down.message, down.wParam, down.lParam)? };
+    assert!(pump(&mut app)?);
+    assert!(app.captured.is_none());
+    let before = WAITS.get();
+    wait(rx.event(), Some(Duration::ZERO))?;
+    assert_eq!(WAITS.get().timeouts, before.timeouts);
+    assert_eq!(WAITS.get().mailbox_wakes, before.mailbox_wakes);
+    assert!(pump(&mut app)?);
+    assert!(app.captured.is_some());
+
+    fill()?;
+    fill()?;
+    // SAFETY: 直接投递给本线程的 WM_QUIT 不必等积压清空。
+    unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_QUIT, WPARAM(0), LPARAM(0))? };
+    assert!(!pump(&mut app)?);
+    // SAFETY: WM_CLOSE 使用的 PostQuitMessage 则在剩余一批投递消息取完后才生成 WM_QUIT。
+    unsafe { PostQuitMessage(0) };
+    assert!(!pump(&mut app)?);
+    Ok(())
+}
+
+#[test]
 fn display_intervals_track_both_sides_of_a_balanced_burst() {
     let mut counts = None;
     record_display(&mut counts, (7, 90), (7, 90));

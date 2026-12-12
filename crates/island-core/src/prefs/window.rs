@@ -40,6 +40,7 @@ pub struct Activity {
 #[derive(Clone)]
 pub struct Plugin {
     pub id: Arc<str>,
+    pub origin: Arc<str>,
     pub name: String,
     pub version: String,
     pub author: Option<String>,
@@ -135,6 +136,8 @@ impl PluginPolicy {
 pub struct Snapshot {
     /// 仅诊断更新时重建，页面和预览回包共享同一份插件列表。
     pub plugins: Arc<[Plugin]>,
+    /// 仅该插件附带完整的 Settings、凭据状态和日志；切换详情时避免渲染旧值。
+    pub detail: Option<Arc<str>>,
     pub rejected: Arc<[PluginHealth]>,
     pub placements: Arc<[DetachedGroup]>,
     pub scanning: bool,
@@ -173,6 +176,7 @@ pub struct Environment {
     pub default_dir: PathBuf,
     pub plugin_dirs: Vec<PathBuf>,
     pub luals_synced: bool,
+    pub log_failed: bool,
     pub version: String,
     pub luajit: String,
 }
@@ -201,6 +205,13 @@ pub enum Open {
     State,
     Source(PathBuf),
     Directory(PathBuf),
+}
+
+/// 来源和槽名一起绑定，防止迟到的编辑投给同 ID 的另一个来源。
+#[derive(Clone, Hash)]
+pub struct SecretSlot {
+    pub origin: Arc<str>,
+    pub name: String,
 }
 
 // 动作可能含一次性凭据；命令及承载它的输入事件都不能派生 Debug。
@@ -232,8 +243,7 @@ pub enum Command {
     Secret {
         plugin: Arc<str>,
         key: String,
-        /// 绑定时解析的槽名；后台必须与最新引用核对，禁止把旧操作转投另一槽。
-        expected_slot: String,
+        expected_slot: SecretSlot,
         value: Option<String>,
     },
     Undo(u64),

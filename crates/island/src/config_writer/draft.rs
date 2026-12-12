@@ -10,7 +10,10 @@ use island_script::{
 use std::{
     collections::BTreeMap,
     path::Path,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
 use toml::{Table, Value};
@@ -18,6 +21,7 @@ use toml::{Table, Value};
 pub(super) struct Deleted {
     pub notice: UndoNotice,
     pub plugin: String,
+    origin: Arc<str>,
     previous: Vec<ConfigEdit>,
     after: Table,
     slots: Vec<(String, u64)>,
@@ -60,6 +64,11 @@ pub(super) fn save(
 ) -> Result<(LiveSettings, Option<Deleted>)> {
     let plugin = &draft.plugin;
     let spec = router.plugin_spec(plugin).context("插件已移除")?;
+    // 重扫可能已公布新来源，但旧会话尚在退役；草稿和删除记录必须属于挂载时的来源。
+    ensure!(
+        spec.origin == draft.origin,
+        "插件来源已变更，请重新打开编辑"
+    );
     let defaults = spec.validate_settings(&Table::new())?;
     let edits = draft
         .settings
@@ -125,6 +134,7 @@ pub(super) fn save(
                 expires: Instant::now() + UNDO_WINDOW,
             },
             plugin: draft.plugin,
+            origin: draft.origin,
             previous,
             after,
             slots,
@@ -166,6 +176,7 @@ fn referenced(spec: &PluginSpec, effective: &Table, overrides: &Table, slot: &st
 impl Deleted {
     pub fn undo(&self, path: &Path, router: &PluginRouter) -> Result<LiveSettings> {
         let spec = router.plugin_spec(&self.plugin).context("插件已移除")?;
+        ensure!(spec.origin == self.origin, "插件来源已变更，无法撤销");
         let mut live = None;
         update_config(path, |table| {
             ensure!(Instant::now() < self.notice.expires, "撤销请求已过期");
@@ -176,7 +187,7 @@ impl Deleted {
     }
 }
 
-// 退出时只结转待清理的槽名、写入版本和最晚期限，不保存实体、密钥或撤销内容。
+// 待清理槽按「@id:来源」隔离；二者都不含冒号。不同来源即使时间戳相同也不能互删。
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Cleanup {
     #[serde(default)]
@@ -217,7 +228,7 @@ impl Cleanup {
             self.not_before = self.not_before.max(Some(SystemTime::now() + left));
         }
         self.plugins
-            .entry(item.plugin)
+            .entry(format!("{}:{}", item.plugin, item.origin))
             .or_default()
             .extend(item.slots);
     }
@@ -237,15 +248,17 @@ impl Cleanup {
     pub fn run(&mut self, disk: &Table, pending: &Table, router: &PluginRouter) -> Result<()> {
         self.not_before = None;
         let mut failed = None;
-        self.plugins.retain(|plugin, slots| {
+        self.plugins.retain(|owner, slots| {
             let clean = || -> Result<()> {
+                let (plugin, origin) = owner.split_once(':').context("缺少凭据来源")?;
                 let spec = router.plugin_spec(plugin).context("插件已移除")?;
+                ensure!(spec.origin.as_ref() == origin, "插件来源已变更，保留原凭据");
                 let empty = Table::new();
                 let saved = settings(disk, plugin)?.unwrap_or(&empty);
                 let queued = settings(pending, plugin)?.unwrap_or(&empty);
                 let saved_values = spec.validate_settings(saved)?;
                 let live_values = spec.validate_settings(queued)?;
-                let credentials = Credentials::for_plugin(plugin)?;
+                let credentials = Credentials::for_plugin(&spec)?;
                 for (slot, revision) in slots.iter() {
                     // 文件被锁时未落盘的编辑仍可能失败；两份配置都不再引用才可清理。
                     if !referenced(&spec, &saved_values, saved, slot)

@@ -243,7 +243,7 @@ fn blur_and_digit_primitive_errors_leave_the_context_reusable() -> Result<()> {
     }));
     let s = &mut d.gpu.pool[d.gpu.order[0]];
     let layers = s.buffers.as_mut().unwrap().layers.as_mut().unwrap();
-    let target = layers.targets[0].clone();
+    let target = layers.target(0).clone();
     let local = s.offset.unwrap();
     let painter = &mut d.gpu.pipeline.painter;
     // SAFETY: Draw and finish on the fixture's owning context and inspect only its own target.
@@ -306,7 +306,7 @@ fn blur_and_digit_primitive_errors_leave_the_context_reusable() -> Result<()> {
                 ..Default::default()
             },
         )?;
-        layers.targets.push(bad_target);
+        layers.targets[1] = Some(bad_target);
         painter.dc.SetTarget(&target);
         painter.dc.BeginDraw();
         d.stage.draw_commands(|cmd| {
@@ -1242,7 +1242,7 @@ fn dead_image_and_path_sources_are_collected_without_uploading_another_asset() -
         let origin = s.offset.unwrap();
         // SAFETY: Both test sources stay live during a balanced D2D draw.
         unsafe {
-            painter.dc.SetTarget(&layers.targets[0]);
+            painter.dc.SetTarget(layers.target(0));
             painter.dc.BeginDraw();
             let mut result = Ok(());
             for paint in &paints {

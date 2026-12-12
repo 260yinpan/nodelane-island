@@ -20,15 +20,17 @@ use std::{
     io,
     os::windows::io::{AsRawHandle, BorrowedHandle},
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock, RwLock, atomic::Ordering},
+    sync::{Arc, OnceLock, RwLock, atomic::Ordering, mpsc},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 use thiserror::Error;
 use windows::Win32::{
     Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
-    System::Threading::WaitForSingleObject,
+    System::{SystemServices::MAXIMUM_WAIT_OBJECTS, Threading::WaitForMultipleObjects},
 };
+
+const UNLOAD_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Error)]
 pub enum HostError {
@@ -82,7 +84,7 @@ pub enum SettingsUpdate {
     Reloaded(UnloadResult),
 }
 
-struct Generation {
+pub(crate) struct Generation {
     state: Arc<GenerationState>,
     out: Sender,
     thread: JoinHandle<()>,
@@ -94,7 +96,6 @@ struct Generation {
 /// the configured sources and owns Safe Mode for a production installation.
 pub struct PluginHost {
     lib_dir: PathBuf,
-    credential_prefix: Arc<str>,
     plugins: Vec<PluginSpec>,
     running: HashMap<String, Generation>,
     pub(crate) out: Arc<Outbox>,
@@ -113,7 +114,6 @@ impl PluginHost {
     pub fn with_router(lib_dir: &Path, router: PluginRouter) -> Result<Self, HostError> {
         Ok(Self {
             lib_dir: std::path::absolute(lib_dir)?,
-            credential_prefix: "Island".into(),
             plugins: Vec::new(),
             running: HashMap::new(),
             out: Arc::new(Outbox::new()?),
@@ -200,7 +200,6 @@ impl PluginHost {
                 state.clone(),
                 out.clone(),
                 self.router.config_writer.clone(),
-                self.credential_prefix.clone(),
             );
             let spec = spec.clone();
             let id = spec.id.clone();
@@ -214,7 +213,7 @@ impl PluginHost {
                 .name(format!("island-plugin-{id}"))
                 .spawn(move || {
                     let _shadow_lease = session.as_ref().map(|s| s.shadow_lease.clone());
-                    let _registration = match session
+                    let registration = match session
                         .as_ref()
                         .map(|s| s.crash.enter(&spec.id))
                         .transpose()
@@ -228,6 +227,13 @@ impl PluginHost {
                         }
                     };
                     drop(session);
+                    if let Some(thread) = &registration {
+                        // 重载或启用不重开健康窗，但退出时仍须纠正其他插件留下的唯一候选。
+                        crate::crash::watch_exit(
+                            initialized.as_ref().map(|i| i.token.clone()),
+                            thread,
+                        );
+                    }
                     worker.run(spec, &worker_native_dir, &lib_dir, initialized);
                 })
                 .inspect_err(|_| {
@@ -261,24 +267,21 @@ impl PluginHost {
         self.plugins.retain(|spec| spec.id != plugin);
     }
 
-    pub(crate) fn retire(&self, plugin: &str, reason: Retirement) {
-        if let Some(g) = self.running.get(plugin) {
-            g.out.retire_as(reason);
-        }
-    }
-
     pub(crate) fn transition<const N: usize>(
-        &self,
+        &mut self,
         plugin: &str,
         reason: Retirement,
         controls: [Input; N],
-    ) {
-        if let Some(g) = self.running.get(plugin) {
+    ) -> Option<Generation> {
+        if let Some(g) = self.running.remove(plugin) {
+            self.router.detach(plugin, reason);
             g.out.transition(reason, controls);
+            Some(g)
         } else {
             for input in controls {
                 self.out.control(input);
             }
+            None
         }
     }
 
@@ -335,7 +338,7 @@ impl PluginHost {
         } else {
             Retirement::Unload
         };
-        let previous = self.stop(&spec.id, Duration::from_secs(1), reason);
+        let previous = self.stop(&spec.id, UNLOAD_TIMEOUT, reason);
         // SAFETY: reload's caller trusts the new plugin generation.
         unsafe { self.load(spec, native_dir)? };
         Ok(previous)
@@ -343,12 +346,6 @@ impl PluginHost {
 
     pub fn plugins(&self) -> &[PluginSpec] {
         &self.plugins
-    }
-    /// Select an isolated CredMan namespace before loading headless fixtures.
-    pub fn with_credential_prefix(mut self, prefix: &str) -> Result<Self, crate::CredentialError> {
-        crate::secrets::check_prefix(prefix)?;
-        self.credential_prefix = prefix.into();
-        Ok(self)
     }
     pub fn diagnostics(&self) -> crate::DiagnosticsSnapshot {
         self.router.diagnostics()
@@ -377,7 +374,7 @@ impl PluginHost {
 }
 
 type DiagnosticHandler = dyn Fn(Arc<str>) + Send + Sync;
-type PolicySource = dyn Fn() -> Result<Option<String>, ConfigDiagnostic> + Send + Sync;
+type PolicySource = dyn Fn(Option<&str>) -> Result<Option<String>, ConfigDiagnostic> + Send + Sync;
 
 /// UI-thread routes. The lifecycle coordinator only holds this lock to replace
 /// a sender; file operations, plugin shutdown and Lua run outside it.
@@ -454,10 +451,13 @@ impl PluginRouter {
         self.config_writer.commit = Some(Arc::new(writer));
     }
 
-    /// 仅无待应用策略时直接读盘；读取失败保留上次有效配置。成功发布 Header 后再通知写入器重试。
+    /// 重试时传入隔离插件 ID，取它尚未推送的编辑。读取失败保留上次有效配置。
     pub fn set_policy_source(
         &mut self,
-        source: impl Fn() -> Result<Option<String>, ConfigDiagnostic> + Send + Sync + 'static,
+        source: impl Fn(Option<&str>) -> Result<Option<String>, ConfigDiagnostic>
+        + Send
+        + Sync
+        + 'static,
         after_scan: impl Fn() + Send + Sync + 'static,
     ) {
         self.policy_source = Some(Arc::new(source));
@@ -604,50 +604,118 @@ impl PluginHost {
 
     /// On the lifecycle coordinator thread, allow up to one second for unload and lua_close.
     pub fn unload(&mut self, plugin: &str) -> UnloadResult {
-        self.unload_with_timeout(plugin, Duration::from_secs(1))
+        self.unload_with_timeout(plugin, UNLOAD_TIMEOUT)
     }
 
     pub fn unload_with_timeout(&mut self, plugin: &str, timeout: Duration) -> UnloadResult {
         self.stop(plugin, timeout, Retirement::Unload)
     }
 
-    pub(crate) fn stop(
-        &mut self,
-        plugin: &str,
-        timeout: Duration,
-        reason: Retirement,
-    ) -> UnloadResult {
-        let Some(g) = self.running.remove(plugin) else {
+    fn stop(&mut self, plugin: &str, timeout: Duration, reason: Retirement) -> UnloadResult {
+        let Some(g) = self.transition(plugin, reason, []) else {
             return UnloadResult::NotLoaded;
         };
-        self.router.detach(plugin, reason);
-        g.out.retire_as(reason);
-        let start = Instant::now();
-        loop {
-            let left = timeout.saturating_sub(start.elapsed());
-            // SAFETY: JoinHandle owns this thread handle until the wait finishes. Waiting
-            // neither enters Lua nor terminates the plugin's thread.
-            let result =
-                unsafe { WaitForSingleObject(HANDLE(g.thread.as_raw_handle()), wait_ms(left)) };
-            match result {
-                WAIT_OBJECT_0 => {
-                    if g.thread.join().is_err() {
-                        tracing::error!(%plugin, "plugin thread panicked");
-                    }
-                    if self.session.is_some() {
-                        crate::supervisor::remove_shadow(&g.native_dir);
-                    }
-                    tracing::debug!(%plugin, handle = g.state.handle, "plugin generation exited");
-                    return UnloadResult::Exited;
-                }
-                WAIT_TIMEOUT if start.elapsed() < timeout => continue,
-                _ => {
-                    g.out.abandon();
-                    tracing::warn!(%plugin, handle = g.state.handle, "abandoned plugin generation");
-                    return UnloadResult::Abandoned;
-                }
-            }
+        let exited = wait_any(&[g.handle()], Instant::now(), timeout).is_some();
+        let Some(dir) = g.finish(exited) else {
+            return UnloadResult::Abandoned;
+        };
+        if self.session.is_some() {
+            crate::supervisor::remove_shadow(&dir);
         }
+        UnloadResult::Exited
+    }
+}
+
+impl Generation {
+    fn handle(&self) -> HANDLE {
+        HANDLE(self.thread.as_raw_handle())
+    }
+
+    // 只有线程已退出，才交出可回收的目录。
+    fn finish(self, exited: bool) -> Option<PathBuf> {
+        let plugin = &self.state.plugin;
+        if !exited {
+            self.out.abandon();
+            tracing::warn!(%plugin, handle = self.state.handle, "abandoned plugin generation");
+            return None;
+        }
+        if self.thread.join().is_err() {
+            tracing::error!(%plugin, "plugin thread panicked");
+        }
+        tracing::debug!(%plugin, handle = self.state.handle, "plugin generation exited");
+        Some(self.native_dir)
+    }
+
+    /// 同批先全部通知，再按线程退出顺序交接，避免卡死的旧代耗尽健康插件的 Activity 宽限期。
+    pub(crate) fn finish_batch<T: Send>(batch: Vec<(Self, T)>, mut ready: impl FnMut(T)) {
+        let start = Instant::now();
+        let mut retired = Vec::with_capacity(batch.len());
+        let mut finish = |(generation, next): (Self, T), exited| {
+            if let Some(dir) = generation.finish(exited) {
+                retired.push(dir);
+            }
+            ready(next);
+        };
+        const LIMIT: usize = MAXIMUM_WAIT_OBJECTS as usize;
+        if batch.len() <= LIMIT {
+            Self::wait_group(batch, start, finish);
+        } else {
+            // Win32 单次最多等待 64 个句柄。超限才分组并行等，所有组仍共用同一起点。
+            thread::scope(|scope| {
+                let (tx, rx) = mpsc::channel();
+                let mut remaining = batch.into_iter();
+                while remaining.len() != 0 {
+                    let group = remaining.by_ref().take(LIMIT).collect();
+                    let tx = tx.clone();
+                    scope.spawn(move || {
+                        Self::wait_group(group, start, |item, exited| {
+                            let _ = tx.send((item, exited));
+                        });
+                    });
+                }
+                drop(tx);
+                for (item, exited) in rx {
+                    finish(item, exited);
+                }
+            });
+        }
+        // 先交接整批，再共用一次清理重试窗口，且不延长退出期限。
+        let deadline = (start + UNLOAD_TIMEOUT).min(Instant::now() + crate::fs_retry::WINDOW);
+        for dir in retired {
+            crate::supervisor::remove_shadow_until(&dir, deadline);
+        }
+    }
+
+    fn wait_group<T>(
+        mut group: Vec<(Self, T)>,
+        start: Instant,
+        mut finish: impl FnMut((Self, T), bool),
+    ) {
+        let mut handles: Vec<_> = group.iter().map(|(g, _)| g.handle()).collect();
+        while !handles.is_empty() {
+            let Some(index) = wait_any(&handles, start, UNLOAD_TIMEOUT) else {
+                // 整组都未退出，只放弃剩余线程，不跨线程关闭 VM 或删除影子目录。
+                for item in group {
+                    finish(item, false);
+                }
+                return;
+            };
+            handles.swap_remove(index);
+            finish(group.swap_remove(index), true);
+        }
+    }
+}
+
+fn wait_any(handles: &[HANDLE], start: Instant, timeout: Duration) -> Option<usize> {
+    loop {
+        let left = timeout.saturating_sub(start.elapsed());
+        // SAFETY: 每个句柄由对应的 JoinHandle 持有，直到退出或本批等待截止。
+        let result = unsafe { WaitForMultipleObjects(handles, false, wait_ms(left)) };
+        if result == WAIT_TIMEOUT && start.elapsed() < timeout {
+            continue;
+        }
+        let index = (result.0 - WAIT_OBJECT_0.0) as usize;
+        return (index < handles.len()).then_some(index);
     }
 }
 

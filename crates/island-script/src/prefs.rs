@@ -11,7 +11,9 @@ pub use island_core::prefs::PrefsUpdate;
 use crate::{
     GenerationState, PluginSpec,
     discovery::{setting_to_toml, settings_value},
+    native,
     publication::merge,
+    pump::{error_message, native_exception},
     ui,
 };
 use island_core::{
@@ -153,14 +155,14 @@ impl Preferences {
                 spec: self.spec.clone(),
                 draft_base,
                 actions: RefCell::default(),
-                secret_input: Cell::new(false),
+                error_target: Cell::new(ErrorTarget::Page),
                 rendering: Cell::new(false),
             });
             binding.replace(Rc::downgrade(&live));
             Ok(Some((live, state)))
         };
         if let Some((live, state)) =
-            mount().inspect_err(|e| slot.publish(PrefsUpdate::Failed(e.to_string())))?
+            mount().inspect_err(|e| slot.publish(PrefsUpdate::Failed(error_message(e))))?
         {
             *self.mounted.borrow_mut() = Some(live.clone());
             live.render(state)?;
@@ -222,22 +224,36 @@ impl Preferences {
             return Ok(());
         };
         let callback = live.actions.borrow().callbacks.get(&event.id).cloned();
+        let secret = matches!(
+            event.id,
+            ActionId::SecretNamed(_) | ActionId::SecretInline(_)
+        );
+        let input = secret || event.payload.is_some();
         if let Some(Some(callback)) = callback {
-            let payload = event
+            if secret {
+                live.error_target.set(ErrorTarget::SecretInput);
+            } else if input {
+                live.error_target.set(ErrorTarget::Caller);
+            }
+            let result = event
                 .payload
                 .as_ref()
                 .map(|v| settings_value(lua, &setting_to_toml(v).map_err(Error::external)?))
-                .transpose()?;
-            live.secret_input
-                .set(live.actions.borrow().secrets.contains(&event.id));
-            let result = callback.call::<()>((payload, live.session.clone()));
-            let result = result.map_err(|e| live.action_error(e));
-            live.secret_input.set(false);
-            result.inspect_err(|e| live.slot.publish(PrefsUpdate::Failed(e.to_string())))?;
-        } else if callback.is_none() && matches!(event.id, ActionId::Inline(_)) {
-            // 内联动作仅属于产生它的页面；绝不能把旧点击转投给新页面上的同位置动作。
-            live.slot
-                .publish(PrefsUpdate::Failed("页面已更新，请重新确认后重试".into()));
+                .transpose()
+                .and_then(|payload| callback.call::<()>((payload, live.session.clone())))
+                .map_err(|e| live.page_error(e));
+            live.error_target.set(ErrorTarget::Page);
+            if input && let Err(error) = &result {
+                self.generation.inbox.reject_input(id, error_message(error));
+            }
+            result?;
+        } else if callback.is_none() {
+            let retry = "页面已更新，请重新确认后重试";
+            if input {
+                self.generation.inbox.reject_input(id, retry.into());
+            } else if matches!(event.id, ActionId::Inline(_)) {
+                live.slot.publish(PrefsUpdate::Failed(retry.into()));
+            }
         }
         Ok(())
     }
@@ -280,11 +296,34 @@ impl Preferences {
                 })
                 .transpose()
         };
-        match render() {
+        // 预览可能间接调用已挂载会话的 session:set，不能让 view 抢先把错误送到页面。
+        let live = self.mounted.borrow().clone();
+        let result = if let Some(live) = live {
+            live.error_target.set(ErrorTarget::Caller);
+            let result = render();
+            live.error_target.set(ErrorTarget::Page);
+            result
+        } else {
+            render()
+        };
+        match result {
             Ok(result) => job.complete(result.ok_or(PreviewUnavailable::NotImplemented)),
-            Err(e) => {
-                job.complete(Err(PreviewUnavailable::Failed(e.to_string())));
-                return Err(e);
+            // 致命错误交给消息泵停代，撤销代次会唤醒请求并返回 NotRunning。
+            Err(e) if native_exception(&e) => return Err(e),
+            Err(_) => {
+                // 自动预览不能打扰桌面。只记宿主已知的请求类型，异常和堆栈都可能含凭据。
+                let summary = match job.request {
+                    PreviewRequest::Activity { .. } => {
+                        "Activity 预览失败，请检查 preview 回调和返回的 View"
+                    }
+                    PreviewRequest::Alert { .. } => {
+                        "Alert 预览失败，请检查 preview 回调和返回的 View"
+                    }
+                };
+                native::write_log(&self.generation, 2, summary);
+                job.complete(Err(PreviewUnavailable::Failed(
+                    "插件预览失败，请查看运行与诊断".into(),
+                )));
             }
         }
         Ok(())
@@ -325,6 +364,13 @@ fn rgb(s: &str) -> Result<island_core::view::Color> {
     ui::color(s)
 }
 
+#[derive(Clone, Copy)]
+enum ErrorTarget {
+    Page,
+    SecretInput,
+    Caller,
+}
+
 struct Mounted {
     slot: Arc<PageSlot>,
     view: Function,
@@ -334,20 +380,23 @@ struct Mounted {
     spec: Rc<RefCell<PluginSpec>>,
     draft_base: Rc<RefCell<Option<toml::Table>>>,
     actions: RefCell<page::Actions>,
-    secret_input: Cell<bool>,
+    error_target: Cell<ErrorTarget>,
     rendering: Cell<bool>,
 }
 
 impl Mounted {
-    // 输入回调及其同步触发的 view 可能把参数拼入错误。保留原生熔断信号，丢弃其余文本。
-    fn action_error(&self, error: Error) -> Error {
-        if !self.secret_input.get() {
-            error
-        } else if error.to_string().contains("C++ exception") {
-            Error::runtime("C++ exception in credential input")
-        } else {
-            Error::runtime("credential input failed")
+    fn page_error(&self, error: Error) -> Error {
+        // 预览和输入由外层一次性报告。凭据回调及同步 view 只返回摘要，原生异常交给消息泵停代。
+        match self.error_target.get() {
+            ErrorTarget::SecretInput if !native_exception(&error) => {
+                return Error::runtime("credential input failed");
+            }
+            ErrorTarget::SecretInput | ErrorTarget::Caller => return error,
+            ErrorTarget::Page => {}
         }
+        self.slot
+            .publish(PrefsUpdate::Failed(error_message(&error)));
+        error
     }
 
     fn render(&self, state: Table) -> Result<()> {
@@ -380,9 +429,7 @@ impl Mounted {
             }
             Err(e) => {
                 self.session.raw_set("state", previous)?;
-                let e = self.action_error(e);
-                self.slot.publish(PrefsUpdate::Failed(e.to_string()));
-                Err(e)
+                Err(self.page_error(e))
             }
         }
     }
