@@ -110,6 +110,10 @@ impl Preferences {
                         if let Err(error) = run(&shared, &wakes, &factory, target) {
                             tracing::error!(%error, "偏好窗口已关闭");
                         }
+                        // 会话和设备已销毁，默认堆仍会跨轮保留空闲页。回收时不持有生命周期锁。
+                        if let Err(error) = release_heap_cache() {
+                            tracing::debug!(%error, "偏好窗口关闭后未能回收默认堆空闲页");
+                        }
                         // 关窗时可能正好收到另一入口的请求。释放旧后端、HWND 和设备后再创建。
                         let mut state = shared.lock().expect("preferences lifecycle");
                         if !state.stopped
@@ -193,6 +197,28 @@ pub fn allow_activation() {
         {
             let _ = AllowSetForegroundWindow(pid);
         }
+    }
+}
+
+fn release_heap_cache() -> windows::core::Result<()> {
+    use windows::Win32::System::{
+        Memory::{GetProcessHeap, HeapOptimizeResources, HeapSetInformation},
+        SystemServices::{
+            HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, HEAP_OPTIMIZE_RESOURCES_INFORMATION,
+        },
+    };
+    let options = HEAP_OPTIMIZE_RESOURCES_INFORMATION {
+        Version: HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION,
+        Flags: 0,
+    };
+    // SAFETY: 传入非空的默认堆句柄，避免遍历插件私有堆；版本和长度对应同一结构。
+    unsafe {
+        HeapSetInformation(
+            Some(GetProcessHeap()?),
+            HeapOptimizeResources,
+            Some((&raw const options).cast()),
+            size_of_val(&options),
+        )
     }
 }
 
