@@ -1,5 +1,5 @@
 use crate::{
-    DiscoveryError, GenerationState, PluginSpec, discover,
+    ConfigDiagnostic, DiscoveryError, GenerationState, PluginSpec, discover,
     mailbox::{Outbox, Retirement, Sender, wait_ms},
     prefs::{
         ConfigWriter, PendingPreview, PrefsCapabilities, PrefsSession, PrefsSessionId, PreviewJob,
@@ -300,7 +300,7 @@ impl PluginHost {
             .iter_mut()
             .find(|p| p.id == plugin)
             .ok_or_else(|| HostError::UnknownPlugin(plugin.into()))?;
-        if spec.settings == settings {
+        if crate::discovery::same_settings(&spec.settings, &settings) {
             return Ok(SettingsUpdate::Applied);
         }
         let Some(g) = self.running.get(plugin).filter(|g| g.state.is_active()) else {
@@ -378,6 +378,7 @@ impl PluginHost {
 }
 
 type DiagnosticHandler = dyn Fn(Arc<str>) + Send + Sync;
+type PolicySource = dyn Fn() -> Result<Option<String>, ConfigDiagnostic> + Send + Sync;
 
 /// UI-thread routes. The lifecycle coordinator only holds this lock to replace
 /// a sender; file operations, plugin shutdown and Lua run outside it.
@@ -387,7 +388,7 @@ pub struct PluginRouter {
     pub(crate) diagnostics: Arc<crate::diagnostics::Diagnostics>,
     diagnostic_handler: Arc<OnceLock<Box<DiagnosticHandler>>>,
     config_writer: ConfigWriter,
-    pub(crate) policy_source: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+    pub(crate) policy_source: Option<Arc<PolicySource>>,
     pub(crate) after_scan: Option<Arc<dyn Fn() + Send + Sync>>,
     selection: Selection,
 }
@@ -454,10 +455,10 @@ impl PluginRouter {
         self.config_writer.commit = Some(Arc::new(writer));
     }
 
-    /// 重扫前读取未写盘的策略；成功发布全部 Header 后通知写入器复核待清理凭据。
+    /// 仅无待应用策略时直接读盘；读取失败保留上次有效配置。成功发布 Header 后再通知写入器重试。
     pub fn set_policy_source(
         &mut self,
-        source: impl Fn() -> Option<String> + Send + Sync + 'static,
+        source: impl Fn() -> Result<Option<String>, ConfigDiagnostic> + Send + Sync + 'static,
         after_scan: impl Fn() + Send + Sync + 'static,
     ) {
         self.policy_source = Some(Arc::new(source));

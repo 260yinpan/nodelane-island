@@ -2,20 +2,16 @@
 pub mod ui;
 
 use super::{
-    ChannelMeta, PluginHealth, PluginIcon, PrefsActionEvent, PrefsPage, PreviewResponse,
-    PreviewUnavailable, SettingValue, SettingValues, SettingsSchema,
+    PluginHealth, PluginIcon, PrefsActionEvent, PrefsPage, PreviewResponse, PreviewUnavailable,
+    SettingValue, SettingValues, SettingsSchema,
 };
 use crate::{
-    HotkeyConfig, MonitorPolicy, ReducedMotionPolicy,
+    Hotkey, HotkeyConfig, MonitorPolicy, ReducedMotionPolicy,
     activity::{ActivityId, ChannelId, DetachedGroup, InterruptionLevel, Presentation, Residency},
     arbiter::PluginPolicy,
     view::DecodedImage,
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
-    sync::Arc,
-};
+use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub enum Target {
@@ -55,7 +51,6 @@ pub struct Plugin {
     pub icon: Option<PluginIcon>,
     pub image: Option<Arc<DecodedImage>>,
     pub policy: PluginPolicy,
-    pub channel_meta: BTreeMap<Arc<str>, ChannelMeta>,
     pub schema: SettingsSchema,
     pub settings: SettingValues,
     /// 只投递已保存凭据的 Settings 键名，绝不回传密文或明文。
@@ -65,6 +60,8 @@ pub struct Plugin {
     pub health: PluginHealth,
     pub generation: Option<u64>,
     pub listens_to_settings: bool,
+    /// 选中插件到收到首个会话快照之间，也能区分已注册动态页和纯静态插件。
+    pub dynamic_preferences: bool,
     pub preview: bool,
     pub log: String,
 }
@@ -103,6 +100,8 @@ pub struct Environment {
     pub fullscreen_hide: bool,
     pub autostart: bool,
     pub hotkey: HotkeyConfig,
+    /// Windows 实际注册的聚焦快捷键；改绑冲突时可能仍是旧键。
+    pub active_hotkey: Option<Hotkey>,
     pub hotkey_error: Option<String>,
     pub default_dir: PathBuf,
     pub plugin_dirs: Vec<PathBuf>,
@@ -118,6 +117,14 @@ pub enum ChannelEdit {
     Enabled(bool),
     BreakFullscreen(bool),
     Reset,
+}
+
+#[derive(Clone)]
+pub enum DirectoryEdit {
+    Add(PathBuf),
+    MoveUp(PathBuf),
+    MoveDown(PathBuf),
+    Remove(PathBuf),
 }
 
 #[derive(Clone)]
@@ -171,7 +178,6 @@ pub enum Command {
     Hotkey(HotkeyConfig),
     Accessibility,
     AddDirectory,
-    AddDirectoryPath(PathBuf),
-    PluginDirs(Vec<PathBuf>),
+    PluginDirs(DirectoryEdit),
     Open(Open),
 }

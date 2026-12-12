@@ -8,12 +8,14 @@ mod pointer;
 mod presentations;
 pub mod preview;
 mod segments;
+mod selector;
 
 use menu::Menu;
 pub use menu::MenuAction;
 use navigation::Navigation;
 pub use navigation::NavigationKey;
 use presentations::Presentations;
+use selector::Selector;
 
 use crate::{
     COLLAPSE_DELAY, HOVER_DELAY, LEAVE_MARGIN, SpringPreset as Preset,
@@ -137,6 +139,7 @@ enum Form {
     Compact(CompactKind, u32),
     Minimal,
     Overflow(usize),
+    Selector,
     Expanded(ExpandedTier),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -216,6 +219,7 @@ struct SegmentPlan {
 #[derive(PartialEq)]
 struct Target {
     id: BlobId,
+    stack_depth: u8,
     segments: Vec<SegmentPlan>,
     rect: Rect,
     radius: f32,
@@ -238,7 +242,7 @@ pub struct Stage<M> {
     /// 仅供偏好窗口单独预览 Minimal；桌面单元仍按可用宽度决定呈现。
     preview_minimal: bool,
     cache: HashMap<LayoutKey, Arc<Layout>>,
-    counters: HashMap<usize, Arc<Layout>>,
+    more: Arc<Layout>,
     placements: BTreeMap<GroupId, DetachedGroup>,
     parks: BTreeMap<GroupId, Park>,
     order: u64,
@@ -253,6 +257,7 @@ pub struct Stage<M> {
     pressed: Option<Press>,
     drag: Option<Drag>,
     menu: Option<Menu>,
+    selector: Option<Selector>,
     navigation: Option<Navigation>,
     collapse_at: Option<Duration>,
     manual_hidden: bool,
@@ -262,6 +267,8 @@ pub struct Stage<M> {
     /// remembered for re-enabling the policy, without scheduling a wake.
     fullscreen_edge: Option<(bool, Duration)>,
     wheel_delta: i64,
+    wheel_at: Duration,
+    stationary_wheel: bool,
     dirty: bool,
     last_targets: Vec<Target>,
     focus: HashMap<Anchor, ActivityId>,
@@ -276,6 +283,7 @@ pub struct Stage<M> {
 impl<M: TextMeasurer> Stage<M> {
     pub fn new(viewport: Viewport, reduced_motion: bool, measurer: M) -> Self {
         let mut s = Self {
+            more: Arc::new(layout::more(&measurer)),
             measurer,
             viewport,
             arbiter: Arbiter::default(),
@@ -285,7 +293,6 @@ impl<M: TextMeasurer> Stage<M> {
             idle_visible: true,
             preview_minimal: false,
             cache: HashMap::new(),
-            counters: HashMap::new(),
             placements: BTreeMap::new(),
             parks: BTreeMap::new(),
             order: 0,
@@ -300,6 +307,7 @@ impl<M: TextMeasurer> Stage<M> {
             pressed: None,
             drag: None,
             menu: None,
+            selector: None,
             navigation: None,
             collapse_at: None,
             manual_hidden: false,
@@ -307,6 +315,8 @@ impl<M: TextMeasurer> Stage<M> {
             fullscreen_hidden: false,
             fullscreen_edge: None,
             wheel_delta: 0,
+            wheel_at: Duration::ZERO,
+            stationary_wheel: false,
             dirty: true,
             last_targets: Vec::new(),
             focus: HashMap::new(),
@@ -346,7 +356,13 @@ impl<M: TextMeasurer> Stage<M> {
         self.presentations.drain()
     }
     pub fn capturing(&self) -> bool {
-        self.drag.is_some()
+        self.drag.is_some() || self.selector.as_ref().is_some_and(|s| s.scrubbing)
+    }
+    /// Win32 按下即捕获；抢占可能在达到起拖阈值前就取消手势。
+    pub fn pointer_captured(&self) -> bool {
+        self.pressed.is_some()
+            || self.capturing()
+            || self.menu.as_ref().is_some_and(Menu::pointer_pressed)
     }
     pub fn draw_commands<'a>(&'a self, mut draw: impl FnMut(DrawCommand<'a>)) {
         for b in &self.frame.blobs {
@@ -373,7 +389,9 @@ impl<M: TextMeasurer> Stage<M> {
     pub fn handle(&mut self, input: Input, now: Duration) {
         self.expire(now);
         let now = self.now;
-        if self.menu_open() && self.menu_input(&input) {
+        if self.menu_open() && self.menu_input(&input)
+            || self.selector_open() && self.selector_input(&input)
+        {
             self.collect_notices();
             return;
         }
@@ -409,6 +427,7 @@ impl<M: TextMeasurer> Stage<M> {
                 self.sync(None);
             }
             Input::Configure(plugin, p) => {
+                self.wheel_delta = 0;
                 self.arbiter.apply_policy(plugin, p);
                 self.update_parking();
                 self.sync(None);
@@ -504,17 +523,19 @@ impl<M: TextMeasurer> Stage<M> {
             Input::Move(p) => self.pointer_move(p),
             Input::Leave => self.leave(),
             Input::Down(p, gesture) => {
+                self.wheel_delta = 0;
                 self.pointer_move(p);
-                if let Some(hit) = self.hit_test(p) {
+                if self.hover.is_none() {
+                    self.close();
+                } else if let Some(hit) = self.hover.as_ref().filter(|h| self.allows_input(h.blob))
+                {
                     self.pressed = Some(Press {
-                        hit,
+                        hit: hit.clone(),
                         clickable: true,
                         origin: p,
                         gesture,
                     });
                     self.feedback();
-                } else {
-                    self.close();
                 }
             }
             Input::Up(p) => {
@@ -529,15 +550,22 @@ impl<M: TextMeasurer> Stage<M> {
             }
             Input::Wheel { point, delta } => {
                 self.pointer_move(point);
-                if self.drag.is_none()
-                    && let Some(hit) = self.hit_test(point)
-                    && let BlobId::Anchor(anchor) = hit.blob
+                // 展开体只吞掉落在自身的滚轮。先节流再累积，避免被忽略的半格抵消下一格。
+                if now >= self.wheel_at
+                    && self.drag.is_none()
+                    && self.pressed.is_none()
+                    && self.arbiter.allows_anchor_click()
+                    && let Some(blob) = self.hover.as_ref().map(|h| h.blob)
+                    && (matches!(blob, BlobId::Anchor(_)) || self.selector_open())
                 {
                     self.wheel_delta += i64::from(delta);
                     if self.wheel_delta.abs() >= 120 {
                         let reverse = self.wheel_delta < 0;
                         self.wheel_delta %= 120;
-                        self.rotate(anchor, reverse);
+                        match blob {
+                            BlobId::Anchor(anchor) => self.rotate(anchor, reverse),
+                            BlobId::Expanded(_) => self.turn_card(reverse),
+                        }
                     }
                 }
             }

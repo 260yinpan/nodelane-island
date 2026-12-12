@@ -110,13 +110,15 @@ fn install_writer(
     let live = router.clone();
     let diagnostics = router.clone();
     let config_path = config.clone();
+    let diagnostic = move |error: &anyhow::Error| ConfigDiagnostic {
+        path: config_path.clone(),
+        line: error.downcast_ref::<SyntaxError>().map(|e| e.line),
+        reason: format!("{error:#}"),
+    };
+    let syntax_diagnostic = diagnostic.clone();
     let report_syntax = move |error: &anyhow::Error| {
-        if let Some(error) = error.downcast_ref::<SyntaxError>() {
-            diagnostics.report_config_error(ConfigDiagnostic {
-                path: config_path.clone(),
-                line: Some(error.line),
-                reason: error.to_string(),
-            });
+        if error.is::<SyntaxError>() {
+            diagnostics.report_config_error(syntax_diagnostic(error));
         }
     };
     let async_error = report_syntax.clone();
@@ -148,11 +150,11 @@ fn install_writer(
     let scanned = source.clone();
     router.set_policy_source(
         move || {
-            // 语法错时回到原文件，让发现流程保留错误行号与上次有效配置。
-            source.upgrade()?.policy_source().unwrap_or_else(|error| {
-                tracing::warn!(%error, "reading pending display policy");
-                None
-            })
+            source
+                .upgrade()
+                .context("preference writer has stopped")
+                .and_then(|writer| writer.policy_source())
+                .map_err(|error| diagnostic(&error))
         },
         move || {
             if let Some(writer) = scanned.upgrade() {
@@ -401,6 +403,9 @@ mod tests {
             Some(12)
         );
         assert!(router.diagnostics().config_error.is_none());
+        writers.config.scanned();
+        writers.config.overrides()?;
+        assert!(router.diagnostics().writer_error.is_some());
         supervisor.shutdown()?;
         Ok(())
     }
@@ -466,6 +471,179 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn failed_replacement_does_not_retrigger_a_scan_inside_plugin_dirs() -> Result<()> {
+        let Some(dir) = isolated_installation(
+            "failed_replacement_does_not_retrigger_a_scan_inside_plugin_dirs",
+        )?
+        else {
+            return Ok(());
+        };
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("config.toml");
+        let source = "plugin_dirs = ['.', '..']\n";
+        fs::write(&path, source)?;
+        // 先安装 LuaLS 声明，避免把初次同步文件当成测试中的配置变化。
+        island_script::discover(&dir)?;
+        let (tx, scans) = mpsc::channel();
+        let mut router = PluginRouter::default();
+        router.set_policy_source(|| Ok(None), move || tx.send(()).unwrap());
+        let supervisor = Supervisor::installed(router, |_| true)?;
+        scans.recv_timeout(Duration::from_secs(5))?;
+        // 配置目录自身及其父目录都可能被递归监听。写盘失败时只有临时文件变化。
+        let replace = || {
+            crate::config_writer::update_file(&path, |_| {
+                Ok(Some(format!("{source}idle_visible = false\n")))
+            })
+        };
+        let pinned = fs::File::options().read(true).share_mode(1).open(&path)?;
+        assert!(replace().is_err());
+        assert_eq!(
+            scans.recv_timeout(Duration::from_millis(500)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        drop(pinned);
+        assert!(replace()?);
+        scans.recv_timeout(Duration::from_secs(5))?;
+        assert!(!supervisor.diagnostics().globals.idle_visible);
+        supervisor.shutdown()?;
+        Ok(())
+    }
+
+    #[test]
+    fn channel_conflict_does_not_restart_an_independently_disabled_plugin() -> Result<()> {
+        use crate::config_writer::ConfigEdit;
+        let Some(dir) = isolated_installation(
+            "channel_conflict_does_not_restart_an_independently_disabled_plugin",
+        )?
+        else {
+            return Ok(());
+        };
+        let path = dir.join("config.toml");
+        fs::create_dir_all(dir.join("plugins"))?;
+        fs::write(&path, "# initial\n")?;
+        for id in ["a", "b"] {
+            fs::write(
+                dir.join(format!("plugins/{id}.lua")),
+                format!(
+                    "--[[\n==IslandPlugin==\n@id {id}\n@name {id}\n@version 1\n@api 1\n==/IslandPlugin==\n]]\nisland.activity {{id='{id}'}}"
+                ),
+            )?;
+        }
+        let (router, writers) = connect(PluginRouter::default())?;
+        let (tx, rx) = mpsc::channel();
+        let supervisor = Supervisor::installed(router.clone(), move |i| tx.send(i).is_ok())?;
+        wait_activity(&rx, "b")?;
+        let disabled = || -> Result<()> {
+            let end = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Input::Configure(id, policy) =
+                    rx.recv_timeout(end.saturating_duration_since(Instant::now()))?
+                    && id.as_ref() == "a"
+                {
+                    assert!(!policy.enabled, "重扫重新启用了 a");
+                    assert!(router.generation("a").is_none());
+                    return Ok(());
+                }
+            }
+        };
+        // 允许外部原地编辑，禁止写入器替换文件，让两笔独立提交都留在内存中。
+        let pinned = fs::File::options().read(true).share_mode(3).open(&path)?;
+        let off = |keys: &[&str]| ConfigEdit::new(keys, None, Some(&false.into()));
+        writers
+            .config
+            .submit(vec![off(&["plugins", "a", "enabled"])])?;
+        supervisor.refresh_preferences();
+        disabled()?;
+        writers.config.submit(vec![
+            off(&["idle_visible"]),
+            off(&["plugins", "b", "channels", "alert", "enabled"]),
+        ])?;
+        let conflict = "plugins.b.channels=0 # 外部修改\n";
+        fs::write(&path, conflict)?;
+        disabled()?;
+        let diag = router.diagnostics();
+        assert!(diag.globals.idle_visible, "冲突事务不能只生效一半");
+        assert!(diag.rejected.iter().any(|e| e.path == path));
+        assert!(diag.writer_error.is_some_and(|e| e.contains("channels")));
+        assert_eq!(fs::read_to_string(&path)?, conflict);
+        let pending = writers.config.overrides()?;
+        assert_eq!(pending["plugins"]["a"]["enabled"], false.into());
+        assert!(!pending.contains_key("idle_visible"));
+        assert!(writers.config.flush().unwrap_err().is::<std::io::Error>());
+        fs::write(&path, "# repaired\n")?;
+        drop(pinned);
+        // 修复文件与写入器随后发布的差分各触发一次重扫，两次都不能重启 a。
+        disabled()?;
+        disabled()?;
+        let saved: toml::Table = fs::read_to_string(&path)?.parse()?;
+        assert_eq!(saved["plugins"]["a"]["enabled"], false.into());
+        assert_eq!(
+            saved["plugins"]["b"]["channels"]["alert"]["enabled"],
+            false.into()
+        );
+        assert_eq!(saved["idle_visible"], false.into());
+        assert!(router.diagnostics().writer_error.is_none());
+        supervisor.shutdown()?;
+        Ok(())
+    }
+
+    #[test]
+    fn repair_starts_a_non_listening_plugin_with_the_overdue_setting() -> Result<()> {
+        let Some(dir) =
+            isolated_installation("repair_starts_a_non_listening_plugin_with_the_overdue_setting")?
+        else {
+            return Ok(());
+        };
+        let path = dir.join("config.toml");
+        fs::create_dir_all(dir.join("plugins"))?;
+        fs::write(&path, "plugins.a.settings.amount=12\n")?;
+        fs::write(
+            dir.join("plugins/a.lua"),
+            r#"--[[
+==IslandPlugin==
+@id a
+@name a
+@version 1
+@api 1
+==/IslandPlugin==
+==Settings==
+amount = { type="number", label="数量", default=5 }
+==/Settings==
+]]
+island.activity { id="a-" .. island.settings.amount }
+"#,
+        )?;
+        let (router, writers) = connect(PluginRouter::default())?;
+        let (tx, rx) = mpsc::channel();
+        let supervisor = Supervisor::installed(router.clone(), move |i| tx.send(i).is_ok())?;
+        wait_activity(&rx, "a-12")?;
+        writers
+            .config
+            .set_setting("a", "amount", &5.into(), Some(&14.into()))?;
+        fs::write(&path, "# editing\n[unfinished")?;
+        thread::sleep(Duration::from_millis(400));
+        let error = writers.config.policy_source().unwrap_err();
+        assert_eq!(error.downcast_ref::<SyntaxError>().unwrap().line, 2);
+        assert!(writers.config.overrides().is_err());
+        let diag = router.diagnostics();
+        assert_eq!(diag.config_error.unwrap().line, Some(2));
+        assert!(diag.writer_error.is_some());
+        fs::write(&path, "plugins.a.settings.amount=15 # repaired\n")?;
+        // 必须检查第一代的实际输入，不能等到最终正确的 Activity 掩盖中间一次错误执行。
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Input::Command(HostCommand::Upsert(activity)) =
+                rx.recv_timeout(end.saturating_duration_since(Instant::now()))?
+            {
+                assert_eq!(activity.id.id.as_ref(), "a-14");
+                break;
+            }
+        }
+        supervisor.shutdown()?;
+        Ok(())
+    }
+
     struct TestCredentials(Credentials);
 
     impl Drop for TestCredentials {
@@ -487,6 +665,79 @@ mod tests {
         let store = Credentials::for_plugin(&plugin)?;
         ensure!(store.list()?.is_empty(), "fixture credential collision");
         Ok((plugin, TestCredentials(store)))
+    }
+
+    #[test]
+    fn a_managed_secret_cannot_overwrite_a_draft_that_reassigned_its_slot() -> Result<()> {
+        let Some(dir) = isolated_installation(
+            "a_managed_secret_cannot_overwrite_a_draft_that_reassigned_its_slot",
+        )?
+        else {
+            return Ok(());
+        };
+        let (plugin, cleanup) = account_store()?;
+        let store = &cleanup.0;
+        fs::create_dir_all(dir.join("plugins"))?;
+        fs::write(dir.join("plugins/secret.lua"), r#"--[[
+==IslandPlugin==
+@id fixture-id
+@name 凭据
+@version 1
+@api 1
+==/IslandPlugin==
+==Settings==
+token = {type="secret_ref", label="密钥", default=""}
+other = {type="secret_ref", label="另一密钥", default="spare"}
+==/Settings==
+]]
+local p = island.prefs
+island.on("settings", function() end)
+island.preferences { mount=function(ctx)
+  return { view=function()
+    island.activity {id="mounted"}
+    return p.page {tabs={{id="tab",title="test",children={p.action{label="save",on_click="save"}}}}}
+  end, actions={save=function()
+    ctx.config.commit {settings={token="spare", other="token"}, secrets={token="private-a", spare="private-b"}}
+    island.activity {id="saved"}
+  end}}
+end }
+island.activity {id="ready"}
+"#.replace("fixture-id", &plugin))?;
+        let (routes, writers) = connect(PluginRouter::default())?;
+        let (tx, rx) = mpsc::channel();
+        let supervisor = Supervisor::installed(routes.clone(), move |i| tx.send(i).is_ok())?;
+        wait_activity(&rx, "ready")?;
+        let session = routes
+            .open_preferences(&plugin)?
+            .context("fixture offline")?;
+        wait_activity(&rx, "mounted")?;
+        let edit = |slot: &str, value| {
+            writers
+                .config
+                .secret(plugin.as_str().into(), "token".into(), slot.into(), value)
+        };
+        edit("token", Some("private-old".into()))?;
+        assert!(session.action(ActionId::Named("save".into()), None));
+        // 清除先到可以成功，后到必须拒绝；无论先后都不能抹掉草稿刚交给 other 的槽。
+        if let Err(e) = edit("token", None) {
+            assert!(e.to_string().contains("凭据引用已变更"));
+        }
+        wait_activity(&rx, "saved")?;
+        assert!(edit("token", Some("private-stale".into())).is_err());
+        assert_eq!(
+            store.get("token")?.as_deref(),
+            Some(b"private-a".as_slice())
+        );
+        assert_eq!(
+            store.get("spare")?.as_deref(),
+            Some(b"private-b".as_slice())
+        );
+        edit("spare", None)?;
+        assert!(!store.has("spare")? && store.has("token")?);
+        assert!(!fs::read_to_string(dir.join("config.toml"))?.contains("private-"));
+        drop(session);
+        supervisor.shutdown()?;
+        Ok(())
     }
 
     #[test]
@@ -581,6 +832,12 @@ island.activity {id="ready"}
             thread::yield_now();
         }
         assert!(store.has("orphan")?);
+        // 凭据删完后若记录文件仍被占用，下一次重扫只需补删记录并撤下错误横幅。
+        assert!(writers.config.overrides().is_err());
+        let record = fs::File::options()
+            .read(true)
+            .share_mode(1)
+            .open(&backlog)?;
         // 恢复空串引用，并用共享锁确保同一键的磁盘引用与待写引用在复核时确实不同。
         fs::write(&path, format!("{section}token=''\nother='saved'\n"))?;
         let pinned = fs::File::options().read(true).share_mode(1).open(&path)?;
@@ -598,9 +855,14 @@ island.activity {id="ready"}
         }
         // 下一条命令返回后再看文件，避免在 Windows 删除挂起期间探测路径收到拒绝访问。
         writers.config.overrides()?;
-        assert!(!backlog.try_exists()? && !store.has("earlier")?);
-        assert!(store.has("token")? && store.has("saved")? && store.has("pending")?);
+        assert!(backlog.try_exists()? && routes.diagnostics().writer_error.is_some());
+        drop(record);
         drop(pinned);
+        writers.config.scanned();
+        writers.config.overrides()?;
+        assert!(!backlog.try_exists()? && !store.has("earlier")?);
+        assert!(routes.diagnostics().writer_error.is_none());
+        assert!(store.has("token")? && store.has("saved")? && store.has("pending")?);
         supervisor.shutdown()?;
         Ok(())
     }
@@ -875,7 +1137,12 @@ ack("ready")
         );
 
         let broken = "# repairing\r\n[plugins.roundtrip\r\n";
+        writers
+            .config
+            .set_setting("roundtrip", "amount", &5.into(), Some(&14.into()))?;
         fs::write(&file, broken)?;
+        // 让实时推送和写盘都遇到写保护，再只靠 WatchSet 恢复。
+        thread::sleep(Duration::from_millis(400));
         assert!(edit(16));
         wait("refused")?;
         let error = supervisor
@@ -884,7 +1151,16 @@ ack("ready")
             .context("missing write protection")?;
         assert_eq!(error.path, file);
         assert_eq!(error.line, Some(2));
+        assert!(writers.config.overrides().is_err());
+        assert!(routes.diagnostics().writer_error.is_some());
         assert_eq!(fs::read(&file)?, broken.as_bytes());
+        fs::write(&file, saved)?;
+        wait("live-14")?;
+        let pending = writers.config.overrides()?;
+        assert_eq!(fs::read_to_string(&file)?.parse::<toml::Table>()?, pending);
+        let recovered = routes.diagnostics();
+        assert!(recovered.config_error.is_none());
+        assert!(recovered.writer_error.is_none());
         fs::write(
             &file,
             "# repaired\r\n[plugins.roundtrip.settings]\r\namount = 18 # note\r\n",

@@ -87,6 +87,9 @@ impl Chrome {
                 lpszClassName: CLASS,
                 lpfnWndProc: Some(procedure),
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
+                // DComp 清屏不擦父窗 GDI 表面，WM_ERASEBKGND 交给 DefWindowProc 清零。
+                // 扩框内的透明黑透出 Mica，WS_CLIPCHILDREN 保护当前可见的 EDIT。
+                hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
                 ..Default::default()
             };
             if RegisterClassW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
@@ -360,7 +363,6 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 let _ = EndMenu();
                 let _ = PostMessageW(Some(hwnd), WM_CANCELMODE, WPARAM(0), LPARAM(0));
             }
-            WM_ERASEBKGND => return LRESULT(1),
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let _ = BeginPaint(hwnd, &mut ps);

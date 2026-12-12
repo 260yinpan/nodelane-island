@@ -11,7 +11,7 @@ fn restored_pair(parked: Point, moving: Point) -> Host {
 }
 
 #[test]
-fn a_merge_into_the_first_folded_slot_keeps_the_counter_on_the_target_capsule() {
+fn a_merge_into_the_first_folded_slot_keeps_the_dots_on_the_target_capsule() {
     for detached in [false, true] {
         let mut h = Host::new(false);
         let work = Rect::new(0., 0., 400., 700.);
@@ -36,11 +36,11 @@ fn a_merge_into_the_first_folded_slot_keeps_the_counter_on_the_target_capsule() 
         h.ticks(240);
         let target = h.anchor(&names[0]);
         let target_blob = BlobId::Anchor(target);
-        let counter = h.stage.segments(&target_blob).last().unwrap();
-        let SegmentKind::Overflow(count) = counter.kind else {
-            panic!("fixture must already have a counter");
+        let dots = h.stage.segments(&target_blob).last().unwrap();
+        let SegmentKind::Overflow(count) = dots.kind else {
+            panic!("合体前应有折叠三点");
         };
-        let at = Point::new(counter.rect.x + 1., h.center(target).y + 39.);
+        let at = Point::new(dots.rect.x + 1., h.center(target).y + 39.);
         let moving = h.anchor("incoming");
         let flying = BlobId::Anchor(moving);
         h.begin_drag(moving, at);
@@ -60,17 +60,14 @@ fn a_merge_into_the_first_folded_slot_keeps_the_counter_on_the_target_capsule() 
         );
         let mut flight_frames = 0;
         for _ in 0..180 {
-            let mut visible_counter = false;
+            let mut visible_dots = false;
             h.stage.draw_commands(|cmd| {
                 if cmd.path.slot == Slot::Overflow && cmd.opacity > 0. {
-                    assert_eq!(
-                        *cmd.blob, target_blob,
-                        "the target owns its +K throughout the flight"
-                    );
-                    visible_counter = true;
+                    assert_eq!(*cmd.blob, target_blob, "合体飞行期间三点仍属于目标胶囊");
+                    visible_dots = true;
                 }
             });
-            assert!(visible_counter);
+            assert!(visible_dots);
             if h.detached().any(|b| b.id == flying) {
                 flight_frames += 1;
             }

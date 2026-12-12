@@ -40,8 +40,10 @@ impl Renderer {
     pub fn preferences(hwnd: HWND, scale: f32, capture: bool) -> Result<Self> {
         // 窗口 visual 位于原生 EDIT 下方。只有截图用例复制后备缓冲，帧统计走正常路径。
         let mut gpu = Self::create(hwnd, scale, TextLayouts::new()?, capture, false)?;
+        // SAFETY: 页面和预览同属偏好线程，复用 D2D 设备和缓存，裁剪栈仍由各自的上下文维护。
+        let d2d = unsafe { gpu.painter.dc.GetDevice()? };
         gpu.page = Some(Box::new(Page {
-            painter: Painter::new(&gpu.device.cast()?, gpu.layouts.clone(), scale)?,
+            painter: Painter::new(&d2d, gpu.layouts.clone(), scale)?,
             target: None,
             tiles: Vec::new(),
             start: Instant::now(),

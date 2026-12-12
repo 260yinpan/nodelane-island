@@ -1,10 +1,6 @@
 //! Each watched directory has one outstanding ReadDirectoryChangesW. Both completion
 //! and cancellation wake its worker; the lifecycle thread sleeps until an edit settles.
-use crate::{
-    mailbox::{event, signal},
-    supervisor::ChannelEdit,
-};
-use island_core::activity::ChannelId;
+use crate::mailbox::{event, signal};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
@@ -98,8 +94,6 @@ struct Pending {
     retry: Option<String>,
     reload_all: bool,
     reload_plugins: BTreeSet<Arc<str>>,
-    channels: BTreeMap<ChannelId, ChannelEdit>,
-    hide_idle: bool,
     changes: Changes,
     first_edit: Option<Instant>,
     due: Option<Instant>,
@@ -121,10 +115,6 @@ pub(crate) enum Wake {
         reload_all: bool,
         reload_plugins: BTreeSet<Arc<str>>,
     },
-    Display {
-        channels: BTreeMap<ChannelId, ChannelEdit>,
-        hide_idle: bool,
-    },
 }
 
 impl Notifications {
@@ -135,20 +125,6 @@ impl Notifications {
 
     pub fn retry(&self, plugin: &str) {
         self.pending.lock().expect("file notifications").retry = Some(plugin.to_owned());
-        self.wake.notify_one();
-    }
-
-    pub fn hide_idle(&self) {
-        self.pending.lock().expect("file notifications").hide_idle = true;
-        self.wake.notify_one();
-    }
-
-    pub fn set_channel(&self, channel: ChannelId, edit: ChannelEdit) {
-        self.pending
-            .lock()
-            .expect("file notifications")
-            .channels
-            .insert(channel, edit);
         self.wake.notify_one();
     }
 
@@ -225,12 +201,6 @@ impl Notifications {
                     reload_plugins: std::mem::take(&mut p.reload_plugins),
                 };
             }
-            if p.hide_idle || !p.channels.is_empty() {
-                return Wake::Display {
-                    channels: std::mem::take(&mut p.channels),
-                    hide_idle: std::mem::take(&mut p.hide_idle),
-                };
-            }
             p = match [healthy, p.due].into_iter().flatten().min() {
                 None => self.wake.wait(p).expect("file notifications"),
                 Some(at) => {
@@ -253,6 +223,17 @@ struct Interest {
 impl Interest {
     fn accepts(&self, path: &Path, change: Change) -> bool {
         if self.subtree {
+            // 递归监听配置目录的祖先时，写临时文件还会改变 Island 目录的时间戳。
+            // 无扩展名的修改不涉及 Lua、DLL 或配置；目录创建、移除、改名仍按 Entry 处理。
+            if change == Change::Modified && path.extension().is_none() {
+                return false;
+            }
+            if path.file_name().is_some_and(|name| {
+                let bytes = name.as_encoded_bytes();
+                bytes.starts_with(b".island-write-") && bytes.ends_with(b".tmp")
+            }) {
+                return false;
+            }
             path.components()
                 .next()
                 .is_some_and(|c| !c.as_os_str().as_encoded_bytes().starts_with(b"."))

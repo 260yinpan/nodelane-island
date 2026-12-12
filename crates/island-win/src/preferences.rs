@@ -16,7 +16,7 @@ use chrome::{Chrome, PENDING};
 use island_core::{
     ReducedMotionPolicy,
     prefs::window::{
-        Command, Snapshot, Target,
+        Command, DirectoryEdit, Snapshot, Target,
         ui::{EditKind, Input, Ui},
     },
     view::{Color, Rect, Size},
@@ -110,6 +110,10 @@ impl Preferences {
                         if let Err(error) = run(&shared, &wakes, &factory, target) {
                             tracing::error!(%error, "偏好窗口已关闭");
                         }
+                        // 会话和设备已销毁，默认堆仍会跨轮保留空闲页。回收时不持有生命周期锁。
+                        if let Err(error) = release_heap_cache() {
+                            tracing::debug!(%error, "偏好窗口关闭后未能回收默认堆空闲页");
+                        }
                         // 关窗时可能正好收到另一入口的请求。释放旧后端、HWND 和设备后再创建。
                         let mut state = shared.lock().expect("preferences lifecycle");
                         if !state.stopped
@@ -193,6 +197,28 @@ pub fn allow_activation() {
         {
             let _ = AllowSetForegroundWindow(pid);
         }
+    }
+}
+
+fn release_heap_cache() -> windows::core::Result<()> {
+    use windows::Win32::System::{
+        Memory::{GetProcessHeap, HeapOptimizeResources, HeapSetInformation},
+        SystemServices::{
+            HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, HEAP_OPTIMIZE_RESOURCES_INFORMATION,
+        },
+    };
+    let options = HEAP_OPTIMIZE_RESOURCES_INFORMATION {
+        Version: HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION,
+        Flags: 0,
+    };
+    // SAFETY: 传入非空的默认堆句柄，避免遍历插件私有堆；版本和长度对应同一结构。
+    unsafe {
+        HeapSetInformation(
+            Some(GetProcessHeap()?),
+            HeapOptimizeResources,
+            Some((&raw const options).cast()),
+            size_of_val(&options),
+        )
     }
 }
 
@@ -394,7 +420,7 @@ impl Page {
             WM_CAPTURECHANGED | WM_CANCELMODE => Input::Cancel,
             WM_MOUSEWHEEL => {
                 let mut lines = 0u32;
-                // SAFETY: 系统写入一个 UINT。保留用户的逐页滚动设置和高分辨率滚轮增量。
+                // SAFETY: 系统写入一个 UINT。
                 unsafe {
                     let _ = SystemParametersInfoW(
                         SPI_GETWHEELSCROLLLINES,
@@ -403,12 +429,7 @@ impl Page {
                         Default::default(),
                     );
                 }
-                let turns = f32::from((w.0 >> 16) as i16) / WHEEL_DELTA as f32;
-                Input::Wheel {
-                    x,
-                    y,
-                    lines: turns * lines as f32,
-                }
+                wheel_input(x, y, w, lines)
             }
             WM_COMMAND => {
                 let Some(input) = self.editors.notify(HWND(l.0 as _), (w.0 >> 16) as u32) else {
@@ -434,7 +455,7 @@ impl Page {
                     continue;
                 }
                 match chrome::pick_directory(hwnd) {
-                    Ok(Some(path)) => command = Command::AddDirectoryPath(path),
+                    Ok(Some(path)) => command = Command::PluginDirs(DirectoryEdit::Add(path)),
                     Ok(None) => continue,
                     Err(e) => {
                         self.snapshot.error = Some(format!("打开目录选择器失败：{e}").into());
@@ -522,6 +543,20 @@ impl Page {
             self.ui.loading_region()
         };
         Ok(moving || self.ui.animating())
+    }
+}
+
+fn wheel_input(x: f32, y: f32, w: WPARAM, lines: u32) -> Input {
+    let turns = f32::from((w.0 >> 16) as i16) / WHEEL_DELTA as f32;
+    // WinUser.h 的 WHEEL_PAGESCROLL 是 UINT_MAX，不能当成行数相乘。
+    if lines == u32::MAX {
+        Input::WheelPages { x, y, pages: turns }
+    } else {
+        Input::Wheel {
+            x,
+            y,
+            lines: turns * lines as f32,
+        }
     }
 }
 

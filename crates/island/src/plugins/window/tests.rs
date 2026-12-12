@@ -29,6 +29,7 @@ count = { type = "number", label = "数量", min = 1, max = 10, default = 1 }
 ==Channels==
 empty = { kind = "activity" }
 live = { kind = "activity" }
+second = { kind = "activity" }
 notice = { kind = "alert", level = "peek" }
 unavailable = { kind = "alert" }
 ==/Channels==
@@ -62,15 +63,20 @@ island.preferences {
   end,
   preview = function(r)
     if r.channel == "empty" or r.channel == "unavailable" then return nil end
+    if r.channel == "alert" then
+      assert(r.kind == "alert" and r.level == "banner")
+      return {view = {expanded = {center = ui.text("隐含试发")}}}
+    end
     if r.kind == "alert" then
       assert(r.channel == "notice" and r.level == "prominent")
       return {view = {expanded = {center = ui.text("试发")}}}
     end
-    assert(r.channel == "live")
+    assert(r.channel == "live" or r.channel == "second" or r.channel == "default")
     return {accent = count == 7 and "#abcdef" or "#123456", view = {minimal = ui.text("预览")}}
   end,
 }
 island.activity { id = "ready", channel = "live", priority = 26 }
+island.activity { id = "another", channel = "second", priority = 26 }
 "##;
 
 #[track_caller]
@@ -98,6 +104,59 @@ fn title(snapshot: &Snapshot) -> Option<&str> {
 
 fn accent(snapshot: &Snapshot) -> Option<Color> {
     snapshot.preview.as_ref()?.1.as_ref().ok()?.accent
+}
+
+fn finish_trial(window: &mut Window) {
+    let end = Instant::now() + Duration::from_secs(5);
+    while window.trial.is_some() {
+        assert!(Instant::now() < end, "试发结果超时");
+        window.snapshot();
+        thread::yield_now();
+    }
+    assert!(window.snapshot().trial_error.is_none());
+}
+
+fn global_trial_across_reload(window: &mut Window, source: &std::path::Path) -> Result<()> {
+    window.dispatch(Command::Select(None))?;
+    let trial = Command::TestAlert(ChannelId::new("probe", "unavailable"));
+    window.dispatch(trial.clone())?;
+    let failed = until(window, |s| s.trial_error.is_some());
+    let old = failed.plugins[0].generation;
+    window.runtime.routes.notify_diagnostics();
+    assert_eq!(window.snapshot().trial_error, failed.trial_error);
+
+    // 全局页没有选中插件，补齐原本返回 nil 的渠道后也应能再次试发。
+    fs::write(
+        source,
+        PLUGIN.replace(
+            r#"if r.channel == "empty" or r.channel == "unavailable" then return nil end"#,
+            r#"if r.channel == "empty" then return nil end
+               if r.channel == "unavailable" then return {view={expanded={center=ui.text("已支持")}}} end"#,
+        ),
+    )?;
+    let loaded = until(window, |s| {
+        s.plugins[0].generation != old && s.plugins[0].preview
+    });
+    assert!(loaded.trial_error.is_none(), "{:?}", loaded.trial_error);
+    window.dispatch(trial.clone())?;
+    finish_trial(window);
+
+    // 故意到下一代就绪后才消费旧请求；旧代的 NotRunning 不得再次置灰新行。
+    window.dispatch(trial)?;
+    window.dispatch(Command::Reload("probe".into()))?;
+    let routes = &window.runtime.routes;
+    let end = Instant::now() + Duration::from_secs(5);
+    while !routes.generation("probe").is_some_and(|g| {
+        Some(g.handle) != loaded.plugins[0].generation
+            && routes
+                .prefs_capabilities("probe")
+                .is_some_and(|c| c.preview)
+    }) {
+        assert!(Instant::now() < end, "等待重载超时");
+        thread::yield_now();
+    }
+    assert!(window.snapshot().trial_error.is_none());
+    Ok(())
 }
 
 fn stale_secret_commands(
@@ -206,6 +265,7 @@ fn exercise(controls: Arc<tray::Tray>) -> Result<()> {
         matches!(first.rejected.as_slice(), [PluginHealth::Unloaded{reason, ..}] if reason.contains("行"))
     );
     assert_eq!(first.environment.default_dir, dir.join("plugins"));
+    assert!(first.plugins[0].dynamic_preferences);
     assert_eq!(window.handles().len(), 1);
     // 普通诊断刷新沿用失败事件；相同文案的下一次异步写入失败必须单独通知。
     let routes = window.runtime.routes.clone();
@@ -331,6 +391,10 @@ fn exercise(controls: Arc<tray::Tray>) -> Result<()> {
         live.clone(),
         Residency::OnDemand,
     )))?;
+    window.dispatch(Command::Channel(
+        ChannelId::new("probe", "second"),
+        ChannelEdit::Resident(Residency::OnDemand),
+    ))?;
     services.dispatch(Request::Menu(MenuAction::HideIdle))?;
     window.dispatch(Command::Channel(
         notice.clone(),
@@ -344,21 +408,26 @@ fn exercise(controls: Arc<tray::Tray>) -> Result<()> {
         let p = &s.plugins[0].policy;
         p.priority == Some(42)
             && p.overrides.get("live").and_then(|o| o.resident) == Some(Residency::OnDemand)
+            && p.overrides.get("second").and_then(|o| o.resident) == Some(Residency::OnDemand)
             && p.overrides.get("notice").and_then(|o| o.level) == Some(InterruptionLevel::Prominent)
             && s.environment.monitor_policy == MonitorPolicy::Foreground
             && s.environment.reduced_motion == ReducedMotionPolicy::Reduced
             && !s.environment.idle_visible
             && !s.environment.fullscreen_hide
     });
-    window.dispatch(Command::TestAlert(notice.clone()))?;
-    let end = Instant::now() + Duration::from_secs(5);
-    while window.trial.is_some() {
-        assert!(Instant::now() < end, "试发结果超时");
-        window.snapshot();
-        thread::yield_now();
+    // 紧凑菜单和偏好窗口连续设置两个按需渠道：从磁盘重新发现也必须同时生效。
+    window.runtime.writers.config.flush()?;
+    let saved = island_script::discover(&dir)?;
+    let probe = saved.plugins.iter().find(|p| p.id == "probe").unwrap();
+    for name in ["live", "second"] {
+        assert_eq!(
+            probe.policy.overrides[name].resident,
+            Some(Residency::OnDemand)
+        );
     }
+    window.dispatch(Command::TestAlert(notice.clone()))?;
+    finish_trial(&mut window);
     assert_eq!(accent(&window.snapshot()), Some(Color::rgb(0xabcdef)));
-    assert!(window.snapshot().trial_error.is_none());
     let unavailable = ChannelId::new("probe", "unavailable");
     window.dispatch(Command::TestAlert(unavailable.clone()))?;
     let failed_trial = until(&mut window, |s| s.trial_error.is_some());
@@ -400,7 +469,7 @@ fn exercise(controls: Arc<tray::Tray>) -> Result<()> {
         restored.plugins[0].settings["count"],
         SettingValue::Integer(7)
     );
-    window.dispatch(select)?;
+    window.dispatch(select.clone())?;
     let before = until(&mut window, |s| title(s).is_some())
         .session
         .unwrap()
@@ -412,12 +481,20 @@ fn exercise(controls: Arc<tray::Tray>) -> Result<()> {
             .is_some_and(|s| s.id != before && s.page.is_some())
     });
     assert!(window.dispatch(action(before, "remove", None)).is_err());
+    global_trial_across_reload(&mut window, &dir.join("plugins/probe.lua"))?;
+    window.dispatch(select)?;
+    window.dispatch(Command::Preview(ChannelId::new("probe", "default")))?;
+    let preview = until(&mut window, |s| s.preview.is_some());
+    assert!(accent(&preview).is_some());
+    window.dispatch(Command::TestAlert(ChannelId::new("probe", "alert")))?;
+    finish_trial(&mut window);
     window.dispatch(Command::Channel(live, ChannelEdit::Reset))?;
     window.dispatch(Command::Enable("probe".into(), false))?;
     let offline = until(&mut window, |s| {
         matches!(s.plugins[0].health, PluginHealth::Disabled) && s.session.is_none()
     });
     assert!(offline.preview.is_none());
+    assert!(!offline.plugins[0].dynamic_preferences);
     window.dispatch(setting(3))?;
     assert_eq!(
         window.snapshot().plugins[0].settings["count"],
@@ -439,6 +516,10 @@ fn exercise(controls: Arc<tray::Tray>) -> Result<()> {
         Some(false)
     );
     assert!(plugin["channels"]["live"].get("resident").is_none());
+    assert_eq!(
+        plugin["channels"]["second"]["resident"].as_str(),
+        Some("on_demand")
+    );
     fs::write(&config, "# broken\nbad = ]\n")?;
     let locked = until(&mut window, |s| {
         s.config_error
@@ -462,6 +543,104 @@ fn exercise(controls: Arc<tray::Tray>) -> Result<()> {
 
 #[test]
 fn installed_window_tracks_sessions_previews_and_shared_writes() -> Result<()> {
+    isolated_window(
+        "installed_window_tracks_sessions_previews_and_shared_writes",
+        exercise,
+    )
+}
+
+#[test]
+fn directory_commands_use_latest_config() -> Result<()> {
+    use island_core::{
+        prefs::window::{
+            DirectoryEdit,
+            ui::{Draw, Input, Theme, Ui},
+        },
+        view::Size,
+    };
+    use std::os::windows::fs::OpenOptionsExt;
+
+    isolated_window("directory_commands_use_latest_config", |controls| {
+        let dir = tray::app_dir()?;
+        fs::create_dir_all(dir.join("plugins"))?;
+        let config = dir.join("config.toml");
+        fs::write(&config, "plugin_dirs = ['A', 'B', 'C']")?;
+        let (routes, writers) = preferences::connect(PluginRouter::default())?;
+        let supervisor = Supervisor::installed(routes.clone(), |_| true)?;
+        let runtime = Arc::new(Runtime {
+            routes,
+            supervisor,
+            writers,
+        });
+        let mut window = Window::connect(controls, runtime.clone())?;
+        let snapshot = until(&mut window, |s| s.environment.plugin_dirs.len() == 3);
+
+        // 按钮绑定同一份旧快照，后台处理前用户又手写了一个目录。
+        let mut ui = Ui::default();
+        let mut click = |snapshot: &Snapshot, label: &str, row| {
+            let (x, y) = ui
+                .frame(snapshot, Size::new(880., 1800.), Theme::default(), 0.)
+                .iter()
+                .filter_map(|d| match d {
+                    Draw::Text { text, rect, .. } if text == label => Some(rect.center()),
+                    _ => None,
+                })
+                .nth(row)
+                .unwrap();
+            ui.input(snapshot, Input::Down(x, y));
+            ui.input(snapshot, Input::Up(x, y));
+            ui.take_commands().pop()
+        };
+        click(&snapshot, "岛与环境", 0);
+        let remove_a = click(&snapshot, "移除", 0).unwrap();
+        let remove_b = click(&snapshot, "移除", 1).unwrap();
+        let up_c = click(&snapshot, "上移", 2).unwrap();
+        fs::write(&config, "plugin_dirs = ['A', '手写', 'B', 'C']")?;
+        // 固定磁盘版本，确保后续命令消费的是待写编辑。
+        let pinned = fs::File::options().read(true).share_mode(1).open(&config)?;
+        let writer = &runtime.writers.config;
+        let dirs = || -> Result<Vec<PathBuf>> {
+            Ok(writer
+                .overrides()?
+                .remove("plugin_dirs")
+                .unwrap()
+                .try_into()?)
+        };
+        window.dispatch(remove_a.clone())?;
+        window.dispatch(remove_b)?;
+        assert_eq!(dirs()?, ["手写", "C"].map(PathBuf::from));
+        assert!(window.dispatch(remove_a.clone()).is_err());
+        window.dispatch(up_c.clone())?;
+        assert!(window.dispatch(up_c.clone()).is_err());
+
+        let extra = dir.join("新增");
+        fs::create_dir(&extra)?;
+        let add = |path| Command::PluginDirs(DirectoryEdit::Add(path));
+        window.dispatch(add(extra.clone()))?;
+        assert!(window.dispatch(add(extra.clone())).is_err());
+        assert!(window.dispatch(add(dir.join("plugins"))).is_err());
+        let expected = ["C".into(), "手写".into(), extra.clone()];
+        assert_eq!(dirs()?, expected);
+        let current = until(&mut window, |s| s.environment.plugin_dirs == expected);
+        window.dispatch(click(&current, "下移", 0).unwrap())?;
+        drop(pinned);
+        writer.flush()?;
+        assert_eq!(dirs()?, ["手写".into(), "C".into(), extra]);
+
+        // 旧按钮遇到重复路径不能任选一行；重复行自身也不能绑定可能误投的命令。
+        fs::write(&config, "plugin_dirs = ['A', 'C', 'A', 'C']")?;
+        assert!(window.dispatch(remove_a).is_err());
+        assert!(window.dispatch(up_c).is_err());
+        let repeated = until(&mut window, |s| s.environment.plugin_dirs.len() == 4);
+        assert!(click(&repeated, "移除", 0).is_none());
+        assert!(!writer.flush()?);
+        drop(window);
+        Arc::into_inner(runtime).unwrap().supervisor.shutdown()?;
+        Ok(())
+    })
+}
+
+fn isolated_window(case: &str, exercise: fn(Arc<tray::Tray>) -> Result<()>) -> Result<()> {
     const ROOT: &str = "ISLAND_WINDOW_TEST_ROOT";
     if let Some(root) = env::var_os(ROOT) {
         let root = PathBuf::from(root);
@@ -492,13 +671,10 @@ fn installed_window_tracks_sessions_previews_and_shared_writes() -> Result<()> {
         )?;
         return result.unwrap();
     }
-    let root = env::temp_dir().join(format!("Island window {}", process::id()));
+    let root = env::temp_dir().join(format!("Island {case} {}", process::id()));
     fs::create_dir(&root)?;
     let child = process::Command::new(env::current_exe()?)
-        .args([
-            "--exact",
-            "plugins::window::tests::installed_window_tracks_sessions_previews_and_shared_writes",
-        ])
+        .args(["--exact", &format!("plugins::window::tests::{case}")])
         .env(ROOT, &root)
         .env("APPDATA", root.join("roaming"))
         .env("LOCALAPPDATA", root.join("local"))

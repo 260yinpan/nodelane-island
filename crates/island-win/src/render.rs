@@ -25,6 +25,7 @@ use windows::{
     Win32::{
         Foundation::{D2DERR_RECREATE_TARGET, E_POINTER, HWND, RECT},
         Graphics::{
+            Direct2D::D2D1CreateDevice,
             Direct3D::{
                 D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0,
                 D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
@@ -155,7 +156,8 @@ impl Renderer {
                     Some(out),
                 )
             })?;
-            let painter = Painter::new(&dxgi, layouts.clone(), scale)?;
+            let d2d = D2D1CreateDevice(&dxgi, None)?;
+            let painter = Painter::new(&d2d, layouts.clone(), scale)?;
             Ok(Self {
                 _target: target,
                 root,

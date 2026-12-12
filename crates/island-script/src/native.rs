@@ -119,7 +119,7 @@ impl GenerationState {
     ) -> toml::Table {
         let mut last = self.delivered_settings.lock().expect("delivered Settings");
         if let Some((at, current)) = last.as_mut() {
-            if current == &values {
+            if crate::discovery::same_settings(current, &values) {
                 // 用户拖回原值仍是一次新提交，只更新时序，不重复投递。
                 if scan_start.is_none() {
                     *at = Instant::now();

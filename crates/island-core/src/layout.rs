@@ -833,18 +833,65 @@ pub fn minimal(views: &ActivityViews, anchor: Option<&Layout>, text: &dyn TextMe
     out
 }
 
-pub(crate) fn overflow(count: usize, text: &dyn TextMeasurer) -> Layout {
-    let label = View::text(&format!("+{count}"), crate::view::TextStyle::Metric);
-    let mut m = Measure::new(text, None, None);
-    let node = m.root(Some(&label), Slot::Overflow, 132.);
-    let width = node.as_ref().map_or(0., |n| n.size.width) + 16.;
-    let mut out = blank(Size::new(width.max(26.), 26.), 13.);
-    m.slot(
-        node,
-        Rect::new(0., 0., out.size.width, 26.),
-        Align::Center,
-        &mut out,
+pub(crate) fn more(text: &dyn TextMeasurer) -> Layout {
+    // 画布留出热区内的空白，避免分数 DPI 下圆点边缘被裁剪。
+    let dots = View::canvas(
+        26.,
+        26.,
+        [7., 13., 19.].map(|x| CanvasOp::Rect {
+            rect: Rect::new(x - 1.5, 11.5, 3., 3.),
+            corner: 1.5,
+            color: Color::TEXT_SECONDARY,
+        }),
     );
+    let mut m = Measure::new(text, None, None);
+    let node = m.root(Some(&dots), Slot::Overflow, 26.);
+    let mut out = blank(square(26.), 13.);
+    m.slot(node, Rect::new(0., 0., 26., 26.), Align::Center, &mut out);
+    out
+}
+
+/// 轨道和定位点随实时前景内收，避免按终态宽度绘制时被收起中的轮廓裁断。
+pub(crate) fn selector_track(card: Rect) -> (Rect, f32) {
+    let y = card.y + card.height * (74. / 84.);
+    let bar = Rect::new(card.x + 36., y - 2., (card.width - 72.).max(0.), 4.);
+    // 底部留白被压尽前同步淡出轨道与定位点，不能划过副标题。
+    let row = selector_row(card.width);
+    let opacity = crate::geometry::smoothstep(row.height, row.bottom(), card.height);
+    (bar, opacity)
+}
+
+pub(crate) fn selector_row(width: f32) -> Rect {
+    let spec = tier_metrics(ExpandedTier::S);
+    Rect::new(spec.x, spec.y, (width - 2. * spec.x).max(0.), spec.row)
+}
+
+pub(crate) fn selector(
+    monitor_width: f32,
+    title: &str,
+    subtitle: &str,
+    progress: Option<f32>,
+    text: &dyn TextMeasurer,
+) -> Layout {
+    let tier = ExpandedTier::S;
+    let (w, h, r) = tier.dimensions(monitor_width);
+    let mut m = Measure::new(text, Some(tier), None);
+    let mut out = blank(Size::new(w, h), r);
+    let mut lines = vec![View::text(title, TextStyle::Title)];
+    if !subtitle.is_empty() {
+        lines.push(View::text(subtitle, TextStyle::Subtitle));
+    }
+    let labels = View::vstack(2., lines);
+    let row = selector_row(w);
+    let node = m.root(Some(&labels), Slot::Center, row.width);
+    m.slot(node, row, Align::Center, &mut out);
+    if let Some(t) = progress {
+        // 宿主进度条借用空闲的 trailing 路径，不占用插件的 bottom Slot。
+        let (track, _) = selector_track(Rect::new(0., 0., w, h));
+        let bar = View::progress(t, Some(Color::TEXT_PRIMARY));
+        let node = m.root(Some(&bar), Slot::Trailing, track.width);
+        m.slot(node, track, Align::Center, &mut out);
+    }
     out
 }
 

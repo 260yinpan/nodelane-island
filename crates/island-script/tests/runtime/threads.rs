@@ -46,6 +46,50 @@ fn text(host: &PluginHost) -> String {
 }
 
 #[test]
+fn diagnostics_resolve_activity_channels_before_reporting_detached_members() {
+    use island_core::activity::{DetachedGroup, Placement};
+    let f = Fixture::new();
+    f.plugin_with_header(
+        "test",
+        "==Channels==\nnews={kind='alert'}\nlive={kind='activity',resident='on_demand'}\n==/Channels==\n",
+        r#"for _, name in ipairs({'live', 'missing', 'news'}) do
+            island.activity {id=name, channel=name}
+        end"#,
+    );
+    fs::write(
+        f.dir.join("config.toml"),
+        "[plugins.test.channels.default]\nresident='off'",
+    )
+    .unwrap();
+    let host = f.start();
+    let group = DetachedGroup {
+        members: ["live", "missing", "news"]
+            .map(|name| ActivityId::new("test", name))
+            .into(),
+        placement: Placement::clamped(0.2, 0.8),
+    };
+    for _ in &group.members {
+        assert!(matches!(next(&host), HostCommand::Upsert(_)));
+    }
+    host.router().set_placements(std::slice::from_ref(&group));
+    // 呈现通知可晚于策略重扫；关闭后不能再用旧通知或记忆的 Placement 报告活跃。
+    assert!(host.send(
+        "test",
+        PluginEvent::Presentation("news".into(), Some(Presentation::Compact))
+    ));
+    let snapshot = host.diagnostics();
+    assert_eq!(snapshot.placements, [group]);
+    let activities = &snapshot.plugins[0].activities;
+    assert_eq!(activities.len(), 3);
+    for a in activities {
+        let live = &*a.id == "live";
+        assert_eq!(a.detached, live, "{}", a.id);
+        assert_eq!(&*a.channel, if live { "live" } else { "default" });
+        assert!(a.presentation.is_none());
+    }
+}
+
+#[test]
 fn diagnostics_coalesce_changes_and_route_faults_after_the_generation_exits() {
     use island_core::{
         activity::{DetachedGroup, Placement},

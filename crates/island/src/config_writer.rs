@@ -6,6 +6,7 @@ mod worker;
 pub use worker::{ConfigWriter, LiveSettings, TransactionError};
 
 use anyhow::{Context, Result, ensure};
+use island_script::same_toml as same;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -73,20 +74,6 @@ fn setting_override(value: &Value, default: Option<&Value>) -> Option<Value> {
         }
         (value, Some(default)) if same(value, default) => None,
         (value, _) => Some(value.clone()),
-    }
-}
-
-// TOML permits NaNs, including inside custom Settings. Replaying one must be idempotent.
-fn same(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Float(a), Value::Float(b)) => a == b || (a.is_nan() && b.is_nan()),
-        (Value::Array(a), Value::Array(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
-        }
-        (Value::Table(a), Value::Table(b)) => {
-            a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|b| same(v, b)))
-        }
-        _ => a == b,
     }
 }
 
@@ -176,7 +163,8 @@ fn settings<'a>(table: &'a Table, plugin: &str) -> Result<Option<&'a Table>> {
 }
 
 /// Immediate, atomic write. Returns true only when the file was replaced.
-pub fn write_setting(
+#[cfg(test)]
+fn write_setting(
     path: &Path,
     plugin: &str,
     key: &str,
@@ -187,7 +175,8 @@ pub fn write_setting(
 }
 
 /// Apply related overrides in one replacement, e.g. several Priority or Channel changes.
-pub fn write_config(path: &Path, edits: &[ConfigEdit]) -> Result<bool> {
+#[cfg(test)]
+fn write_config(path: &Path, edits: &[ConfigEdit]) -> Result<bool> {
     update_config(path, |table| apply_batch(table, edits).map(drop))
 }
 
@@ -337,7 +326,9 @@ fn replace_if_current(path: &Path, original: Option<&[u8]>, bytes: &[u8]) -> Res
     fs::create_dir_all(path.parent().context("missing configuration directory")?)?;
     let (temporary, mut file) = loop {
         let id = SERIAL.fetch_add(1, Ordering::Relaxed);
-        let candidate = path.with_added_extension(format!("{}.{id}.tmp", std::process::id()));
+        // 与 WatchSet 约定专用临时名，写入失败时创建、删除临时文件不能触发下一次重试。
+        let candidate =
+            path.with_file_name(format!(".island-write-{}-{id}.tmp", std::process::id()));
         match File::create_new(&candidate) {
             Ok(file) => break (candidate, file),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,

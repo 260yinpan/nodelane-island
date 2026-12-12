@@ -298,6 +298,11 @@ fn fail_next_hook() -> impl FnOnce() {
 }
 
 #[test]
+fn retired_menu_hook_releases_keys_on_last_up_shutdown_or_quit() -> Result<(), Error> {
+    desktop_fixture(vec![], |_, _| hook::tests::check_key_drain(), |_| {})
+}
+
+#[test]
 fn failed_hook_install_cancels_the_interaction_and_keeps_the_pump_alive() -> Result<(), Error> {
     desktop_fixture(
         vec![],
@@ -407,6 +412,99 @@ fn failed_hook_install_during_navigation_keeps_prominent_until_timeout() -> Resu
 }
 
 #[test]
+fn hotkey_reveals_on_demand_from_empty_idle_and_escape_returns_focus() -> Result<(), Error> {
+    desktop_fixture(
+        vec![],
+        |app, name| {
+            let input = app.input_window.0;
+            let external = win_events::Source::on_desktop(input, Some(name))?;
+            keyboard::tests::FOREGROUND.set(Some(external.window));
+            let (_tx, rx) = mailbox::channel(&app.monitor_point)?;
+            app.hotkeys = Some(Hotkeys::default());
+            let config = HotkeyConfig {
+                enabled: true,
+                binding: "Ctrl+Alt+Shift+F22".parse().unwrap(),
+            };
+            assert_eq!(
+                app.configure_hotkey(config, &rx),
+                Some(HotkeyStatus::Registered(config.binding))
+            );
+            let mut now = Duration::ZERO;
+            app.stage.handle(Input::IdleVisible(false), now);
+            let mut policy = PluginPolicy::default();
+            policy.channels.insert(
+                "default".into(),
+                ChannelPolicy::Activity {
+                    resident: Residency::OnDemand,
+                },
+            );
+            app.stage
+                .handle(Input::Configure("region".into(), policy), now);
+            settle(&mut app.stage, &mut now);
+            let start = Instant::now() - now;
+            let send = |app: &mut App, message, w, l| -> Result<(), Error> {
+                // SAFETY: 仅向私有桌面的自有输入窗投递按键标量，走正常消息泵。
+                unsafe { PostMessageW(Some(input), message, WPARAM(w), LPARAM(l))? };
+                assert!(app.messages(&rx, start, &mut |_| {})?);
+                Ok(())
+            };
+            let hotkey = |app: &mut App| {
+                let key = config.binding;
+                send(
+                    app,
+                    WM_HOTKEY,
+                    1,
+                    ((key.vk() << 16) | key.modifiers()) as isize,
+                )
+            };
+            hotkey(app)?;
+            assert!(!app.windows_visible && app.keyboard_focus.is_none());
+            for (name, priority) in [("first", 2), ("second", 1)] {
+                app.stage.handle(activity(name, priority), start.elapsed());
+            }
+            keyboard::tests::DENY_FOREGROUND.set(true);
+            hotkey(app)?;
+            keyboard::tests::DENY_FOREGROUND.set(false);
+            assert!(app.stage.arbiter().decision().dock.is_empty());
+            assert!(app.keyboard_focus.is_none());
+            app.draw(false, start.elapsed())?;
+            assert!(!app.windows_visible);
+            hotkey(app)?;
+            assert!(app.windows_visible && app.stage.navigating() && app.keyboard_focus.is_some());
+            assert!(app.stage.focus_ring().is_some());
+            let first = Owner::Activity(ActivityId::new("region", "first"));
+            assert_eq!(
+                app.stage.arbiter().decision().dock,
+                std::slice::from_ref(&first)
+            );
+            // SAFETY: 只读本测试 UI 线程的实际键盘焦点。
+            assert_eq!(unsafe { GetFocus() }, input);
+            send(app, WM_KEYDOWN, VK_RETURN.0 as usize, 0)?;
+            assert_eq!(app.stage.arbiter().decision().expanded, Some(first));
+            let before = app.stats.frame;
+            send(app, WM_KEYDOWN, VK_ESCAPE.0 as usize, 0)?;
+            assert_eq!(app.stats.frame, before);
+            assert!(!app.stage.navigating() && app.keyboard_focus.is_none());
+            assert_eq!(keyboard::foreground_window(), external.window);
+            // SAFETY: 验证本线程已归还焦点并恢复非激活输入窗样式。
+            unsafe {
+                assert_ne!(GetFocus(), input);
+                assert_ne!(
+                    GetWindowLongPtrW(input, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0,
+                    0
+                );
+            }
+            assert!(app.stage.arbiter().decision().expanded.is_none());
+            let due = app.stage.arbiter().next_deadline().unwrap();
+            app.stage.expire(due);
+            assert!(app.stage.arbiter().decision().dock.is_empty());
+            Ok(external)
+        },
+        |_| {},
+    )
+}
+
+#[test]
 fn retrying_a_real_hotkey_conflict_swaps_the_binding_only_after_release() -> Result<(), Error> {
     use windows::Win32::System::Threading::WaitForSingleObject;
     desktop_fixture(
@@ -467,6 +565,43 @@ fn retrying_a_real_hotkey_conflict_swaps_the_binding_only_after_release() -> Res
             assert!(observed.try_recv().is_err());
             let _released = Registration::new(app.render_window.0, 4, original)?;
             Ok(())
+        },
+        |_| {},
+    )
+}
+
+#[test]
+fn escape_returns_the_same_process_foreground_before_the_next_frame() -> Result<(), Error> {
+    desktop_fixture(
+        vec![],
+        |app, _| {
+            let previous = Window::new(
+                w!("Island 插件与偏好"),
+                WINDOW_EX_STYLE(0),
+                app.display.work,
+            )?;
+            previous.visible(true);
+            assert!(crate::monitor::external_window(previous.0).is_none());
+            keyboard::tests::FOREGROUND.set(Some(previous.0));
+            let mut now = Duration::ZERO;
+            app.stage.handle(activity("first", 1), now);
+            settle(&mut app.stage, &mut now);
+            app.begin_navigation(now)?;
+            assert_eq!(keyboard::foreground_window(), app.input_window.0);
+            let before = app.stats.frame;
+            app.keyboard_message(
+                &MSG {
+                    hwnd: app.input_window.0,
+                    message: WM_KEYDOWN,
+                    wParam: WPARAM(VK_ESCAPE.0 as usize),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            assert!(!app.stage.navigating());
+            assert_eq!(keyboard::foreground_window(), previous.0);
+            assert_eq!(app.stats.frame, before);
+            Ok(previous)
         },
         |_| {},
     )
@@ -746,6 +881,211 @@ fn settled(s: &Sample<'_>) -> bool {
 }
 
 #[test]
+fn fullscreen_deadline_releases_press_or_drag_and_old_region_while_prominent_stays()
+-> Result<(), Error> {
+    for (drag, in_frame) in [(false, false), (false, true), (true, false), (true, true)] {
+        desktop_fixture(
+            vec![],
+            move |app, _| {
+                let mut now = Duration::ZERO;
+                let placement = Placement::clamped(0.25, 0.6);
+                let p = app.display.viewport().restore(placement);
+                let hit = |app: &App| {
+                    OwnedRegion::from_window(app.input_window.0)
+                        .contains(app.display.screen(p), app.display)
+                };
+                let mut policy = PluginPolicy::default();
+                policy.overrides.insert(
+                    DEFAULT_ALERT_CHANNEL.into(),
+                    ChannelOverride {
+                        level: Some(InterruptionLevel::Prominent),
+                        break_fullscreen: Some(true),
+                        ..Default::default()
+                    },
+                );
+                app.stage
+                    .handle(Input::Configure("region".into(), policy), now);
+                app.stage.handle(
+                    Input::Restore(DetachedGroup {
+                        members: vec![ActivityId::new("region", "first")],
+                        placement,
+                    }),
+                    now,
+                );
+                app.stage.handle(activity("first", 1), now);
+                settle(&mut app.stage, &mut now);
+                app.draw(false, now)?;
+                app.pointer_message(&mouse(app, WM_LBUTTONDOWN, p), now)?;
+                if drag {
+                    app.pointer_message(
+                        &mouse(app, WM_MOUSEMOVE, Point::new(p.x + 80., p.y)),
+                        now,
+                    )?;
+                }
+                assert_eq!(app.stage.capturing(), drag);
+                // SAFETY: 未起拖的按下也由私有桌面上的输入窗持有实际捕获。
+                assert_eq!(unsafe { GetCapture() }, app.input_window.0);
+                let id = win_events::push_alert(app, "urgent", DEFAULT_ALERT_CHANNEL, now);
+                app.stage.handle(Input::Fullscreen(true), now);
+                app.advance(0.149, now + Duration::from_millis(149))?;
+                assert!(hit(app));
+                assert_eq!(app.stage.capturing(), drag);
+                // SAFETY: 抢占已取消普通按下，只有进行中的拖动才等到全屏确认。
+                assert_eq!(unsafe { GetCapture() } == app.input_window.0, drag);
+                now += Duration::from_millis(150);
+                if in_frame {
+                    app.advance(0.001, now)?;
+                } else {
+                    let (_tx, rx) = mailbox::channel(&app.monitor_point)?;
+                    app.messages(&rx, Instant::now() - now, &mut |_| {})?;
+                }
+                assert!(app.stage.arbiter().hidden() && !app.stage.capturing());
+                assert_eq!(
+                    app.stage.arbiter().decision().expanded,
+                    Some(Owner::Alert(id))
+                );
+                // SAFETY: 未注入松手，最迟在全屏确认时必须交还捕获。
+                assert_ne!(unsafe { GetCapture() }, app.input_window.0);
+                assert!(app.captured.is_none());
+                if drag {
+                    assert!(!hit(app));
+                }
+                app.draw(false, now)?;
+                assert!(!hit(app));
+                let alert = app
+                    .stage
+                    .frame()
+                    .blobs
+                    .iter()
+                    .find(|b| b.id == BlobId::Expanded(Anchor::Dock))
+                    .unwrap()
+                    .contour
+                    .center;
+                assert!(
+                    OwnedRegion::from_window(app.input_window.0)
+                        .contains(app.display.screen(alert), app.display)
+                );
+                app.pointer_message(&mouse(app, WM_LBUTTONDOWN, alert), now)?;
+                // SAFETY: 全屏穿透的 Alert 自己仍能正常接收下一次按下。
+                assert_eq!(unsafe { GetCapture() }, app.input_window.0);
+                app.pointer_message(&mouse(app, WM_LBUTTONUP, alert), now)?;
+                Ok(())
+            },
+            |_| {},
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn dock_selector_is_nonactivating_and_sleeps_with_the_stack_open() -> Result<(), Error> {
+    let mut policy = PluginPolicy::default();
+    policy.channels.insert(
+        "default".into(),
+        ChannelPolicy::Activity {
+            resident: Residency::OnDemand,
+        },
+    );
+    let mut inputs = vec![Input::Configure("region".into(), policy)];
+    inputs.extend((1..=20).map(|i| activity(&i.to_string(), 21 - i)));
+    on_desktop(inputs, |desktop| {
+        const DOCK: BlobId = BlobId::Anchor(Anchor::Dock);
+        const CARD: BlobId = BlobId::Expanded(Anchor::Dock);
+        desktop.until(|s| {
+            settled(s).then(|| {
+                let point = contour(s, DOCK).midpoint();
+                set_cursor(s, point);
+                s.click(point).unwrap();
+            })
+        });
+        let start = desktop.until(|s| {
+            let more = s
+                .stage
+                .segments(&DOCK)
+                .find(|seg| seg.owner == &Owner::Overflow(Anchor::Dock))?;
+            settled(s).then(|| {
+                let p = more.rect.midpoint();
+                assert!(in_region(s, p));
+                set_cursor(s, p);
+                s.click(p).unwrap();
+                (s.stats.frame, s.stats.dropped, s.presents())
+            })
+        });
+        let turn = desktop.until(move |s| {
+            (settled(s) && s.stage.selector_open()).then(|| {
+                assert!(s.stats.frame > start.0 && s.presents() > start.2);
+                eprintln!(
+                    "selector_frames={} missed_periods={} presents={}",
+                    s.stats.frame - start.0,
+                    s.stats.dropped - start.1,
+                    s.presents() - start.2
+                );
+                let card = contour(s, CARD);
+                let p = card.midpoint();
+                assert!(in_region(s, p));
+                assert!(!in_region(s, Point::new(p.x, card.bottom() + 3.)));
+                // SAFETY: 私有桌面的输入窗口仅查激活响应，不切换前台。
+                assert_eq!(
+                    unsafe { SendMessageW(s.input, WM_MOUSEACTIVATE, None, None) }.0,
+                    MA_NOACTIVATE as isize
+                );
+                set_cursor(s, p);
+                s.wheel_at(p, 120).unwrap();
+                (s.stats.frame, s.stats.dropped, s.presents())
+            })
+        });
+        desktop.until(move |s| {
+            (s.stats.frame > turn.0 && settled(s) && s.stage.selector_open()).then(|| {
+                eprintln!(
+                    "turn_frames={} missed_periods={} presents={}",
+                    s.stats.frame - turn.0,
+                    s.stats.dropped - turn.1,
+                    s.presents() - turn.2
+                );
+                let card = contour(s, CARD);
+                let p = Point::new(card.right() - 38., card.y + 74.);
+                assert!(in_region(s, p));
+                set_cursor(s, p);
+                s.click(p).unwrap();
+            })
+        });
+        desktop.until(|s| {
+            let mut progress = None;
+            s.stage.draw_commands(|c| {
+                if *c.blob == CARD && c.progress.is_some() {
+                    progress = c.progress;
+                }
+            });
+            (settled(s) && progress == Some(1.) && !s.stage.pointer_captured()).then_some(())
+        });
+        idle_second(desktop, true);
+        let close = desktop.read(|s| {
+            assert!(s.stage.selector_open());
+            let p = contour(s, CARD).midpoint();
+            set_cursor(s, p);
+            s.click(p).unwrap();
+            (s.stats.frame, s.stats.dropped, s.presents())
+        });
+        desktop.until(move |s| {
+            (!s.stage.selector_open() && s.stage.is_settled()).then(|| {
+                eprintln!(
+                    "collapse_frames={} missed_periods={} presents={}",
+                    s.stats.frame - close.0,
+                    s.stats.dropped - close.1,
+                    s.presents() - close.2
+                );
+                assert_eq!(
+                    s.stage.arbiter().decision().dock,
+                    [Owner::Activity(ActivityId::new("region", "20"))]
+                );
+                assert!(s.stage.arbiter().decision().expanded.is_none());
+                assert!(s.stage.next_deadline().is_some());
+            })
+        });
+    })
+}
+
+#[test]
 fn preferences_return_releases_capture_and_reaches_idle_without_a_mouse_up() -> Result<(), Error> {
     let id = ActivityId::new("region", "first");
     let placement = Placement::clamped(0.25, 0.6);
@@ -833,7 +1173,7 @@ fn idle_second(desktop: &Desktop, expanded: bool) -> (u64, u64) {
     // Consume a known no-op input's wake before starting the idle measurement.
     let input = desktop.input.clone();
     let mailbox = desktop.until(move |s| {
-        (is_open(s) == expanded && settled(s)).then(|| {
+        (s.stage.arbiter().decision().expanded.is_some() == expanded && settled(s)).then(|| {
             let before = WAITS.get().mailbox_wakes;
             input
                 .send(Input::HighContrast(s.stage.frame().high_contrast))
@@ -846,7 +1186,7 @@ fn idle_second(desktop: &Desktop, expanded: bool) -> (u64, u64) {
     thread::sleep(Duration::from_secs(1));
     let ((end, frames_after, presents_after, after, messages_after), last) =
         desktop.read(move |s| {
-            assert_eq!(is_open(s), expanded);
+            assert_eq!(s.stage.arbiter().decision().expanded.is_some(), expanded);
             (snapshot(s), LAST_MESSAGE.get())
         });
     assert!(end - start >= Duration::from_secs(1));

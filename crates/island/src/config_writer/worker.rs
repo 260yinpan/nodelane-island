@@ -2,13 +2,17 @@ use super::{
     ConfigEdit, SyntaxError, Validate, apply, apply_batch, draft, effective_settings, parse,
     read_file, render_config, setting_override, settings, update_config, utf8, values,
 };
-use anyhow::{Context, Result};
-use island_script::{PluginRouter, PreferenceDraft};
+use anyhow::{Context, Result, ensure};
+use island_script::{Credentials, PluginRouter, PreferenceDraft, setting_from_toml};
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet, VecDeque},
     fmt, io,
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -18,8 +22,20 @@ const LIVE_INTERVAL: Duration = Duration::from_millis(120);
 const DISK_DEBOUNCE: Duration = Duration::from_millis(400);
 
 enum Command {
-    Edit(Vec<ConfigEdit>, Sender<Result<Option<Value>>>),
+    Edit(
+        Vec<ConfigEdit>,
+        Option<ConfigEdit>,
+        Sender<Result<Option<Value>>>,
+    ),
+    #[cfg(test)]
     Settings(String, Sender<Result<Table>>),
+    Secret {
+        plugin: Arc<str>,
+        key: String,
+        expected_slot: String,
+        value: Option<String>,
+        reply: Sender<Result<()>>,
+    },
     Overrides(Sender<Result<Table>>),
     Policy(Sender<Result<Option<String>>>),
     Scanned,
@@ -43,13 +59,8 @@ pub struct LiveSettings {
 }
 
 impl ConfigWriter {
-    /// validate checks that every supplied key is declared (also on reset), overlays the
-    /// supplied Settings overrides on the current Header defaults, including legacy keys, and
-    /// returns the complete, validated values. Empty overrides and keys return the current
-    /// defaults. on_live forwards these snapshots to listening
-    /// generations. Callbacks run on the writer thread and must not wait on it or enter Lua.
-    /// Retired transactions, timer and shutdown failures go to on_error.
-    pub fn start(
+    #[cfg(test)]
+    pub(super) fn start(
         path: PathBuf,
         validate: impl Fn(&str, &Table, &[&str]) -> Result<Table> + Send + 'static,
         on_live: impl Fn(&str, LiveSettings) + Send + 'static,
@@ -65,6 +76,12 @@ impl ConfigWriter {
         )
     }
 
+    /// validate checks that every supplied key is declared (also on reset), overlays the
+    /// supplied Settings overrides on the current Header defaults, including legacy keys, and
+    /// returns the complete, validated values. Empty overrides and keys return the current
+    /// defaults. on_live forwards these snapshots to listening
+    /// generations. Callbacks run on the writer thread and must not wait on it or enter Lua.
+    /// Retired transactions, timer and shutdown failures go to on_error.
     pub(crate) fn start_with_router(
         router: PluginRouter,
         path: PathBuf,
@@ -95,7 +112,20 @@ impl ConfigWriter {
 
     /// Validate and accept a group in one worker command. Related keys may change together.
     pub fn submit(&self, edits: Vec<ConfigEdit>) -> Result<()> {
-        self.edit(edits).map(drop)
+        self.edit(edits, None).map(drop)
+    }
+
+    /// 只在受理时核对该键的原值；原来缺失的键也不能覆盖刚写入的值。
+    pub(crate) fn submit_if_current(
+        &self,
+        edit: ConfigEdit,
+        original: Option<Value>,
+    ) -> Result<()> {
+        let expected = ConfigEdit {
+            keys: edit.keys.clone(),
+            value: original,
+        };
+        self.edit(vec![edit], Some(expected)).map(drop)
     }
 
     /// Validate against the latest file plus pending edits, accept and return this key's
@@ -107,25 +137,42 @@ impl ConfigWriter {
         default: &Value,
         value: Option<&Value>,
     ) -> Result<Value> {
-        self.edit(vec![ConfigEdit::setting(plugin, key, default, value)])?
+        self.edit(vec![ConfigEdit::setting(plugin, key, default, value)], None)?
             .context("missing effective Setting")
     }
 
-    fn edit(&self, edits: Vec<ConfigEdit>) -> Result<Option<Value>> {
+    fn edit(&self, edits: Vec<ConfigEdit>, expected: Option<ConfigEdit>) -> Result<Option<Value>> {
         let (tx, rx) = mpsc::channel();
-        self.send(Command::Edit(edits, tx))?;
+        self.send(Command::Edit(edits, expected, tx))?;
         rx.recv().context("preferences writer stopped")?
     }
 
-    /// Query current overrides including accepted, unflushed edits. Missing keys inherit the
-    /// Header defaults. Use set_setting to couple validation, acceptance and readback.
+    #[cfg(test)]
     pub fn settings_overrides(&self, plugin: &str) -> Result<Table> {
         let (tx, rx) = mpsc::channel();
         self.send(Command::Settings(plugin.to_owned(), tx))?;
         rx.recv().context("preferences writer stopped")?
     }
 
-    /// 同一次读取包含手写覆盖与所有已接受、未落盘的编辑。
+    pub(crate) fn secret(
+        &self,
+        plugin: Arc<str>,
+        key: String,
+        expected_slot: String,
+        value: Option<String>,
+    ) -> Result<()> {
+        let (reply, rx) = mpsc::channel();
+        self.send(Command::Secret {
+            plugin,
+            key,
+            expected_slot,
+            value,
+            reply,
+        })?;
+        rx.recv().context("preferences writer stopped")?
+    }
+
+    /// 同一次读取包含手写覆盖与可合并的未落盘事务。
     pub fn overrides(&self) -> Result<Table> {
         let (tx, rx) = mpsc::channel();
         self.send(Command::Overrides(tx))?;
@@ -254,7 +301,8 @@ fn related(a: &[String], b: &[String]) -> bool {
 struct Pending {
     transactions: Vec<Transaction>,
     disk_due: Option<Instant>,
-    live: BTreeMap<String, (Instant, BTreeSet<String>)>,
+    // 期限为 None 表示已到期但读取失败；即使提前写盘，仍要保留待推送的键。
+    live: BTreeMap<String, (Option<Instant>, BTreeSet<String>)>,
 }
 
 fn read_document(path: &Path) -> Result<Table> {
@@ -263,17 +311,78 @@ fn read_document(path: &Path) -> Result<Table> {
 }
 
 impl Pending {
-    fn overrides(&self, path: &Path) -> Result<Table> {
+    fn settings_overrides(&self, path: &Path, plugin: &str) -> Result<Table> {
+        let scope = [
+            "plugins".to_owned(),
+            plugin.to_owned(),
+            "settings".to_owned(),
+        ];
         let mut table = read_document(path)?;
-        self.overlay(&mut table, |_, _| true)?;
+        self.overlay(&mut table, |_, e| overlap(&scope, &e.keys))?;
+        Ok(settings(&table, plugin)?.cloned().unwrap_or_default())
+    }
+
+    fn secret(
+        &self,
+        path: &Path,
+        router: &PluginRouter,
+        plugin: &str,
+        key: &str,
+        expected_slot: String,
+        value: Option<String>,
+    ) -> Result<()> {
+        // 与草稿、撤销和待写 Settings 串行。核对到写槽之间不能插入同一插件的改指操作。
+        let check = || -> Result<()> {
+            let overrides = self
+                .settings_overrides(path, plugin)
+                .map_err(|_| anyhow::anyhow!("无法读取当前凭据引用"))?;
+            let spec = router.plugin_spec(plugin).context("插件已移除")?;
+            let setting = spec.schema.get(key).context("凭据设置项已移除")?;
+            let settings = spec
+                .validate_settings(&overrides)
+                .map_err(|_| anyhow::anyhow!("请先修复插件设置中的无效值"))?;
+            let reference = settings
+                .get(key)
+                .map(setting_from_toml)
+                .context("缺少凭据引用")?;
+            let slot = setting.secret_slot(key, &reference).context("凭据槽无效")?;
+            ensure!(slot == expected_slot, "凭据引用已变更，请重新确认后操作");
+            Ok(())
+        };
+        check()?;
+        // 外部编辑和 Header 热更不经过写入队列；发布前再核对，变更则由凭据库回滚。
+        let changes = [(expected_slot.clone(), value.map(String::into_bytes))].into();
+        Credentials::for_plugin(plugin)?
+            .commit(&changes, check)
+            .context("无法更新本机凭据，请核对凭据引用和输入长度")?;
+        router.notify_diagnostics();
+        Ok(())
+    }
+
+    fn overrides(&self, path: &Path, validate: &Validate<'_>) -> Result<Table> {
+        let mut table = read_document(path)?;
+        // 窗口快照也按事务隔离；冲突由重扫和写盘上报，读取诊断时不能再触发新的诊断。
+        plan_flush(&mut table, &self.transactions, validate)?;
         Ok(table)
     }
 
-    fn policy_source(&self, path: &Path) -> Result<Option<String>> {
-        // 未到实时推送期限的 Settings 不参与策略重扫；已经推送的值不能被同一轮旧文件回退。
+    fn policy_source(
+        &self,
+        path: &Path,
+        validate: &Validate<'_>,
+        on_conflict: impl Fn(anyhow::Error),
+    ) -> Result<Option<String>> {
+        // 仍在节流期的 Settings 只呈现上次推送；写保护期间已到期的值必须赶在新 VM 启动前合入。
+        let now = Instant::now();
         let include = |i: usize, edit: &ConfigEdit| {
-            edit.setting_key()
-                .is_none_or(|(id, _)| self.transactions[i].delivered.contains(id))
+            edit.setting_key().is_none_or(|(id, _)| {
+                self.transactions[i].delivered.contains(id)
+                    || self
+                        .live
+                        .get(id)
+                        .and_then(|(due, _)| *due)
+                        .is_none_or(|at| at <= now)
+            })
         };
         if !self
             .transactions
@@ -284,7 +393,22 @@ impl Pending {
             return Ok(None);
         }
         let bytes = read_file(path)?.unwrap_or_default();
-        render_config(path, &bytes, |table| self.overlay(table, include))
+        let source = render_config(path, &bytes, |table| {
+            // 与写盘共用整笔事务和重叠路径的冲突判定。这里只投影，不消耗队列或提前淘汰旧 Header。
+            let plan = plan_flush(&mut table.clone(), &self.transactions, validate)?;
+            self.overlay(table, |i, edit| plan.commits(i) && include(i, edit))?;
+            for error in plan.errors {
+                if matches!(error, TransactionError::ExternalConflict { .. }) {
+                    on_conflict(error.into());
+                }
+            }
+            Ok(())
+        })?;
+        // 即使无需改动也要沿用本次复验的文件，避免发现流程再次读取另一个版本。
+        Ok(Some(match source {
+            Some(source) => source,
+            None => String::from_utf8(bytes)?,
+        }))
     }
 
     fn overlay(
@@ -304,6 +428,7 @@ impl Pending {
         &mut self,
         path: &Path,
         edits: Vec<ConfigEdit>,
+        expected: Option<ConfigEdit>,
         validate: &Validate<'_>,
     ) -> Result<Option<Value>> {
         if edits.is_empty() {
@@ -315,6 +440,16 @@ impl Pending {
             self.overlay(&mut table, |i, pending| {
                 !discarded.contains(&i) && edits.iter().any(|e| related(&e.keys, &pending.keys))
             })?;
+            // 按叠加待写编辑后的值核对；原值不进入事务，受理后同键仍以界面编辑为准。
+            if let Some(expected) = &expected {
+                let current = value_at(&table, &expected.keys);
+                let matches = match (current, expected.value.as_ref()) {
+                    (Some(a), Some(b)) => super::same(a, b),
+                    (None, None) => true,
+                    _ => false,
+                };
+                ensure!(matches, "配置项已变更，请重试");
+            }
             let (changed, plugins) = apply_batch(&mut table, &edits)?;
             let mut accepted = BTreeMap::new();
             let mut readback = None;
@@ -332,7 +467,10 @@ impl Pending {
             Ok((changed, accepted, readback))
         };
         let (changed, accepted, readback) = match check(&BTreeSet::new()) {
-            Err(error) if !is_temporary(&error) && !self.transactions.is_empty() => {
+            // 有原值约束时必须直接提示重试，不能跳过部分待写事务后再受理旧操作。
+            Err(error)
+                if expected.is_none() && !is_temporary(&error) && !self.transactions.is_empty() =>
+            {
                 // A cross-plugin submission may have become obsolete on its other plugin.
                 // Keep repairable external conflicts in the overlay for related edits.
                 let plan = plan_flush(&mut document.clone(), &self.transactions, validate)?;
@@ -352,11 +490,12 @@ impl Pending {
         });
         let now = Instant::now();
         for (id, (_, keys)) in &accepted {
-            if let Some((_, pending)) = self.live.get_mut(id) {
+            if let Some((due, pending)) = self.live.get_mut(id) {
+                due.get_or_insert(now + LIVE_INTERVAL);
                 pending.extend(keys.iter().cloned());
             } else if changed || overlaps_pending {
                 self.live
-                    .insert(id.clone(), (now + LIVE_INTERVAL, keys.clone()));
+                    .insert(id.clone(), (Some(now + LIVE_INTERVAL), keys.clone()));
             }
         }
         if changed || overlaps_pending {
@@ -403,9 +542,10 @@ impl Pending {
             if plan.commits(i) {
                 for id in t.accepted.keys() {
                     if !t.delivered.contains(id)
-                        && !self.live.contains_key(id)
+                        && self.live.get(id).is_none_or(|(due, _)| due.is_none())
                         && let Some(snapshot) = plan.validated.remove(id)
                     {
+                        self.live.remove(id);
                         on_live(id, snapshot);
                     }
                 }
@@ -456,15 +596,24 @@ impl Pending {
         on_live: &impl Fn(&str, LiveSettings),
         on_error: &impl Fn(anyhow::Error),
     ) -> Result<()> {
-        let due: Vec<_> = self
-            .live
-            .extract_if(.., |_, (at, _)| now.is_none_or(|now| *at <= now))
-            .collect();
-        if due.is_empty() {
+        // 先撤下到期的唤醒，读文件与复验成功后再取走键，写保护期间不轮询。
+        let mut ready = false;
+        for (at, _) in self.live.values_mut() {
+            if now.is_none_or(|now| at.is_some_and(|at| at <= now)) {
+                *at = None;
+                ready = true;
+            }
+        }
+        if !ready {
             return Ok(());
         }
         let mut document = read_document(path)?;
         let mut plan = plan_flush(&mut document, &self.transactions, validate)?;
+        let due: Vec<_> = self
+            .live
+            .extract_if(.., |_, (at, _)| at.is_none())
+            .collect();
+        let mut result = Ok(());
         for (id, (_, mut keys)) in due {
             if let Some(snapshot) = plan.validated.remove(&id) {
                 if plan.blocked_plugins.contains(&id)
@@ -479,8 +628,15 @@ impl Pending {
                 // The disk deadline reports the reason once the decision is committed.
                 continue;
             }
-            // The caller may have explicitly flushed an edit before its live deadline.
-            let overrides = settings(&document, &id)?.cloned().unwrap_or_default();
+            // 提前写盘后只能重读文件。外部把某个插件的 Settings 改成非表时，单独保留它的键。
+            let overrides = match settings(&document, &id) {
+                Ok(values) => values.cloned().unwrap_or_default(),
+                Err(error) => {
+                    self.live.insert(id, (None, keys));
+                    result = Err(error);
+                    continue;
+                }
+            };
             match effective_settings(&id, &overrides, &keys, validate) {
                 Ok(effective) => {
                     self.mark_delivered(&id, &plan);
@@ -508,7 +664,7 @@ impl Pending {
             }
             false
         });
-        Ok(())
+        result
     }
 }
 
@@ -724,17 +880,36 @@ fn run(
     let mut unread = cleanup_path;
     let mut restored = false;
     let mut retry_at = None;
+    // 写入错误共用一条横幅。只撤回已恢复的那类错误，不能抹掉后来的 Header 变更等诊断。
+    #[derive(Clone, Copy)]
+    enum Retry {
+        Config,
+        Cleanup,
+    }
+    let failed = Cell::new(None);
+    let report = |retry, error| {
+        failed.set(retry);
+        on_error(error);
+    };
+    let on_error = |error| report(None, error);
+    let cleanup_error = |error| report(Some(Retry::Cleanup), error);
+    let accepted = || {
+        if failed.get().is_none() {
+            router.report_writer_error(None);
+        }
+        router.notify_diagnostics();
+    };
     loop {
         let now = Instant::now();
         if let Err(e) = pending.deliver_live(path, Some(now), validate, &on_live, &on_error)
             && pending.disk_due.is_none()
         {
-            on_error(e);
+            report(Some(Retry::Config), e);
         }
         if pending.disk_due.is_some_and(|due| due <= now)
             && let Err(e) = pending.flush(path, validate, &on_live, &on_error)
         {
-            on_error(e);
+            report(Some(Retry::Config), e);
         }
         // 删除按单调时钟排序，仅最近一项显示横幅。即使关窗，写入线程也会在各自期限醒来。
         while deleted.front().is_some_and(|d| d.notice.expires <= now) {
@@ -754,21 +929,31 @@ fn run(
                 cleanup.run(&disk, &live, router)
             });
             if let Err(error) = result {
-                on_error(error.context("删除到期凭据失败"));
+                cleanup_error(error.context("删除到期凭据失败"));
             }
             if restored && let Some(file) = cleanup_path {
                 if let Err(error) = cleanup.save(file) {
-                    on_error(error.context("更新待清理凭据记录失败"));
+                    cleanup_error(error.context("更新待清理凭据记录失败"));
                 } else {
                     restored = cleanup.deadline().is_some();
                 }
             }
         }
 
+        let recovered = match failed.get() {
+            Some(Retry::Config) => pending.transactions.is_empty() && pending.live.is_empty(),
+            Some(Retry::Cleanup) => unread.is_none() && !restored && cleanup.deadline().is_none(),
+            None => false,
+        };
+        if recovered {
+            failed.set(None);
+            router.report_writer_error(None);
+        }
+
         let next = pending
             .live
             .values()
-            .map(|(due, _)| *due)
+            .filter_map(|(due, _)| *due)
             .chain(pending.disk_due)
             .chain(deleted.front().map(|d| d.notice.expires))
             .chain(retry_at)
@@ -790,7 +975,7 @@ fn run(
                     unread = None;
                     restored = found;
                 }
-                Err(error) => on_error(error.context("无法读取待清理凭据记录")),
+                Err(error) => cleanup_error(error.context("无法读取待清理凭据记录")),
             }
         }
         // 显式保存和撤销不能被更早的标量写回覆盖；没有同插件挂起编辑时保留原防抖节奏。
@@ -805,22 +990,32 @@ fn run(
             Ok(())
         };
         match cmd {
-            Some(Command::Edit(edits, reply)) => {
-                let result = pending.accept(path, edits, validate);
+            Some(Command::Edit(edits, expected, reply)) => {
+                let result = pending.accept(path, edits, expected, validate);
                 if result.is_ok() {
-                    router.report_writer_error(None);
-                    router.notify_diagnostics();
+                    accepted();
                 }
                 let _ = reply.send(result);
             }
             Some(Command::Overrides(reply)) => {
-                let _ = reply.send(pending.overrides(path));
+                let _ = reply.send(pending.overrides(path, validate));
             }
             Some(Command::Policy(reply)) => {
-                let _ = reply.send(pending.policy_source(path));
+                let _ = reply.send(pending.policy_source(path, validate, |error| {
+                    report(Some(Retry::Config), error);
+                }));
             }
             Some(Command::Scanned) => {
-                retry_at = cleanup.deadline();
+                // 只恢复已到期的工作；正常重扫不能抢在节流或防抖期限之前。
+                let now = Instant::now();
+                for (due, _) in pending.live.values_mut() {
+                    due.get_or_insert(now);
+                }
+                if !pending.transactions.is_empty() {
+                    pending.disk_due.get_or_insert(now);
+                }
+                // 槽已清空但记录文件删除失败时，已没有凭据期限可唤醒写入线程。
+                retry_at = cleanup.deadline().or_else(|| restored.then_some(now));
             }
             Some(Command::Commit(draft, reply)) => {
                 let plugin = draft.plugin.clone();
@@ -833,8 +1028,7 @@ fn run(
                             router.set_undo(Some(item.notice.clone()));
                             deleted.push_back(item);
                         }
-                        router.report_writer_error(None);
-                        router.notify_diagnostics();
+                        accepted();
                         effective
                     });
                 let _ = reply.send(result);
@@ -854,13 +1048,19 @@ fn run(
                 })();
                 let _ = reply.send(result);
             }
+            #[cfg(test)]
             Some(Command::Settings(plugin, reply)) => {
-                let scope = ["plugins".to_owned(), plugin.clone(), "settings".to_owned()];
-                let result = read_document(path).and_then(|mut table| {
-                    pending.overlay(&mut table, |_, e| overlap(&scope, &e.keys))?;
-                    Ok(settings(&table, &plugin)?.cloned().unwrap_or_default())
-                });
-                let _ = reply.send(result);
+                let _ = reply.send(pending.settings_overrides(path, &plugin));
+            }
+            Some(Command::Secret {
+                plugin,
+                key,
+                expected_slot,
+                value,
+                reply,
+            }) => {
+                let _ =
+                    reply.send(pending.secret(path, router, &plugin, &key, expected_slot, value));
             }
             Some(Command::Flush(reply)) => {
                 let _ = reply.send(pending.flush(path, validate, &on_live, &on_error));

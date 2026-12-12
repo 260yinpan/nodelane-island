@@ -18,6 +18,9 @@ use island_core::{
 };
 use std::sync::Arc;
 
+#[path = "prefs_ui/channel_status.rs"]
+mod channel_status;
+
 fn plugin(id: &str, priority: u8) -> Plugin {
     Plugin {
         id: id.into(),
@@ -30,7 +33,6 @@ fn plugin(id: &str, priority: u8) -> Plugin {
         icon: None,
         image: None,
         policy: PluginPolicy::default(),
-        channel_meta: Default::default(),
         schema: Default::default(),
         settings: Default::default(),
         secrets: Default::default(),
@@ -39,6 +41,7 @@ fn plugin(id: &str, priority: u8) -> Plugin {
         health: PluginHealth::Running,
         generation: Some(1),
         listens_to_settings: true,
+        dynamic_preferences: false,
         preview: true,
         log: String::new(),
     }
@@ -282,6 +285,88 @@ fn all_channel_actions_use_effective_policy_and_no_placeholder_preview() {
     w.send(Input::Move(x, y));
     assert!(w.has("未提供预览视图"));
     assert!(!w.draw().iter().any(|d| matches!(d, Draw::Preview { .. })));
+}
+
+#[test]
+fn end_then_arrow_cannot_change_a_hidden_channel_even_in_one_message_batch() {
+    let mut p = plugin("sample", 50);
+    p.policy.channels = (0..10)
+        .map(|i| (format!("ch-{i}").into(), ChannelPolicy::DEFAULT_ACTIVITY))
+        .collect();
+    let mut w = Window::new(880., 480., vec![p]);
+    w.choose("打扰与渠道");
+    w.choose("收起打扰等级说明");
+    let first = ChannelId::new("sample", "ch-0");
+    for (redraw, modifiers, neighbor) in [(true, 0, "关闭"), (false, 4, "常驻")] {
+        w.choose("按需");
+        assert!(matches!(
+            w.actions().as_slice(),
+            [Command::Channel(key, ChannelEdit::Resident(Residency::OnDemand))] if *key == first
+        ));
+        w.send(Input::Key {
+            vk: 35,
+            modifiers: 0,
+        });
+        if redraw {
+            assert!(!w.has("ch-0"));
+        }
+        w.key(39);
+        assert!(w.actions().is_empty());
+        assert!(w.has("ch-9"));
+        w.send(Input::Key { vk: 9, modifiers });
+        assert!(w.has("ch-0"));
+        let target = w.label(neighbor);
+        assert!(w.draw().iter().any(
+            |d| matches!(d, Draw::Rect { rect, stroke: Some((_, 2.)), .. } if *rect == target)
+        ));
+        assert!(w.actions().is_empty());
+    }
+    // 按下后翻页，仍在原处松手也不能按上一帧的命中区域触发。
+    let (x, y) = w.label("按需").center();
+    w.send(Input::Down(x, y));
+    w.send(Input::Key {
+        vk: 34,
+        modifiers: 0,
+    });
+    w.send(Input::Up(x, y));
+    assert!(!w.has("ch-0"));
+    assert!(w.actions().is_empty());
+    w.key(33);
+    w.key(39);
+    assert!(matches!(
+        w.actions().as_slice(),
+        [Command::Channel(key, ChannelEdit::Resident(Residency::Off))] if *key == first
+    ));
+}
+
+#[test]
+fn hidden_plugin_switch_is_inert_and_page_keys_stay_in_the_list() {
+    let mut w = Window::new(
+        880.,
+        480.,
+        (0..12).map(|i| plugin(&format!("row-{i}"), 50)).collect(),
+    );
+    w.choose("插件");
+    w.choose("row-0");
+    w.actions();
+    // Tab 移到同一行的开关，在重绘前滚动，不能被 Tab 的待定位请求拉回。
+    w.send(Input::Key {
+        vk: 9,
+        modifiers: 0,
+    });
+    w.send(Input::Wheel {
+        x: 300.,
+        y: 300.,
+        lines: -100.,
+    });
+    w.key(32);
+    assert!(w.has("row-11"));
+    w.key(13);
+    assert!(w.actions().is_empty());
+    w.key(36);
+    assert!(!w.has("row-11"));
+    w.key(32);
+    assert!(matches!(w.actions().as_slice(), [Command::Enable(key, _)] if &**key == "row-0"));
 }
 
 #[test]
@@ -530,6 +615,9 @@ fn scrolling_past_a_focused_edit_keeps_its_commit_target_until_the_native_blur()
             .iter()
             .any(|d| matches!(d, Draw::Edit(e) if e.id == edit.id))
     );
+    w.key(13);
+    assert!(w.actions().is_empty());
+    w.key(27);
     w.send(Input::Commit(edit.id));
     w.send(Input::Blur);
     assert!(
@@ -584,7 +672,7 @@ fn late_channel_target_scrolls_to_the_named_row_and_protects_both_host_tabs() {
             p.policy
                 .channels
                 .insert(name.as_str().into(), ChannelPolicy::DEFAULT_ALERT);
-            p.channel_meta.insert(
+            p.policy.channel_meta.insert(
                 name.as_str().into(),
                 ChannelMeta {
                     label: Some(format!("提示 {i}").into()),
@@ -745,6 +833,27 @@ fn hotkey_errors_are_local_and_config_lock_covers_click_and_keyboard() {
 }
 
 #[test]
+fn scrolling_away_from_the_recorder_stops_key_capture() {
+    let mut w = Window::new(880., 480., vec![]);
+    w.choose("岛与环境");
+    w.key(35);
+    w.choose("Win + Alt + I");
+    assert!(w.ui.recording());
+    w.send(Input::Wheel {
+        x: 600.,
+        y: 300.,
+        lines: 100.,
+    });
+    assert!(!w.ui.recording());
+    assert!(!w.has("请按下快捷键组合…"));
+    w.send(Input::Key {
+        vk: b'J'.into(),
+        modifiers: 2,
+    });
+    assert!(w.actions().is_empty());
+}
+
+#[test]
 fn focus_ring_tracks_offscreen_items_and_all_springs_stop_on_reduced_motion() {
     let mut w = Window::new(880., 480., vec![]);
     let highlight = Color::rgb(0x00ff00);
@@ -818,8 +927,7 @@ fn master_and_detail_scroll_independently_and_content_shrink_clamps_in_one_frame
     assert!(w.has("编辑 config.toml"));
 }
 
-#[test]
-fn static_edit_survives_reload_and_keyboard_can_adopt_before_committing() {
+fn text_plugin() -> Plugin {
     let mut p = plugin("static", 20);
     p.schema = SettingsSchema::new(vec![(
         "title".into(),
@@ -837,7 +945,54 @@ fn static_edit_survives_reload_and_keyboard_can_adopt_before_committing() {
     )])
     .unwrap();
     p.settings = p.schema.defaults();
-    let mut w = Window::new(880., 1000., vec![p]);
+    p
+}
+
+#[test]
+fn mounting_shows_host_channels_and_diagnostics_but_no_disposable_edit() {
+    let mut w = Window::new(1120., 900., vec![text_plugin()]);
+    w.state.plugins[0].dynamic_preferences = true;
+    w.choose("插件");
+    assert!(!w.has("标题"));
+    w.state.session = Some(Session {
+        plugin: "static".into(),
+        id: 7,
+        page: None,
+        error: None,
+    });
+    assert!(!w.has("标题"));
+    assert!(
+        !w.draw()
+            .iter()
+            .any(|d| matches!(d, Draw::Edit(e) if e.kind == EditKind::Text))
+    );
+    assert!(w.has("正在加载"));
+    w.actions();
+    w.choose("按需");
+    assert!(matches!(
+        w.actions().as_slice(),
+        [Command::Channel(
+            _,
+            ChannelEdit::Resident(Residency::OnDemand)
+        )]
+    ));
+    w.choose("运行与诊断");
+    assert!(w.has("过滤日志"));
+    w.state.session.as_mut().unwrap().page = Some(page("动态值"));
+    assert!(w.has("过滤日志"));
+    w.choose("业务页一");
+    assert_eq!(w.edit(EditKind::Text).value, "动态值");
+
+    let session = w.state.session.as_mut().unwrap();
+    session.page = None;
+    session.error = Some("无法加载插件偏好页".into());
+    assert!(w.has("偏好页出现告警"));
+    assert_eq!(w.edit(EditKind::Text).value, "原值");
+}
+
+#[test]
+fn static_edit_survives_reload_and_keyboard_can_adopt_before_committing() {
+    let mut w = Window::new(880., 1000., vec![text_plugin()]);
     w.choose("插件");
     w.actions();
     let key = w.edit(EditKind::Text).id;

@@ -8,7 +8,7 @@ pub(crate) use config::validate_edits;
 use island_core::{
     HotkeyConfig, MonitorPolicy,
     arbiter::PluginPolicy,
-    prefs::{ChannelMeta, PluginIcon, SettingValue, SettingsSchema},
+    prefs::{PluginIcon, SettingValue, SettingsSchema},
     stage::ReducedMotionPolicy,
 };
 use mlua::{IntoLua, Lua, Table, Value};
@@ -33,7 +33,6 @@ pub struct PluginSpec {
     pub description: Option<String>,
     pub icon: Option<PluginIcon>,
     pub schema: SettingsSchema,
-    pub channel_meta: BTreeMap<Arc<str>, ChannelMeta>,
     pub settings_diagnostics: Vec<OverrideDiagnostic>,
     id_line: usize,
     /// Absolute path of the single file or directory plugin's init.lua.
@@ -163,14 +162,15 @@ impl DiscoveryError {
 /// Scan the default directory first, then additional directories in configuration order.
 /// For duplicate ids, the first valid entry wins. Entries within a directory are sorted by path.
 pub fn discover(config_dir: &Path) -> Result<Discovery, DiscoveryError> {
-    discover_watching(config_dir, None, |_| Ok(()))
+    discover_watching(config_dir, None, &[], |_| Ok(())).map(|(found, _)| found)
 }
 
 pub(crate) fn discover_watching(
     config_dir: &Path,
     pending: Option<String>,
+    previous: &[PluginSpec],
     mut watch: impl FnMut(&[PathBuf]) -> io::Result<()>,
-) -> Result<Discovery, DiscoveryError> {
+) -> Result<(Discovery, Vec<String>), DiscoveryError> {
     let root = std::path::absolute(config_dir).map_err(|e| DiscoveryError::at(config_dir, e))?;
     let path = root.join("config.toml");
     let default_dir = root.join("plugins");
@@ -201,7 +201,25 @@ pub(crate) fn discover_watching(
             }
         }
     }
-    Ok(Discovery {
+    let mut removed = Vec::new();
+    for old in previous {
+        if plugins.contains_key(&old.id) {
+            continue;
+        }
+        if !rejected
+            .iter()
+            .any(|entry| entry.retains_source(&old.source))
+        {
+            removed.push(old.id.clone());
+        } else if old.policy.enabled && config.explicitly_disabled(&old.id) {
+            // 坏 Header 或错误的 Channel 只保留上次有效快照，不能阻止用户停用旧代。
+            // 反向启用仍须通过完整发现，绝不拿旧脚本重启。
+            let mut disabled = old.clone();
+            disabled.policy.enabled = false;
+            plugins.insert(disabled.id.clone(), disabled);
+        }
+    }
+    let found = Discovery {
         plugins: plugins.into_values().collect(),
         idle_visible: config.idle_visible,
         monitor_policy: config.monitor_policy,
@@ -213,7 +231,8 @@ pub(crate) fn discover_watching(
         plugin_dirs: config.plugin_dirs,
         luals_synced,
         rejected,
-    })
+    };
+    Ok((found, removed))
 }
 
 fn install_luals(dir: &Path) -> bool {
@@ -407,6 +426,25 @@ pub(crate) fn settings_value(lua: &Lua, value: &toml::Value) -> mlua::Result<Val
             Ok(Value::Table(array))
         }
         toml::Value::Table(table) => settings_table(lua, table).map(Value::Table),
+    }
+}
+
+pub(crate) fn same_settings(a: &toml::Table, b: &toml::Table) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .all(|(k, v)| b.get(k).is_some_and(|v2| same_toml(v, v2)))
+}
+
+/// TOML 允许嵌套 NaN，重扫、实时投递与写回必须一致地把未改动的 NaN 视为相同值。
+pub fn same_toml(a: &toml::Value, b: &toml::Value) -> bool {
+    use toml::Value;
+    match (a, b) {
+        (Value::Float(a), Value::Float(b)) => a == b || (a.is_nan() && b.is_nan()),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_toml(a, b))
+        }
+        (Value::Table(a), Value::Table(b)) => same_settings(a, b),
+        _ => a == b,
     }
 }
 

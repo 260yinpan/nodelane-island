@@ -211,7 +211,13 @@ impl Window {
                 key,
                 expected_slot,
                 value,
-            } => runtime.secret(&plugin, &key, &expected_slot, value)?,
+            } => {
+                runtime.writable()?;
+                runtime
+                    .writers
+                    .config
+                    .secret(plugin, key, expected_slot, value)?;
+            }
             Command::Undo(id) => {
                 runtime.writable()?;
                 runtime.writers.config.undo(id)?;
@@ -226,8 +232,7 @@ impl Window {
                 self.state.environment.autostart = enabled;
             }
             Command::Hotkey(config) => runtime.hotkey(&self.controls.ui, config)?,
-            Command::AddDirectoryPath(path) => runtime.add_directory(path)?,
-            Command::PluginDirs(dirs) => runtime.directories(dirs)?,
+            Command::PluginDirs(edit) => runtime.directory(edit)?,
             Command::Open(open) => open_location(open)?,
             Command::Accessibility | Command::AddDirectory => bail!("此操作需要偏好窗口"),
         }

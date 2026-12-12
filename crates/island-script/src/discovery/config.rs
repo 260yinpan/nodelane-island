@@ -132,6 +132,15 @@ impl Config {
         Ok(config)
     }
 
+    pub(super) fn explicitly_disabled(&self, id: &str) -> bool {
+        self.plugins
+            .as_ref()
+            .and_then(|p| p.get(id))
+            .and_then(|p| p.get("enabled"))
+            .and_then(Item::as_bool)
+            == Some(false)
+    }
+
     pub(super) fn apply(&self, plugin: &mut PluginSpec, path: &Path) -> Result<(), ReadError> {
         let Some(item) = self.plugins.as_ref().and_then(|p| p.get(&plugin.id)) else {
             return Ok(());

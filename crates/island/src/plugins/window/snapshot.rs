@@ -96,10 +96,6 @@ fn plugin(diagnostic: PluginDiagnostics, file: Option<&Table>, last: Option<&Plu
             }
         }
     }
-    let running = matches!(
-        diagnostic.health,
-        PluginHealth::Running | PluginHealth::Warning { .. }
-    );
     Plugin {
         id: spec.id.as_str().into(),
         name: spec.name.clone(),
@@ -111,7 +107,6 @@ fn plugin(diagnostic: PluginDiagnostics, file: Option<&Table>, last: Option<&Plu
         icon: spec.icon.clone(),
         image,
         policy: spec.policy.clone(),
-        channel_meta: spec.channel_meta.clone(),
         schema: spec.schema.clone(),
         settings,
         secrets,
@@ -129,7 +124,8 @@ fn plugin(diagnostic: PluginDiagnostics, file: Option<&Table>, last: Option<&Plu
         health: diagnostic.health,
         generation: diagnostic.generation,
         listens_to_settings: diagnostic.listens_to_settings,
-        preview: running && diagnostic.capabilities.preview,
+        dynamic_preferences: diagnostic.capabilities.preferences,
+        preview: diagnostic.capabilities.preview,
         log,
     }
 }
@@ -165,6 +161,12 @@ impl Window {
         environment.plugin_dirs = globals.plugin_dirs;
         environment.luals_synced = globals.luals_synced;
         environment.hotkey = globals.hotkey;
+        let hotkey = self.controls.ui.hotkey_status();
+        environment.active_hotkey = match hotkey {
+            HotkeyStatus::Registered(key) => Some(key),
+            HotkeyStatus::Conflict { active, .. } => active,
+            HotkeyStatus::Disabled => None,
+        };
         environment.hotkey_error = globals
             .hotkey_error
             .map(|error| {
@@ -174,9 +176,7 @@ impl Window {
                 format!("config.toml 中的快捷键无效{at}，沿用上次有效快捷键")
             })
             .or_else(|| {
-                if let HotkeyStatus::Conflict { requested, active } =
-                    self.controls.ui.hotkey_status()
-                {
+                if let HotkeyStatus::Conflict { requested, active } = hotkey {
                     let suffix = active.map_or_else(
                         || "暂无可用快捷键".into(),
                         |key| format!("保留原快捷键 {key}"),
@@ -217,10 +217,17 @@ impl Window {
         } else {
             None
         };
-        state.plugins = snapshot
+        let plugins: Vec<_> = snapshot
             .plugins
             .into_iter()
-            .map(|p| {
+            .map(|mut p| {
+                // 停用策略可能先于旧代退役到达，不能再向窗口公布它的动态页或预览能力。
+                if !matches!(
+                    p.health,
+                    PluginHealth::Running | PluginHealth::Warning { .. }
+                ) {
+                    p.capabilities = Default::default();
+                }
                 let last = state
                     .plugins
                     .iter()
@@ -228,5 +235,17 @@ impl Window {
                 plugin(p, file.as_ref(), last)
             })
             .collect();
+        // 全局「打扰与渠道」没有选中会话；试发失败只随发起它的运行代次保留。
+        if let Some((id, _)) = &state.trial_error {
+            let generation = |list: &[Plugin]| {
+                list.iter()
+                    .find(|p| p.id == id.plugin && p.preview)
+                    .and_then(|p| p.generation)
+            };
+            if generation(&plugins).is_none_or(|g| Some(g) != generation(&state.plugins)) {
+                state.trial_error = None;
+            }
+        }
+        state.plugins = plugins;
     }
 }

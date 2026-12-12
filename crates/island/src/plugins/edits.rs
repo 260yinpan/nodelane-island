@@ -8,9 +8,12 @@ use island_core::{
         ChannelId, ChannelPolicy, DEFAULT_ACTIVITY_CHANNEL, DEFAULT_ALERT_CHANNEL,
         InterruptionLevel, Residency,
     },
-    prefs::{SettingKind, SettingValue, window::ChannelEdit},
+    prefs::{
+        SettingKind, SettingValue,
+        window::{ChannelEdit, DirectoryEdit},
+    },
 };
-use island_script::{Credentials, PluginSpec, setting_from_toml, setting_to_toml};
+use island_script::{PluginSpec, setting_to_toml};
 use island_win::{HotkeyStatus, InputSender};
 use std::{path::PathBuf, sync::Arc};
 use toml::Value;
@@ -160,42 +163,6 @@ impl Runtime {
         Ok(())
     }
 
-    pub(super) fn secret(
-        &self,
-        id: &str,
-        key: &str,
-        expected_slot: &str,
-        value: Option<String>,
-    ) -> Result<()> {
-        self.writable()?;
-        let spec = self.spec(id)?;
-        let setting = spec.schema.get(key).context("凭据设置项已移除")?;
-        // 命令入队后，外部编辑或尚未落盘的覆盖都可能让同一个键改指另一个槽。
-        // 不能只查 WatchSet 上次发布的 spec，清除与替换必须在访问凭据库前做相同核对。
-        let overrides = self
-            .writers
-            .config
-            .settings_overrides(id)
-            .map_err(|_| anyhow::anyhow!("无法读取当前凭据引用"))?;
-        let settings = spec
-            .validate_settings(&overrides)
-            .map_err(|_| anyhow::anyhow!("请先修复插件设置中的无效值"))?;
-        let reference = settings
-            .get(key)
-            .map(setting_from_toml)
-            .context("缺少凭据引用")?;
-        let slot = setting.secret_slot(key, &reference).context("凭据槽无效")?;
-        ensure!(slot == expected_slot, "凭据引用已变更，请重新确认后操作");
-        let credentials = Credentials::for_plugin(id)?;
-        match value {
-            Some(secret) => credentials.set(slot, secret.as_bytes()),
-            None => credentials.delete(slot).map(drop),
-        }
-        .map_err(|_| anyhow::anyhow!("无法更新本机凭据，请核对凭据引用和输入长度"))?;
-        self.routes.notify_diagnostics();
-        Ok(())
-    }
-
     pub(super) fn idle_visible(&self, visible: bool) -> Result<()> {
         self.submit(vec![edit(&["idle_visible"], true, visible)])
     }
@@ -250,29 +217,54 @@ impl Runtime {
         })
     }
 
-    pub(super) fn add_directory(&self, path: PathBuf) -> Result<()> {
-        ensure!(path.is_dir(), "请选择有效的插件目录");
-        let mut dirs: Vec<PathBuf> = self
-            .writers
-            .config
-            .overrides()?
-            .remove("plugin_dirs")
+    pub(super) fn directory(&self, change: DirectoryEdit) -> Result<()> {
+        // 同一快照可连续发出多条命令，每次都在手写配置叠加待写编辑后重新定位。
+        let original = self.writers.config.overrides()?.remove("plugin_dirs");
+        let mut dirs: Vec<PathBuf> = original
+            .clone()
             .map(Value::try_into)
             .transpose()?
             .unwrap_or_default();
-        let root = tray::app_dir()?;
-        let new = path.canonicalize()?;
-        ensure!(
-            !std::iter::once(root.join("plugins"))
-                .chain(dirs.iter().map(|d| root.join(d)))
-                .any(|dir| dir.canonicalize().is_ok_and(|existing| existing == new)),
-            "已包含此插件目录"
-        );
-        dirs.push(path);
-        self.directories(dirs)
-    }
+        let index = |path: &PathBuf| -> Result<usize> {
+            let i = dirs
+                .iter()
+                .position(|dir| dir == path)
+                .context("插件目录已移除")?;
+            ensure!(
+                !dirs[i + 1..].contains(path),
+                "插件目录重复，请先在 config.toml 中修正"
+            );
+            Ok(i)
+        };
+        match change {
+            DirectoryEdit::Add(path) => {
+                let root = tray::app_dir()?;
+                let new = root.join(&path);
+                ensure!(new.is_dir(), "请选择有效的插件目录");
+                let new = new.canonicalize()?;
+                ensure!(
+                    !std::iter::once(root.join("plugins"))
+                        .chain(dirs.iter().map(|d| root.join(d)))
+                        .any(|dir| dir.canonicalize().is_ok_and(|existing| existing == new)),
+                    "已包含此插件目录"
+                );
+                dirs.push(path);
+            }
+            DirectoryEdit::MoveUp(path) => {
+                let i = index(&path)?;
+                ensure!(i > 0, "插件目录已在首位");
+                dirs.swap(i, i - 1);
+            }
+            DirectoryEdit::MoveDown(path) => {
+                let i = index(&path)?;
+                ensure!(i + 1 < dirs.len(), "插件目录已在末位");
+                dirs.swap(i, i + 1);
+            }
+            DirectoryEdit::Remove(path) => {
+                dirs.remove(index(&path)?);
+            }
+        }
 
-    pub(super) fn directories(&self, dirs: Vec<PathBuf>) -> Result<()> {
         let paths = dirs
             .iter()
             .map(|dir| {
@@ -281,10 +273,11 @@ impl Runtime {
                 Ok(Value::from(path))
             })
             .collect::<Result<Vec<_>>>()?;
-        self.submit(vec![edit(
-            &["plugin_dirs"],
-            Value::Array(vec![]),
-            Value::Array(paths),
-        )])
+        // 路径解析可能耗时，留在偏好后台线程；让写入器在受理时再核对原值。
+        let change = edit(&["plugin_dirs"], Value::Array(vec![]), Value::Array(paths));
+        self.writable()?;
+        self.writers.config.submit_if_current(change, original)?;
+        self.supervisor.refresh_preferences();
+        Ok(())
     }
 }

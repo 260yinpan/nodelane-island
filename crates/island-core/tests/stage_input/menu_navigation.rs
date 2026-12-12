@@ -47,7 +47,7 @@ fn action(h: &mut Host, expected: MenuAction) {
     );
 }
 
-fn ring(h: &Host, rect: Rect, radius: f32) {
+pub(super) fn ring(h: &Host, rect: Rect, radius: f32) {
     let ring = h.stage.focus_ring().expect("focus ring");
     let r = ring.contour.rect();
     near(r.x, rect.x - 3.);

@@ -6,7 +6,10 @@ impl<M: TextMeasurer> Stage<M> {
         self.body(blob).into_iter().flat_map(move |b| {
             b.segments.iter().map(move |s| {
                 let mut segment = b.segment(s, self.reduced);
-                if self.frame.high_contrast.is_some() {
+                if matches!(s.owner, Owner::Overflow(_)) {
+                    // 更多入口只有点组自身变亮，任何模式都不绘制按钮底。
+                    segment.surface_alpha = 0.;
+                } else if self.frame.high_contrast.is_some() {
                     segment.surface_alpha = f32::from(s.feedback.target > 0.)
                         * (b.hidden.value * b.opacity.value).clamp(0., 1.);
                 }
@@ -85,8 +88,8 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     fn segment_layout(&mut self, owner: &Owner, form: Form) -> Arc<Layout> {
-        if let Form::Overflow(count) = form {
-            return self.overflow_layout(count);
+        if matches!(form, Form::Overflow(_) | Form::Selector) {
+            return self.more.clone();
         }
         let peer = match owner {
             Owner::Activity(id) => LayoutPeer::Match(Form::Expanded(
@@ -136,10 +139,12 @@ impl<M: TextMeasurer> Stage<M> {
             .or_else(|| self.focus.get(&anchor))
             .cloned()
             .map(Owner::Activity);
+        // 展开单元由 fold_tail 保留；轮换时仍须把完整单元的位置让给新焦点。
         hover
-            .or(expanded.filter(|_| !minimal))
-            .or(focus.as_ref())
-            .and_then(|o| owners.iter().position(|v| v == o))
+            .into_iter()
+            .chain(focus.as_ref())
+            .chain(expanded.filter(|_| !minimal))
+            .find_map(|o| owners.iter().position(|v| v == o))
             .unwrap_or_else(|| {
                 (0..owners.len())
                     .max_by_key(|&i| (self.arbiter.priority(&owners[i]), std::cmp::Reverse(i)))
@@ -158,9 +163,18 @@ impl<M: TextMeasurer> Stage<M> {
             Anchor::Dock => self.viewport.dock_limit(),
             Anchor::Detached(_) => self.viewport.detached_limit(),
         };
+        // 正文展开时移除入口，让迁移与锚点吸收只看 Activity 自身。
+        let selector = anchor == Anchor::Dock
+            && self.arbiter.allows_anchor_click()
+            && self.arbiter.demand_candidates().len() >= 2
+            && self.arbiter.on_demand().last().is_some_and(
+                |id| !matches!(expanded, Some((Owner::Activity(owner), _)) if owner == id),
+            );
         match owners.len() {
             0 => return (Vec::new(), Size::new(96., 24.)),
             1 => {
+                let entry =
+                    selector.then(|| self.segment_plan(Owner::Overflow(anchor), Form::Selector));
                 let form = if self.preview_minimal
                     || self
                         .drag
@@ -169,13 +183,22 @@ impl<M: TextMeasurer> Stage<M> {
                 {
                     Form::Minimal
                 } else {
-                    Form::compact(CompactKind::Single, budget)
+                    // 单项仍用原 Compact 留白；先给尾部入口留位，再截断正文。
+                    let extra = entry.as_ref().map_or(0., |e| e.layout.size.width + 4.);
+                    Form::compact(CompactKind::Single, budget.min(320.) - extra)
                 };
                 let mut p = self.segment_plan(owners.pop().expect("one Segment"), form);
                 if let Some((_, tier)) = expanded {
                     p.layout = self.layout(&p.owner, form, LayoutPeer::Omit(tier));
                 }
                 let size = p.layout.size;
+                if let Some(mut entry) = entry {
+                    let width = size.width + 4. + entry.layout.size.width;
+                    // 正文与入口的热区同高，两侧端盖各留 4 DIP，正文内容仍按单项居中。
+                    p.rect = Rect::new(4. - width * 0.5, -13., size.width - 8., 26.);
+                    entry.rect = Rect::new(p.rect.right() + 4., -13., entry.layout.size.width, 26.);
+                    return (vec![p, entry], Size::new(width, 34.));
+                }
                 p.rect = Rect::around(Point::default(), size);
                 // 预览只展示一个同舱单元，仍保留胶囊两侧各 4 DIP 的外缘。
                 let capsule = if self.preview_minimal {
@@ -187,13 +210,26 @@ impl<M: TextMeasurer> Stage<M> {
             }
             _ => {}
         }
-        let focus = self.focus_index(anchor, &owners, expanded.map(|(o, _)| o));
+        let mut focus = self.focus_index(anchor, &owners, expanded.map(|(o, _)| o));
         let count = owners.len();
         let mut plans: Vec<_> = owners
             .into_iter()
             .enumerate()
             .map(|(i, o)| self.segment_plan(o, Form::segment(i == 0, i + 1 == count, budget)))
             .collect();
+        if selector
+            && let Some(i) = plans.iter().position(|p| {
+                matches!(&p.owner, Owner::Activity(id) if Some(id) == self.arbiter.on_demand().last())
+            })
+        {
+            // 按需项不一定排在 Dock 末尾；宿主入口紧跟正文，不能成为滚轮焦点。
+            if i + 1 == count {
+                self.change_form(&mut plans[i], Form::segment(i == 0, false, budget));
+            }
+            let entry = self.segment_plan(Owner::Overflow(anchor), Form::Selector);
+            plans.insert(i + 1, entry);
+            focus += usize::from(i < focus);
+        }
         let peek = self.peek_origin.filter(|_| {
             expanded.is_none()
                 && self
@@ -297,7 +333,7 @@ impl<M: TextMeasurer> Stage<M> {
             return;
         }
         let mut order: Vec<_> = (0..plans.len())
-            .filter(|&i| i != focus && !matches!(plans[i].owner, Owner::Alert(_)))
+            .filter(|&i| i != focus && matches!(plans[i].owner, Owner::Activity(_)))
             .collect();
         order.sort_unstable_by_key(|&i| {
             (self.arbiter.priority(&plans[i].owner), std::cmp::Reverse(i))
@@ -341,18 +377,46 @@ impl<M: TextMeasurer> Stage<M> {
         expanded: Option<&Owner>,
     ) {
         let protected = plans[focus].owner.clone();
-        let mut end = plans.len();
-        let mut count = 0;
-        while let Some(i) = plans[..end].iter().rposition(|p| {
+        let temporary = self
+            .arbiter
+            .on_demand()
+            .last()
+            .cloned()
+            .map(Owner::Activity);
+        let removable = |p: &SegmentPlan| {
+            // 悬停其他 Minimal 时按需项可以收窄，但始终保留它的独立命中区。
             p.owner != protected
                 && Some(&p.owner) != expanded
-                && !matches!(p.owner, Owner::Alert(_))
-        }) {
+                && Some(&p.owner) != temporary.as_ref()
+                && matches!(p.owner, Owner::Activity(_))
+        };
+        if let Some(i) = plans.iter().position(|p| p.form == Form::Selector) {
+            let extra = plans[i].layout.size.width + 4.;
+            let body = &mut plans[i - 1];
+            let room = body.layout.size.width - (width - budget);
+            if width - extra <= budget && room >= 26. {
+                // 原来无需折叠时先截断正文，始终给更多入口留足宽度。
+                self.change_form(body, Form::segment(i == 1, false, room));
+                return;
+            }
+            let entry = plans.remove(i);
+            width -= extra;
+            if !plans.iter().any(removable) {
+                // 仅剩不可折叠的单元（如 peek 和当前项），在入口以外平分空间。
+                self.share_width(plans, budget - extra, false);
+                plans.insert(i, entry);
+                return;
+            }
+            // 已有折叠时只保留右端三点，移出的入口和待命项不计入折叠数。
+        }
+        let mut end = plans.len();
+        let mut count = 0;
+        while let Some(i) = plans[..end].iter().rposition(removable) {
             let removed = plans.remove(i);
             width -= removed.layout.size.width + 4.;
             end = i;
             count += 1;
-            // The right end now belongs to the counter.
+            // 右端留给三点，最后一个正文不再占用端盖。
             let last = plans.len() - 1;
             for i in [Some(0), (last != 0).then_some(last)].into_iter().flatten() {
                 let p = &mut plans[i];
@@ -363,40 +427,36 @@ impl<M: TextMeasurer> Stage<M> {
                     width += p.layout.size.width;
                 }
             }
-            if width + self.overflow_layout(count).size.width + 4. <= budget {
+            if width + self.more.size.width + 4. <= budget {
                 break;
             }
         }
-        let counter =
+        let entry =
             (count > 0).then(|| self.segment_plan(Owner::Overflow(anchor), Form::Overflow(count)));
-        let extra = counter.as_ref().map_or(0., |p| p.layout.size.width + 4.);
+        let extra = entry.as_ref().map_or(0., |p| p.layout.size.width + 4.);
         if width + extra > budget {
-            let n = plans.len();
-            let minimal = plans.iter().filter(|p| p.form == Form::Minimal).count();
-            if n > minimal {
-                let share = (budget - extra - 4. - 4. * n as f32 - 26. * minimal as f32)
-                    / (n - minimal) as f32;
-                for (i, p) in plans
-                    .iter_mut()
-                    .enumerate()
-                    .filter(|(_, p)| matches!(p.form, Form::Compact(..)))
-                {
-                    self.change_form(p, Form::segment(i == 0, i + 1 == n && count == 0, share));
-                }
-            }
+            self.share_width(plans, budget - extra, count == 0);
         }
-        plans.extend(counter);
+        plans.extend(entry);
     }
 
-    fn overflow_layout(&mut self, count: usize) -> Arc<Layout> {
-        self.counters
-            .entry(count)
-            .or_insert_with(|| Arc::new(layout::overflow(count, &self.measurer)))
-            .clone()
+    fn share_width(&mut self, plans: &mut [SegmentPlan], budget: f32, last_at_edge: bool) {
+        let n = plans.len();
+        let minimal = plans.iter().filter(|p| p.form == Form::Minimal).count();
+        if n > minimal {
+            let share = (budget - 4. - 4. * n as f32 - 26. * minimal as f32) / (n - minimal) as f32;
+            for (i, p) in plans
+                .iter_mut()
+                .enumerate()
+                .filter(|(_, p)| matches!(p.form, Form::Compact(..)))
+            {
+                self.change_form(p, Form::segment(i == 0, i + 1 == n && last_at_edge, share));
+            }
+        }
     }
 
     pub(super) fn update_density(&mut self) {
-        if self.menu_open() {
+        if self.menu_open() || self.selector_open() {
             return;
         }
         let new = self
@@ -404,6 +464,8 @@ impl<M: TextMeasurer> Stage<M> {
             .as_ref()
             .filter(|h| {
                 self.hover_at.is_none()
+                    // 防抖到期或窗口区域变化产生的同坐标移动，不能把轮换焦点抢回去。
+                    && !self.stationary_wheel
                     && self.drag.is_none()
                     && self.arbiter.allows_anchor_click()
                     && self.stationary_click.is_none_or(|(id, _)| id != h.blob)
@@ -454,24 +516,31 @@ impl<M: TextMeasurer> Stage<M> {
         }
         let Some(seat) =
             self.arbiter
-                .rotate_seat(anchor, residents, current.as_ref(), reverse, self.now)
+                .select_seat(anchor, residents, current.as_ref(), reverse, self.now)
         else {
             return;
         };
+        self.wheel_at = self.now.saturating_add(Duration::from_millis(140));
+        if !self.reduced
+            && let Some(b) = self.body_mut(&BlobId::Anchor(anchor))
+        {
+            b.nudge.target = if reverse { -6. } else { 6. };
+        }
+        self.focus_seat(anchor, seat);
+    }
+
+    pub(super) fn focus_seat(&mut self, anchor: Anchor, seat: WheelSeat) {
+        self.stationary_wheel = true;
         self.density_hover = None;
         self.peek_origin = None;
         match seat {
-            WheelSeat::Activity(id) if overflow => {
+            // 临时单元的焦点随 Arbiter 归还，不能在切回常驻后复活。
+            WheelSeat::Activity(id) if !self.arbiter.on_demand().contains(&id) => {
                 self.focus.insert(anchor, id);
             }
             _ => {
                 self.focus.remove(&anchor);
             }
-        }
-        if !self.reduced
-            && let Some(b) = self.body_mut(&BlobId::Anchor(anchor))
-        {
-            b.nudge.target = if reverse { -6. } else { 6. };
         }
         if !self.placements.is_empty() {
             self.update_parking();
@@ -495,6 +564,7 @@ impl Form {
             Self::Compact(..) => SegmentKind::Compact,
             Self::Minimal => SegmentKind::Minimal,
             Self::Overflow(n) => SegmentKind::Overflow(n),
+            Self::Selector => SegmentKind::Selector,
             Self::Expanded(_) => unreachable!("only anchors have Segments"),
         }
     }

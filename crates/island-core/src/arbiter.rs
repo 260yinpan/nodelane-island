@@ -1,5 +1,5 @@
 //! Event-driven arbitration of the Dock and its single attached expansion (ADR-0008).
-use crate::{activity::*, scene::Anchor};
+use crate::{activity::*, prefs::ChannelMeta, scene::Anchor};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -67,6 +67,7 @@ pub struct PluginPolicy {
     pub enabled: bool,
     pub priority: Option<u8>,
     pub channels: BTreeMap<Arc<str>, ChannelPolicy>,
+    pub channel_meta: BTreeMap<Arc<str>, ChannelMeta>,
     pub overrides: BTreeMap<Arc<str>, ChannelOverride>,
 }
 
@@ -77,6 +78,7 @@ impl Default for PluginPolicy {
             enabled: true,
             priority: None,
             channels: BTreeMap::new(),
+            channel_meta: BTreeMap::new(),
             overrides: BTreeMap::new(),
         }
     }
@@ -137,12 +139,13 @@ pub struct Arbiter {
     // Within a level, storage order is FIFO. A paused banner keeps its position at the head.
     alerts: Vec<Alert>,
     arrival: u64,
+    // 候选按 Priority 排序；临时显示项另存，整组归位时可能同时显示多项。
+    demand_candidates: Vec<ActivityId>,
     on_demand: Vec<ActivityId>,
     return_at: Option<Duration>,
     dock_inside: bool,
-    wheel_at: Option<Duration>,
     dock_order: Vec<ActivityId>,
-    user_expanded: Option<ActivityId>,
+    user_expanded: Option<Owner>,
     visibility: Visibility,
     notices: Vec<Notice>,
     decision: Decision,
@@ -161,21 +164,45 @@ struct Resolved<'a> {
     break_fullscreen: bool,
 }
 
+impl PluginPolicy {
+    /// 诊断与紧凑菜单使用同一套回退和覆盖规则，不把插件的原始引用当成可配置的渠道。
+    pub fn activity_channel(&self, requested: &Arc<str>) -> (Arc<str>, Residency) {
+        let resolved = resolve_channel(Some(self), requested, Kind::Activity, false);
+        let ChannelPolicy::Activity { resident } = resolved.policy else {
+            unreachable!()
+        };
+        let channel = if resolved.unknown {
+            resolved.name.into()
+        } else {
+            requested.clone()
+        };
+        (channel, resident)
+    }
+}
+
 fn resolve<'a>(
-    policies: &'a BTreeMap<Arc<str>, PluginPolicy>,
+    policies: &BTreeMap<Arc<str>, PluginPolicy>,
     id: &ActivityId,
     requested: &'a str,
     kind: Kind,
 ) -> Resolved<'a> {
-    let plugin = policies.get(&id.plugin);
+    let host = matches!(kind, Kind::Alert)
+        && id.plugin.as_ref() == HOST_ALERT_CHANNEL
+        && requested == HOST_ALERT_CHANNEL;
+    resolve_channel(policies.get(&id.plugin), requested, kind, host)
+}
+
+fn resolve_channel<'a>(
+    plugin: Option<&PluginPolicy>,
+    requested: &'a str,
+    kind: Kind,
+    host: bool,
+) -> Resolved<'a> {
     let enabled = plugin.is_none_or(|p| p.enabled);
     let default = match kind {
         Kind::Activity => DEFAULT_ACTIVITY_CHANNEL,
         Kind::Alert => DEFAULT_ALERT_CHANNEL,
     };
-    let host = matches!(kind, Kind::Alert)
-        && id.plugin.as_ref() == HOST_ALERT_CHANNEL
-        && requested == HOST_ALERT_CHANNEL;
     let declared = |name: &str| {
         plugin
             .and_then(|p| p.channels.get(name))
@@ -265,6 +292,13 @@ impl Arbiter {
             .get(id)
             .and_then(|p| p.name.as_ref())
             .unwrap_or(id)
+    }
+
+    pub(crate) fn channel_label<'a>(&'a self, id: &'a ChannelId) -> &'a Arc<str> {
+        self.policies
+            .get(&id.plugin)
+            .and_then(|p| p.channel_meta.get(&id.channel)?.label.as_ref())
+            .unwrap_or(&id.channel)
     }
 
     /// Use the same implicit Channel fallback and effective policy as arbitration.
@@ -375,6 +409,10 @@ impl Arbiter {
         &self.on_demand
     }
 
+    pub(crate) fn demand_candidates(&self) -> &[ActivityId] {
+        &self.demand_candidates
+    }
+
     pub(crate) fn priority(&self, owner: &Owner) -> u8 {
         match owner {
             Owner::Activity(id) => self.activities[id].priority,
@@ -398,10 +436,12 @@ impl Arbiter {
         self.dock_order.splice(at..at, members.iter().cloned());
         for id in members {
             self.park(id, false);
-            if self
-                .activities
-                .get(id)
-                .is_some_and(|a| a.resident == Residency::OnDemand)
+            // Hidden 时偏好仍可归位，但不能把按需单元带进全屏例外或恢复后的 Dock。
+            if !self.hidden()
+                && self
+                    .activities
+                    .get(id)
+                    .is_some_and(|a| a.resident == Residency::OnDemand)
                 && !self.on_demand.contains(id)
             {
                 self.on_demand.push(id.clone());
@@ -625,27 +665,7 @@ impl Arbiter {
         ranked
     }
 
-    pub(crate) fn rotate_seat(
-        &mut self,
-        anchor: Anchor,
-        residents: Vec<ActivityId>,
-        current: Option<&ActivityId>,
-        reverse: bool,
-        now: Duration,
-    ) -> Option<WheelSeat> {
-        self.expire(now);
-        if self.hidden()
-            || self.decision.expanded.is_some()
-            || self.wheel_at.is_some_and(|at| now < at)
-        {
-            return None;
-        }
-        let next = self.select_seat(anchor, residents, current, reverse, now)?;
-        self.wheel_at = Some(now.saturating_add(Duration::from_millis(140)));
-        Some(next)
-    }
-
-    fn select_seat(
+    pub(crate) fn select_seat(
         &mut self,
         anchor: Anchor,
         residents: Vec<ActivityId>,
@@ -660,10 +680,10 @@ impl Arbiter {
                 seats.push(WheelSeat::Residents);
             }
             seats.extend(
-                self.ranked()
-                    .into_iter()
-                    .filter(|a| a.resident == Residency::OnDemand)
-                    .map(|a| WheelSeat::Activity(a.snapshot.id.clone())),
+                self.demand_candidates
+                    .iter()
+                    .cloned()
+                    .map(WheelSeat::Activity),
             );
         }
         let n = seats.len();
@@ -685,17 +705,21 @@ impl Arbiter {
             (i + 1) % n
         });
         if dock {
-            self.on_demand.clear();
-            if let WheelSeat::Activity(id) = &next
-                && self.activities[id].resident == Residency::OnDemand
-            {
-                self.on_demand.push(id.clone());
-            }
-            self.return_at = None;
-            self.dock_inside = true;
-            self.reconcile(now);
+            self.show_dock_seat(&next, now);
         }
         Some(next)
+    }
+
+    pub(crate) fn show_dock_seat(&mut self, seat: &WheelSeat, now: Duration) {
+        self.on_demand.clear();
+        if let WheelSeat::Activity(id) = seat
+            && self.demand_candidates.contains(id)
+        {
+            self.on_demand.push(id.clone());
+        }
+        self.return_at = None;
+        self.dock_inside = true;
+        self.reconcile(now);
     }
 
     pub fn dock_hover(&mut self, inside: bool, now: Duration) {
@@ -730,6 +754,13 @@ impl Arbiter {
         }
     }
 
+    pub(crate) fn can_summon_on_demand(&self) -> bool {
+        self.decision.dock.is_empty()
+            && self.decision.expanded.is_none()
+            && self.allows_anchor_click()
+            && !self.demand_candidates.is_empty()
+    }
+
     pub fn click_idle(&mut self, now: Duration) {
         self.expire(now);
         if self.allows_anchor_click() && self.decision.dock.is_empty() {
@@ -754,7 +785,7 @@ impl Arbiter {
         if !self.allows_anchor_click() {
             return;
         }
-        if self.user_expanded.as_ref() == Some(id) {
+        if matches!(&self.user_expanded, Some(Owner::Activity(active)) if active == id) {
             self.close(now);
             return;
         }
@@ -764,9 +795,15 @@ impl Arbiter {
                 .get(id)
                 .is_some_and(|a| a.detached && a.resident != Residency::Off);
         if visible {
-            self.user_expanded = Some(id.clone());
+            self.user_expanded = Some(Owner::Activity(id.clone()));
             self.reconcile(now);
         }
+    }
+
+    pub(crate) fn open_selector(&mut self, now: Duration) {
+        // 层叠通知与用户展开同级：banner 带剩余时长回队，prominent 抢占后不恢复。
+        self.user_expanded = Some(Owner::Overflow(Anchor::Dock));
+        self.reconcile(now);
     }
 
     pub fn close(&mut self, now: Duration) {
@@ -837,12 +874,20 @@ impl Arbiter {
         }
         self.dock_order
             .retain(|id| self.activities.contains_key(id));
-        let mut members: Vec<_> = self
-            .ranked()
-            .into_iter()
-            .filter(|a| a.resident == Residency::Always || self.on_demand.contains(&a.snapshot.id))
-            .map(|a| a.snapshot.id.clone())
-            .collect();
+        // 滚轮与层叠通知共用同一次仲裁的顺序，手动排序仅作用于可见单元。
+        let mut candidates = std::mem::take(&mut self.demand_candidates);
+        candidates.clear();
+        let mut members = Vec::new();
+        for a in self.ranked() {
+            if a.resident == Residency::OnDemand {
+                candidates.push(a.snapshot.id.clone());
+                if !self.on_demand.contains(&a.snapshot.id) {
+                    continue;
+                }
+            }
+            members.push(a.snapshot.id.clone());
+        }
+        self.demand_candidates = candidates;
         if !self.dock_order.is_empty() {
             // Keep explicit drops in their relative order. New or reprioritized
             // Activities still occupy the seats assigned by their effective Priority.
@@ -859,12 +904,17 @@ impl Arbiter {
                 slot.clone_from(id);
             }
         }
-        self.user_expanded = self.user_expanded.take().filter(|id| {
-            members.contains(id)
-                || self
-                    .activities
-                    .get(id)
-                    .is_some_and(|a| a.detached && a.resident != Residency::Off)
+        self.user_expanded = self.user_expanded.take().filter(|owner| match owner {
+            Owner::Activity(id) => {
+                members.contains(id)
+                    || self
+                        .activities
+                        .get(id)
+                        .is_some_and(|a| a.detached && a.resident != Residency::Off)
+            }
+            // 只有 Stage 知道当前宽度下实际折叠了哪些单元，由它校验入口和候选。
+            Owner::Overflow(Anchor::Dock) => true,
+            _ => false,
         });
         let prominent = self
             .alerts
@@ -892,8 +942,8 @@ impl Arbiter {
                 true
             }
         });
-        let expanded = if let Some(id) = &self.user_expanded {
-            Some(Owner::Activity(id.clone()))
+        let expanded = if let Some(owner) = &self.user_expanded {
+            Some(owner.clone())
         } else {
             let level = if prominent {
                 InterruptionLevel::Prominent

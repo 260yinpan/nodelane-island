@@ -38,7 +38,7 @@ impl<M: TextMeasurer> Stage<M> {
             None
         };
         let v = match owner {
-            Owner::Overflow(_) => unreachable!("a host counter has no plugin views"),
+            Owner::Overflow(_) => unreachable!("宿主三点入口没有插件视图"),
             Owner::Activity(id) => {
                 &self
                     .arbiter
@@ -71,7 +71,7 @@ impl<M: TextMeasurer> Stage<M> {
                 layout::compact(v, f32::from_bits(limit), kind, prune, alert, &self.measurer)
             }
             Form::Minimal => layout::minimal(v, prune, &self.measurer),
-            Form::Overflow(_) => unreachable!("overflow metrics have a count-keyed cache"),
+            Form::Overflow(_) | Form::Selector => unreachable!("宿主更多入口共用固定布局"),
         });
         self.cache.insert(key, layout.clone());
         layout
@@ -91,7 +91,7 @@ impl<M: TextMeasurer> Stage<M> {
     /// presenting its first frame. Interpolating from the old coordinates can cross other Blobs
     /// or leave the work area entirely. Resizing the same monitor keeps its position springs.
     pub fn move_to_monitor(&mut self, viewport: Viewport, now: Duration) {
-        if self.menu_open() || self.navigating() {
+        if self.menu_open() || self.navigating() || self.selector_open() {
             self.handle(Input::EndNavigation, now);
         }
         if self.capturing() || self.pressed.is_some() {
@@ -108,7 +108,7 @@ impl<M: TextMeasurer> Stage<M> {
         self.bodies.retain_mut(|body| {
             if let Some(target) = targets.iter().find(|t| t.id == body.id) {
                 body.geom = BoxMotion::new(target.rect, target.radius);
-                // A narrower capsule can fold Segments into +K on this same frame.
+                // 胶囊变窄时，同一帧就可能把单元折叠到三点入口。
                 for segment in &mut body.segments {
                     if let Some(plan) = target.segments.iter().find(|p| p.owner == segment.owner) {
                         segment.geom = BoxMotion::new(plan.rect, plan.rect.height * 0.5);
@@ -134,7 +134,7 @@ impl<M: TextMeasurer> Stage<M> {
     fn targets(&mut self) -> Vec<Target> {
         let expanded = self.arbiter.decision().expanded.clone().and_then(|owner| {
             let (anchor, tier, stroke) = match &owner {
-                Owner::Overflow(_) => return None,
+                Owner::Overflow(_) => (Anchor::Dock, ExpandedTier::S, None),
                 Owner::Activity(id) => (
                     self.anchor_for(id)?,
                     self.arbiter.activity(id)?.views.expanded.size.into(),
@@ -166,6 +166,17 @@ impl<M: TextMeasurer> Stage<M> {
                 .map(|(_, t, _, o)| (o, *t));
             let owners = self.owners(a);
             let (segments, size) = self.capsule(a, owners, migration);
+            let card = if matches!(attachment, Some((_, _, _, Owner::Overflow(_)))) {
+                let Some(layout) = self.selector_layout(&segments) else {
+                    // 入口或前景失效，先交回展开层，再一次性发布真实目标。
+                    self.arbiter.close(self.now);
+                    self.clear_selector();
+                    return self.targets();
+                };
+                Some(Arc::new(layout))
+            } else {
+                None
+            };
             let park = match a {
                 Anchor::Dock => None,
                 Anchor::Detached(id) => Some(&self.parks[&id]),
@@ -200,12 +211,18 @@ impl<M: TextMeasurer> Stage<M> {
                     local.map_or(rect, |r| crate::motion::translated(r, center.x, center.y));
                 let cx = origin.midpoint().x;
                 let peer = item.map_or(LayoutPeer::None, |p| LayoutPeer::Match(p.form));
-                let layout = self.layout(owner, Form::Expanded(*tier), peer);
+                let layout =
+                    card.unwrap_or_else(|| self.layout(owner, Form::Expanded(*tier), peer));
                 let size = layout.size;
                 let radius = layout.radius;
-                let rect = self.viewport.attached_rect(rect, cx, size, absorbed);
+                // 背弧只参与工作区避让，前景的轮廓与液桥仍按 Expanded-S 计算。
+                let depth = self.selector.as_ref().map_or(0, Selector::depth);
+                let footprint = Size::new(size.width, size.height + 6. * f32::from(depth));
+                let mut rect = self.viewport.attached_rect(rect, cx, footprint, absorbed);
+                rect.height = size.height;
                 Target {
                     id: BlobId::Expanded(a),
+                    stack_depth: depth,
                     radius,
                     rect,
                     origin: Some(origin),
@@ -224,6 +241,7 @@ impl<M: TextMeasurer> Stage<M> {
             });
             targets.push(Target {
                 id: BlobId::Anchor(a),
+                stack_depth: 0,
                 segments,
                 rect,
                 radius: size.height * 0.5,
@@ -315,8 +333,14 @@ impl<M: TextMeasurer> Stage<M> {
         }
         let now = self.now;
         let reduced = self.reduced;
-        let b = self.body_mut(&target.id).expect("target has a Body");
         let expanded = matches!(target.id, BlobId::Expanded(_));
+        let b = self.body_mut(&target.id).expect("target has a Body");
+        if target.stack_depth == 0 || reduced {
+            b.stack_reveal.snap(f32::from(target.stack_depth != 0));
+        } else if b.stack_depth == 0 || b.presence == Presence::Retiring {
+            b.stack_reveal.target = 1.;
+        }
+        b.stack_depth = target.stack_depth;
         let count = target.segments.len();
         let shape = if flight == Some(Flight::Restoring) {
             Preset::MORPH_ELASTIC
@@ -433,6 +457,9 @@ impl<M: TextMeasurer> Stage<M> {
             b.bridge_motion = BridgeMotion::Resting;
             match b.id {
                 BlobId::Expanded(a) => {
+                    if !self.reduced {
+                        b.stack_reveal.target = 0.;
+                    }
                     if let Some(anchor) = targets.iter().find(|t| t.id == BlobId::Anchor(a)) {
                         let origin = anchor
                             .segments
@@ -513,7 +540,17 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     fn compose(&mut self, wheel: Option<Anchor>, handoff_at: Option<Duration>) {
-        if !self.arbiter.allows_anchor_click() {
+        if !matches!(self.arbiter.decision().expanded, Some(Owner::Overflow(_))) {
+            self.clear_selector();
+        }
+        let anchor_click = self.arbiter.allows_anchor_click();
+        // 展开体可以原位换主，旧按下不能在新内容上松手开菜单，或在抢占后起拖。
+        self.pressed.take_if(|p| match p.hit.blob {
+            BlobId::Anchor(_) => !anchor_click,
+            BlobId::Expanded(_) => p.hit.owner != self.arbiter.decision().expanded,
+        });
+        if !anchor_click {
+            self.wheel_delta = 0;
             self.density_hover = None;
             self.peek_origin = None;
         }

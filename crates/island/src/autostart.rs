@@ -1,6 +1,6 @@
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use island_win::registry::CurrentUserKey;
-use std::{env, ffi::OsString, path::Path};
+use std::{env, ffi::OsString, os::windows::ffi::OsStrExt, path::Path};
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const VALUE: &str = "Island";
@@ -10,7 +10,8 @@ pub(crate) fn enabled() -> Result<bool> {
 }
 
 pub(crate) fn set_enabled(enabled: bool) -> Result<()> {
-    set_enabled_in(&CurrentUserKey::new(RUN_KEY)?, enabled)
+    let exe = enabled.then(env::current_exe).transpose()?;
+    set_enabled_in(&CurrentUserKey::new(RUN_KEY)?, exe.as_deref())
 }
 
 fn quoted_exe(exe: &Path) -> OsString {
@@ -24,9 +25,15 @@ fn enabled_in(key: &CurrentUserKey, exe: &Path) -> Result<bool> {
     Ok(key.string_eq_ignore_case(VALUE, &quoted_exe(exe))?)
 }
 
-fn set_enabled_in(key: &CurrentUserKey, enabled: bool) -> Result<()> {
-    if enabled {
-        key.set_string(VALUE, &quoted_exe(&env::current_exe()?))?;
+fn set_enabled_in(key: &CurrentUserKey, exe: Option<&Path>) -> Result<()> {
+    if let Some(exe) = exe {
+        let command = quoted_exe(exe);
+        // Run 限制的是含引号的整条命令；注册表能写入更长的值，但登录时无法保证执行。
+        ensure!(
+            command.encode_wide().count() <= 260,
+            "启动命令超过 Windows 的 260 字符限制，请将 Island 移至较短的路径"
+        );
+        key.set_string(VALUE, &command)?;
     } else {
         key.delete_value(VALUE)?;
     }
@@ -36,10 +43,10 @@ fn set_enabled_in(key: &CurrentUserKey, enabled: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anyhow::{Context, ensure};
+    use anyhow::Context;
     use std::{
         ffi::OsStr,
-        os::windows::ffi::{OsStrExt, OsStringExt},
+        os::windows::ffi::OsStringExt,
         path::PathBuf,
         process,
         time::{SystemTime, UNIX_EPOCH},
@@ -81,12 +88,24 @@ mod tests {
     }
 
     #[test]
+    fn run_limit_includes_quotes_and_counts_utf16_units_before_replacing_the_value() -> Result<()> {
+        let fixture = TestKey::new("length")?;
+        let key = &fixture.key;
+        let exe = PathBuf::from(format!("C:\\{}\\Island.exe", "🌊".repeat(122)));
+        assert_eq!(quoted_exe(&exe).encode_wide().count(), 260);
+        set_enabled_in(key, Some(&exe))?;
+        assert!(set_enabled_in(key, Some(&exe.with_file_name("Island2.exe"))).is_err());
+        assert!(enabled_in(key, &exe)?);
+        Ok(())
+    }
+
+    #[test]
     fn toggling_is_idempotent_and_preserves_other_values() -> Result<()> {
         let fixture = TestKey::new("toggle")?;
         let key = &fixture.key;
         let exe = env::current_exe()?;
         assert!(!enabled_in(key, &exe)?);
-        set_enabled_in(key, false)?;
+        set_enabled_in(key, None)?;
         assert!(
             !key.delete_leaf()?,
             "reading or disabling created an absent key"
@@ -111,7 +130,7 @@ mod tests {
         assert!(!enabled_in(key, &exe)?);
 
         for _ in 0..2 {
-            set_enabled_in(key, true)?;
+            set_enabled_in(key, Some(&exe))?;
             assert!(enabled_in(key, &exe)?);
             let command = key.read_string(VALUE)?.unwrap();
             assert!(
@@ -122,7 +141,7 @@ mod tests {
             );
         }
         for _ in 0..2 {
-            set_enabled_in(key, false)?;
+            set_enabled_in(key, None)?;
             assert!(!enabled_in(key, &exe)?);
             assert_eq!(key.read_string(VALUE)?, None);
         }
@@ -140,7 +159,7 @@ mod tests {
         let expanded_exe = system_root.join(r"Été\Island.exe");
         let exe = env::current_exe()?;
         let enable_and_check = || -> Result<()> {
-            set_enabled_in(key, true)?;
+            set_enabled_in(key, Some(&exe))?;
             let listing = fixture.reg("query", &["/v", VALUE])?;
             assert!(
                 listing

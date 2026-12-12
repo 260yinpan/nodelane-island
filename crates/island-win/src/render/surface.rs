@@ -61,10 +61,13 @@ pub(super) struct Constants {
     pub pass: Pass,
     window: [f32; 3],
     stroke_width: f32,
+    stack_slot: u32,
+    stack_depth: u32,
+    stack_step: [f32; 2],
     pub blobs: [Blob; MAX_CLUSTER_BLOBS],
     edges: [Edge; MAX_CLUSTER_BLOBS - 1],
 }
-const _: () = assert!(size_of::<Constants>() == 32 + 8 * 80 + 7 * 16);
+const _: () = assert!(size_of::<Constants>() == 48 + 8 * 80 + 7 * 16);
 
 impl Constants {
     pub fn from_cluster(frame: &Frame, c: &Cluster, scale: f32, offset: (f32, f32)) -> Self {
@@ -103,6 +106,13 @@ impl Constants {
             let b = &frame.blobs[i];
             let contour = b.contour;
             let shape = contour.blob;
+            if b.stack_depth != 0 && b.stack_reveal > 0. {
+                // 仅一个宿主展开体。背弧沿用它的形变和透明度，不占用簇内的 Blob 或液桥。
+                let unit = scale * b.stack_reveal;
+                result.stack_slot = slot as u32;
+                result.stack_depth = b.stack_depth.into();
+                result.stack_step = [12. * unit, 6. * unit];
+            }
             let half = [shape.width * scale * 0.5, shape.height * scale * 0.5];
             let (x, top) = raster_anchor(contour, scale, c.settled);
             let center = [x - offset.0, top - offset.1 + half[1]];

@@ -126,12 +126,12 @@ GPU 设备丢失（`DXGI_ERROR_DEVICE_REMOVED/RESET/HUNG`）时整条管线重�
 Arbiter 是 core 中的纯函数：`(Activity 集合, Alert 队列, Channel 用户策略, Detached 分组集合, 用户交互状态, 系统上下文) → 锚点层与展开层的决策`。
 
 - **Channel 策略**：插件在 Header 中声明 Channel 及其默认值，用户在 `config.toml` 中覆盖。Activity Channel 的常驻程度为 `always`、`on_demand` 或 `off`；Alert Channel 有打扰等级 `peek` / `banner` / `prominent`、`enabled` 和 `break_fullscreen`。
-- **锚点层（单胶囊无缝多单元，[ADR-0010](adr/0010-seamless-multi-segment-fusion.md)）**：取消一左一右分裂的独立 Minimal Blob。**Dock** 以**单条连续纯黑胶囊**（宽度上限放宽为 `max(320, work_area_width - 288) DIP`）无缝并排承载全部未脱离的可见**单元（Segment）**，平时单元间纯黑留白不画分割线，悬停某单元时浮现同心浅底；仅当完整单元总宽超过上限时，低 Priority 非悬停单元在同一胶囊内部收窄为 `22 × 22` 同舱 `Minimal` 单元（悬停时原地横向舒展）。`peek` Alert 作为临时首单元无缝滑入 Dock `1.5 s`；`on_demand` Activity 在滚轮轮换或单击 Idle 时滑入显示，指针离开 Dock `3 s` 后归还。全空时为 Idle。
+- **锚点层（单胶囊无缝多单元，[ADR-0010](adr/0010-seamless-multi-segment-fusion.md)）**：取消一左一右分裂的独立 Minimal Blob。**Dock** 以**单条连续纯黑胶囊**（宽度上限放宽为 `max(320, work_area_width - 288) DIP`）无缝并排承载全部未脱离的可见**单元（Segment）**，平时单元间纯黑留白不画分割线，悬停某单元时浮现同心浅底；仅当完整单元总宽超过上限时，低 Priority 非悬停单元在同一胶囊内部收窄为 `22 × 22` 同舱 `Minimal` 单元（悬停时原地横向舒展）。`peek` Alert 作为临时首单元无缝滑入 Dock `1.5 s`；`on_demand` Activity 共用一个由 Arbiter 管理的临时单元。全空时为 Idle。
 - **展开层（全局最多一个展开体）**：抢占顺序为 `prominent` > 用户展开 > `banner`，同级先进先出。单击某单元时，展开体对准**该单元水平中心**以液桥附着在锚点下方；同一 Activity 内同一元素在该单元与展开体之间迁移，胶囊内其余单元留在原位照常实时更新。所有 Alert 都附着在 Dock 上。
 - **Alert 时序**：同 `id` 原地更新。`peek` 停留 `1.5 s`。`banner` 停留 `3 s`，悬停暂停，移出后保底剩余 `450 ms`；排队超过 `ttl` 作废。`prominent` 等待用户操作，最长 `30 s`。Alert 结束不降级为常驻 Activity。Hidden 期间 Alert 丢弃并回传 `suppressed`；用户开启 `break_fullscreen` 的 `prominent` Channel 例外。
 - **全桌面对等 Detached Blob**：Dock 与桌面任意位置的 Detached Blob 均可无缝容纳 `1..N` 个单元。左键拖多单元胶囊内某单元将该 Activity 单独液态撕出；左键拖单单元 Detached Blob 或右键/`Alt`+左键拖任意 Detached Blob 整条平移。拖动靠近 Dock **或桌面任意另一个静止 Detached Blob** 均拉出 `smooth-min` 液桥，松手按落点插槽无缝合为单条连续胶囊。Alert 不可拖动。几何与时序见视觉规格 2.6 节。
 - **Placement**：按 Detached Blob 分组持久化工作区归一化坐标 `(fx, fy)` 及其内部有序 `ActivityId` 列表，由持久化线程读写 `%LOCALAPPDATA%\Island\state\placement.toml`。每次松手或融合时立即写入一次，UI 线程只投递消息。带 Placement 的分组再次出现时，自 Dock 液态分离并飞向该位置；合入 Dock 即清除其脱离 Placement。
-- **交互**：单击单元定点附着展开，再次单击已展开单元、点击外部或移出后收起，单击同胶囊另一单元水平切换展开，滚轮唤出 `on_demand` 或轮换超宽焦点。时序见视觉规格「PC 交互规范」与 2.6–2.8 节。
+- **交互**：单击单元定点附着展开，再次单击已展开单元、点击外部或移出后收起，单击同胶囊另一单元水平切换展开。单击 Idle、Dock 滚轮、层叠通知与隐藏 Idle 时的聚焦快捷键共用按需候选和顺序。Dock 三点复用唯一的用户展开体；背弧在同一 SDF 合成中绘制，不占用额外 Blob，也不参与命中。仅点前景时按 `ActivityId` 切换 Compact，不发布 Alert 或写回策略。入口与归还时序见[视觉规格 §3.1](design/visual-and-motion.md#31-dock-按需唤出与层叠通知)。
 - 配置可覆盖插件 Priority，并按 Channel 调整常驻程度与打扰等级。
 
 ## 插件运行时

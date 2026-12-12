@@ -94,14 +94,16 @@ struct Runtime {
 
 impl Runtime {
     fn open(root: &Path) -> Self {
-        Self::with_sink(root, |input, tx| tx.send(input).is_ok())
+        Self::start(root, PluginRouter::default(), |input, tx| {
+            tx.send(input).is_ok()
+        })
     }
 
-    fn with_sink(
+    fn start(
         root: &Path,
+        routes: PluginRouter,
         mut sink: impl FnMut(Input, &mpsc::Sender<Input>) -> bool + Send + 'static,
     ) -> Self {
-        let routes = PluginRouter::default();
         let paths = RuntimePaths {
             config_dir: root.join("config"),
             lib_dir: root.join("lib"),
@@ -184,7 +186,7 @@ fn safe_mode_retry_keeps_config_and_rearms_the_five_second_health_window() {
     }
     fs::write(dir.join("broken.lua"), "return 42").unwrap();
     let file = config.join("config.toml");
-    let original = b"# hand edited\r\n[plugins.disabled]\r\nenabled=false\r\n";
+    let original = b"# hand edited\r\n[plugins.disabled]\r\nenabled=false\r\n[plugins.suspect.channels.default]\r\nresident='on_demand'\r\n";
     fs::write(&file, original).unwrap();
     let rt = Runtime::open(&root.0);
     rt.until(|i| upsert(i, "witness", 28));
@@ -195,14 +197,12 @@ fn safe_mode_retry_keeps_config_and_rearms_the_five_second_health_window() {
         matches!(&scan.plugins[1].health, PluginHealth::SafeMode { reason, module_path: None } if reason.contains("初始化"))
     );
     assert!(scan.plugins[1].spec.policy.enabled);
-    // 隔离期间收到菜单操作，舞台仍应看到禁用策略，不能把配置中的启用状态透传过去。
-    supervisor.set_residency(
-        island_core::activity::ChannelId::new("suspect", "default"),
-        Residency::OnDemand,
-    );
-    rt.until(
-        |i| matches!(i, Input::Configure(id, policy) if &**id == "suspect" && !policy.enabled),
-    );
+    // 紧凑菜单和偏好窗口都通过重扫应用策略；刷新不能解除 Safe Mode。
+    supervisor.refresh_preferences();
+    rt.until(|i| {
+        matches!(i, Input::Configure(id, policy) if &**id == "suspect" && !policy.enabled
+        && policy.overrides["default"].resident == Some(Residency::OnDemand))
+    });
     assert!(rt.routes.generation("suspect").is_none());
     assert!(
         matches!(scan.rejected[0].health(), PluginHealth::Unloaded { path, .. } if path.ends_with("broken.lua"))
@@ -214,6 +214,10 @@ fn safe_mode_retry_keeps_config_and_rearms_the_five_second_health_window() {
     let scan = supervisor.diagnostics();
     let recovered = &scan.plugins[1];
     assert!(matches!(recovered.health, PluginHealth::Running));
+    assert_eq!(
+        recovered.spec.policy.overrides["default"].resident,
+        Some(Residency::OnDemand)
+    );
     assert!(recovered.listens_to_settings);
     assert_eq!(recovered.reported_priority, Some(28));
     assert_eq!(recovered.activities[0].channel.as_ref(), "default");
@@ -658,6 +662,127 @@ fn check_invalid_display_edits(root: &Path) {
         reduced_hover(&stage),
         "System follows the new Windows setting"
     );
+}
+
+#[test]
+fn settings_edits_leave_a_fatal_generation_offline_until_explicit_reload() {
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Temp::new();
+    let config = root.0.join("config");
+    let dir = config.join("plugins");
+    write_entry(
+        &dir,
+        "p.lua",
+        "p",
+        "island.on('fail', function() error('C++ exception') end); island.activity { priority=island.settings.n or 8 }",
+    );
+    write_entry(&dir, "witness.lua", "witness", "");
+    let rt = Runtime::open(&root.0);
+    rt.until(|i| upsert(i, "p", 8));
+    rt.post("p", "fail");
+    rt.until(|i| banner(i, &["C++ exception"]));
+    fs::write(
+        config.join("config.toml"),
+        "[plugins.p.settings]\nn=9\n[plugins.witness]\npriority=11",
+    )
+    .unwrap();
+    let edited = rt.until(
+        |i| matches!(i, Input::Configure(id, p) if &**id == "witness" && p.priority == Some(11)),
+    );
+    assert!(!edited.iter().any(|i| matches!(i, Input::Reload(_))));
+    let snapshot = rt.routes.diagnostics();
+    assert!(matches!(
+        snapshot.plugins[0].health,
+        island_core::prefs::PluginHealth::Fatal { .. }
+    ));
+    assert_eq!(snapshot.plugins[0].spec.settings["n"].as_integer(), Some(9));
+    rt.host.as_ref().unwrap().reload_plugin("p");
+    rt.until(|i| upsert(i, "p", 9));
+}
+
+#[test]
+fn unrelated_preferences_do_not_restart_plugins_with_nested_nan_settings() {
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Temp::new();
+    let config = root.0.join("config");
+    let dir = config.join("plugins");
+    write_entry(&dir, "p.lua", "p", "island.activity {priority=8}");
+    write_entry(&dir, "witness.lua", "witness", "");
+    let file = config.join("config.toml");
+    let settings = "[plugins.p.settings]\ncustom=[{ value=nan }]";
+    fs::write(&file, settings).unwrap();
+    let rt = Runtime::open(&root.0);
+    rt.until(|i| upsert(i, "p", 8));
+    let first = rt.routes.generation("p").unwrap().handle;
+    fs::write(&file, format!("[plugins.witness]\npriority=11\n{settings}")).unwrap();
+    rt.until(
+        |i| matches!(i, Input::Configure(id, p) if &**id == "witness" && p.priority == Some(11)),
+    );
+    assert_eq!(rt.routes.generation("p").unwrap().handle, first);
+    fs::write(file, settings.replace("nan", "1.0")).unwrap();
+    rt.until(|i| upsert(i, "p", 8));
+    assert_ne!(rt.routes.generation("p").unwrap().handle, first);
+}
+
+#[test]
+fn explicit_disable_stops_retained_plugins_even_with_a_bad_header_or_channel() {
+    use island_core::prefs::PluginHealth;
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Temp::new();
+    let config = root.0.join("config");
+    let dir = config.join("plugins");
+    let file = config.join("config.toml");
+    for id in ["header", "channel", "witness"] {
+        write_entry(
+            &dir,
+            &format!("{id}.lua"),
+            id,
+            "island.activity {priority=8}",
+        );
+    }
+    let rt = Runtime::open(&root.0);
+    let mut pending = vec!["header", "channel", "witness"];
+    rt.until(|i| {
+        pending.retain(|id| !upsert(i, id, 8));
+        pending.is_empty()
+    });
+    let witness = rt.routes.generation("witness").unwrap().handle;
+    fs::write(dir.join("header.lua"), "broken header").unwrap();
+    let invalid = "[plugins.channel.channels.default]\nresident='typo'";
+    let save = |priority, body: &str| {
+        fs::write(
+            &file,
+            format!("[plugins.witness]\npriority={priority}\n{body}"),
+        )
+        .unwrap();
+        rt.until(|i| matches!(i, Input::Configure(id, p) if &**id == "witness" && p.priority == Some(priority)))
+    };
+    // 等本轮策略到达，验证错误字段和字符串 'false' 不会误停旧代。
+    save(11, &format!("[plugins.header]\nenabled='false'\n{invalid}"));
+    assert!(rt.routes.generation("header").is_some());
+    assert!(rt.routes.generation("channel").is_some());
+    let disabled = "[plugins.header]\nenabled=false\n[plugins.channel]\nenabled=false";
+    let inputs = save(12, &format!("{disabled}\n{invalid}"));
+    let snapshot = rt.routes.diagnostics();
+    assert_eq!(snapshot.rejected.len(), 2);
+    for id in ["header", "channel"] {
+        assert!(
+            inputs
+                .iter()
+                .any(|i| matches!(i, Input::Unload(p) if &**p == id)),
+            "{id}"
+        );
+        assert!(rt.routes.generation(id).is_none());
+        let p = snapshot.plugins.iter().find(|p| p.spec.id == id).unwrap();
+        assert!(matches!(p.health, PluginHealth::Disabled));
+    }
+    assert_eq!(rt.routes.generation("witness").unwrap().handle, witness);
+    write_entry(&dir, "header.lua", "header", "island.activity {priority=9}");
+    save(13, disabled);
+    assert!(rt.routes.generation("header").is_none());
+    assert!(rt.routes.generation("channel").is_none());
+    fs::remove_file(file).unwrap();
+    rt.until(|i| upsert(i, "header", 9));
 }
 
 #[test]

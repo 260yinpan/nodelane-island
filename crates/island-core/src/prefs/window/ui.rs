@@ -171,6 +171,12 @@ pub enum Input {
         y: f32,
         lines: f32,
     },
+    /// 与按行滚动同向，按指针所在视口的高度换算，允许小数页。
+    WheelPages {
+        x: f32,
+        y: f32,
+        pages: f32,
+    },
     /// 与 Hotkey 一致，使用虚拟键和 MOD_* 位。
     Key {
         vk: u32,
@@ -270,6 +276,7 @@ struct Draft {
 struct Scroll {
     clip: Rect,
     offset: f32,
+    layout_offset: f32,
     max: f32,
 }
 

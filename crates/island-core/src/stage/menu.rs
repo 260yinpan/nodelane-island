@@ -132,6 +132,10 @@ pub(super) struct Menu {
 }
 
 impl Menu {
+    pub(super) fn pointer_pressed(&self) -> bool {
+        matches!(self.press, Some(RowPress::Pointer(_)))
+    }
+
     pub(super) fn place(&mut self, work: Rect, cursor: Option<Point>) {
         let width = self.width.min(work.width.max(0.));
         let height =
@@ -220,7 +224,7 @@ impl<M: TextMeasurer> Stage<M> {
 
     fn menu_context(&self, hit: &Hit) -> Option<Context> {
         let target = self.last_targets.iter().find(|t| t.id == hit.blob)?;
-        if self.body(&hit.blob)?.hidden.target == 0. {
+        if !self.allows_input(hit.blob) || self.body(&hit.blob)?.hidden.target == 0. {
             return None;
         }
         let anchor = *hit.blob.anchor();

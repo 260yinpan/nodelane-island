@@ -124,6 +124,7 @@ pub(super) fn parse(
         policy: PluginPolicy {
             name: Some(name.as_str().into()),
             channels,
+            channel_meta,
             ..PluginPolicy::default()
         },
         name,
@@ -133,7 +134,6 @@ pub(super) fn parse(
         description: optional("@description"),
         icon,
         schema,
-        channel_meta,
         settings_diagnostics: Vec::new(),
         source: source.into(),
         directory_plugin,
