@@ -11,42 +11,80 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 
+function Get-CheckedDirectory($Path) {
+    # 先解析相对路径；拒绝设备路径和各级尾点、尾空格，避免比较和改名指向不同目录。
+    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path).TrimEnd('\')
+    if ($full -notmatch '^[a-z]:\\[^:*?"<>|]+$' -or $full -match '[. ](\\|$)' -or
+        !$full.Equals([IO.Path]::GetFullPath($full), 'OrdinalIgnoreCase')) {
+        throw 'Ambiguous directory path.'
+    }
+    # 末级尚不存在时 GetFullPath 不一定展开祖先的 8.3 短名。逐级查实际长名，不穿过重解析点。
+    $dir = [IO.DirectoryInfo]::new([IO.Path]::GetPathRoot($full))
+    foreach ($name in $full.Substring($dir.FullName.Length).Split('\')) {
+        $children = $dir.GetDirectories($name)
+        if (!$children.Length) { break }
+        if ($children.Length -ne 1 -or !$children[0].Name.Equals($name, 'OrdinalIgnoreCase')) {
+            throw 'Ambiguous directory path.'
+        }
+        $dir = $children[0]
+        if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Directory path contains a reparse point.' }
+    }
+    $full
+}
+
 # 只切换专用程序目录。保留同一绝对路径，Run 项和 AppData 均不需要迁移。
-$target = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination).TrimEnd('\')
+$target = Get-CheckedDirectory $Destination
 $parent = [IO.Path]::GetDirectoryName($target)
 if (!$parent -or ![IO.Directory]::Exists($parent)) { throw 'Destination must have an existing parent directory.' }
 foreach ($base in @($env:APPDATA, $env:LOCALAPPDATA)) {
-    $data = [IO.Path]::GetFullPath((Join-Path $base 'Island'))
+    $data = Get-CheckedDirectory (Join-Path $base 'Island')
     if ($target -eq $data -or $target.StartsWith("$data\", 'OrdinalIgnoreCase') -or
         $data.StartsWith("$target\", 'OrdinalIgnoreCase')) { throw 'Keep the program and user data directories separate.' }
 }
 $replace = Test-Path -LiteralPath $target
 if ($replace) {
     $old = Get-Item -LiteralPath $target -Force
-    if (!$old.PSIsContainer -or ($old.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-        ![IO.File]::Exists("$target\island.exe") -or ![IO.File]::Exists("$target\lua51.dll") -or
-        ![IO.File]::Exists("$target\manifest.json") -or
-        [IO.File]::Exists("$target\config.toml")) { throw 'Destination is not a dedicated Island installation.' }
+    if (!$old.PSIsContainer -or ![IO.File]::Exists("$target\island.exe") -or ![IO.File]::Exists("$target\lua51.dll") -or
+        ![IO.File]::Exists("$target\manifest.json")) { throw 'Destination is not a dedicated Island installation.' }
+    foreach ($name in 'config.toml', 'state', 'logs', 'shadow') {
+        if (Test-Path -LiteralPath "$target\$name") { throw 'Destination contains Island user data.' }
+    }
+    if ($Unsigned) {
+        # 仅验收包之间可未签切换。旧清单被改成 UNSIGNED 也不能覆盖已签宿主。
+        $installed = [IO.File]::ReadAllText("$target\manifest.json") | ConvertFrom-Json
+        if ($installed.signer -isnot [string] -or $installed.signer -cne 'UNSIGNED' -or
+            (Get-AuthenticodeSignature -LiteralPath "$target\island.exe").Status -ne 'NotSigned') {
+            throw 'Unsigned packages cannot replace a signed installation.'
+        }
+    }
+}
+
+$package = Get-Item -LiteralPath $Archive
+$signer = 'UNSIGNED'
+if (!$Unsigned) {
+    if (!$CertificateThumbprint) { throw 'Specify the trusted publisher certificate thumbprint.' }
+    # Windows PowerShell 5.1 校验目录时要独占读 ZIP，必须在 OpenRead 之前完成。
+    $catalogPath = "$($package.FullName).cat"
+    if (![IO.File]::Exists($catalogPath)) { throw 'Missing ZIP catalog.' }
+    $catalog = Test-FileCatalog -Path $package.FullName -CatalogFilePath $catalogPath -Detailed
+    $items = $catalog.CatalogItems
+    if ($catalog.HashAlgorithm -ne 'SHA256' -or $items.Count -ne 1 -or $package.Name -cnotin $items.Keys) {
+        throw 'Expected a single SHA-256 catalog entry named for the ZIP.'
+    }
+    if ($catalog.Status -ne 'Valid') { throw 'ZIP does not match its catalog.' }
+    if ($items[$package.Name] -ne $Sha256) { throw 'ZIP SHA-256 mismatch.' }
+    if ($catalog.Signature.Status -ne 'Valid') { throw "Invalid ZIP catalog signature: $($catalog.Signature.Status)" }
+    if ($catalog.Signature.SignerCertificate.Thumbprint -ne $CertificateThumbprint) { throw 'ZIP catalog publisher mismatch.' }
+    $signer = $CertificateThumbprint
 }
 
 $token = [guid]::NewGuid().ToString('N')
 $stage = Join-Path $parent ".Island-stage-$token"
 $backup = "$target.previous-$token"
-# 对同一只读句柄验摘要并解压，防止校验后又按路径打开另一份 ZIP。
-$stream = [IO.File]::OpenRead((Get-Item -LiteralPath $Archive).FullName)
+# 再用独立取得的摘要绑定同一只读流，防止目录验签与打开 ZIP 之间文件被替换。
+$stream = [IO.File]::OpenRead($package.FullName)
 try {
     if ((Get-FileHash -InputStream $stream -Algorithm SHA256).Hash -ne $Sha256) { throw 'ZIP SHA-256 mismatch.' }
-    $signer = 'UNSIGNED'
-    if (!$Unsigned) {
-        if (!$CertificateThumbprint) { throw 'Specify the trusted publisher certificate thumbprint.' }
-        # 校验整个 ZIP 的内容和目录签名，覆盖未单独签名的 Lua、许可与清单。
-        $catalog = Test-FileCatalog -Path $stream.Name -CatalogFilePath "$($stream.Name).cat" -Detailed
-        if ($catalog.Status -ne 'Valid' -or $catalog.Signature.Status -ne 'Valid' -or
-            $catalog.Signature.SignerCertificate.Thumbprint -ne $CertificateThumbprint) {
-            throw 'ZIP or catalog signature mismatch.'
-        }
-        $signer = $CertificateThumbprint
-    }
     $stream.Position = 0
     $zip = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Read)
     try {

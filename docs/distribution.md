@@ -32,19 +32,43 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\package.
 
 ### 首装、升级与回退
 
-从可信发布渠道独立取得 ZIP 的 SHA-256 和发布证书指纹。保留原名 ZIP 和同名 `.zip.cat` 在一起，使用本仓库同版脚本。先从托盘退出 Island；脚本在程序目录之外运行，父目录须已存在。首次安装时目标目录必须不存在。
+从可信发布渠道独立取得 ZIP 的 SHA-256、发布证书指纹和对应的仓库提交。随包摘要和清单本身不能证明来源。保留 ZIP 原名和旁置的 `.zip.cat`。从可信仓库检出核实过的提交，使用同版 `scripts/switch-package.ps1` 和 `scripts/test-switch.ps1`；ZIP 的签名目录不覆盖这两个外部脚本。
+
+在 **64 位 Windows PowerShell 5.1** 中从仓库根目录执行下列命令。`-ExecutionPolicy RemoteSigned` 只作用于此次子进程。浏览器下载的脚本或从下载的压缩包解出的脚本可能带 Internet 来源标记（`Zone.Identifier`），此时未签脚本会被拦截。优先使用上述 Git 检出；如须解除标记，先与可信提交逐文件核对，再仅对已确认的脚本使用 `Unblock-File -LiteralPath`。
+
+先从托盘退出 Island。脚本在程序目录外运行，目标父目录须已存在，首装时目标目录须不存在。使用本地盘符和完整长目录名；程序目录不得与 `%APPDATA%\Island` 或 `%LOCALAPPDATA%\Island` 相同或相互包含。脚本拒绝各级尾点、尾空格、短名别名及路径上的重解析点（如目录联接）。
+
+**首装或升级**：将 `$zip`、`$digest`、`$thumbprint` 设为本次正式包路径、独立取得的摘要和指纹。仅在切换进程成功退出后启动 Island。
 
 ```powershell
+$ps51 = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 $target = Join-Path $env:LOCALAPPDATA 'IslandApp'
-.\scripts\switch-package.ps1 -Archive $zip -Sha256 $digest -CertificateThumbprint $thumbprint -Destination $target
-& "$target\island.exe"
+& $ps51 -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\switch-package.ps1 `
+    -Archive $zip -Sha256 $digest -CertificateThumbprint $thumbprint -Destination $target
+if ($? -and $LASTEXITCODE -eq 0) { & "$target\island.exe" }
 ```
 
-脚本先比对整个 ZIP 摘要、签名目录与指纹，再在同卷临时目录核对架构、版本、必需组件、逐文件摘要与签名。失败不替换现用版本。切换时先将原目录改名为 `IslandApp.previous-<随机值>`，再将新目录改为原名；第二步失败尝试立即还原。两次改名之间断电时，确认目标目录不存在后可将备份目录手工改回。验证成功后再决定是否删除备份。
+脚本先验目录签名和发布者指纹，确认目录仅含一个与 ZIP 同名且 SHA-256 符合预期的条目，再用同一只读流复核 ZIP 摘要并解压。在同卷临时目录核对架构、版本、必需组件、逐文件摘要与签名，校验失败不替换现用版本。切换时先将原目录改名为 `IslandApp.previous-<随机值>`，再将新目录改为原名；第二步失败尝试立即还原。两次改名之间断电时，确认目标目录不存在后可将备份目录手工改回。验证成功后再决定是否删除备份。
 
-升级和回退都用同一目标路径执行上述命令，回退时使用旧版本的 ZIP、摘要和证书指纹。只切换程序文件；回退不倒退个人数据。跨版本变更 Settings 前，另存配置及相关插件数据。不要把用户文件放入程序目录，也不要混用两版 DLL。
+**回退**：退出 Island，沿用 `$ps51` 和同一 `$target`，改用旧版 ZIP、配套的 `.zip.cat`、旧版摘要和指纹。只切换程序文件，回退不倒退个人数据。跨版本变更 Settings 前，另存配置及相关插件数据。不要把用户文件放入程序目录，也不要混用两版 DLL。
 
-本地未签验收包须显式使用 `-Unsigned` 代替指纹。`.\scripts\test-switch.ps1 -Archive $zip -Previous $oldZip -Unsigned` 在临时目录演练首装、拒绝错误摘要和缺件、升级与回退；省略 `-Previous` 时用同一包演练流程。随包摘要和清单本身不能证明来源。
+```powershell
+& $ps51 -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\switch-package.ps1 `
+    -Archive $oldZip -Sha256 $oldDigest -CertificateThumbprint $oldThumbprint -Destination $target
+if ($? -and $LASTEXITCODE -eq 0) { & "$target\island.exe" }
+```
+
+**临时目录演练**：沿用 `$ps51`，按包类型选择一条命令。省略 `-Previous` 时用同一包演练首装、升级和回退。演练自行计算摘要。仅本地未签验收包可用 `-Unsigned` 代替 `-CertificateThumbprint`，不能覆盖已签安装。
+
+```powershell
+# 两个正式包均须配套签名目录，并使用同一发布证书。
+& $ps51 -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\test-switch.ps1 `
+    -Archive $zip -Previous $oldZip -CertificateThumbprint $thumbprint
+
+# 两个本地未签构建；另测未签目录、篡改和缺件拒收。
+& $ps51 -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\test-switch.ps1 `
+    -Archive $unsignedZip -Previous $oldUnsignedZip -Unsigned
+```
 
 ### 数据归属与移除
 
