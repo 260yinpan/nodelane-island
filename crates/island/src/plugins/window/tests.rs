@@ -533,6 +533,105 @@ fn exercise(controls: Arc<tray::Tray>) -> Result<()> {
 
 #[test]
 fn installed_window_tracks_sessions_previews_and_shared_writes() -> Result<()> {
+    isolated_window(
+        "installed_window_tracks_sessions_previews_and_shared_writes",
+        exercise,
+    )
+}
+
+#[test]
+fn directory_commands_use_latest_config() -> Result<()> {
+    use island_core::{
+        prefs::window::ui::{Draw, Input, Theme, Ui},
+        view::Size,
+    };
+    use std::os::windows::fs::OpenOptionsExt;
+
+    isolated_window("directory_commands_use_latest_config", |controls| {
+        let dir = tray::app_dir()?;
+        fs::create_dir_all(dir.join("plugins"))?;
+        let config = dir.join("config.toml");
+        fs::write(&config, "plugin_dirs = ['A', 'B', 'C']")?;
+        let (routes, writers) = preferences::connect(PluginRouter::default())?;
+        let supervisor = Supervisor::installed(routes.clone(), |_| true)?;
+        let runtime = Arc::new(Runtime {
+            routes,
+            supervisor,
+            writers,
+        });
+        let mut window = Window::connect(controls, runtime.clone())?;
+        let snapshot = until(&mut window, |s| s.environment.plugin_dirs.len() == 3);
+
+        // 按钮绑定同一份旧快照，后台处理前用户又手写了一个目录。
+        let mut ui = Ui::default();
+        let mut click = |snapshot: &Snapshot, label: &str, row| {
+            let (x, y) = ui
+                .frame(snapshot, Size::new(880., 1800.), Theme::default(), 0.)
+                .iter()
+                .filter_map(|d| match d {
+                    Draw::Text { text, rect, .. } if text == label => Some(rect.center()),
+                    _ => None,
+                })
+                .nth(row)
+                .unwrap();
+            ui.input(snapshot, Input::Down(x, y));
+            ui.input(snapshot, Input::Up(x, y));
+            ui.take_commands().pop()
+        };
+        click(&snapshot, "岛与环境", 0);
+        let remove_a = click(&snapshot, "移除", 0).unwrap();
+        let remove_b = click(&snapshot, "移除", 1).unwrap();
+        let up_c = click(&snapshot, "上移", 2).unwrap();
+        fs::write(&config, "plugin_dirs = ['A', '手写', 'B', 'C']")?;
+        // 固定磁盘版本，确保后续命令消费的是待写编辑。
+        let pinned = fs::File::options().read(true).share_mode(1).open(&config)?;
+        let writer = &runtime.writers.config;
+        let dirs = || -> Result<Vec<PathBuf>> {
+            Ok(writer
+                .overrides()?
+                .remove("plugin_dirs")
+                .unwrap()
+                .try_into()?)
+        };
+        window.dispatch(remove_a.clone())?;
+        window.dispatch(remove_b)?;
+        assert_eq!(dirs()?, ["手写", "C"].map(PathBuf::from));
+        assert!(window.dispatch(remove_a.clone()).is_err());
+        window.dispatch(up_c.clone())?;
+        assert!(window.dispatch(up_c.clone()).is_err());
+
+        let extra = dir.join("新增");
+        fs::create_dir(&extra)?;
+        let add = Command::AddDirectoryPath(extra.clone());
+        window.dispatch(add.clone())?;
+        assert!(window.dispatch(add).is_err());
+        assert!(
+            window
+                .dispatch(Command::AddDirectoryPath(dir.join("plugins")))
+                .is_err()
+        );
+        let expected = ["C".into(), "手写".into(), extra.clone()];
+        assert_eq!(dirs()?, expected);
+        let current = until(&mut window, |s| s.environment.plugin_dirs == expected);
+        window.dispatch(click(&current, "下移", 0).unwrap())?;
+        drop(pinned);
+        writer.flush()?;
+        assert_eq!(dirs()?, ["手写".into(), "C".into(), extra]);
+
+        // 旧按钮遇到重复路径不能任选一行；重复行自身也不能绑定可能误投的命令。
+        fs::write(&config, "plugin_dirs = ['A', 'C', 'A', 'C']")?;
+        assert!(window.dispatch(remove_a).is_err());
+        assert!(window.dispatch(up_c).is_err());
+        let repeated = until(&mut window, |s| s.environment.plugin_dirs.len() == 4);
+        assert!(click(&repeated, "移除", 0).is_none());
+        assert!(!writer.flush()?);
+        drop(window);
+        Arc::into_inner(runtime).unwrap().supervisor.shutdown()?;
+        Ok(())
+    })
+}
+
+fn isolated_window(case: &str, exercise: fn(Arc<tray::Tray>) -> Result<()>) -> Result<()> {
     const ROOT: &str = "ISLAND_WINDOW_TEST_ROOT";
     if let Some(root) = env::var_os(ROOT) {
         let root = PathBuf::from(root);
@@ -563,13 +662,10 @@ fn installed_window_tracks_sessions_previews_and_shared_writes() -> Result<()> {
         )?;
         return result.unwrap();
     }
-    let root = env::temp_dir().join(format!("Island window {}", process::id()));
+    let root = env::temp_dir().join(format!("Island {case} {}", process::id()));
     fs::create_dir(&root)?;
     let child = process::Command::new(env::current_exe()?)
-        .args([
-            "--exact",
-            "plugins::window::tests::installed_window_tracks_sessions_previews_and_shared_writes",
-        ])
+        .args(["--exact", &format!("plugins::window::tests::{case}")])
         .env(ROOT, &root)
         .env("APPDATA", root.join("roaming"))
         .env("LOCALAPPDATA", root.join("local"))
