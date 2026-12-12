@@ -357,6 +357,12 @@ fn safe_mode_retry_keeps_config_and_rearms_the_five_second_health_window() {
     );
     let witness = scan.plugins[2].generation;
     assert!(!supervisor.clear_safe_mode_and_reload("witness"));
+    // 重试优先于文件通知；错误的 Settings 不能被默认值替代后带出隔离。
+    fs::write(&file, "plugins.suspect.settings = 42\n").unwrap();
+    assert!(supervisor.clear_safe_mode_and_reload("suspect"));
+    rt.until(|i| banner(i, &["suspect", "无效的插件设置"]));
+    assert!(rt.routes.generation("suspect").is_none());
+    fs::write(&file, original).unwrap();
     assert!(supervisor.clear_safe_mode_and_reload("suspect"));
     rt.until(|i| upsert(i, "suspect", 28));
     let scan = supervisor.diagnostics();

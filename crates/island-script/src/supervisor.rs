@@ -398,6 +398,12 @@ impl Coordinator {
                     let Some(spec) = self.rescan(&bundled, Scan::Retry(&id)) else {
                         continue;
                     };
+                    // 普通发现会为非法覆盖回退默认值；显式解除隔离不能悄悄换掉用户的修复。
+                    if !spec.settings_diagnostics.is_empty() {
+                        let error = io::Error::other("请先修复无效的插件设置，再解除隔离");
+                        self.launch_error(&id, &error.into());
+                        continue;
+                    }
                     let launch = match self.prepare(spec) {
                         Ok(launch) => launch,
                         Err(error) => {
