@@ -2,7 +2,8 @@ use super::{Window, autostart, tray};
 use crate::plugins::edits::active_hotkey;
 use island_core::prefs::window::Plugin;
 use island_script::{
-    Credentials, DiagnosticsSnapshot, LogLevel, PluginDiagnostics, PluginSpec, setting_from_toml,
+    Credentials, DiagnosticsSnapshot, LogLevel, PluginDiagnostics, PluginRouter, PluginSpec,
+    setting_from_toml,
 };
 use island_win::HotkeyStatus;
 use std::{collections::BTreeSet, fmt::Write, sync::Arc, time::UNIX_EPOCH};
@@ -16,8 +17,8 @@ fn config_error(line: Option<usize>) -> String {
     format!("config.toml {reason}，当前沿用上次有效配置")
 }
 
-fn effective(spec: &PluginSpec, file: Option<&Table>) -> Option<Table> {
-    let overrides = file?
+fn effective(spec: &PluginSpec, file: &Table) -> Option<Table> {
+    let overrides = file
         .get("plugins")
         .and_then(|plugins| plugins.get(&spec.id))
         .and_then(|plugin| plugin.get("settings"))
@@ -28,6 +29,7 @@ fn effective(spec: &PluginSpec, file: Option<&Table>) -> Option<Table> {
 }
 
 fn plugin(
+    routes: &PluginRouter,
     diagnostic: PluginDiagnostics,
     file: Option<&Table>,
     last: Option<&Plugin>,
@@ -70,7 +72,6 @@ fn plugin(
     {
         let _ = writeln!(log, "无法读取插件图标：{path}\r");
     }
-    // 语法错误可能落在实时推送和落盘之间，上次窗口接受的值比磁盘对应的 spec 更新。
     let schema = if detail {
         spec.schema.clone()
     } else {
@@ -78,23 +79,32 @@ fn plugin(
     };
     let settings = if schema.is_empty() {
         Default::default()
-    } else if file.is_none()
-        && let Some(old) = last.filter(|p| p.schema == schema && p.source == spec.source)
-    {
-        old.settings.clone()
     } else {
-        let merged = effective(spec, file);
-        let values = merged.as_ref().unwrap_or(&spec.settings);
-        schema
-            .iter()
-            .map(|(key, declaration)| {
-                let value = values
-                    .get(key)
-                    .map(setting_from_toml)
-                    .unwrap_or_else(|| declaration.default.clone());
-                (key.to_owned(), value)
+        // 详情可能比文件监听先发现语法错误。优先用本代已投递值，离线时才沿用同来源的缓存。
+        let merged = match file {
+            Some(file) => effective(spec, file),
+            None => routes.delivered_settings(&diagnostic),
+        };
+        if file.is_none()
+            && merged.is_none()
+            && let Some(old) = last.filter(|p| {
+                p.origin == spec.origin && p.source == spec.source && p.schema == schema
             })
-            .collect()
+        {
+            old.settings.clone()
+        } else {
+            let values = merged.as_ref().unwrap_or(&spec.settings);
+            schema
+                .iter()
+                .map(|(key, declaration)| {
+                    let value = values
+                        .get(key)
+                        .map(setting_from_toml)
+                        .unwrap_or_else(|| declaration.default.clone());
+                    (key.to_owned(), value)
+                })
+                .collect()
+        }
     };
     let mut secrets = BTreeSet::new();
     for (key, declaration) in schema.iter() {
@@ -227,7 +237,7 @@ impl Window {
                 while history.next_if(|old| old.id.as_ref() < id).is_some() {}
                 let last = history.next_if(|old| old.id.as_ref() == id);
                 let detail = state.detail.as_deref() == Some(id);
-                plugin(p, file.as_ref(), last, detail)
+                plugin(&self.runtime.routes, p, file.as_ref(), last, detail)
             })
             .collect();
         // 全局「打扰与渠道」没有选中会话；试发失败只随发起它的运行代次保留。

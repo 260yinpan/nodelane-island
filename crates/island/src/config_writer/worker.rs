@@ -371,7 +371,7 @@ impl Pending {
     }
 
     fn policy_source(
-        &self,
+        &mut self,
         path: &Path,
         validate: &Validate<'_>,
         retry: Option<&str>,
@@ -400,21 +400,26 @@ impl Pending {
             return Ok(None);
         }
         let bytes = read_file(path)?.unwrap_or_default();
+        let mut plan = FlushPlan::default();
         let source = render_config(path, &bytes, |table| {
-            // 与写盘共用整笔事务和重叠路径的冲突判定。这里只投影，不消耗队列或提前淘汰旧 Header。
-            let plan = plan_flush(&mut table.clone(), &self.transactions, validate)?;
+            // 与写盘共用冲突判定，读取策略不消耗待写事务。
+            plan = plan_flush(&mut table.clone(), &self.transactions, validate)?;
             ensure!(
                 !retry.is_some_and(|id| plan.blocked_plugins.contains(id)),
                 "隔离插件的待写设置存在冲突，请核对配置后重试"
             );
-            self.overlay(table, |i, edit| plan.commits(i) && include(i, edit))?;
-            for error in plan.errors {
-                if matches!(error, TransactionError::ExternalConflict { .. }) {
-                    on_conflict(error.into());
-                }
-            }
-            Ok(())
+            self.overlay(table, |i, edit| plan.commits(i) && include(i, edit))
         })?;
+        if let Some(id) = retry {
+            // 重试已把目标的最新值交给启动流程。紧邻的普通重扫也要沿用它，后续编辑仍单独节流。
+            self.mark_delivered(id, &plan);
+            self.live.remove(id);
+        }
+        for error in plan.errors {
+            if matches!(error, TransactionError::ExternalConflict { .. }) {
+                on_conflict(error.into());
+            }
+        }
         // 即使无需改动也要沿用本次复验的文件，避免发现流程再次读取另一个版本。
         Ok(Some(match source {
             Some(source) => source,

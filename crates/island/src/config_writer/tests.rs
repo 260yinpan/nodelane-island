@@ -492,19 +492,24 @@ fn policy_rescan_keeps_the_last_delivered_value_until_the_next_push() -> Result<
     assert_eq!(rx.recv_timeout(Duration::from_secs(5))?, int(17));
     writer.submit(vec![set_number("low", 18)])?;
     writer.submit(vec![set_number("low", 19)])?;
-    let source = writer
-        .policy_source(None)?
-        .context("lost delivered override")?;
-    assert_eq!(
-        source.parse::<Table>()?["plugins"]["meter"]["settings"]["low"],
-        int(17)
-    );
+    let projected = |retry| -> Result<Value> {
+        let source = writer
+            .policy_source(retry)?
+            .context("lost delivered override")?;
+        Ok(source.parse::<Table>()?["plugins"]["meter"]["settings"]["low"].clone())
+    };
+    assert_eq!(projected(None)?, int(17));
     assert_eq!(writer.settings_overrides("meter")?["low"], int(19));
-    assert_eq!(rx.recv_timeout(Duration::from_secs(5))?, int(19));
+    // 隔离重试只提前交付当时的 19，下一次普通重扫不能退回 17，也不能抢先发布 16。
+    assert_eq!(projected(Some("meter"))?, int(19));
+    assert_eq!(projected(None)?, int(19));
+    writer.submit(vec![set_number("low", 16)])?;
+    assert_eq!(projected(None)?, int(19));
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5))?, int(16));
     writer.flush()?;
     assert_eq!(
         fs::read_to_string(path)?.parse::<Table>()?["plugins"]["meter"]["settings"]["low"],
-        int(19)
+        int(16)
     );
     Ok(())
 }

@@ -472,6 +472,19 @@ impl PluginRouter {
         self.snapshot(|_| true)
     }
 
+    /// 仅在详情读配置失败时取回已投递的 Settings，不能把接任代的值套到旧 Header 上。
+    pub fn delivered_settings(&self, plugin: &PluginDiagnostics) -> Option<toml::Table> {
+        let g = self.generation(&plugin.spec.id)?;
+        if Some(g.handle) != plugin.generation || !g.is_active() {
+            return None;
+        }
+        g.delivered_settings
+            .lock()
+            .expect("delivered Settings")
+            .as_ref()
+            .map(|(_, values)| values.clone())
+    }
+
     fn snapshot(&self, include_log: impl Fn(&str) -> bool) -> DiagnosticsSnapshot {
         let (entries, quarantine, mut snapshot) = {
             let c = self.diagnostics.catalog.read().expect("plugin catalog");
@@ -558,22 +571,8 @@ impl PluginRouter {
                     .expect("reported Priorities")
                     .get(id)
                     .copied();
-                let mut spec = entry.spec;
-                // 实时 Settings 可能已送达、但尚未落盘就进入写保护。重进详情也从该代取回生效值。
-                if detail
-                    && snapshot.config_error.is_some()
-                    && let Some(g) = active
-                    && let Some((_, values)) = g
-                        .delivered_settings
-                        .lock()
-                        .expect("delivered Settings")
-                        .as_ref()
-                    && !crate::discovery::same_settings(values, &spec.settings)
-                {
-                    Arc::make_mut(&mut spec).settings.clone_from(values);
-                }
                 PluginDiagnostics {
-                    spec,
+                    spec: entry.spec,
                     health,
                     activities,
                     reported_priority,

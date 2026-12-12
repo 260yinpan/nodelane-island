@@ -681,8 +681,24 @@ fn write_protection_keeps_delivered_settings_when_reopening_detail() -> Result<(
             value: Some(SettingValue::Integer(7)),
         })?;
         until(&mut window, |s| s.plugins[0].settings_revision > 0);
+        window.dispatch(Command::Select(None))?;
+        assert!(window.snapshot().plugins[0].settings.is_empty());
+        // 固定监听器尚未报告错误的快照，先让详情自己撞到坏文件。
+        let before = runtime.routes.diagnostics();
+        assert!(before.config_error.is_none());
         fs::write(&config, "[unfinished")?;
-        until(&mut window, |s| s.config_error.is_some());
+        window.dispatch(detail.clone())?;
+        window.update(before);
+        assert!(window.state.config_error.is_some());
+        assert_eq!(
+            window.state.plugins[0].settings["count"],
+            SettingValue::Integer(7)
+        );
+        until(&mut window, |_| runtime.routes.has_config_error());
+        assert_eq!(
+            window.snapshot().plugins[0].settings["count"],
+            SettingValue::Integer(7)
+        );
         window.dispatch(Command::Select(None))?;
         assert!(window.snapshot().plugins[0].settings.is_empty());
         window.dispatch(detail)?;
