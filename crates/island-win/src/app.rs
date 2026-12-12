@@ -39,6 +39,7 @@ use windows::{
 };
 
 pub(crate) const CANCEL_PRESS: u32 = WM_APP + 4;
+const WINDOW_BATCH: usize = 64;
 
 fn cursor_position() -> Option<POINT> {
     #[cfg(test)]
@@ -65,6 +66,7 @@ struct App {
     target: HMONITOR,
     display: Display,
     monitor_point: Arc<Mutex<(i32, i32)>>,
+    inputs: Vec<Message>,
     region: InputRegion,
     stage: Stage<TextLayouts>,
     layouts: TextLayouts,
@@ -117,6 +119,7 @@ impl App {
             target,
             display,
             monitor_point: Arc::new(Mutex::new((display.work.left, display.work.top))),
+            inputs: Vec::with_capacity(mailbox::CAPACITY),
             region: InputRegion::default(),
             stage,
             layouts,
@@ -286,7 +289,15 @@ impl App {
         start: Instant,
         dispatch: &mut impl FnMut(&mut Stage<TextLayouts>),
     ) -> Result<bool, Error> {
-        for input in rx.queue.try_iter().take_while(|_| !rx.quitting()) {
+        if rx.quitting() {
+            return Ok(false);
+        }
+        let mut inputs = std::mem::take(&mut self.inputs);
+        rx.batch(&mut inputs)?;
+        for input in inputs.drain(..) {
+            if rx.quitting() {
+                return Ok(false);
+            }
             let now = start.elapsed();
             self.check_cursor_deadline(now)?;
             match input {
@@ -311,13 +322,19 @@ impl App {
             self.sync_hook(now)?;
             self.follow_monitor(now)?;
         }
-        if rx.quitting() {
-            return Ok(false);
-        }
+        self.inputs = inputs;
         let mut cursor_moved = false;
         let mut msg = MSG::default();
-        // SAFETY: PeekMessage initializes the MSG and dispatch is on its owning thread.
-        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+        for i in 0..=WINDOW_BATCH {
+            if rx.quitting() {
+                return Ok(false);
+            }
+            // 满批只再取 WM_QUIT，避免持续投递拖住退出；余下消息由 MWMO_INPUTAVAILABLE 唤醒。
+            let filter = if i == WINDOW_BATCH { WM_QUIT } else { 0 };
+            // SAFETY: 只移除本线程即将处理的消息，MSG 在分发期间有效。
+            if !unsafe { PeekMessageW(&mut msg, None, filter, filter, PM_REMOVE) }.as_bool() {
+                break;
+            }
             if msg.message == WM_QUIT {
                 return Ok(false);
             }
