@@ -72,7 +72,6 @@ struct App {
     windows_visible: bool,
     redraw: bool,
     captured: Option<Gesture>,
-    dragging: bool,
     tracking_leave: bool,
     #[cfg(test)]
     cursor_checked: Duration,
@@ -128,7 +127,6 @@ impl App {
             windows_visible: false,
             redraw: true,
             captured: None,
-            dragging: false,
             tracking_leave: false,
             #[cfg(test)]
             cursor_checked: Duration::ZERO,
@@ -548,15 +546,11 @@ impl App {
     }
 
     fn sync_hook(&mut self, now: Duration) -> Result<(), Error> {
-        // 普通按下也持有捕获。只在已起拖后由归位、卸载或全屏到期中止时提前交还。
-        if self.captured.is_some() {
-            if self.stage.capturing() {
-                self.dragging = true;
-            } else if self.dragging {
-                self.release_capture()?;
-                self.update_region()?;
-                self.sync_cursor(now)?;
-            }
+        // 抢占也能在起拖前取消按下，不能等松手才恢复当前帧的命中区。
+        if self.captured.is_some() && !self.stage.pointer_captured() {
+            self.release_capture()?;
+            self.update_region()?;
+            self.sync_cursor(now)?;
         }
         let menu = self.stage.menu_open();
         let navigating = self.stage.navigating();
@@ -897,7 +891,6 @@ impl App {
 
     fn release_capture(&mut self) -> Result<(), Error> {
         self.captured = None;
-        self.dragging = false;
         // SAFETY: Do not release another window's capture.
         unsafe {
             if GetCapture() == self.input_window.0 {
