@@ -19,7 +19,7 @@ use island_script::{PluginEvent, PluginRouter, Supervisor};
 use island_win::{InputSender, NotificationIcon, Options, preferences::Preferences};
 use std::{
     fs, io,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Weak, mpsc},
     thread,
 };
@@ -75,14 +75,9 @@ fn run_services(
         let startup = thread::Builder::new()
             .name("Island startup".into())
             .spawn_scoped(scope, move || -> Result<_> {
-                let logging = std::env::var_os("LOCALAPPDATA")
-                    .context("LOCALAPPDATA missing")
-                    .and_then(|local| Log::start(&PathBuf::from(local).join("Island/logs")))
-                    .map(|log| *writer = Some(log));
+                let diagnostics = plugins.clone();
+                *writer = Log::start(move || diagnostics.notify_diagnostics());
                 let (out, loaded) = input.recv()?;
-                logging.inspect_err(|_| {
-                    let _ = out.quit();
-                })?;
                 let services = Services::start(primary, plugins, &out, loaded);
                 for action in actions {
                     if let Err(error) = services.dispatch(action) {
@@ -358,7 +353,7 @@ fn prepare_development_libs(profile: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{env, os::windows::fs::OpenOptionsExt, process};
+    use std::{env, os::windows::fs::OpenOptionsExt, path::PathBuf, process};
 
     // 只有子进程能访问安装目录，隔离 AppData、全局日志订阅和插件运行时。
     pub(super) fn isolated_installation() -> Result<Option<PathBuf>> {

@@ -173,6 +173,7 @@ pub struct Environment {
     pub default_dir: PathBuf,
     pub plugin_dirs: Vec<PathBuf>,
     pub luals_synced: bool,
+    pub log_failed: bool,
     pub version: String,
     pub luajit: String,
 }

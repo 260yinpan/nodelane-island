@@ -396,6 +396,15 @@ impl Panel {
                     }),
                 ),
             )
+            .when(env.log_failed, |d| {
+                d.child(
+                    caption(
+                        c,
+                        "无法写入日志文件，可在插件的「运行与诊断」查看本次运行记录。",
+                    )
+                    .text_color(c.warning),
+                )
+            })
             .child(
                 caption(
                     c,

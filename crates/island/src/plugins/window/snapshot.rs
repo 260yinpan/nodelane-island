@@ -147,6 +147,7 @@ impl Window {
         environment.fullscreen_hide = globals.fullscreen_hide;
         environment.plugin_dirs = globals.plugin_dirs;
         environment.luals_synced = globals.luals_synced;
+        environment.log_failed = crate::logging::Log::failed();
         environment.hotkey = globals.hotkey;
         let hotkey = self.controls.ui.hotkey_status();
         environment.active_hotkey = active_hotkey(hotkey);

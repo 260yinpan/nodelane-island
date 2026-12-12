@@ -631,6 +631,36 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
 }
 
 #[test]
+fn unavailable_disk_log_keeps_preferences_and_in_memory_diagnostics() -> Result<()> {
+    isolated_window(|controls, dir| {
+        let local = PathBuf::from(env::var_os("LOCALAPPDATA").unwrap());
+        fs::create_dir_all(local.join("Island/logs/island.log"))?;
+        fs::write(
+            dir.join("plugins/probe.lua"),
+            PLUGIN.replace(
+                "local count = 1",
+                "local count = 1; island.log.warn('memory-only')",
+            ),
+        )?;
+        let runtime = Arc::new(start_runtime(|_| true)?);
+        let routes = runtime.routes.clone();
+        let log = crate::logging::Log::start(move || routes.notify_diagnostics()).unwrap();
+        let mut window = Window::connect(controls, runtime.clone())?;
+        window.dispatch(Command::Select(Some("probe".into())))?;
+        until(&mut window, |s| {
+            s.environment.log_failed
+                && s.plugins
+                    .first()
+                    .is_some_and(|p| p.log.contains("memory-only"))
+                && title(s).is_some()
+        });
+        drop(window);
+        Arc::into_inner(runtime).unwrap().supervisor.shutdown()?;
+        Ok(log.finish()?)
+    })
+}
+
+#[test]
 fn installed_window_tracks_sessions_previews_and_shared_writes() -> Result<()> {
     isolated_window(exercise)
 }
