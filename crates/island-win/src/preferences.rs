@@ -394,7 +394,7 @@ impl Page {
             WM_CAPTURECHANGED | WM_CANCELMODE => Input::Cancel,
             WM_MOUSEWHEEL => {
                 let mut lines = 0u32;
-                // SAFETY: 系统写入一个 UINT。保留用户的逐页滚动设置和高分辨率滚轮增量。
+                // SAFETY: 系统写入一个 UINT。
                 unsafe {
                     let _ = SystemParametersInfoW(
                         SPI_GETWHEELSCROLLLINES,
@@ -403,12 +403,7 @@ impl Page {
                         Default::default(),
                     );
                 }
-                let turns = f32::from((w.0 >> 16) as i16) / WHEEL_DELTA as f32;
-                Input::Wheel {
-                    x,
-                    y,
-                    lines: turns * lines as f32,
-                }
+                wheel_input(x, y, w, lines)
             }
             WM_COMMAND => {
                 let Some(input) = self.editors.notify(HWND(l.0 as _), (w.0 >> 16) as u32) else {
@@ -522,6 +517,20 @@ impl Page {
             self.ui.loading_region()
         };
         Ok(moving || self.ui.animating())
+    }
+}
+
+fn wheel_input(x: f32, y: f32, w: WPARAM, lines: u32) -> Input {
+    let turns = f32::from((w.0 >> 16) as i16) / WHEEL_DELTA as f32;
+    // WinUser.h 的 WHEEL_PAGESCROLL 是 UINT_MAX，不能当成行数相乘。
+    if lines == u32::MAX {
+        Input::WheelPages { x, y, pages: turns }
+    } else {
+        Input::Wheel {
+            x,
+            y,
+            lines: turns * lines as f32,
+        }
     }
 }
 
