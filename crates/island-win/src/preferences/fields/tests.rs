@@ -375,6 +375,10 @@ fn gpui_installed_actions_wait_for_detail_and_restore_the_library() {
     press(&prefs, "space");
     assert!(matches!(next(), Command::Channel(id, ChannelEdit::Enabled(false)) if id == target));
     press(&prefs, "tab");
+    {
+        let mut s = state.lock().unwrap();
+        s.plugins = Arc::from(s.plugins.as_ref());
+    }
     refresh_form(&prefs, &state);
     press(&prefs, "right");
     assert!(matches!(next(), Command::Channel(id, ChannelEdit::Level(_)) if id == target));
@@ -488,6 +492,20 @@ fn gpui_offline_replacement_cannot_restore_or_submit_a_stale_secret() {
     });
     refresh_form(&prefs, &state);
     assert!(matches!(rx.try_recv(), Ok(Command::Select(Some(id))) if &*id == "offline"));
+    // 同一轮消息泵中撤下再恢复声明，关窗前不再排版，也绝不能提交原槽的草稿。
+    type_text(&prefs, true, "stale".into());
+    probe(&prefs, |p, w, cx| {
+        let mut missing = (*p.snapshot).clone();
+        Arc::make_mut(&mut missing.plugins)
+            .last_mut()
+            .unwrap()
+            .schema = SettingsSchema::default();
+        p.fields.revoke_secrets(&missing, w, cx);
+        p.fields.revoke_secrets(&p.snapshot, w, cx);
+        p.commit_fields(w, cx);
+        cx.notify();
+    });
+    frame(&prefs);
     // A → 无设置的同 ID B → A；再分别覆盖只撤掉表单、只更换路径、只更换来源。
     for (path, origin, remove) in [
         (true, true, true),

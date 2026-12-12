@@ -387,6 +387,8 @@ impl Panel {
                 || changed && source(&self.snapshot) != source(&snapshot)
             {
                 self.discard_fields(window, cx);
+            } else if changed || snapshot.config_error.is_some() {
+                self.fields.revoke_secrets(&snapshot, window, cx);
             }
             let subview = |s: &Snapshot| {
                 s.session
