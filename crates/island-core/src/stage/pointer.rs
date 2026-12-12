@@ -12,9 +12,21 @@ impl Press {
 }
 
 impl<M: TextMeasurer> Stage<M> {
+    pub(super) fn allows_input(&self, blob: BlobId) -> bool {
+        matches!(blob, BlobId::Expanded(_)) || self.arbiter.allows_anchor_click()
+    }
+
     /// Hit the live SDF and the topmost visible Button in the same frame.
     pub fn hit_test(&self, p: Point) -> Option<Hit> {
         let b = self.frame.hit(p)?;
+        // prominent 的锚点仍属于 Island，不能把它当成外部点击，也不能命中普通单元或按钮。
+        if !self.allows_input(b.id) {
+            return Some(Hit {
+                blob: b.id,
+                owner: None,
+                button: None,
+            });
+        }
         let mut button = None;
         let mut owner = b.owner.clone();
         if matches!(b.id, BlobId::Anchor(_))
@@ -512,6 +524,9 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn activate_hit(&mut self, hit: Hit, click_point: Option<Point>) {
+        if !self.allows_input(hit.blob) {
+            return;
+        }
         if let (Some(owner), Some((node, path))) = (&hit.owner, hit.button) {
             self.events.push(StageEvent::Click {
                 owner: owner.clone(),
@@ -544,8 +559,7 @@ impl<M: TextMeasurer> Stage<M> {
                 }
                 Some(Owner::Alert(id)) => self.arbiter.finish(&id, AlertEndReason::User, self.now),
                 None if hit.blob.dock()
-                    && matches!(self.arbiter.decision().expanded, Some(Owner::Alert(_)))
-                    && self.arbiter.allows_anchor_click() =>
+                    && matches!(self.arbiter.decision().expanded, Some(Owner::Alert(_))) =>
                 {
                     // A blank anchor dismisses a banner. A prominent Alert
                     // waits for its own button, an outside click or its deadline.

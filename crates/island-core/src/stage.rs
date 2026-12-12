@@ -511,16 +511,17 @@ impl<M: TextMeasurer> Stage<M> {
             Input::Down(p, gesture) => {
                 self.wheel_delta = 0;
                 self.pointer_move(p);
-                if let Some(hit) = self.hit_test(p) {
+                if self.hover.is_none() {
+                    self.close();
+                } else if let Some(hit) = self.hover.as_ref().filter(|h| self.allows_input(h.blob))
+                {
                     self.pressed = Some(Press {
-                        hit,
+                        hit: hit.clone(),
                         clickable: true,
                         origin: p,
                         gesture,
                     });
                     self.feedback();
-                } else {
-                    self.close();
                 }
             }
             Input::Up(p) => {

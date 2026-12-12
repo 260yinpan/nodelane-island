@@ -514,6 +514,10 @@ impl<M: TextMeasurer> Stage<M> {
 
     fn compose(&mut self, wheel: Option<Anchor>, handoff_at: Option<Duration>) {
         if !self.arbiter.allows_anchor_click() {
+            // 抢占可能发生在按下与松手之间，旧手势不可继续起拖或打开菜单。
+            self.pressed
+                .take_if(|p| matches!(p.hit.blob, BlobId::Anchor(_)));
+            self.wheel_delta = 0;
             self.density_hover = None;
             self.peek_origin = None;
         }

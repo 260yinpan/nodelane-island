@@ -157,6 +157,99 @@ fn a_prominent_alerts_inactive_anchor_has_no_press_feedback() {
 }
 
 #[test]
+fn prominent_blocks_compact_buttons_but_its_own_button_accepts_pointer_and_keyboard() {
+    use island_core::stage::NavigationKey;
+
+    for fullscreen in [true, false] {
+        for keyboard in [false, true] {
+            let mut h = Host::new(false);
+            enable_prominent(&mut h);
+            let mut a = snapshot("first", 2);
+            a.views.compact_leading = Some(View::button(View::symbol("Play")).key("play"));
+            h.upsert(a);
+            h.upsert(snapshot("second", 1));
+            h.ticks(180);
+            let p = h.segment_center("first");
+            assert!(h.stage.hit_test(p).unwrap().button.is_some());
+            h.input(Input::Fullscreen(fullscreen));
+            h.ticks(180);
+            let mut urgent = alert("active", "urgent");
+            if let Input::Command(HostCommand::Alert(a)) = &mut urgent {
+                a.views.expanded.center = Some(View::button(View::symbol("Play")).key("answer"));
+            }
+            h.input(urgent);
+            h.ticks(180);
+            let p = h.segment_center("first");
+            h.click(p);
+            assert!(
+                h.stage.drain_events().next().is_none(),
+                "Compact 收到了点击"
+            );
+            assert!(h.stage.hit_test(p).unwrap().button.is_none());
+            h.input(Input::Down(p, Gesture::Right));
+            h.input(Input::Up(p));
+            assert!(!h.stage.menu_open());
+            h.ticks(180);
+            let mut answer = None;
+            h.stage.draw_commands(|c| {
+                if matches!(c.paint, Paint::Button(_)) {
+                    match c.blob {
+                        BlobId::Anchor(_) => near(c.button_feedback, 0.),
+                        BlobId::Expanded(_) => answer = Some(c.rect.midpoint()),
+                    }
+                }
+            });
+            assert_eq!(
+                h.stage.arbiter().decision().expanded,
+                Some(Owner::Alert(id("active")))
+            );
+            if keyboard {
+                h.input(Input::BeginNavigation);
+                assert!(h.stage.focus_ring().is_some());
+                h.input(Input::Key(NavigationKey::Enter));
+            } else {
+                h.click(answer.unwrap());
+            }
+            let events: Vec<_> = h.stage.drain_events().collect();
+            assert!(matches!(&events[..], [
+                StageEvent::Click { owner: Owner::Alert(clicked), .. },
+                StageEvent::AlertEnded(ended, 0, AlertEndReason::User)
+            ] if *clicked == id("active") && clicked == ended));
+            assert_eq!(h.stage.concealed(), fullscreen);
+        }
+    }
+}
+
+#[test]
+fn prominent_cancels_a_pending_press_or_menu_on_a_detached_blob() {
+    let mut h = Host::new(true);
+    enable_prominent(&mut h);
+    h.input(restore(id("parked"), Placement::clamped(0.25, 0.7)));
+    h.upsert(snapshot("parked", 1));
+    h.ticks(180);
+    let p = h.segment_center("parked");
+    h.input(left_down(p));
+    h.input(alert("active", "urgent"));
+    h.input(Input::Move(Point::new(p.x + 5., p.y)));
+    assert!(!h.stage.capturing());
+    h.input(Input::Up(p));
+    h.input(Input::OutsideDown);
+    assert!(h.stage.arbiter().decision().expanded.is_none());
+    h.input(Input::Down(p, Gesture::Right));
+    h.input(Input::Up(p));
+    assert!(h.stage.menu_open());
+    h.input(alert("next", "urgent"));
+    assert!(!h.stage.menu_open());
+    h.input(left_down(p));
+    h.input(Input::Move(Point::new(p.x + 5., p.y)));
+    assert!(!h.stage.capturing());
+    assert_eq!(
+        h.stage.arbiter().decision().expanded,
+        Some(Owner::Alert(id("next")))
+    );
+}
+
+#[test]
 fn fullscreen_and_prominent_clear_the_hover_expansion_of_a_minimal_segment() {
     let mut h = Host::new(true);
     let work = Rect::new(0., 0., 380., 700.);
