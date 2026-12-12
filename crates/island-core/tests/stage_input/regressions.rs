@@ -941,10 +941,16 @@ fn on_demand_navigation_with_idle_off_focuses_the_first_available_dock_member() 
         h.input(Input::Leave);
         h.ticks(480);
         assert_eq!(h.stage.next_deadline(), None);
-        assert_eq!(
-            h.stage.focus_ring().unwrap().outline_of,
-            Some(BlobId::Anchor(Anchor::Dock))
-        );
+        let dock = BlobId::Anchor(Anchor::Dock);
+        let ring = h.stage.focus_ring().unwrap();
+        if parked {
+            assert_eq!(ring.outline_of, Some(dock));
+        } else {
+            // 三点不属于正文，也不参与键盘轮换。焦点环只能包住将由 Enter 打开的单元。
+            assert_eq!(ring.outline_of, None);
+            let rect = h.segment(expected).rect;
+            super::menu_navigation::ring(&h, rect, rect.height * 0.5);
+        }
         h.input(Input::Key(NavigationKey::Enter));
         assert_eq!(
             h.stage.arbiter().decision().expanded,

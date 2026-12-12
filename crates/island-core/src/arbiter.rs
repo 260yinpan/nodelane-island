@@ -756,10 +756,7 @@ impl Arbiter {
         self.decision.dock.is_empty()
             && self.decision.expanded.is_none()
             && self.allows_anchor_click()
-            && self
-                .activities
-                .values()
-                .any(|a| !a.detached && a.resident == Residency::OnDemand)
+            && !self.demand_candidates.is_empty()
     }
 
     pub fn click_idle(&mut self, now: Duration) {
