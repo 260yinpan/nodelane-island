@@ -24,6 +24,10 @@ fn acquire_with_prefix(prefix: &str) -> Result<Option<Primary>> {
     // mutex. Even a secondary that exits before listen() can leave a pending wake.
     let activate = Event::auto_reset(Some(&format!("{prefix}.Activate")))?;
     let Some(mutex) = create_named_mutex(&format!("{prefix}.Mutex"))? else {
+        // 在通知前交出本次启动的前台权限；隔离测试只操作自己的命名对象。
+        if prefix == PREFIX {
+            island_win::preferences::allow_activation();
+        }
         activate.signal()?;
         return Ok(None);
     };
