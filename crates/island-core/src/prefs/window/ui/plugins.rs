@@ -369,10 +369,9 @@ impl Layout<'_> {
             .filter(|p| !p.tabs.is_empty());
         // mount 等待时保留宿主两页；此时开放静态输入会在动态页到达时丢掉草稿。
         let mounting = running(p)
-            && session.map_or_else(
-                || self.snapshot.dynamic_preferences.contains(&p.id),
-                |s| s.page.is_none() && s.error.is_none(),
-            );
+            && session.map_or(p.dynamic_preferences, |s| {
+                s.page.is_none() && s.error.is_none()
+            });
         let mut tabs = Vec::new();
         if let Some(page) = page {
             for tab in page.tabs.iter().take(3) {

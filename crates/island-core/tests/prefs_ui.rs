@@ -39,6 +39,7 @@ fn plugin(id: &str, priority: u8) -> Plugin {
         health: PluginHealth::Running,
         generation: Some(1),
         listens_to_settings: true,
+        dynamic_preferences: false,
         preview: true,
         log: String::new(),
     }
@@ -948,7 +949,7 @@ fn text_plugin() -> Plugin {
 #[test]
 fn mounting_shows_host_channels_and_diagnostics_but_no_disposable_edit() {
     let mut w = Window::new(1120., 900., vec![text_plugin()]);
-    w.state.dynamic_preferences.insert("static".into());
+    w.state.plugins[0].dynamic_preferences = true;
     w.choose("插件");
     assert!(!w.has("标题"));
     w.state.session = Some(Session {

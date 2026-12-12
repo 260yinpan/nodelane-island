@@ -50,6 +50,7 @@ fn fixture(settings: Vec<(&str, Kind, V)>) -> Snapshot {
             health: PluginHealth::Running,
             generation: Some(1),
             listens_to_settings: false,
+            dynamic_preferences: false,
             preview: false,
             log: String::new(),
         }],

@@ -89,6 +89,7 @@ fn fixture() -> Snapshot {
             health: PluginHealth::Running,
             generation: Some(3),
             listens_to_settings: true,
+            dynamic_preferences: false,
             preview: true,
             log: "[info] 已载入偏好设置\r\n[info] 已启动".into(),
         });
