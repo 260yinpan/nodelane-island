@@ -180,11 +180,33 @@ impl Ui {
         }
     }
 
+    // 同一批 Win32 消息可能先滚动再触发。控件在上次布局和待绘视口内都可见才允许操作。
+    fn visible(&self, hit: &Hit) -> bool {
+        let mut rect = hit.rect;
+        if let Some(pane) = hit.pane
+            && !matches!(hit.act, Act::Scroll(_))
+        {
+            let scroll = &self.scroll[pane];
+            rect.y += scroll.layout_offset - scroll.offset;
+        }
+        intersects(hit.rect, hit.clip) && intersects(rect, hit.clip)
+    }
+
+    // Win32 在下一条消息分派前就会询问是否要截获系统组合键。
+    pub(super) fn stop_hidden_recording(&mut self) {
+        if self.recording {
+            self.recording = self
+                .hits
+                .iter()
+                .any(|h| matches!(h.act, Act::Record) && self.visible(h));
+        }
+    }
+
     fn hit_at(&self, x: f32, y: f32) -> Option<&Hit> {
         self.hits
             .iter()
             .rev()
-            .find(|h| h.rect.contains(x, y) && h.clip.contains(x, y))
+            .find(|h| h.rect.contains(x, y) && h.clip.contains(x, y) && self.visible(h))
     }
 
     fn change(&mut self, snapshot: &Snapshot, key: u64, value: String) {
@@ -284,6 +306,23 @@ impl Ui {
         self.fields.cancel_drag();
     }
 
+    fn scroll_to(&mut self, pane: usize, offset: f32) {
+        let scroll = &mut self.scroll[pane];
+        let next = offset.clamp(0., scroll.max);
+        // 同批消息中，后到的手动滚动只取代本栏尚未执行的焦点定位。
+        if next != scroll.offset
+            && let Some(key) = self.reveal
+            && self
+                .hits
+                .iter()
+                .any(|h| h.id == key && h.pane == Some(pane))
+        {
+            self.reveal = None;
+        }
+        scroll.offset = next;
+        self.stop_hidden_recording();
+    }
+
     fn drag_at(&mut self, snapshot: &Snapshot, mut at: (f32, f32), done: bool) {
         let Some((hit, start)) = self.pressed.as_ref() else {
             return;
@@ -315,11 +354,11 @@ impl Ui {
                 self.priority_drag(snapshot, &plugin, horizontal, start, at, done);
             }
             Act::Scroll(pane) => {
-                let scroll = &mut self.scroll[pane];
+                let scroll = &self.scroll[pane];
                 let track = scroll.clip.height - 16. - rect.height;
                 if track > 0. {
                     let fraction = (rect.y + at.1 - start.1 - scroll.clip.y - 8.) / track;
-                    scroll.offset = fraction.clamp(0., 1.) * scroll.max;
+                    self.scroll_to(pane, fraction * scroll.max);
                 }
             }
             _ => {}
@@ -402,19 +441,18 @@ impl Ui {
             Input::Wheel { x, y, lines } => {
                 if let Some((pane, scroll)) = self
                     .scroll
-                    .iter_mut()
+                    .iter()
                     .enumerate()
                     .find(|(_, s)| s.clip.contains(x, y))
                 {
                     let previous = scroll.offset;
-                    scroll.offset =
-                        (scroll.offset - lines * Font::Body.height()).clamp(0., scroll.max);
+                    self.scroll_to(pane, previous - lines * Font::Body.height());
                     if self
                         .pressed
                         .as_ref()
                         .is_some_and(|(hit, _)| hit.pane == Some(pane))
                     {
-                        self.drag_scroll += scroll.offset - previous;
+                        self.drag_scroll += self.scroll[pane].offset - previous;
                     }
                     self.drag_at(snapshot, (x, y), false);
                 }
@@ -450,7 +488,9 @@ impl Ui {
         for step in 1..=len {
             let i = (current + if backwards { len - step } else { step }) % len;
             let hit = &self.hits[i];
-            if matches!(hit.act, Act::Scroll(_)) || group.is_some() && group != hit.group {
+            if matches!(hit.act, Act::Scroll(_))
+                || group.is_some() && (group != hit.group || !self.visible(hit))
+            {
                 continue;
             }
             let next = hit.clone();
@@ -469,13 +509,18 @@ impl Ui {
             self.record(snapshot, vk, modifiers);
             return;
         }
+        // 屏外焦点仍是 Tab 顺序、翻页所属栏和原生 EDIT 失焦提交的依据，不能从命中表删除。
         let current = self.hits.iter().find(|h| self.focused(h.id)).cloned();
+        let hidden = current.as_ref().is_some_and(|h| !self.visible(h));
         match vk {
             9 => self.move_focus(snapshot, modifiers & 4 != 0, None),
             27 => {
                 if self.pressed.is_some() {
                     self.cancel_drag();
                 } else if let Some(hit) = current.filter(|h| h.edit.is_some()) {
+                    if hidden {
+                        return;
+                    }
                     if matches!(hit.act, Act::Search) {
                         self.search.clear();
                     }
@@ -488,7 +533,7 @@ impl Ui {
                     self.focus = None;
                 }
             }
-            13 | 32 => {
+            13 | 32 if !hidden => {
                 if let Some(hit) = current {
                     if hit.edit.is_some() {
                         if vk == 13 {
@@ -505,7 +550,7 @@ impl Ui {
                     }
                 }
             }
-            37..=40 => {
+            37..=40 if !hidden => {
                 let previous = vk <= 38;
                 if let Some(hit) = current {
                     if hit.group.is_some() {
@@ -529,13 +574,14 @@ impl Ui {
             }
             33..=36 => {
                 let pane = current.and_then(|h| h.pane).unwrap_or(BODY);
-                let s = &mut self.scroll[pane];
-                s.offset = match vk {
-                    33 => (s.offset - s.clip.height).max(0.),
-                    34 => (s.offset + s.clip.height).min(s.max),
+                let s = &self.scroll[pane];
+                let offset = match vk {
+                    33 => s.offset - s.clip.height,
+                    34 => s.offset + s.clip.height,
                     35 => s.max,
                     _ => 0.,
                 };
+                self.scroll_to(pane, offset);
             }
             _ => {}
         }

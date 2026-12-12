@@ -154,9 +154,9 @@ impl Ui {
             self.hits.clear();
             self.tooltip = None;
             self.loading = None;
-            let offsets = self.scroll.each_ref().map(|s| s.offset);
             for scroll in &mut self.scroll {
                 scroll.clip = Rect::default();
+                scroll.layout_offset = scroll.offset;
             }
             let mut layout = Layout {
                 ui: self,
@@ -174,10 +174,11 @@ impl Ui {
             layout.focus_ring();
             layout.tooltip(viewport);
             self.reveal = None;
-            if offsets == self.scroll.each_ref().map(|s| s.offset) {
+            if self.scroll.iter().all(|s| s.offset == s.layout_offset) {
                 break;
             }
         }
+        self.stop_hidden_recording();
         self.motions.retain(|_, (_, seen)| std::mem::take(seen));
         self.drafts
             .retain(|_, draft| std::mem::take(&mut draft.seen));

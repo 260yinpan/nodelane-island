@@ -270,6 +270,7 @@ struct Draft {
 struct Scroll {
     clip: Rect,
     offset: f32,
+    layout_offset: f32,
     max: f32,
 }
 

@@ -285,6 +285,88 @@ fn all_channel_actions_use_effective_policy_and_no_placeholder_preview() {
 }
 
 #[test]
+fn end_then_arrow_cannot_change_a_hidden_channel_even_in_one_message_batch() {
+    let mut p = plugin("sample", 50);
+    p.policy.channels = (0..10)
+        .map(|i| (format!("ch-{i}").into(), ChannelPolicy::DEFAULT_ACTIVITY))
+        .collect();
+    let mut w = Window::new(880., 480., vec![p]);
+    w.choose("打扰与渠道");
+    w.choose("收起打扰等级说明");
+    let first = ChannelId::new("sample", "ch-0");
+    for (redraw, modifiers, neighbor) in [(true, 0, "关闭"), (false, 4, "常驻")] {
+        w.choose("按需");
+        assert!(matches!(
+            w.actions().as_slice(),
+            [Command::Channel(key, ChannelEdit::Resident(Residency::OnDemand))] if *key == first
+        ));
+        w.send(Input::Key {
+            vk: 35,
+            modifiers: 0,
+        });
+        if redraw {
+            assert!(!w.has("ch-0"));
+        }
+        w.key(39);
+        assert!(w.actions().is_empty());
+        assert!(w.has("ch-9"));
+        w.send(Input::Key { vk: 9, modifiers });
+        assert!(w.has("ch-0"));
+        let target = w.label(neighbor);
+        assert!(w.draw().iter().any(
+            |d| matches!(d, Draw::Rect { rect, stroke: Some((_, 2.)), .. } if *rect == target)
+        ));
+        assert!(w.actions().is_empty());
+    }
+    // 按下后翻页，仍在原处松手也不能按上一帧的命中区域触发。
+    let (x, y) = w.label("按需").center();
+    w.send(Input::Down(x, y));
+    w.send(Input::Key {
+        vk: 34,
+        modifiers: 0,
+    });
+    w.send(Input::Up(x, y));
+    assert!(!w.has("ch-0"));
+    assert!(w.actions().is_empty());
+    w.key(33);
+    w.key(39);
+    assert!(matches!(
+        w.actions().as_slice(),
+        [Command::Channel(key, ChannelEdit::Resident(Residency::Off))] if *key == first
+    ));
+}
+
+#[test]
+fn hidden_plugin_switch_is_inert_and_page_keys_stay_in_the_list() {
+    let mut w = Window::new(
+        880.,
+        480.,
+        (0..12).map(|i| plugin(&format!("row-{i}"), 50)).collect(),
+    );
+    w.choose("插件");
+    w.choose("row-0");
+    w.actions();
+    // Tab 移到同一行的开关，在重绘前滚动，不能被 Tab 的待定位请求拉回。
+    w.send(Input::Key {
+        vk: 9,
+        modifiers: 0,
+    });
+    w.send(Input::Wheel {
+        x: 300.,
+        y: 300.,
+        lines: -100.,
+    });
+    w.key(32);
+    assert!(w.has("row-11"));
+    w.key(13);
+    assert!(w.actions().is_empty());
+    w.key(36);
+    assert!(!w.has("row-11"));
+    w.key(32);
+    assert!(matches!(w.actions().as_slice(), [Command::Enable(key, _)] if &**key == "row-0"));
+}
+
+#[test]
 fn failed_trial_does_not_displace_the_live_activity_or_mark_another_row() {
     let mut w = Window::new(880., 1080., vec![plugin("clock", 10)]);
     let live = Arc::new(PreviewResponse {
@@ -530,6 +612,9 @@ fn scrolling_past_a_focused_edit_keeps_its_commit_target_until_the_native_blur()
             .iter()
             .any(|d| matches!(d, Draw::Edit(e) if e.id == edit.id))
     );
+    w.key(13);
+    assert!(w.actions().is_empty());
+    w.key(27);
     w.send(Input::Commit(edit.id));
     w.send(Input::Blur);
     assert!(
@@ -742,6 +827,27 @@ fn hotkey_errors_are_local_and_config_lock_covers_click_and_keyboard() {
         w.actions().as_slice(),
         [Command::Open(Open::Config)]
     ));
+}
+
+#[test]
+fn scrolling_away_from_the_recorder_stops_key_capture() {
+    let mut w = Window::new(880., 480., vec![]);
+    w.choose("岛与环境");
+    w.key(35);
+    w.choose("Win + Alt + I");
+    assert!(w.ui.recording());
+    w.send(Input::Wheel {
+        x: 600.,
+        y: 300.,
+        lines: 100.,
+    });
+    assert!(!w.ui.recording());
+    assert!(!w.has("请按下快捷键组合…"));
+    w.send(Input::Key {
+        vk: b'J'.into(),
+        modifiers: 2,
+    });
+    assert!(w.actions().is_empty());
 }
 
 #[test]
