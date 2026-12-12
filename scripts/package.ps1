@@ -84,8 +84,11 @@ try {
     # Windows PowerShell 默认按 OEM 代码页解码，而 Cargo 总是输出 UTF-8 路径。
     [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
     $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-    $vs = & $vswhere -utf8 -latest -prerelease -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-    if (!$vs -or $LASTEXITCODE) { throw '未找到 Visual Studio x64 C++ 工具。' }
+    # 正式包只取正式版 Redist，避免已安装的 Insiders 抢占正式工具链。
+    $vsArgs = @('-utf8', '-latest', '-products', '*', '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath')
+    $vs = & $vswhere @vsArgs
+    if (!$vs -and $Unsigned) { $vs = & $vswhere @vsArgs -prerelease }
+    if (!$vs -or $LASTEXITCODE) { throw '未找到适用的 Visual Studio x64 C++ 工具；正式包须使用正式版 Redist。' }
     $tools = (Get-Content "$vs\VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt" -Raw).Trim()
     $redist = (Get-Content "$vs\VC\Auxiliary\Build\Microsoft.VCRedistVersion.default.txt" -Raw).Trim()
     $dumpbin = "$vs\VC\Tools\MSVC\$tools\bin\Hostx64\x64\dumpbin.exe"
@@ -108,6 +111,9 @@ try {
     foreach ($message in ($messages | ConvertFrom-Json)) {
         if ($message.reason -eq 'compiler-artifact') {
             if ($message.features -contains 'dev-tools') { throw "生产构建启用了 dev-tools：$($message.package_id)" }
+            if ($message.target.name -in 'island', 'island_win' -and $message.profile.debug_assertions) {
+                throw "生产构建启用了调试断言及开发入口：$($message.package_id)"
+            }
             if ($message.target.kind -contains 'bin' -or $message.target.kind -contains 'cdylib') {
                 foreach ($path in $message.filenames) { $binaries[[IO.Path]::GetFileName($path)] = $path }
             }

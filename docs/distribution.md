@@ -20,8 +20,8 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\package.
 ### 构建输入
 
 - `cargo build --release --locked` 仅选择宿主和六个官方库，拒绝 `dev-tools`。按本次 Cargo 报告取 `island.exe`、`island-script` 实际链接的 `lua51.dll` 和六个 `cdylib`，后者装为 `lib/island/{utf8,http,process,media,power,devices}.dll`。宿主 PE 的 `FileVersion`、`ProductVersion` 来自 workspace，数值版为 `主.次.补丁.0`。
-- 保留 `plugins/{battery,devices,media,privacy,timer}.lua`。`scripts/notices.ps1 -OutputFile <路径>` 离线生成 `THIRD-PARTY-NOTICES.txt`，缺失或为空即失败。
-- `dumpbin` 检查 x64 和导入表，按需从所选 VS 的 `VC\Redist\MSVC\<默认版本>\x64\Microsoft.VC*.CRT` 随附运行库，保留并验证 Microsoft 签名。发布者须具备对应 VS 版本的再分发许可。UCRT 由 Windows 11 提供。
+- 保留 `plugins/{battery,devices,media,privacy,timer}.lua`。[第三方声明](third-party.md)按锁定发行依赖图离线生成，缺件或输入变更即失败。
+- `dumpbin` 检查 x64 和导入表，按需从正式版 VS 的 `VC\Redist\MSVC\<默认版本>\x64\Microsoft.VC*.CRT` 随附运行库，保留并验证 Microsoft 签名。仅本地未签验收可回退到预览版工具。发布者须具备对应 VS 版本的再分发许可。UCRT 由 Windows 11 提供。
 
 ### 签名与完整性
 
@@ -30,16 +30,31 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\package.
 - ZIP 根目录的 `manifest.json` 是 UTF-8 对象：`version` 为 workspace 版本字符串，`target` 为 `x86_64-pc-windows-msvc`，`signer` 为大写证书指纹或 `UNSIGNED`，`sha256` 是从相对路径（如 `lib/island/media.dll`）到 64 位大写十六进制 SHA-256 的映射，覆盖签名后的全部文件，清单自身除外。
 - `.zip.sha256` 只有一行：整个 ZIP 的 64 位大写十六进制 SHA-256、两个空格、ZIP 文件名、LF。
 
-正式包解压前，在 PowerShell 中用独立可信渠道取得的发布证书指纹 `$thumbprint` 验证（`$zip` 为原名 ZIP 的完整路径）：
+### 首装、升级与回退
+
+从可信发布渠道独立取得 ZIP 的 SHA-256 和发布证书指纹。保留原名 ZIP 和同名 `.zip.cat` 在一起，使用本仓库同版脚本。先从托盘退出 Island；脚本在程序目录之外运行，父目录须已存在。首次安装时目标目录必须不存在。
 
 ```powershell
-$ErrorActionPreference = 'Stop'
-$sig = Get-AuthenticodeSignature -LiteralPath "$zip.cat"
-if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Thumbprint -ne $thumbprint) { throw '发布签名不符' }
-if ((Test-FileCatalog -Path $zip -CatalogFilePath "$zip.cat") -ne 'Valid') { throw 'ZIP 与签名目录不符' }
+$target = Join-Path $env:LOCALAPPDATA 'IslandApp'
+.\scripts\switch-package.ps1 -Archive $zip -Sha256 $digest -CertificateThumbprint $thumbprint -Destination $target
+& "$target\island.exe"
 ```
 
-使用 `Get-FileHash -LiteralPath $zip -Algorithm SHA256` 对照可信发布渠道提供的整个 ZIP 摘要。解压到空目录后，按清单核对文件集合与逐文件哈希。随包下载的摘要和清单不能单独证明来源；任一检查失败即放弃候选包，保留旧版。
+脚本先比对整个 ZIP 摘要、签名目录与指纹，再在同卷临时目录核对架构、版本、必需组件、逐文件摘要与签名。失败不替换现用版本。切换时先将原目录改名为 `IslandApp.previous-<随机值>`，再将新目录改为原名；第二步失败尝试立即还原。两次改名之间断电时，确认目标目录不存在后可将备份目录手工改回。验证成功后再决定是否删除备份。
+
+升级和回退都用同一目标路径执行上述命令，回退时使用旧版本的 ZIP、摘要和证书指纹。只切换程序文件；回退不倒退个人数据。跨版本变更 Settings 前，另存配置及相关插件数据。不要把用户文件放入程序目录，也不要混用两版 DLL。
+
+本地未签验收包须显式使用 `-Unsigned` 代替指纹。`.\scripts\test-switch.ps1 -Archive $zip -Previous $oldZip -Unsigned` 在临时目录演练首装、拒绝错误摘要和缺件、升级与回退；省略 `-Previous` 时用同一包演练流程。随包摘要和清单本身不能证明来源。
+
+### 数据归属与移除
+
+- 程序目录 `plugins\` 是随包来源，先于用户目录发现。用户插件放在 `%APPDATA%\Island\plugins\` 或另设的开发目录；重名按[发现顺序](PLUGIN_API.md#目录与发现)处理。非敏感 Settings、渠道与 Placement 按插件 ID 保留；[本机凭据](PLUGIN_API.md#真实业务预览与本机凭据)同时绑定来源，换目录或来源不会转交旧凭据。
+- 保持原路径升级时沿用已启用的自启项。移动前在「岛与环境」关闭开机自启，退出后移动整个目录，再由新副本按需开启。关闭只移除命令完整匹配当前程序的 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 中的 `Island` 值。
+- 移除时先关闭自启并退出，删除专用程序目录与不再需要的备份。默认保留[配置和用户插件、Placement、日志及本机凭据](ARCHITECTURE.md#配置与目录)。如需彻底清除，先备份，再手工删除 `%APPDATA%\Island`、`%LOCALAPPDATA%\Island`，并在 Windows 凭据管理器中核对、删除相应的 `Island-bundled:` 和 `Island-file-…:` 条目。额外开发目录由用户管理。
+
+### 后续商店接入条件
+
+「发现」接入前，包身份须由发布者身份和包 ID 共同确定，`@id` 和展示作者不作为发布者凭证。仅允许同一身份在校验签名、版本与完整性后更新其自有目录；异源同 ID 不覆盖、不转移凭据，冲突由用户明确处理。目录浏览仅读元数据，失败保留上一完整版本。当前发行只提供本地插件和整包更新。
 
 ### 可复现范围
 

@@ -6,6 +6,8 @@
 git submodule update --init -- third_party/luajit
 ```
 
+完整 ZIP 的签发、安装、升级、回退和移除见[分发说明](docs/distribution.md)。
+
 ## 正式宿主
 
 ```powershell
