@@ -111,29 +111,32 @@ fn rounded(r: Rect, radius: f32) -> D2D1_ROUNDED_RECT {
     }
 }
 
-/// Final panel in menu-local DIP. Match the native region's horizontal runs
-/// and its first/last included scanline, including centers exactly on the rim.
+/// 菜单静止时，四边的单像素描边都对齐输入窗首末命中的像素。
 fn snapped_menu_panel(menu: &MenuSnapshot<'_>, dpi: f32) -> Rect {
     let c = MenuSnapshot { scale: 1., ..*menu }.hit_contour();
-    let half = c.blob.width * 0.5;
-    let left = ((c.center.x - half) * dpi - 0.5).ceil();
-    let right = ((c.center.x + half) * dpi - 0.5).floor() + 1.;
     let bounds = c.rect();
+    let mut left = (bounds.x * dpi).floor();
+    let mut right = (bounds.right() * dpi).ceil();
     let mut top = (bounds.y * dpi).floor();
     let mut bottom = (bounds.bottom() * dpi).ceil();
-    // Test in DIP, as the input region does. Rounding an endpoint back to
-    // pixels can otherwise put a half-pixel tie on the other side at 144 DPI.
-    let outside = |row: f32| c.sdf(Point::new(c.center.x, (row + 0.5) / dpi)) > 0.;
-    if outside(top) {
+    // 半像素临界处，反推端点再取整会与命中判定相差一列；两轴都采样像素中心的 SDF。
+    let center = |pixel: f32| (pixel + 0.5) / dpi;
+    if c.sdf(Point::new(center(left), c.center.y)) > 0. {
+        left += 1.;
+    }
+    if c.sdf(Point::new(center(right - 1.), c.center.y)) > 0. {
+        right -= 1.;
+    }
+    if c.sdf(Point::new(c.center.x, center(top))) > 0. {
         top += 1.;
     }
-    if outside(bottom - 1.) {
+    if c.sdf(Point::new(c.center.x, center(bottom - 1.))) > 0. {
         bottom -= 1.;
     }
     Rect::new(
         (left - menu.bounds.x * dpi) / dpi,
         (top - menu.bounds.y * dpi) / dpi,
-        (right - left) / dpi,
+        (right - left).max(0.) / dpi,
         (bottom - top).max(0.) / dpi,
     )
 }
