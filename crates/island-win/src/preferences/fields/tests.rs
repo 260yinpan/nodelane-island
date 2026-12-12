@@ -340,11 +340,21 @@ fn gpui_drafts_preview_and_close_use_the_live_form() {
     assert!(probe(&prefs, |p, _, _| p.scroll.offset().y < px(0.)));
     press(&prefs, "enter");
     assert_eq!(text(), "外部");
+    // 插件 ID 和槽名都没变，来源变化也必须丢弃尚未提交的密钥。
+    type_text(&prefs, true, "stale".into());
+    Arc::make_mut(&mut state.lock().unwrap().plugins)
+        .last_mut()
+        .unwrap()
+        .origin = "replacement".into();
+    refresh();
+    assert!(probe(&prefs, |p, _, cx| p.fields.edits.values().any(
+        |e| matches!(e.kind, Entry::Secret) && !e.dirty && e.state.read(cx).text().is_empty()
+    )));
     type_text(&prefs, true, "draft".into());
     close(&prefs);
     assert!(
         matches!(rx.try_recv(), Ok(Command::Secret {plugin, key, expected_slot, value: Some(v)})
-        if &*plugin=="offline" && key=="token" && expected_slot.name=="token" && v=="draft")
+        if &*plugin=="offline" && key=="token" && &*expected_slot.origin=="replacement" && expected_slot.name=="token" && v=="draft")
     );
     assert!(rx.try_recv().is_err());
 }

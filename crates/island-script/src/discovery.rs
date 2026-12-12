@@ -203,6 +203,10 @@ pub(crate) fn discover_watching(
             if dir == &default_dir {
                 return Err(DiscoveryError::at(dir, error));
             }
+            // 源码构建和零插件测量可以没有随包目录。
+            if bundled && error.kind() == io::ErrorKind::NotFound {
+                continue;
+            }
             warn!(path = %dir.display(), %error, "skipping plugin directory");
             if error.kind() != io::ErrorKind::NotFound {
                 rejected.push(RejectedEntry::new(dir, error.into()));

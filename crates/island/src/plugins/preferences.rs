@@ -762,11 +762,28 @@ island.activity {id="ready"}
         fs::write(&path, format!("{section}name='original'\ntoken='spare'\n"))?;
         assert!(session.action(ActionId::Named("remove".into()), None));
         wait_activity(&rx, "removed")?;
-        let expiry = routes.diagnostics().undo.unwrap().expires;
+        let undo = routes.diagnostics().undo.unwrap();
+        let expiry = undo.expires;
         drop(session);
+        // 同一 @id 在撤销期换了入口，仍能看到共享的非敏感设置，但不能撤销旧来源的删除。
+        let original = dir.join("plugins/cleanup.lua");
+        let replacement = dir.join("plugins/replacement.lua");
+        fs::rename(&original, &replacement)?;
+        supervisor.refresh_preferences();
+        wait_activity(&rx, "ready")?;
+        assert_ne!(routes.plugin_spec(&plugin).unwrap().origin, origin);
+        assert!(
+            writers
+                .config
+                .undo(undo.id)
+                .unwrap_err()
+                .to_string()
+                .contains("来源已变更")
+        );
         supervisor.shutdown()?;
         drop(lock);
         drop(writers);
+        fs::rename(&replacement, &original)?;
         let queued = fs::read_to_string(&backlog)?;
         assert!(
             !queued.contains("private-") && queued.contains("earlier") && queued.contains("orphan")

@@ -10,7 +10,10 @@ use island_script::{
 use std::{
     collections::BTreeMap,
     path::Path,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
 use toml::{Table, Value};
@@ -18,7 +21,7 @@ use toml::{Table, Value};
 pub(super) struct Deleted {
     pub notice: UndoNotice,
     pub plugin: String,
-    origin: String,
+    origin: Arc<str>,
     previous: Vec<ConfigEdit>,
     after: Table,
     slots: Vec<(String, u64)>,
@@ -61,6 +64,11 @@ pub(super) fn save(
 ) -> Result<(LiveSettings, Option<Deleted>)> {
     let plugin = &draft.plugin;
     let spec = router.plugin_spec(plugin).context("插件已移除")?;
+    // 重扫可能已公布新来源，但旧会话尚在退役；草稿和删除记录必须属于挂载时的来源。
+    ensure!(
+        spec.origin == draft.origin,
+        "插件来源已变更，请重新打开编辑"
+    );
     let defaults = spec.validate_settings(&Table::new())?;
     let edits = draft
         .settings
@@ -126,7 +134,7 @@ pub(super) fn save(
                 expires: Instant::now() + UNDO_WINDOW,
             },
             plugin: draft.plugin,
-            origin: spec.origin.to_string(),
+            origin: draft.origin,
             previous,
             after,
             slots,
@@ -168,10 +176,7 @@ fn referenced(spec: &PluginSpec, effective: &Table, overrides: &Table, slot: &st
 impl Deleted {
     pub fn undo(&self, path: &Path, router: &PluginRouter) -> Result<LiveSettings> {
         let spec = router.plugin_spec(&self.plugin).context("插件已移除")?;
-        ensure!(
-            spec.origin.as_ref() == self.origin,
-            "插件来源已变更，无法撤销"
-        );
+        ensure!(spec.origin == self.origin, "插件来源已变更，无法撤销");
         let mut live = None;
         update_config(path, |table| {
             ensure!(Instant::now() < self.notice.expires, "撤销请求已过期");
