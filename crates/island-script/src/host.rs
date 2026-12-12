@@ -300,7 +300,7 @@ impl PluginHost {
             .iter_mut()
             .find(|p| p.id == plugin)
             .ok_or_else(|| HostError::UnknownPlugin(plugin.into()))?;
-        if spec.settings == settings {
+        if crate::discovery::same_settings(&spec.settings, &settings) {
             return Ok(SettingsUpdate::Applied);
         }
         let Some(g) = self.running.get(plugin).filter(|g| g.state.is_active()) else {

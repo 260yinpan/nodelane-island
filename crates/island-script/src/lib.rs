@@ -24,7 +24,7 @@ pub use diagnostics::{
     GlobalPreferences, LogLevel, PluginDiagnostics, PluginLogEntry, UndoNotice,
 };
 pub use discovery::{
-    Discovery, DiscoveryError, OverrideDiagnostic, PluginSpec, RejectedEntry, discover,
+    Discovery, DiscoveryError, OverrideDiagnostic, PluginSpec, RejectedEntry, discover, same_toml,
     setting_from_toml, setting_to_toml,
 };
 pub use host::{HostError, PluginEvent, PluginHost, PluginRouter, SettingsUpdate, UnloadResult};

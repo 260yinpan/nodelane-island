@@ -6,6 +6,7 @@ mod worker;
 pub use worker::{ConfigWriter, LiveSettings, TransactionError};
 
 use anyhow::{Context, Result, ensure};
+use island_script::same_toml as same;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -73,20 +74,6 @@ fn setting_override(value: &Value, default: Option<&Value>) -> Option<Value> {
         }
         (value, Some(default)) if same(value, default) => None,
         (value, _) => Some(value.clone()),
-    }
-}
-
-// TOML permits NaNs, including inside custom Settings. Replaying one must be idempotent.
-fn same(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Float(a), Value::Float(b)) => a == b || (a.is_nan() && b.is_nan()),
-        (Value::Array(a), Value::Array(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
-        }
-        (Value::Table(a), Value::Table(b)) => {
-            a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|b| same(v, b)))
-        }
-        _ => a == b,
     }
 }
 

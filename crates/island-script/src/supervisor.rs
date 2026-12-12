@@ -3,7 +3,7 @@
 use crate::{
     HostError, PluginHost, PluginRouter, PluginSpec,
     crash::CrashState,
-    discovery::discover_watching,
+    discovery::{discover_watching, same_settings},
     mailbox::Retirement,
     shadow,
     watch::{Change, Changes, Notifications, Wake, WatchSet},
@@ -484,11 +484,11 @@ impl Coordinator {
             .policy_source
             .as_ref()
             .and_then(|read| read());
-        let result = discover_watching(config, pending, |dirs| {
+        let result = discover_watching(config, pending, self.host.plugins(), |dirs| {
             self.watches
                 .update(config, dirs, &self.deferred, &self.changes)
         });
-        let mut found = match result {
+        let (mut found, removed) = match result {
             Ok(found) => found,
             Err(error) => {
                 self.host.router.report_config_error((&error).into());
@@ -541,19 +541,6 @@ impl Coordinator {
                 .control(Input::FullscreenHide(found.fullscreen_hide));
             self.fullscreen_hide = Some(found.fullscreen_hide);
         }
-        let removed: Vec<_> = self
-            .host
-            .plugins()
-            .iter()
-            .filter(|p| {
-                !found.plugins.iter().any(|new| new.id == p.id)
-                    && !found
-                        .rejected
-                        .iter()
-                        .any(|entry| entry.retains_source(&p.source))
-            })
-            .map(|p| p.id.clone())
-            .collect();
         for id in removed {
             self.unload(&id);
             self.host.forget(&id);
@@ -668,23 +655,26 @@ impl Coordinator {
             || self.reload_plugins.contains(spec.id.as_str())
             || old.is_none_or(|p| p.source != spec.source || p.script != spec.script)
             || touched(&spec, edits);
-        let settings_changed = old.is_some_and(|p| p.settings != spec.settings)
+        let settings_changed = old.is_some_and(|p| !same_settings(&p.settings, &spec.settings))
             || config_changed
                 && running.as_ref().is_some_and(|g| {
                     g.delivered_settings
                         .lock()
                         .expect("delivered Settings")
                         .as_ref()
-                        .is_some_and(|(_, s)| s != &spec.settings)
+                        .is_some_and(|(_, s)| !same_settings(s, &spec.settings))
                 });
-        let listener = running
-            .as_ref()
-            .is_some_and(|g| g.is_active() && g.settings_listeners.load(Ordering::Acquire) > 0);
-        if running.is_some() && !source_changed && (!settings_changed || listener) {
+        // 致命异常已停用的代次只更新离线快照，不能把改 Settings 当作一次重试。
+        if let Some(g) = &running
+            && !source_changed
+            && (!settings_changed
+                || !g.is_active()
+                || g.settings_listeners.load(Ordering::Acquire) > 0)
+        {
             if config_changed {
                 self.host.out.control(self.policy(&spec));
             }
-            if settings_changed && let Some(g) = &running {
+            if settings_changed && g.is_active() {
                 spec.settings = g.deliver_settings(spec.settings, Some(scan_start));
             }
             self.host.remember(spec);
