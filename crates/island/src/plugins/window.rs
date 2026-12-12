@@ -9,7 +9,7 @@ use crate::autostart;
 use anyhow::{Context, Result, bail, ensure};
 use interaction::{Preview, Purpose};
 use island_core::{
-    prefs::window::{Command, DirectoryEdit, Open, Snapshot},
+    prefs::window::{Command, Open, Snapshot},
     stage::Input,
 };
 use island_script::{DiagnosticsSubscription, PrefsSession};
@@ -226,7 +226,6 @@ impl Window {
                 self.state.environment.autostart = enabled;
             }
             Command::Hotkey(config) => runtime.hotkey(&self.controls.ui, config)?,
-            Command::AddDirectoryPath(path) => runtime.directory(DirectoryEdit::Add(path))?,
             Command::PluginDirs(edit) => runtime.directory(edit)?,
             Command::Open(open) => open_location(open)?,
             Command::Accessibility | Command::AddDirectory => bail!("此操作需要偏好窗口"),

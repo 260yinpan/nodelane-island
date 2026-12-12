@@ -179,7 +179,6 @@ pub enum Command {
     Hotkey(HotkeyConfig),
     Accessibility,
     AddDirectory,
-    AddDirectoryPath(PathBuf),
     PluginDirs(DirectoryEdit),
     Open(Open),
 }

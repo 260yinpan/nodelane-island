@@ -2,7 +2,7 @@ use super::{
     ConfigEdit, SyntaxError, Validate, apply, apply_batch, draft, effective_settings, parse,
     read_file, render_config, setting_override, settings, update_config, utf8, values,
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use island_script::{PluginRouter, PreferenceDraft};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -18,7 +18,11 @@ const LIVE_INTERVAL: Duration = Duration::from_millis(120);
 const DISK_DEBOUNCE: Duration = Duration::from_millis(400);
 
 enum Command {
-    Edit(Vec<ConfigEdit>, Sender<Result<Option<Value>>>),
+    Edit(
+        Vec<ConfigEdit>,
+        Option<ConfigEdit>,
+        Sender<Result<Option<Value>>>,
+    ),
     Settings(String, Sender<Result<Table>>),
     Overrides(Sender<Result<Table>>),
     Policy(Sender<Result<Option<String>>>),
@@ -95,7 +99,20 @@ impl ConfigWriter {
 
     /// Validate and accept a group in one worker command. Related keys may change together.
     pub fn submit(&self, edits: Vec<ConfigEdit>) -> Result<()> {
-        self.edit(edits).map(drop)
+        self.edit(edits, None).map(drop)
+    }
+
+    /// 只在受理时核对该键的原值；原来缺失的键也不能覆盖刚写入的值。
+    pub(crate) fn submit_if_current(
+        &self,
+        edit: ConfigEdit,
+        original: Option<Value>,
+    ) -> Result<()> {
+        let expected = ConfigEdit {
+            keys: edit.keys.clone(),
+            value: original,
+        };
+        self.edit(vec![edit], Some(expected)).map(drop)
     }
 
     /// Validate against the latest file plus pending edits, accept and return this key's
@@ -107,13 +124,13 @@ impl ConfigWriter {
         default: &Value,
         value: Option<&Value>,
     ) -> Result<Value> {
-        self.edit(vec![ConfigEdit::setting(plugin, key, default, value)])?
+        self.edit(vec![ConfigEdit::setting(plugin, key, default, value)], None)?
             .context("missing effective Setting")
     }
 
-    fn edit(&self, edits: Vec<ConfigEdit>) -> Result<Option<Value>> {
+    fn edit(&self, edits: Vec<ConfigEdit>, expected: Option<ConfigEdit>) -> Result<Option<Value>> {
         let (tx, rx) = mpsc::channel();
-        self.send(Command::Edit(edits, tx))?;
+        self.send(Command::Edit(edits, expected, tx))?;
         rx.recv().context("preferences writer stopped")?
     }
 
@@ -304,6 +321,7 @@ impl Pending {
         &mut self,
         path: &Path,
         edits: Vec<ConfigEdit>,
+        expected: Option<ConfigEdit>,
         validate: &Validate<'_>,
     ) -> Result<Option<Value>> {
         if edits.is_empty() {
@@ -315,6 +333,16 @@ impl Pending {
             self.overlay(&mut table, |i, pending| {
                 !discarded.contains(&i) && edits.iter().any(|e| related(&e.keys, &pending.keys))
             })?;
+            // 按叠加待写编辑后的值核对；原值不进入事务，受理后同键仍以界面编辑为准。
+            if let Some(expected) = &expected {
+                let current = value_at(&table, &expected.keys);
+                let matches = match (current, expected.value.as_ref()) {
+                    (Some(a), Some(b)) => super::same(a, b),
+                    (None, None) => true,
+                    _ => false,
+                };
+                ensure!(matches, "配置项已变更，请重试");
+            }
             let (changed, plugins) = apply_batch(&mut table, &edits)?;
             let mut accepted = BTreeMap::new();
             let mut readback = None;
@@ -332,7 +360,10 @@ impl Pending {
             Ok((changed, accepted, readback))
         };
         let (changed, accepted, readback) = match check(&BTreeSet::new()) {
-            Err(error) if !is_temporary(&error) && !self.transactions.is_empty() => {
+            // 有原值约束时必须直接提示重试，不能跳过部分待写事务后再受理旧操作。
+            Err(error)
+                if expected.is_none() && !is_temporary(&error) && !self.transactions.is_empty() =>
+            {
                 // A cross-plugin submission may have become obsolete on its other plugin.
                 // Keep repairable external conflicts in the overlay for related edits.
                 let plan = plan_flush(&mut document.clone(), &self.transactions, validate)?;
@@ -805,8 +836,8 @@ fn run(
             Ok(())
         };
         match cmd {
-            Some(Command::Edit(edits, reply)) => {
-                let result = pending.accept(path, edits, validate);
+            Some(Command::Edit(edits, expected, reply)) => {
+                let result = pending.accept(path, edits, expected, validate);
                 if result.is_ok() {
                     router.report_writer_error(None);
                     router.notify_diagnostics();

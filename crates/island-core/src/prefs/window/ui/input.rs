@@ -32,7 +32,6 @@ fn writable(command: &Command) -> bool {
             | Command::Autostart(_)
             | Command::Hotkey(_)
             | Command::AddDirectory
-            | Command::AddDirectoryPath(_)
             | Command::PluginDirs(_)
     )
 }
