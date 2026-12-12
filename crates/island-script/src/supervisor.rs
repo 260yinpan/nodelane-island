@@ -3,7 +3,7 @@
 use crate::{
     HostError, PluginHost, PluginRouter, PluginSpec,
     crash::CrashState,
-    discovery::{discover_watching, same_settings},
+    discovery::{Bundled, discover_watching, same_settings},
     host::Generation,
     mailbox::Retirement,
     shadow,
@@ -349,13 +349,11 @@ impl Coordinator {
         let config = std::path::absolute(&self.paths.config_dir)?;
         self.paths.config_dir = config.clone();
         fs::create_dir_all(config.join("plugins"))?;
-        self.watches.update(
-            &config,
-            &[config.join("plugins")],
-            &self.deferred,
-            &self.changes,
-        )?;
+        // 配置先布防；插件目录等排除随包别名后、读取用户源码前统一布防。
+        self.watches
+            .update(&config, &[], &self.deferred, &self.changes)?;
         let _ = armed.send(());
+        let bundled = Bundled::read(&self.paths.bundled_dir);
         self.host
             .router
             .diagnostics
@@ -370,7 +368,7 @@ impl Coordinator {
                     &format!("Safe Mode 已停用插件 {id}"),
                 )));
         }
-        self.rescan(true, true);
+        self.rescan(&bundled, true, true);
         let mut healthy = (self
             .session
             .initializing
@@ -416,13 +414,13 @@ impl Coordinator {
                     self.deferred.merge(changes);
                     self.reload_all |= reload_all;
                     self.reload_plugins.append(&mut reload_plugins);
-                    self.rescan(false, preferences);
+                    self.rescan(&bundled, false, preferences);
                 }
             }
         }
     }
 
-    fn rescan(&mut self, startup: bool, preferences: bool) {
+    fn rescan(&mut self, bundled: &Bundled, startup: bool, preferences: bool) {
         let started = Instant::now();
         self.host.router.diagnostics.scan_complete(false);
         let config = &self.paths.config_dir;
@@ -435,7 +433,7 @@ impl Coordinator {
             .and_then(|pending| {
                 discover_watching(
                     config,
-                    Some(&self.paths.bundled_dir),
+                    Some(bundled),
                     pending,
                     self.host.plugins(),
                     |dirs| {
@@ -665,7 +663,8 @@ impl Coordinator {
             spec.directory_plugin,
         )
         .inspect_err(|error| {
-            if error.kind() == io::ErrorKind::InvalidData
+            if !spec.bundled()
+                && error.kind() == io::ErrorKind::InvalidData
                 && fs::read_to_string(&spec.source).is_ok_and(|s| s != spec.script.as_ref())
             {
                 // A second save raced discovery. Reparse its Header before touching
@@ -743,6 +742,10 @@ impl Coordinator {
 }
 
 fn touched(spec: &PluginSpec, edits: &Changes) -> bool {
+    // 通知溢出只代表被监听的用户目录可能有变化，不能使随包 VM 重新执行顶层代码。
+    if spec.bundled() {
+        return false;
+    }
     let dir = spec
         .source
         .parent()

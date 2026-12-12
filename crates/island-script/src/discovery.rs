@@ -23,6 +23,8 @@ use std::{
 use thiserror::Error;
 use tracing::warn;
 
+const BUNDLED: &str = "Island-bundled";
+
 #[derive(Clone, Debug)]
 pub struct PluginSpec {
     pub id: String,
@@ -45,6 +47,38 @@ pub struct PluginSpec {
     pub(crate) script: Arc<str>,
     pub settings: toml::Table,
     pub policy: PluginPolicy,
+}
+
+impl PluginSpec {
+    pub(crate) fn bundled(&self) -> bool {
+        &*self.origin == BUNDLED
+    }
+}
+
+// 随包来源只在启动时发现。保留未叠加用户配置的 Header，重扫时仍需重新应用 Settings 和渠道策略。
+pub(crate) struct Bundled {
+    dir: PathBuf,
+    entries: Vec<Result<PluginSpec, RejectedEntry>>,
+}
+
+impl Bundled {
+    pub fn read(dir: &Path) -> Self {
+        let entries = match entries(dir, true) {
+            Ok(entries) => entries.collect(),
+            // 源码构建和零插件测量可以没有随包目录。
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => vec![Err(RejectedEntry::new(dir, error.into()))],
+        };
+        Self {
+            dir: dir.canonicalize().unwrap_or_else(|_| dir.to_owned()),
+            entries,
+        }
+    }
+
+    fn same_dir(&self, dir: &Path) -> bool {
+        // 只用最终路径判重；用户配置显示和凭据来源沿用入口的绝对路径。
+        dir.canonicalize().as_deref().unwrap_or(dir) == self.dir
+    }
 }
 
 #[derive(Debug)]
@@ -169,7 +203,7 @@ pub fn discover(config_dir: &Path) -> Result<Discovery, DiscoveryError> {
 
 pub(crate) fn discover_watching(
     config_dir: &Path,
-    bundled_dir: Option<&Path>,
+    bundled: Option<&Bundled>,
     pending: Option<String>,
     previous: &[PluginSpec],
     mut watch: impl FnMut(&[PathBuf]) -> io::Result<()>,
@@ -178,12 +212,18 @@ pub(crate) fn discover_watching(
     let path = root.join("config.toml");
     let default_dir = root.join("plugins");
     fs::create_dir_all(&default_dir).map_err(|e| DiscoveryError::at(&default_dir, e))?;
+    if bundled.is_some_and(|b| b.same_dir(&default_dir)) {
+        return Err(DiscoveryError::at(
+            &default_dir,
+            io::Error::other("随包插件与用户插件不能共用目录"),
+        ));
+    }
     let config = Config::read(&path, pending).map_err(|e| DiscoveryError::at(&path, e))?;
     let mut dirs = vec![default_dir.clone()];
     for extra in &config.plugin_dirs {
         let dir =
             std::path::absolute(root.join(extra)).map_err(|e| DiscoveryError::at(extra, e))?;
-        if bundled_dir != Some(&dir) && !dirs.contains(&dir) {
+        if !dirs.contains(&dir) && !bundled.is_some_and(|b| b.same_dir(&dir)) {
             dirs.push(dir);
         }
     }
@@ -193,23 +233,24 @@ pub(crate) fn discover_watching(
 
     let mut plugins = BTreeMap::new();
     let mut rejected = Vec::new();
-    // 随包目录只随整个版本切换，不参与用户目录的重排、写入或热重载监听。
-    for dir in bundled_dir
-        .into_iter()
-        .chain(dirs.iter().map(PathBuf::as_path))
-    {
-        let bundled = bundled_dir == Some(dir);
-        if let Err(error) = scan(dir, bundled, &path, &config, &mut plugins, &mut rejected) {
-            if dir == &default_dir {
-                return Err(DiscoveryError::at(dir, error));
-            }
-            // 源码构建和零插件测量可以没有随包目录。
-            if bundled && error.kind() == io::ErrorKind::NotFound {
-                continue;
-            }
-            warn!(path = %dir.display(), %error, "skipping plugin directory");
-            if error.kind() != io::ErrorKind::NotFound {
-                rejected.push(RejectedEntry::new(dir, error.into()));
+    if let Some(bundled) = bundled {
+        scan(
+            bundled.entries.iter().cloned(),
+            &path,
+            &config,
+            &mut plugins,
+            &mut rejected,
+        );
+    }
+    for dir in &dirs {
+        match entries(dir, false) {
+            Ok(entries) => scan(entries, &path, &config, &mut plugins, &mut rejected),
+            Err(error) if dir == &default_dir => return Err(DiscoveryError::at(dir, error)),
+            Err(error) => {
+                warn!(path = %dir.display(), %error, "skipping plugin directory");
+                if error.kind() != io::ErrorKind::NotFound {
+                    rejected.push(RejectedEntry::new(dir, error.into()));
+                }
             }
         }
     }
@@ -324,14 +365,10 @@ fn write_changed(path: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::write(path, bytes)
 }
 
-fn scan(
+fn entries(
     dir: &Path,
     bundled: bool,
-    config_path: &Path,
-    config: &Config,
-    plugins: &mut BTreeMap<String, PluginSpec>,
-    rejected: &mut Vec<RejectedEntry>,
-) -> io::Result<()> {
+) -> io::Result<impl Iterator<Item = Result<PluginSpec, RejectedEntry>>> {
     let mut paths = Vec::new();
     for entry in fs::read_dir(dir)? {
         match entry {
@@ -343,10 +380,21 @@ fn scan(
         }
     }
     paths.sort_unstable();
-    for path in &paths {
-        let mut plugin = match read_plugin(path, bundled) {
-            Ok(Some(plugin)) => plugin,
-            Ok(None) => continue,
+    Ok(paths
+        .into_iter()
+        .filter_map(move |path| read_plugin(&path, bundled).transpose()))
+}
+
+fn scan(
+    entries: impl Iterator<Item = Result<PluginSpec, RejectedEntry>>,
+    config_path: &Path,
+    config: &Config,
+    plugins: &mut BTreeMap<String, PluginSpec>,
+    rejected: &mut Vec<RejectedEntry>,
+) {
+    for entry in entries {
+        let mut plugin = match entry {
+            Ok(plugin) => plugin,
             Err(error) => {
                 warn!(path = %error.path.display(), line = error.line, reason = %error.reason, "skipping plugin");
                 rejected.push(error);
@@ -380,7 +428,6 @@ fn scan(
             }
         }
     }
-    Ok(())
 }
 
 fn read_plugin(path: &Path, bundled: bool) -> Result<Option<PluginSpec>, RejectedEntry> {
@@ -404,7 +451,7 @@ fn read_plugin(path: &Path, bundled: bool) -> Result<Option<PluginSpec>, Rejecte
     };
     let script = read_source(&source).map_err(|e| RejectedEntry::new(&source, e.into()))?;
     let origin = if bundled {
-        "Island-bundled".into()
+        BUNDLED.into()
     } else {
         crate::Credentials::file_origin(&source)
             .map_err(|error| RejectedEntry::new(&source, error.into()))?

@@ -32,7 +32,7 @@
     icon.png
 ```
 
-- 发行版按顺序发现 `island.exe` 同级的 `plugins\`、上述用户目录、`config.toml` 的 `plugin_dirs`。首个有效 `@id` 生效，冲突文件和已加载来源在「插件」中列出。宿主只读随包目录，整包更新；自行开发请使用用户目录和独立 `@id`。
+- 发行版按顺序发现 `island.exe` 同级的 `plugins\`、上述用户目录、`config.toml` 的 `plugin_dirs`。首个有效 `@id` 生效，冲突文件和已加载来源在「插件」中列出。随包目录只读，入口在启动时发现，用户重扫只更新其配置；退出后整包更新。自行开发请使用用户目录和独立 `@id`。
 - 忽略以 `.` 开头的文件与目录；扫描插件目录下的 `*.lua` 文件及含 `init.lua` 的子目录，**必须带有 `==IslandPlugin==` Header 才会被作为插件加载**（无 Header 的文件记 `warn` 日志并跳过）。
 - `island.presentation` 通过 `package.preload` 按需加载。默认 `package.path` 在插件自身目录查找 Lua 源码，`package.cpath` 依次查本代**影子拷贝目录**和宿主 `lib\`。`require("./helper")` 按模块所在的搜索根解析；在默认模板前后追加的路径按排列顺序查找。通过 `require` 或 `ffi.load(island.native(...))` 加载的插件 DLL 均可在原目录中重新编译。
 

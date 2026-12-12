@@ -201,14 +201,36 @@ fn bundled_entries_win_without_installing_or_overwriting_user_sources() {
         "island.activity {priority=20}",
     );
     let original = fs::read(user.join("other.lua")).unwrap();
+    let config = root.0.join("config/config.toml");
+    fs::write(&config, "plugin_dirs = ['../PLUGINS']").unwrap();
     {
         let rt = Runtime::open(&root.0);
         rt.until(|i| upsert(i, "shared", 80));
         let snapshot = rt.routes.diagnostics();
         assert_eq!(snapshot.plugins.len(), 1);
         assert_eq!(snapshot.plugins[0].spec.origin.as_ref(), "Island-bundled");
+        assert_eq!(snapshot.rejected.len(), 1);
         assert_eq!(snapshot.rejected[0].path, user.join("other.lua"));
         assert!(!user.join("one.lua").exists() && !package.join(".island").exists());
+
+        // 用户保存触发重扫时，即使磁盘中的随包文件被替换也不能顺便热更新。
+        let generation = rt.routes.generation("shared").unwrap().handle;
+        write_entry(
+            &package,
+            "one.lua",
+            "shared",
+            "island.activity {priority=90}",
+        );
+        write_entry(
+            &user,
+            "witness.lua",
+            "witness",
+            "island.activity {priority=50}",
+        );
+        rt.until(|i| upsert(i, "witness", 50));
+        fs::write(&config, "[plugins.shared]\npriority=42").unwrap();
+        rt.until(|i| matches!(i, Input::Configure(id, policy) if &**id == "shared" && policy.priority == Some(42)));
+        assert_eq!(rt.routes.generation("shared").unwrap().handle, generation);
     }
     assert_eq!(fs::read(user.join("other.lua")).unwrap(), original);
     fs::remove_dir_all(&package).unwrap();
