@@ -2,14 +2,15 @@ use super::{
     Panel, button, caption, card,
     channels::{ActivityState, activity_state},
     column, heading, key, row,
-    shell::{Choices, Page, focus_target, icon, indicator, scroll_area},
+    shell::{Choices, Page, RevealFocus, focus_target, icon},
     title,
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
-    Disableable, Sizable,
+    Disableable,
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    menu::{DropdownMenu, PopupMenuItem},
     switch::Switch,
 };
 use island_core::prefs::{
@@ -28,9 +29,13 @@ pub(super) enum Tab {
 
 pub(super) struct Plugins {
     pub selected: Option<Arc<str>>,
+    pub pending: Option<u64>,
+    pub library: ScrollHandle,
     pub tabs: ScrollHandle,
     tab_layout: Option<u64>,
-    list: ScrollHandle,
+    origin: Option<(Arc<str>, Tab, FocusHandle)>,
+    back: FocusHandle,
+    focus_on_entry: bool,
     tab: Tab,
     search: Entity<InputState>,
     log: Entity<TextareaState>,
@@ -40,11 +45,14 @@ pub(super) struct Plugins {
 
 impl Plugins {
     pub fn new(window: &mut Window, cx: &mut Context<Panel>) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索插件"));
-        cx.subscribe_in(&search, window, |this, _, event, w, cx| match event {
-            InputEvent::Change => cx.notify(),
-            InputEvent::PressEnter { .. } => {
-                let query = this.plugins.search.read(cx).value().trim().to_lowercase();
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("按名称或 ID 搜索插件"));
+        cx.subscribe_in(&search, window, |this, _, event, _, cx| match event {
+            InputEvent::Change => {
+                this.plugins.library.set_offset(Point::default());
+                cx.notify();
+            }
+            InputEvent::PressEnter { .. } if !this.plugins.search.read(cx).is_composing() => {
+                let query = this.plugins.query(cx);
                 if let Some(id) = this
                     .snapshot
                     .plugins
@@ -52,7 +60,7 @@ impl Plugins {
                     .find(|p| matches_query(p, &query))
                     .map(|p| p.id.clone())
                 {
-                    this.commit_fields(w, cx);
+                    this.plugins.origin = None;
                     this.select_plugin(Some(id), Tab::First, cx);
                 }
             }
@@ -61,15 +69,27 @@ impl Plugins {
         .detach();
         Self {
             selected: None,
+            pending: None,
+            library: ScrollHandle::new(),
             tabs: ScrollHandle::new(),
             tab_layout: None,
-            list: ScrollHandle::new(),
+            origin: None,
+            back: cx.focus_handle(),
+            focus_on_entry: false,
             tab: Tab::First,
             search,
             rejected: false,
             icons: HashMap::new(),
             log: cx.new(|cx| TextareaState::new(window, cx).placeholder("暂无日志")),
         }
+    }
+
+    pub fn showing_business(&self) -> bool {
+        self.selected.is_some() && matches!(self.tab, Tab::First | Tab::Business(_))
+    }
+
+    fn query(&self, cx: &App) -> String {
+        self.search.read(cx).value().trim().to_lowercase()
     }
 
     pub fn sync_icons(&mut self, snapshot: &Snapshot, window: &mut Window) {
@@ -127,24 +147,43 @@ impl Panel {
         }
     }
 
+    pub fn set_selection(&mut self, id: Option<Arc<str>>, cx: &mut Context<Self>) -> bool {
+        if self.plugins.selected != id {
+            // 快速返回再打开同一个插件时，旧快照的 ID 也相同，必须等到本次选择已处理。
+            match self.service.send(Command::Select(id.clone())) {
+                Ok(serial) => self.plugins.pending = id.as_ref().map(|_| serial),
+                Err(error) => {
+                    self.error = Some(error.to_string());
+                    cx.notify();
+                    return false;
+                }
+            }
+            self.plugins.selected = id;
+        }
+        true
+    }
+
     pub fn select_plugin(&mut self, id: Option<Arc<str>>, tab: Tab, cx: &mut Context<Self>) {
+        if !self.set_selection(id, cx) {
+            return;
+        }
         self.page = Page::Plugins;
         self.recording = false;
         self.cards.highlight = None;
-        if self.plugins.selected != id {
-            self.plugins.selected = id.clone();
-            self.send(Command::Select(id), cx);
-        }
+        self.cards.reveal = false;
         self.plugins.tab = tab;
         self.plugins.tab_layout = None;
+        self.plugins.focus_on_entry = true;
         self.reset_scroll();
         cx.notify();
     }
 
     pub fn back(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(session) = &self.snapshot.session
+        if self.plugins.showing_business()
+            && self.plugins.pending.is_none()
+            && let Some(session) = &self.snapshot.session
+            && self.snapshot.detail.as_ref() == Some(&session.plugin)
             && self.plugins.selected.as_ref() == Some(&session.plugin)
-            && matches!(self.plugins.tab, Tab::First | Tab::Business(_))
             && let Some(sub) = session.page.as_ref().and_then(|page| page.subview.as_ref())
         {
             let command = Command::Action {
@@ -163,10 +202,9 @@ impl Panel {
         }
     }
 
-    fn enable(&self, p: &Plugin, location: &'static str, cx: &Context<Self>) -> Switch {
+    fn enable(&self, p: &Plugin, cx: &Context<Self>) -> Switch {
         let id = p.id.clone();
-        Switch::new((location, key(&id)))
-            .small()
+        Switch::new(("enable-plugin", key(&id)))
             .checked(p.policy.enabled)
             .disabled(self.snapshot.config_error.is_some())
             .accessibility_label(format!("启用{}", p.name))
@@ -175,11 +213,138 @@ impl Panel {
             }))
     }
 
-    fn plugin_list(&self, cx: &Context<Self>) -> Div {
+    fn health(&self, p: &Plugin) -> Div {
         let c = self.colors;
-        let search = &self.plugins.search;
-        let query = search.read(cx).value().trim().to_lowercase();
-        let mut list = column().id("plugin-list").gap(px(4.)).w_full().pb(px(16.));
+        let (status, color) = self.status(p);
+        if matches!(p.health, PluginHealth::Running | PluginHealth::Disabled) {
+            row()
+                .child(div().size(px(8.)).rounded_full().bg(color))
+                .child(caption(c, status))
+        } else {
+            row()
+                .gap(px(4.))
+                .child(icon("\u{e7ba}").text_size(px(14.)).text_color(color))
+                .child(caption(c, status).text_color(color))
+        }
+    }
+
+    fn library_link(&self, p: &Plugin, tab: Tab, cx: &Context<Self>) -> Button {
+        let id = p.id.clone();
+        let origin = self
+            .plugins
+            .origin
+            .as_ref()
+            .filter(|(plugin, target, _)| plugin == &id && target == &tab);
+        focus_target(Button::new(key(("plugin", &id, &tab))))
+            .ghost()
+            .p_0()
+            .when_some(origin, |b, (_, _, focus)| b.track_focus(focus))
+            .on_click(cx.listener(move |this, event, w, cx| {
+                // GPUI 按钮的鼠标按下不取焦点；返回时也要落在点过的入口，而非此前的输入框。
+                let focus = match event {
+                    ClickEvent::Keyboard(_) => w.focused(cx),
+                    _ => None,
+                }
+                .unwrap_or_else(|| cx.focus_handle());
+                this.plugins.origin = Some((id.clone(), tab.clone(), focus));
+                this.select_plugin(Some(id.clone()), tab.clone(), cx);
+            }))
+    }
+
+    fn plugin_card(&self, p: &Plugin, cx: &Context<Self>) -> Div {
+        let c = self.colors;
+        let issue = !matches!(p.health, PluginHealth::Running | PluginHealth::Disabled);
+        let description = p.description.as_deref().unwrap_or(&p.id);
+        let arrow = icon("\u{e76c}").text_size(px(12.)).text_color(c.secondary);
+        let diagnostics = self
+            .library_link(p, Tab::Diagnostics, cx)
+            .h(px(24.))
+            .accessibility_label(format!("{}，{}，查看诊断", p.name, self.status(p).0))
+            .tooltip("查看诊断")
+            .child(self.health(p))
+            .when(issue, |b| {
+                b.w_full().child(div().flex_1()).child(
+                    row()
+                        .gap(px(4.))
+                        .child(caption(c, "查看诊断").text_color(c.accent))
+                        .child(icon("\u{e76c}").text_size(px(12.)).text_color(c.accent)),
+                )
+            });
+        // 整卡入口、开关和诊断是平级命中区域；后两者不嵌套在可激活按钮内。
+        card(c)
+            .relative()
+            .min_h(px(132.))
+            .child(
+                self.library_link(p, Tab::First, cx)
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .rounded(px(8.))
+                    .accessibility_label(format!("打开{}，{description}", p.name)),
+            )
+            .child(
+                row()
+                    .min_h(px(32.))
+                    .child(self.plugin_icon(p))
+                    .child(heading(p.name.clone()).flex_1().min_w_0())
+                    .child(
+                        focus_target(div())
+                            .block_mouse_except_scroll()
+                            .child(self.enable(p, cx)),
+                    ),
+            )
+            .child(caption(c, description.to_owned()).flex_grow(1.))
+            .child(
+                row()
+                    .justify_between()
+                    .child(
+                        div()
+                            .block_mouse_except_scroll()
+                            .when(issue, |d| d.w_full())
+                            .child(diagnostics),
+                    )
+                    .when(!issue, |r| r.child(arrow)),
+            )
+    }
+
+    fn library(&self, width: Pixels, cx: &Context<Self>) -> Div {
+        let c = self.colors;
+        let query = self.plugins.query(cx);
+        let mut page = column().gap(px(20.)).child(title("已安装")).child(
+            row()
+                .child(
+                    focus_target(div()).min_w_0().flex_1().child(
+                        Input::new(&self.plugins.search)
+                            .min_h(px(32.))
+                            .bg(c.elevated)
+                            .prefix(icon("\u{e721}"))
+                            .cleanable(true)
+                            .aria_label("按名称或 ID 搜索插件"),
+                    ),
+                )
+                .child(
+                    self.action(
+                        "open-plugins",
+                        "打开插件目录",
+                        Command::Open(Open::Directory(
+                            self.snapshot.environment.default_dir.clone(),
+                        )),
+                        cx,
+                    )
+                    .px(px(16.))
+                    .child(icon("\u{e8b7}")),
+                )
+                .child(
+                    self.action("rescan", "重扫", Command::Rescan, cx)
+                        .px(px(16.)),
+                ),
+        );
+        let mut grid = div()
+            .grid()
+            .grid_cols(if width >= px(524.) { 2 } else { 1 })
+            .w_full()
+            .gap(px(20.))
+            .flex_shrink_0();
         let mut any = false;
         for p in self
             .snapshot
@@ -188,69 +353,33 @@ impl Panel {
             .filter(|p| matches_query(p, &query))
         {
             any = true;
-            let selected = self.plugins.selected.as_ref() == Some(&p.id);
-            let (status, color) = self.status(p);
-            let summary = if p.health.running() && !p.activities.is_empty() {
-                format!("{status} · {} 项活动", p.activities.len())
-            } else {
-                status.to_owned()
-            };
-            let id = p.id.clone();
-            list = list.child(
-                focus_target(row())
-                    .relative()
-                    .w_full()
-                    .min_h(px(56.))
-                    .flex_shrink_0()
-                    .rounded(px(6.))
-                    .pr(px(8.))
-                    .when(selected, |d| d.bg(c.elevated).child(indicator(c)))
-                    .child(
-                        Button::new(key(("plugin", &p.id)))
-                            .ghost()
-                            .flex_1()
-                            .min_w_0()
-                            .h(px(56.))
-                            .toggled(selected)
-                            .accessibility_label(format!("{}，{summary}", p.name))
-                            .tooltip(p.name.clone())
-                            .child(
-                                row().w_full().child(self.plugin_icon(p)).child(
-                                    column()
-                                        .gap(px(4.))
-                                        .flex_1()
-                                        .child(heading(p.name.clone()).truncate())
-                                        .child(
-                                            row()
-                                                .child(div().size(px(8.)).rounded_full().bg(color))
-                                                .child(caption(c, summary).truncate()),
-                                        ),
-                                ),
-                            )
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                this.commit_fields(w, cx);
-                                this.select_plugin(Some(id.clone()), Tab::First, cx);
-                            })),
-                    )
-                    .child(self.enable(p, "enable-list", cx)),
-            );
+            grid = grid.child(self.plugin_card(p, cx));
         }
-        if !any {
-            list = list.child(caption(
+        page = page.child(if any {
+            grid
+        } else {
+            card(c).child(caption(
                 c,
                 if query.is_empty() {
                     "暂无已安装插件"
                 } else {
                     "未找到匹配插件"
                 },
-            ));
-        }
+            ))
+        });
         if !self.snapshot.rejected.is_empty() {
-            list = list.child(
+            page = page.child(
                 button(
                     "rejected",
-                    format!("未加载 ({})", self.snapshot.rejected.len()),
+                    format!("未加载（{}）", self.snapshot.rejected.len()),
                 )
+                .ghost()
+                .self_start()
+                .child(icon(if self.plugins.rejected {
+                    "\u{e70e}"
+                } else {
+                    "\u{e70d}"
+                }))
                 .aria_expanded(self.plugins.rejected)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.plugins.rejected = !this.plugins.rejected;
@@ -260,9 +389,9 @@ impl Panel {
             if self.plugins.rejected {
                 for (i, issue) in self.snapshot.rejected.iter().enumerate() {
                     if let PluginHealth::Unloaded { path, reason } = issue {
-                        list = list.child(
+                        page = page.child(
                             card(c)
-                                .child(caption(c, path.display().to_string()))
+                                .child(super::theme::mono(caption(c, path.display().to_string())))
                                 .child(caption(c, reason.to_string()).text_color(c.warning))
                                 .child(self.action(
                                     ("source", i),
@@ -275,120 +404,132 @@ impl Panel {
                 }
             }
         }
-        column()
-            .h_full()
-            .p(px(16.))
-            .child(
-                Input::new(search)
-                    .prefix(icon("\u{e721}"))
-                    .cleanable(true)
-                    .aria_label("搜索插件"),
-            )
-            .child(
-                row()
-                    .child(
-                        self.action(
-                            "open-plugins",
-                            "打开插件目录",
-                            Command::Open(Open::Directory(
-                                self.snapshot.environment.default_dir.clone(),
-                            )),
-                            cx,
-                        )
-                        .flex_1(),
-                    )
-                    .child(self.action("rescan", "重扫", Command::Rescan, cx)),
-            )
-            .child(scroll_area(list, &self.plugins.list))
+        page
+    }
+
+    fn more(&self, p: &Plugin, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let mut actions = vec![
+            ("重载", Command::Reload(p.id.clone())),
+            ("打开源码", Command::Open(Open::Source(p.source.clone()))),
+            (
+                "打开目录",
+                Command::Open(Open::Directory(
+                    p.source.parent().unwrap_or(&p.source).to_owned(),
+                )),
+            ),
+        ];
+        if p.schema.is_empty() {
+            actions.push(("编辑 config.toml", Command::Open(Open::Config)));
+        }
+        let panel = cx.weak_entity();
+        focus_target(Button::new(key(("more", &p.id, &p.source))))
+            .size(px(32.))
+            .p_0()
+            .child(icon("\u{e712}"))
+            .accessibility_label("更多操作")
+            .tooltip("更多操作")
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                for (label, command) in &actions {
+                    let panel = panel.clone();
+                    let command = command.clone();
+                    menu = menu.item(PopupMenuItem::new(*label).on_click(move |_, _, cx| {
+                        let _ = panel.update(cx, |p, cx| p.send(command.clone(), cx));
+                    }));
+                }
+                menu
+            })
     }
 
     pub fn plugin_page(
         &mut self,
-        compact: bool,
+        width: Pixels,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let snapshot = self.snapshot.clone();
-        let selected = snapshot
-            .plugins
-            .iter()
-            .find(|p| self.plugins.selected.as_ref() == Some(&p.id));
-        let single = compact || window.viewport_size().width < px(212. + 256. + 48. + 252.);
-        let mut page = row().size_full().gap_0();
-        if !single || selected.is_none() {
-            let list = self
-                .plugin_list(cx)
-                .flex_shrink_0()
-                .border_r_1()
-                .border_color(self.colors.line);
-            page = page.child(if single {
-                list.w_full()
-            } else {
-                list.w(px(256.))
-            });
-        }
-        let Some(p) = selected else {
-            return page.when(!single, |d| {
-                d.child(
-                    caption(self.colors, "选择一个插件以查看配置与诊断")
-                        .flex_1()
-                        .text_center(),
-                )
-            });
+        let entering = std::mem::take(&mut self.plugins.focus_on_entry);
+        let Some(id) = &self.plugins.selected else {
+            if entering {
+                let query = self.plugins.query(cx);
+                let focus = self
+                    .plugins
+                    .origin
+                    .as_ref()
+                    .filter(|(id, _, _)| {
+                        snapshot
+                            .plugins
+                            .iter()
+                            .any(|p| &p.id == id && matches_query(p, &query))
+                    })
+                    .map(|(_, _, focus)| focus.clone())
+                    .unwrap_or_else(|| self.plugins.search.focus_handle(cx));
+                focus.focus(window, cx);
+                // 按新排版复核焦点。宽度和顺序未变时保留原滚动位置。
+                window.on_next_frame(move |w, cx| {
+                    if focus.is_focused(w) {
+                        w.dispatch_action(Box::<RevealFocus>::default(), cx);
+                    }
+                });
+            }
+            return self.library(width, cx);
         };
         let c = self.colors;
-        let (status, _) = self.status(p);
-        let mut body = column().gap(px(16.));
-        if single {
-            body = body.child(
-                button("back-list", "← 插件清单")
-                    .ghost()
-                    .self_start()
-                    .on_click(cx.listener(|this, _, w, cx| {
-                        this.commit_fields(w, cx);
-                        this.select_plugin(None, Tab::First, cx);
-                    })),
-            );
+        if entering {
+            self.plugins.back.focus(window, cx);
         }
+        let mut body = column().gap(px(20.)).child(
+            focus_target(Button::new("back-installed"))
+                .ghost()
+                .self_start()
+                .h(px(32.))
+                .p_0()
+                .track_focus(&self.plugins.back)
+                .accessibility_label("返回已安装插件")
+                .child(icon("\u{e72b}"))
+                .child("已安装")
+                .on_click(cx.listener(|this, _, w, cx| {
+                    this.commit_fields(w, cx);
+                    this.select_plugin(None, Tab::First, cx);
+                })),
+        );
+        // 摘要不含真实设置、凭据状态或日志；在详情就绪前也不能提前请求渠道预览。
+        let Some(p) = snapshot
+            .plugins
+            .iter()
+            .find(|p| &p.id == id)
+            .filter(|_| self.plugins.pending.is_none() && snapshot.detail.as_ref() == Some(id))
+        else {
+            return body.child(caption(c, "正在加载插件详情…"));
+        };
         let kind = if p.directory_plugin {
             "目录插件"
         } else {
             "单文件"
         };
-        let mut info = format!("{kind} · v{} · {status}", p.version);
-        if let Some(author) = &p.author {
-            info.push_str(" · ");
-            info.push_str(author);
-        }
+        let info = format!("v{} · {kind}", p.version);
+        let info = match &p.author {
+            Some(author) => format!("{author} · {info}"),
+            None => info,
+        };
         body = body.child(
             column()
                 .child(
                     focus_target(row())
                         .child(self.plugin_icon(p))
-                        .child(title(p.name.clone()).flex_1())
-                        .child(self.enable(p, "enable-detail", cx)),
+                        .child(title(p.name.clone()).min_w_0())
+                        .child(self.health(p).flex_shrink_0())
+                        .child(div().flex_1())
+                        .child(self.enable(p, cx))
+                        .child(self.more(p, cx)),
                 )
+                .when_some(p.description.clone(), |d, s| d.child(div().child(s)))
                 .child(caption(c, info))
-                .when_some(p.description.clone(), |d, s| d.child(caption(c, s)))
-                .child(
-                    row()
-                        .flex_wrap()
-                        .child(self.action("reload", "重载", Command::Reload(p.id.clone()), cx))
-                        .child(self.action(
-                            "source",
-                            "打开源码",
-                            Command::Open(Open::Source(p.source.clone())),
-                            cx,
-                        ))
-                        .child(self.action(
-                            "folder",
-                            "打开目录",
-                            Command::Open(Open::Directory(
-                                p.source.parent().unwrap_or(&p.source).to_owned(),
-                            )),
-                            cx,
-                        )),
-                ),
+                .when(!p.health.running(), |d| {
+                    d.child(caption(
+                        c,
+                        "可离线编辑已声明的设置和渠道。插件运行后才可使用动态偏好页、预览和试发。",
+                    ))
+                }),
         );
         let session = snapshot
             .session
@@ -397,8 +538,9 @@ impl Panel {
         let business = session
             .and_then(|s| s.page.as_deref())
             .filter(|page| !page.tabs.is_empty());
-        let mounting =
-            p.dynamic_preferences && session.is_none_or(|s| s.page.is_none() && s.error.is_none());
+        let mounting = p.health.running()
+            && p.dynamic_preferences
+            && session.is_none_or(|s| s.page.is_none() && s.error.is_none());
         if let Some(issue) = self.health_banner(p, session.and_then(|s| s.error.as_deref()), cx) {
             body = body.child(issue);
         }
@@ -409,17 +551,16 @@ impl Panel {
                     .iter()
                     .map(|t| (Tab::Business(t.id.clone()), t.title.clone())),
             );
+        } else if mounting || !p.schema.is_empty() {
+            // 动态页挂载期间保留首项，避免短暂选中渠道、请求预览后又跳回业务页。
+            tabs.push((Tab::First, "设置".into()));
         }
         tabs.push((
             Tab::Channels,
-            if business.is_some() || mounting {
-                format!(
-                    "渠道与打扰 ({})",
-                    p.channels(self.cards.highlight.as_ref()).count()
-                )
-            } else {
-                "配置与渠道".into()
-            },
+            format!(
+                "渠道与打扰（{}）",
+                p.channels(self.cards.highlight.as_ref()).count()
+            ),
         ));
         tabs.push((Tab::Diagnostics, "运行与诊断".into()));
         let active = tabs
@@ -472,17 +613,11 @@ impl Panel {
                     }
                 }
             }
-            _ => {
-                if mounting {
-                    body = body.child(caption(c, "正在加载插件偏好页…"));
-                }
-                body = body.child(self.plugin_channels(p, window, cx));
-                if business.is_none() && !mounting {
-                    body = body.child(self.settings(p, window, cx));
-                }
-            }
+            Tab::First if mounting => body = body.child(caption(c, "正在加载插件偏好页…")),
+            Tab::First => body = body.child(self.settings(p, window, cx)),
+            Tab::Channels => body = body.child(self.plugin_channels(p, window, cx)),
         }
-        page.child(self.scroll_body(body, compact))
+        body
     }
 
     fn health_banner(&self, p: &Plugin, error: Option<&str>, cx: &Context<Self>) -> Option<Div> {
@@ -533,7 +668,12 @@ impl Panel {
                             ),
                     );
             }
-            PluginHealth::Fatal { error } => banner = banner.child(caption(c, error.to_string())),
+            PluginHealth::Fatal { error } => {
+                banner = banner.child(caption(c, error.to_string())).child(
+                    self.action("retry-fatal", "重新加载", Command::Reload(p.id.clone()), cx)
+                        .self_start(),
+                );
+            }
             PluginHealth::Warning {
                 recent_errors,
                 watchdog_hits,
@@ -564,6 +704,8 @@ impl Panel {
                 button("view-log", "查看日志").on_click(cx.listener(|this, _, w, cx| {
                     this.commit_fields(w, cx);
                     this.plugins.tab = Tab::Diagnostics;
+                    this.reset_scroll();
+                    this.plugins.back.focus(w, cx);
                     cx.notify();
                 })),
             )

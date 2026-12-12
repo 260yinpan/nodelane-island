@@ -6,19 +6,26 @@ use crate::preferences::{
     Backend, Preferences, Target,
     channels::Filter,
     plugins::Tab,
+    shell::Page,
     tests::{Fixture, close, probe},
 };
-use gpui::{Focusable, KeyUpEvent, Keystroke, PlatformInput, px};
+use gpui::{
+    Focusable, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput,
+    point, px, size,
+};
 use island_core::{
-    activity::{ActivityViews, Presentation},
+    activity::{ActivityViews, ChannelId, Presentation},
     prefs::{PrefsInput, PreviewResponse, SettingSpec, SettingsSchema, Subpage, Subview},
     view::{TextStyle, View},
 };
 use std::{
     os::windows::io::BorrowedHandle,
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex, PoisonError, mpsc},
     time::{Duration, Instant},
 };
+
+// 私有桌面只隔离 USER32；同进程并发启停三个 GPUI 应用曾卡住，按实际单实例生命周期验收。
+static GPUI: Mutex<()> = Mutex::new(());
 
 struct BackendProbe {
     state: Arc<Mutex<Snapshot>>,
@@ -31,15 +38,25 @@ impl Backend for BackendProbe {
     }
 
     fn command(&mut self, cmd: Command) -> Result<(), String> {
-        if !matches!(cmd, Command::Select(_)) {
-            self.sent.send(cmd).unwrap();
-        }
+        self.sent.send(cmd).unwrap();
         Ok(())
     }
 
     fn handles(&self) -> Vec<BorrowedHandle<'_>> {
         Vec::new()
     }
+}
+
+fn open_probe(state: Arc<Mutex<Snapshot>>) -> (Preferences, mpsc::Receiver<Command>) {
+    let (tx, rx) = mpsc::channel();
+    let prefs = Preferences::new(move || {
+        Box::new(BackendProbe {
+            state: state.clone(),
+            sent: tx.clone(),
+        })
+    });
+    prefs.open(Target::Home).unwrap();
+    (prefs, rx)
 }
 
 fn form() -> Snapshot {
@@ -56,11 +73,15 @@ fn form() -> Snapshot {
     plugins.last_mut().unwrap().schema = SettingsSchema::new(vec![
         (
             "name".into(),
-            spec(SettingType::Text {
-                placeholder: None,
-                max_length: Some(8),
-                pattern: None,
-            }),
+            SettingSpec {
+                // 设置前置后不再有渠道卡垫高正文；用长说明覆盖「采用」滚入视口。
+                description: Some("较长的离线设置说明\n".repeat(20)),
+                ..spec(SettingType::Text {
+                    placeholder: None,
+                    max_length: Some(8),
+                    pattern: None,
+                })
+            },
         ),
         (
             "token".into(),
@@ -140,6 +161,52 @@ fn press(prefs: &Preferences, key: &'static str) {
     frame(prefs);
 }
 
+fn click(prefs: &Preferences, x: f32, y: f32) {
+    probe(prefs, move |_, w, cx| {
+        w.defer(cx, move |w, cx| {
+            let position = point(px(x), px(y));
+            w.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    position,
+                    button: MouseButton::Left,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            w.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    position,
+                    button: MouseButton::Left,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                cx,
+            );
+        })
+    });
+    frame(prefs);
+}
+
+// refresh 只唤醒后台。等窗口收到本次详情、页面与设置，再等排版，否则 Tab 可能跳过「采用」。
+fn refresh_form(prefs: &Preferences, state: &Mutex<Snapshot>) {
+    let page = |s: &Snapshot| s.session.as_ref()?.page.as_ref().map(Arc::as_ptr);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    prefs.refresh();
+    loop {
+        let seen = probe(prefs, |p, _, _| p.snapshot.clone());
+        frame(prefs);
+        let expected = state.lock().unwrap();
+        if seen.detail == expected.detail
+            && Arc::ptr_eq(&seen.plugins, &expected.plugins)
+            && page(&seen) == page(&expected)
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "表单快照未送达");
+    }
+}
+
 fn type_text(prefs: &Preferences, secret: bool, text: String) {
     probe(prefs, move |p, w, cx| {
         let edit = p
@@ -172,35 +239,142 @@ fn focus_secret(prefs: &Preferences) {
 }
 
 #[test]
-fn gpui_drafts_preview_and_close_use_the_live_form() {
-    let state = Arc::new(Mutex::new(form()));
-    let source = state.clone();
-    let (tx, rx) = mpsc::channel();
-    let prefs = Preferences::new(move || {
-        Box::new(BackendProbe {
-            state: source.clone(),
-            sent: tx.clone(),
-        })
-    });
-    prefs.open(Target::Home).unwrap();
-    probe(&prefs, |p, _, cx| {
-        p.select_plugin(Some("timer".into()), Tab::First, cx)
-    });
-    // refresh 只唤醒后台。等窗口收到本次页面与设置，再等排版，否则 Tab 可能跳过「采用」。
-    let refresh = || {
-        let page = |s: &Snapshot| s.session.as_ref()?.page.as_ref().map(Arc::as_ptr);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        prefs.refresh();
-        loop {
-            let seen = probe(&prefs, |p, _, _| p.snapshot.clone());
-            frame(&prefs);
-            let expected = state.lock().unwrap();
-            if Arc::ptr_eq(&seen.plugins, &expected.plugins) && page(&seen) == page(&expected) {
-                break;
-            }
-            assert!(Instant::now() < deadline, "表单快照未送达");
-        }
+fn gpui_installed_actions_wait_for_detail_and_restore_the_library() {
+    let _window = GPUI.lock().unwrap_or_else(PoisonError::into_inner);
+    let state = Arc::new(Mutex::new(Fixture::installed().0));
+    let (prefs, rx) = open_probe(state.clone());
+    let next = || {
+        rx.recv_timeout(Duration::from_secs(3))
+            .expect("未收到偏好命令")
     };
+    let detail = |id: Option<&str>| {
+        state.lock().unwrap().detail = id.map(Arc::from);
+        refresh_form(&prefs, &state);
+    };
+    probe(&prefs, |p, w, cx| {
+        w.resize(size(px(880.), px(620.)));
+        p.navigate(Page::Plugins, w, cx);
+    });
+    frame(&prefs);
+    // 用真实排版下的开关、告警和卡体命中验证三者互斥。只浏览卡片时没有选择或预览请求。
+    click(&prefs, 502., 153.);
+    assert!(matches!(next(), Command::Enable(id, false) if &*id == "battery"));
+    assert!(probe(&prefs, |p, _, _| p.plugins.selected.is_none()));
+    click(&prefs, 809., 232.);
+    assert!(matches!(next(), Command::Select(Some(id)) if &*id == "devices"));
+    detail(Some("devices"));
+    // 从返回入口经总开关到更多操作。告警直达诊断，不应先请求渠道预览。
+    for key in ["tab", "tab", "enter", "down", "enter"] {
+        press(&prefs, key);
+    }
+    assert!(matches!(next(), Command::Reload(id) if &*id == "devices"));
+    press(&prefs, "escape");
+    assert!(matches!(next(), Command::Select(None)));
+    click(&prefs, 332., 176.);
+    assert!(matches!(next(), Command::Select(Some(id)) if &*id == "battery"));
+    // 后台暂时仍回传上一插件的详情，不能展示默认值或允许编辑。
+    assert!(probe(&prefs, |p, _, _| p.fields.edits.is_empty()));
+    {
+        let mut snapshot = state.lock().unwrap();
+        Arc::make_mut(&mut snapshot.plugins)[0].settings = [
+            ("low".into(), Value::Integer(23)),
+            ("critical".into(), Value::Integer(11)),
+        ]
+        .into();
+    }
+    detail(Some("battery"));
+    assert!(probe(&prefs, |p, _, _| p.fields.edits.len() == 2
+        && p.scroll.max_offset().y == px(0.)));
+    for (y, name, expected) in [(260., "low", 24), (368., "critical", 12)] {
+        click(&prefs, 807., y);
+        assert!(
+            matches!(next(), Command::Setting { key, value: Some(Value::Integer(n)), .. } if key == name && n == expected)
+        );
+    }
+    press(&prefs, "escape");
+    assert!(matches!(next(), Command::Select(None)));
+    detail(None);
+
+    // 单列搜索命中四张卡，从底部反向 Tab 到最后一张，返回应保留过滤结果、滚动和卡体焦点。
+    probe(&prefs, |_, w, _| w.resize(size(px(760.), px(480.))));
+    frame(&prefs);
+    let full = probe(&prefs, |p, _, _| p.plugins.library.max_offset().y);
+    click(&prefs, 330., 88.);
+    press(&prefs, "e");
+    let search = probe(&prefs, |_, w, cx| w.focused(cx).unwrap());
+    press(&prefs, "enter");
+    assert!(matches!(next(), Command::Select(Some(id)) if &*id == "battery"));
+    click(&prefs, 264., 40.);
+    assert!(matches!(next(), Command::Select(None)));
+    assert!(probe(&prefs, move |_, w, _| search.is_focused(w)));
+    probe(&prefs, |_, w, cx| {
+        w.blur(cx);
+        w.focus_prev(cx);
+    });
+    press(&prefs, "shift-tab");
+    press(&prefs, "shift-tab");
+    let position = || {
+        probe(&prefs, |p, w, cx| {
+            let library = &p.plugins.library;
+            // 分数缩放下复排会产生浮点尾差，按实际绘制的设备像素比较位置。
+            (
+                w.pixel_snap(library.offset().y),
+                library.max_offset().y,
+                w.focused(cx).unwrap(),
+            )
+        })
+    };
+    let before = position();
+    assert!(before.0 < px(0.) && before.1 < full);
+    press(&prefs, "enter");
+    assert!(matches!(next(), Command::Select(Some(id)) if &*id == "timer"));
+    press(&prefs, "escape");
+    assert!(matches!(next(), Command::Select(None)));
+    assert_eq!(before, position());
+    press(&prefs, "tab");
+    press(&prefs, "space");
+    assert!(matches!(next(), Command::Enable(id, false) if &*id == "timer"));
+
+    let target = ChannelId::new("battery", "low");
+    prefs.open(Target::Channel(target.clone())).unwrap();
+    assert!(matches!(next(), Command::Select(Some(id)) if &*id == "battery"));
+    assert!(probe(&prefs, |p, _, _| p.cards.reveal));
+    detail(Some("battery"));
+    frame(&prefs);
+    let highlight = probe(&prefs, |p, _, _| {
+        assert!(!p.cards.reveal && p.scroll.offset().y < px(0.));
+        p.cards.highlight.clone()
+    });
+    assert_eq!(highlight.as_ref(), Some(&target));
+    // 首次排版可能先上报顶部可见卡；滚动定位后才轮到目标卡。
+    loop {
+        let Command::VisibleChannels(ids) = next() else {
+            panic!("直达渠道时收到了预览以外的命令");
+        };
+        if ids.contains(&target) {
+            break;
+        }
+    }
+    close(&prefs);
+}
+
+#[test]
+fn gpui_drafts_preview_and_close_use_the_live_form() {
+    let _window = GPUI.lock().unwrap_or_else(PoisonError::into_inner);
+    let state = Arc::new(Mutex::new(form()));
+    let (prefs, rx) = open_probe(state.clone());
+    let refresh = || refresh_form(&prefs, &state);
+    let select = |id: &'static str| {
+        probe(&prefs, move |p, _, cx| {
+            p.select_plugin(Some(id.into()), Tab::First, cx)
+        });
+        assert!(
+            matches!(rx.recv_timeout(Duration::from_secs(2)), Ok(Command::Select(Some(actual))) if &*actual == id)
+        );
+        state.lock().unwrap().detail = Some(id.into());
+        refresh();
+    };
+    select("timer");
     let image = |expected| {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -308,10 +482,7 @@ fn gpui_drafts_preview_and_close_use_the_live_form() {
     });
     frame(&prefs);
     press(&prefs, "space");
-    probe(&prefs, |p, _, cx| {
-        p.select_plugin(Some("offline".into()), Tab::First, cx)
-    });
-    frame(&prefs);
+    select("offline");
     type_text(&prefs, false, "草稿".into());
     Arc::make_mut(&mut state.lock().unwrap().plugins)
         .last_mut()
@@ -361,12 +532,13 @@ fn gpui_drafts_preview_and_close_use_the_live_form() {
 
 #[test]
 fn gpui_read_only_navigation_respects_the_scroll_mask() {
+    let _window = GPUI.lock().unwrap_or_else(PoisonError::into_inner);
     let prefs = Preferences::new(|| {
         let mut snapshot = form();
         let page = Arc::make_mut(snapshot.session.as_mut().unwrap().page.as_mut().unwrap());
         page.tabs.extend((1..=2).map(|i| Subpage {
             id: i.to_string(),
-            title: format!("较长的业务子页标题和详细说明 {i}"),
+            title: format!("{} {i}", "较长的业务子页标题和详细说明".repeat(2)),
             actions: vec![],
             children: vec![],
         }));

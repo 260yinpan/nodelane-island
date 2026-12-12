@@ -399,6 +399,7 @@ impl Form<'_, '_> {
         scale: Scale,
         unit: Option<&str>,
         slider: bool,
+        title: Option<Div>,
     ) -> Div {
         let locked = self.locked();
         let id = b.id;
@@ -444,7 +445,21 @@ impl Form<'_, '_> {
         if let Some(unit) = unit {
             controls = controls.child(caption(self.panel.colors, unit.to_owned()));
         }
-        let body = column().child(controls);
+        let body = if let Some(title) = title {
+            column().gap(px(12.)).child(
+                row()
+                    .flex_wrap()
+                    .child(
+                        title
+                            .flex_1()
+                            .min_w(px(128.))
+                            .font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .child(controls.w(px(184.))),
+            )
+        } else {
+            column().child(controls)
+        };
         if !slider {
             return body;
         }

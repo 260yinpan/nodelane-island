@@ -36,29 +36,8 @@ impl Panel {
         self.fields.begin(scope, &self.snapshot, None);
         let c = self.colors;
         let mut page = column().gap(px(20.));
-        match &plugin.health {
-            PluginHealth::Disabled => {
-                let id = plugin.id.clone();
-                page = page.child(
-                    row()
-                        .flex_wrap()
-                        .child(caption(c, "启用插件后可管理高级配置"))
-                        .child(
-                            button(key((scope, "enable")), "启用")
-                                .disabled(self.snapshot.config_error.is_some())
-                                .on_click(cx.listener(move |p, _, _, cx| {
-                                    p.send(Command::Enable(id.clone(), true), cx)
-                                })),
-                        ),
-                );
-            }
-            PluginHealth::SafeMode { .. } | PluginHealth::Fatal { .. } => {
-                page = page.child(caption(c, "恢复运行后可管理高级配置"));
-            }
-            _ if !plugin.listens_to_settings && !plugin.schema.is_empty() => {
-                page = page.child(caption(c, "调整参数将自动热重载此插件"));
-            }
-            _ => {}
+        if plugin.health.running() && !plugin.listens_to_settings {
+            page = page.child(caption(c, "调整参数将自动热重载此插件"));
         }
         let mut form = Form {
             panel: self,
@@ -66,26 +45,13 @@ impl Panel {
             window,
             cx,
         };
-        if plugin.schema.is_empty() {
-            page = page.child(
-                card(c).child(caption(c, "此插件未声明可编辑的设置")).child(
-                    row()
-                        .flex_wrap()
-                        .child(form.open(scope, "编辑 config.toml", Open::Config))
-                        .child(form.open(scope, "打开源码", Open::Source(plugin.source.clone()))),
-                ),
-            );
-        }
-        let mut settings = plugin.schema.iter().peekable();
-        while let Some((_, first)) = settings.peek() {
-            let group = first.group.as_deref().unwrap_or("设置");
-            let mut section = column().child(heading(group.to_owned()));
-            while let Some((name, _)) =
-                settings.next_if(|(_, spec)| spec.group.as_deref().unwrap_or("设置") == group)
-            {
-                section = section.child(form.managed(scope, name));
+        let mut group = None;
+        for (name, spec) in plugin.schema.iter() {
+            if spec.group.as_ref() != group {
+                group = spec.group.as_ref();
+                page = page.children(group.cloned().map(heading));
             }
-            page = page.child(section);
+            page = page.child(form.managed(scope, name));
         }
         self.fields.finish(window, cx);
         page
@@ -93,13 +59,6 @@ impl Panel {
 }
 
 impl Form<'_, '_> {
-    fn open(&self, id: u64, label: &'static str, target: Open) -> Button {
-        button(key((id, label)), label).on_click(
-            self.cx
-                .listener(move |p, _, _, cx| p.send(Command::Open(target.clone()), cx)),
-        )
-    }
-
     pub(super) fn managed(&mut self, scope: u64, name: &str) -> Div {
         let c = self.panel.colors;
         let Some(spec) = self.plugin.schema.get(name) else {
@@ -137,19 +96,23 @@ impl Form<'_, '_> {
             (SettingType::Toggle, Value::Bool(on)) => {
                 return card(c).child(title.child(self.toggle(b, label, *on)));
             }
-            (SettingType::Slider(bounds), v) if let Some(n) = v.as_number() => self.numeric(
-                &b,
-                label,
-                Scale::managed(n, bounds),
-                bounds.unit.as_deref(),
-                true,
-            ),
+            (SettingType::Slider(bounds), v) if let Some(n) = v.as_number() => {
+                return card(c).child(self.numeric(
+                    &b,
+                    label,
+                    Scale::managed(n, bounds),
+                    bounds.unit.as_deref(),
+                    true,
+                    Some(title),
+                ));
+            }
             (SettingType::Number(bounds), v) if let Some(n) = v.as_number() => self.numeric(
                 &b,
                 label,
                 Scale::managed(n, bounds),
                 bounds.unit.as_deref(),
                 false,
+                None,
             ),
             (SettingType::Select { options, style }, v) => self.select(&b, options, v, *style),
             (SettingType::Color { presets }, Value::String(v)) => {
@@ -185,7 +148,12 @@ impl Form<'_, '_> {
             (SettingType::Custom, v) => row()
                 .flex_wrap()
                 .child(caption(c, summary(v)).font_family("Cascadia Mono"))
-                .child(self.open(b.id, "编辑 config.toml", Open::Config)),
+                .child(self.panel.action(
+                    b.id,
+                    "编辑 config.toml",
+                    Command::Open(Open::Config),
+                    self.cx,
+                )),
             _ => caption(c, "此设置与 Header 声明不符").text_color(c.warning),
         };
         card(c).child(title).child(body)
@@ -220,6 +188,7 @@ impl Form<'_, '_> {
                     Scale::dynamic(*value, None, bounds),
                     bounds.unit.as_deref(),
                     matches!(field, PrefsInput::Slider { .. }),
+                    None,
                 ),
             PrefsInput::Select { value, options } => {
                 let style = if options.len() <= 4 {

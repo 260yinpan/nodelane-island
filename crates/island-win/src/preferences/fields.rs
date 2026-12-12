@@ -17,8 +17,8 @@ use gpui_component::{
 use island_core::{
     prefs::{
         Action as PrefsAction, ActionId, ActionStyle, Badge, EntityItem, Meter, Number,
-        NumberBounds, NumericConstraints, PluginHealth, PrefsActionEvent, PrefsInput, PrefsNode,
-        PrefsPage, PrefsTag, PrefsTone, SelectOption, SelectStyle, SelectValue, SettingType,
+        NumberBounds, NumericConstraints, PrefsActionEvent, PrefsInput, PrefsNode, PrefsPage,
+        PrefsTag, PrefsTone, SelectOption, SelectStyle, SelectValue, SettingType,
         SettingValue as Value, TagItemType,
         window::{Command, Open, Plugin, SecretSlot, Session, Snapshot},
     },
