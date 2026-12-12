@@ -1,4 +1,5 @@
 use super::*;
+use crate::view::TextStyle;
 
 const CARD: BlobId = BlobId::Expanded(Anchor::Dock);
 const MORE: Owner = Owner::Overflow(Anchor::Dock);
@@ -8,6 +9,12 @@ struct Choice {
     id: ActivityId,
     plugin: Arc<str>,
     channel: Arc<str>,
+}
+
+impl Choice {
+    fn visible_id(&self) -> Option<&str> {
+        (self.id.id != self.plugin && self.id.id != self.channel).then_some(&self.id.id)
+    }
 }
 
 pub(super) struct Selector {
@@ -30,12 +37,12 @@ impl Selector {
         (count >= 6).then(|| self.index as f32 / (count - 1) as f32)
     }
 
-    fn layout(&self, width: f32, text: &dyn TextMeasurer) -> Layout {
-        let item = self.front();
-        let mut subtitle = String::new();
-        if item.plugin != item.channel {
-            subtitle.push_str(&item.plugin);
-        }
+    fn subtitle(&self, item: &Choice) -> String {
+        let plugin = if item.plugin == item.channel {
+            ""
+        } else {
+            &item.plugin
+        };
         let mut same = self
             .choices
             .iter()
@@ -43,19 +50,80 @@ impl Selector {
                 other.plugin == item.plugin && other.channel == item.channel && other.id != item.id
             })
             .peekable();
-        if same.peek().is_some() {
-            let mut name = item.id.id.to_string();
-            if same.any(|other| other.id.id == item.id.id) {
-                name = format!("{}/{}", item.id.plugin, name);
-            }
-            if name != subtitle && name != item.channel.as_ref() {
-                if !subtitle.is_empty() {
-                    subtitle.push_str(" · ");
-                }
-                subtitle.push_str(&name);
-            }
+        if same.peek().is_none() {
+            return plugin.to_owned();
         }
-        layout::selector(width, &item.channel, &subtitle, self.progress(), text)
+        // 先去掉与标题或插件名相同的字，再比较可见标识。两项都被省去时也须消歧。
+        let short = item.visible_id();
+        let name = if same.any(|other| other.visible_id() == short) {
+            format!("{}/{}", item.id.plugin, item.id.id)
+        } else if let Some(id) = short {
+            id.to_owned()
+        } else {
+            return plugin.to_owned();
+        };
+        if plugin.is_empty() {
+            name
+        } else {
+            format!("{plugin} · {name}")
+        }
+    }
+
+    fn layout(&self, width: f32, text: &dyn TextMeasurer) -> Layout {
+        let item = self.front();
+        let room = layout::selector_row(ExpandedTier::S.dimensions(width).0).width;
+        let fit = |mut value: String, style| {
+            let measure = |s| text.measure(s, style, f32::MAX, 1).width;
+            if measure(&value) <= room {
+                return value;
+            }
+            // 默认尾省略会截掉同名项的区别。只在超宽时查找最长公共前缀，
+            // 省略其中一段，给首个不同的字及其后缀留位。
+            let common = self
+                .choices
+                .iter()
+                .filter_map(|other| {
+                    let peer = if style == TextStyle::Title {
+                        other.channel.to_string()
+                    } else if other.channel == item.channel {
+                        self.subtitle(other)
+                    } else {
+                        return None;
+                    };
+                    (value != peer).then(|| {
+                        value
+                            .bytes()
+                            .zip(peer.bytes())
+                            .take_while(|(a, b)| a == b)
+                            .count()
+                    })
+                })
+                .max()
+                .unwrap_or(0);
+            let mut tail = value.floor_char_boundary(common);
+            let distinct = value.ceil_char_boundary((tail + 1).min(value.len()));
+            if measure(&value[..distinct]) + measure("…") <= room {
+                return value;
+            }
+            // 插件名很长、标识较短时，保留整个「 · 标识」，而非只留下末字。
+            if style == TextStyle::Subtitle
+                && item.plugin != item.channel
+                && tail > item.plugin.len()
+                && measure("…") + measure(&value[item.plugin.len()..]) <= room
+            {
+                tail = item.plugin.len();
+            }
+            if tail > 0 {
+                let available = room - measure("…") - measure(&value[tail..]);
+                let boundaries: Vec<_> = value[..tail].char_indices().map(|(i, _)| i).collect();
+                let keep = boundaries.partition_point(|&i| measure(&value[..i]) <= available);
+                value.replace_range(boundaries[keep.saturating_sub(1)]..tail, "…");
+            }
+            value
+        };
+        let title = fit(item.channel.to_string(), TextStyle::Title);
+        let subtitle = fit(self.subtitle(item), TextStyle::Subtitle);
+        layout::selector(width, &title, &subtitle, self.progress(), text)
     }
 }
 
@@ -125,9 +193,12 @@ impl<M: TextMeasurer> Stage<M> {
                 // 热更重排只跟随原 ActivityId；取消按压与扫选，不能让松手落到新内容。
                 selector.index = choices.iter().position(|c| c.id == selector.front().id)?;
                 selector.choices = choices;
-                selector.scrubbing = false;
                 self.pressed = None;
                 self.wheel_delta = 0;
+                // 即使重排后前景和进度都没变，也要按拖动结束时的真实位置恢复阅读倒计时。
+                if std::mem::take(&mut selector.scrubbing) {
+                    self.resume_pointer();
+                }
             }
         } else {
             let current = self.arbiter.on_demand().last();
@@ -165,22 +236,9 @@ impl<M: TextMeasurer> Stage<M> {
 
     fn track_rect(&self) -> Option<Rect> {
         self.selector.as_ref()?.progress()?;
-        let b = self.body(&CARD)?;
-        let card = Rect::around(
-            b.geom.center(),
-            self.last_targets.iter().find(|t| t.id == CARD)?.segments[0]
-                .layout
-                .size,
-        );
-        let bar = layout::selector_track(card.width);
-        (bar.width > 0.).then(|| {
-            Rect::new(
-                card.x + bar.x,
-                card.y + bar.midpoint().y - 10.,
-                bar.width,
-                20.,
-            )
-        })
+        let (bar, opacity) = layout::selector_track(self.body(&CARD)?.contour(self.reduced).rect());
+        (bar.width > 0. && opacity > 0.)
+            .then(|| Rect::new(bar.x, bar.midpoint().y - 10., bar.width, 20.))
     }
 
     fn scrub(&mut self, p: Point) {

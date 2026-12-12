@@ -4,7 +4,7 @@ use crate::{
     arbiter::{Arbiter, Decision, Owner},
     digits::{Digits, TRAVEL},
     geometry::Point,
-    layout::{Layout, NodeId, Paint, Primitive, Slot, ViewPath},
+    layout::{Layout, NodeId, Paint, Primitive, Slot, ViewPath, selector_track},
     motion::{AxisTransform, BoxMotion, scaled, translated},
     scene::{Anchor, BlobId, Body, Presence, set_feedback},
     spring::{Limits, Spring},
@@ -907,11 +907,22 @@ impl Content {
         let (_, _, sy) = body.transform(reduced);
         for t in self.tracks.iter().filter(|t| t.blob == body.id) {
             let fill = if t.migrating { 1. } else { body.opacity.value };
-            let alpha = (fill * body.hidden.value * t.alpha.value).clamp(0., 1.);
+            let mut alpha = (fill * body.hidden.value * t.alpha.value).clamp(0., 1.);
             if alpha <= 0. {
                 continue;
             }
-            let (rect, scale, highlighted) = self.sample(t, body, reduced);
+            let (rect, scale, highlighted) = if matches!(t.owner, Owner::Overflow(_))
+                && matches!(t.item.paint, Paint::Progress(_))
+            {
+                let (rect, opacity) = selector_track(body.contour(reduced).rect());
+                if rect.width <= 0. || opacity <= 0. {
+                    continue;
+                }
+                alpha *= opacity;
+                (rect, 1., false)
+            } else {
+                self.sample(t, body, reduced)
+            };
             let font_size = t.handoff.as_ref().and_then(|h| h.source_font_size);
             let type_ratio = match (&t.item.paint, font_size) {
                 (Paint::Text(run), Some(size)) => size / run.text.style.metrics().size,
