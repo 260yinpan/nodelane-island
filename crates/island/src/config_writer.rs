@@ -269,22 +269,28 @@ fn effective_settings(
 fn update_config(path: &Path, mut update: impl FnMut(&mut Table) -> Result<()>) -> Result<bool> {
     static CONFIG_WRITERS: Mutex<()> = Mutex::new(());
     let _guard = CONFIG_WRITERS.lock().unwrap_or_else(|e| e.into_inner());
-    update_file(path, |bytes| {
-        let source = utf8(path, bytes)?;
-        // Keep the optional UTF-8 BOM outside the parser's source-coordinate space.
-        let body = source.strip_prefix('\u{feff}').unwrap_or(source);
-        let doc = parse(path, body)?;
-        let before = values(doc.clone())?;
-        let mut after = before.clone();
-        update(&mut after)?;
-        let Some(mut text) = edit::render(&doc, &before, &after)? else {
-            return Ok(None);
-        };
-        if body.len() != source.len() {
-            text.insert(0, '\u{feff}');
-        }
-        Ok(Some(text))
-    })
+    update_file(path, |bytes| render_config(path, bytes, &mut update))
+}
+
+fn render_config(
+    path: &Path,
+    bytes: &[u8],
+    update: impl FnOnce(&mut Table) -> Result<()>,
+) -> Result<Option<String>> {
+    let source = utf8(path, bytes)?;
+    // UTF-8 BOM 不计入解析器偏移，内存重扫与最终写盘使用同一份保注释差分。
+    let body = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let doc = parse(path, body)?;
+    let before = values(doc.clone())?;
+    let mut after = before.clone();
+    update(&mut after)?;
+    let Some(mut text) = edit::render(&doc, &before, &after)? else {
+        return Ok(None);
+    };
+    if body.len() != source.len() {
+        text.insert(0, '\u{feff}');
+    }
+    Ok(Some(text))
 }
 
 fn values(doc: ImDocument<&str>) -> Result<Table> {

@@ -115,7 +115,9 @@ fn install_writer(router: &mut PluginRouter, config: PathBuf) -> Result<Arc<Conf
         }
     };
     let async_error = report_syntax.clone();
-    let writer = Arc::new(ConfigWriter::start(
+    let errors = router.clone();
+    let writer = Arc::new(ConfigWriter::start_with_router(
+        router.clone(),
         config,
         move |plugin, overrides, touched| {
             let spec = catalog
@@ -133,8 +135,17 @@ fn install_writer(router: &mut PluginRouter, config: PathBuf) -> Result<Arc<Conf
         move |error| {
             tracing::error!(%error, "saving preference overrides");
             async_error(&error);
+            errors.report_writer_error(Some(format!("{error:#}")));
         },
     )?);
+    let source = Arc::downgrade(&writer);
+    router.set_policy_source(move || {
+        // 语法错时回到原文件，让发现流程保留错误行号与上次有效配置。
+        source.upgrade()?.policy_source().unwrap_or_else(|error| {
+            tracing::warn!(%error, "reading pending display policy");
+            None
+        })
+    });
     // Revoking the installation also revokes writeback from an abandoned generation.
     let target = Arc::downgrade(&writer);
     router.set_config_writer(move |spec, key, value| {
@@ -366,6 +377,66 @@ mod tests {
             Some(12)
         );
         assert!(router.diagnostics().config_error.is_none());
+        supervisor.shutdown()?;
+        Ok(())
+    }
+
+    #[test]
+    fn accepted_policy_reaches_stage_and_directory_watches_before_disk_flush() -> Result<()> {
+        let Some(dir) = isolated_installation(
+            "accepted_policy_reaches_stage_and_directory_watches_before_disk_flush",
+        )?
+        else {
+            return Ok(());
+        };
+        let path = dir.join("config.toml");
+        let source = "# user notes\n[plugins.first]\npriority = 8\n";
+        fs::create_dir_all(dir.join("plugins"))?;
+        fs::create_dir(dir.join("extra"))?;
+        fs::write(&path, source)?;
+        for (folder, id) in [("plugins", "first"), ("extra", "second")] {
+            fs::write(
+                dir.join(format!("{folder}/{id}.lua")),
+                format!(
+                    "--[[\n==IslandPlugin==\n@id {id}\n@name {id}\n@version 1\n@api 1\n==/IslandPlugin==\n]]\nisland.activity {{id='{id}'}}"
+                ),
+            )?;
+        }
+        let (router, writers) = connect(PluginRouter::default())?;
+        let (tx, rx) = mpsc::channel();
+        let supervisor = Supervisor::installed(router.clone(), move |i| tx.send(i).is_ok())?;
+        wait_activity(&rx, "first")?;
+        // 固定文件使 400 ms 到期也不能替换，证明重扫消费的是内存策略。
+        let pinned = fs::File::options().read(true).share_mode(1).open(&path)?;
+        use crate::config_writer::ConfigEdit;
+        writers.config.submit(vec![
+            ConfigEdit::new(&["plugins", "first", "enabled"], None, Some(&false.into())),
+            ConfigEdit::new(&["plugins", "first", "priority"], None, Some(&42.into())),
+            ConfigEdit::new(&["idle_visible"], None, Some(&false.into())),
+            ConfigEdit::new(
+                &["plugin_dirs"],
+                None,
+                Some(&toml::Value::Array(vec!["extra".into()])),
+            ),
+        ])?;
+        supervisor.refresh_preferences();
+        wait_activity(&rx, "second")?;
+        assert_eq!(fs::read_to_string(&path)?, source);
+        assert!(router.generation("first").is_none());
+        assert!(!supervisor.diagnostics().globals.idle_visible);
+        assert_eq!(
+            router.plugin_spec("first").unwrap().policy.priority,
+            Some(42)
+        );
+        assert_eq!(
+            writers.config.overrides()?["plugins"]["first"]["priority"].as_integer(),
+            Some(42)
+        );
+        drop(pinned);
+        writers.config.flush()?;
+        let saved = fs::read_to_string(&path)?;
+        assert!(saved.starts_with("# user notes"));
+        assert_eq!(saved.parse::<toml::Table>()?, writers.config.overrides()?);
         supervisor.shutdown()?;
         Ok(())
     }

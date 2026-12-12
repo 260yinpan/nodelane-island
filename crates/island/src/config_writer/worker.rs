@@ -1,8 +1,9 @@
 use super::{
     ConfigEdit, SyntaxError, Validate, apply, apply_batch, effective_settings, parse, read_file,
-    setting_override, settings, update_config, utf8, values,
+    render_config, setting_override, settings, update_config, utf8, values,
 };
 use anyhow::{Context, Result};
+use island_script::PluginRouter;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt, io,
@@ -19,6 +20,8 @@ const DISK_DEBOUNCE: Duration = Duration::from_millis(400);
 enum Command {
     Edit(Vec<ConfigEdit>, Sender<Result<Option<Value>>>),
     Settings(String, Sender<Result<Table>>),
+    Overrides(Sender<Result<Table>>),
+    Policy(Sender<Result<Option<String>>>),
     Flush(Sender<Result<bool>>),
     Stop,
 }
@@ -49,10 +52,20 @@ impl ConfigWriter {
         on_live: impl Fn(&str, LiveSettings) + Send + 'static,
         on_error: impl Fn(anyhow::Error) + Send + 'static,
     ) -> io::Result<Self> {
+        Self::start_with_router(PluginRouter::default(), path, validate, on_live, on_error)
+    }
+
+    pub(crate) fn start_with_router(
+        router: PluginRouter,
+        path: PathBuf,
+        validate: impl Fn(&str, &Table, &[&str]) -> Result<Table> + Send + 'static,
+        on_live: impl Fn(&str, LiveSettings) + Send + 'static,
+        on_error: impl Fn(anyhow::Error) + Send + 'static,
+    ) -> io::Result<Self> {
         let (tx, rx) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("Island preferences writer".into())
-            .spawn(move || run(&path, rx, &validate, on_live, on_error))?;
+            .spawn(move || run(&path, rx, &validate, on_live, on_error, &router))?;
         Ok(Self {
             tx,
             worker: Some(worker),
@@ -88,6 +101,19 @@ impl ConfigWriter {
     pub fn settings_overrides(&self, plugin: &str) -> Result<Table> {
         let (tx, rx) = mpsc::channel();
         self.send(Command::Settings(plugin.to_owned(), tx))?;
+        rx.recv().context("preferences writer stopped")?
+    }
+
+    /// 同一次读取包含手写覆盖与所有已接受、未落盘的编辑。
+    pub fn overrides(&self) -> Result<Table> {
+        let (tx, rx) = mpsc::channel();
+        self.send(Command::Overrides(tx))?;
+        rx.recv().context("preferences writer stopped")?
+    }
+
+    pub(crate) fn policy_source(&self) -> Result<Option<String>> {
+        let (tx, rx) = mpsc::channel();
+        self.send(Command::Policy(tx))?;
         rx.recv().context("preferences writer stopped")?
     }
 
@@ -200,6 +226,24 @@ fn read_document(path: &Path) -> Result<Table> {
 }
 
 impl Pending {
+    fn policy_source(&self, path: &Path) -> Result<Option<String>> {
+        // 未到实时推送期限的 Settings 不参与策略重扫；已经推送的值不能被同一轮旧文件回退。
+        let include = |i: usize, edit: &ConfigEdit| {
+            edit.setting_key()
+                .is_none_or(|(id, _)| self.transactions[i].delivered.contains(id))
+        };
+        if !self
+            .transactions
+            .iter()
+            .enumerate()
+            .any(|(i, t)| t.edits.iter().any(|e| include(i, e)))
+        {
+            return Ok(None);
+        }
+        let bytes = read_file(path)?.unwrap_or_default();
+        render_config(path, &bytes, |table| self.overlay(table, include))
+    }
+
     fn overlay(
         &self,
         table: &mut Table,
@@ -614,6 +658,7 @@ fn run(
     validate: &Validate<'_>,
     on_live: impl Fn(&str, LiveSettings),
     on_error: impl Fn(anyhow::Error),
+    router: &PluginRouter,
 ) {
     let mut pending = Pending::default();
     loop {
@@ -645,7 +690,22 @@ fn run(
         };
         match cmd {
             Some(Command::Edit(edits, reply)) => {
-                let _ = reply.send(pending.accept(path, edits, validate));
+                let result = pending.accept(path, edits, validate);
+                if result.is_ok() {
+                    router.report_writer_error(None);
+                    router.notify_diagnostics();
+                }
+                let _ = reply.send(result);
+            }
+            Some(Command::Overrides(reply)) => {
+                let result = read_document(path).and_then(|mut table| {
+                    pending.overlay(&mut table, |_, _| true)?;
+                    Ok(table)
+                });
+                let _ = reply.send(result);
+            }
+            Some(Command::Policy(reply)) => {
+                let _ = reply.send(pending.policy_source(path));
             }
             Some(Command::Settings(plugin, reply)) => {
                 let scope = ["plugins".to_owned(), plugin.clone(), "settings".to_owned()];
