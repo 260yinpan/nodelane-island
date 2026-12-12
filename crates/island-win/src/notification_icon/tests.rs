@@ -1,15 +1,19 @@
 use super::*;
 use std::{
+    os::windows::io::AsRawHandle,
     path::Path,
     time::{Duration, Instant},
 };
 use windows::{
     Win32::{
         Graphics::Gdi::*,
-        System::{StationsAndDesktops::*, Threading::GetCurrentThreadId},
+        System::{StationsAndDesktops::*, Threading::WaitForSingleObject},
         UI::{
             HiDpi::GetDpiForWindow,
-            Input::KeyboardAndMouse::{VK_DOWN, VK_RETURN},
+            Input::{
+                Ime::ImmGetDefaultIMEWnd,
+                KeyboardAndMouse::{VK_DOWN, VK_RETURN},
+            },
             Shell::*,
         },
     },
@@ -359,9 +363,17 @@ fn notify_current_dpi(hwnd: HWND) {
 
 fn on_private_desktop(test: fn(Arc<PrivateDesktop>) -> Result<(), Error>) -> Result<(), Error> {
     let desktop = desktop()?;
-    thread::spawn(move || desktop.enter(|| test(desktop.clone())))
-        .join()
-        .unwrap()
+    let controller = thread::spawn(move || desktop.enter(|| test(desktop.clone())));
+    // 从外层约束整个夹具，覆盖同步发消息、stop 和断言失败时的 Drop。
+    // SAFETY: JoinHandle 持有线程句柄；超时只让测试失败，各线程仍持有自己的桌面引用。
+    let status = unsafe {
+        WaitForSingleObject(
+            HANDLE(controller.as_raw_handle()),
+            TIMEOUT.as_millis() as u32,
+        )
+    };
+    assert_eq!(status, WAIT_OBJECT_0, "notification fixture did not exit");
+    controller.join().unwrap()
 }
 
 fn private_icon(
@@ -396,7 +408,7 @@ fn private_menu(desktop: Arc<PrivateDesktop>) -> Result<(), Error> {
     let (events, received) = mpsc::channel();
     let (reenter, nested) = mpsc::channel::<usize>();
     let icon = private_icon(
-        desktop.clone(),
+        desktop,
         move || {
             if let Ok(target) = nested.try_recv() {
                 for _ in 0..2 {
@@ -455,15 +467,12 @@ fn private_menu(desktop: Arc<PrivateDesktop>) -> Result<(), Error> {
         NotificationEvent::Activate
     );
     wait_for_popup(hwnd)?;
-    let (done, finished) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = done.send(desktop.enter(|| icon.stop()));
-    });
-    finished
-        .recv_timeout(TIMEOUT)
-        .expect("stop did not dismiss the native popup")?;
+    icon.stop()?;
     assert!(activation.activate().is_err());
-    assert!(received.recv().is_err());
+    assert!(matches!(
+        received.try_recv(),
+        Err(mpsc::TryRecvError::Disconnected)
+    ));
     // SAFETY: IsWindow tests the now retired opaque handle.
     assert!(!unsafe { IsWindow(Some(hwnd)) }.as_bool());
     Ok(())
@@ -523,6 +532,8 @@ fn dpi_change_restores_the_private_icon_during_menu_tracking() -> Result<(), Err
                 NotificationEvent::Activate
             );
         }
+        // SAFETY: 只检查仍存活的托盘窗口；销毁它不应触发默认输入法窗口的清理。
+        assert!(unsafe { ImmGetDefaultIMEWnd(hwnd) }.is_invalid());
         icon.stop()?;
         assert!(matches!(
             received.try_recv(),
