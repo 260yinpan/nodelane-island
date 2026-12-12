@@ -452,7 +452,8 @@ impl App {
             }
             return Ok(true);
         }
-        if !self.stage.navigating() && !self.stage.menu_open() {
+        let selector = self.stage.selector_open();
+        if !self.stage.navigating() && !self.stage.menu_open() && !selector {
             return Ok(false);
         }
         let (key, up, modifiers) = if msg.message == hook::MENU_KEY {
@@ -485,6 +486,9 @@ impl App {
         } else {
             return Ok(false);
         };
+        if selector && key != VK_ESCAPE {
+            return Ok(false);
+        }
         if self.stage.navigating() && key == VK_F4 && modifiers == MOD_ALT && !up {
             // DefWindowProc would close this resident host's input popup.
             self.stage.handle(Input::EndNavigation, now);
@@ -528,15 +532,16 @@ impl App {
     fn hook_failed(&mut self, error: Error, now: Duration) -> Result<(), Error> {
         tracing::warn!(%error, "outside interaction hook unavailable");
         self.hook = None;
+        let pointer_popup =
+            self.stage.selector_open() || self.stage.menu_open() && !self.stage.navigating();
         if self.captured.is_some() {
             self.release_capture()?;
             self.stage.handle(Input::CaptureLost, now);
         }
-        let pointer_menu = self.stage.menu_open() && !self.stage.navigating();
         self.stage.handle(Input::CancelInteraction, now);
         self.keyboard_focus = None;
-        // 鼠标菜单可退回不含键盘钩子的安装；普通钩子失败后，同一展开体不再逐帧重试。
-        if !pointer_menu {
+        // 菜单或选择器取消后可退回普通钩子；普通钩子失败后不再为同一展开体逐帧重试。
+        if !pointer_popup {
             self.unobserved_expansion = self.stage.arbiter().decision().expanded.clone();
         }
         Ok(())
@@ -564,22 +569,26 @@ impl App {
                 focus.allow_preferences();
             }
         }
-        let pointer_menu = menu && !navigating && !self.test;
+        let selector = self.stage.selector_open();
+        let scope = if navigating || self.test {
+            None
+        } else if selector {
+            Some(hook::KeyScope::Selector)
+        } else if menu {
+            Some(hook::KeyScope::Menu)
+        } else {
+            None
+        };
+        let interacting = menu || navigating || selector;
         let expanded = &self.stage.arbiter().decision().expanded;
-        if !menu && !navigating && expanded.is_none() {
+        if !interacting && expanded.is_none() {
             self.hook = None;
             self.unobserved_expansion = None;
-        } else if (menu || navigating || *expanded != self.unobserved_expansion)
-            && self
-                .hook
-                .as_ref()
-                .is_none_or(|h| h.menu_foreground().is_some() != pointer_menu)
+        } else if (interacting || *expanded != self.unobserved_expansion)
+            && self.hook.as_ref().is_none_or(|h| h.key_scope() != scope)
         {
             self.unobserved_expansion = None;
-            match hook::OutsideHook::start(
-                pointer_menu.then(keyboard::foreground_window),
-                &mut self.menu_keys,
-            ) {
+            match hook::OutsideHook::start(scope, &mut self.menu_keys) {
                 Ok(hook) => self.hook = Some(hook),
                 Err(error) => self.hook_failed(error, now)?,
             }
@@ -595,10 +604,12 @@ impl App {
     }
 
     fn user_expanded(&self) -> bool {
-        matches!(
-            self.stage.arbiter().decision().expanded,
-            Some(Owner::Activity(_))
-        )
+        // 层叠通知与 Activity 展开体共用阅读保护区和移出到期复核。
+        self.stage.selector_open()
+            || matches!(
+                self.stage.arbiter().decision().expanded,
+                Some(Owner::Activity(_))
+            )
     }
 
     fn needs_reading_cursor(&self) -> bool {
@@ -724,10 +735,9 @@ impl App {
         let p = self.display.point(screen);
         let inside = self.input_at(screen) && self.hits_island(p);
         if msg.message != hook::DOWN
-            && let Some(owner) = hook.menu_foreground()
+            && let Some(owner) = hook.foreground()
         {
-            // An external activation (including Alt+Tab), or capture outside the Island
-            // where UIPI withheld the mouse down, ends the menu without dismissing its owner.
+            // 前台切换或 UIPI 未投递的岛外按下只收起本代菜单或选择器。
             return (keyboard::foreground_window() != owner
                 || !inside && msg.message == hook::POINTER_INTERACTION)
                 .then_some(Input::Key(NavigationKey::Escape));
