@@ -29,6 +29,7 @@ count = { type = "number", label = "数量", min = 1, max = 10, default = 1 }
 ==Channels==
 empty = { kind = "activity" }
 live = { kind = "activity" }
+second = { kind = "activity" }
 notice = { kind = "alert", level = "peek" }
 unavailable = { kind = "alert" }
 ==/Channels==
@@ -66,11 +67,12 @@ island.preferences {
       assert(r.channel == "notice" and r.level == "prominent")
       return {view = {expanded = {center = ui.text("试发")}}}
     end
-    assert(r.channel == "live")
+    assert(r.channel == "live" or r.channel == "second")
     return {accent = count == 7 and "#abcdef" or "#123456", view = {minimal = ui.text("预览")}}
   end,
 }
 island.activity { id = "ready", channel = "live", priority = 26 }
+island.activity { id = "another", channel = "second", priority = 26 }
 "##;
 
 #[track_caller]
@@ -331,6 +333,10 @@ fn exercise(controls: Arc<tray::Tray>) -> Result<()> {
         live.clone(),
         Residency::OnDemand,
     )))?;
+    window.dispatch(Command::Channel(
+        ChannelId::new("probe", "second"),
+        ChannelEdit::Resident(Residency::OnDemand),
+    ))?;
     services.dispatch(Request::Menu(MenuAction::HideIdle))?;
     window.dispatch(Command::Channel(
         notice.clone(),
@@ -344,12 +350,23 @@ fn exercise(controls: Arc<tray::Tray>) -> Result<()> {
         let p = &s.plugins[0].policy;
         p.priority == Some(42)
             && p.overrides.get("live").and_then(|o| o.resident) == Some(Residency::OnDemand)
+            && p.overrides.get("second").and_then(|o| o.resident) == Some(Residency::OnDemand)
             && p.overrides.get("notice").and_then(|o| o.level) == Some(InterruptionLevel::Prominent)
             && s.environment.monitor_policy == MonitorPolicy::Foreground
             && s.environment.reduced_motion == ReducedMotionPolicy::Reduced
             && !s.environment.idle_visible
             && !s.environment.fullscreen_hide
     });
+    // 紧凑菜单和偏好窗口连续设置两个按需渠道：从磁盘重新发现也必须同时生效。
+    window.runtime.writers.config.flush()?;
+    let saved = island_script::discover(&dir)?;
+    let probe = saved.plugins.iter().find(|p| p.id == "probe").unwrap();
+    for name in ["live", "second"] {
+        assert_eq!(
+            probe.policy.overrides[name].resident,
+            Some(Residency::OnDemand)
+        );
+    }
     window.dispatch(Command::TestAlert(notice.clone()))?;
     let end = Instant::now() + Duration::from_secs(5);
     while window.trial.is_some() {
@@ -439,6 +456,10 @@ fn exercise(controls: Arc<tray::Tray>) -> Result<()> {
         Some(false)
     );
     assert!(plugin["channels"]["live"].get("resident").is_none());
+    assert_eq!(
+        plugin["channels"]["second"]["resident"].as_str(),
+        Some("on_demand")
+    );
     fs::write(&config, "# broken\nbad = ]\n")?;
     let locked = until(&mut window, |s| {
         s.config_error
