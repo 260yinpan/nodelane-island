@@ -140,7 +140,6 @@ pub struct Arbiter {
     on_demand: Vec<ActivityId>,
     return_at: Option<Duration>,
     dock_inside: bool,
-    wheel_at: Option<Duration>,
     dock_order: Vec<ActivityId>,
     user_expanded: Option<ActivityId>,
     visibility: Visibility,
@@ -625,27 +624,7 @@ impl Arbiter {
         ranked
     }
 
-    pub(crate) fn rotate_seat(
-        &mut self,
-        anchor: Anchor,
-        residents: Vec<ActivityId>,
-        current: Option<&ActivityId>,
-        reverse: bool,
-        now: Duration,
-    ) -> Option<WheelSeat> {
-        self.expire(now);
-        if self.hidden()
-            || self.decision.expanded.is_some()
-            || self.wheel_at.is_some_and(|at| now < at)
-        {
-            return None;
-        }
-        let next = self.select_seat(anchor, residents, current, reverse, now)?;
-        self.wheel_at = Some(now.saturating_add(Duration::from_millis(140)));
-        Some(next)
-    }
-
-    fn select_seat(
+    pub(crate) fn select_seat(
         &mut self,
         anchor: Anchor,
         residents: Vec<ActivityId>,

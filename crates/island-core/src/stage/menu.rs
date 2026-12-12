@@ -220,7 +220,7 @@ impl<M: TextMeasurer> Stage<M> {
 
     fn menu_context(&self, hit: &Hit) -> Option<Context> {
         let target = self.last_targets.iter().find(|t| t.id == hit.blob)?;
-        if self.body(&hit.blob)?.hidden.target == 0. {
+        if !self.allows_input(hit.blob) || self.body(&hit.blob)?.hidden.target == 0. {
             return None;
         }
         let anchor = *hit.blob.anchor();
