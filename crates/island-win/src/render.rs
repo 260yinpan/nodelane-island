@@ -546,7 +546,7 @@ impl Painter {
         // SAFETY: 同一设备上的每个内容层均在绑定为着色器输入前结束绘制并解绑。
         unsafe {
             for group in 0..constants.groups as usize {
-                self.dc.SetTarget(&layers.targets[group]);
+                self.dc.SetTarget(layers.target(group));
                 self.dc.BeginDraw();
                 self.dc.Clear(None);
                 for (slot, &j) in c.blobs().iter().enumerate() {

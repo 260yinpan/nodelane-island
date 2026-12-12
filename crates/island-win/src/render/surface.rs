@@ -351,7 +351,7 @@ impl Surface {
         if self
             .buffers
             .as_ref()
-            .is_none_or(|b| b.layers.as_ref().map_or(0, |l| l.targets.len()) < groups as usize)
+            .is_none_or(|b| b.layers.as_ref().map_or(0, |l| l.groups) < groups)
         {
             // SAFETY: Buffer zero and the RTV belong to the current bucket. Only
             // diagnostic renderers allocate a CPU-readable copy before each flip.

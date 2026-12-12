@@ -221,7 +221,7 @@ fn dpi_changes_reuse_the_compact_chain_and_keep_the_stroke_one_physical_pixel() 
         let image = d.capture(None)?;
         let c = &d.stage.frame().clusters[0];
         let s = &d.gpu.pool[d.gpu.order[0]];
-        let target = &s.buffers.as_ref().unwrap().content_layers().targets[0];
+        let target = s.buffers.as_ref().unwrap().content_layers().target(0);
         let pair = (s.chain.clone(), s.visual.clone());
         assert_eq!(&pair, identity.get_or_insert_with(|| pair.clone()));
         if let Some(previous) = old_target.replace(target.clone()) {
@@ -629,7 +629,7 @@ fn paint_first_layer(
     // offscreen target and unbinds it before mapping the D3D11 staging copy.
     unsafe {
         let painter = &mut d.gpu.pipeline.painter;
-        painter.dc.SetTarget(&layers.targets[0]);
+        painter.dc.SetTarget(layers.target(0));
         painter.dc.BeginDraw();
         painter.dc.Clear(None);
         d.stage.draw_commands(|mut c| {
@@ -1110,7 +1110,7 @@ fn fifty_detach_fuse_cycles_reuse_gpu_pool_and_windows_handles() -> Result<()> {
                     s.visual.as_raw() as usize,
                     s.size,
                     desc.BufferCount,
-                    buffers.content_layers().targets.len(),
+                    buffers.content_layers().groups,
                 ))
             })
             .collect()
