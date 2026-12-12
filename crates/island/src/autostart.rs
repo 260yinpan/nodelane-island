@@ -10,8 +10,7 @@ pub(crate) fn enabled() -> Result<bool> {
 }
 
 pub(crate) fn set_enabled(enabled: bool) -> Result<()> {
-    let exe = enabled.then(env::current_exe).transpose()?;
-    set_enabled_in(&CurrentUserKey::new(RUN_KEY)?, exe.as_deref())
+    set_enabled_in(&CurrentUserKey::new(RUN_KEY)?, &env::current_exe()?, enabled)
 }
 
 fn quoted_exe(exe: &Path) -> OsString {
@@ -25,8 +24,8 @@ fn enabled_in(key: &CurrentUserKey, exe: &Path) -> Result<bool> {
     Ok(key.string_eq_ignore_case(VALUE, &quoted_exe(exe))?)
 }
 
-fn set_enabled_in(key: &CurrentUserKey, exe: Option<&Path>) -> Result<()> {
-    if let Some(exe) = exe {
+fn set_enabled_in(key: &CurrentUserKey, exe: &Path, enabled: bool) -> Result<()> {
+    if enabled {
         let command = quoted_exe(exe);
         // Run 限制的是含引号的整条命令；注册表能写入更长的值，但登录时无法保证执行。
         ensure!(
@@ -34,7 +33,8 @@ fn set_enabled_in(key: &CurrentUserKey, exe: Option<&Path>) -> Result<()> {
             "启动命令超过 Windows 的 260 字符限制，请将 Island 移至较短的路径"
         );
         key.set_string(VALUE, &command)?;
-    } else {
+    } else if enabled_in(key, exe)? {
+        // Run 项按用户共享。旧副本的迟到关闭操作不能删除已接管自启的新版本。
         key.delete_value(VALUE)?;
     }
     Ok(())
@@ -93,8 +93,8 @@ mod tests {
         let key = &fixture.key;
         let exe = PathBuf::from(format!("C:\\{}\\Island.exe", "🌊".repeat(122)));
         assert_eq!(quoted_exe(&exe).encode_wide().count(), 260);
-        set_enabled_in(key, Some(&exe))?;
-        assert!(set_enabled_in(key, Some(&exe.with_file_name("Island2.exe"))).is_err());
+        set_enabled_in(key, &exe, true)?;
+        assert!(set_enabled_in(key, &exe.with_file_name("Island2.exe"), true).is_err());
         assert!(enabled_in(key, &exe)?);
         Ok(())
     }
@@ -105,7 +105,7 @@ mod tests {
         let key = &fixture.key;
         let exe = env::current_exe()?;
         assert!(!enabled_in(key, &exe)?);
-        set_enabled_in(key, None)?;
+        set_enabled_in(key, &exe, false)?;
         assert!(
             !key.delete_leaf()?,
             "reading or disabling created an absent key"
@@ -128,9 +128,11 @@ mod tests {
         key.set_string(VALUE, &old_command)?;
         assert_eq!(key.read_string(VALUE)?, Some(old_command));
         assert!(!enabled_in(key, &exe)?);
+        set_enabled_in(key, &exe, false)?;
+        assert!(enabled_in(key, Path::new(&old_exe))?);
 
         for _ in 0..2 {
-            set_enabled_in(key, Some(&exe))?;
+            set_enabled_in(key, &exe, true)?;
             assert!(enabled_in(key, &exe)?);
             let command = key.read_string(VALUE)?.unwrap();
             assert!(
@@ -141,7 +143,7 @@ mod tests {
             );
         }
         for _ in 0..2 {
-            set_enabled_in(key, None)?;
+            set_enabled_in(key, &exe, false)?;
             assert!(!enabled_in(key, &exe)?);
             assert_eq!(key.read_string(VALUE)?, None);
         }
@@ -159,7 +161,7 @@ mod tests {
         let expanded_exe = system_root.join(r"Été\Island.exe");
         let exe = env::current_exe()?;
         let enable_and_check = || -> Result<()> {
-            set_enabled_in(key, Some(&exe))?;
+            set_enabled_in(key, &exe, true)?;
             let listing = fixture.reg("query", &["/v", VALUE])?;
             assert!(
                 listing
