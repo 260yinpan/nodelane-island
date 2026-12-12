@@ -62,11 +62,15 @@ island.preferences {
   end,
   preview = function(r)
     if r.channel == "empty" or r.channel == "unavailable" then return nil end
+    if r.channel == "alert" then
+      assert(r.kind == "alert" and r.level == "banner")
+      return {view = {expanded = {center = ui.text("隐含试发")}}}
+    end
     if r.kind == "alert" then
       assert(r.channel == "notice" and r.level == "prominent")
       return {view = {expanded = {center = ui.text("试发")}}}
     end
-    assert(r.channel == "live")
+    assert(r.channel == "live" or r.channel == "default")
     return {accent = count == 7 and "#abcdef" or "#123456", view = {minimal = ui.text("预览")}}
   end,
 }
@@ -448,7 +452,7 @@ fn exercise(controls: Arc<tray::Tray>) -> Result<()> {
         restored.plugins[0].settings["count"],
         SettingValue::Integer(7)
     );
-    window.dispatch(select)?;
+    window.dispatch(select.clone())?;
     let before = until(&mut window, |s| title(s).is_some())
         .session
         .unwrap()
@@ -461,6 +465,12 @@ fn exercise(controls: Arc<tray::Tray>) -> Result<()> {
     });
     assert!(window.dispatch(action(before, "remove", None)).is_err());
     global_trial_across_reload(&mut window, &dir.join("plugins/probe.lua"))?;
+    window.dispatch(select)?;
+    window.dispatch(Command::Preview(ChannelId::new("probe", "default")))?;
+    let preview = until(&mut window, |s| s.preview.is_some());
+    assert!(accent(&preview).is_some());
+    window.dispatch(Command::TestAlert(ChannelId::new("probe", "alert")))?;
+    finish_trial(&mut window);
     window.dispatch(Command::Channel(live, ChannelEdit::Reset))?;
     window.dispatch(Command::Enable("probe".into(), false))?;
     let offline = until(&mut window, |s| {

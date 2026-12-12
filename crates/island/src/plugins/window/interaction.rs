@@ -1,6 +1,6 @@
 use super::Window;
 use island_core::{
-    activity::{ChannelId, ChannelPolicy},
+    activity::{ChannelId, ChannelPolicy, DEFAULT_ACTIVITY_CHANNEL, DEFAULT_ALERT_CHANNEL},
     prefs::{PrefsUpdate, PreviewOutcome, PreviewRequest, PreviewUnavailable, window::Session},
     stage::Input,
 };
@@ -44,12 +44,19 @@ fn resolve(
         return Err(NotImplemented);
     }
     let channel = id.channel.to_string();
+    // 与渠道编辑入口一致：只有缺少同名声明才采用隐含策略。
     let policy = spec
         .policy
         .channels
         .get(&id.channel)
+        .copied()
+        .or(match id.channel.as_ref() {
+            DEFAULT_ACTIVITY_CHANNEL => Some(ChannelPolicy::DEFAULT_ACTIVITY),
+            DEFAULT_ALERT_CHANNEL => Some(ChannelPolicy::DEFAULT_ALERT),
+            _ => None,
+        })
         .ok_or(NotImplemented)?;
-    let request = match (purpose, *policy) {
+    let request = match (purpose, policy) {
         (Purpose::Trial, ChannelPolicy::Alert { level, enabled }) => {
             let changes = spec
                 .policy

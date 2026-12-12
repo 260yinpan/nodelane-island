@@ -1,18 +1,44 @@
 use super::*;
 use crate::activity::{DEFAULT_ACTIVITY_CHANNEL, DEFAULT_ALERT_CHANNEL};
 
+// 手写表可能只有额外键，或只有另一类 Channel 的字段；都不是本行的策略覆盖。
+fn overridden(plugin: &Plugin, key: &str, kind: ChannelPolicy) -> bool {
+    plugin
+        .policy
+        .overrides
+        .get(key)
+        .is_some_and(|o| match kind {
+            ChannelPolicy::Activity { .. } => o.resident.is_some(),
+            ChannelPolicy::Alert { .. } => {
+                o.enabled.is_some() || o.level.is_some() || o.break_fullscreen.is_some()
+            }
+        })
+}
+
 // 停用时仍显示用户保存的策略，而非 Arbiter 为停止呈现而临时计算出的 off。
-pub(super) fn policies(plugin: &Plugin) -> impl Iterator<Item = (&str, ChannelPolicy, bool)> {
+pub(super) fn policies<'a>(
+    plugin: &'a Plugin,
+    target: Option<&ChannelId>,
+) -> impl Iterator<Item = (&'a str, ChannelPolicy, bool)> + use<'a> {
     let policy = &plugin.policy;
     let implicit = [
         (DEFAULT_ACTIVITY_CHANNEL, ChannelPolicy::DEFAULT_ACTIVITY),
         (DEFAULT_ALERT_CHANNEL, ChannelPolicy::DEFAULT_ALERT),
-    ];
+    ]
+    .map(|(key, kind)| {
+        // 有声明时只补实际引用、菜单直达或有覆盖的隐含渠道。同名声明即使类型相反也优先。
+        let needed = policy.channels.is_empty()
+            || target.is_some_and(|id| id.plugin == plugin.id && &*id.channel == key)
+            || overridden(plugin, key, kind)
+            || key == DEFAULT_ACTIVITY_CHANNEL
+                && plugin.activities.iter().any(|a| &*a.channel == key);
+        (needed && !policy.channels.contains_key(key)).then_some((key, kind))
+    });
     policy
         .channels
         .iter()
         .map(|(key, channel)| (key.as_ref(), *channel))
-        .chain(implicit.into_iter().filter(|_| policy.channels.is_empty()))
+        .chain(implicit.into_iter().flatten())
         .map(move |(key, channel)| {
             let prefs = policy.overrides.get(key).copied().unwrap_or_default();
             let resolved = match channel {
@@ -56,7 +82,9 @@ impl<'a> Layout<'a> {
         self.snapshot
             .plugins
             .iter()
-            .flat_map(|p| policies(p).filter_map(move |(key, _, allow)| allow.then_some((p, key))))
+            .flat_map(|p| {
+                policies(p, None).filter_map(move |(key, _, allow)| allow.then_some((p, key)))
+            })
             .collect()
     }
 
@@ -162,7 +190,7 @@ impl<'a> Layout<'a> {
         let mut any = false;
         for plugin in &self.snapshot.plugins {
             let mut group = false;
-            for (key, policy, allow) in policies(plugin) {
+            for (key, policy, allow) in policies(plugin, None) {
                 let show = match self.ui.filter {
                     Filter::All => true,
                     Filter::Activity => matches!(policy, ChannelPolicy::Activity { .. }),
@@ -197,7 +225,7 @@ impl<'a> Layout<'a> {
 
     pub(super) fn plugin_channels(&mut self, p: &Plugin) {
         self.section("渠道与打扰");
-        for (key, policy, allow) in policies(p) {
+        for (key, policy, allow) in policies(p, self.ui.highlight.as_ref()) {
             self.channel(p, key, policy, allow, true);
         }
         self.y += 16.;
@@ -205,7 +233,7 @@ impl<'a> Layout<'a> {
             self.caption(reason, self.c.secondary);
         } else if let Some((channel, Ok(response))) = &self.snapshot.preview
             && channel.plugin == p.id
-            && policies(p).any(|(key, kind, _)| {
+            && policies(p, self.ui.highlight.as_ref()).any(|(key, kind, _)| {
                 key == &*channel.channel && matches!(kind, ChannelPolicy::Activity { .. })
             })
         {
@@ -426,14 +454,13 @@ impl<'a> Layout<'a> {
                 if highlight && l.ui.reveal == Some(anchor) && !l.ui.locked {
                     l.ui.focus = Some(id((select, selected)));
                 }
-                l.reset(
-                    id((anchor, "reset")),
-                    Rect::new(l.x + l.w - 32., title.y, 32., 32.),
-                    p.policy
-                        .overrides
-                        .contains_key(key)
-                        .then(|| edit(ChannelEdit::Reset)),
-                );
+                if overridden(p, key, policy) {
+                    l.reset(
+                        id((anchor, "reset")),
+                        Rect::new(l.x + l.w - 32., title.y, 32., 32.),
+                        Some(edit(ChannelEdit::Reset)),
+                    );
+                }
                 if let Some(error) = failed
                     && reason(p).is_none()
                 {

@@ -18,6 +18,9 @@ use island_core::{
 };
 use std::sync::Arc;
 
+#[path = "prefs_ui/channel_status.rs"]
+mod channel_status;
+
 fn plugin(id: &str, priority: u8) -> Plugin {
     Plugin {
         id: id.into(),

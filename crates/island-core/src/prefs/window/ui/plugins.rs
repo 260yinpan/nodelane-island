@@ -173,7 +173,7 @@ impl Layout<'_> {
                 format!("{detached} 个已脱离")
             } else if p.activities.iter().any(|a| a.presentation.is_some()) {
                 "Dock 中".into()
-            } else if policies(p).all(|(_, c, _)| matches!(c, ChannelPolicy::Alert { .. })) {
+            } else if policies(p, None).all(|(_, c, _)| matches!(c, ChannelPolicy::Alert { .. })) {
                 "仅 Alert".into()
             } else {
                 "运行中 · 待命".into()
@@ -382,7 +382,10 @@ impl Layout<'_> {
         if page.is_some() || mounting {
             tabs.push((
                 Tab::Channels,
-                format!("渠道与打扰 ({})", policies(p).count()),
+                format!(
+                    "渠道与打扰 ({})",
+                    policies(p, self.ui.highlight.as_ref()).count()
+                ),
             ));
         } else {
             tabs.push((Tab::Channels, "配置与渠道".into()));
