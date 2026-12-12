@@ -438,15 +438,21 @@ impl Ui {
                 }
                 self.field_dismiss(release_id);
             }
-            Input::Wheel { x, y, lines } => {
+            Input::Wheel { x, y, lines: steps } | Input::WheelPages { x, y, pages: steps } => {
                 if let Some((pane, scroll)) = self
                     .scroll
                     .iter()
                     .enumerate()
                     .find(|(_, s)| s.clip.contains(x, y))
                 {
+                    // 插件清单与详情的固定栏高度不同，翻页距离只取命中的滚动视口。
+                    let unit = if matches!(input, Input::WheelPages { .. }) {
+                        scroll.clip.height
+                    } else {
+                        Font::Body.height()
+                    };
                     let previous = scroll.offset;
-                    self.scroll_to(pane, previous - lines * Font::Body.height());
+                    self.scroll_to(pane, previous - steps * unit);
                     if self
                         .pressed
                         .as_ref()

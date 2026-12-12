@@ -10,7 +10,7 @@ use island_core::{
         PreviewResponse, SettingSpec, SettingType, SettingValue, SettingsSchema, Subpage,
         window::{
             Activity, Plugin, Session,
-            ui::{Draw, Edit, Theme},
+            ui::{Draw, Edit, Font, Theme},
         },
     },
     view::{HighContrastPalette, TextStyle, View},
@@ -231,6 +231,56 @@ fn caption_buttons_resize_border_and_scroll_thumb_have_distinct_hits() -> Result
         assert_eq!(host.normal_rect(), normal);
     }
     Ok(())
+}
+
+#[test]
+fn wheel_pages_use_the_hit_viewport_and_preserve_fractional_turns() {
+    let mut snapshot = fixture();
+    snapshot.plugins[0].policy.channels = (0..12)
+        .map(|i| (format!("c{i:02}").into(), ChannelPolicy::DEFAULT_ACTIVITY))
+        .collect();
+    for i in 4..20 {
+        snapshot.plugins.push(Plugin {
+            id: format!("p{i}").into(),
+            name: format!("插件 {i}"),
+            ..snapshot.plugins[1].clone()
+        });
+    }
+    let mut ui = Ui::default();
+    ui.input(
+        &snapshot,
+        Input::Open(Target::Channel(ChannelId::new("timer", "c00"))),
+    );
+    let locate = |ui: &mut Ui, label: &str| {
+        let draws = ui.frame(&snapshot, Size::new(880., 480.), Theme::default(), 0.);
+        let mut clip = Rect::default();
+        for draw in draws {
+            match draw {
+                Draw::PushClip(r) => clip = *r,
+                Draw::Text { text, rect, .. } if text == label => return (*rect, clip.height),
+                _ => {}
+            }
+        }
+        panic!("{label} 应在视口内");
+    };
+    // 注入滚轮消息的有符号高字和系统返回值，不改用户的滚动设置。
+    for label in ["插件 4", "c01"] {
+        let (before, height) = locate(&mut ui, label);
+        let (x, y) = before.center();
+        let wheel =
+            |delta: i16, lines| wheel_input(x, y, WPARAM((delta as u16 as usize) << 16), lines);
+        ui.input(&snapshot, wheel(-120, u32::MAX));
+        ui.input(&snapshot, wheel(60, u32::MAX));
+        assert_eq!(locate(&mut ui, label).0.y, before.y - height / 2.);
+        ui.input(&snapshot, wheel(120, u32::MAX));
+        assert_eq!(locate(&mut ui, label).0, before);
+        ui.input(&snapshot, wheel(-60, 3));
+        ui.input(&snapshot, wheel(120, 0));
+        assert_eq!(
+            locate(&mut ui, label).0.y,
+            before.y - 1.5 * Font::Body.height()
+        );
+    }
 }
 
 #[test]
