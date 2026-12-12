@@ -123,19 +123,21 @@ fn pinned_follow_policies_coalesce_events_and_resample_only_after_the_last_expan
 }
 
 #[test]
-fn a_missing_target_forces_primary_even_while_following_is_pinned() {
-    for policy in [
-        MonitorPolicy::Primary,
-        MonitorPolicy::Cursor,
-        MonitorPolicy::Foreground,
+fn unplug_forces_primary_then_resamples_following_once_even_without_another_event() {
+    for (policy, pinned) in [
+        (MonitorPolicy::Primary, true),
+        (MonitorPolicy::Cursor, true),
+        (MonitorPolicy::Foreground, true),
+        (MonitorPolicy::Cursor, false),
+        (MonitorPolicy::Foreground, false),
     ] {
-        let mut selection = Selection::default();
+        let mut selection = Selection { pending: !pinned };
         assert_eq!(
             selection.next(
                 policy,
                 None,
-                true,
-                || panic!("already captured"),
+                pinned,
+                || false,
                 |p| {
                     assert_eq!(p, MonitorPolicy::Primary);
                     Some(PRIMARY)
@@ -154,6 +156,7 @@ fn a_missing_target_forces_primary_even_while_following_is_pinned() {
             },
         );
         assert_eq!(next, (policy != MonitorPolicy::Primary).then_some(CURSOR));
+        assert!(!selection.pending);
     }
 }
 
@@ -184,16 +187,10 @@ fn cursor_motion_includes_absolute_origin_but_excludes_relative_button_or_wheel_
 }
 
 #[test]
-fn only_visible_external_top_level_windows_and_application_classes_are_eligible() {
-    assert!(visible_external(u32::MAX, WS_VISIBLE | WS_POPUP));
-    for (pid, style) in [
-        (0, WS_VISIBLE),
-        (std::process::id(), WS_VISIBLE),
-        (u32::MAX, WS_POPUP),
-        (u32::MAX, WS_VISIBLE | WS_MINIMIZE),
-        (u32::MAX, WS_VISIBLE | WS_CHILD),
-    ] {
-        assert!(!visible_external(pid, style));
+fn only_visible_top_level_windows_and_application_classes_are_eligible() {
+    assert!(visible_top_level(WS_VISIBLE | WS_POPUP));
+    for style in [WS_POPUP, WS_VISIBLE | WS_MINIMIZE, WS_VISIBLE | WS_CHILD] {
+        assert!(!visible_top_level(style));
     }
     for name in [
         "Progman",
