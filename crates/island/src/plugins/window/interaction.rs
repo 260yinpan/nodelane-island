@@ -102,6 +102,7 @@ impl Window {
         if self.selected != plugin {
             self.revoke();
             self.selected = plugin;
+            self.runtime.routes.notify_diagnostics();
         }
     }
 

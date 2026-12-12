@@ -142,7 +142,8 @@ impl DiagnosticsSubscription {
         self.ready.as_handle()
     }
 
-    pub fn try_take(&self) -> Option<DiagnosticsSnapshot> {
+    /// 窗口只消费选中插件的日志，列表仍按全部插件的历史计算健康状态。
+    pub fn try_take(&self, detail: Option<&str>) -> Option<DiagnosticsSnapshot> {
         let handle = HANDLE(self.ready.as_raw_handle());
         // SAFETY: 订阅持有事件；先复位再读快照，读到一半发生的变更会留下下一次唤醒。
         unsafe {
@@ -151,7 +152,7 @@ impl DiagnosticsSubscription {
             }
             ResetEvent(handle).expect("owned diagnostics event");
         }
-        Some(self.router.diagnostics())
+        Some(self.router.snapshot(|id| detail == Some(id)))
     }
 }
 
@@ -446,6 +447,10 @@ impl PluginRouter {
         Ok(())
     }
     pub fn diagnostics(&self) -> DiagnosticsSnapshot {
+        self.snapshot(|_| true)
+    }
+
+    fn snapshot(&self, include_log: impl Fn(&str) -> bool) -> DiagnosticsSnapshot {
         let (entries, quarantine, mut snapshot) = {
             let c = self.diagnostics.catalog.read().expect("plugin catalog");
             (
@@ -479,14 +484,6 @@ impl PluginRouter {
             .map(|entry| {
                 let id = &entry.spec.id;
                 let (generation, visible) = self.presentations(id);
-                let log: Vec<_> = entry
-                    .history
-                    .log
-                    .lock()
-                    .expect("plugin log")
-                    .iter()
-                    .cloned()
-                    .collect();
                 let current = generation.as_deref();
                 let active = current.filter(|g| g.is_active());
                 let activities = active
@@ -512,6 +509,7 @@ impl PluginRouter {
                             .collect()
                     })
                     .unwrap_or_default();
+                let log = entry.history.log.lock().expect("plugin log");
                 let health = if !entry.spec.policy.enabled {
                     PluginHealth::Disabled
                 } else if let Some((_, health)) =
@@ -521,6 +519,12 @@ impl PluginRouter {
                 } else {
                     health(current, &entry, &log)
                 };
+                let recent_log = if include_log(id) {
+                    log.iter().cloned().collect()
+                } else {
+                    Vec::new()
+                };
+                drop(log);
                 let reported_priority = self
                     .diagnostics
                     .priorities
@@ -533,7 +537,7 @@ impl PluginRouter {
                     health,
                     activities,
                     reported_priority,
-                    recent_log: log,
+                    recent_log,
                     generation: current.map(|g| g.handle),
                     settings_revision: active.map_or(0, GenerationState::settings_revision),
                     capabilities: active.map(|g| g.inbox.capabilities()).unwrap_or_default(),
@@ -585,7 +589,7 @@ impl PluginRouter {
 fn health(
     generation: Option<&GenerationState>,
     entry: &Entry,
-    log: &[PluginLogEntry],
+    log: &VecDeque<PluginLogEntry>,
 ) -> PluginHealth {
     let fatal = generation
         .and_then(|g| g.observations.fatal.get())

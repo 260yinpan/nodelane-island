@@ -205,6 +205,7 @@ fn stale_secret_commands(
         format!("{text}[plugins.{plugin}.settings]\ntoken = \"other\"\n"),
     )?;
     reject(window, from_header)?;
+    window.dispatch(Command::Select(Some(plugin.into())))?;
     until(window, |s| {
         s.plugins.iter().any(|p| {
             p.id.as_ref() == plugin && p.settings["token"] == SettingValue::String("other".into())
@@ -235,8 +236,7 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     )?;
     fs::write(
         dir.join("plugins/suspect.lua"),
-        // 普通 Lua 错误只会告警，用运行时约定的异常标记覆盖致命停用分支。
-        "--[[\n==IslandPlugin==\n@id suspect\n@name 隔离探针\n@api 1\n@version 1\n==/IslandPlugin==\n]]\nerror('C++ exception')",
+        "--[[\n==IslandPlugin==\n@id suspect\n@name 隔离探针\n@api 1\n@version 1\n==/IslandPlugin==\n]]\nerror('初始化失败')",
     )?;
     fs::write(
         dir.join("plugins/bad.lua"),
@@ -266,6 +266,13 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
             && s.plugins.iter().any(|p| p.id.as_ref() == credential_plugin)
     });
     assert_eq!(first.plugins[0].health, PluginHealth::Running);
+    assert!(first.detail.is_none() && first.session.is_none());
+    assert!(
+        first
+            .plugins
+            .iter()
+            .all(|p| p.settings.is_empty() && p.secrets.is_empty() && p.log.is_empty())
+    );
     assert!(
         matches!(first.rejected.as_ref(), [PluginHealth::Unloaded{reason, ..}] if reason.contains("行"))
     );
@@ -548,11 +555,12 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     window.dispatch(Command::Undo(id))?;
     let restored = window.snapshot();
     assert!(restored.undo.is_none());
+    assert!(restored.detail.is_none() && restored.plugins[0].settings.is_empty());
+    window.dispatch(select.clone())?;
     assert_eq!(
-        restored.plugins[0].settings["count"],
+        window.snapshot().plugins[0].settings["count"],
         SettingValue::Integer(7)
     );
-    window.dispatch(select.clone())?;
     let before = until(&mut window, |s| title(s).is_some())
         .session
         .unwrap()

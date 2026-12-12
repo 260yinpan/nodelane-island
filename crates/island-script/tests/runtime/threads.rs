@@ -124,7 +124,7 @@ fn diagnostics_coalesce_changes_and_route_faults_after_the_generation_exits() {
     let next_snapshot = || {
         // SAFETY: 订阅持有手动复位事件；等待本身不能消费更新。
         assert_eq!(unsafe { WaitForSingleObject(handle, 5000) }, WAIT_OBJECT_0);
-        changes.try_take().unwrap()
+        changes.try_take(Some("test")).unwrap()
     };
     let first = next_snapshot();
     assert!(!first.scanning && !first.globals.idle_visible);
@@ -132,7 +132,7 @@ fn diagnostics_coalesce_changes_and_route_faults_after_the_generation_exits() {
     assert_eq!(first.globals.plugin_dirs[0].to_str(), Some("more"));
     assert!(first.globals.luals_synced && first.plugins[0].capabilities.preview);
     assert!(first.plugins[0].listens_to_settings);
-    assert!(changes.try_take().is_none());
+    assert!(changes.try_take(None).is_none());
 
     let group = DetachedGroup {
         members: vec![
@@ -150,7 +150,7 @@ fn diagnostics_coalesce_changes_and_route_faults_after_the_generation_exits() {
     assert!(main.detached);
     assert_eq!(main.presentation, Some(Presentation::Minimal));
     assert!(host.send("test", present()));
-    assert!(changes.try_take().is_none());
+    assert!(changes.try_take(None).is_none());
     assert!(custom(&host, "fail", None));
     let banner = loop {
         if let HostCommand::Alert(alert) = next(&host) {

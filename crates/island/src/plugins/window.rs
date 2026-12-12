@@ -246,7 +246,7 @@ impl Window {
 
 impl Backend for Window {
     fn snapshot(&mut self) -> Snapshot {
-        if let Some(snapshot) = self.diagnostics.try_take() {
+        if let Some(snapshot) = self.diagnostics.try_take(self.selected.as_deref()) {
             self.update(snapshot);
         }
         self.state.hidden = self.controls.paused();
