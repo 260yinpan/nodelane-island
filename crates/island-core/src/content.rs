@@ -33,7 +33,7 @@ pub struct DrawCommand<'a> {
     pub font_size: Option<f32>,
     pub blur: f32,
     pub progress: Option<f32>,
-    /// Animated Button background, 0 = subtle, 1 = hover, 2 = pressed.
+    /// Animated Button or host dots, 0 = resting, 1 = hover, 2 = pressed.
     pub button_feedback: f32,
     /// High Contrast paints Highlight under this Button or its foreground ink.
     pub highlighted: bool,
@@ -214,6 +214,8 @@ impl Track {
             dt,
             if reduced {
                 Preset::REDUCED_CONTENT
+            } else if matches!(self.owner, Owner::Overflow(_)) {
+                Preset::DRAG
             } else {
                 Preset::CONTENT
             },
@@ -934,7 +936,14 @@ impl Content {
                 ),
                 progress: matches!(t.item.paint, Paint::Progress(_) | Paint::Ring(_))
                     .then(|| t.progress.value.clamp(0., 1.)),
-                button_feedback: t.feedback.value.clamp(0., 2.),
+                button_feedback: if t.item.path.slot == Slot::Overflow {
+                    body.segments
+                        .iter()
+                        .find(|s| s.owner == t.owner)
+                        .map_or(0., |s| s.feedback.value.clamp(0., 2.))
+                } else {
+                    t.feedback.value.clamp(0., 2.)
+                },
                 highlighted,
                 interactive: t.live
                     && t.handoff.is_none()

@@ -4,8 +4,9 @@ use super::{
 };
 use island_core::{
     DrawCommand,
+    arbiter::Owner,
     geometry::Point,
-    layout::Paint,
+    layout::{Paint, Slot},
     prefs::window::ui::{Draw, Font},
     scene::MenuSnapshot,
     view::{
@@ -694,10 +695,23 @@ impl Painter {
                 Paint::Progress(p) => {
                     dc.FillRoundedRectangle(&rounded(r, c.radius), self.ink(track, c.opacity));
                     let width = r.width * c.progress.unwrap_or(p.value);
+                    let brush =
+                        self.ink(ink(Ink::Progress, p.color.unwrap_or(c.accent)), c.opacity);
                     if width > 0. {
                         dc.FillRoundedRectangle(
                             &rounded(Rect { width, ..r }, c.radius.min(width * 0.5)),
-                            self.ink(ink(Ink::Progress, p.color.unwrap_or(c.accent)), c.opacity),
+                            brush,
+                        );
+                    }
+                    if matches!(c.owner, Owner::Overflow(_)) {
+                        // 定位点与进度共用同一弹簧采样；在首尾仍完整显示。
+                        dc.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: Vector2::new(r.x + width, r.center().1),
+                                radiusX: r.height,
+                                radiusY: r.height,
+                            },
+                            brush,
                         );
                     }
                 }
@@ -758,7 +772,7 @@ impl Painter {
                         &rect(Rect::new(0., 0., canvas.width, canvas.height)),
                         D2D1_ANTIALIAS_MODE_ALIASED,
                     );
-                    let result = self.canvas(&canvas.ops, c.opacity, c.highlighted);
+                    let result = self.canvas(&canvas.ops, c);
                     dc.PopAxisAlignedClip();
                     result?;
                 }
@@ -768,10 +782,27 @@ impl Painter {
         }
     }
 
-    fn canvas(&mut self, ops: &[CanvasOp], alpha: f32, highlighted: bool) -> Result<()> {
+    fn canvas(&mut self, ops: &[CanvasOp], c: &DrawCommand<'_>) -> Result<()> {
         let dc = &self.dc;
         let palette = self.high_contrast;
-        let ink = |color| Ink::Canvas.color(color, palette, highlighted);
+        let alpha = c.opacity;
+        let ink = |color: Color| {
+            if c.path.slot != Slot::Overflow {
+                return Ink::Canvas.color(color, palette, c.highlighted);
+            }
+            // 三点没有 Highlight 底，高对比度下始终使用 WindowText。
+            if let Some(p) = palette {
+                return p.window_text;
+            }
+            let t = c.button_feedback.min(1.);
+            let mix = |v: u8| (f32::from(v) + f32::from(255 - v) * t).round() as u8;
+            Color {
+                r: mix(color.r),
+                g: mix(color.g),
+                b: mix(color.b),
+                a: mix(color.a),
+            }
+        };
         let point = |(x, y)| Vector2::new(x, y);
         // SAFETY: Canvas coordinates are local DIP, with an active clip at the recorded extent.
         unsafe {

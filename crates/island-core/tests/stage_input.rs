@@ -20,6 +20,8 @@ mod menu_navigation;
 mod reduced_motion;
 #[path = "stage_input/regressions.rs"]
 mod regressions;
+#[path = "stage_input/selector.rs"]
+mod selector;
 
 const FRAME: Duration = Duration::from_nanos(1_000_000_000 / 144);
 

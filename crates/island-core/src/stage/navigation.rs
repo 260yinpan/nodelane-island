@@ -132,6 +132,9 @@ impl<M: TextMeasurer> Stage<M> {
     /// Built only on input or a new layout, in layout order (never paint/Z order).
     fn navigation_targets(&self) -> Vec<Hit> {
         let mut targets = Vec::new();
+        if self.selector_open() {
+            return targets;
+        }
         let mut empty = None;
         if let Some(t) = self
             .last_targets

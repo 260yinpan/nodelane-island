@@ -833,18 +833,56 @@ pub fn minimal(views: &ActivityViews, anchor: Option<&Layout>, text: &dyn TextMe
     out
 }
 
-pub(crate) fn overflow(count: usize, text: &dyn TextMeasurer) -> Layout {
-    let label = View::text(&format!("+{count}"), crate::view::TextStyle::Metric);
-    let mut m = Measure::new(text, None, None);
-    let node = m.root(Some(&label), Slot::Overflow, 132.);
-    let width = node.as_ref().map_or(0., |n| n.size.width) + 16.;
-    let mut out = blank(Size::new(width.max(26.), 26.), 13.);
-    m.slot(
-        node,
-        Rect::new(0., 0., out.size.width, 26.),
-        Align::Center,
-        &mut out,
+pub(crate) fn more(text: &dyn TextMeasurer) -> Layout {
+    // 画布留出热区内的空白，避免分数 DPI 下圆点边缘被裁剪。
+    let dots = View::canvas(
+        26.,
+        26.,
+        [7., 13., 19.].map(|x| CanvasOp::Rect {
+            rect: Rect::new(x - 1.5, 11.5, 3., 3.),
+            corner: 1.5,
+            color: Color::TEXT_SECONDARY,
+        }),
     );
+    let mut m = Measure::new(text, None, None);
+    let node = m.root(Some(&dots), Slot::Overflow, 26.);
+    let mut out = blank(square(26.), 13.);
+    m.slot(node, Rect::new(0., 0., 26., 26.), Align::Center, &mut out);
+    out
+}
+
+/// 前景内部坐标，绘制与扫选命中共用同一条轴。
+pub(crate) fn selector_track(width: f32) -> Rect {
+    Rect::new(36., 72., (width - 72.).max(0.), 4.)
+}
+
+pub(crate) fn selector(
+    monitor_width: f32,
+    title: &str,
+    subtitle: &str,
+    progress: Option<f32>,
+    text: &dyn TextMeasurer,
+) -> Layout {
+    let tier = ExpandedTier::S;
+    let (w, h, r) = tier.dimensions(monitor_width);
+    let spec = tier_metrics(tier);
+    let mut m = Measure::new(text, Some(tier), None);
+    let mut out = blank(Size::new(w, h), r);
+    let mut lines = vec![View::text(title, TextStyle::Title)];
+    if !subtitle.is_empty() {
+        lines.push(View::text(subtitle, TextStyle::Subtitle));
+    }
+    let labels = View::vstack(2., lines);
+    let row = Rect::new(spec.x, spec.y, (w - 2. * spec.x).max(0.), spec.row);
+    let node = m.root(Some(&labels), Slot::Center, row.width);
+    m.slot(node, row, Align::Center, &mut out);
+    if let Some(t) = progress {
+        // 宿主进度条借用空闲的 trailing 路径，不占用插件的 bottom Slot。
+        let track = selector_track(w);
+        let bar = View::progress(t, Some(Color::TEXT_PRIMARY));
+        let node = m.root(Some(&bar), Slot::Trailing, track.width);
+        m.slot(node, track, Align::Center, &mut out);
+    }
     out
 }
 

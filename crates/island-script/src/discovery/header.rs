@@ -124,6 +124,10 @@ pub(super) fn parse(
         policy: PluginPolicy {
             name: Some(name.as_str().into()),
             channels,
+            channel_labels: channel_meta
+                .iter()
+                .filter_map(|(id, meta)| Some((id.clone(), meta.label.clone()?)))
+                .collect(),
             ..PluginPolicy::default()
         },
         name,
