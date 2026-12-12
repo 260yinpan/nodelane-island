@@ -1,5 +1,32 @@
 use std::process::Command;
 
+#[cfg(not(any(debug_assertions, feature = "dev-tools")))]
+#[test]
+fn release_host_rejects_development_commands_even_with_stats() {
+    for flag in [
+        "--self-test",
+        "--self-test-plugins",
+        "--dump-frames",
+        "--idle-seconds",
+        "--spike-backdrop",
+        "--cluster-spike",
+        "--hit-test-spike",
+        "--demo",
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_island"))
+            .args(["--stats", flag])
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "{flag}");
+        assert_eq!(
+            String::from_utf8_lossy(&result.stderr).trim(),
+            "Error: usage: island [--stats]",
+            "{flag}"
+        );
+    }
+}
+
+#[cfg(any(debug_assertions, feature = "dev-tools"))]
 fn count(line: &str, field: &str) -> u64 {
     line.split_whitespace()
         .filter_map(|s| s.split_once('='))
@@ -10,6 +37,7 @@ fn count(line: &str, field: &str) -> u64 {
         .unwrap()
 }
 
+#[cfg(any(debug_assertions, feature = "dev-tools"))]
 #[test]
 fn production_stage_draws_demo_views_restores_detached_activity_and_reaches_zero_frames() {
     let result = Command::new(env!("CARGO_BIN_EXE_island"))

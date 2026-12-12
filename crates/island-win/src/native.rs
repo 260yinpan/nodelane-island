@@ -185,6 +185,7 @@ impl Window {
         Ok(window)
     }
 
+    #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
     pub fn show(&self) -> Result<()> {
         // SAFETY: The owned popup is shown without activation; its geometry is unchanged.
         unsafe {
@@ -280,6 +281,7 @@ impl Display {
             hz: hz.max(1),
         }
     }
+    #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
     pub fn extent(self) -> (u32, u32) {
         (
             (self.rect.right - self.rect.left) as u32,
@@ -306,6 +308,7 @@ impl Display {
             ((p.y - self.rect.top) as f32 + 0.5) / self.scale,
         )
     }
+    #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
     pub fn screen(self, p: Point) -> POINT {
         POINT {
             x: self.rect.left + (p.x * self.scale).floor() as i32,

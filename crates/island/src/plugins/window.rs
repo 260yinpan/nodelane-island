@@ -43,18 +43,19 @@ pub(super) fn installed(
             Err(error) => Box::new(Unavailable {
                 controls: controls.clone(),
                 error: error.into(),
-                demo: false,
+                mode: tray::Mode::Installed,
             }),
         }
     }))
 }
 
+#[cfg(any(debug_assertions, feature = "dev-tools"))]
 pub(crate) fn demo_preferences(controls: Arc<tray::Tray>) -> Arc<Preferences> {
     Arc::new(Preferences::new(move || {
         Box::new(Unavailable {
             controls: controls.clone(),
             error: "演示模式未加载插件，偏好设置仅在正常启动时可用".into(),
-            demo: true,
+            mode: tray::Mode::Demo,
         })
     }))
 }
@@ -62,7 +63,7 @@ pub(crate) fn demo_preferences(controls: Arc<tray::Tray>) -> Arc<Preferences> {
 struct Unavailable {
     controls: Arc<tray::Tray>,
     error: Arc<str>,
-    demo: bool,
+    mode: tray::Mode,
 }
 
 impl Backend for Unavailable {
@@ -78,7 +79,9 @@ impl Backend for Unavailable {
         match command {
             Command::Resume => self.controls.set_paused(false),
             Command::Select(_) => Ok(()),
-            Command::Open(open) if !self.demo => open_location(open),
+            Command::Open(open) if matches!(self.mode, tray::Mode::Installed) => {
+                open_location(open)
+            }
             _ => return Err(self.error.to_string()),
         }
         .map_err(|e| e.to_string())

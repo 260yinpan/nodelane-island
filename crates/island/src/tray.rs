@@ -25,6 +25,7 @@ const QUIT: NonZeroU16 = id(7);
 #[derive(Clone, Copy)]
 pub(crate) enum Mode {
     Installed,
+    #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
     Demo,
 }
 
@@ -126,6 +127,7 @@ impl Tray {
         Ok(())
     }
 
+    #[cfg(any(debug_assertions, feature = "dev-tools"))]
     pub(crate) fn hide_idle(&self) -> Result<()> {
         Ok(self.ui.send(Input::IdleVisible(false))?)
     }
@@ -181,6 +183,7 @@ pub(crate) fn start(
     Ok(NotificationIcon::spawn(
         match mode {
             Mode::Installed => "Island",
+            #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
             Mode::Demo => "Island 演示",
         },
         move || menu(menu_state.paused(), mode),

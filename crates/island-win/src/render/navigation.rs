@@ -145,6 +145,7 @@ impl Renderer {
             &pipeline.painter.dc,
             constants.groups,
             self.scale,
+            #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
             self.capture,
         )?;
         if let Overlay::Menu(menu) = overlay

@@ -3,30 +3,34 @@
 
 mod autostart;
 pub mod config_writer;
+// 集成测试启动的是 Cargo 构建的普通 exe，没有 cfg(test)。Debug 默认保留工具，Release 显式开启。
+#[cfg(any(debug_assertions, feature = "dev-tools"))]
 mod demo;
 mod logging;
 mod placement;
 mod plugins;
 pub mod runtime_state;
 mod single_instance;
+#[cfg(any(debug_assertions, feature = "dev-tools"))]
 mod smoke;
 mod tray;
 
 use anyhow::{Result, bail};
-use island_win::{DesktopProbe, Options};
-use smoke::{Probe, Smoke};
-use std::{env, path::PathBuf, time::Duration};
 
 fn main() -> Result<()> {
-    let mut args = env::args_os().skip(1);
-    let mut options = Options::default();
-    let mut smoke = Smoke::default();
-    let mut test = false;
-    let mut demo = false;
-    let mut spike = false;
-    while let Some(arg) = args.next() {
+    let mut args = std::env::args_os().skip(1);
+    let mut stats = false;
+    #[cfg(any(debug_assertions, feature = "dev-tools"))]
+    let (mut demo, mut test, mut spike, mut smoke) = (false, false, false, smoke::Smoke::default());
+    while let Some(arg) = args.next().as_deref() {
+        if arg == "--stats" {
+            stats = true;
+            continue;
+        }
+        #[cfg(not(any(debug_assertions, feature = "dev-tools")))]
+        bail!("usage: island [--stats]");
+        #[cfg(any(debug_assertions, feature = "dev-tools"))]
         match arg.to_str() {
-            Some("--stats") => options.stats = true,
             Some("--demo") => demo = true,
             Some("--self-test") => test = true,
             Some("--self-test-plugins") => {
@@ -36,10 +40,11 @@ fn main() -> Result<()> {
                 return plugins::self_test(std::path::Path::new(&root));
             }
             Some("--dump-frames") => {
-                smoke.directory =
-                    Some(PathBuf::from(args.next().ok_or_else(|| {
-                        anyhow::anyhow!("expected a PNG output directory")
-                    })?));
+                smoke.directory = Some(
+                    args.next()
+                        .ok_or_else(|| anyhow::anyhow!("expected a PNG output directory"))?
+                        .into(),
+                );
                 test = true;
             }
             Some("--idle-seconds") => {
@@ -48,7 +53,7 @@ fn main() -> Result<()> {
                     .and_then(|arg| arg.to_str()?.parse::<u32>().ok())
                     .filter(|&s| s > 0)
                     .ok_or_else(|| anyhow::anyhow!("expected a positive number of seconds"))?;
-                smoke.idle = Duration::from_secs(seconds.into());
+                smoke.idle = std::time::Duration::from_secs(seconds.into());
                 test = true;
             }
             Some("--cluster-spike") => return Ok(island_win::cluster_spike()?),
@@ -65,11 +70,13 @@ fn main() -> Result<()> {
             ),
         }
     }
+    #[cfg(any(debug_assertions, feature = "dev-tools"))]
     if spike {
-        island_win::hit_test_spike()?;
-    } else if !test && !demo {
-        plugins::run(options.stats)?;
-    } else {
+        return Ok(island_win::hit_test_spike()?);
+    } else if test || demo {
+        use island_win::{DesktopProbe, Options};
+        use smoke::Probe;
+
         if test {
             let vm =
                 std::thread::spawn(|| island_script::verify_runtime().map_err(|e| e.to_string()))
@@ -79,11 +86,16 @@ fn main() -> Result<()> {
             println!("lua51.dll: {vm}");
         }
         let mut probe = test.then(|| Probe::new(smoke));
-        options.probe = probe.as_mut().map(|p| p as &mut dyn DesktopProbe);
+        let options = Options {
+            stats,
+            probe: probe.as_mut().map(|p| p as &mut dyn DesktopProbe),
+            ..Default::default()
+        };
         demo::run(options, test)?;
         if let Some(p) = probe {
             p.export()?;
         }
+        return Ok(());
     }
-    Ok(())
+    plugins::run(stats)
 }

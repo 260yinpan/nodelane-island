@@ -14,10 +14,9 @@ use island_core::{
 };
 use navigation::{MenuCache, Overlay};
 pub(crate) use preview::PreviewRenderer;
-use std::{
-    slice,
-    time::{Duration, Instant},
-};
+use std::slice;
+#[cfg(any(test, debug_assertions, feature = "dev-tools"))]
+use std::time::{Duration, Instant};
 use surface::{Constants, Surface, offset};
 pub(crate) use text::TextLayouts;
 use windows::{
@@ -73,6 +72,7 @@ fn created<T>(create: impl FnOnce(&mut Option<T>) -> Result<()>) -> Result<T> {
     object.ok_or_else(|| Error::from(E_POINTER))
 }
 
+#[cfg(any(test, debug_assertions, feature = "dev-tools"))]
 #[derive(Default)]
 pub(crate) struct Measurements {
     pub creates: Vec<Duration>,
@@ -98,12 +98,15 @@ pub(crate) struct Renderer {
     pipeline: Pipeline,
     layouts: TextLayouts,
     scale: f32,
+    #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
     capture: bool,
     pool: Vec<Surface>,
     order: Vec<usize>,
     next: Vec<usize>,
     menu_cache: MenuCache,
+    #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
     pub measurements: Option<Measurements>,
+    #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
     pub presents: u64,
     #[cfg(test)]
     draw_commits: u64,
@@ -169,7 +172,12 @@ impl Pipeline {
 }
 
 impl Renderer {
-    pub fn new(hwnd: HWND, scale: f32, layouts: TextLayouts, capture: bool) -> Result<Self> {
+    pub fn new(
+        hwnd: HWND,
+        scale: f32,
+        layouts: TextLayouts,
+        #[cfg(any(test, debug_assertions, feature = "dev-tools"))] capture: bool,
+    ) -> Result<Self> {
         let pipeline = Pipeline::new(layouts.clone(), scale)?;
         // SAFETY: 桌面 HWND 和对应设备的合成树均由当前 UI 线程持有。
         unsafe {
@@ -188,12 +196,15 @@ impl Renderer {
                 pipeline,
                 layouts,
                 scale,
+                #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
                 capture,
                 pool: Vec::new(),
                 order: Vec::new(),
                 next: Vec::new(),
                 menu_cache: MenuCache::default(),
+                #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
                 measurements: None,
+                #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
                 presents: 0,
                 #[cfg(test)]
                 draw_commits: 0,
@@ -316,6 +327,7 @@ impl Renderer {
                 }) {
                 i
             } else {
+                #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
                 let t = Instant::now();
                 self.pool.push(Surface::new(
                     &self.factory,
@@ -323,6 +335,7 @@ impl Renderer {
                     &self.composition,
                     size,
                 )?);
+                #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
                 if let Some(m) = &mut self.measurements {
                     m.creates.push(t.elapsed());
                 }
@@ -362,6 +375,7 @@ impl Renderer {
         });
         let mut changed = reordered;
         let mut submitted = None;
+        #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
         let mut offset_time = Duration::ZERO;
         // SAFETY: Visual offsets and ordering are batched into one composition
         // commit. Surfaces removed from the tree stay owned by the swap-chain pool.
@@ -398,17 +412,20 @@ impl Renderer {
                     c.settled,
                 );
                 if s.offset != Some(origin) {
+                    #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
                     let t = self.measurements.as_ref().map(|_| Instant::now());
                     s.visual.SetOffsetX2(origin.0)?;
                     s.visual.SetOffsetY2(origin.1)?;
+                    #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
                     if let Some(t) = t {
                         offset_time += t.elapsed();
                     }
                     s.offset = Some(origin);
                     changed = true;
                 }
-                if let Some(elapsed) =
-                    s.resize(&self.pipeline.context, c.bucket(self.scale), c.settled)?
+                let _elapsed = s.resize(&self.pipeline.context, c.bucket(self.scale), c.settled)?;
+                #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
+                if let Some(elapsed) = _elapsed
                     && let Some(m) = &mut self.measurements
                 {
                     m.resizes.push(elapsed);
@@ -450,12 +467,14 @@ impl Renderer {
                 }
             }
             if changed {
+                #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
                 let t = self.measurements.as_ref().map(|_| Instant::now());
                 self.composition.Commit()?;
                 #[cfg(test)]
                 {
                     self.draw_commits += 1;
                 }
+                #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
                 if let (Some(m), Some(t)) = (&mut self.measurements, t)
                     && !reordered
                     && !offset_time.is_zero()
@@ -499,6 +518,7 @@ impl Renderer {
             &self.pipeline.painter.dc,
             constants.groups,
             self.scale,
+            #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
             self.capture,
         )?;
         self.pipeline.painter.cluster(
@@ -639,16 +659,21 @@ impl Renderer {
             .composite(s.size, &buffers.output, buffers.layers.as_ref(), constants);
         // SAFETY: 全屏三角形已覆盖整个后备缓冲，诊断读取在翻转前复制到同设备暂存纹理。
         unsafe {
+            #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
             if let Some(staging) = &buffers.readback {
                 self.pipeline.context.CopyResource(staging, &buffers.back);
             }
             s.chain.Present(1, DXGI_PRESENT(0)).ok()?;
         }
-        s.presents += 1;
-        self.presents += 1;
+        #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
+        {
+            s.presents += 1;
+            self.presents += 1;
+        }
         Ok(())
     }
 
+    #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
     pub fn cluster_presents(&self) -> impl Iterator<Item = (&[island_core::scene::BlobId], u64)> {
         self.order
             .iter()
@@ -682,6 +707,7 @@ impl Renderer {
         Ok((sample.SyncQPCTime != 0).then_some((self.pool[i].chain.as_raw() as usize, sample)))
     }
 
+    #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
     pub fn adapter(&self) -> Result<String> {
         // SAFETY: The DXGI adapter description contains a fixed UTF-16 name.
         let name = unsafe {
@@ -697,6 +723,7 @@ impl Renderer {
         ))
     }
 
+    #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
     pub fn capture(&self, monitor: (u32, u32)) -> Result<Pixels> {
         let mut bounds = (monitor.0 as i32, monitor.1 as i32, 0, 0);
         for &i in &self.order {

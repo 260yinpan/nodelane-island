@@ -187,9 +187,11 @@ impl Constants {
 }
 
 pub(super) struct Buffers {
+    #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
     pub back: ID3D11Texture2D,
     pub output: ID3D11RenderTargetView,
     pub layers: Option<Layers>,
+    #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
     pub readback: Option<ID3D11Texture2D>,
 }
 
@@ -223,6 +225,7 @@ pub(super) struct Surface {
     pub last: Option<Constants>,
     pub has_overlay: bool,
     pub buffers: Option<Buffers>,
+    #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
     pub presents: u64,
 }
 
@@ -297,6 +300,7 @@ impl Surface {
                 last: None,
                 has_overlay: false,
                 buffers: None,
+                #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
                 presents: 0,
             })
         }
@@ -321,7 +325,7 @@ impl Surface {
         unsafe {
             context.OMSetRenderTargets(None, None);
             self.buffers = None;
-            let start = Instant::now();
+            let start = cfg!(any(test, debug_assertions, feature = "dev-tools")).then(Instant::now);
             self.chain.ResizeBuffers(
                 0,
                 size.0,
@@ -329,10 +333,10 @@ impl Surface {
                 DXGI_FORMAT_UNKNOWN,
                 DXGI_SWAP_CHAIN_FLAG(0),
             )?;
-            let elapsed = start.elapsed();
+            let elapsed = start.map(|t| t.elapsed());
             self.size = size;
             self.last = None;
-            Ok(Some(elapsed))
+            Ok(elapsed)
         }
     }
 
@@ -342,7 +346,7 @@ impl Surface {
         dc: &ID2D1DeviceContext,
         groups: u32,
         scale: f32,
-        capture: bool,
+        #[cfg(any(test, debug_assertions, feature = "dev-tools"))] capture: bool,
     ) -> Result<&Buffers> {
         if self
             .buffers
@@ -357,6 +361,7 @@ impl Surface {
                 let layers = (groups > 0)
                     .then(|| Layers::new(device, dc, self.size, groups, scale))
                     .transpose()?;
+                #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
                 let readback = if capture {
                     let mut desc = D3D11_TEXTURE2D_DESC::default();
                     back.GetDesc(&mut desc);
@@ -365,9 +370,11 @@ impl Surface {
                     None
                 };
                 self.buffers = Some(Buffers {
+                    #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
                     back,
                     output,
                     layers,
+                    #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
                     readback,
                 });
             }

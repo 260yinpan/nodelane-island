@@ -1,10 +1,11 @@
+#[cfg(any(test, debug_assertions, feature = "dev-tools"))]
+use crate::probe::{self, Sample};
 use crate::{
     DisplayCounts, Error, HotkeyStatus, InputSender, Options, Stats, fullscreen, hook,
     keyboard::{self, Hotkeys, KeyboardFocus, Registration},
     mailbox::{self, Message},
     monitor,
     native::*,
-    probe::{self, Sample},
     region::InputRegion,
     render::{Renderer, TextLayouts, device_loss},
 };
@@ -70,6 +71,7 @@ struct App {
     region: InputRegion,
     stage: Stage<TextLayouts>,
     layouts: TextLayouts,
+    #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
     test: bool,
     windows_visible: bool,
     redraw: bool,
@@ -83,6 +85,14 @@ struct App {
 }
 
 impl App {
+    // 正式构建没有模拟输入模式，所有输入判断都走真实桌面路径。
+    fn testing(&self) -> bool {
+        std::cfg_select! {
+            any(test, debug_assertions, feature = "dev-tools") => self.test,
+            _ => false,
+        }
+    }
+
     fn new(test: bool) -> Result<Self, Error> {
         let target = primary_monitor();
         let display = Display::on(target)?;
@@ -123,6 +133,7 @@ impl App {
             region: InputRegion::default(),
             stage,
             layouts,
+            #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
             test,
             windows_visible: false,
             redraw: true,
@@ -237,7 +248,7 @@ impl App {
 
     fn environment(&mut self, msg: &MSG, now: Duration) -> Result<(), Error> {
         let reason = msg.wParam.0 as u32;
-        if !self.test {
+        if !self.testing() {
             match reduced_motion() {
                 Ok(reduced) => self.stage.handle(Input::ReducedMotion(reduced), now),
                 Err(error) => tracing::warn!(%error, "animation setting temporarily unavailable"),
@@ -430,7 +441,7 @@ impl App {
         if self.captured.is_some() || !self.stage.can_navigate() {
             return Ok(());
         }
-        if !self.test {
+        if !self.testing() {
             self.set_windows_visible(true)?;
             let Some(focus) = KeyboardFocus::enter(self.input_window.0)? else {
                 return Ok(());
@@ -569,7 +580,7 @@ impl App {
             }
         }
         let selector = self.stage.selector_open();
-        let scope = if navigating || self.test {
+        let scope = if navigating || self.testing() {
             None
         } else if selector {
             Some(hook::KeyScope::Selector)
@@ -612,7 +623,7 @@ impl App {
     }
 
     fn needs_reading_cursor(&self) -> bool {
-        !self.test
+        !self.testing()
             && !self.stage.menu_open()
             && !self.stage.navigating()
             && !self.tracking_leave
@@ -648,7 +659,7 @@ impl App {
     }
 
     fn check_cursor_deadline(&mut self, now: Duration) -> Result<(), Error> {
-        if !self.test
+        if !self.testing()
             && self.captured.is_none()
             && self.user_expanded()
             && self.stage.collapse_deadline().is_some_and(|at| at <= now)
@@ -680,7 +691,7 @@ impl App {
     }
 
     fn sync_cursor(&mut self, now: Duration) -> Result<(), Error> {
-        if self.test || self.captured.is_some() {
+        if self.testing() || self.captured.is_some() {
             return Ok(());
         }
         #[cfg(test)]
@@ -718,7 +729,7 @@ impl App {
 
     fn pointer_motion(&mut self, screen: POINT, now: Duration) -> Result<(), Error> {
         let p = self.display.point(screen);
-        if !self.test && self.captured.is_none() {
+        if !self.testing() && self.captured.is_none() {
             let inside = self.input_at(screen);
             if !inside && self.hits_island(p) {
                 // A covering HWND can receive the mouse while the global hook still reports moves.
@@ -796,7 +807,7 @@ impl App {
                             Gesture::Left
                         };
                         if self.hits_island(p) {
-                            if !self.test {
+                            if !self.testing() {
                                 // 点击可能是输入窗收到的第一条鼠标消息。
                                 self.track_leave(true)?;
                                 // SAFETY: Capture only an accepted press, on its own UI thread.
@@ -823,14 +834,14 @@ impl App {
             }
             WM_MOUSELEAVE => {
                 self.tracking_leave = false;
-                if !self.test {
+                if !self.testing() {
                     return self.sync_cursor(now);
                 }
                 Input::Leave
             }
             WM_MOUSEWHEEL => {
                 // 滚轮可直接送达焦点窗口，哪怕不足一格也会刷新悬停；先核实指针归属。
-                if !self.test && !was_captured {
+                if !self.testing() && !was_captured {
                     if !self.input_at(point) {
                         return self.sync_cursor(now);
                     }
@@ -854,7 +865,7 @@ impl App {
                 self.release_capture()?;
                 Input::CaptureLost
             }
-            hook::MOVE if !self.test => {
+            hook::MOVE if !self.testing() => {
                 let Some(p) = self.hook.as_ref().and_then(|h| h.take_move(msg)) else {
                     return Ok(());
                 };
@@ -867,13 +878,17 @@ impl App {
             {
                 Input::Key(NavigationKey::Escape)
             }
-            hook::DOWN | hook::POINTER_INTERACTION | hook::WINDOW_INTERACTION if !self.test => {
+            hook::DOWN | hook::POINTER_INTERACTION | hook::WINDOW_INTERACTION
+                if !self.testing() =>
+            {
                 let Some(input) = self.outside_input(msg) else {
                     return Ok(());
                 };
                 input
             }
+            #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
             probe::OUTSIDE_DOWN if self.test => Input::OutsideDown,
+            #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
             probe::WORK_WIDTH if self.test => {
                 let mut v = self.display.viewport();
                 if msg.wParam.0 > 0 {
@@ -883,6 +898,7 @@ impl App {
                 }
                 Input::Viewport(v)
             }
+            #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
             probe::REDUCED_MOTION if self.test => Input::ReducedMotion(msg.wParam.0 != 0),
             _ => return Ok(()),
         };
@@ -965,7 +981,7 @@ impl App {
             self.region
                 .update(&self.input_window, self.display, &Frame::default())?;
             self.render_window.visible(true);
-            if !self.test {
+            if !self.testing() {
                 self.input_window.visible(true);
             }
             self.redraw = true;
@@ -1000,6 +1016,7 @@ impl App {
                 self.render_window.0,
                 self.display.scale,
                 self.layouts.clone(),
+                #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
                 self.test,
             )?);
         }
@@ -1110,13 +1127,22 @@ fn wait(wake: &OwnedHandle, timeout: Option<Duration>) -> Result<(), Error> {
 #[cfg(test)]
 mod tests;
 
+impl Options<'_> {
+    fn probing(&self) -> bool {
+        std::cfg_select! {
+            any(test, debug_assertions, feature = "dev-tools") => self.probe.is_some(),
+            _ => false,
+        }
+    }
+}
+
 pub fn run<F: FnMut(StageEvent)>(
     options: Options<'_>,
     connect: impl FnOnce(InputSender) -> Result<F, Error>,
 ) -> Result<(), Error> {
     let _desktop = init_desktop()?;
-    let mut app = App::new(options.probe.is_some())?;
-    if !cfg!(test) && options.probe.is_none() {
+    let mut app = App::new(options.probing())?;
+    if !cfg!(test) && !options.probing() {
         let mut watcher = fullscreen::FullscreenMonitor::start()?;
         if let Some(full) = watcher.sample(app.display.rect) {
             app.stage.handle(Input::Fullscreen(full), Duration::ZERO);
@@ -1131,9 +1157,14 @@ fn run_app<F: FnMut(StageEvent)>(
     mut options: Options<'_>,
     connect: impl FnOnce(InputSender) -> Result<F, Error>,
 ) -> Result<(), Error> {
-    let mut probe = options.probe;
+    let probing = options.probing();
     let (out, receiver) = mailbox::channel(&app.monitor_point)?;
-    if !cfg!(test) && !options.skip_global_hotkey && probe.is_none() {
+    let register_hotkey = std::cfg_select! {
+        test => false,
+        any(debug_assertions, feature = "dev-tools") => !options.skip_global_hotkey && !probing,
+        _ => true,
+    };
+    if register_hotkey {
         app.hotkeys = Some(Hotkeys::default());
     }
     let mut events = connect(out)?;
@@ -1150,6 +1181,7 @@ fn run_app<F: FnMut(StageEvent)>(
     };
     let start = Instant::now();
     let mut previous = None;
+    #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
     let mut offscreen = false;
     let mut retry = DeviceRetry::default();
     loop {
@@ -1178,13 +1210,15 @@ fn run_app<F: FnMut(StageEvent)>(
                 break;
             }
             if status == STATUS_GRAPHICS_PRESENT_OCCLUDED.0 as u32 {
-                if probe.is_some() {
+                #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
+                if probing {
                     if !offscreen {
                         println!("capture clock: compositor occluded; paced GPU readback");
                         offscreen = true;
                     }
                     std::thread::sleep(Duration::from_secs_f64(1. / f64::from(app.display.hz)));
-                } else if !app.settle_occluded_hidden() {
+                }
+                if !probing && !app.settle_occluded_hidden() {
                     previous = None;
                     wait(
                         rx.event(),
@@ -1210,7 +1244,7 @@ fn run_app<F: FnMut(StageEvent)>(
         let now = Instant::now();
         let elapsed = previous.map_or(Duration::ZERO, |last| now.duration_since(last));
         let moving = !app.stage.is_settled();
-        if moving && (options.stats || probe.is_some()) {
+        if moving && (options.stats || probing) {
             app.sample_display();
         }
         if moving && !elapsed.is_zero() {
@@ -1235,7 +1269,8 @@ fn run_app<F: FnMut(StageEvent)>(
                 Err(e) => return Err(e),
             }
         }
-        if let Some(p) = &mut probe
+        #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
+        if let Some(p) = &mut options.probe
             && p.observe(Sample {
                 stage: &app.stage,
                 renderer: app.renderer.as_ref(),
@@ -1252,10 +1287,11 @@ fn run_app<F: FnMut(StageEvent)>(
             previous = None;
             app.burst = None;
             app.displayed = None;
-            let deadline = app
-                .input_deadline()
+            let deadline = app.input_deadline();
+            #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
+            let deadline = deadline
                 .into_iter()
-                .chain(probe.as_ref().and_then(|p| p.deadline()))
+                .chain(options.probe.as_ref().and_then(|p| p.deadline()))
                 .min();
             wait(
                 rx.event(),

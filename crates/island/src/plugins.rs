@@ -2,6 +2,7 @@ mod edits;
 mod preferences;
 mod window;
 
+#[cfg(any(debug_assertions, feature = "dev-tools"))]
 pub(crate) use window::demo_preferences;
 
 use crate::{
@@ -12,14 +13,15 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use island_core::{
+    activity::ActivityId,
     prefs::window::{ChannelEdit, Target},
     stage::{Input, MenuAction, StageEvent},
 };
 use island_script::{PluginEvent, PluginRouter, Supervisor};
 use island_win::{InputSender, NotificationIcon, Options, preferences::Preferences};
+#[cfg(any(test, debug_assertions, feature = "dev-tools"))]
+use std::{fs, io, path::Path};
 use std::{
-    fs, io,
-    path::Path,
     sync::{Arc, Weak, mpsc},
     thread,
 };
@@ -31,7 +33,8 @@ pub(crate) fn run(stats: bool) -> Result<()> {
     run_host(stats, Some(&mut primary))
 }
 
-/// Exercise the installed plugin runtime against the automation fixture's AppData.
+/// 仅在夹具的隔离目录中绕过单实例与全局快捷键。
+#[cfg(any(debug_assertions, feature = "dev-tools"))]
 pub(crate) fn self_test(root: &Path) -> Result<()> {
     for (variable, subdir) in [("APPDATA", "roaming"), ("LOCALAPPDATA", "local")] {
         anyhow::ensure!(
@@ -44,9 +47,20 @@ pub(crate) fn self_test(root: &Path) -> Result<()> {
 
 fn run_host(stats: bool, primary: Option<&mut Primary>) -> Result<()> {
     let routes = PluginRouter::default();
+    #[cfg(any(debug_assertions, feature = "dev-tools"))]
     let skip_global_hotkey = primary.is_none();
-    run_services(primary, routes.clone(), |connect| {
-        run_stage(stats, skip_global_hotkey, routes, connect)
+    run_services(primary, routes.clone(), move |connect| {
+        let mut present = |id: ActivityId, value| {
+            routes.send(&id.plugin, PluginEvent::Presentation(id.id, value));
+        };
+        let mut options = Options {
+            stats,
+            #[cfg(any(debug_assertions, feature = "dev-tools"))]
+            skip_global_hotkey,
+            ..Default::default()
+        };
+        options.presentations = Some(&mut present);
+        run_stage(options, routes.clone(), connect)
     })
 }
 
@@ -104,12 +118,10 @@ fn run_services(
 }
 
 fn run_stage(
-    stats: bool,
-    skip_global_hotkey: bool,
+    options: Options<'_>,
     routes: PluginRouter,
     connect: StageConnection,
 ) -> Result<(), island_win::Error> {
-    let presentation_routes = routes.clone();
     let menu = Arc::new(connect.menu);
     // 路由由运行时共享，只有 Stage 持有发送端。否则退出时启动线程将等不到断开。
     let requests = Arc::downgrade(&menu);
@@ -122,34 +134,24 @@ fn run_stage(
             "diagnostic handler already installed",
         ));
     }
-    island_win::run(
-        Options {
-            stats,
-            skip_global_hotkey,
-            presentations: Some(&mut |id, value| {
-                presentation_routes.send(&id.plugin, PluginEvent::Presentation(id.id, value));
-            }),
-            ..Default::default()
-        },
-        move |out| {
-            let placements = routes.clone();
-            let (store, loaded) =
-                Store::start(out.clone(), move |groups| placements.set_placements(groups))?;
-            connect
-                .ready
-                .send((out, loaded))
-                .map_err(|_| island_win::Error::Check("plugin startup stopped"))?;
-            Ok(move |event| match event {
-                StageEvent::Placements(groups) => store.update(groups),
-                StageEvent::Menu(action) => {
-                    let _ = menu.send(Request::Menu(action));
-                }
-                other => {
-                    routes.route(other);
-                }
-            })
-        },
-    )
+    island_win::run(options, move |out| {
+        let placements = routes.clone();
+        let (store, loaded) =
+            Store::start(out.clone(), move |groups| placements.set_placements(groups))?;
+        connect
+            .ready
+            .send((out, loaded))
+            .map_err(|_| island_win::Error::Check("plugin startup stopped"))?;
+        Ok(move |event| match event {
+            StageEvent::Placements(groups) => store.update(groups),
+            StageEvent::Menu(action) => {
+                let _ = menu.send(Request::Menu(action));
+            }
+            other => {
+                routes.route(other);
+            }
+        })
+    })
 }
 
 struct Services<'a> {
@@ -173,8 +175,11 @@ impl<'a> Services<'a> {
         loaded: mpsc::Receiver<()>,
     ) -> Self {
         let runtime = (|| -> Result<_> {
-            let exe = std::env::current_exe()?;
-            prepare_development_libs(exe.parent().context("missing executable directory")?)?;
+            #[cfg(any(debug_assertions, feature = "dev-tools"))]
+            {
+                let exe = std::env::current_exe()?;
+                prepare_development_libs(exe.parent().context("missing executable directory")?)?;
+            }
             loaded.recv()?;
             let (routes, writers) = preferences::connect(plugins)?;
             let out = out.clone();
@@ -294,6 +299,8 @@ impl<'a> Services<'a> {
     }
 }
 
+// 正式宿主只读包内 lib/island；仅开发构建从 Cargo 产物更新有托管标记的副本。
+#[cfg(any(test, debug_assertions, feature = "dev-tools"))]
 fn prepare_development_libs(profile: &Path) -> io::Result<()> {
     if !profile.join("deps").is_dir() {
         return Ok(());
