@@ -15,7 +15,7 @@ use mlua::{IntoLua, Lua, Table, Value};
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     fs, io,
-    io::Read,
+    io::{Read, Write},
     os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::Arc,
@@ -243,7 +243,6 @@ fn install_luals(dir: &Path) -> bool {
 }
 "#;
     const FILES: &[(&str, &str)] = &[
-        (".luarc.json", LUARC),
         (
             ".island/island.d.lua",
             include_str!("../../../sdk/lua/island.d.lua"),
@@ -279,6 +278,17 @@ fn install_luals(dir: &Path) -> bool {
     ];
     let modules = dir.join(".island/island");
     let mut synced = true;
+    // 仅初始化编辑器配置，重扫只同步 .island 内的 SDK。原子创建避免与用户保存竞争。
+    let config = dir.join(".luarc.json");
+    let created = match fs::File::create_new(&config) {
+        Ok(mut file) => file.write_all(LUARC.as_bytes()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && config.is_file() => Ok(()),
+        Err(e) => Err(e),
+    };
+    if let Err(error) = created {
+        synced = false;
+        warn!(path = %config.display(), %error, "creating LuaLS configuration");
+    }
     if let Err(error) = fs::create_dir_all(&modules) {
         synced = false;
         warn!(path = %modules.display(), %error, "creating LuaLS directory");

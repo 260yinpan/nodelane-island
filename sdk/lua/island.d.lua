@@ -150,6 +150,7 @@
 ---Each ==Channels== entry can set a display label and description.
 ---@alias IslandSettingType "toggle"|"number"|"slider"|"select"|"color"|"text"|"tags"|"secret_ref"|"custom"
 
+---Access ends when this generation is retired, before unload callbacks run.
 ---@class IslandSecrets
 ---@field get fun(slot: string): string? # Exact bytes, nil if missing.
 ---@field set fun(slot: string, value: string) # Replace the slot in this plugin's local Windows credential store.

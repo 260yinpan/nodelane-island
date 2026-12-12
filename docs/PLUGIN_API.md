@@ -14,7 +14,7 @@
 
 ```
 %APPDATA%\Island\plugins\
-  .luarc.json              宿主生成，LuaLS 的 workspace.library 指向 .island 目录
+  .luarc.json              仅缺失时由宿主创建；自定义配置请将 .island 加入 workspace.library
   .island\
     island.d.lua           宿主按内容变化同步的类型定义
     island/
@@ -203,7 +203,7 @@ island.preferences {
 
 渠道卡滚入视口、切换打扰等级或插件应用新 Settings 时，宿主可在未调用 `mount` 的情况下请求预览。回调应只构建视图，不依赖偏好会话或产生业务副作用。切换 Activity 呈现复用同一次返回；只有用户手动「试发」才会重新请求 Alert 并交给桌面 Arbiter。
 
-`ctx.secrets` 与全局 `island.secrets` 访问同一个 Windows 本机凭据库。槽位绑定插件 `@id`，目标名为 `Island:<plugin_id>:<slot>`。后台运行也可读取本插件的凭据。
+`ctx.secrets` 与全局 `island.secrets` 访问同一个 Windows 本机凭据库。槽位绑定插件 `@id`，目标名为 `Island:<plugin_id>:<slot>`。运行中的插件可在后台访问；开始卸载后所有旧代调用均抛错，包含 `unload` 回调及超时后恢复的代码。
 
 | 签名 | 行为 |
 |---|---|

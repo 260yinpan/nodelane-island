@@ -1,6 +1,10 @@
 //! Generic credentials belong to the current Windows user and stay on this machine.
 use mlua::{ExternalResult, Lua, LuaString, Table};
-use std::{collections::BTreeMap, ptr, slice, sync::RwLock};
+use std::{
+    collections::BTreeMap,
+    ptr, slice,
+    sync::{Arc, RwLock},
+};
 use windows::{
     Win32::{
         Foundation::ERROR_NOT_FOUND,
@@ -22,13 +26,18 @@ impl<T> Drop for Allocation<T> {
 }
 
 #[derive(Clone)]
-pub struct Credentials(String);
+pub struct Credentials {
+    prefix: String,
+    generation: Option<Arc<crate::GenerationState>>,
+}
 
 // 直接访问和跨存储提交共用这把锁，避免其他 VM 在回滚前读到临时值或覆盖回滚目标。
 static ACCESS: RwLock<()> = RwLock::new(());
 
 #[derive(Debug, thiserror::Error)]
 pub enum CredentialError {
+    #[error("plugin generation has ended")]
+    Retired,
     #[error("invalid credential namespace")]
     Namespace,
     #[error("expected a nonempty credential slot without NUL")]
@@ -62,8 +71,31 @@ impl Credentials {
         if !crate::crash::valid_id(plugin) {
             return Err(CredentialError::Namespace);
         }
-        Ok(Self(format!("{prefix}:{plugin}:")))
+        Ok(Self {
+            prefix: format!("{prefix}:{plugin}:"),
+            generation: None,
+        })
     }
+
+    pub(crate) fn lua_table(
+        &self,
+        lua: &Lua,
+        generation: &Arc<crate::GenerationState>,
+    ) -> mlua::Result<Table> {
+        // 只有 VM 的直连接口随代次撤销；离线编辑及事务回滚必须仍能访问同一批槽。
+        let mut store = self.clone();
+        store.generation = Some(generation.clone());
+        table(lua, store)
+    }
+
+    fn check_generation(&self) -> Result<()> {
+        // 必须在 ACCESS 锁内复核，避免等待锁期间已换代的旧 VM 覆盖新值。
+        if self.generation.as_ref().is_some_and(|g| !g.is_active()) {
+            return Err(CredentialError::Retired);
+        }
+        Ok(())
+    }
+
     /// Resolve the slot declared by a managed secret_ref, including the empty default.
     pub fn setting_slot(spec: &crate::PluginSpec, key: &str) -> Option<String> {
         let declaration = spec.schema.get(key)?;
@@ -72,10 +104,11 @@ impl Credentials {
     }
 
     fn target(&self, slot: &str) -> Result<HSTRING> {
+        self.check_generation()?;
         if slot.is_empty() || slot.contains('\0') {
             return Err(CredentialError::Slot);
         }
-        Ok(format!("{}{slot}", self.0).into())
+        Ok(format!("{}{slot}", self.prefix).into())
     }
 
     fn read(&self, slot: &str) -> Result<Option<Allocation<CREDENTIALW>>> {
@@ -218,7 +251,8 @@ impl Credentials {
 
     pub fn list(&self) -> Result<Vec<String>> {
         let _guard = ACCESS.read().expect("credential access");
-        let filter = HSTRING::from(format!("{}*", self.0));
+        self.check_generation()?;
+        let filter = HSTRING::from(format!("{}*", self.prefix));
         let (mut count, mut entries) = (0, ptr::null_mut());
         // SAFETY: The filter is terminated. Both writable out parameters live through the call.
         match unsafe { CredEnumerateW(&filter, None, &mut count, &mut entries) } {
@@ -235,7 +269,7 @@ impl Credentials {
                 // SAFETY: The entry still belongs to the live enumeration allocation.
                 let name = unsafe { entry.TargetName.to_string() }
                     .map_err(|_| CredentialError::TargetName)?;
-                if let Some(slot) = name.strip_prefix(&self.0) {
+                if let Some(slot) = name.strip_prefix(&self.prefix) {
                     slots.push(slot.to_owned());
                 }
             }
@@ -245,7 +279,7 @@ impl Credentials {
     }
 }
 
-pub(crate) fn table(lua: &Lua, store: Credentials) -> mlua::Result<Table> {
+fn table(lua: &Lua, store: Credentials) -> mlua::Result<Table> {
     let secrets = lua.create_table()?;
     let s = store.clone();
     secrets.set(

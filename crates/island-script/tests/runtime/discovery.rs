@@ -68,11 +68,12 @@ fn installs_luals_restores_stale_files_and_preserves_identical_files() {
         );
     }
 
-    fs::write(&luarc, "{}").unwrap();
+    let custom = b"{\r\n  \"diagnostics.globals\": [\"local_api\"]\r\n}\r\n";
+    fs::write(&luarc, custom).unwrap();
     let http = plugins.join(".island/island/http.d.lua");
     fs::write(&http, "-- stale").unwrap();
-    discover(&root).unwrap();
-    assert_eq!(fs::read_to_string(luarc).unwrap(), config);
+    assert!(discover(&root).unwrap().luals_synced);
+    assert_eq!(fs::read(luarc).unwrap(), custom);
     assert_eq!(
         fs::read(http).unwrap(),
         fs::read(sdk.join("island/http.d.lua")).unwrap()

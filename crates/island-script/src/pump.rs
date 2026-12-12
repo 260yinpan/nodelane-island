@@ -152,7 +152,7 @@ impl Worker {
         install_log(lua, &island, &self.state)?;
         let credentials = crate::Credentials::with_prefix(&self.credential_prefix, &spec.id)
             .map_err(mlua::Error::external)?;
-        island.set("secrets", crate::secrets::table(lua, credentials.clone())?)?;
+        island.set("secrets", credentials.lua_table(lua, &self.state)?)?;
         native::install(lua, &island, native_dir, self.state.handle)?;
         let subs = Subscriptions::install(lua, &island, self.state.clone())?;
         island.set("ui", ui::install(lua, source_dir, self.state.handle)?)?;

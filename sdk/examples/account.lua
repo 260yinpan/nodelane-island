@@ -17,7 +17,7 @@ local p = island.prefs
 island.on("settings", function() end)
 island.preferences {
   mount = function(ctx)
-    -- 密钥只存于本次会话的闭包，页面快照只看是否填写。
+    -- 密钥只存于本次会话的闭包，页面快照只看是否填写；凭据须在卸载前提交。
     local key, slot
     local function close()
       key, slot = nil, nil
