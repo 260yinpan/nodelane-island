@@ -732,10 +732,23 @@ island.activity {id="ready"}
         assert!(store.has("orphan")? && store.has("earlier")?);
 
         let (routes, writers, supervisor, _rx) = start("ready")?;
+        // 修复文件本身就会触发重扫。先受理待写引用，允许原地修复但禁止写入器替换磁盘版本。
+        let pinned = fs::File::options().read(true).share_mode(3).open(&path)?;
+        writers.config.set_setting(
+            &plugin,
+            "other",
+            &"elsewhere".into(),
+            Some(&"pending".into()),
+        )?;
         fs::write(&path, "[plugins.broken\n")?;
         thread::sleep(expiry.saturating_duration_since(Instant::now()));
         let limit = Instant::now() + Duration::from_secs(5);
-        while routes.diagnostics().writer_error.is_none() {
+        // 待写事务也会因语法错误失败，不能把它误当作到期清理的失败。
+        while routes
+            .diagnostics()
+            .writer_error
+            .is_none_or(|e| !e.starts_with("删除到期凭据失败"))
+        {
             ensure!(Instant::now() < limit, "missing cleanup error");
             thread::yield_now();
         }
@@ -746,15 +759,8 @@ island.activity {id="ready"}
             .read(true)
             .share_mode(1)
             .open(&backlog)?;
-        // 恢复空串引用，并用共享锁确保同一键的磁盘引用与待写引用在复核时确实不同。
-        fs::write(&path, format!("{section}token=''\nother='saved'\n"))?;
-        let pinned = fs::File::options().read(true).share_mode(1).open(&path)?;
-        writers.config.set_setting(
-            &plugin,
-            "other",
-            &"elsewhere".into(),
-            Some(&"pending".into()),
-        )?;
+        let repaired = format!("{section}token=''\nother='saved'\n");
+        fs::write(&path, &repaired)?;
         supervisor.refresh_preferences();
         let limit = Instant::now() + Duration::from_secs(5);
         while store.has("orphan")? {
@@ -762,15 +768,17 @@ island.activity {id="ready"}
             thread::yield_now();
         }
         // 下一条命令返回后再看文件，避免在 Windows 删除挂起期间探测路径收到拒绝访问。
-        writers.config.overrides()?;
+        let live = writers.config.settings_overrides(&plugin)?;
+        assert_eq!(live["other"], "pending".into());
+        assert_eq!(fs::read_to_string(&path)?, repaired);
         assert!(backlog.try_exists()? && routes.diagnostics().writer_error.is_some());
         drop(record);
         drop(pinned);
         writers.config.scanned();
         writers.config.overrides()?;
-        assert!(!backlog.try_exists()? && !store.has("earlier")?);
+        assert!(!backlog.try_exists()?);
         assert!(routes.diagnostics().writer_error.is_none());
-        assert!(store.has("token")? && store.has("saved")? && store.has("pending")?);
+        assert_eq!(store.list()?, ["pending", "saved", "token"]);
         supervisor.shutdown()?;
         Ok(())
     }
