@@ -21,9 +21,12 @@ use std::{
 use windows::{
     Win32::{
         Foundation::*,
-        System::{LibraryLoader::GetModuleHandleW, SystemInformation::GetTickCount64},
+        System::{
+            LibraryLoader::GetModuleHandleW, SystemInformation::GetTickCount64,
+            Threading::GetCurrentThreadId,
+        },
         UI::{
-            Input::KeyboardAndMouse::GetDoubleClickTime,
+            Input::{Ime::ImmDisableIME, KeyboardAndMouse::GetDoubleClickTime},
             Shell::{NIN_SELECT, NINF_KEY},
             WindowsAndMessaging::*,
         },
@@ -371,6 +374,11 @@ fn run(
     mut menu: impl FnMut() -> Vec<NotificationMenuItem>,
     mut on_event: impl FnMut(NotificationEvent),
 ) -> Result<(), Error> {
+    // 托盘菜单只用导航键。避免销毁最后一个窗口时同步等待私有桌面的文本服务退出。
+    // SAFETY: 只在专用托盘线程创建首个窗口前禁用该线程的默认输入法。
+    unsafe {
+        let _ = ImmDisableIME(GetCurrentThreadId());
+    }
     let _desktop = init_desktop()?;
     // SAFETY: The registered broadcast name is a static NUL-terminated string.
     let created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
