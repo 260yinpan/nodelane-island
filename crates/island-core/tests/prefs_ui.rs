@@ -924,8 +924,7 @@ fn master_and_detail_scroll_independently_and_content_shrink_clamps_in_one_frame
     assert!(w.has("编辑 config.toml"));
 }
 
-#[test]
-fn static_edit_survives_reload_and_keyboard_can_adopt_before_committing() {
+fn text_plugin() -> Plugin {
     let mut p = plugin("static", 20);
     p.schema = SettingsSchema::new(vec![(
         "title".into(),
@@ -943,7 +942,54 @@ fn static_edit_survives_reload_and_keyboard_can_adopt_before_committing() {
     )])
     .unwrap();
     p.settings = p.schema.defaults();
-    let mut w = Window::new(880., 1000., vec![p]);
+    p
+}
+
+#[test]
+fn mounting_shows_host_channels_and_diagnostics_but_no_disposable_edit() {
+    let mut w = Window::new(1120., 900., vec![text_plugin()]);
+    w.state.dynamic_preferences.insert("static".into());
+    w.choose("插件");
+    assert!(!w.has("标题"));
+    w.state.session = Some(Session {
+        plugin: "static".into(),
+        id: 7,
+        page: None,
+        error: None,
+    });
+    assert!(!w.has("标题"));
+    assert!(
+        !w.draw()
+            .iter()
+            .any(|d| matches!(d, Draw::Edit(e) if e.kind == EditKind::Text))
+    );
+    assert!(w.has("正在加载"));
+    w.actions();
+    w.choose("按需");
+    assert!(matches!(
+        w.actions().as_slice(),
+        [Command::Channel(
+            _,
+            ChannelEdit::Resident(Residency::OnDemand)
+        )]
+    ));
+    w.choose("运行与诊断");
+    assert!(w.has("过滤日志"));
+    w.state.session.as_mut().unwrap().page = Some(page("动态值"));
+    assert!(w.has("过滤日志"));
+    w.choose("业务页一");
+    assert_eq!(w.edit(EditKind::Text).value, "动态值");
+
+    let session = w.state.session.as_mut().unwrap();
+    session.page = None;
+    session.error = Some("无法加载插件偏好页".into());
+    assert!(w.has("偏好页出现告警"));
+    assert_eq!(w.edit(EditKind::Text).value, "原值");
+}
+
+#[test]
+fn static_edit_survives_reload_and_keyboard_can_adopt_before_committing() {
+    let mut w = Window::new(880., 1000., vec![text_plugin()]);
     w.choose("插件");
     w.actions();
     let key = w.edit(EditKind::Text).id;

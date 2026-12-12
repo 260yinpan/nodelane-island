@@ -367,11 +367,19 @@ impl Layout<'_> {
         let page = session
             .and_then(|s| s.page.as_deref())
             .filter(|p| !p.tabs.is_empty());
+        // mount 等待时保留宿主两页；此时开放静态输入会在动态页到达时丢掉草稿。
+        let mounting = running(p)
+            && session.map_or_else(
+                || self.snapshot.dynamic_preferences.contains(&p.id),
+                |s| s.page.is_none() && s.error.is_none(),
+            );
         let mut tabs = Vec::new();
         if let Some(page) = page {
             for tab in page.tabs.iter().take(3) {
                 tabs.push((Tab::Business(tab.id.clone()), tab.title.clone()));
             }
+        }
+        if page.is_some() || mounting {
             tabs.push((
                 Tab::Channels,
                 format!("渠道与打扰 ({})", policies(p).count()),
@@ -423,8 +431,11 @@ impl Layout<'_> {
                     l.page(p, page, tab);
                 }
                 _ => {
+                    if mounting {
+                        l.caption("正在加载插件偏好页…", l.c.secondary);
+                    }
                     l.plugin_channels(p);
-                    if page.is_none() {
+                    if page.is_none() && !mounting {
                         l.settings(p);
                     }
                 }

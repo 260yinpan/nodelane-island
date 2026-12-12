@@ -200,7 +200,10 @@ impl Window {
                         session.page = Some(page);
                         session.error = None;
                     }
-                    PrefsUpdate::NotImplemented => session.page = None,
+                    PrefsUpdate::NotImplemented => {
+                        session.page = None;
+                        session.error = Some("插件未提供动态偏好页".into());
+                    }
                     PrefsUpdate::Failed(_) => {
                         // 失效回调与重建失败都保留上一有效页，避免回显 Lua 可能携带的输入。
                         session.error = Some("偏好页操作未完成，请重新确认后重试".into());
@@ -274,7 +277,12 @@ impl Window {
                 self.state.preview = Some((job.channel, reply.map(Arc::new)));
             }
         }
-        if let Some((job, reply)) = Preview::take(&mut self.trial, &self.runtime.routes) {
+        // 诊断快照可能先于旧请求到达，迟到的失败也不能写回新代。
+        if let Some((job, reply)) = Preview::take(&mut self.trial, &self.runtime.routes)
+            && self.state.plugins.iter().any(|p| {
+                p.id == job.channel.plugin && p.generation == Some(job.generation) && p.preview
+            })
+        {
             let channel = job.channel;
             let sent = reply.and_then(|response| {
                 let command = preview_alert(&channel.plugin, &channel.channel, response);

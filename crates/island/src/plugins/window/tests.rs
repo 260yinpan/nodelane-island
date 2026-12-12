@@ -102,6 +102,59 @@ fn accent(snapshot: &Snapshot) -> Option<Color> {
     snapshot.preview.as_ref()?.1.as_ref().ok()?.accent
 }
 
+fn finish_trial(window: &mut Window) {
+    let end = Instant::now() + Duration::from_secs(5);
+    while window.trial.is_some() {
+        assert!(Instant::now() < end, "试发结果超时");
+        window.snapshot();
+        thread::yield_now();
+    }
+    assert!(window.snapshot().trial_error.is_none());
+}
+
+fn global_trial_across_reload(window: &mut Window, source: &std::path::Path) -> Result<()> {
+    window.dispatch(Command::Select(None))?;
+    let trial = Command::TestAlert(ChannelId::new("probe", "unavailable"));
+    window.dispatch(trial.clone())?;
+    let failed = until(window, |s| s.trial_error.is_some());
+    let old = failed.plugins[0].generation;
+    window.runtime.routes.notify_diagnostics();
+    assert_eq!(window.snapshot().trial_error, failed.trial_error);
+
+    // 全局页没有选中插件，补齐原本返回 nil 的渠道后也应能再次试发。
+    fs::write(
+        source,
+        PLUGIN.replace(
+            r#"if r.channel == "empty" or r.channel == "unavailable" then return nil end"#,
+            r#"if r.channel == "empty" then return nil end
+               if r.channel == "unavailable" then return {view={expanded={center=ui.text("已支持")}}} end"#,
+        ),
+    )?;
+    let loaded = until(window, |s| {
+        s.plugins[0].generation != old && s.plugins[0].preview
+    });
+    assert!(loaded.trial_error.is_none(), "{:?}", loaded.trial_error);
+    window.dispatch(trial.clone())?;
+    finish_trial(window);
+
+    // 故意到下一代就绪后才消费旧请求；旧代的 NotRunning 不得再次置灰新行。
+    window.dispatch(trial)?;
+    window.dispatch(Command::Reload("probe".into()))?;
+    let routes = &window.runtime.routes;
+    let end = Instant::now() + Duration::from_secs(5);
+    while !routes.generation("probe").is_some_and(|g| {
+        Some(g.handle) != loaded.plugins[0].generation
+            && routes
+                .prefs_capabilities("probe")
+                .is_some_and(|c| c.preview)
+    }) {
+        assert!(Instant::now() < end, "等待重载超时");
+        thread::yield_now();
+    }
+    assert!(window.snapshot().trial_error.is_none());
+    Ok(())
+}
+
 fn stale_secret_commands(
     window: &mut Window,
     plugin: &str,
@@ -208,6 +261,7 @@ fn exercise(controls: Arc<tray::Tray>) -> Result<()> {
         matches!(first.rejected.as_slice(), [PluginHealth::Unloaded{reason, ..}] if reason.contains("行"))
     );
     assert_eq!(first.environment.default_dir, dir.join("plugins"));
+    assert!(first.dynamic_preferences.contains("probe"));
     assert_eq!(window.handles().len(), 1);
     // 普通诊断刷新沿用失败事件；相同文案的下一次异步写入失败必须单独通知。
     let routes = window.runtime.routes.clone();
@@ -368,14 +422,8 @@ fn exercise(controls: Arc<tray::Tray>) -> Result<()> {
         );
     }
     window.dispatch(Command::TestAlert(notice.clone()))?;
-    let end = Instant::now() + Duration::from_secs(5);
-    while window.trial.is_some() {
-        assert!(Instant::now() < end, "试发结果超时");
-        window.snapshot();
-        thread::yield_now();
-    }
+    finish_trial(&mut window);
     assert_eq!(accent(&window.snapshot()), Some(Color::rgb(0xabcdef)));
-    assert!(window.snapshot().trial_error.is_none());
     let unavailable = ChannelId::new("probe", "unavailable");
     window.dispatch(Command::TestAlert(unavailable.clone()))?;
     let failed_trial = until(&mut window, |s| s.trial_error.is_some());
@@ -429,12 +477,14 @@ fn exercise(controls: Arc<tray::Tray>) -> Result<()> {
             .is_some_and(|s| s.id != before && s.page.is_some())
     });
     assert!(window.dispatch(action(before, "remove", None)).is_err());
+    global_trial_across_reload(&mut window, &dir.join("plugins/probe.lua"))?;
     window.dispatch(Command::Channel(live, ChannelEdit::Reset))?;
     window.dispatch(Command::Enable("probe".into(), false))?;
     let offline = until(&mut window, |s| {
         matches!(s.plugins[0].health, PluginHealth::Disabled) && s.session.is_none()
     });
     assert!(offline.preview.is_none());
+    assert!(!offline.dynamic_preferences.contains("probe"));
     window.dispatch(setting(3))?;
     assert_eq!(
         window.snapshot().plugins[0].settings["count"],

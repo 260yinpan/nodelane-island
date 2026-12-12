@@ -72,6 +72,8 @@ pub struct Plugin {
 #[derive(Clone, Default)]
 pub struct Snapshot {
     pub plugins: Vec<Plugin>,
+    /// 选中插件到收到首个会话快照之间，也能区分已注册动态页和纯静态插件。
+    pub dynamic_preferences: BTreeSet<Arc<str>>,
     pub rejected: Vec<PluginHealth>,
     pub placements: Vec<DetachedGroup>,
     pub hidden: bool,
