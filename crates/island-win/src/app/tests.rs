@@ -432,6 +432,71 @@ fn work_area_region_matches_all_settled_contours_and_every_liquid_bridge_row() -
     Ok(())
 }
 
+#[test]
+fn moving_contours_pass_through_blank_pixels_and_retiring_expansions_release_their_bridge()
+-> Result<(), Error> {
+    let _desktop = init_desktop()?;
+    let display = Display::primary()?;
+    let window = Window::new(w!("Island moving HRGN"), Default::default(), display.work)?;
+    let mut region = InputRegion::default();
+    let mut stage = Stage::new(display.viewport(), false, Monospace);
+    let mut now = Duration::ZERO;
+    stage.handle(activity("first", 2), now);
+    stage.handle(activity("second", 1), now);
+    settle(&mut stage, &mut now);
+    let dock = BlobId::Anchor(Anchor::Dock);
+    let anchor = stage.frame().blobs[0].contour;
+    let click = stage.segments(&dock).next().unwrap().rect.midpoint();
+    stage.handle(Input::Down(click, Gesture::Left), now);
+    stage.handle(Input::Up(click), now);
+    let dt = Duration::from_secs_f64(1. / 120.);
+    for _ in 0..120 {
+        now += dt;
+        stage.advance(dt.as_secs_f32(), now);
+        let frame = stage.frame();
+        region.update(&window, display, frame)?;
+        let installed = OwnedRegion::from_window(window.0);
+        for blob in &frame.blobs {
+            let r = blob.contour.rect();
+            for point in [
+                r.midpoint(),
+                Point::new(r.right() - 1., r.bottom() - 1.),
+                Point::new(anchor.rect().right() + 6., anchor.rect().bottom() - 3.),
+            ] {
+                let screen = display.screen(point);
+                assert_eq!(
+                    installed.contains(screen, display),
+                    frame.hit(display.point(screen)).is_some(),
+                    "opening at {now:?}, {point:?}"
+                );
+            }
+        }
+        if stage.is_settled() {
+            break;
+        }
+    }
+    let bridge = display.screen(Point::new(anchor.center.x, anchor.rect().bottom() + 1.));
+    let point = display.point(bridge);
+    assert!(stage.is_settled() && stage.frame().hit(point).is_some());
+    stage.handle(Input::OutsideDown, now);
+    let mut installs = 0;
+    for _ in 0..120 {
+        now += dt;
+        stage.advance(dt.as_secs_f32(), now);
+        let frame = stage.frame();
+        installs += usize::from(region.update(&window, display, frame)?);
+        // 退场动画仍绘制液桥，但命中区只剩原位不动的 Dock。
+        assert!(frame.hit(point).is_none());
+        assert!(!OwnedRegion::from_window(window.0).contains(bridge, display));
+        if stage.is_settled() {
+            break;
+        }
+    }
+    assert!(stage.is_settled());
+    assert_eq!(installs, 1);
+    Ok(())
+}
+
 fn mouse(app: &App, message: u32, p: Point) -> MSG {
     let pos = app.display.screen(p);
     let x = (pos.x - app.display.work.left) as u16;

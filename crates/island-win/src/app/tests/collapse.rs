@@ -210,6 +210,99 @@ fn desktop_fixture<G>(
 }
 
 #[test]
+fn untracked_dock_releases_on_demand_after_leave_even_if_the_pixel_still_hits() -> Result<(), Error>
+{
+    desktop_fixture(
+        vec![],
+        |app, _| {
+            let mut now = Duration::ZERO;
+            let mut policy = PluginPolicy::default();
+            policy.channels.insert(
+                "default".into(),
+                ChannelPolicy::Activity {
+                    resident: Residency::OnDemand,
+                },
+            );
+            app.stage
+                .handle(Input::Configure("region".into(), policy), now);
+            app.stage.handle(activity("first", 1), now);
+            settle(&mut app.stage, &mut now);
+            app.draw(false, now)?;
+            let p = app.stage.frame().blobs[0].contour.center;
+            let screen = app.display.screen(p);
+            CURSOR.set(Some(Some(screen)));
+            for kind in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+                app.pointer_message(&mouse(app, kind, p), now)?;
+            }
+            settle(&mut app.stage, &mut now);
+            app.draw(false, now)?;
+            assert!(app.tracking_leave && app.input_at(screen) && app.hook.is_none());
+            assert_eq!(app.stage.arbiter().decision().dock.len(), 1);
+            app.pointer_message(&mouse(app, WM_MOUSELEAVE, p), now)?;
+            // 指针随后直接移到外窗，期间即使区域变化也不能恢复无人跟踪的悬停。
+            app.sync_cursor(now)?;
+            assert!(!app.tracking_leave);
+            assert_eq!(app.input_deadline(), Some(now + Duration::from_secs(3)));
+
+            // 没有先行 MOVE 的半格滚轮也会让 Stage 重新悬停，必须能再次收到离开。
+            let wheel = MSG {
+                hwnd: app.input_window.0,
+                message: WM_MOUSEWHEEL,
+                wParam: WPARAM(60 << 16),
+                lParam: LPARAM(((screen.y as u16 as isize) << 16) | screen.x as u16 as isize),
+                ..Default::default()
+            };
+            app.pointer_message(&wheel, now)?;
+            assert!(app.tracking_leave);
+            CURSOR.set(Some(None));
+            app.pointer_message(&mouse(app, WM_MOUSELEAVE, p), now)?;
+            now += Duration::from_secs(3);
+            app.advance(0., now)?;
+            assert!(app.stage.arbiter().decision().dock.is_empty());
+            Ok(())
+        },
+        |_| {},
+    )
+}
+
+#[test]
+fn leave_does_not_rearm_itself_when_a_stationary_pointer_is_over_the_input_region()
+-> Result<(), Error> {
+    desktop_fixture(
+        vec![],
+        |app, _| {
+            let mut now = Duration::ZERO;
+            app.stage.handle(activity("first", 1), now);
+            settle(&mut app.stage, &mut now);
+            let p = app.stage.frame().blobs[0].contour.center;
+            app.stage.handle(Input::Down(p, Gesture::Left), now);
+            app.stage.handle(Input::Up(p), now);
+            settle(&mut app.stage, &mut now);
+            app.draw(false, now)?;
+            let p = app.stage.frame().blobs.last().unwrap().contour.center;
+            let screen = app.display.screen(p);
+            CURSOR.set(Some(Some(screen)));
+            assert!(app.input_at(screen) && app.hits_island(p));
+            let moved = mouse(app, WM_MOUSEMOVE, p);
+            app.pointer_message(&moved, now)?;
+            assert!(app.tracking_leave);
+
+            // 外窗捕获或区域扫过静止指针时，WindowFromPoint 能命中，但 USER32 立即报告离开。
+            let leave = mouse(app, WM_MOUSELEAVE, p);
+            app.pointer_message(&leave, now)?;
+            app.sync_hook(now)?;
+            assert!(!app.tracking_leave);
+            assert!(app.hook.as_ref().unwrap().reading_cursor());
+            assert!(app.stage.collapse_deadline().is_none());
+            app.pointer_message(&moved, now)?;
+            assert!(app.tracking_leave && !app.hook.as_ref().unwrap().reading_cursor());
+            Ok(())
+        },
+        |_| {},
+    )
+}
+
+#[test]
 fn refused_navigation_and_external_window_events_preserve_the_menu_owner() -> Result<(), Error> {
     desktop_fixture(
         vec![],

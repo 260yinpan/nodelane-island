@@ -21,14 +21,6 @@ impl Region {
             Ok(Self(r))
         }
     }
-    fn union(&self, other: &Self) -> Result<()> {
-        // SAFETY: Both HRGNs are live. CombineRgn permits the destination as an operand.
-        if unsafe { CombineRgn(Some(self.0), Some(self.0), Some(other.0), RGN_OR) } == RGN_ERROR {
-            Err(Error::from_thread())
-        } else {
-            Ok(())
-        }
-    }
 }
 impl Drop for Region {
     fn drop(&mut self) {
@@ -39,16 +31,9 @@ impl Drop for Region {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Footprint {
-    Exact(Contour),
-    Moving(RECT),
-}
-
 #[derive(Default, PartialEq)]
 struct Shape {
-    members: [Option<Footprint>; MAX_CLUSTER_BLOBS],
-    interactive: u8,
+    members: [Option<Contour>; MAX_CLUSTER_BLOBS],
     links: [Option<(u8, u8, f32)>; MAX_CLUSTER_BLOBS - 1],
 }
 
@@ -63,59 +48,36 @@ fn client_rect(d: Display, r: Rect) -> RECT {
 }
 
 impl Shape {
-    fn from_cluster(d: Display, f: &Frame, c: &Cluster) -> Self {
+    fn from_cluster(f: &Frame, c: &Cluster) -> Self {
         let mut s = Self::default();
+        // 内容动画不改变命中区。运动与静止都使用真实轮廓，退场成员也不再使缓存失效。
         for (slot, &i) in c.blobs().iter().enumerate() {
             let b = &f.blobs[i];
             if b.interactive {
-                s.interactive |= 1 << slot;
+                s.members[slot] = Some(b.contour);
             }
-            s.members[slot] = Some(if c.settled {
-                Footprint::Exact(b.contour)
-            } else {
-                Footprint::Moving(client_rect(d, b.contour.rect()))
-            });
         }
-        for (slot, e) in c.folds().enumerate() {
+        for (slot, e) in c.hit_folds(&f.blobs).enumerate() {
             s.links[slot] = Some((e.a, e.b, e.k));
         }
         s
     }
 
-    fn build(
-        &self,
-        d: Display,
-        rows: &mut Vec<RECT>,
-        frame: &Frame,
-        cluster: &Cluster,
-    ) -> Result<Region> {
-        if self.interactive == 0 {
-            return Region::new(RECT::default());
-        }
-        if let Some(Footprint::Moving(rect)) = self.members[0]
-            && self.members[1..].iter().all(Option::is_none)
-        {
-            return Region::new(rect);
-        }
-        let total = Region::new(RECT::default())?;
+    fn build(&self, d: Display, rows: &mut Vec<RECT>, frame: &Frame, cluster: &Cluster) {
+        rows.clear();
         let mut bounds = [RECT::default(); MAX_CLUSTER_BLOBS];
-        for (i, shape) in self.members.iter().flatten().enumerate() {
-            bounds[i] = match shape {
-                Footprint::Moving(r) => *r,
-                Footprint::Exact(c) => client_rect(d, c.rect()),
-            };
-            if self.interactive & (1 << i) == 0 {
-                continue;
-            }
-            let part = match shape {
-                Footprint::Moving(r) => Region::new(*r)?,
-                Footprint::Exact(c) => {
-                    contour_rows(d, *c, rows);
-                    scan_region(rows)?
-                }
-            };
-            total.union(&part)?;
+        let (mut left, mut right) = (f32::NEG_INFINITY, f32::INFINITY);
+        for (i, &member) in self.members.iter().enumerate() {
+            let Some(c) = member else { continue };
+            let r = c.rect();
+            bounds[i] = client_rect(d, r);
+            left = left.max(r.x + c.blob.radius);
+            right = right.min(r.right() - c.blob.radius);
+            contour_rows(d, c, rows);
         }
+        // 锚点与展开体的平直段有公共横坐标时，每行的各距离场及 smooth-min
+        // 都从该处向两侧单调递增，可以二分找边界，避免逐帧逐像素算整片液桥。
+        let axis = (left <= right).then(|| left.midpoint(right));
         // A fold adds interior only where both previous fields are within k of
         // their contour. Bound that patch, then use the same component SDF as Stage.
         for &(a, b, k) in self.links.iter().flatten() {
@@ -138,51 +100,62 @@ impl Shape {
             if k == 0. || patch.left >= patch.right || patch.top >= patch.bottom {
                 continue;
             }
-            if !cluster.settled {
-                total.union(&Region::new(patch)?)?;
-                continue;
-            }
-            scan_patch(rows, patch, |x, y| {
-                let p = Point::new(
-                    ((x + d.work.left - d.rect.left) as f32 + 0.5) / d.scale,
-                    ((y + d.work.top - d.rect.top) as f32 + 0.5) / d.scale,
-                );
+            scan_patch(d, rows, patch, axis, |p| {
                 cluster.hit(&frame.blobs, p).is_some()
             });
-            total.union(&scan_region(rows)?)?;
         }
-        Ok(total)
     }
 }
 
 fn contour_rows(d: Display, c: Contour, rows: &mut Vec<RECT>) {
-    rows.clear();
-    let bounds = client_rect(d, c.rect());
-    for y in bounds.top..bounds.bottom {
-        let py = (d.work.top - d.rect.top + y) as f32 + 0.5;
-        let b = c.blob;
-        let edge = ((py / d.scale - c.center.y).abs() - (b.height * 0.5 - b.radius)).max(0.);
-        if edge > b.radius {
-            continue;
-        }
-        let arc = if edge == 0. {
-            b.radius
-        } else {
-            b.radius
-                * (1. - (edge / b.radius).powf(b.exponent))
-                    .max(0.)
-                    .powf(1. / b.exponent)
-        };
-        let half = b.width * 0.5 - b.radius + arc;
-        let origin = d.rect.left - d.work.left;
-        let left = origin + ((c.center.x - half) * d.scale - 0.5).ceil() as i32;
-        let right = origin + ((c.center.x + half) * d.scale - 0.5).floor() as i32 + 1;
-        push_row(rows, left, right, y);
-    }
+    // 和 Stage 一样在物理像素中心判定，避免反解圆角再取整时恰好多拦或漏掉一列。
+    scan_patch(d, rows, client_rect(d, c.rect()), Some(c.center.x), |p| {
+        c.sdf(p) <= 0.
+    });
 }
 // Each scanline is a complete GDI band. A bridge can split into multiple runs.
-fn scan_patch(rows: &mut Vec<RECT>, area: RECT, mut contains: impl FnMut(i32, i32) -> bool) {
-    rows.clear();
+fn scan_patch(
+    d: Display,
+    rows: &mut Vec<RECT>,
+    area: RECT,
+    axis: Option<f32>,
+    hit: impl Fn(Point) -> bool,
+) {
+    let contains = |x, y| {
+        hit(d.point(windows::Win32::Foundation::POINT {
+            x: x + d.work.left,
+            y: y + d.work.top,
+        }))
+    };
+    if let Some(axis) = axis {
+        let split = d.rect.left - d.work.left + (axis * d.scale).round() as i32;
+        let split = split.clamp(area.left, area.right);
+        for y in area.top..area.bottom {
+            let edge = |mut lo: i32, mut hi: i32, inside| {
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if contains(mid, y) == inside {
+                        hi = mid;
+                    } else {
+                        lo = mid + 1;
+                    }
+                }
+                lo
+            };
+            let left = edge(area.left, split, true);
+            let right = edge(split, area.right, false);
+            if left < right {
+                rows.push(RECT {
+                    left,
+                    right,
+                    top: y,
+                    bottom: y + 1,
+                });
+            }
+        }
+        return;
+    }
+    // 横向错开的多个 Blob 可能在同一行形成多个独立区间。
     for y in area.top..area.bottom {
         let mut x = area.left;
         while x < area.right {
@@ -204,29 +177,21 @@ fn scan_patch(rows: &mut Vec<RECT>, area: RECT, mut contains: impl FnMut(i32, i3
         }
     }
 }
-fn push_row(rows: &mut Vec<RECT>, left: i32, right: i32, y: i32) {
-    if left >= right {
-        return;
-    }
-    if let Some(r) = rows.last_mut()
-        && r.left == left
-        && r.right == right
-        && r.bottom == y
-    {
-        r.bottom += 1;
-    } else {
-        rows.push(RECT {
-            left,
-            right,
-            top: y,
-            bottom: y + 1,
-        });
-    }
+
+fn merge_rows(rows: &mut Vec<RECT>) {
+    // 在内存中合并同一行的重叠区间，让全部簇和菜单共用一次 ExtCreateRegion。
+    rows.sort_unstable_by_key(|r| (r.top, r.left));
+    rows.dedup_by(|next, prev| {
+        if prev.top == next.top && prev.right >= next.left {
+            prev.right = prev.right.max(next.right);
+            return true;
+        }
+        false
+    });
 }
 
 fn scan_region(rows: &[RECT]) -> Result<Region> {
-    // Rectangles are full runs, generally only the cap rows differ. Build the
-    // complete scanline data with one GDI call using reusable aligned storage.
+    // Build the complete scanline data with one GDI call using reusable aligned storage.
     thread_local! {static DATA:std::cell::RefCell<Vec<RECT>>=const {std::cell::RefCell::new(Vec::new())};}
     if rows.is_empty() {
         return Region::new(RECT::default());
@@ -241,7 +206,26 @@ fn scan_region(rows: &[RECT]) -> Result<Region> {
         };
         data.clear();
         data.resize(HEADER, RECT::default());
-        data.extend_from_slice(rows);
+        // 只有整行区间一致才能纵向合并，否则 RGNDATA 中同一带的矩形高度会不一致。
+        let mut band = HEADER;
+        for row in rows.chunk_by(|a, b| a.top == b.top) {
+            let prev = &mut data[band..];
+            if prev.len() == row.len()
+                && prev[0].bottom == row[0].top
+                && prev
+                    .iter()
+                    .zip(row)
+                    .all(|(a, b)| a.left == b.left && a.right == b.right)
+            {
+                for r in prev {
+                    r.bottom += 1;
+                }
+            } else {
+                band = data.len();
+                data.extend_from_slice(row);
+            }
+        }
+        let rows = &data[HEADER..];
         let mut bounds = rows[0];
         for r in &rows[1..] {
             bounds.left = bounds.left.min(r.left);
@@ -251,15 +235,14 @@ fn scan_region(rows: &[RECT]) -> Result<Region> {
         // SAFETY: Header and sorted non-overlapping scanline runs are contiguous
         // and aligned. ExtCreateRegion copies the data before this borrow ends.
         unsafe {
-            data.as_mut_ptr()
-                .cast::<RGNDATAHEADER>()
-                .write(RGNDATAHEADER {
-                    dwSize: size_of::<RGNDATAHEADER>() as u32,
-                    iType: RDH_RECTANGLES,
-                    nCount: rows.len() as u32,
-                    nRgnSize: size_of_val(rows) as u32,
-                    rcBound: bounds,
-                });
+            let header = RGNDATAHEADER {
+                dwSize: size_of::<RGNDATAHEADER>() as u32,
+                iType: RDH_RECTANGLES,
+                nCount: rows.len() as u32,
+                nRgnSize: size_of_val(rows) as u32,
+                rcBound: bounds,
+            };
+            data.as_mut_ptr().cast::<RGNDATAHEADER>().write(header);
             let r = ExtCreateRegion(
                 None,
                 size_of_val(data.as_slice()) as u32,
@@ -276,11 +259,10 @@ fn scan_region(rows: &[RECT]) -> Result<Region> {
 
 #[derive(Default)]
 pub(crate) struct InputRegion {
-    parts: Vec<(Shape, Region)>,
+    parts: Vec<(Shape, Vec<RECT>)>,
     rows: Vec<RECT>,
-    installed: bool,
+    installed: Option<Vec<RECT>>,
     menu: Option<Contour>,
-    menu_rows: Vec<RECT>,
 }
 
 impl InputRegion {
@@ -299,51 +281,44 @@ impl InputRegion {
         frame: &Frame,
         menu: Option<Contour>,
     ) -> Result<bool> {
-        let mut changed = !self.installed || self.parts.len() != frame.clusters.len();
-        if self.menu != menu {
-            if let Some(contour) = menu {
-                contour_rows(d, contour, &mut self.rows);
-            } else {
-                self.rows.clear();
-            }
-            // Many spring samples have the same physical hit region near rest.
-            if self.menu_rows != self.rows {
-                std::mem::swap(&mut self.menu_rows, &mut self.rows);
+        let mut changed = self.installed.is_none()
+            || self.menu != menu
+            || self.parts.len() != frame.clusters.len();
+        self.parts
+            .resize_with(frame.clusters.len(), Default::default);
+        for ((old, rows), c) in self.parts.iter_mut().zip(&frame.clusters) {
+            let s = Shape::from_cluster(frame, c);
+            if *old != s {
+                s.build(d, rows, frame, c);
+                *old = s;
                 changed = true;
-            }
-            self.menu = menu;
-        }
-        self.parts.truncate(frame.clusters.len());
-        for (i, c) in frame.clusters.iter().enumerate() {
-            let s = Shape::from_cluster(d, frame, c);
-            if self.parts.get(i).is_some_and(|(old, _)| *old == s) {
-                continue;
-            }
-            changed = true;
-            let r = s.build(d, &mut self.rows, frame, c)?;
-            if i == self.parts.len() {
-                self.parts.push((s, r));
-            } else {
-                self.parts[i] = (s, r);
             }
         }
         if !changed {
             return Ok(false);
         }
-        self.installed = false;
-        let region = Region::new(RECT::default())?;
+        self.menu = menu;
+        self.rows.clear();
         for (_, part) in &self.parts {
-            region.union(part)?;
+            self.rows.extend_from_slice(part);
         }
-        if !self.menu_rows.is_empty() {
-            region.union(&scan_region(&self.menu_rows)?)?;
+        if let Some(c) = menu {
+            contour_rows(d, c, &mut self.rows);
         }
+        merge_rows(&mut self.rows);
+        // 亚像素变化、重叠或簇重排都可能不改变最终像素；避免 USER32 重算鼠标归属。
+        if self.installed.as_ref() == Some(&self.rows) {
+            return Ok(false);
+        }
+        let mut previous = self.installed.take().unwrap_or_default();
+        let region = scan_region(&self.rows)?;
         // SAFETY: USER32 takes ownership of this unique HRGN only on success.
         if unsafe { SetWindowRgn(window.0, Some(region.0), false) } == 0 {
             return Err(Error::from_thread());
         }
         let _transferred = ManuallyDrop::new(region);
-        self.installed = true;
+        std::mem::swap(&mut self.rows, &mut previous);
+        self.installed = Some(previous);
         Ok(true)
     }
 }
@@ -356,28 +331,47 @@ mod tests {
             left: 0,
             top: 0,
             right: 5,
-            bottom: 3,
+            bottom: 4,
         };
         let contains = |x: i32, y: i32| match y {
             0 => x < 2,
-            1 => x != 2,
+            1 | 2 => x != 2,
             _ => x >= 3,
         };
         let mut rows = Vec::new();
-        scan_patch(&mut rows, area, contains);
+        let d = Display {
+            rect: area,
+            work: area,
+            scale: 1.,
+            hz: 120,
+        };
+        scan_patch(d, &mut rows, area, None, |p| {
+            contains(p.x as i32, p.y as i32)
+        });
+        // 另一簇在前两行与原区间相接，后两行部分重叠；仅第三行仍保留空隙。
+        scan_patch(d, &mut rows, area, None, |p| {
+            if p.y < 2. { p.x >= 2. } else { p.x >= 4. }
+        });
+        merge_rows(&mut rows);
         assert_eq!(
             rows.iter()
                 .map(|r| (r.left, r.right, r.top, r.bottom))
                 .collect::<Vec<_>>(),
-            [(0, 2, 0, 1), (0, 2, 1, 2), (3, 5, 1, 2), (3, 5, 2, 3)]
+            [
+                (0, 5, 0, 1),
+                (0, 5, 1, 2),
+                (0, 2, 2, 3),
+                (3, 5, 2, 3),
+                (3, 5, 3, 4)
+            ]
         );
         let region = scan_region(&rows)?;
-        for y in 0..3 {
+        for y in 0..area.bottom {
             for x in 0..5 {
                 // SAFETY: The test owns the live HRGN and queries its client pixel coordinates.
                 assert_eq!(
                     unsafe { PtInRegion(region.0, x, y) }.as_bool(),
-                    contains(x, y)
+                    y < 2 || contains(x, y)
                 );
             }
         }
