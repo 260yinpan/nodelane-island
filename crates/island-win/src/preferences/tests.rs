@@ -342,6 +342,143 @@ fn scrolling_and_close_commit_native_edits_once_even_after_focus_moves() -> Resu
     Ok(())
 }
 
+// 交换链和 WM_PRINTCLIENT 都看不到已销毁子窗的残留，直接读父窗的 GDI 重定向表面。
+fn check_edit_surface(hwnd: HWND, name: &str) -> Result<Option<HWND>, Error> {
+    let mut r = RECT::default();
+    let mut clip = RECT::default();
+    // SAFETY: 只访问隔离桌面上本线程的窗口。归还两个 DC 并刷新 GDI 后再读 DIB。
+    let (child, _bitmap, ptr) = unsafe {
+        let child = FindWindowExW(Some(hwnd), None, w!("EDIT"), None).ok();
+        if let Some(edit) = child {
+            assert!(FindWindowExW(Some(hwnd), Some(edit), w!("EDIT"), None).is_err());
+            // 无边框 EDIT 的窗口区域包含日志滚动条，但不包含被视口裁掉的部分。
+            let mut origin = [POINT::default()];
+            MapWindowPoints(Some(edit), Some(hwnd), &mut origin);
+            assert_eq!(GetWindowRgnBox(edit, &mut clip), SIMPLEREGION);
+            let _ = OffsetRect(&mut clip, origin[0].x, origin[0].y);
+        }
+        GetClientRect(hwnd, &mut r)?;
+        let (bitmap, ptr) = capsule::dib(r.right, r.bottom)?;
+        let src = GetDC(Some(hwnd));
+        assert!(!src.is_invalid());
+        let dst = CreateCompatibleDC(Some(src));
+        assert!(!dst.is_invalid());
+        let old = SelectObject(dst, (*bitmap).into());
+        let copied = BitBlt(dst, 0, 0, r.right, r.bottom, Some(src), 0, 0, SRCCOPY);
+        SelectObject(dst, old);
+        let _ = DeleteDC(dst);
+        ReleaseDC(Some(hwnd), src);
+        copied?;
+        GdiFlush().ok()?;
+        (child, bitmap, ptr)
+    };
+    let width = r.right as usize;
+    // SAFETY: _bitmap 在整个读回期间持有这块顶向下、每像素一个 u32 的 DIB。
+    let pixels = unsafe { std::slice::from_raw_parts(ptr, width * r.bottom as usize) };
+    let mut painted = 0;
+    let mut stale = 0;
+    for (i, &pixel) in pixels.iter().enumerate() {
+        if pixel != 0 {
+            let (x, y) = ((i % width) as i32, (i / width) as i32);
+            if (clip.left..clip.right).contains(&x) && (clip.top..clip.bottom).contains(&y) {
+                painted += 1;
+            } else {
+                stale += 1;
+            }
+        }
+    }
+    eprintln!("gdi={name} edit={child:?} clip={clip:?} painted={painted} stale={stale}");
+    assert_eq!(stale, 0, "{name}: EDIT 区域外的 BGRA 应全为零");
+    assert_eq!(painted > 0, child.is_some(), "{name}: 当前 EDIT 必须可见");
+    if let Some(path) = std::env::var_os("ISLAND_PREFS_SHOTS").map(PathBuf::from) {
+        std::fs::create_dir_all(&path)?;
+        // GDI 的白底和文字也可能是零 alpha，导出时按原始 RGB 查看。
+        let image = Pixels {
+            left: 0,
+            top: 0,
+            width: r.right as u32,
+            height: r.bottom as u32,
+            bgra: pixels
+                .iter()
+                .flat_map(|p| (p | 0xff000000).to_le_bytes())
+                .collect(),
+        };
+        write_png(&path.join(format!("gdi-{name}.png")), image)?;
+    }
+    Ok(child)
+}
+
+#[test]
+fn retired_edit_pixels_leave_the_parent_surface() -> Result<(), Error> {
+    let _desktop = private_desktop()?;
+    let _com = init_desktop()?;
+    let mut host = Chrome::create(None, None)?;
+    host.theme = Theme::default();
+    edit::colors(host.theme);
+    host.activate();
+    let hwnd = host.window.0;
+    let mut page = Page::new(hwnd)?;
+    page.snapshot = fixture();
+    page.snapshot.plugins[0].log = "[info] 日志\r\n".repeat(32);
+    page.snapshot.environment.reduced_motion = ReducedMotionPolicy::Reduced;
+    let scale = page.scale;
+    eprintln!("scale={scale} mica={}", host.mica);
+    let resize = |width: f32, height: f32| {
+        // SAFETY: 仅调整本线程创建的测试窗口。
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                (width * scale) as i32,
+                (height * scale) as i32,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        }
+    };
+    let show = |page: &mut Page, name, kind| -> Result<_, Error> {
+        page.draw(&host, true)?;
+        // 排空实际失效区域，不主动使整窗失效，以免掩盖局部漏擦。
+        page.messages(hwnd);
+        let edit = check_edit_surface(hwnd, name)?;
+        assert_eq!(edit.map(|child| page.editors.kind(child).unwrap()), kind);
+        Ok(edit)
+    };
+    resize(986., 620.)?;
+    show(&mut page, "home", None)?;
+    // SAFETY: 用正式消息泵从首个导航项进入插件页，不发送系统级按键。
+    unsafe {
+        for key in [VK_TAB, VK_DOWN, VK_DOWN, VK_RETURN] {
+            PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(key.0 as usize), LPARAM(0))?;
+        }
+    }
+    assert!(page.messages(hwnd));
+    show(&mut page, "field", Some(EditKind::Text))?;
+    page.input(Input::Open(Target::Diagnostic("timer".into())));
+    let log = Some(EditKind::Log);
+    let edit = show(&mut page, "log", log)?;
+    page.input(Input::Wheel {
+        x: 600.,
+        y: 350.,
+        lines: -100.,
+    });
+    assert_eq!(show(&mut page, "scrolled", log)?, edit);
+    resize(680., 560.)?;
+    assert_eq!(show(&mut page, "compact", log)?, edit);
+    // SAFETY: 在隔离桌面最大化同一测试窗口。
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+    }
+    assert_eq!(show(&mut page, "maximized", log)?, edit);
+    for (name, y) in [("channels", 120.), ("environment", 208.), ("overview", 76.)] {
+        page.input(Input::Down(24., y));
+        page.input(Input::Up(24., y));
+        show(&mut page, name, None)?;
+    }
+    Ok(())
+}
+
 // DComp 读回不包含 EDIT。请原生子窗将自己的客户区画入同尺寸 DIB，再取裁剪内的像素。
 fn capture_edits(hwnd: HWND, pixels: &mut Pixels) -> Result<(), Error> {
     let width = pixels.width as i32;
