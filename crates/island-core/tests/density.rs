@@ -306,7 +306,7 @@ fn hover_debounces_once_then_redirects_and_opens_a_minimal_segment_without_scali
 }
 
 #[test]
-fn overflow_count_uses_metric_and_wheel_cycles_the_only_full_seat_through_all_members() {
+fn overflow_uses_three_dots_and_wheel_cycles_the_only_full_seat_through_all_members() {
     let mut h = Host::new(232.);
     for rank in 1..=6 {
         h.publish(rank, 100.);
@@ -323,13 +323,14 @@ fn overflow_count_uses_metric_and_wheel_cycles_the_only_full_seat_through_all_me
         presented.insert(id.clone());
         assert_eq!(segments[1].kind, SegmentKind::Overflow(5));
         let wheel = segments[1].rect.midpoint();
-        let mut metric = false;
+        let mut dots = false;
         h.stage.draw_commands(|c| {
-            if let Paint::Text(run) = c.paint {
-                metric |= run.text.content.as_ref() == "+5" && run.text.style == TextStyle::Metric;
+            if c.path.slot == Slot::Overflow {
+                assert!(matches!(c.paint, Paint::Canvas(canvas) if canvas.ops.len() == 3));
+                dots = true;
             }
         });
-        assert!(metric);
+        assert!(dots);
         assert!(h.dock().width <= 168.);
         h.input(Input::Wheel {
             point: wheel,
@@ -558,7 +559,7 @@ fn asymmetric_minimal_opens_under_the_pointer_with_only_its_natural_hit_frame() 
 }
 
 #[test]
-fn overflow_keeps_its_right_hand_surface_and_ink_during_every_wheel_frame() {
+fn overflow_keeps_its_right_hand_dots_without_a_surface_during_every_wheel_frame() {
     let mut h = Host::new(232.);
     for rank in 1..=6 {
         h.publish(rank, 100.);
@@ -580,16 +581,15 @@ fn overflow_keeps_its_right_hand_surface_and_ink_during_every_wheel_frame() {
             counter.right() - start.right(),
         );
         close(s.rect.width, counter.width);
-        close(s.surface_alpha, 41. / 255.);
-        let (surface, alpha) = h.hover_surface();
-        close(surface.x, s.rect.x);
-        close(surface.width, counter.width);
-        close(alpha, 41. / 255.);
+        close(s.surface_alpha, 0.);
+        h.stage
+            .segment_surfaces(&DOCK, |_, _| panic!("三点没有按钮底"));
         let mut visible = 0;
         h.stage.draw_commands(|c| {
             if c.path.slot == Slot::Overflow && c.opacity > 0. {
                 assert_eq!(c.owner, s.owner);
-                assert!(matches!(c.paint,Paint::Text(run) if run.text.content.as_ref()=="+5"));
+                assert!(matches!(c.paint, Paint::Canvas(canvas) if canvas.ops.len() == 3));
+                close(c.button_feedback, 1.);
                 visible += 1;
                 close(c.opacity, 1.);
                 close(c.blur, 0.);
@@ -641,6 +641,195 @@ fn a_single_wheel_ring_visits_each_folded_resident_and_temporary_member_once_in_
             }
         }
     }
+}
+
+#[test]
+fn dock_selector_combines_only_folded_and_on_demand_members_and_wheel_continues_from_the_pick() {
+    let mut h = Host::new(232.);
+    for rank in [2, 5] {
+        h.summon_only(rank);
+    }
+    for rank in 1..=6 {
+        h.publish(rank, 100.);
+    }
+    let click = |h: &mut Host, point| {
+        h.input(Input::Down(point, Gesture::Left));
+        h.input(Input::Up(point));
+    };
+    let open = |h: &mut Host, folded| {
+        h.settle();
+        assert_eq!(
+            h.kinds(),
+            [SegmentKind::Compact, SegmentKind::Overflow(folded)]
+        );
+        let entry = h.stage.segments(&DOCK).last().unwrap().rect;
+        click(h, entry.midpoint());
+        h.settle();
+        assert!(h.stage.selector_open() && !h.stage.menu_open());
+        let card = h
+            .stage
+            .frame()
+            .blobs
+            .iter()
+            .find(|b| b.id == BlobId::Expanded(Anchor::Dock))
+            .unwrap();
+        let bounds = card.contour.rect();
+        assert!(bounds.x >= 8. && bounds.right() <= 224.);
+        assert_eq!(card.stack_depth, 2);
+        bounds.midpoint()
+    };
+    let pick = open(&mut h, 3);
+    // 首批折叠项依次为 4、3、1，再接尚未唤出的 5、2。
+    h.wheel(pick, 120);
+    h.settle();
+    click(&mut h, pick);
+    assert_eq!(h.stage.presentation(&id(3)), Some(Presentation::Compact));
+    h.settle();
+    h.wheel(h.member(3).rect.midpoint(), 120);
+    assert_eq!(h.stage.presentation(&id(1)), Some(Presentation::Compact));
+    let pick = open(&mut h, 3);
+    for _ in 0..2 {
+        h.wheel(pick, -120);
+        h.settle();
+    }
+    click(&mut h, pick);
+    assert_eq!(h.stage.presentation(&id(5)), Some(Presentation::Compact));
+    open(&mut h, 4);
+    let entry = h.stage.segments(&DOCK).last().unwrap().rect.midpoint();
+    click(&mut h, entry);
+    assert!(!h.stage.selector_open());
+    h.wheel(entry, 120);
+    assert_eq!(h.stage.presentation(&id(2)), Some(Presentation::Compact));
+    assert!(h.stage.drain_events().next().is_none());
+}
+
+#[test]
+fn selector_deduplicates_redocked_on_demand_members_and_ignores_detached_dots() {
+    let mut h = Host::new(232.);
+    for rank in 1..=6 {
+        h.summon_only(rank);
+    }
+    let members: Vec<_> = (1..=6).map(id).collect();
+    h.input(Input::Restore(DetachedGroup {
+        members: members.clone(),
+        placement: Placement::clamped(0.5, 0.5),
+    }));
+    for rank in 1..=6 {
+        h.publish(rank, 100.);
+    }
+    h.settle();
+    let detached = BlobId::Anchor(h.stage.anchor_for(&id(1)).unwrap());
+    let click = |h: &mut Host, blob| {
+        let point = h
+            .stage
+            .segments(&blob)
+            .find(|s| matches!(s.kind, SegmentKind::Overflow(_)))
+            .unwrap()
+            .rect
+            .midpoint();
+        h.input(Input::Down(point, Gesture::Left));
+        h.input(Input::Up(point));
+    };
+    click(&mut h, detached);
+    assert!(!h.stage.selector_open());
+    h.input(Input::ReturnMembers(members));
+    h.settle();
+    assert_eq!(h.kinds(), [SegmentKind::Compact, SegmentKind::Overflow(5)]);
+    click(&mut h, DOCK);
+    h.settle();
+    let card = h
+        .stage
+        .frame()
+        .blobs
+        .iter()
+        .find(|b| b.id == BlobId::Expanded(Anchor::Dock))
+        .unwrap();
+    let point = card.contour.center;
+    for i in 0..=6 {
+        let mut progress = None;
+        h.stage.draw_commands(|c| {
+            if *c.blob == BlobId::Expanded(Anchor::Dock) && c.progress.is_some() {
+                progress = c.progress;
+            }
+        });
+        close(progress.unwrap(), (i % 6) as f32 / 5.);
+        h.wheel(point, 120);
+        h.settle();
+    }
+}
+
+#[test]
+fn selector_reserves_three_dots_and_a_clickable_body_in_the_minimum_dock() {
+    let mut h = Host::new(232.);
+    for rank in 1..=20 {
+        h.summon_only(rank);
+        h.publish_views(rank, full_width(280.));
+    }
+    h.settle();
+    h.wheel(h.dock().midpoint(), -120);
+    h.settle();
+    assert_eq!(h.kinds(), [SegmentKind::Compact, SegmentKind::Selector]);
+    let body = h.member(1).rect;
+    let counter = h.stage.segments(&DOCK).last().unwrap().rect;
+    close(h.dock().width, 168.);
+    close(counter.width, 26.);
+    close(body.right() + 4., counter.x);
+    assert!(body.width >= 26.);
+    for (rect, owner) in [
+        (counter, Owner::Overflow(Anchor::Dock)),
+        (body, Owner::Activity(id(1))),
+    ] {
+        assert_eq!(
+            h.stage.hit_test(rect.midpoint()).unwrap().owner,
+            Some(owner)
+        );
+    }
+}
+
+#[test]
+fn hovering_a_wide_neighbor_keeps_the_temporary_hit_and_one_shared_entry() {
+    let mut h = Host::new(300.);
+    for rank in [1, 2] {
+        h.summon_only(rank);
+    }
+    for rank in 1..=12 {
+        if rank == 12 {
+            h.publish_views(rank, full_width(280.));
+        } else {
+            h.publish(rank, 100.);
+        }
+    }
+    h.settle();
+    h.wheel(h.dock().midpoint(), -120);
+    h.settle();
+    assert_eq!(h.member(12).kind, SegmentKind::Minimal);
+    h.input(Input::Move(h.member(12).rect.midpoint()));
+    h.settle();
+    let temp = h.member(1);
+    assert!(temp.rect.width >= 26.);
+    assert_eq!(
+        h.stage
+            .hit_test(temp.rect.midpoint())
+            .unwrap()
+            .owner
+            .as_ref(),
+        Some(temp.owner)
+    );
+    let counter = h.stage.segments(&DOCK).last().unwrap().rect.midpoint();
+    h.input(Input::Move(counter));
+    h.settle();
+    let counter = h.stage.segments(&DOCK).last().unwrap().rect.midpoint();
+    h.input(Input::Down(counter, Gesture::Left));
+    h.input(Input::Up(counter));
+    assert!(h.stage.selector_open());
+    assert_eq!(
+        h.stage
+            .segments(&DOCK)
+            .filter(|s| matches!(s.owner, Owner::Overflow(_)))
+            .count(),
+        1
+    );
+    assert_eq!(h.stage.presentation(&id(1)), Some(Presentation::Compact));
 }
 
 #[test]
