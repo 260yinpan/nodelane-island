@@ -881,8 +881,9 @@ fn settled(s: &Sample<'_>) -> bool {
 }
 
 #[test]
-fn fullscreen_deadline_releases_drag_and_old_region_while_prominent_stays() -> Result<(), Error> {
-    for in_frame in [false, true] {
+fn fullscreen_deadline_releases_press_or_drag_and_old_region_while_prominent_stays()
+-> Result<(), Error> {
+    for (drag, in_frame) in [(false, false), (false, true), (true, false), (true, true)] {
         desktop_fixture(
             vec![],
             move |app, _| {
@@ -915,13 +916,22 @@ fn fullscreen_deadline_releases_drag_and_old_region_while_prominent_stays() -> R
                 settle(&mut app.stage, &mut now);
                 app.draw(false, now)?;
                 app.pointer_message(&mouse(app, WM_LBUTTONDOWN, p), now)?;
-                app.pointer_message(&mouse(app, WM_MOUSEMOVE, Point::new(p.x + 80., p.y)), now)?;
+                if drag {
+                    app.pointer_message(
+                        &mouse(app, WM_MOUSEMOVE, Point::new(p.x + 80., p.y)),
+                        now,
+                    )?;
+                }
+                assert_eq!(app.stage.capturing(), drag);
+                // SAFETY: 未起拖的按下也由私有桌面上的输入窗持有实际捕获。
+                assert_eq!(unsafe { GetCapture() }, app.input_window.0);
                 let id = win_events::push_alert(app, "urgent", DEFAULT_ALERT_CHANNEL, now);
                 app.stage.handle(Input::Fullscreen(true), now);
                 app.advance(0.149, now + Duration::from_millis(149))?;
-                assert!(hit(app) && app.stage.capturing());
-                // SAFETY: 仅在私有桌面上核对本线程输入窗的实际捕获。
-                assert_eq!(unsafe { GetCapture() }, app.input_window.0);
+                assert!(hit(app));
+                assert_eq!(app.stage.capturing(), drag);
+                // SAFETY: 抢占已取消普通按下，只有进行中的拖动才等到全屏确认。
+                assert_eq!(unsafe { GetCapture() } == app.input_window.0, drag);
                 now += Duration::from_millis(150);
                 if in_frame {
                     app.advance(0.001, now)?;
@@ -934,9 +944,31 @@ fn fullscreen_deadline_releases_drag_and_old_region_while_prominent_stays() -> R
                     app.stage.arbiter().decision().expanded,
                     Some(Owner::Alert(id))
                 );
-                // SAFETY: 未注入松手，必须由全屏确认本身归还捕获。
+                // SAFETY: 未注入松手，最迟在全屏确认时必须交还捕获。
                 assert_ne!(unsafe { GetCapture() }, app.input_window.0);
-                assert!(app.captured.is_none() && !hit(app));
+                assert!(app.captured.is_none());
+                if drag {
+                    assert!(!hit(app));
+                }
+                app.draw(false, now)?;
+                assert!(!hit(app));
+                let alert = app
+                    .stage
+                    .frame()
+                    .blobs
+                    .iter()
+                    .find(|b| b.id == BlobId::Expanded(Anchor::Dock))
+                    .unwrap()
+                    .contour
+                    .center;
+                assert!(
+                    OwnedRegion::from_window(app.input_window.0)
+                        .contains(app.display.screen(alert), app.display)
+                );
+                app.pointer_message(&mouse(app, WM_LBUTTONDOWN, alert), now)?;
+                // SAFETY: 全屏穿透的 Alert 自己仍能正常接收下一次按下。
+                assert_eq!(unsafe { GetCapture() }, app.input_window.0);
+                app.pointer_message(&mouse(app, WM_LBUTTONUP, alert), now)?;
                 Ok(())
             },
             |_| {},
