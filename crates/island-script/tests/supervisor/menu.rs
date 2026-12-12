@@ -269,7 +269,7 @@ fn pending_channel_edits_survive_reload_until_the_writer_releases_them() {
     let pending = Arc::new(Mutex::new(None));
     let source = pending.clone();
     let mut routes = PluginRouter::default();
-    routes.set_policy_source(move || source.lock().unwrap().clone(), || {});
+    routes.set_policy_source(move || Ok(source.lock().unwrap().clone()), || {});
     let rt = Runtime::start(&root.0, routes, |input, tx| tx.send(input).is_ok());
     rt.until(|i| upsert(i, "p", 8));
     let handle = rt.routes.generation("p").unwrap().handle;

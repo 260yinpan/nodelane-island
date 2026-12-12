@@ -404,22 +404,25 @@ impl Coordinator {
         let started = Instant::now();
         self.host.router.diagnostics.scan_complete(false);
         let config = &self.paths.config_dir;
-        let pending = self
+        let result = self
             .host
             .router
             .policy_source
             .as_ref()
-            .and_then(|read| read());
-        let result = discover_watching(config, pending, self.host.plugins(), |dirs| {
-            self.watches
-                .update(config, dirs, &self.deferred, &self.changes)
-        });
+            .map_or(Ok(None), |read| read())
+            .and_then(|pending| {
+                discover_watching(config, pending, self.host.plugins(), |dirs| {
+                    self.watches
+                        .update(config, dirs, &self.deferred, &self.changes)
+                })
+                .map_err(|error| (&error).into())
+            });
         let (mut found, removed) = match result {
             Ok(found) => found,
             Err(error) => {
-                self.host.router.report_config_error((&error).into());
+                tracing::warn!(error = %error.reason, "keeping last plugin configuration");
+                self.host.router.report_config_error(error);
                 self.host.router.diagnostics.scan_complete(true);
-                tracing::warn!(%error, "keeping last plugin configuration");
                 self.update_hotkey(None, false);
                 return;
             }
