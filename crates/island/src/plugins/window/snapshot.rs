@@ -96,10 +96,6 @@ fn plugin(diagnostic: PluginDiagnostics, file: Option<&Table>, last: Option<&Plu
             }
         }
     }
-    let running = matches!(
-        diagnostic.health,
-        PluginHealth::Running | PluginHealth::Warning { .. }
-    );
     Plugin {
         id: spec.id.as_str().into(),
         name: spec.name.clone(),
@@ -129,8 +125,8 @@ fn plugin(diagnostic: PluginDiagnostics, file: Option<&Table>, last: Option<&Plu
         health: diagnostic.health,
         generation: diagnostic.generation,
         listens_to_settings: diagnostic.listens_to_settings,
-        dynamic_preferences: running && diagnostic.capabilities.preferences,
-        preview: running && diagnostic.capabilities.preview,
+        dynamic_preferences: diagnostic.capabilities.preferences,
+        preview: diagnostic.capabilities.preview,
         log,
     }
 }
@@ -166,6 +162,12 @@ impl Window {
         environment.plugin_dirs = globals.plugin_dirs;
         environment.luals_synced = globals.luals_synced;
         environment.hotkey = globals.hotkey;
+        let hotkey = self.controls.ui.hotkey_status();
+        environment.active_hotkey = match hotkey {
+            HotkeyStatus::Registered(key) => Some(key),
+            HotkeyStatus::Conflict { active, .. } => active,
+            HotkeyStatus::Disabled => None,
+        };
         environment.hotkey_error = globals
             .hotkey_error
             .map(|error| {
@@ -175,9 +177,7 @@ impl Window {
                 format!("config.toml 中的快捷键无效{at}，沿用上次有效快捷键")
             })
             .or_else(|| {
-                if let HotkeyStatus::Conflict { requested, active } =
-                    self.controls.ui.hotkey_status()
-                {
+                if let HotkeyStatus::Conflict { requested, active } = hotkey {
                     let suffix = active.map_or_else(
                         || "暂无可用快捷键".into(),
                         |key| format!("保留原快捷键 {key}"),
@@ -221,7 +221,14 @@ impl Window {
         let plugins: Vec<_> = snapshot
             .plugins
             .into_iter()
-            .map(|p| {
+            .map(|mut p| {
+                // 停用策略可能先于旧代退役到达，不能再向窗口公布它的动态页或预览能力。
+                if !matches!(
+                    p.health,
+                    PluginHealth::Running | PluginHealth::Warning { .. }
+                ) {
+                    p.capabilities = Default::default();
+                }
                 let last = state
                     .plugins
                     .iter()
