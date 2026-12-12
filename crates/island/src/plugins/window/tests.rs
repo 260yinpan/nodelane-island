@@ -429,12 +429,30 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     window.dispatch(Command::Select(None))?;
     assert_eq!(window.handles().len(), 1);
     window.dispatch(select.clone())?;
-    let current = until(&mut window, |s| title(s) == Some("草稿0"))
+    let before_rejection = until(&mut window, |s| title(s) == Some("草稿0"))
         .session
         .unwrap()
         .id;
-    assert_ne!(old, current);
+    assert_ne!(old, before_rejection);
     assert!(window.dispatch(save).is_err());
+    // 输入被 VM 拒绝后，即便旧保存仍在偏好服务中排队也不能越过错误。
+    window.dispatch(action(
+        before_rejection,
+        "removed",
+        Some(SettingValue::Integer(1)),
+    ))?;
+    let rejected = until(&mut window, |s| {
+        s.session
+            .as_ref()
+            .is_some_and(|p| p.id != before_rejection && p.error.is_some())
+    });
+    assert_eq!(title(&rejected), Some("草稿0"));
+    assert!(
+        window
+            .dispatch(action(before_rejection, "remove", None))
+            .is_err()
+    );
+    let current = rejected.session.unwrap().id;
     window.dispatch(action(current, "fail", None))?;
     let failed = until(&mut window, |s| {
         s.session.as_ref().is_some_and(|p| p.error.is_some())

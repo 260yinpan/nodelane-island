@@ -1067,23 +1067,32 @@ fn invalid_trees_report_inline_errors_and_recover_on_the_same_vm() {
 #[test]
 fn a_secret_cannot_be_forwarded_to_a_same_named_text_input_after_rebuild() {
     let f = Fixture::new();
+    let (entered, release) = (Gate::new(), Gate::new());
     plugin(
         &f,
-        r#"
-        local session
-        island.on("rebuild", function() session:set { plain = true } end)
+        &r#"
+        local session, saves = nil, 0
+        island.on("rebuild", function()
+            signal(ENTERED); wait(RELEASE)
+            session:set { plain = true }
+        end)
+        island.on("refresh", function() session:set {}; mark("saves:" .. saves) end)
         island.preferences { mount = function(ctx)
             session = ctx.session
-            return { actions = { edit = function(value) error(value) end },
+            local save = p.action {label="save", on_click="save"}
+            return { actions = { edit = function(value) error(value) end,
+                                 save = function() saves = saves + 1; mark("saved") end },
                 view = function(s)
                     if s.plain then
-                        return tab("plain", {p.text {value="", on_change="edit"}})
+                        return tab("plain", {p.text {value="", on_change="edit"}, save})
                     end
                     return tab("private", {p.secret {label="token", has_value=false,
-                        on_change="edit", on_clear=function() end}})
+                        on_change="edit", on_clear=function() end}, save})
                 end }
         end }
-    "#,
+    "#
+        .replace("ENTERED", &entered.raw().to_string())
+        .replace("RELEASE", &release.raw().to_string()),
     );
     let mut host = f.start();
     let s = open(&host);
@@ -1092,14 +1101,24 @@ fn a_secret_cannot_be_forwarded_to_a_same_named_text_input_after_rebuild() {
         panic!()
     };
     custom(&host, "rebuild", None);
+    entered.wait();
     let secret = "old-credential";
     assert!(s.action(on_change.clone(), Some(SettingValue::String(secret.into()))));
+    assert!(s.action(named("save"), None));
+    custom(&host, "refresh", None);
+    release.open();
+    // 异步重绘也不能吞掉输入失败，读完错误后才接受新动作。
+    assert_eq!(marker(&host), "saves:0");
     assert_eq!(page(&s).tabs[0].title, "plain");
+    assert!(!s.action(named("save"), None));
     assert!(
-        matches!(update(&s), PrefsUpdate::Failed(e) if e.contains("重试") && !e.contains(secret))
+        matches!(update(&s), PrefsUpdate::InputFailed(e) if e.contains("重试") && !e.contains(secret))
     );
-    host.unload(PLUGIN);
+    assert!(s.action(named("save"), None));
+    assert_eq!(marker(&host), "saved");
     assert!(host.drain().is_empty());
+    assert!(host.diagnostics().plugins[0].recent_log.is_empty());
+    host.unload(PLUGIN);
 }
 
 #[test]
@@ -1173,7 +1192,7 @@ fn secret_callback_errors_never_echo_the_input_in_pages_or_diagnostics() {
     let secret = "private-fixture-input C++ exception";
     assert!(s.action(on_change.clone(), Some(SettingValue::String(secret.into()))));
     assert!(
-        matches!(update(&s), PrefsUpdate::Failed(e) if e.contains("credential input failed") && !e.contains(secret))
+        matches!(update(&s), PrefsUpdate::InputFailed(e) if e.contains("credential input failed") && !e.contains(secret))
     );
     let HostCommand::Alert(banner) = next(&host) else {
         panic!()

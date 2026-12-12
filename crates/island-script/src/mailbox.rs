@@ -251,6 +251,17 @@ impl Inbox {
         false
     }
 
+    pub fn reject_input(&self, id: PrefsSessionId, reason: String) {
+        let mut inbox = self.pending.lock().expect("inbox lock");
+        // 与入队共用锁。保留有效页面和其他事件，撤销可能用旧草稿保存的后续动作。
+        inbox
+            .queue
+            .retain(|(_, e)| !matches!(e, PluginEvent::PrefsAction(s, _) if *s == id));
+        if let Some(slot) = inbox.selected.as_ref().filter(|s| s.id == id) {
+            slot.publish(PrefsUpdate::InputFailed(reason));
+        }
+    }
+
     pub fn prefs_action(
         &self,
         id: PrefsSessionId,
@@ -271,7 +282,10 @@ impl Inbox {
             self.revoke(&mut inbox, id);
             return false;
         }
-        inbox.selected.as_ref().is_some_and(|slot| slot.id == id)
+        inbox
+            .selected
+            .as_ref()
+            .is_some_and(|slot| slot.id == id && slot.accepts_action())
             && self.enqueue(&mut inbox, PluginEvent::PrefsAction(id, action))
     }
 

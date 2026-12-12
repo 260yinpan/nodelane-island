@@ -257,7 +257,7 @@
 ---@field setting fun(spec: {key: string}): IslandPrefsNode
 ---@field settings_section fun(spec: {keys?: string[], title?: string}): IslandPrefsNode
 ---@field action fun(spec: {label: string, icon?: IslandSymbolName, style?: "primary"|"secondary"|"subtle"|"destructive", loading?: boolean, disabled?: boolean, on_click: IslandActionId}): IslandPrefsAction
----@field secret fun(spec: {label: string, has_value: boolean, masked_hint?: string, placeholder?: string, on_change: IslandActionId, on_clear: IslandActionId}): IslandPrefsNode # 命名 on_change 只转投同名凭据输入。回调和同步 view 错误只显示摘要。
+---@field secret fun(spec: {label: string, has_value: boolean, masked_hint?: string, placeholder?: string, on_change: IslandActionId, on_clear: IslandActionId}): IslandPrefsNode # 命名 on_change 只转投同名凭据输入。输入失败撤销后续排队动作，回调和同步 view 错误只显示摘要。
 ---@field range_pair fun(spec: {low: number, high: number, min?: number, max?: number, step?: number, unit?: string, on_change: IslandActionId, on_reset?: IslandActionId}): IslandPrefsNode
 ---@field toggle fun(spec: {value: boolean, label?: string, on_change: IslandActionId}): IslandPrefsNode
 ---@field slider fun(spec: IslandPrefsNumber): IslandPrefsNode

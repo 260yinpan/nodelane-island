@@ -34,7 +34,7 @@ pub struct PrefsCapabilities {
 #[derive(Default)]
 struct PageState {
     latest: Option<PrefsUpdate>,
-    error: Option<String>,
+    error: Option<PrefsUpdate>,
     closed: bool,
 }
 
@@ -70,19 +70,30 @@ impl PageSlot {
         self.generation.upgrade().filter(|g| g.is_active())
     }
 
+    pub fn accepts_action(&self) -> bool {
+        let state = self.state.lock().expect("preference session lock");
+        !state.closed && !matches!(state.error, Some(PrefsUpdate::InputFailed(_)))
+    }
+
     pub fn publish(&self, update: PrefsUpdate) {
         let mut state = self.state.lock().expect("preference session lock");
         if state.closed {
             return;
         }
+        // 输入失败是动作边界，窗口读取前不能被异步重建或普通错误冲掉。
+        let rejected = matches!(state.error, Some(PrefsUpdate::InputFailed(_)));
         let previous = match update {
-            PrefsUpdate::Failed(error) => {
-                state.error = Some(error);
+            PrefsUpdate::Failed(_) | PrefsUpdate::InputFailed(_) => {
+                if !rejected {
+                    state.error = Some(update);
+                }
                 None
             }
             update => {
                 state.closed = matches!(update, PrefsUpdate::Closed);
-                state.error = None;
+                if state.closed || !rejected {
+                    state.error = None;
+                }
                 state.latest.replace(update)
             }
         };
@@ -143,13 +154,10 @@ impl PrefsSession {
     }
 
     /// Drain while the handle is signaled. An unread valid page precedes its latest error.
-    /// A newer page supersedes both, and closing the selection discards both.
+    /// A newer page supersedes ordinary errors. Closing the selection discards both.
     pub fn try_take(&self) -> Option<PrefsUpdate> {
         let mut state = self.slot.state.lock().expect("preference session lock");
-        let update = state
-            .latest
-            .take()
-            .or_else(|| state.error.take().map(PrefsUpdate::Failed))?;
+        let update = state.latest.take().or_else(|| state.error.take())?;
         if state.error.is_none() {
             // SAFETY: All producers signal under the same lock. This session owns the event.
             unsafe { ResetEvent(HANDLE(self.slot.ready.as_raw_handle())) }

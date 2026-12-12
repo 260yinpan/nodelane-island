@@ -49,6 +49,8 @@ pub enum PrefsUpdate {
     NotImplemented,
     /// Display the error alongside the last valid page, or alongside Layer 1 before the first page.
     Failed(String),
+    /// 输入失效后保留页面，窗口必须撤销仍在路上的后续动作。
+    InputFailed(String),
     Closed,
 }
 

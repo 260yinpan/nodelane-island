@@ -228,9 +228,12 @@ impl Preferences {
             event.id,
             ActionId::SecretNamed(_) | ActionId::SecretInline(_)
         );
+        let input = secret || event.payload.is_some();
         if let Some(Some(callback)) = callback {
             if secret {
                 live.error_target.set(ErrorTarget::SecretInput);
+            } else if input {
+                live.error_target.set(ErrorTarget::Caller);
             }
             let result = event
                 .payload
@@ -240,11 +243,17 @@ impl Preferences {
                 .and_then(|payload| callback.call::<()>((payload, live.session.clone())))
                 .map_err(|e| live.page_error(e));
             live.error_target.set(ErrorTarget::Page);
+            if input && let Err(error) = &result {
+                self.generation.inbox.reject_input(id, error_message(error));
+            }
             result?;
-        } else if callback.is_none() && (secret || matches!(event.id, ActionId::Inline(_))) {
-            // 内联动作只在原页面有效；凭据只允许转投给新页面的同名凭据输入。
-            live.slot
-                .publish(PrefsUpdate::Failed("页面已更新，请重新确认后重试".into()));
+        } else if callback.is_none() {
+            let retry = "页面已更新，请重新确认后重试";
+            if input {
+                self.generation.inbox.reject_input(id, retry.into());
+            } else if matches!(event.id, ActionId::Inline(_)) {
+                live.slot.publish(PrefsUpdate::Failed(retry.into()));
+            }
         }
         Ok(())
     }
@@ -290,7 +299,7 @@ impl Preferences {
         // 预览可能间接调用已挂载会话的 session:set，不能让 view 抢先把错误送到页面。
         let live = self.mounted.borrow().clone();
         let result = if let Some(live) = live {
-            live.error_target.set(ErrorTarget::Preview);
+            live.error_target.set(ErrorTarget::Caller);
             let result = render();
             live.error_target.set(ErrorTarget::Page);
             result
@@ -359,7 +368,7 @@ fn rgb(s: &str) -> Result<island_core::view::Color> {
 enum ErrorTarget {
     Page,
     SecretInput,
-    Preview,
+    Caller,
 }
 
 struct Mounted {
@@ -377,14 +386,14 @@ struct Mounted {
 
 impl Mounted {
     fn page_error(&self, error: Error) -> Error {
-        // 凭据回调及同步 view 只返回摘要；原生异常必须保留到消息泵判定停代。
-        let error = match self.error_target.get() {
-            ErrorTarget::Preview => return error,
+        // 预览和输入由外层一次性报告。凭据回调及同步 view 只返回摘要，原生异常交给消息泵停代。
+        match self.error_target.get() {
             ErrorTarget::SecretInput if !native_exception(&error) => {
-                Error::runtime("credential input failed")
+                return Error::runtime("credential input failed");
             }
-            _ => error,
-        };
+            ErrorTarget::SecretInput | ErrorTarget::Caller => return error,
+            ErrorTarget::Page => {}
+        }
         self.slot
             .publish(PrefsUpdate::Failed(error_message(&error)));
         error
