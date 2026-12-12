@@ -6,7 +6,7 @@ mod schema;
 use config::Config;
 pub(crate) use config::validate_edits;
 use island_core::{
-    MonitorPolicy,
+    HotkeyConfig, MonitorPolicy,
     arbiter::PluginPolicy,
     prefs::{ChannelMeta, PluginIcon, SettingValue, SettingsSchema},
     stage::ReducedMotionPolicy,
@@ -54,6 +54,8 @@ pub struct Discovery {
     pub monitor_policy: MonitorPolicy,
     pub reduced_motion: ReducedMotionPolicy,
     pub fullscreen_hide: bool,
+    /// 快捷键单独校验，错误不阻断其他偏好和插件发现。
+    pub hotkey: Result<HotkeyConfig, DiscoveryError>,
     pub rejected: Vec<RejectedEntry>,
 }
 
@@ -202,6 +204,9 @@ pub(crate) fn discover_watching(
         monitor_policy: config.monitor_policy,
         reduced_motion: config.reduced_motion,
         fullscreen_hide: config.fullscreen_hide.unwrap_or(true),
+        hotkey: config
+            .hotkey()
+            .map_err(|error| DiscoveryError::at(&path, error)),
         rejected,
     })
 }

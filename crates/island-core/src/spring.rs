@@ -18,6 +18,8 @@ impl SpringPreset {
     pub const DIGIT: Self = Self::new(0.30, 0.90);
     pub const CONTENT: Self = Self::new(0.28, 1.00);
     pub const MICRO: Self = Self::new(0.22, 0.85);
+    pub const MENU: Self = Self::new(0.20, 1.00);
+    pub const FOCUS: Self = Self::new(0.16, 1.00);
     pub const DRAG: Self = Self::new(0.10, 1.00);
     pub const HIDDEN_REVEAL: Self = Self::new(0.40, 0.86);
     pub const BLUR_EXIT: Self = Self::new(0.20, 1.00);
@@ -229,6 +231,8 @@ mod tests {
             (SpringPreset::DIGIT, 0.30, 0.90),
             (SpringPreset::CONTENT, 0.28, 1.00),
             (SpringPreset::MICRO, 0.22, 0.85),
+            (SpringPreset::MENU, 0.20, 1.00),
+            (SpringPreset::FOCUS, 0.16, 1.00),
             (SpringPreset::DRAG, 0.10, 1.00),
             (SpringPreset::HIDDEN_REVEAL, 0.40, 0.86),
             (SpringPreset::BLUR_EXIT, 0.20, 1.00),

@@ -22,6 +22,7 @@ use windows::{
 
 pub(crate) const ENVIRONMENT: u32 = WM_APP + 1;
 pub(crate) const CHECK_DEVICE: u32 = WM_APP + 5;
+pub(crate) const FOCUS_LOST: u32 = WM_APP + 19;
 const CLASS: PCWSTR = w!("Island.Blob");
 const BASE: WINDOW_EX_STYLE =
     WINDOW_EX_STYLE(WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0);
@@ -85,6 +86,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 LRESULT(0)
             }
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_KILLFOCUS => {
+                // Return the foreground after this synchronous USER32 focus change finishes.
+                let _ = PostMessageW(Some(hwnd), FOCUS_LOST, WPARAM(0), LPARAM(0));
+                LRESULT(0)
+            }
             WM_ERASEBKGND => LRESULT(1),
             WM_PAINT => {
                 let mut paint = PAINTSTRUCT::default();

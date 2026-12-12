@@ -1,11 +1,17 @@
 //! UI-thread entry point. Commands, pointer input and deadlines use one monotonic
 //! clock. After handling input, call advance; present only when it returns true.
 mod composition;
+mod menu;
+mod navigation;
 mod parking;
 mod pointer;
 mod presentations;
 mod segments;
 
+use menu::Menu;
+pub use menu::MenuAction;
+use navigation::Navigation;
+pub use navigation::NavigationKey;
 use presentations::Presentations;
 
 use crate::{
@@ -71,8 +77,12 @@ pub enum Input {
     Unload(Arc<str>),
     /// A previously persisted Placement, including before the first Upsert.
     Restore(DetachedGroup),
+    /// Return an entire Detached Blob, including saved members that are currently absent.
+    ReturnToDock(GroupId),
     /// Consumed by the window host, which sends the resulting Viewport to the Stage.
     MonitorPolicy(MonitorPolicy),
+    /// Registration is owned by the window host.
+    Hotkey(crate::hotkey::HotkeyConfig),
     Viewport(Viewport),
     /// The current Windows animation setting, retained under either override.
     ReducedMotion(bool),
@@ -84,6 +94,13 @@ pub enum Input {
     Fullscreen(bool),
     FullscreenHide(bool),
     IdleVisible(bool),
+    BeginNavigation,
+    EndNavigation,
+    /// 宿主无法继续接收输入时只撤销菜单与导航，不代替用户关闭展开体。
+    CancelInteraction,
+    Key(NavigationKey),
+    /// Release of a menu activation key (Enter or Space).
+    KeyUp(NavigationKey),
     Move(Point),
     /// The pointer left the input window (WM_MOUSELEAVE).
     Leave,
@@ -107,6 +124,7 @@ pub enum StageEvent {
         path: ViewPath,
     },
     Placements(Vec<DetachedGroup>),
+    Menu(MenuAction),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -227,6 +245,8 @@ pub struct Stage<M> {
     hover_at: Option<Duration>,
     pressed: Option<Press>,
     drag: Option<Drag>,
+    menu: Option<Menu>,
+    navigation: Option<Navigation>,
     collapse_at: Option<Duration>,
     manual_hidden: bool,
     fullscreen_hide_enabled: bool,
@@ -271,6 +291,8 @@ impl<M: TextMeasurer> Stage<M> {
             hover_at: None,
             pressed: None,
             drag: None,
+            menu: None,
+            navigation: None,
             collapse_at: None,
             manual_hidden: false,
             fullscreen_hide_enabled: true,
@@ -337,6 +359,10 @@ impl<M: TextMeasurer> Stage<M> {
     pub fn handle(&mut self, input: Input, now: Duration) {
         self.expire(now);
         let now = self.now;
+        if self.menu_open() && self.menu_input(&input) {
+            self.collect_notices();
+            return;
+        }
         let pointer_changed = matches!(
             input,
             Input::Move(_)
@@ -388,7 +414,8 @@ impl<M: TextMeasurer> Stage<M> {
                 self.update_parking();
                 self.sync(None);
             }
-            Input::MonitorPolicy(_) => {}
+            Input::ReturnToDock(id) => self.return_to_dock(id),
+            Input::MonitorPolicy(_) | Input::Hotkey(_) => {}
             Input::Viewport(viewport) => {
                 if self.viewport.monitor.y != viewport.monitor.y {
                     // The top bleed can change even when every target stays in place.
@@ -398,6 +425,10 @@ impl<M: TextMeasurer> Stage<M> {
                     self.dirty = true;
                 }
                 self.viewport = viewport;
+                if let Some(menu) = &mut self.menu {
+                    menu.place(viewport.work, self.cursor);
+                    self.dirty = true;
+                }
                 self.cache.clear();
                 self.update_parking();
                 self.sync(None);
@@ -444,6 +475,16 @@ impl<M: TextMeasurer> Stage<M> {
                 self.idle_visible = visible;
                 self.sync(None);
             }
+            Input::BeginNavigation => self.begin_navigation(),
+            Input::EndNavigation => {
+                if self.navigating() || self.menu_open() {
+                    self.exit_interaction();
+                    self.close();
+                }
+            }
+            Input::CancelInteraction => self.exit_interaction(),
+            Input::Key(key) => self.navigation_key(key),
+            Input::KeyUp(_) => {}
             Input::Move(p) => self.pointer_move(p),
             Input::Leave => self.leave(),
             Input::Down(p, gesture) => {
@@ -466,6 +507,7 @@ impl<M: TextMeasurer> Stage<M> {
             }
             Input::CaptureLost => self.release(false),
             Input::OutsideDown => {
+                self.exit_interaction();
                 self.leave();
                 self.close();
             }
@@ -506,6 +548,9 @@ impl<M: TextMeasurer> Stage<M> {
         // Capture the last drawn migration before removing its parent transforms.
         self.content.reduce(reduced, &self.bodies);
         self.reduced = reduced;
+        if reduced && let Some(menu) = &mut self.menu {
+            menu.reduce(self.cursor);
+        }
         for body in &mut self.bodies {
             if reduced {
                 body.remove_motion_effects();
@@ -530,6 +575,7 @@ impl<M: TextMeasurer> Stage<M> {
         }
         self.last_targets.clear();
         if visibility != Visibility::Visible {
+            self.exit_interaction();
             self.release(false);
             self.stationary_click = None;
             self.hover = None;
@@ -592,6 +638,16 @@ impl<M: TextMeasurer> Stage<M> {
     /// Reconcile window ownership and the current pointer before expiring a leave
     /// deadline. The pointer may have returned while the host was asleep.
     pub fn sample_pointer(&mut self, point: Option<Point>, now: Duration) {
+        if self
+            .menu
+            .as_ref()
+            .is_some_and(|menu| menu.keyboard_selection)
+        {
+            // The input region can move under a stationary pointer during entry.
+            // Only a subsequent physical move transfers row selection to the pointer.
+            self.cursor = point;
+            return;
+        }
         if self.cursor != point {
             if self.collapse_at.is_some() && point.is_some_and(|p| self.keeps_user_expansion(p)) {
                 self.collapse_at = None;
@@ -699,7 +755,9 @@ impl<M: TextMeasurer> Stage<M> {
         if self.concealed() {
             return self.bodies.iter().all(|b| b.hidden.is_settled());
         }
-        self.animation_start().is_none_or(|at| at > self.now)
+        self.menu.as_ref().is_none_or(Menu::settled)
+            && self.navigation.as_ref().is_none_or(Navigation::settled)
+            && self.animation_start().is_none_or(|at| at > self.now)
             && self.content.settled(self.arbiter.hidden())
             && self
                 .bodies
@@ -714,6 +772,12 @@ impl<M: TextMeasurer> Stage<M> {
         self.expire(now);
         if !self.dirty && self.is_settled() {
             return false;
+        }
+        if let Some(menu) = &mut self.menu {
+            menu.advance(dt, self.reduced, self.cursor);
+        }
+        if let Some(nav) = &mut self.navigation {
+            nav.advance(dt, self.reduced);
         }
         if let Some(anchor) = self.departing {
             let waiting = self

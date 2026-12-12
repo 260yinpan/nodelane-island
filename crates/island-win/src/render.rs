@@ -1,4 +1,5 @@
 mod content;
+mod navigation;
 mod surface;
 #[cfg(test)]
 mod tests;
@@ -10,6 +11,7 @@ use island_core::{
     Stage, TextMeasurer,
     scene::{Anchor, BlobId, Frame, MAX_CLUSTER_BLOBS},
 };
+use navigation::{MenuCache, Overlay};
 use std::{
     slice,
     time::{Duration, Instant},
@@ -80,8 +82,11 @@ pub(crate) struct Renderer {
     pool: Vec<Surface>,
     order: Vec<usize>,
     next: Vec<usize>,
+    menu_cache: MenuCache,
     pub measurements: Option<Measurements>,
     pub presents: u64,
+    #[cfg(test)]
+    draw_commits: u64,
     stats_chain: Option<usize>,
 }
 
@@ -154,8 +159,11 @@ impl Renderer {
                 pool: Vec::new(),
                 order: Vec::new(),
                 next: Vec::new(),
+                menu_cache: MenuCache::default(),
                 measurements: None,
                 presents: 0,
+                #[cfg(test)]
+                draw_commits: 0,
                 stats_chain: None,
             })
         }
@@ -200,20 +208,30 @@ impl Renderer {
         unsafe { self.composition.CheckDeviceState().map(|v| v.as_bool()) }
     }
 
-    fn assign(&mut self, frame: &Frame) -> Result<()> {
+    fn assign(&mut self, frame: &Frame, overlays: &[Option<Overlay<'_>>; 2]) -> Result<()> {
         self.next.clear();
-        if self.order.len() == frame.clusters.len()
+        let count = frame.clusters.len() + overlays.iter().flatten().count();
+        if self.order.len() == count
             && self.order.iter().zip(&frame.clusters).all(|(&i, c)| {
                 self.pool[i]
                     .members
                     .iter()
                     .eq(c.blobs().iter().map(|&j| &frame.blobs[j].id))
             })
+            && self.order[frame.clusters.len()..]
+                .iter()
+                .zip(overlays.iter().flatten())
+                .all(|(&i, overlay)| {
+                    self.pool[i]
+                        .last
+                        .as_ref()
+                        .is_some_and(|c| c.pass == overlay.pass())
+                })
         {
             self.next.extend_from_slice(&self.order);
             return Ok(());
         }
-        self.next.resize(frame.clusters.len(), usize::MAX);
+        self.next.resize(count, usize::MAX);
         // Reserve continuing surfaces first. A merged cluster inherits the larger
         // of its old chains, and unrelated clusters cannot take a continuing chain.
         for (ci, c) in frame.clusters.iter().enumerate().rev() {
@@ -235,11 +253,25 @@ impl Renderer {
                 self.next[ci] = i;
             }
         }
-        for (ci, c) in frame.clusters.iter().enumerate() {
+        for (slot, overlay) in overlays.iter().flatten().enumerate() {
+            if let Some(&i) = self.order.iter().find(|&&i| {
+                self.pool[i]
+                    .last
+                    .as_ref()
+                    .is_some_and(|c| c.pass == overlay.pass())
+            }) {
+                self.next[frame.clusters.len() + slot] = i;
+            }
+        }
+        let sizes = frame
+            .clusters
+            .iter()
+            .map(|c| c.bucket(self.scale))
+            .chain(overlays.iter().flatten().map(|o| o.bucket(self.scale)));
+        for (ci, size) in sizes.enumerate() {
             if self.next[ci] != usize::MAX {
                 continue;
             }
-            let size = c.bucket(self.scale);
             let i = if let Some(i) = (0..self.pool.len())
                 .filter(|i| !self.next.contains(i))
                 .min_by_key(|&i| {
@@ -281,7 +313,14 @@ impl Renderer {
         if self.layouts.next_frame() {
             self.painter.prune_caches();
         }
-        self.assign(frame)?;
+        // Back to front, above all complete cluster silhouettes and shadows.
+        let overlays = [
+            stage
+                .focus_ring()
+                .map(|ring| Overlay::focus(ring, frame, self.scale)),
+            stage.menu().map(Overlay::Menu),
+        ];
+        self.assign(frame, &overlays)?;
         let reordered = self.next != self.order;
         let overlay_blob = stats.and_then(|_| {
             frame
@@ -375,9 +414,21 @@ impl Renderer {
                     submitted = Some(i);
                 }
             }
+            for (slot, overlay) in overlays.iter().flatten().enumerate() {
+                let i = self.next[frame.clusters.len() + slot];
+                let (moved, presented) = self.draw_overlay(i, overlay, stage.is_settled())?;
+                changed |= moved;
+                if presented && (submitted.is_none() || self.stats_chain == Some(i)) {
+                    submitted = Some(i);
+                }
+            }
             if changed {
                 let t = self.measurements.as_ref().map(|_| Instant::now());
                 self.composition.Commit()?;
+                #[cfg(test)]
+                {
+                    self.draw_commits += 1;
+                }
                 if let (Some(m), Some(t)) = (&mut self.measurements, t)
                     && !reordered
                     && !offset_time.is_zero()
@@ -414,7 +465,6 @@ impl Renderer {
     ) -> Result<()> {
         let s = &mut self.pool[i];
         let c = &stage.frame().clusters[ci];
-        let size = s.size;
         let offset = s.offset.expect("cluster has a visual offset");
         let origin = (offset.0 / self.scale, offset.1 / self.scale);
         let buffers = s.prepare(
@@ -424,7 +474,7 @@ impl Renderer {
             self.scale,
             self.capture,
         )?;
-        let layers = &buffers.layers;
+        let layers = buffers.content_layers();
         // SAFETY: Every BeginDraw is paired with EndDraw before binding the SRV.
         // Diagnostic copies precede the flip. No back-buffer references escape paint.
         unsafe {
@@ -469,6 +519,16 @@ impl Renderer {
                 self.painter.dc.SetTarget(None);
                 finish_draw(result, end)?;
             }
+        }
+        self.present_surface(i, constants)
+    }
+
+    fn present_surface(&mut self, i: usize, constants: &Constants) -> Result<()> {
+        let s = &mut self.pool[i];
+        let buffers = s.buffers.as_ref().expect("prepared swap-chain buffers");
+        // SAFETY: All D2D draws have ended. Unbind the SRV before the next draw
+        // and take any diagnostic copy before flipping this premultiplied surface.
+        unsafe {
             self.context.UpdateSubresource(
                 &self.constants,
                 0,
@@ -484,15 +544,17 @@ impl Renderer {
             self.context
                 .PSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
             self.context.RSSetViewports(Some(&[D3D11_VIEWPORT {
-                Width: size.0 as f32,
-                Height: size.1 as f32,
+                Width: s.size.0 as f32,
+                Height: s.size.1 as f32,
                 MaxDepth: 1.,
                 ..Default::default()
             }]));
             self.context
                 .OMSetRenderTargets(Some(&[Some(buffers.output.clone())]), None);
-            self.context
-                .PSSetShaderResources(0, Some(&[Some(layers.view.clone())]));
+            self.context.PSSetShaderResources(
+                0,
+                Some(&[buffers.layers.as_ref().map(|layers| layers.view.clone())]),
+            );
             self.context.Draw(3, 0);
             self.context.PSSetShaderResources(0, Some(&[None]));
             if let Some(staging) = &buffers.readback {
@@ -508,6 +570,7 @@ impl Renderer {
     pub fn cluster_presents(&self) -> impl Iterator<Item = (&[island_core::scene::BlobId], u64)> {
         self.order
             .iter()
+            .filter(|&&i| !self.pool[i].members.is_empty())
             .map(|&i| (self.pool[i].members.as_slice(), self.pool[i].presents))
     }
 

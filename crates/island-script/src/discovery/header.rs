@@ -121,6 +121,11 @@ pub(super) fn parse(
     Ok(PluginSpec {
         id: id.to_owned(),
         id_line,
+        policy: PluginPolicy {
+            name: Some(name.as_str().into()),
+            channels,
+            ..PluginPolicy::default()
+        },
         name,
         version,
         api: 1,
@@ -134,10 +139,6 @@ pub(super) fn parse(
         directory_plugin,
         script,
         settings,
-        policy: PluginPolicy {
-            channels,
-            ..PluginPolicy::default()
-        },
     })
 }
 

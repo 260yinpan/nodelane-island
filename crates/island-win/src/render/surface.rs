@@ -1,7 +1,8 @@
 use super::{Layers, created};
 use island_core::{
-    scene::{BlobId, Cluster, Frame, MAX_CLUSTER_BLOBS},
-    view::Rect,
+    geometry::Contour,
+    scene::{BlobId, Cluster, FocusRing, Frame, MAX_CLUSTER_BLOBS},
+    view::{Color, Rect},
 };
 use std::time::{Duration, Instant};
 use windows::{
@@ -40,13 +41,24 @@ struct Edge {
     k: f32,
     group: u32,
 }
+// Matches the raster passes in blob.hlsl.
+#[repr(u32)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Pass {
+    #[default]
+    Cluster = 0,
+    HighContrastCluster = 1,
+    FocusRing = 2,
+    Menu = 3,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(super) struct Constants {
     count: u32,
     pub groups: u32,
     links: u32,
-    high_contrast: u32,
+    pub pass: Pass,
     window: [f32; 3],
     stroke_width: f32,
     pub blobs: [Blob; MAX_CLUSTER_BLOBS],
@@ -61,7 +73,7 @@ impl Constants {
             ..Default::default()
         };
         if let Some(p) = frame.high_contrast {
-            result.high_contrast = 1;
+            result.pass = Pass::HighContrastCluster;
             result.window = [p.window.r, p.window.g, p.window.b].map(|v| f32::from(v) / 255.);
             result.stroke_width = 2. * scale;
         }
@@ -92,11 +104,8 @@ impl Constants {
             let contour = b.contour;
             let shape = contour.blob;
             let half = [shape.width * scale * 0.5, shape.height * scale * 0.5];
-            let snap = |v: f32| if c.settled { v.round() } else { v };
-            let center = [
-                snap(contour.center.x * scale) - offset.0,
-                snap((contour.center.y - shape.height * 0.5) * scale) - offset.1 + half[1],
-            ];
+            let (x, top) = raster_anchor(contour, scale, c.settled);
+            let center = [x - offset.0, top - offset.1 + half[1]];
             let shadow =
                 |s: island_core::scene::Shadow| [s.offset_y * scale, s.sigma * scale, s.opacity];
             result.blobs[slot] = Blob {
@@ -130,6 +139,35 @@ impl Constants {
         result
     }
 
+    pub fn focus(ring: &FocusRing, ink: Color, scale: f32, origin: (f32, f32)) -> Self {
+        let c = ring.contour;
+        let mut result = Self {
+            pass: Pass::FocusRing,
+            stroke_width: ring.width * scale,
+            ..Default::default()
+        };
+        result.blobs[0] = Blob {
+            center: [c.center.x * scale - origin.0, c.center.y * scale - origin.1],
+            half: [c.blob.width * scale * 0.5, c.blob.height * scale * 0.5],
+            radius: c.blob.radius * scale,
+            exponent: c.blob.exponent,
+            stroke: [ink.r, ink.g, ink.b, ink.a].map(|v| f32::from(v) / 255.),
+            opacity: ring.opacity,
+            ..Default::default()
+        };
+        result
+    }
+
+    pub fn menu(opacity: f32) -> Self {
+        let mut result = Self {
+            pass: Pass::Menu,
+            groups: 1,
+            ..Default::default()
+        };
+        result.blobs[0].opacity = opacity;
+        result
+    }
+
     // Float cancellation from (world - visual origin) can change the final
     // mantissa bits on a rigid translation. Compare only local centers with tolerance.
     pub fn same_raster(mut self, other: &Self) -> bool {
@@ -148,9 +186,18 @@ impl Constants {
 pub(super) struct Buffers {
     pub back: ID3D11Texture2D,
     pub output: ID3D11RenderTargetView,
-    pub layers: Layers,
+    pub layers: Option<Layers>,
     pub readback: Option<ID3D11Texture2D>,
 }
+
+impl Buffers {
+    pub fn content_layers(&self) -> &Layers {
+        self.layers
+            .as_ref()
+            .expect("content pass has at least one D2D layer")
+    }
+}
+
 pub(super) struct Surface {
     pub visual: IDCompositionVisual,
     pub chain: IDXGISwapChain1,
@@ -173,6 +220,17 @@ pub(super) fn offset(bounds: Rect, reference: Rect, scale: f32, settled: bool) -
         (x.round(), y.round())
     } else {
         (x, y)
+    }
+}
+
+/// World-space center X and top Y used by the Blob shader, in physical pixels.
+pub(super) fn raster_anchor(contour: Contour, scale: f32, settled: bool) -> (f32, f32) {
+    let x = contour.center.x * scale;
+    let top = (contour.center.y - contour.blob.height * 0.5) * scale;
+    if settled {
+        (x.round(), top.round())
+    } else {
+        (x, top)
     }
 }
 
@@ -274,14 +332,16 @@ impl Surface {
         if self
             .buffers
             .as_ref()
-            .is_none_or(|b| b.layers.targets.len() < groups as usize)
+            .is_none_or(|b| b.layers.as_ref().map_or(0, |l| l.targets.len()) < groups as usize)
         {
             // SAFETY: Buffer zero and the RTV belong to the current bucket. Only
             // diagnostic renderers allocate a CPU-readable copy before each flip.
             unsafe {
                 let back: ID3D11Texture2D = self.chain.GetBuffer(0)?;
                 let output = created(|out| device.CreateRenderTargetView(&back, None, Some(out)))?;
-                let layers = Layers::new(device, dc, self.size, groups, scale)?;
+                let layers = (groups > 0)
+                    .then(|| Layers::new(device, dc, self.size, groups, scale))
+                    .transpose()?;
                 let readback = if capture {
                     let mut desc = D3D11_TEXTURE2D_DESC::default();
                     back.GetDesc(&mut desc);

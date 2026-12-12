@@ -17,6 +17,7 @@ const OBSERVE: u32 = WM_APP + 61;
 thread_local! {
     static OBSERVATION_READY: Cell<bool> = const { Cell::new(false) };
     static REMOVED_MESSAGES: Cell<u64> = const { Cell::new(0) };
+    static LAST_MESSAGE: Cell<u32> = const { Cell::new(0) };
 }
 
 // A private desktop has real HWNDs and regions but no hardware cursor. Deliver only the
@@ -26,6 +27,9 @@ unsafe extern "system" fn private_mouse(code: i32, w: WPARAM, l: LPARAM) -> LRES
         // SAFETY: WH_GETMESSAGE supplies a writable MSG until this callback returns.
         let msg = unsafe { &mut *(l.0 as *mut MSG) };
         REMOVED_MESSAGES.set(REMOVED_MESSAGES.get() + 1);
+        if msg.message != OBSERVE {
+            LAST_MESSAGE.set(msg.message);
+        }
         match msg.message {
             OBSERVE if msg.hwnd.is_invalid() => OBSERVATION_READY.set(true),
             WM_INPUT => {
@@ -127,9 +131,17 @@ impl Drop for Desktop {
 }
 
 fn on_desktop(inputs: Vec<Input>, test: impl FnOnce(&Desktop)) -> Result<(), Error> {
+    desktop_fixture(inputs, |_, _| Ok(()), test)
+}
+
+fn desktop_fixture<G>(
+    inputs: Vec<Input>,
+    prepare: impl FnOnce(&mut App, &str) -> Result<G, Error> + Send,
+    test: impl FnOnce(&Desktop),
+) -> Result<(), Error> {
     // SAFETY: The new desktop is never displayed. Restore the caller before starting the UI
     // thread, and keep the desktop handle alive until that thread and all its windows exit.
-    let desktop = unsafe {
+    let (desktop, name) = unsafe {
         let id = GetCurrentThreadId();
         let original = GetThreadDesktop(id)?;
         let name = HSTRING::from(format!("Island-collapse-{}-{id}", std::process::id()));
@@ -142,7 +154,7 @@ fn on_desktop(inputs: Vec<Input>, test: impl FnOnce(&Desktop)) -> Result<(), Err
             None,
         )?);
         SetThreadDesktop(original)?;
-        desktop
+        (desktop, name)
     };
     let handle = desktop.0 as usize;
     let (requests, receiver) = mpsc::channel();
@@ -164,7 +176,8 @@ fn on_desktop(inputs: Vec<Input>, test: impl FnOnce(&Desktop)) -> Result<(), Err
                 )?)
             };
             CURSOR.set(Some(None));
-            let app = App::new(false)?;
+            let mut app = App::new(false)?;
+            let _fixture = prepare(&mut app, &name.to_string_lossy())?;
             let mut probe = Probe {
                 requests: receiver,
                 pending: None,
@@ -194,6 +207,473 @@ fn on_desktop(inputs: Vec<Input>, test: impl FnOnce(&Desktop)) -> Result<(), Err
         }
         ui.join().unwrap_or_else(|panic| resume_unwind(panic))
     })
+}
+
+#[test]
+fn refused_navigation_and_external_window_events_preserve_the_menu_owner() -> Result<(), Error> {
+    desktop_fixture(
+        vec![],
+        |app, name| {
+            let external = super::win_events::Source::on_desktop(app.input_window.0, Some(name))?;
+            keyboard::tests::FOREGROUND.set(Some(external.window));
+            let mut now = Duration::ZERO;
+            app.stage.handle(activity("first", 1), now);
+            settle(&mut app.stage, &mut now);
+            let anchor = app.stage.frame().blobs[0].contour.center;
+            app.stage.handle(Input::Down(anchor, Gesture::Left), now);
+            app.stage.handle(Input::Up(anchor), now);
+            settle(&mut app.stage, &mut now);
+            app.draw(false, now)?;
+            let expanded = BlobId::Expanded(Anchor::Dock);
+            let panel = app
+                .stage
+                .frame()
+                .blobs
+                .iter()
+                .find(|b| b.id == expanded)
+                .unwrap()
+                .contour
+                .center;
+            let owner = app.stage.arbiter().decision().expanded.clone().unwrap();
+            for (kind, switch_window) in [
+                (hook::WINDOW_INTERACTION, true),
+                (hook::POINTER_INTERACTION, false),
+            ] {
+                app.stage.handle(Input::Down(panel, Gesture::Right), now);
+                app.stage.handle(Input::Up(panel), now);
+                app.sync_hook(now)?;
+                assert!(app.stage.menu_open() && app.stage.can_navigate());
+                keyboard::tests::DENY_FOREGROUND.set(true);
+                app.begin_navigation(now)?;
+                keyboard::tests::DENY_FOREGROUND.set(false);
+                assert!(app.stage.menu_open() && !app.stage.navigating());
+                assert_eq!(
+                    app.stage.arbiter().decision().expanded.as_ref(),
+                    Some(&owner)
+                );
+                assert_eq!(keyboard::foreground_window(), external.window);
+                // SAFETY: Query the style of this fixture's real, nonactivating input HWND.
+                assert_ne!(
+                    unsafe { GetWindowLongPtrW(app.input_window.0, GWL_EXSTYLE) } as u32
+                        & WS_EX_NOACTIVATE.0,
+                    0
+                );
+                let event = MSG {
+                    message: kind,
+                    wParam: WPARAM(app.hook.as_ref().unwrap().activation()),
+                    ..Default::default()
+                };
+                if switch_window {
+                    app.pointer_message(&event, now)?;
+                    assert!(
+                        app.stage.menu_open(),
+                        "an unrelated WinEvent must preserve the menu"
+                    );
+                    keyboard::tests::FOREGROUND.set(Some(external.sibling));
+                }
+                app.pointer_message(&event, now)?;
+                assert!(!app.stage.menu_open());
+                // A second queued WinEvent from the retired menu must not collapse the panel.
+                app.pointer_message(&event, now)?;
+                assert_eq!(
+                    app.stage.arbiter().decision().expanded.as_ref(),
+                    Some(&owner)
+                );
+                keyboard::tests::FOREGROUND.set(Some(external.window));
+            }
+            Ok(external)
+        },
+        |_| {},
+    )
+}
+
+fn fail_next_hook() -> impl FnOnce() {
+    // 在鼠标钩子已安装后失败，等工作线程清理完毕再让消息泵消费错误。
+    let (tx, worker) = mpsc::channel();
+    hook::tests::BEFORE_INSTALL.set(Some(Box::new(move || {
+        hook::tests::FAIL_INSTALL.set(true);
+        tx.send(hook::tests::current_worker()).unwrap();
+    })));
+    move || hook::tests::assert_exited(worker.recv_timeout(Duration::from_secs(5)).unwrap())
+}
+
+#[test]
+fn failed_hook_install_cancels_the_interaction_and_keeps_the_pump_alive() -> Result<(), Error> {
+    desktop_fixture(
+        vec![],
+        |app, name| {
+            let external = super::win_events::Source::on_desktop(app.input_window.0, Some(name))?;
+            keyboard::tests::FOREGROUND.set(Some(external.window));
+            let mut now = Duration::ZERO;
+            app.stage.handle(activity("first", 1), now);
+            settle(&mut app.stage, &mut now);
+            app.draw(false, now)?;
+            let anchor = app.stage.frame().blobs[0].contour.center;
+            let (_tx, rx) = mailbox::channel()?;
+            let start = Instant::now() - now;
+            enum Interaction {
+                Menu,
+                Navigation,
+                Expansion,
+            }
+            use Interaction::*;
+            for mode in [Menu, Navigation, Expansion] {
+                let wait_for_failure = fail_next_hook();
+                match mode {
+                    Menu => {
+                        app.pointer_message(&mouse(app, WM_RBUTTONDOWN, anchor), now)?;
+                        app.pointer_message(&mouse(app, WM_RBUTTONUP, anchor), now)?;
+                        let row = app.stage.menu().unwrap().bounds.midpoint();
+                        app.pointer_message(&mouse(app, WM_LBUTTONDOWN, row), now)?;
+                        assert!(app.captured.is_some() && app.region.has_menu());
+                    }
+                    Navigation => {
+                        app.begin_navigation(now)?;
+                        assert_eq!(keyboard::foreground_window(), app.input_window.0);
+                    }
+                    Expansion => {
+                        app.pointer_message(&mouse(app, WM_LBUTTONDOWN, anchor), now)?;
+                        app.pointer_message(&mouse(app, WM_LBUTTONUP, anchor), now)?;
+                    }
+                }
+                wait_for_failure();
+                assert!(app.messages(&rx, start, &mut |_| {})?);
+                assert!(app.hook.is_none() && app.captured.is_none());
+                assert!(!app.stage.menu_open() && !app.region.has_menu());
+                assert!(!app.stage.navigating() && app.keyboard_focus.is_none());
+                assert_eq!(keyboard::foreground_window(), external.window);
+                // SAFETY: 本线程不再持有指针捕获。
+                assert_ne!(unsafe { GetCapture() }, app.input_window.0);
+            }
+            assert!(app.user_expanded());
+            app.advance(0., now)?;
+            assert!(app.hook.is_none());
+            app.stage.handle(Input::OutsideDown, now);
+            app.sync_hook(now)?;
+            app.begin_navigation(now)?;
+            assert!(app.hook.is_some() && app.stage.navigating());
+            app.stage.handle(Input::EndNavigation, now);
+            app.sync_hook(now)?;
+            Ok(external)
+        },
+        |_| {},
+    )
+}
+
+#[test]
+fn failed_hook_install_during_navigation_keeps_prominent_until_timeout() -> Result<(), Error> {
+    desktop_fixture(
+        vec![],
+        |app, name| {
+            let external = win_events::Source::on_desktop(app.input_window.0, Some(name))?;
+            keyboard::tests::FOREGROUND.set(Some(external.window));
+            let (_tx, rx) = mailbox::channel()?;
+            let start = Instant::now();
+            let mut policy = PluginPolicy::default();
+            policy.channels.insert(
+                "urgent".into(),
+                ChannelPolicy::Alert {
+                    level: InterruptionLevel::Prominent,
+                    enabled: true,
+                },
+            );
+            app.stage
+                .handle(Input::Configure("region".into(), policy), start.elapsed());
+            let id = win_events::push_alert(app, "alarm", "urgent", start.elapsed());
+            let owner = Owner::Alert(id.clone());
+            let deadline = app.stage.arbiter().next_deadline().unwrap();
+            // 第一次在 Alert 展开时失败，第二次由用户主动进入导航触发。
+            for navigate in [false, true] {
+                let wait_for_failure = fail_next_hook();
+                if navigate {
+                    app.begin_navigation(start.elapsed())?;
+                    assert!(app.stage.navigating());
+                } else {
+                    app.sync_hook(start.elapsed())?;
+                }
+                wait_for_failure();
+                assert!(app.messages(&rx, start, &mut |_| {})?);
+                win_events::assert_alert_stays(app, &owner, deadline);
+                assert!(!app.stage.navigating() && app.keyboard_focus.is_none());
+                assert_eq!(keyboard::foreground_window(), external.window);
+                assert!(app.hook.is_none());
+            }
+            app.stage.expire(deadline);
+            assert_eq!(win_events::ended(app), [(id, AlertEndReason::Timeout)]);
+            Ok(external)
+        },
+        |_| {},
+    )
+}
+
+#[test]
+fn retrying_a_real_hotkey_conflict_swaps_the_binding_only_after_release() -> Result<(), Error> {
+    use crate::HotkeyStatus;
+    desktop_fixture(
+        vec![],
+        |app, _| {
+            let (tx, rx) = mailbox::channel()?;
+            app.hotkeys = Some(Hotkeys::default());
+            let original = "Ctrl+Alt+Shift+F23".parse().unwrap();
+            let requested = "Ctrl+Alt+Shift+F24".parse().unwrap();
+            let config = |binding| HotkeyConfig {
+                enabled: true,
+                binding,
+            };
+            app.configure_hotkey(config(original), &rx);
+            assert_eq!(tx.hotkey_status(), HotkeyStatus::Registered(original));
+            let occupied = Registration::new(app.render_window.0, 3, requested)?;
+            app.configure_hotkey(config(requested), &rx);
+            assert_eq!(
+                tx.hotkey_status(),
+                HotkeyStatus::Conflict {
+                    requested,
+                    active: Some(original)
+                }
+            );
+            assert!(Registration::new(app.render_window.0, 4, original).is_err());
+            drop(occupied);
+            app.configure_hotkey(config(requested), &rx);
+            assert_eq!(tx.hotkey_status(), HotkeyStatus::Registered(requested));
+            let _released = Registration::new(app.render_window.0, 4, original)?;
+            Ok(())
+        },
+        |_| {},
+    )
+}
+
+#[test]
+fn failed_foreground_return_releases_focus_and_rejects_unavailable_windows() -> Result<(), Error> {
+    desktop_fixture(
+        vec![],
+        |app, name| {
+            app.set_windows_visible(true)?;
+            let input = app.input_window.0;
+            let source = super::win_events::Source::on_desktop(input, Some(name))?;
+            let previous = source.window;
+            let enter = || {
+                assert!(crate::monitor::external_window(previous).is_some());
+                keyboard::tests::FOREGROUND.set(Some(previous));
+                let focus = KeyboardFocus::enter(input).unwrap().unwrap();
+                // SAFETY: 私有桌面只替代前台授权，活动窗口和焦点都由本线程的 USER32 队列维护。
+                assert_eq!(unsafe { GetActiveWindow() }, input);
+                focus
+            };
+            let exit = |focus| {
+                drop(focus);
+                assert_ne!(keyboard::foreground_window(), previous);
+                // SAFETY: 私有桌面没有系统前台，检查本线程的键盘焦点和输入窗样式。
+                unsafe {
+                    assert_ne!(GetFocus(), input);
+                    assert!(IsWindowVisible(input).as_bool());
+                    assert_ne!(
+                        GetWindowLongPtrW(input, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0,
+                        0
+                    );
+                }
+            };
+
+            let focus = enter();
+            keyboard::tests::DENY_FOREGROUND.set(true);
+            exit(focus);
+            keyboard::tests::DENY_FOREGROUND.set(false);
+
+            for state in [SW_HIDE, SW_SHOWMINNOACTIVE] {
+                let focus = enter();
+                // SAFETY: 仅切换同一私有桌面中协作子进程的测试窗口。
+                unsafe {
+                    let _ = ShowWindow(previous, state);
+                }
+                exit(focus);
+                // SAFETY: 恢复测试窗口，供下一种失效情形使用。
+                unsafe {
+                    let _ = ShowWindow(previous, SW_SHOWNOACTIVATE);
+                }
+            }
+
+            let focus = enter();
+            source.cloak(true)?;
+            exit(focus);
+            source.cloak(false)?;
+
+            let focus = enter();
+            drop(source);
+            exit(focus);
+            Ok(())
+        },
+        |_| {},
+    )
+}
+
+#[test]
+fn navigation_returns_the_external_foreground_and_resumes_infinite_idle_wait() -> Result<(), Error>
+{
+    fn press(s: &Sample<'_>, key: VIRTUAL_KEY) {
+        // SAFETY: The UI thread owns this private input HWND and queues only a scalar VK.
+        unsafe { PostMessageW(Some(s.input), WM_KEYDOWN, WPARAM(key.0 as usize), LPARAM(0)) }
+            .unwrap();
+    }
+    desktop_fixture(
+        vec![activity("first", 1)],
+        |app, name| {
+            let fixture = super::win_events::Source::on_desktop(app.input_window.0, Some(name))?;
+            keyboard::tests::FOREGROUND.set(Some(fixture.window));
+            Ok(fixture)
+        },
+        |desktop| {
+            let previous = desktop.until(|s| {
+                settled(s).then(|| {
+                    // SAFETY: This desktop contains just the host and the cooperative external process.
+                    unsafe {
+                        let external =
+                            FindWindowW(w!("Island.Blob"), w!("Island external WinEvent source"))
+                                .unwrap();
+                        assert_eq!(keyboard::foreground_window(), external);
+                        assert_ne!(
+                            GetWindowLongPtrW(s.input, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0,
+                            0
+                        );
+                        external.0 as usize
+                    }
+                })
+            });
+            let menu_start = desktop.read(|s| {
+                let anchor = s.stage.frame().blobs[0].contour.center;
+                s.right_press(anchor).unwrap();
+                s.right_release(anchor).unwrap();
+                (s.stats.frame, s.stats.dropped)
+            });
+            desktop.until(move |s| {
+                let menu = s.stage.menu()?;
+                (menu.opacity == 1.).then(|| {
+                    eprintln!(
+                        "menu_frames={} missed_periods={}",
+                        s.stats.frame - menu_start.0,
+                        s.stats.dropped - menu_start.1
+                    );
+                    let center = menu.bounds.midpoint();
+                    assert!(in_region(s, center));
+                    // SAFETY: The real mouse menu and the nonactivating input popup share this HWND.
+                    unsafe {
+                        assert_eq!(keyboard::foreground_window().0 as usize, previous);
+                        assert_eq!(
+                            SendMessageW(s.input, WM_MOUSEACTIVATE, None, None).0,
+                            MA_NOACTIVATE as isize
+                        );
+                    }
+                    press(s, VK_ESCAPE);
+                })
+            });
+            let ring_start = desktop.until(|s| {
+                (!s.stage.menu_open() && settled(s)).then_some((s.stats.frame, s.stats.dropped))
+            });
+            desktop.input.send(Input::BeginNavigation).unwrap();
+            desktop.until(move |s| {
+                (s.stage.navigating() && settled(s)).then(|| {
+                    eprintln!(
+                        "focus_frames={} missed_periods={}",
+                        s.stats.frame - ring_start.0,
+                        s.stats.dropped - ring_start.1
+                    );
+                    assert!(s.stage.focus_ring().is_some());
+                    // SAFETY: These messages exercise keyboard routing on the private input HWND.
+                    unsafe {
+                        assert_eq!(keyboard::foreground_window(), s.input);
+                        assert_eq!(GetFocus(), s.input);
+                        assert_eq!(
+                            GetWindowLongPtrW(s.input, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0,
+                            0
+                        );
+                    }
+                    press(s, VK_RETURN);
+                })
+            });
+            desktop.until(|s| (is_open(s) && settled(s)).then_some(()));
+            desktop
+                .input
+                .send(Input::Key(NavigationKey::ContextMenu))
+                .unwrap();
+            desktop.until(|s| {
+                s.stage.menu().map(|menu| {
+                    assert_eq!(menu.selected, Some(0));
+                    press(s, VK_DOWN);
+                })
+            });
+            desktop.until(|s| (s.stage.menu()?.selected == Some(1)).then(|| press(s, VK_ESCAPE)));
+            desktop.until(move |s| {
+                (!s.stage.menu_open()).then(|| {
+                    assert!(!s.stage.navigating() && !is_open(s) && s.stage.focus_ring().is_none());
+                    // SAFETY: Observe the foreground return in the first pump iteration after Esc.
+                    unsafe {
+                        assert_eq!(keyboard::foreground_window().0 as usize, previous);
+                        assert_ne!(
+                            GetWindowLongPtrW(s.input, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0,
+                            0
+                        );
+                    }
+                })
+            });
+            idle_second(desktop, false);
+            desktop.input.send(Input::BeginNavigation).unwrap();
+            desktop.until(|s| s.stage.navigating().then(|| press(s, VK_APPS)));
+            desktop.until(move |s| {
+                (!s.stage.navigating()).then(|| {
+                    assert!(!s.stage.menu_open());
+                    assert_eq!(keyboard::foreground_window().0 as usize, previous);
+                })
+            });
+            desktop.input.send(Input::BeginNavigation).unwrap();
+            let switched_to = desktop.until(|s| {
+                s.stage.navigating().then(|| {
+                    // SAFETY: 模拟切到子进程的另一可见窗口，随后由 USER32 发送 WM_KILLFOCUS。
+                    unsafe {
+                        let sibling =
+                            FindWindowW(w!("Island.Blob"), w!("Island external WinEvent sibling"))
+                                .unwrap();
+                        let _ = ShowWindow(sibling, SW_SHOWNA);
+                        keyboard::tests::FOREGROUND.set(Some(sibling));
+                        SetFocus(None).unwrap();
+                        sibling.0 as usize
+                    }
+                })
+            });
+            assert_ne!(switched_to, previous);
+            desktop.until(move |s| {
+                (!s.stage.navigating() && settled(s)).then(|| {
+                    assert!(s.stage.focus_ring().is_none());
+                    assert_eq!(keyboard::foreground_window().0 as usize, switched_to);
+                })
+            });
+            desktop.input.send(Input::BeginNavigation).unwrap();
+            desktop.until(|s| {
+                s.stage.navigating().then(|| {
+                    // SAFETY: Post the same system-key message as Alt+F4 to the private input popup.
+                    unsafe {
+                        PostMessageW(
+                            Some(s.input),
+                            WM_SYSKEYDOWN,
+                            WPARAM(VK_F4.0 as usize),
+                            LPARAM(1 << 29),
+                        )
+                    }
+                    .unwrap();
+                })
+            });
+            desktop.until(move |s| {
+                (!s.stage.navigating() && settled(s)).then(|| {
+                    assert_eq!(keyboard::foreground_window().0 as usize, switched_to);
+                })
+            });
+            desktop.input.send(Input::BeginNavigation).unwrap();
+            desktop.until(|s| s.stage.navigating().then_some(()));
+            desktop.input.send(Input::OutsideDown).unwrap();
+            desktop.until(move |s| {
+                (!s.stage.navigating() && settled(s)).then(|| {
+                    assert_eq!(keyboard::foreground_window().0 as usize, switched_to);
+                })
+            });
+        },
+    )
 }
 
 fn contour(s: &Sample<'_>, id: BlobId) -> Rect {
@@ -285,10 +765,11 @@ fn idle_second(desktop: &Desktop, expanded: bool) -> (u64, u64) {
     let (start, frames, presents, before, messages) = desktop
         .until(move |s| (WAITS.get().mailbox_wakes > mailbox && settled(s)).then(|| snapshot(s)));
     thread::sleep(Duration::from_secs(1));
-    let (end, frames_after, presents_after, after, messages_after) = desktop.read(move |s| {
-        assert_eq!(is_open(s), expanded);
-        snapshot(s)
-    });
+    let ((end, frames_after, presents_after, after, messages_after), last) =
+        desktop.read(move |s| {
+            assert_eq!(is_open(s), expanded);
+            (snapshot(s), LAST_MESSAGE.get())
+        });
     assert!(end - start >= Duration::from_secs(1));
     let infinite = after.infinite - before.infinite;
     assert!(
@@ -302,7 +783,11 @@ fn idle_second(desktop: &Desktop, expanded: bool) -> (u64, u64) {
     );
     // USER32 can also signal its queue for system work with no MSG to remove.
     // The only actual message in the interval must be the controller's final OBSERVE.
-    assert_eq!(messages_after - messages, 1, "unexpected idle UI message");
+    assert_eq!(
+        messages_after - messages,
+        1,
+        "unexpected idle UI message {last:#x}"
+    );
     assert_eq!(
         (after.finite, after.timeouts),
         (before.finite, before.timeouts)

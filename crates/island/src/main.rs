@@ -80,7 +80,7 @@ fn main() -> Result<()> {
         }
         let mut probe = test.then(|| Probe::new(smoke));
         options.probe = probe.as_mut().map(|p| p as &mut dyn DesktopProbe);
-        island_win::run(options, |out| demo::connect(out, test))?;
+        demo::run(options, test)?;
         if let Some(p) = probe {
             p.export()?;
         }

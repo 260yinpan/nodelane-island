@@ -62,6 +62,8 @@ pub struct ChannelOverride {
 
 #[derive(Clone, Debug)]
 pub struct PluginPolicy {
+    /// Display name from the plugin Header. Unnamed plugins use their id.
+    pub name: Option<Arc<str>>,
     pub enabled: bool,
     pub priority: Option<u8>,
     pub channels: BTreeMap<Arc<str>, ChannelPolicy>,
@@ -71,6 +73,7 @@ pub struct PluginPolicy {
 impl Default for PluginPolicy {
     fn default() -> Self {
         Self {
+            name: None,
             enabled: true,
             priority: None,
             channels: BTreeMap::new(),
@@ -255,6 +258,38 @@ impl Arbiter {
     }
     pub fn activity(&self, id: &ActivityId) -> Option<&ActivitySnapshot> {
         self.activities.get(id).map(|a| a.snapshot.as_ref())
+    }
+
+    pub(crate) fn plugin_name<'a>(&'a self, id: &'a Arc<str>) -> &'a Arc<str> {
+        self.policies
+            .get(id)
+            .and_then(|p| p.name.as_ref())
+            .unwrap_or(id)
+    }
+
+    /// Use the same implicit Channel fallback and effective policy as arbitration.
+    pub(crate) fn channel(&self, owner: &Owner) -> Option<(ChannelId, ChannelPolicy)> {
+        let (id, requested, kind) = match owner {
+            Owner::Activity(id) => (id, &self.activity(id)?.channel, Kind::Activity),
+            Owner::Alert(id) => (id, &self.alert(id)?.0.channel, Kind::Alert),
+            Owner::Overflow(_) => return None,
+        };
+        let resolved = resolve(&self.policies, id, requested, kind);
+        if id.plugin.as_ref() == HOST_ALERT_CHANNEL && resolved.name == HOST_ALERT_CHANNEL {
+            return None;
+        }
+        let channel = if resolved.name == requested.as_ref() {
+            requested.clone()
+        } else {
+            resolved.name.into()
+        };
+        Some((
+            ChannelId {
+                plugin: id.plugin.clone(),
+                channel,
+            },
+            resolved.policy,
+        ))
     }
     pub(crate) fn enabled(&self, id: &ActivityId) -> bool {
         self.activities

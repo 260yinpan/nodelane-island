@@ -1,9 +1,9 @@
-use crate::Error;
+use crate::{Error, HotkeyStatus};
 use island_core::stage::Input;
 use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
@@ -26,6 +26,7 @@ pub struct InputSender {
 struct Wake {
     event: OwnedHandle,
     quitting: AtomicBool,
+    hotkey: Mutex<HotkeyStatus>,
 }
 
 impl Wake {
@@ -37,6 +38,10 @@ impl Wake {
 }
 
 impl InputSender {
+    pub fn hotkey_status(&self) -> HotkeyStatus {
+        *self.wake.hotkey.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn send(&self, input: Input) -> Result<(), Error> {
         self.queue
             .send(input)
@@ -57,6 +62,10 @@ pub(crate) struct InputReceiver {
 }
 
 impl InputReceiver {
+    pub fn publish_hotkey(&self, status: HotkeyStatus) {
+        *self.wake.hotkey.lock().unwrap_or_else(|e| e.into_inner()) = status;
+    }
+
     pub fn quitting(&self) -> bool {
         self.wake.quitting.load(Ordering::Acquire)
     }
@@ -74,6 +83,7 @@ pub(crate) fn channel() -> Result<(InputSender, InputReceiver), Error> {
     let wake = Arc::new(Wake {
         event,
         quitting: AtomicBool::new(false),
+        hotkey: Mutex::default(),
     });
     let (queue, rx) = mpsc::sync_channel(64);
     Ok((

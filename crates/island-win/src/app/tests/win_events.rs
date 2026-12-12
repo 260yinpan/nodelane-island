@@ -8,8 +8,10 @@ use std::{
 use windows::Win32::{System::Threading::CREATE_NO_WINDOW, UI::Accessibility::NotifyWinEvent};
 
 const EVENT_SOURCE: &str = "ISLAND_TEST_EXTERNAL_WINEVENT_SOURCE";
+const FOCUS_DESKTOP: &str = "ISLAND_TEST_FOCUS_DESKTOP";
 const READY: u32 = WM_APP + 40;
 const SENT: u32 = WM_APP + 41;
+const CLOAK: u32 = WM_APP + 42;
 const EMIT: u32 = WM_APP + 50;
 const THREAD_MESSAGES: HWND = HWND(-1isize as *mut _);
 const EVENTS: [u32; 5] = [
@@ -56,6 +58,25 @@ fn receive(hwnd: HWND, first: u32, last: u32) -> MSG {
 }
 
 fn serve(parent: HWND) -> Result<(), Error> {
+    let desktop = env::var_os(FOCUS_DESKTOP)
+        .map(|name| {
+            use windows::{
+                Win32::System::StationsAndDesktops::*,
+                core::{HSTRING, Owned},
+            };
+            // SAFETY: This fresh fixture thread has no HWND yet. Its parent retains the desktop.
+            unsafe {
+                let desktop = Owned::new(OpenDesktopW(
+                    &HSTRING::from(name),
+                    Default::default(),
+                    false,
+                    GENERIC_ALL.0,
+                )?);
+                SetThreadDesktop(*desktop)?;
+                Ok::<_, Error>(desktop)
+            }
+        })
+        .transpose()?;
     let _apartment = init_desktop()?;
     let window = Window::new(
         w!("Island external WinEvent source"),
@@ -67,6 +88,9 @@ fn serve(parent: HWND) -> Result<(), Error> {
         WINDOW_EX_STYLE(0),
         RECT::default(),
     )?;
+    if desktop.is_some() {
+        window.visible(true);
+    }
     post(parent, READY, window.0.0 as usize, sibling.0.0 as isize)?;
     let mut msg = MSG::default();
     loop {
@@ -76,7 +100,20 @@ fn serve(parent: HWND) -> Result<(), Error> {
             0 => return Ok(()),
             _ => {}
         }
-        if msg.hwnd == window.0
+        if msg.hwnd == window.0 && msg.message == CLOAK {
+            use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+            let value = BOOL(msg.wParam.0 as i32);
+            // SAFETY: DWM 只允许窗口所属进程设置 DWMWA_CLOAK，传入一个有效 BOOL。
+            unsafe {
+                DwmSetWindowAttribute(
+                    window.0,
+                    DWMWA_CLOAK,
+                    (&raw const value).cast(),
+                    size_of::<BOOL>() as u32,
+                )?;
+            }
+            post(parent, SENT, window.0.0 as usize, CLOAK as isize)?;
+        } else if msg.hwnd == window.0
             && let Some(event) = msg.message.checked_sub(EMIT).filter(|e| EVENTS.contains(e))
         {
             let target = HWND(msg.lParam.0 as *mut _);
@@ -92,16 +129,24 @@ fn serve(parent: HWND) -> Result<(), Error> {
     }
 }
 
-struct Source {
+pub(super) struct Source {
     process: Child,
     parent: HWND,
-    window: HWND,
-    sibling: HWND,
+    pub(super) window: HWND,
+    pub(super) sibling: HWND,
 }
 
 impl Source {
     fn start(parent: HWND) -> Result<Self, Error> {
-        let process = Command::new(env::current_exe()?)
+        Self::on_desktop(parent, None)
+    }
+
+    pub(super) fn on_desktop(parent: HWND, desktop: Option<&str>) -> Result<Self, Error> {
+        let mut command = Command::new(env::current_exe()?);
+        if let Some(name) = desktop {
+            command.env(FOCUS_DESKTOP, name);
+        }
+        let process = command
             .args([
                 "--exact",
                 concat!(
@@ -160,6 +205,12 @@ impl Source {
 
     fn window_event(&self, event: u32) -> Result<(), Error> {
         self.emit(self.window, event, OBJID_WINDOW, CHILDID_SELF)
+    }
+
+    pub(super) fn cloak(&self, enabled: bool) -> Result<(), Error> {
+        post(self.window, CLOAK, enabled as usize, 0)?;
+        assert_eq!(receive(self.parent, SENT, SENT).lParam.0, CLOAK as isize);
+        Ok(())
     }
 }
 
@@ -438,7 +489,7 @@ fn bounds(app: &App, id: BlobId) -> island_core::view::Rect {
         .rect()
 }
 
-fn push_alert(app: &mut App, name: &str, channel: &str, now: Duration) -> AlertId {
+pub(super) fn push_alert(app: &mut App, name: &str, channel: &str, now: Duration) -> AlertId {
     let id = AlertId::new("region", name);
     let mut alert = AlertSnapshot::new(id.clone(), ActivityViews::default());
     alert.channel = channel.into();
@@ -607,7 +658,7 @@ fn check_filters(
     Ok(())
 }
 
-fn ended(app: &mut App) -> Vec<(AlertId, AlertEndReason)> {
+pub(super) fn ended(app: &mut App) -> Vec<(AlertId, AlertEndReason)> {
     app.stage
         .drain_events()
         .filter_map(|event| match event {
@@ -617,7 +668,7 @@ fn ended(app: &mut App) -> Vec<(AlertId, AlertEndReason)> {
         .collect()
 }
 
-fn assert_alert_stays(app: &mut App, owner: &Owner, deadline: Duration) {
+pub(super) fn assert_alert_stays(app: &mut App, owner: &Owner, deadline: Duration) {
     assert_eq!(
         app.stage.arbiter().decision().expanded.as_ref(),
         Some(owner)

@@ -1,6 +1,39 @@
 use super::*;
 
 impl<M: TextMeasurer> Stage<M> {
+    pub(super) fn return_to_dock(&mut self, group: GroupId) {
+        let Some(saved) = self.placements.remove(&group) else {
+            return;
+        };
+        if matches!(&self.arbiter.decision().expanded, Some(Owner::Activity(id)) if saved.members.contains(id))
+        {
+            self.arbiter.close(self.now);
+            self.stationary_click = None;
+        }
+        // A Segment torn out under capture still belongs to the saved group
+        // until release. Its captured Blob must take part in the same return.
+        let torn = self
+            .drag
+            .take_if(|d| d.members.iter().any(|id| saved.members.contains(id)));
+        self.arbiter.insert_in_dock(&saved.members, None);
+        for id in std::iter::once(group).chain(torn.map(|drag| drag.id).filter(|id| *id != group)) {
+            if let Some(body) = self.body_mut(&BlobId::Anchor(Anchor::Detached(id)))
+                && body.presence != Presence::Retiring
+            {
+                body.merge_into = Some(Anchor::Dock);
+            }
+        }
+        self.update_parking();
+        self.publish_placements();
+        self.sync(None);
+    }
+
+    pub(super) fn publish_placements(&mut self) {
+        self.events.push(StageEvent::Placements(
+            self.placements.values().cloned().collect(),
+        ));
+    }
+
     pub(super) fn new_group(&mut self) -> GroupId {
         self.order += 1;
         GroupId(self.order)

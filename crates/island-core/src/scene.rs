@@ -39,6 +39,64 @@ pub struct Segment<'a> {
     pub surface_alpha: f32,
 }
 
+/// The host menu in screen DIP. Scale both the surface and its rows about the
+/// center of the unscaled bounds. Labels live for the duration of the menu.
+#[derive(Clone, Copy, Debug)]
+pub struct MenuSnapshot<'a> {
+    pub bounds: Rect,
+    pub radius: f32,
+    pub padding: f32,
+    pub row_height: f32,
+    pub scale: f32,
+    pub opacity: f32,
+    pub labels: &'a [std::sync::Arc<str>],
+    pub selected: Option<usize>,
+    pub pressed: Option<usize>,
+}
+
+impl MenuSnapshot<'_> {
+    pub fn row_rect(&self, index: usize) -> Rect {
+        Rect::new(
+            self.bounds.x + self.padding,
+            self.bounds.y + self.padding + index as f32 * self.row_height,
+            (self.bounds.width - 2. * self.padding).max(0.),
+            self.row_height,
+        )
+    }
+
+    /// The exact animated input contour, shared with the native input region.
+    pub fn hit_contour(&self) -> Contour {
+        Contour::new(
+            crate::motion::scaled(self.bounds, self.bounds.midpoint(), self.scale),
+            self.radius * self.scale,
+            2.,
+        )
+    }
+
+    pub(crate) fn row_at(&self, point: Point) -> Option<usize> {
+        if self.hit_contour().sdf(point) > 0. {
+            return None;
+        }
+        let center = self.bounds.midpoint();
+        let x = center.x + (point.x - center.x) / self.scale;
+        let y = center.y + (point.y - center.y) / self.scale;
+        (0..self.labels.len()).find(|&i| {
+            let row = self.row_rect(i);
+            x >= row.x && x < row.right() && y >= row.y && y < row.bottom()
+        })
+    }
+}
+
+/// Centerline of the concentric keyboard focus stroke in screen DIP.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FocusRing {
+    pub contour: Contour,
+    /// Whole-Blob contours share that Blob's physical pixel alignment.
+    pub outline_of: Option<BlobId>,
+    pub width: f32,
+    pub opacity: f32,
+}
+
 pub(crate) struct SegmentMotion {
     pub owner: Owner,
     pub kind: SegmentKind,

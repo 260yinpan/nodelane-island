@@ -5,13 +5,15 @@ mod dll_edits;
 mod fs_retry;
 #[path = "supervisor/grace.rs"]
 mod grace;
+#[path = "supervisor/menu.rs"]
+mod menu;
 #[path = "common/native_fixture.rs"]
 mod native_fixture;
 #[path = "supervisor/prefs.rs"]
 mod prefs;
 
 use island_core::{
-    MonitorPolicy, Stage,
+    HotkeyConfig, MonitorPolicy, Stage,
     activity::{HostCommand, InterruptionLevel, Presentation, Residency},
     geometry::Viewport,
     layout::Monospace,
@@ -193,6 +195,15 @@ fn safe_mode_retry_keeps_config_and_rearms_the_five_second_health_window() {
         matches!(&scan.plugins[1].health, PluginHealth::SafeMode { reason, module_path: None } if reason.contains("初始化"))
     );
     assert!(scan.plugins[1].spec.policy.enabled);
+    // 隔离期间收到菜单操作，舞台仍应看到禁用策略，不能把配置中的启用状态透传过去。
+    supervisor.set_residency(
+        island_core::activity::ChannelId::new("suspect", "default"),
+        Residency::OnDemand,
+    );
+    rt.until(
+        |i| matches!(i, Input::Configure(id, policy) if &**id == "suspect" && !policy.enabled),
+    );
+    assert!(rt.routes.generation("suspect").is_none());
     assert!(
         matches!(scan.rejected[0].health(), PluginHealth::Unloaded { path, .. } if path.ends_with("broken.lua"))
     );
@@ -558,8 +569,7 @@ fn check_invalid_display_edits(root: &Path) {
         "sample",
         "island.activity {priority=12}",
     );
-    let policies =
-        "monitor_policy = 'cursor'\nreduced_motion = 'reduced'\nfullscreen_hide = false\n";
+    let policies = "monitor_policy = 'cursor'\nreduced_motion = 'reduced'\nfullscreen_hide = false\nhotkey = 'Ctrl+Alt+Space'\nhotkey_enabled = false\n";
     let settings = |priority| format!("[plugins.sample]\npriority = {priority}\n");
     let mut other = settings(40);
     fs::write(&file, format!("{policies}{other}")).unwrap();
@@ -567,6 +577,8 @@ fn check_invalid_display_edits(root: &Path) {
     let mut stage = fullscreen_stage();
     let mut now = SECOND;
     let initial = rt.until(|i| upsert(i, "sample", 12));
+    assert!(initial.iter().any(|i| matches!(i, Input::Hotkey(c)
+        if !c.enabled && c.binding == "Ctrl+Alt+Space".parse().unwrap())));
     assert_eq!(
         apply_display_inputs(&mut stage, initial, now),
         (Some(Cursor), Some(Reduced), Some(false))
@@ -608,8 +620,10 @@ fn check_invalid_display_edits(root: &Path) {
         other = settings(revision);
         fs::write(&file, format!("{policies}{other}")).unwrap();
         now += SECOND;
+        let repaired = configured(revision);
+        assert!(!repaired.iter().any(|i| matches!(i, Input::Hotkey(_))));
         assert_eq!(
-            apply_display_inputs(&mut stage, configured(revision), now),
+            apply_display_inputs(&mut stage, repaired, now),
             (None, None, None)
         );
         assert!(!stage.arbiter().hidden(), "fullscreen Dock after {marker}");
@@ -620,6 +634,11 @@ fn check_invalid_display_edits(root: &Path) {
     fs::write(&file, &other).unwrap();
     let mut inputs = rt.until(|i| matches!(i, Input::FullscreenHide(true)));
     inputs.extend(configured(43));
+    assert!(
+        inputs
+            .iter()
+            .any(|i| matches!(i, Input::Hotkey(c) if *c == HotkeyConfig::default()))
+    );
     now += SECOND;
     assert_eq!(
         apply_display_inputs(&mut stage, inputs, now),
@@ -738,6 +757,9 @@ fn child_entry() {
     let root = PathBuf::from(std::env::var_os("ISLAND_SUPERVISOR_ROOT").unwrap());
     if case == "invalid-display-edits" {
         return check_invalid_display_edits(&root);
+    }
+    if case == "invalid-hotkey" {
+        return menu::check_invalid_hotkey(&root);
     }
     // SAFETY: This disposable child owns its process-wide Windows error-dialog policy.
     unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };

@@ -8,13 +8,14 @@ struct Blob {
 };
 struct Coupling { uint a, b; float k; uint layer; };
 cbuffer Scene : register(b0) {
-    uint count, groups, links, high_contrast;
+    uint count, groups, links, raster_pass;
     float3 window_rgb;
     float stroke_width;
     Blob blobs[8];
     Coupling edges[7];
 };
 Texture2DArray<float4> content : register(t0);
+static const uint HIGH_CONTRAST_CLUSTER = 1, FOCUS_RING = 2, MENU = 3;
 
 float4 vertex(uint id : SV_VertexID) : SV_Position {
     float2 uv = float2((id << 1) & 2, id & 2);
@@ -48,6 +49,18 @@ float3 bridge(float3 a, float3 b, float k, float h) {
 }
 
 float4 pixel(float4 position : SV_Position) : SV_Target {
+    // These top-level visuals are outside the cluster silhouette mask.
+    if (raster_pass == FOCUS_RING) {
+        Blob ring = blobs[0];
+        float d = distance_px(contour(position.xy - ring.center, ring));
+        float alpha = coverage(abs(d) - stroke_width * 0.5) * ring.opacity * ring.stroke.a;
+        return float4(ring.stroke.rgb, 1) * alpha;
+    }
+    if (raster_pass == MENU) {
+        // Composite the menu (including its text) at group opacity.
+        return content.Load(int4(position.xy, 0, 0)) * blobs[0].opacity;
+    }
+    bool high_contrast = raster_pass == HIGH_CONTRAST_CLUSTER;
     float3 distances[8], strokes[8];
     float opacities[8];
     float4 result = 0;

@@ -4,7 +4,7 @@ use super::{
     setting_from_toml, setting_to_toml,
 };
 use island_core::{
-    MonitorPolicy,
+    HotkeyConfig, MonitorPolicy,
     activity::{
         ChannelPolicy, DEFAULT_ACTIVITY_CHANNEL, DEFAULT_ALERT_CHANNEL, HOST_ALERT_CHANNEL,
         InterruptionLevel, Residency,
@@ -20,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use toml::Table;
+use toml::{Spanned, Table, Value};
 use toml_edit::{ImDocument, Item};
 use tracing::warn;
 
@@ -34,6 +34,8 @@ pub(super) struct Config {
     #[serde(default, with = "MotionPolicy")]
     pub reduced_motion: ReducedMotionPolicy,
     pub fullscreen_hide: Option<bool>,
+    hotkey_enabled: Option<Spanned<Value>>,
+    hotkey: Option<Spanned<Value>>,
     #[serde(skip)]
     plugins: Option<Item>,
     #[serde(skip)]
@@ -67,6 +69,33 @@ struct PluginConfig {
 }
 
 impl Config {
+    pub(super) fn hotkey(&self) -> Result<HotkeyConfig, ReadError> {
+        let mut config = HotkeyConfig::default();
+        let line = |field: &Spanned<Value>| line_at(&self.source, 1, field.span().start);
+        if let Some(field) = &self.hotkey_enabled {
+            let value = field.get_ref();
+            config.enabled = value.as_bool().ok_or_else(|| {
+                ReadError::at(
+                    line(field),
+                    format!("hotkey_enabled expects a boolean, got {}", value.type_str()),
+                )
+            })?;
+        }
+        if let Some(field) = &self.hotkey {
+            let value = field.get_ref();
+            let text = value.as_str().ok_or_else(|| {
+                ReadError::at(
+                    line(field),
+                    format!("hotkey expects a string, got {}", value.type_str()),
+                )
+            })?;
+            config.binding = text.parse().map_err(|error| {
+                ReadError::at(line(field), format!("invalid hotkey {text:?}: {error}"))
+            })?;
+        }
+        Ok(config)
+    }
+
     pub(super) fn read(path: &Path) -> Result<Self, ReadError> {
         let mut source = match super::read_source(path) {
             Ok(source) => source,

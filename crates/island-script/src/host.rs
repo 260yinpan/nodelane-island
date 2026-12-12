@@ -535,6 +535,7 @@ impl PluginRouter {
                 self.set_placements(&groups);
                 true
             }
+            StageEvent::Menu(_) => false,
         }
     }
 }

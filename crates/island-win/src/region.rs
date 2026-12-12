@@ -110,32 +110,7 @@ impl Shape {
             let part = match shape {
                 Footprint::Moving(r) => Region::new(*r)?,
                 Footprint::Exact(c) => {
-                    rows.clear();
-                    let bounds = client_rect(d, c.rect());
-                    for y in bounds.top..bounds.bottom {
-                        let py = (d.work.top - d.rect.top + y) as f32 + 0.5;
-                        let b = c.blob;
-                        let edge = ((py / d.scale - c.center.y).abs()
-                            - (b.height * 0.5 - b.radius))
-                            .max(0.);
-                        if edge > b.radius {
-                            continue;
-                        }
-                        let arc = if edge == 0. {
-                            b.radius
-                        } else {
-                            b.radius
-                                * (1. - (edge / b.radius).powf(b.exponent))
-                                    .max(0.)
-                                    .powf(1. / b.exponent)
-                        };
-                        let half = b.width * 0.5 - b.radius + arc;
-                        let origin = d.rect.left - d.work.left;
-                        let left = origin + ((c.center.x - half) * d.scale - 0.5).ceil() as i32;
-                        let right =
-                            origin + ((c.center.x + half) * d.scale - 0.5).floor() as i32 + 1;
-                        push_row(rows, left, right, y);
-                    }
+                    contour_rows(d, *c, rows);
                     scan_region(rows)?
                 }
             };
@@ -177,6 +152,32 @@ impl Shape {
             total.union(&scan_region(rows)?)?;
         }
         Ok(total)
+    }
+}
+
+fn contour_rows(d: Display, c: Contour, rows: &mut Vec<RECT>) {
+    rows.clear();
+    let bounds = client_rect(d, c.rect());
+    for y in bounds.top..bounds.bottom {
+        let py = (d.work.top - d.rect.top + y) as f32 + 0.5;
+        let b = c.blob;
+        let edge = ((py / d.scale - c.center.y).abs() - (b.height * 0.5 - b.radius)).max(0.);
+        if edge > b.radius {
+            continue;
+        }
+        let arc = if edge == 0. {
+            b.radius
+        } else {
+            b.radius
+                * (1. - (edge / b.radius).powf(b.exponent))
+                    .max(0.)
+                    .powf(1. / b.exponent)
+        };
+        let half = b.width * 0.5 - b.radius + arc;
+        let origin = d.rect.left - d.work.left;
+        let left = origin + ((c.center.x - half) * d.scale - 0.5).ceil() as i32;
+        let right = origin + ((c.center.x + half) * d.scale - 0.5).floor() as i32 + 1;
+        push_row(rows, left, right, y);
     }
 }
 // Each scanline is a complete GDI band. A bridge can split into multiple runs.
@@ -278,11 +279,40 @@ pub(crate) struct InputRegion {
     parts: Vec<(Shape, Region)>,
     rows: Vec<RECT>,
     installed: bool,
+    menu: Option<Contour>,
+    menu_rows: Vec<RECT>,
 }
 
 impl InputRegion {
+    pub fn has_menu(&self) -> bool {
+        self.menu.is_some()
+    }
+
     pub fn update(&mut self, window: &Window, d: Display, frame: &Frame) -> Result<bool> {
+        self.update_with_menu(window, d, frame, None)
+    }
+
+    pub fn update_with_menu(
+        &mut self,
+        window: &Window,
+        d: Display,
+        frame: &Frame,
+        menu: Option<Contour>,
+    ) -> Result<bool> {
         let mut changed = !self.installed || self.parts.len() != frame.clusters.len();
+        if self.menu != menu {
+            if let Some(contour) = menu {
+                contour_rows(d, contour, &mut self.rows);
+            } else {
+                self.rows.clear();
+            }
+            // Many spring samples have the same physical hit region near rest.
+            if self.menu_rows != self.rows {
+                std::mem::swap(&mut self.menu_rows, &mut self.rows);
+                changed = true;
+            }
+            self.menu = menu;
+        }
         self.parts.truncate(frame.clusters.len());
         for (i, c) in frame.clusters.iter().enumerate() {
             let s = Shape::from_cluster(d, frame, c);
@@ -300,9 +330,13 @@ impl InputRegion {
         if !changed {
             return Ok(false);
         }
+        self.installed = false;
         let region = Region::new(RECT::default())?;
         for (_, part) in &self.parts {
             region.union(part)?;
+        }
+        if !self.menu_rows.is_empty() {
+            region.union(&scan_region(&self.menu_rows)?)?;
         }
         // SAFETY: USER32 takes ownership of this unique HRGN only on success.
         if unsafe { SetWindowRgn(window.0, Some(region.0), false) } == 0 {
