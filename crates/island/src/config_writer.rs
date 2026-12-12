@@ -326,7 +326,9 @@ fn replace_if_current(path: &Path, original: Option<&[u8]>, bytes: &[u8]) -> Res
     fs::create_dir_all(path.parent().context("missing configuration directory")?)?;
     let (temporary, mut file) = loop {
         let id = SERIAL.fetch_add(1, Ordering::Relaxed);
-        let candidate = path.with_added_extension(format!("{}.{id}.tmp", std::process::id()));
+        // 与 WatchSet 约定专用临时名，写入失败时创建、删除临时文件不能触发下一次重试。
+        let candidate =
+            path.with_file_name(format!(".island-write-{}-{id}.tmp", std::process::id()));
         match File::create_new(&candidate) {
             Ok(file) => break (candidate, file),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,

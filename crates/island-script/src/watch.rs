@@ -223,6 +223,17 @@ struct Interest {
 impl Interest {
     fn accepts(&self, path: &Path, change: Change) -> bool {
         if self.subtree {
+            // 递归监听配置目录的祖先时，写临时文件还会改变 Island 目录的时间戳。
+            // 无扩展名的修改不涉及 Lua、DLL 或配置；目录创建、移除、改名仍按 Entry 处理。
+            if change == Change::Modified && path.extension().is_none() {
+                return false;
+            }
+            if path.file_name().is_some_and(|name| {
+                let bytes = name.as_encoded_bytes();
+                bytes.starts_with(b".island-write-") && bytes.ends_with(b".tmp")
+            }) {
+                return false;
+            }
             path.components()
                 .next()
                 .is_some_and(|c| !c.as_os_str().as_encoded_bytes().starts_with(b"."))

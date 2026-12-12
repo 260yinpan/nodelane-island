@@ -469,6 +469,45 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn failed_replacement_does_not_retrigger_a_scan_inside_plugin_dirs() -> Result<()> {
+        let Some(dir) = isolated_installation(
+            "failed_replacement_does_not_retrigger_a_scan_inside_plugin_dirs",
+        )?
+        else {
+            return Ok(());
+        };
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("config.toml");
+        let source = "plugin_dirs = ['.', '..']\n";
+        fs::write(&path, source)?;
+        // 先安装 LuaLS 声明，避免把初次同步文件当成测试中的配置变化。
+        island_script::discover(&dir)?;
+        let (tx, scans) = mpsc::channel();
+        let mut router = PluginRouter::default();
+        router.set_policy_source(|| None, move || tx.send(()).unwrap());
+        let supervisor = Supervisor::installed(router, |_| true)?;
+        scans.recv_timeout(Duration::from_secs(5))?;
+        // 配置目录自身及其父目录都可能被递归监听。写盘失败时只有临时文件变化。
+        let replace = || {
+            crate::config_writer::update_file(&path, |_| {
+                Ok(Some(format!("{source}idle_visible = false\n")))
+            })
+        };
+        let pinned = fs::File::options().read(true).share_mode(1).open(&path)?;
+        assert!(replace().is_err());
+        assert_eq!(
+            scans.recv_timeout(Duration::from_millis(500)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        drop(pinned);
+        assert!(replace()?);
+        scans.recv_timeout(Duration::from_secs(5))?;
+        assert!(!supervisor.diagnostics().globals.idle_visible);
+        supervisor.shutdown()?;
+        Ok(())
+    }
+
     struct TestCredentials(Credentials);
 
     impl Drop for TestCredentials {
