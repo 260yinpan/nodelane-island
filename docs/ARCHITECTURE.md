@@ -80,13 +80,13 @@ flowchart LR
 
 1. **UI 线程从不执行 Lua、从不做文件/图像解码等阻塞工作**。所有图像（文件、字节流、`HICON`、媒体封面）均在插件线程（经 `ui.image`）经 WIC 解码并预缩放到不可变的预乘 BGRA 缓冲 `Arc<DecodedImage>`（按缩放前源数据哈希去重），UI 线程只上传 GPU 纹理。
 2. **一个插件 = 一个 VM = 一个带消息泵的线程**。插件线程阻塞在 `MsgWaitForMultipleObjectsEx` 上，同时等待有界合并 `PluginEvent` 通道、`island.wait(handle, fn)` 注册的内核句柄以及 `QS_ALLINPUT`（分发 Win32 消息），使 FFI 下的 `SetWinEventHook(OUTOFCONTEXT)`、隐藏消息窗口、`RegNotifyChangeKeyValue` 等均无需轮询即可工作。插件写同步阻塞代码只会卡住它自己。
-3. **双向有界合并邮箱**：插件发往 UI 线程的快照按 Activity 合并（1 kHz 刷新也不会淹没 UI）；发往插件线程的 `PluginEvent` 通道同样有界并按事件种类合并，插件卡死时丢弃最旧事件而不会无限积压内存。
+3. **双向有界合并邮箱**：快照按标识合并，不能跨越撤回、重载等控制消息。插件的普通事件队列上限 256，保留 Settings 和偏好会话切换。每个在途 Alert 只接受当前代次及版本的首个结束回执，发布线程预留空间，插件按投递顺序与普通事件合并消费。回执不会挤出点击或彼此覆盖。
 4. **跨线程进入 Lua 只有一条路**：向插件线程的通道投递 `PluginEvent`。原生代码通过 `island.h` 的 `IslandApi::post` 投递；LuaJIT FFI 回调绝不能在其他线程被调用。
 
 ## 帧循环
 
 - 平时 UI 线程阻塞在 `MsgWaitForMultipleObjectsEx` 上：等 Win32 消息或插件快照的事件句柄。**没有动画就没有帧。**
-- 有活动弹簧时以 `DCompositionWaitForCompositorClock` 等待合成器节拍，醒来先排空输入消息，再推进闭式解析弹簧、插值布局、绘制并调用 `Present(1, 0)`。所有弹簧静止后退出动画循环。
+- 有活动弹簧时以 `DCompositionWaitForCompositorClock` 等待合成器节拍，每轮分别消费最多 64 条邮箱输入和 64 条 Win32 消息（退出优先），再推进闭式解析弹簧、插值布局、绘制并调用 `Present(1, 0)`。有余量时保留事件或消息唤醒，不等生产者停下。所有弹簧静止后退出动画循环。
 - 动画全部由宿主的弹簧完成，而不是 DirectComposition 的关键帧动画：弹簧可被随时打断并从当前速度续接（见 [ADR-0004](adr/0004-host-owns-all-animation.md)）。降低动态效果默认跟随系统 `SPI_GETCLIENTAREAANIMATION`（Phase 4 支持在 `Island 插件与偏好` 中按三态覆盖：`跟随系统` / `始终降低动态` / `始终完整动效`），生效时复用同一套弹簧管线，切换为快响应临界阻尼预设（`0.12 s / 1.00`、`k_meta = 0`、无缩放与模糊），不引入第二套动画机制。
 
 ## 渲染管线
@@ -140,7 +140,7 @@ Arbiter 是 core 中的纯函数：`(Activity 集合, Alert 队列, Channel 用�
 - **无条件信任**：VM 用 `Lua::unsafe_new_with(StdLib::ALL, …)` 创建，`ffi`、`debug`、`io`、`os`、`package.loadlib` 全开；不做沙箱、不做权限弹窗（[ADR-0003](adr/0003-trusted-in-process-plugins.md)）。
 - **模块查找**：默认搜索顺序见[目录与发现](PLUGIN_API.md#目录与发现)。宿主直接拼接 Windows 路径，避免 LuaJIT 把目录中的 `;` 和 `\\?\` 当作搜索模板。每代插件将目录内的 DLL 按相对路径复制到 `%LOCALAPPDATA%\Island\shadow\<plugin>\<gen>\`，通过激活上下文和 `LOAD_WITH_ALTERED_SEARCH_PATH` 隔离同名依赖。`island.native()` 指向本代影子目录，原目录可随时重新编译。
 - **健壮性代替安全性**：
-  - 普通 Lua 错误只终止该次回调，记日志并在 Island 上给出一次性 Alert（保留的 `host` Channel，banner），插件继续运行；但在 Windows x64 下被 LuaJIT `pcall` 捕获的原生 `"C++ exception"` 说明 C++ 状态可能已损坏，宿主将其视为致命错误并停用该代插件。
+  - 顶层加载及执行失败会停用该代。运行中普通 Lua 错误只终止当前回调，首次通过 `host` Channel 发出诊断 Alert；预览失败只在本卡反馈。预览和凭据错误使用固定摘要。Windows x64 下 LuaJIT 捕获的原生异常按解包后的完整裸错误值判定，不匹配堆栈子串；错误边界及重试见[插件 API](PLUGIN_API.md)。
   - **无分配崩溃归因**：异常处理程序使用预先打开的状态文件句柄（零堆分配），优先用 `GetModuleHandleExW(FROM_ADDRESS)` 反查故障指令地址所属模块——若路径落在 `shadow\<plugin>\` 下则直接归因给该插件（因此**原生模块自建后台线程**上的崩溃也能准确归因），否则回退查固定容量的 `线程 ID → 插件 ID` 表。
   - **Safe Mode**：启动期按序记录每个插件的初始化状态位，健康运行 5 秒后清除；下次启动（用户重开、自启或运行满 60 秒后的 `RegisterApplicationRestart`）若发现残留初始化标记或崩溃归因记录，自动停用肇事插件并发 Alert 告知，不会连坐其他插件。
   - **看门狗与卡死放弃**：计时边界见[插件 API](PLUGIN_API.md)。正常卸载依次执行 `island.on("unload", fn)` 注册的回调、插件线程内 `lua_close`、线程退出和影子目录清理。热重载或卸载等待超过 1 秒时，宿主使旧代通道失效并**放弃（泄漏）卡死线程与 VM**，影子目录留到进程退出后清理。LuaJIT trace 无法从外部安全打断，不能强杀线程或跨线程调用 `lua_close`。

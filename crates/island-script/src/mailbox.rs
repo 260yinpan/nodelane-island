@@ -15,7 +15,7 @@ use island_core::{
     view::{TextStyle, View},
 };
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque, hash_map},
+    collections::{HashMap, VecDeque, hash_map},
     ops::Range,
     os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
     sync::{
@@ -112,7 +112,7 @@ struct Incoming {
     queue: VecDeque<(u64, PluginEvent)>,
     next_order: u64,
     alerts: HashMap<AlertId, AlertSlot>,
-    ended: BTreeMap<u64, (AlertId, u64, AlertEndReason)>,
+    ended: VecDeque<(u64, AlertId, u64, AlertEndReason)>,
     executing_preview: Weak<PreviewSlot>,
     closed: bool,
     selected: Option<Arc<PageSlot>>,
@@ -127,13 +127,10 @@ impl Incoming {
 
     fn pop(&mut self) -> Option<PluginEvent> {
         // 共用投递序号，确保按钮点击先于同一次操作产生的 Alert 结局。
-        if let Some(first) = self.ended.first_entry()
-            && self
-                .queue
-                .front()
-                .is_none_or(|(order, _)| first.key() < order)
+        if let Some((first, ..)) = self.ended.front()
+            && self.queue.front().is_none_or(|(order, _)| first < order)
         {
-            let (id, revision, reason) = first.remove();
+            let (_, id, revision, reason) = self.ended.pop_front().expect("已检查队首");
             self.alerts.remove(&id);
             return Some(PluginEvent::AlertEnded(id, revision, reason));
         }
@@ -171,7 +168,16 @@ impl Inbox {
             None => inbox.alerts.remove(id),
         };
         if let Some(AlertSlot::Ended { order }) = previous {
-            inbox.ended.remove(&order);
+            let index = inbox
+                .ended
+                .binary_search_by_key(&order, |e| e.0)
+                .expect("终态与队列一一对应");
+            inbox.ended.remove(index);
+        }
+        // 在发布线程按在途数量预留空间；桌面投递结局只追加，不分配树节点或扩容。
+        if inbox.alerts.len() > inbox.ended.capacity() {
+            let additional = inbox.alerts.len() - inbox.ended.len();
+            inbox.ended.reserve(additional);
         }
     }
 
@@ -262,7 +268,8 @@ impl Inbox {
                 && matches!(slot, AlertSlot::Live { revision: current } if *current == revision)
             {
                 *slot = AlertSlot::Ended { order };
-                inbox.ended.insert(order, (id, revision, reason));
+                debug_assert!(inbox.ended.len() < inbox.ended.capacity());
+                inbox.ended.push_back((order, id, revision, reason));
             } else {
                 // 路由仍有效，迟到或重复的回执不入队，也不唤醒插件。
                 return true;
