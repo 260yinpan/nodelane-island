@@ -658,7 +658,7 @@ impl App {
     }
 
     fn track_leave(&mut self, inside: bool) -> Result<(), Error> {
-        if inside || self.tracking_leave {
+        if inside != self.tracking_leave {
             let mut track = TRACKMOUSEEVENT {
                 cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                 dwFlags: if inside {
@@ -686,10 +686,19 @@ impl App {
         }
         let screen = cursor_position();
         let inside = screen.is_some_and(|p| self.input_at(p));
-        self.track_leave(inside)?;
+        // 区域扫过静止指针或外窗捕获时，WindowFromPoint 命中不等于鼠标已进入。
+        // 只在移动、按下或滚轮消息里订阅离开；在 WM_MOUSELEAVE 里重挂会立即再投，饿死帧循环。
+        if !inside {
+            self.track_leave(false)?;
+        }
         let point = screen.map(|p| self.display.point(p)).filter(|&p| {
-            // If another HWND covers the Island, do not restore hover through it.
-            inside || self.user_expanded() && !self.hits_island(p)
+            // 无离开跟踪时只有阅读保护区还会收到后续移动。普通胶囊若凭位置恢复
+            // 悬停，外窗接走下一次移动后按需单元会一直不归还；遮挡处也不能穿窗悬停。
+            if inside {
+                self.tracking_leave || self.user_expanded()
+            } else {
+                self.user_expanded() && !self.hits_island(p)
+            }
         });
         self.stage.sample_pointer(point, now);
         Ok(())
@@ -712,9 +721,7 @@ impl App {
                 // A covering HWND can receive the mouse while the global hook still reports moves.
                 return self.sync_cursor(now);
             }
-            if inside != self.tracking_leave {
-                self.track_leave(inside)?;
-            }
+            self.track_leave(inside)?;
         }
         self.stage.handle(Input::Move(p), now);
         self.sync_hook(now)
@@ -787,6 +794,8 @@ impl App {
                         };
                         if self.hits_island(p) {
                             if !self.test {
+                                // 点击可能是输入窗收到的第一条鼠标消息。
+                                self.track_leave(true)?;
                                 // SAFETY: Capture only an accepted press, on its own UI thread.
                                 unsafe {
                                     SetCapture(hwnd);
@@ -816,10 +825,19 @@ impl App {
                 }
                 Input::Leave
             }
-            WM_MOUSEWHEEL => Input::Wheel {
-                point: self.display.point(point),
-                delta: (msg.wParam.0 >> 16) as i16 as i32,
-            },
+            WM_MOUSEWHEEL => {
+                // 滚轮可直接送达焦点窗口，哪怕不足一格也会刷新悬停；先核实指针归属。
+                if !self.test && !was_captured {
+                    if !self.input_at(point) {
+                        return self.sync_cursor(now);
+                    }
+                    self.track_leave(true)?;
+                }
+                Input::Wheel {
+                    point: self.display.point(point),
+                    delta: (msg.wParam.0 >> 16) as i16 as i32,
+                }
+            }
             CANCEL_PRESS => {
                 // Ignore the acknowledgment of our own ReleaseCapture, or an old
                 // loss already followed by a new capture on this HWND.

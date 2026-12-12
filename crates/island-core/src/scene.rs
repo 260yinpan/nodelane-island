@@ -707,8 +707,25 @@ impl Cluster {
     /// Fold connected pairs in order. A zero-width edge uses the exact union. Each operation combines the fields
     /// at slots a and b and stores the result at b, the component's higher Z slot.
     pub fn folds(&self) -> impl Iterator<Item = Coupling> + '_ {
+        self.fold_where(|_| true)
+    }
+
+    /// 退场的 Blob 仍参与绘制，但不能再用液桥扩张邻居的命中区。
+    /// 必须在合并分量前剔除原始边，合并后的槽位可能已代表别的 Blob。
+    pub fn hit_folds<'a>(&'a self, blobs: &'a [SceneBlob]) -> impl Iterator<Item = Coupling> + 'a {
+        let live = |slot: u8| blobs[self.indices[usize::from(slot)]].interactive;
+        self.fold_where(move |edge| live(edge.a) && live(edge.b))
+    }
+
+    fn fold_where<'a>(
+        &'a self,
+        include: impl Fn(&Coupling) -> bool + 'a,
+    ) -> impl Iterator<Item = Coupling> + 'a {
         let mut roots = std::array::from_fn::<_, MAX_CLUSTER_BLOBS, _>(|i| i as u8);
         self.couplings().iter().filter_map(move |edge| {
+            if !include(edge) {
+                return None;
+            }
             let left = roots[usize::from(edge.a)];
             let right = roots[usize::from(edge.b)];
             if left == right {
@@ -740,13 +757,16 @@ impl Cluster {
         let mut roots = 0u8;
         for (slot, &i) in self.blobs().iter().enumerate() {
             let b = &blobs[i];
+            if !b.interactive {
+                continue;
+            }
             fields[slot] = b.contour.sdf(p);
             nearest[slot] = slot;
-            inside[slot] = (b.interactive && fields[slot] <= 0.).then_some(slot);
+            inside[slot] = (fields[slot] <= 0.).then_some(slot);
             roots |= 1 << slot;
         }
         let raw = fields;
-        for fold in self.folds() {
+        for fold in self.hit_folds(blobs) {
             let (a, b) = (usize::from(fold.a), usize::from(fold.b));
             fields[b] = smooth_min(fields[a], fields[b], fold.k);
             roots &= !(1 << a);
@@ -757,10 +777,7 @@ impl Cluster {
         }
         for slot in (0..self.count).rev() {
             if roots & (1 << slot) != 0 && fields[slot] <= 0. {
-                let b = &blobs[self.indices[inside[slot].unwrap_or(nearest[slot])]];
-                if b.interactive {
-                    return Some(b);
-                }
+                return Some(&blobs[self.indices[inside[slot].unwrap_or(nearest[slot])]]);
             }
         }
         None
@@ -946,6 +963,29 @@ impl Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retiring_top_blob_does_not_steal_or_disconnect_another_bridge() {
+        let mut cluster = Cluster::new(Anchor::Dock);
+        let blobs = [0., 40., -40.].map(|y| {
+            let mut b = Body::new(
+                BlobId::Anchor(Anchor::Detached(GroupId(cluster.count as u64))),
+                BoxMotion::new(Rect::new(0., y, 168., 34.), 17.),
+                1.,
+            );
+            cluster.push(cluster.count);
+            if y < 0. {
+                b.presence = Presence::Retiring;
+            }
+            b.snapshot(false, None).unwrap()
+        });
+        // 绘制时首条边将 0 并入 2；命中时 0 仍须和 1 相连。
+        cluster.couple(0, 2, k_attach(6.));
+        cluster.couple(0, 1, k_attach(6.));
+        assert_eq!(cluster.folds().count(), 2);
+        assert!(cluster.hit(&blobs, Point::new(84., -3.)).is_none());
+        assert!(cluster.hit(&blobs, Point::new(84., 37.)).is_some());
+    }
 
     #[test]
     fn switching_modes_discards_bridge_width_and_velocity_but_keeps_the_drag_latch() {

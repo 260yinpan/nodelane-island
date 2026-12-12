@@ -101,15 +101,15 @@ GPU 设备丢失（`DXGI_ERROR_DEVICE_REMOVED/RESET/HUNG`）时整条管线重�
 ## 窗口与输入
 
 - 单实例单 **Island**：按主显示器、光标或前台窗口选择唯一目标显示器。**Dock** 停靠在其顶部居中，**Detached Blob** 依据 Placement 在同一显示器的工作区重排。
-- 渲染窗口覆盖目标显示器整个显示器区域（贴近任务栏的阴影不被裁切），输入窗口覆盖工作区（[ADR-0010](adr/0010-seamless-multi-segment-fusion.md) 修订 ADR-0006 的尺寸）。输入窗区域为全部 Blob 区域的并集；拖动期间输入窗持有 `SetCapture`，不逐帧更新区域，`WM_CAPTURECHANGED` 视为在当前位置松手。
+- 渲染窗口覆盖目标显示器整个显示器区域（贴近任务栏的阴影不被裁切），输入窗口覆盖工作区（[ADR-0010](adr/0010-seamless-multi-segment-fusion.md) 修订 ADR-0006 的尺寸）。输入窗只包含可交互 Blob、它们之间的液桥和菜单。拖动期间输入窗持有 `SetCapture`，不逐帧更新区域，`WM_CAPTURECHANGED` 视为在当前位置松手。
 - **命中测试是第一号技术风险**：DirectComposition 窗口的透明像素默认仍拦截鼠标；同时 Win32 中 `WS_EX_TRANSPARENT` **只有配合 `WS_EX_LAYERED` 才能跨进程点击穿透**，且穿透后窗口收不到 `WM_MOUSEMOVE`（因此“按光标位置切换穿透样式”要么轮询要么常驻全局钩子，直接淘汰）。Phase 0 的 spike 在以下两个可行方案中实测并选定一个，结论写成 ADR-0006：
   - **方案 A（首选验证）：渲染窗口与输入窗口分离**。渲染窗口固定为“最大 Expanded + 48 DIP 阴影出血区”（尺寸已由 ADR-0010 修订为覆盖显示器），带 `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT`，整窗永久穿透、阴影永不被裁切；另建一个不可见的 `WS_POPUP` 输入窗口（`WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP`），矩形随活跃 Blob 并集包围盒更新（现覆盖工作区并以区域并集限定）并转发鼠标消息，core 内再按精确 SDF（`d ≤ 0`）判定悬停/按下/点击语义。
   - **方案 B：单窗口 `SetWindowRgn`**。按活跃 Blob 包围盒更新窗口区域（spike 需实测 Win11 下 `SetWindowRgn` 是否裁切 DComp 48 DIP 阴影出血区，以及形变期更新频率的 DWM 同步开销）。
-- Phase 0 采用方案 A。独立输入窗静止时按 SDF 像素扫描线设置精确区域。展开中分段调整内接矩形包围盒，轮廓越过指针时同步，弹簧静止后安装最终轮廓。对照数据与复测命令见 [ADR-0006](adr/0006-split-render-and-input-windows.md)。
+- Phase 0 采用方案 A（历史对照数据与复测命令见 [ADR-0006](adr/0006-split-render-and-input-windows.md)）。运动与静止均按物理像素中心的 SDF 设置输入区域。退场 Blob 及其液桥只参与绘制，从收起首帧起交还外圈点击。按簇缓存命中轮廓，亚像素变化未改变该簇的像素区域时复用已安装的区域。
 - `Hidden` 态：收起弹簧静止后直接 `ShowWindow(SW_HIDE)`，唤醒前 `ShowWindow(SW_SHOWNA)`。
 - Expanded 打开时，专用线程安装 `WH_MOUSE_LL` 并订阅外部 WinEvent。移动消息合并，鼠标按下与窗口交互分别投递，收起时一并卸载钩子。只接受可见外部窗口自身的事件，菜单还可由其菜单或系统菜单对象报告。捕获、移动尺寸和菜单事件的窗口进程必须与光标下根窗口的进程相同。前台激活要求顶层窗口，两者进程不同时再核对当前前台窗口。
 - UI 线程按当帧轮廓和该点的实际窗口判定岛内外。岛外鼠标按下立即收起。用户展开的 Activity 在阅读保护区内会忽略窗口交互，保护区包括锚点与展开体的容错框，以及指针尚未移开时的原点击点。展开中的 Alert 仅响应与光标下进程相关的激活、捕获或移动尺寸，菜单事件保留 Alert 的停留期限。
-- 输入窗释放捕获、区域变化或收到 `WM_MOUSELEAVE` 后，核对当前光标并更新 `TME_LEAVE`。用户展开的 Activity 失去输入窗跟踪时，合并 `EVENT_OBJECT_LOCATIONCHANGE` 的 `OBJID_CURSOR` 事件，覆盖低级钩子未收到移动的阅读保护区。指针静止时不轮询。越出容错框后只等待 `450 ms` 收起期限，到期复核一次。
+- 只在输入窗内移动、按下或滚动时订阅一次 `TME_LEAVE`。释放捕获、区域变化或收到 `WM_MOUSELEAVE` 后复核当前光标；此时 `WindowFromPoint` 命中不代表鼠标已进入，立即重挂可能使离开消息循环投递。没有跟踪时普通胶囊清除悬停，用户展开的 Activity 和层叠通知合并 `EVENT_OBJECT_LOCATIONCHANGE` 的 `OBJID_CURSOR` 事件，覆盖低级钩子未收到移动的阅读保护区。指针静止时不轮询。越出容错框后只等待 `450 ms` 收起期限，到期复核一次。
 - Island 的指针交互和自绘紧凑菜单不激活窗口（`MA_NOACTIVATE`）。显式全局快捷键进入键盘导航，`Esc` 归还前台焦点，`Ctrl+,` 或应用键向偏好窗口交接焦点。快捷键注册由 Island 消息泵确认，改绑冲突时保留已生效的绑定。
 - Per-Monitor-V2 DPI；处理 `WM_DPICHANGED`、`WM_DISPLAYCHANGE`、显示器热插拔、`TaskbarCreated`（Explorer 重启）、睡眠唤醒。
 - **事件驱动全屏检测**（零轮询）：通过 `SetWinEventHook`（`EVENT_SYSTEM_FOREGROUND`、`EVENT_OBJECT_LOCATIONCHANGE`）与 AppBar 通知 `ABN_FULLSCREENAPP` 触发检查，事件到达时判定前台窗口是否完全覆盖目标显示器并核对 `SHQueryUserNotificationState`。
