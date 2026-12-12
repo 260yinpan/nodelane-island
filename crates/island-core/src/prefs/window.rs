@@ -121,6 +121,14 @@ pub enum ChannelEdit {
 }
 
 #[derive(Clone)]
+pub enum DirectoryEdit {
+    Add(PathBuf),
+    MoveUp(PathBuf),
+    MoveDown(PathBuf),
+    Remove(PathBuf),
+}
+
+#[derive(Clone)]
 pub enum Open {
     Config,
     Logs,
@@ -172,6 +180,6 @@ pub enum Command {
     Accessibility,
     AddDirectory,
     AddDirectoryPath(PathBuf),
-    PluginDirs(Vec<PathBuf>),
+    PluginDirs(DirectoryEdit),
     Open(Open),
 }

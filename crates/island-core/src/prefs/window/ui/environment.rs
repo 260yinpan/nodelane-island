@@ -1,5 +1,5 @@
 use super::*;
-use crate::hotkey::HotkeyError;
+use crate::{hotkey::HotkeyError, prefs::window::DirectoryEdit};
 
 impl Ui {
     pub(super) fn record(&mut self, snapshot: &Snapshot, vk: u32, modifiers: u32) {
@@ -235,6 +235,11 @@ impl Layout<'_> {
         self.y += 16.;
         self.section("插件目录与配置入口");
         self.caption("同 @id 按自上而下顺位先发现者生效。", self.c.secondary);
+        // 重复行没有独立身份；即使命令送达时只剩一行，也不能代替被点击的那一行。
+        let mut counts = HashMap::<_, usize>::with_capacity(env.plugin_dirs.len());
+        for path in &env.plugin_dirs {
+            *counts.entry(path).or_default() += 1;
+        }
         for (i, path) in std::iter::once(&env.default_dir)
             .chain(&env.plugin_dirs)
             .enumerate()
@@ -261,24 +266,22 @@ impl Layout<'_> {
                         l.c.secondary,
                     );
                 } else {
-                    let index = i - 1;
-                    for (j, label) in ["上移", "下移", "移除"].iter().enumerate() {
-                        let enabled = match j {
-                            0 => index > 0,
-                            1 => index + 1 < env.plugin_dirs.len(),
-                            _ => true,
-                        };
-                        let act = enabled.then(|| {
-                            let mut dirs = env.plugin_dirs.clone();
-                            match j {
-                                0 => dirs.swap(index - 1, index),
-                                1 => dirs.swap(index, index + 1),
-                                _ => {
-                                    dirs.remove(index);
-                                }
-                            }
-                            Act::Send(Command::PluginDirs(dirs))
-                        });
+                    let unique = counts[path] == 1;
+                    for (j, (label, change)) in [
+                        (
+                            "上移",
+                            (unique && i > 1).then(|| DirectoryEdit::MoveUp(path.clone())),
+                        ),
+                        (
+                            "下移",
+                            (unique && i < env.plugin_dirs.len())
+                                .then(|| DirectoryEdit::MoveDown(path.clone())),
+                        ),
+                        ("移除", unique.then(|| DirectoryEdit::Remove(path.clone()))),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
                         l.button(
                             id(("dir", key, j)),
                             Rect::new(l.x + l.w - 208. + j as f32 * 72., l.y, 64., 32.),
@@ -288,7 +291,7 @@ impl Layout<'_> {
                             } else {
                                 ActionStyle::Secondary
                             },
-                            act,
+                            change.map(|edit| Act::Send(Command::PluginDirs(edit))),
                         );
                     }
                 }

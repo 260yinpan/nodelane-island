@@ -8,7 +8,10 @@ use island_core::{
         ChannelId, ChannelPolicy, DEFAULT_ACTIVITY_CHANNEL, DEFAULT_ALERT_CHANNEL,
         InterruptionLevel, Residency,
     },
-    prefs::{SettingKind, SettingValue, window::ChannelEdit},
+    prefs::{
+        SettingKind, SettingValue,
+        window::{ChannelEdit, DirectoryEdit},
+    },
 };
 use island_script::{Credentials, PluginSpec, setting_from_toml, setting_to_toml};
 use island_win::{HotkeyStatus, InputSender};
@@ -250,8 +253,8 @@ impl Runtime {
         })
     }
 
-    pub(super) fn add_directory(&self, path: PathBuf) -> Result<()> {
-        ensure!(path.is_dir(), "请选择有效的插件目录");
+    pub(super) fn directory(&self, change: DirectoryEdit) -> Result<()> {
+        // 同一快照可连续发出多条命令，每次都在手写配置叠加待写编辑后重新定位。
         let mut dirs: Vec<PathBuf> = self
             .writers
             .config
@@ -260,19 +263,46 @@ impl Runtime {
             .map(Value::try_into)
             .transpose()?
             .unwrap_or_default();
-        let root = tray::app_dir()?;
-        let new = path.canonicalize()?;
-        ensure!(
-            !std::iter::once(root.join("plugins"))
-                .chain(dirs.iter().map(|d| root.join(d)))
-                .any(|dir| dir.canonicalize().is_ok_and(|existing| existing == new)),
-            "已包含此插件目录"
-        );
-        dirs.push(path);
-        self.directories(dirs)
-    }
+        let index = |path: &PathBuf| -> Result<usize> {
+            let i = dirs
+                .iter()
+                .position(|dir| dir == path)
+                .context("插件目录已移除")?;
+            ensure!(
+                !dirs[i + 1..].contains(path),
+                "插件目录重复，请先在 config.toml 中修正"
+            );
+            Ok(i)
+        };
+        match change {
+            DirectoryEdit::Add(path) => {
+                let root = tray::app_dir()?;
+                let new = root.join(&path);
+                ensure!(new.is_dir(), "请选择有效的插件目录");
+                let new = new.canonicalize()?;
+                ensure!(
+                    !std::iter::once(root.join("plugins"))
+                        .chain(dirs.iter().map(|d| root.join(d)))
+                        .any(|dir| dir.canonicalize().is_ok_and(|existing| existing == new)),
+                    "已包含此插件目录"
+                );
+                dirs.push(path);
+            }
+            DirectoryEdit::MoveUp(path) => {
+                let i = index(&path)?;
+                ensure!(i > 0, "插件目录已在首位");
+                dirs.swap(i, i - 1);
+            }
+            DirectoryEdit::MoveDown(path) => {
+                let i = index(&path)?;
+                ensure!(i + 1 < dirs.len(), "插件目录已在末位");
+                dirs.swap(i, i + 1);
+            }
+            DirectoryEdit::Remove(path) => {
+                dirs.remove(index(&path)?);
+            }
+        }
 
-    pub(super) fn directories(&self, dirs: Vec<PathBuf>) -> Result<()> {
         let paths = dirs
             .iter()
             .map(|dir| {
