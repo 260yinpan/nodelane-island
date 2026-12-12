@@ -127,7 +127,7 @@ impl ConfigWriter {
         rx.recv().context("preferences writer stopped")?
     }
 
-    /// 同一次读取包含手写覆盖与所有已接受、未落盘的编辑。
+    /// 同一次读取包含手写覆盖与可合并的未落盘事务。
     pub fn overrides(&self) -> Result<Table> {
         let (tx, rx) = mpsc::channel();
         self.send(Command::Overrides(tx))?;
@@ -266,17 +266,30 @@ fn read_document(path: &Path) -> Result<Table> {
 }
 
 impl Pending {
-    fn overrides(&self, path: &Path) -> Result<Table> {
+    fn overrides(&self, path: &Path, validate: &Validate<'_>) -> Result<Table> {
         let mut table = read_document(path)?;
-        self.overlay(&mut table, |_, _| true)?;
+        // 窗口快照也按事务隔离；冲突由重扫和写盘上报，读取诊断时不能再触发新的诊断。
+        plan_flush(&mut table, &self.transactions, validate)?;
         Ok(table)
     }
 
-    fn policy_source(&self, path: &Path) -> Result<Option<String>> {
-        // 未到实时推送期限的 Settings 不参与策略重扫；已经推送的值不能被同一轮旧文件回退。
+    fn policy_source(
+        &self,
+        path: &Path,
+        validate: &Validate<'_>,
+        on_conflict: impl Fn(anyhow::Error),
+    ) -> Result<Option<String>> {
+        // 仍在节流期的 Settings 只呈现上次推送；写保护期间已到期的值必须赶在新 VM 启动前合入。
+        let now = Instant::now();
         let include = |i: usize, edit: &ConfigEdit| {
-            edit.setting_key()
-                .is_none_or(|(id, _)| self.transactions[i].delivered.contains(id))
+            edit.setting_key().is_none_or(|(id, _)| {
+                self.transactions[i].delivered.contains(id)
+                    || self
+                        .live
+                        .get(id)
+                        .and_then(|(due, _)| *due)
+                        .is_none_or(|at| at <= now)
+            })
         };
         if !self
             .transactions
@@ -287,7 +300,22 @@ impl Pending {
             return Ok(None);
         }
         let bytes = read_file(path)?.unwrap_or_default();
-        render_config(path, &bytes, |table| self.overlay(table, include))
+        let source = render_config(path, &bytes, |table| {
+            // 与写盘共用整笔事务和重叠路径的冲突判定。这里只投影，不消耗队列或提前淘汰旧 Header。
+            let plan = plan_flush(&mut table.clone(), &self.transactions, validate)?;
+            self.overlay(table, |i, edit| plan.commits(i) && include(i, edit))?;
+            for error in plan.errors {
+                if matches!(error, TransactionError::ExternalConflict { .. }) {
+                    on_conflict(error.into());
+                }
+            }
+            Ok(())
+        })?;
+        // 即使无需改动也要沿用本次复验的文件，避免发现流程再次读取另一个版本。
+        Ok(Some(match source {
+            Some(source) => source,
+            None => String::from_utf8(bytes)?,
+        }))
     }
 
     fn overlay(
@@ -863,10 +891,12 @@ fn run(
                 let _ = reply.send(result);
             }
             Some(Command::Overrides(reply)) => {
-                let _ = reply.send(pending.overrides(path));
+                let _ = reply.send(pending.overrides(path, validate));
             }
             Some(Command::Policy(reply)) => {
-                let _ = reply.send(pending.policy_source(path));
+                let _ = reply.send(pending.policy_source(path, validate, |error| {
+                    report(Some(Retry::Config), error);
+                }));
             }
             Some(Command::Scanned) => {
                 // 只恢复已到期的工作；正常重扫不能抢在节流或防抖期限之前。
