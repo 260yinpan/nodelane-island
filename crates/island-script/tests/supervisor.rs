@@ -94,14 +94,16 @@ struct Runtime {
 
 impl Runtime {
     fn open(root: &Path) -> Self {
-        Self::with_sink(root, |input, tx| tx.send(input).is_ok())
+        Self::start(root, PluginRouter::default(), |input, tx| {
+            tx.send(input).is_ok()
+        })
     }
 
-    fn with_sink(
+    fn start(
         root: &Path,
+        routes: PluginRouter,
         mut sink: impl FnMut(Input, &mpsc::Sender<Input>) -> bool + Send + 'static,
     ) -> Self {
-        let routes = PluginRouter::default();
         let paths = RuntimePaths {
             config_dir: root.join("config"),
             lib_dir: root.join("lib"),
@@ -184,7 +186,7 @@ fn safe_mode_retry_keeps_config_and_rearms_the_five_second_health_window() {
     }
     fs::write(dir.join("broken.lua"), "return 42").unwrap();
     let file = config.join("config.toml");
-    let original = b"# hand edited\r\n[plugins.disabled]\r\nenabled=false\r\n";
+    let original = b"# hand edited\r\n[plugins.disabled]\r\nenabled=false\r\n[plugins.suspect.channels.default]\r\nresident='on_demand'\r\n";
     fs::write(&file, original).unwrap();
     let rt = Runtime::open(&root.0);
     rt.until(|i| upsert(i, "witness", 28));
@@ -195,14 +197,12 @@ fn safe_mode_retry_keeps_config_and_rearms_the_five_second_health_window() {
         matches!(&scan.plugins[1].health, PluginHealth::SafeMode { reason, module_path: None } if reason.contains("初始化"))
     );
     assert!(scan.plugins[1].spec.policy.enabled);
-    // 隔离期间收到菜单操作，舞台仍应看到禁用策略，不能把配置中的启用状态透传过去。
-    supervisor.set_residency(
-        island_core::activity::ChannelId::new("suspect", "default"),
-        Residency::OnDemand,
-    );
-    rt.until(
-        |i| matches!(i, Input::Configure(id, policy) if &**id == "suspect" && !policy.enabled),
-    );
+    // 紧凑菜单和偏好窗口都通过重扫应用策略；刷新不能解除 Safe Mode。
+    supervisor.refresh_preferences();
+    rt.until(|i| {
+        matches!(i, Input::Configure(id, policy) if &**id == "suspect" && !policy.enabled
+        && policy.overrides["default"].resident == Some(Residency::OnDemand))
+    });
     assert!(rt.routes.generation("suspect").is_none());
     assert!(
         matches!(scan.rejected[0].health(), PluginHealth::Unloaded { path, .. } if path.ends_with("broken.lua"))
@@ -214,6 +214,10 @@ fn safe_mode_retry_keeps_config_and_rearms_the_five_second_health_window() {
     let scan = supervisor.diagnostics();
     let recovered = &scan.plugins[1];
     assert!(matches!(recovered.health, PluginHealth::Running));
+    assert_eq!(
+        recovered.spec.policy.overrides["default"].resident,
+        Some(Residency::OnDemand)
+    );
     assert!(recovered.listens_to_settings);
     assert_eq!(recovered.reported_priority, Some(28));
     assert_eq!(recovered.activities[0].channel.as_ref(), "default");

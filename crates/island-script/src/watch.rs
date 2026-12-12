@@ -1,10 +1,6 @@
 //! Each watched directory has one outstanding ReadDirectoryChangesW. Both completion
 //! and cancellation wake its worker; the lifecycle thread sleeps until an edit settles.
-use crate::{
-    mailbox::{event, signal},
-    supervisor::ChannelEdit,
-};
-use island_core::activity::ChannelId;
+use crate::mailbox::{event, signal};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
@@ -98,8 +94,6 @@ struct Pending {
     retry: Option<String>,
     reload_all: bool,
     reload_plugins: BTreeSet<Arc<str>>,
-    channels: BTreeMap<ChannelId, ChannelEdit>,
-    hide_idle: bool,
     changes: Changes,
     first_edit: Option<Instant>,
     due: Option<Instant>,
@@ -121,10 +115,6 @@ pub(crate) enum Wake {
         reload_all: bool,
         reload_plugins: BTreeSet<Arc<str>>,
     },
-    Display {
-        channels: BTreeMap<ChannelId, ChannelEdit>,
-        hide_idle: bool,
-    },
 }
 
 impl Notifications {
@@ -135,20 +125,6 @@ impl Notifications {
 
     pub fn retry(&self, plugin: &str) {
         self.pending.lock().expect("file notifications").retry = Some(plugin.to_owned());
-        self.wake.notify_one();
-    }
-
-    pub fn hide_idle(&self) {
-        self.pending.lock().expect("file notifications").hide_idle = true;
-        self.wake.notify_one();
-    }
-
-    pub fn set_channel(&self, channel: ChannelId, edit: ChannelEdit) {
-        self.pending
-            .lock()
-            .expect("file notifications")
-            .channels
-            .insert(channel, edit);
         self.wake.notify_one();
     }
 
@@ -223,12 +199,6 @@ impl Notifications {
                     preferences: std::mem::take(&mut p.preferences),
                     reload_all: std::mem::take(&mut p.reload_all),
                     reload_plugins: std::mem::take(&mut p.reload_plugins),
-                };
-            }
-            if p.hide_idle || !p.channels.is_empty() {
-                return Wake::Display {
-                    channels: std::mem::take(&mut p.channels),
-                    hide_idle: std::mem::take(&mut p.hide_idle),
                 };
             }
             p = match [healthy, p.due].into_iter().flatten().min() {

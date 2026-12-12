@@ -64,7 +64,7 @@ fn reload_keeps_the_successor_expires_the_unclaimed_activity_and_honors_finish()
     // Stall the output consumer immediately after forwarding all three old snapshots.
     // The old generation can still finish its Activity and the coordinator can retire it.
     let (resume, paused) = mpsc::channel();
-    let rt = Runtime::with_sink(&root.0, move |input, tx| {
+    let rt = Runtime::start(&root.0, PluginRouter::default(), move |input, tx| {
         let last = upsert(&input, "test", 13);
         tx.send(input).is_ok() && (!last || paused.recv_timeout(10 * SECOND).is_ok())
     });

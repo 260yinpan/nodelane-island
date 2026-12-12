@@ -1,5 +1,6 @@
 use super::*;
-use island_core::{activity::ChannelId, arbiter::PluginPolicy};
+use island_core::arbiter::PluginPolicy;
+use std::sync::Arc;
 
 #[test]
 fn invalid_startup_toml_supplies_the_default_shortcut_until_a_valid_config_arrives() {
@@ -103,25 +104,21 @@ pub(super) fn check_invalid_hotkey(root: &Path) {
 }
 
 #[test]
-fn hiding_idle_survives_unrelated_edits_until_the_file_explicitly_restores_it() {
+fn hidden_idle_survives_unrelated_edits_until_the_override_is_reset() {
     let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     let root = Temp::new();
     let config = root.0.join("config");
     write_entry(&config.join("plugins"), "p.lua", "p", "");
     let rt = Runtime::open(&root.0);
-    rt.host.as_ref().unwrap().hide_idle();
-    let initial = rt.until(|i| matches!(i, Input::IdleVisible(false)));
-    assert!(
-        initial
-            .iter()
-            .any(|i| matches!(i, Input::IdleVisible(true)))
-    );
+    rt.until(|i| matches!(i, Input::IdleVisible(true)));
     let file = config.join("config.toml");
-    fs::write(&file, "[plugins.p]\npriority=32").unwrap();
+    fs::write(&file, "idle_visible=false").unwrap();
+    rt.until(|i| matches!(i, Input::IdleVisible(false)));
+    fs::write(&file, "idle_visible=false\n[plugins.p]\npriority=32").unwrap();
     let edit = rt
         .until(|i| matches!(i, Input::Configure(id, p) if &**id == "p" && p.priority == Some(32)));
     assert!(!edit.iter().any(|i| matches!(i, Input::IdleVisible(_))));
-    fs::write(&file, "idle_visible=true\n[plugins.p]\npriority=32").unwrap();
+    fs::write(&file, "[plugins.p]\npriority=32").unwrap();
     rt.until(|i| matches!(i, Input::IdleVisible(true)));
 }
 
@@ -255,7 +252,7 @@ fn manual_reload_replaces_only_the_selected_enabled_plugin() {
 }
 
 #[test]
-fn menu_changes_effective_channel_fields_without_restarting_or_rewriting_the_plugin() {
+fn pending_channel_edits_survive_reload_until_the_writer_releases_them() {
     let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     let root = Temp::new();
     let config = root.0.join("config");
@@ -269,7 +266,11 @@ fn menu_changes_effective_channel_fields_without_restarting_or_rewriting_the_plu
     let original =
         "# user comment\n[plugins.p.channels.alert]\nlevel = 'peek'\nbreak_fullscreen = true\n";
     fs::write(&file, original).unwrap();
-    let rt = Runtime::open(&root.0);
+    let pending = Arc::new(Mutex::new(None));
+    let source = pending.clone();
+    let mut routes = PluginRouter::default();
+    routes.set_policy_source(move || source.lock().unwrap().clone(), || {});
+    let rt = Runtime::start(&root.0, routes, |input, tx| tx.send(input).is_ok());
     rt.until(|i| upsert(i, "p", 8));
     let handle = rt.routes.generation("p").unwrap().handle;
     let supervisor = rt.host.as_ref().unwrap();
@@ -280,8 +281,9 @@ fn menu_changes_effective_channel_fields_without_restarting_or_rewriting_the_plu
         };
         policy
     };
-    let activity = ChannelId::new("p", "default");
-    supervisor.set_residency(activity.clone(), Residency::OnDemand);
+    let activity = "[plugins.p.channels.default]\nresident = 'on_demand'";
+    *pending.lock().unwrap() = Some(format!("{original}{activity}"));
+    supervisor.refresh_preferences();
     let policy = configured();
     assert_eq!(policy.name.as_deref(), Some("p"));
     assert_eq!(
@@ -290,7 +292,9 @@ fn menu_changes_effective_channel_fields_without_restarting_or_rewriting_the_plu
     );
     assert_eq!(policy.overrides["alert"].enabled, None);
 
-    supervisor.disable_alerts(ChannelId::new("p", "alert"));
+    let both = format!("{original}enabled = false\n{activity}");
+    *pending.lock().unwrap() = Some(both.clone());
+    supervisor.refresh_preferences();
     let check = |policy: &PluginPolicy| {
         assert_eq!(
             policy.overrides["default"].resident,
@@ -308,14 +312,13 @@ fn menu_changes_effective_channel_fields_without_restarting_or_rewriting_the_plu
     check(&configured());
     rt.until(|i| upsert(i, "p", 8));
 
-    // An unrelated external setting keeps the menu choices. Explicit changes to
-    // the same fields in config.toml supersede them.
-    let extra = format!("hotkey_enabled = false\n{original}");
-    fs::write(&file, &extra).unwrap();
+    // 写入器落盘后退出覆盖；后续修改以文件为准，不再叠加会话内的旧菜单选择。
+    *pending.lock().unwrap() = None;
+    fs::write(&file, format!("hotkey_enabled = false\n{both}")).unwrap();
     check(&configured());
     fs::write(
         &file,
-        format!("{extra}enabled = true\n[plugins.p.channels.default]\nresident = 'always'"),
+        format!("{original}enabled = true\n[plugins.p.channels.default]\nresident = 'always'"),
     )
     .unwrap();
     let edited = configured();

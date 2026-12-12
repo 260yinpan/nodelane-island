@@ -10,14 +10,10 @@ use crate::{
 };
 use island_core::{
     HotkeyConfig, MonitorPolicy,
-    activity::{
-        ChannelId, ChannelPolicy, DEFAULT_ACTIVITY_CHANNEL, DEFAULT_ALERT_CHANNEL, Residency,
-    },
-    arbiter::{ChannelOverride, PluginPolicy},
     stage::{Input, ReducedMotionPolicy},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     fs::{self, File},
     io,
     os::windows::fs::OpenOptionsExt,
@@ -148,45 +144,6 @@ pub struct Supervisor {
     worker: Option<JoinHandle<Result<(), HostError>>>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ChannelEdit {
-    Residency(Residency),
-    AlertsEnabled(bool),
-}
-
-impl ChannelEdit {
-    fn accepts(self, policy: &PluginPolicy, name: &str) -> bool {
-        match self {
-            Self::Residency(_) => {
-                name == DEFAULT_ACTIVITY_CHANNEL
-                    || matches!(
-                        policy.channels.get(name),
-                        Some(ChannelPolicy::Activity { .. })
-                    )
-            }
-            Self::AlertsEnabled(_) => {
-                name == DEFAULT_ALERT_CHANNEL
-                    || matches!(policy.channels.get(name), Some(ChannelPolicy::Alert { .. }))
-            }
-        }
-    }
-
-    fn field(self, policy: &PluginPolicy, name: &str) -> Option<Self> {
-        let value = policy.overrides.get(name)?;
-        match self {
-            Self::Residency(_) => value.resident.map(Self::Residency),
-            Self::AlertsEnabled(_) => value.enabled.map(Self::AlertsEnabled),
-        }
-    }
-
-    fn apply(self, value: &mut ChannelOverride) {
-        match self {
-            Self::Residency(resident) => value.resident = Some(resident),
-            Self::AlertsEnabled(enabled) => value.enabled = Some(enabled),
-        }
-    }
-}
-
 impl Supervisor {
     /// Launch the trusted per-user installation described by the Island plugin contract.
     pub fn installed(
@@ -282,21 +239,6 @@ impl Supervisor {
         self.notifications.reload_plugin(plugin.into());
     }
 
-    /// Session preferences share the configuration delivery path with file edits.
-    pub fn set_residency(&self, channel: ChannelId, resident: Residency) {
-        self.notifications
-            .set_channel(channel, ChannelEdit::Residency(resident));
-    }
-
-    pub fn disable_alerts(&self, channel: ChannelId) {
-        self.notifications
-            .set_channel(channel, ChannelEdit::AlertsEnabled(false));
-    }
-
-    pub fn hide_idle(&self) {
-        self.notifications.hide_idle();
-    }
-
     /// Call after disconnecting the UI receiver, so a producer waiting for space can exit.
     pub fn shutdown(mut self) -> Result<(), HostError> {
         self.notifications.stop();
@@ -341,7 +283,6 @@ fn supervise(
         deferred: Changes::default(),
         reload_all: false,
         reload_plugins: BTreeSet::new(),
-        channel_edits: BTreeMap::new(),
         generation: 0,
         idle_visible: None,
         monitor_policy: None,
@@ -368,10 +309,8 @@ struct Coordinator {
     deferred: Changes,
     reload_all: bool,
     reload_plugins: BTreeSet<Arc<str>>,
-    channel_edits: BTreeMap<Arc<str>, BTreeMap<Arc<str>, ChannelEdit>>,
     generation: u64,
-    // The initial scan and an explicit return to the default can both reveal the Idle Dock.
-    idle_visible: Option<Option<bool>>,
+    idle_visible: Option<bool>,
     monitor_policy: Option<MonitorPolicy>,
     reduced_motion: Option<ReducedMotionPolicy>,
     fullscreen_hide: Option<bool>,
@@ -457,19 +396,6 @@ impl Coordinator {
                     self.reload_plugins.append(&mut reload_plugins);
                     self.rescan(false, preferences);
                 }
-                Wake::Display {
-                    channels,
-                    hide_idle,
-                } => {
-                    if hide_idle {
-                        // A rejected first config still leaves the default visible Idle Dock.
-                        self.idle_visible.get_or_insert(None);
-                        self.host.out.control(Input::IdleVisible(false));
-                    }
-                    for (channel, edit) in channels {
-                        self.set_channel(channel, edit);
-                    }
-                }
             }
         }
     }
@@ -517,11 +443,10 @@ impl Coordinator {
             .ok()
             .copied();
         self.update_hotkey(hotkey, config_changed);
-        if self.idle_visible != Some(found.idle_visible) {
-            self.host
-                .out
-                .control(Input::IdleVisible(found.idle_visible.unwrap_or(true)));
-            self.idle_visible = Some(found.idle_visible);
+        let idle_visible = found.idle_visible.unwrap_or(true);
+        if self.idle_visible != Some(idle_visible) {
+            self.host.out.control(Input::IdleVisible(idle_visible));
+            self.idle_visible = Some(idle_visible);
         }
         if self.monitor_policy != Some(found.monitor_policy) {
             self.host
@@ -544,7 +469,6 @@ impl Coordinator {
         for id in removed {
             self.unload(&id);
             self.host.forget(&id);
-            self.channel_edits.remove(id.as_str());
         }
         self.host.router.diagnostics.scanned(&mut found);
         for spec in found.plugins {
@@ -590,33 +514,10 @@ impl Coordinator {
         }
     }
 
-    fn set_channel(&mut self, channel: ChannelId, edit: ChannelEdit) {
-        let Some(spec) = self
-            .host
-            .plugins()
-            .iter()
-            .find(|p| p.id == channel.plugin.as_ref())
-        else {
-            return;
-        };
-        if spec.policy.enabled && edit.accepts(&spec.policy, &channel.channel) {
-            self.channel_edits
-                .entry(channel.plugin)
-                .or_default()
-                .insert(channel.channel, edit);
-            self.host.out.control(self.policy(spec));
-        }
-    }
-
     fn policy(&self, spec: &PluginSpec) -> Input {
         let mut policy = spec.policy.clone();
         // Safe Mode 只覆盖发往舞台的策略，菜单操作也不能解除本次隔离。
         policy.enabled &= self.session.crash.suspect() != Some(&spec.id);
-        if let Some(edits) = self.channel_edits.get(spec.id.as_str()) {
-            for (name, edit) in edits {
-                edit.apply(policy.overrides.entry(name.clone()).or_default());
-            }
-        }
         Input::Configure(spec.id.as_str().into(), policy)
     }
 
@@ -629,16 +530,6 @@ impl Coordinator {
         scan_start: Instant,
     ) -> Result<(), HostError> {
         let old = self.host.plugins().iter().find(|p| p.id == spec.id);
-        if let Some(edits) = self.channel_edits.get_mut(spec.id.as_str()) {
-            // Unrelated saves and VM replacements retain a menu choice. An external
-            // edit to that field or a new Channel declaration takes precedence.
-            edits.retain(|name, edit| {
-                old.is_some_and(|old| {
-                    old.policy.channels.get(name) == spec.policy.channels.get(name)
-                        && edit.field(&old.policy, name) == edit.field(&spec.policy, name)
-                })
-            });
-        }
         let running = self.host.generation(&spec.id);
         if !spec.policy.enabled || self.session.crash.suspect() == Some(&spec.id) {
             let publish_policy = config_changed || old.is_none();
