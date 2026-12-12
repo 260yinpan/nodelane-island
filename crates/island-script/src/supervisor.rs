@@ -508,7 +508,6 @@ impl Coordinator {
                 break;
             }
             let id = spec.id.clone();
-            self.host.router.diagnostics.remember(&spec);
             if let Err(error) =
                 self.apply(spec, &edits, config_changed, startup, started, &mut batch)
             {
@@ -634,7 +633,11 @@ impl Coordinator {
             return Ok(());
         }
 
-        // 先验证本代入口与整套影子拷贝，准备失败时旧代继续服务。
+        // 首次启动失败也要有诊断入口。已有旧代时等交接再公布新 Header 和凭据来源，
+        // 否则影子拷贝失败会让旧代的偏好会话永久挂在另一来源下。
+        if running.is_none() {
+            self.host.router.diagnostics.remember(&spec);
+        }
         let launch = self.prepare(spec)?;
         if running.is_none() {
             return self.start(

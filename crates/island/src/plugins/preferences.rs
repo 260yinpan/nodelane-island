@@ -683,6 +683,40 @@ island.activity {id="ready"}
     }
 
     #[test]
+    fn cleanup_cannot_delete_a_matching_revision_from_another_source() -> Result<()> {
+        let Some(dir) = isolated_installation()? else {
+            return Ok(());
+        };
+        let source = dir.join("plugins/new.lua");
+        let (plugin, cleanup) = account_store(source.clone())?;
+        fs::write(source, marker(&plugin, "ready"))?;
+        cleanup.store.set("shared", b"fixture")?;
+        let revision = cleanup.store.revision("shared")?.unwrap();
+        // 令同名槽的版本完全相同，确保仅靠来源就能阻断旧记录的清理请求。
+        let original = Credentials::file_origin(&dir.join("plugins/old.lua"))?;
+        let backlog = runtime_state::priorities_path()?.with_file_name("credential-cleanup.toml");
+        fs::create_dir_all(backlog.parent().unwrap())?;
+        fs::write(
+            &backlog,
+            format!("[plugins.'{plugin}:{original}']\nshared={revision}\n"),
+        )?;
+        let (routes, writers, supervisor, _rx) = start("ready")?;
+        writers.config.scanned();
+        writers.config.overrides()?;
+        assert!(
+            routes
+                .diagnostics()
+                .writer_error
+                .is_some_and(|e| e.contains("来源已变更"))
+        );
+        supervisor.shutdown()?;
+        drop(writers);
+        assert!(fs::read_to_string(backlog)?.contains(original.as_ref()));
+        assert!(cleanup.store.has("shared")?);
+        Ok(())
+    }
+
+    #[test]
     fn pending_cleanup_survives_exit_and_rechecks_disk_and_live_refs_after_repair() -> Result<()> {
         let Some(dir) = isolated_installation()? else {
             return Ok(());

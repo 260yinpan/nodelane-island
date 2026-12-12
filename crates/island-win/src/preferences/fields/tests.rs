@@ -348,7 +348,7 @@ fn gpui_drafts_preview_and_close_use_the_live_form() {
         .origin = "replacement".into();
     refresh();
     assert!(probe(&prefs, |p, _, cx| p.fields.edits.values().any(
-        |e| matches!(e.kind, Entry::Secret) && !e.dirty && e.state.read(cx).text().is_empty()
+        |e| matches!(e.kind, Entry::Secret) && !e.dirty && e.state.read(cx).text().len() == 0
     )));
     type_text(&prefs, true, "draft".into());
     close(&prefs);

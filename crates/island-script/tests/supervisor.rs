@@ -221,6 +221,35 @@ fn bundled_entries_win_without_installing_or_overwriting_user_sources() {
 }
 
 #[test]
+fn failed_source_replacement_keeps_the_running_generations_origin() {
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Temp::new();
+    let plugins = root.0.join("config/plugins");
+    write_entry(
+        &plugins,
+        "old.lua",
+        "shared",
+        "island.activity {priority=20}",
+    );
+    let rt = Runtime::open(&root.0);
+    rt.until(|i| upsert(i, "shared", 20));
+    let old = rt.routes.plugin_spec("shared").unwrap();
+    let generation = rt.routes.generation("shared").unwrap().handle;
+
+    // 排序在前的同 ID 目录接管失败；修复 DLL 后才应同时更换代次和凭据空间。
+    let new = plugins.join("new");
+    fs::create_dir(&new).unwrap();
+    fs::write(new.join("broken.dll"), b"not a DLL").unwrap();
+    write_entry(&new, "init.lua", "shared", "island.activity {priority=80}");
+    rt.until(|i| banner(i, &["shared", "启动失败"]));
+    assert_eq!(rt.routes.generation("shared").unwrap().handle, generation);
+    assert_eq!(rt.routes.plugin_spec("shared").unwrap().origin, old.origin);
+    fs::remove_file(new.join("broken.dll")).unwrap();
+    rt.until(|i| upsert(i, "shared", 80));
+    assert_ne!(rt.routes.plugin_spec("shared").unwrap().origin, old.origin);
+}
+
+#[test]
 fn safe_mode_retry_keeps_config_and_rearms_the_five_second_health_window() {
     use island_core::prefs::PluginHealth;
     let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
