@@ -362,9 +362,9 @@ impl Mounted {
         match result {
             Ok((page, actions)) => {
                 // 热更新也能首次打开子视图，取新页的值；已打开的草稿则保留原基线。
-                if !actions.subview {
+                if actions.on_close.is_none() {
                     self.draft_base.take();
-                } else if !self.actions.borrow().subview {
+                } else if self.actions.borrow().on_close.is_none() {
                     self.draft_base
                         .replace(Some(self.spec.borrow().settings.clone()));
                 }

@@ -3,11 +3,8 @@ use super::{Runtime, tray};
 use crate::config_writer::ConfigEdit;
 use anyhow::{Context, Result, bail, ensure};
 use island_core::{
-    HotkeyConfig, MonitorPolicy, ReducedMotionPolicy,
-    activity::{
-        ChannelId, ChannelPolicy, DEFAULT_ACTIVITY_CHANNEL, DEFAULT_ALERT_CHANNEL,
-        InterruptionLevel, Residency,
-    },
+    Hotkey, HotkeyConfig, MonitorPolicy, ReducedMotionPolicy,
+    activity::{ChannelId, ChannelPolicy, InterruptionLevel, Residency},
     prefs::{
         SettingKind, SettingValue,
         window::{ChannelEdit, DirectoryEdit},
@@ -18,6 +15,14 @@ use island_win::{HotkeyStatus, InputSender};
 use std::{path::PathBuf, sync::Arc};
 use toml::Value;
 
+pub(super) fn active_hotkey(status: HotkeyStatus) -> Option<Hotkey> {
+    match status {
+        HotkeyStatus::Registered(key) => Some(key),
+        HotkeyStatus::Conflict { active, .. } => active,
+        HotkeyStatus::Disabled => None,
+    }
+}
+
 fn edit(path: &[&str], default: impl Into<Value>, value: impl Into<Value>) -> ConfigEdit {
     ConfigEdit::new(path, Some(&default.into()), Some(&value.into()))
 }
@@ -25,18 +30,7 @@ fn edit(path: &[&str], default: impl Into<Value>, value: impl Into<Value>) -> Co
 fn channel_edits(spec: &PluginSpec, id: &str, change: ChannelEdit) -> Result<Vec<ConfigEdit>> {
     use ChannelEdit::*;
     let field = |key| ["plugins", spec.id.as_str(), "channels", id, key];
-    // 未声明的 Channel 由 Arbiter 回退到隐含渠道，右键菜单也能修改它。
-    let base = spec
-        .policy
-        .channels
-        .get(id)
-        .copied()
-        .or(match id {
-            DEFAULT_ACTIVITY_CHANNEL => Some(ChannelPolicy::DEFAULT_ACTIVITY),
-            DEFAULT_ALERT_CHANNEL => Some(ChannelPolicy::DEFAULT_ALERT),
-            _ => None,
-        })
-        .context("该渠道已不存在")?;
+    let (base, prefs) = spec.policy.channel_config(id).context("该渠道已不存在")?;
     let resident = |value| match value {
         Residency::Always => "always",
         Residency::OnDemand => "on_demand",
@@ -57,15 +51,9 @@ fn channel_edits(spec: &PluginSpec, id: &str, change: ChannelEdit) -> Result<Vec
         (ChannelPolicy::Alert { level: default, .. }, Level(next)) => {
             edit(&field("level"), level(default), level(next))
         }
-        (ChannelPolicy::Alert { level, .. }, BreakFullscreen(next)) => {
-            let effective = spec
-                .policy
-                .overrides
-                .get(id)
-                .and_then(|o| o.level)
-                .unwrap_or(level);
+        (ChannelPolicy::Alert { .. }, BreakFullscreen(next)) => {
             ensure!(
-                !next || effective == InterruptionLevel::Prominent,
+                !next || prefs.apply(base).is_prominent(),
                 "仅强提醒支持全屏穿透"
             );
             edit(&field("break_fullscreen"), false, next)
@@ -86,10 +74,7 @@ impl Runtime {
     }
 
     pub(super) fn writable(&self) -> Result<()> {
-        ensure!(
-            self.routes.diagnostics().config_error.is_none(),
-            "请先修复 config.toml"
-        );
+        ensure!(!self.routes.has_config_error(), "请先修复 config.toml");
         Ok(())
     }
 
@@ -115,18 +100,14 @@ impl Runtime {
         let catalog = self.routes.diagnostics();
         let mut edits = Vec::with_capacity(changes.len());
         for (id, priority) in changes {
-            let plugin = catalog
-                .plugins
-                .iter()
-                .find(|p| p.spec.id == id.as_ref())
-                .context("插件已移除，请重新排列")?;
+            let plugin = catalog.plugin(&id).context("插件已移除，请重新排列")?;
+            ensure!(plugin.health.running(), "插件已停止，请重新排列");
             ensure!(
                 plugin
                     .spec
                     .policy
-                    .channels
-                    .values()
-                    .any(|c| matches!(c, ChannelPolicy::Activity { .. })),
+                    .preference_channels(&plugin.activities, None)
+                    .any(|c| matches!(c.policy, ChannelPolicy::Activity { .. })),
                 "纯 Alert 插件没有 Dock 顺位"
             );
             ensure!(priority.is_none_or(|p| p <= 100), "Priority 超出 0–100");
@@ -191,11 +172,7 @@ impl Runtime {
 
     pub(super) fn hotkey(&self, ui: &InputSender, next: HotkeyConfig) -> Result<()> {
         self.writable()?;
-        let previous = match ui.hotkey_status() {
-            HotkeyStatus::Registered(active) => Some(active),
-            HotkeyStatus::Conflict { active, .. } => active,
-            HotkeyStatus::Disabled => None,
-        };
+        let previous = active_hotkey(ui.hotkey_status());
         if matches!(ui.apply_hotkey(next)?, HotkeyStatus::Conflict { .. }) {
             // 注册状态订阅已把冲突交给录制器原地提示，不提交也不重复弹出全局错误。
             return Ok(());

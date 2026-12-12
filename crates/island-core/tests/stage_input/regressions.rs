@@ -2,8 +2,6 @@ use super::*;
 
 #[path = "fusion.rs"]
 mod fusion;
-#[path = "high_contrast.rs"]
-mod high_contrast;
 
 fn advance_by(h: &mut Host, by: Duration) {
     h.now += by;

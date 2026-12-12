@@ -204,8 +204,9 @@ fn safe_mode_retry_keeps_config_and_rearms_the_five_second_health_window() {
         && policy.overrides["default"].resident == Some(Residency::OnDemand))
     });
     assert!(rt.routes.generation("suspect").is_none());
+    let rejected = PluginHealth::from(scan.rejected.into_iter().next().unwrap());
     assert!(
-        matches!(scan.rejected[0].health(), PluginHealth::Unloaded { path, .. } if path.ends_with("broken.lua"))
+        matches!(rejected, PluginHealth::Unloaded { path, .. } if path.ends_with("broken.lua"))
     );
     let witness = scan.plugins[2].generation;
     assert!(!supervisor.clear_safe_mode_and_reload("witness"));

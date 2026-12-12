@@ -49,7 +49,7 @@ impl PageSlot {
     fn new(generation: &Arc<GenerationState>) -> windows::core::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .expect("exhausted all preference session ids");
         Ok(Self {
             id: PrefsSessionId(id),

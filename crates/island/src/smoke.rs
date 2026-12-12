@@ -169,7 +169,7 @@ impl Probe {
     }
     fn save(&mut self, name: &'static str, s: &DemoFrame<'_>) -> Result<Pixels, Error> {
         let p = s.capture()?;
-        if !p.bgra.chunks_exact(4).any(|v| v[3] == 255) {
+        if !p.bgra.as_chunks::<4>().0.iter().any(|v| v[3] == 255) {
             return Err(Error::Check("empty GPU readback"));
         }
         println!(

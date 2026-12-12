@@ -6,7 +6,7 @@ Island 的显示模型围绕 **Channel**、**打扰等级**、**Priority** 与 *
 
 1. **独立按需窗口，呼出即建、关窗即毁**：
    - `Island 插件与偏好` 是常规可激活 Win11 窗口，承接所有键盘与文本输入，守住 Island 胶囊不抢焦点、无岛内文本输入与空闲 0 帧的红线（[ADR-0001](0001-windows-only-native-rendering.md)、[ADR-0004](0004-host-owns-all-animation.md)）。
-   - 未打开时不创建隐藏窗口、不保留渲染表面与会话状态；关闭即销毁，内存与渲染回到零开销基线。
+   - 未打开时不创建隐藏窗口、不保留渲染表面与会话状态；关闭时销毁窗口并释放会话与设备。
 2. **摒弃隐式自动推断，建立「两层偏好契约」**：
    - **第一层：静态显式声明（Header，离线可读、零 Lua 执行）**
      - `==IslandPlugin==` 增加可选 `@icon`；`==Channels==` 显式补充 `label` 与 `description`，由宿主在 `渠道与打扰` 与全局 `打扰与渠道` 页**永久独占治理**，插件无法隐藏或绕过用户策略。
@@ -14,7 +14,7 @@ Island 的显示模型围绕 **Channel**、**打扰等级**、**Priority** 与 *
    - **第二层：运行期按需声明式偏好页（`island.preferences` + `island.prefs`）**
      - 复刻 `island.activity` + `island.ui` 的微内核范式：仅当偏好窗口打开且选中该插件时按需 `mount`，切走或关窗即发 `close` 销毁会话。
      - 插件在自有 LuaJIT VM 线程中维护会话状态、执行同步网络/本地探测（如 `island.http` 测试连接、本机 CLI 凭据扫描，阻塞期由 `busy_begin/end` 暂停看门狗）并返回由宿主全局构件表 `island.prefs`（简称 `p`）组合的高阶声明式页面树（含单排融合子页、页内原子草稿子视图 `p.subview`、摘要指标带、计量条、集合实体管理、`p.island_preview` 真纯黑胶囊预览、`p.secret` 加密输入以及直接复用第一层托管项的 `p.setting`/`p.settings_section`）。
-     - 宿主独占全部布局、Fluent 视觉、高对比度映射、DPI 缩放与动效，**严禁插件像素级自绘、嵌入 WebView 或私自拉起独立窗口**。
+     - 宿主独占全部布局、Fluent 视觉、深浅外观、DPI 缩放与动效，**严禁插件像素级自绘、嵌入 WebView 或私自拉起独立窗口**。
    - **优雅降级**：停用或处于 Safe Mode 时不启动 VM，宿主仍提供离线身份、故障诊断、Channel 治理及第一层显式 `==Settings==`；未声明任何偏好契约的插件不盲猜表单，仅提供 `打开 config.toml` 与 `打开源码` 入口。
 3. **三层持久化边界与两级提交**：
    - **`config.toml`**：仅存非敏感偏好与实体结构；标量项、拖拽排序、渠道策略与开关**即时生效**，后台防抖后以**保注释原位差分写回**（只记录相对默认值的覆盖，提供单项 `↺` 复原）；外部编辑语法错误时沿用上次有效配置并锁定界面写回。
@@ -40,4 +40,4 @@ Island 的显示模型围绕 **Channel**、**打扰等级**、**Priority** 与 *
 - 修订 [ADR-0005](0005-plugins-are-files-no-builtin-tooling.md) 的 Consequences：继续坚持“不内置代码编辑器与编译器”，但由 `Island 插件与偏好` 与 `config.toml` 双向无损协同。
 - `island-script` 需在 Phase 4 升级 Header 解析器支持显式 `==Settings==` 与 `==Channels==` 扩展字段、新增 `island.preferences` / `island.prefs` / `island.preview` / `island.secrets` 契约并同提交同步 [island.d.lua](../../sdk/lua/island.d.lua)、[PLUGIN_API.md](../PLUGIN_API.md)、5 个官方插件与 `sdk/examples/` 示例。
 - `island` 二进制负责组装 `Island 插件与偏好` 窗口，隔离于 `island-win`（Island 顶层渲染热路径）与 `island-script`（插件运行时）之间，维持既有单向依赖图不变。
-- `Island 插件与偏好` 窗口自身的底层 UI 渲染技术选型由 [ADR-0012](0012-native-d2d-preferences-window.md) 确立：纯原生 Win32 Mica + D2D/DirectWrite/DirectComposition 自绘 18 个策展构件，并混用原生 Win32 `EDIT` 子窗承接文本输入与只读日志。
+- [ADR-0013](0013-gpui-preferences-window.md) 确立 GPUI 控件与输入、同源静态预览及独立试发路径。

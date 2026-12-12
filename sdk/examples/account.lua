@@ -76,6 +76,7 @@ island.preferences {
               p.secret { label = "密钥", has_value = filled, on_change = "secret", on_clear = "clear" },
             },
             footer_actions = {
+              -- 与 on_close 共用动作名，输入无效时也能取消。
               p.action { label = "取消", on_click = "cancel" },
               p.action { label = "保存并生效", style = "primary", on_click = "save",
                 disabled = not s.name:find("%S") },

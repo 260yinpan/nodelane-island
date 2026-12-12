@@ -1268,9 +1268,7 @@ fn idle_second(desktop: &Desktop, expanded: bool) -> (u64, u64) {
     let mailbox = desktop.until(move |s| {
         (s.stage.arbiter().decision().expanded.is_some() == expanded && settled(s)).then(|| {
             let before = WAITS.get().mailbox_wakes;
-            input
-                .send(Input::HighContrast(s.stage.frame().high_contrast))
-                .unwrap();
+            input.send(Input::KeyUp(NavigationKey::Enter)).unwrap();
             before
         })
     });

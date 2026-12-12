@@ -78,7 +78,7 @@ impl GenerationState {
     ) -> Result<Arc<Self>, crate::HostError> {
         let inbox = Inbox::new()?;
         let handle = NEXT
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 (n < 1 << 53).then_some(n + 1)
             })
             .map_err(|_| crate::HostError::HandlesExhausted)?;
@@ -109,6 +109,10 @@ impl GenerationState {
 
     pub fn is_active(&self) -> bool {
         self.active.load(Ordering::Acquire)
+    }
+
+    pub fn settings_revision(&self) -> u64 {
+        self.observations.settings_revision.load(Ordering::Acquire)
     }
 
     /// 重扫读配置和发布之间可能已推送新的 Settings。在同一把锁下比较与投递，避免旧扫描覆盖新值。
@@ -306,7 +310,7 @@ unsafe extern "C" fn log(handle: u64, level: c_int, message: *const c_char) {
 extern "C" fn busy_begin(handle: u64) {
     if let Some(g) = current_dispatch(handle)
         && g.busy_depth
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 Some(n.saturating_add(1))
             })
             == Ok(0)
@@ -318,7 +322,7 @@ extern "C" fn busy_begin(handle: u64) {
 extern "C" fn busy_end(handle: u64) {
     if let Some(g) = current_dispatch(handle)
         && g.busy_depth
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
             == Ok(1)
     {
         g.resume_clock();

@@ -118,7 +118,7 @@ impl ForegroundEvents {
     fn new(hwnd: HWND) -> Result<Self, Error> {
         static NEXT_GENERATION: AtomicUsize = AtomicUsize::new(1);
         let generation = NEXT_GENERATION
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| Error::Check("foreground monitor generation IDs exhausted"))?;
         let wake = Arc::new(ForegroundWake {
             generation,

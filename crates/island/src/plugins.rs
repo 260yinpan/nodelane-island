@@ -358,42 +358,81 @@ fn prepare_development_libs(profile: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{env, os::windows::fs::OpenOptionsExt, process};
+
+    // 只有子进程能访问安装目录，隔离 AppData、全局日志订阅和插件运行时。
+    pub(super) fn isolated_installation() -> Result<Option<PathBuf>> {
+        const ROOT: &str = "ISLAND_HOST_TEST_ROOT";
+        if let Some(root) = env::var_os(ROOT).map(PathBuf::from) {
+            assert_eq!(root.parent(), Some(env::temp_dir().as_path()));
+            for (key, subdir) in [("APPDATA", "roaming"), ("LOCALAPPDATA", "local")] {
+                assert_eq!(env::var_os(key), Some(root.join(subdir).into()), "{key}");
+            }
+            assert!(root.read_dir()?.next().is_none(), "隔离目录必须为空");
+            let dir = root.join("roaming/Island");
+            fs::create_dir_all(dir.join("plugins"))?;
+            return Ok(Some(dir));
+        }
+
+        let test = thread::current();
+        let name = test.name().context("缺少 libtest 测试名")?;
+        let root = env::temp_dir().join(format!(
+            "Island {} {}",
+            process::id(),
+            name.replace("::", ".")
+        ));
+        let mut child = process::Command::new(env::current_exe()?);
+        fs::create_dir(&root)?;
+        let output = child
+            .args(["--exact", name, "--test-threads=1"])
+            .env(ROOT, &root)
+            .env("APPDATA", root.join("roaming"))
+            .env("LOCALAPPDATA", root.join("local"))
+            .output();
+        // libtest 零匹配也返回成功；新目录必须由子用例实际创建。
+        let ran = root.join("roaming").is_dir();
+        let cleanup = fs::remove_dir_all(root);
+        let output = output?;
+        assert!(
+            output.status.success() && ran,
+            "{name} ({}):\n{}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        cleanup?;
+        Ok(None)
+    }
+
+    pub(super) fn start_runtime(
+        send: impl FnMut(Input) -> bool + Send + 'static,
+    ) -> Result<Runtime> {
+        let (routes, writers) = preferences::connect(PluginRouter::default())?;
+        let supervisor = Supervisor::installed(routes.clone(), send)?;
+        Ok(Runtime {
+            routes,
+            supervisor,
+            writers,
+        })
+    }
 
     #[test]
     fn an_early_stage_failure_is_logged_and_the_writer_is_closed() -> Result<()> {
-        use std::{env, os::windows::fs::OpenOptionsExt, process::Command};
-        const FIXTURE: &str = "ISLAND_TEST_STARTUP_LOG";
         const FAILURE: &str = "test UI failed before connecting";
-        if let Some(dir) = env::var_os(FIXTURE) {
-            assert_eq!(env::var_os("LOCALAPPDATA").as_ref(), Some(&dir));
-            let error = run_services(None, PluginRouter::default(), |_| {
-                Err(island_win::Error::Check(FAILURE))
-            })
-            .unwrap_err();
-            assert_eq!(error.to_string(), FAILURE);
-            fs::File::options()
-                .read(true)
-                .share_mode(0)
-                .open(Path::new(&dir).join("Island/logs/island.log"))?;
+        if isolated_installation()?.is_none() {
             return Ok(());
         }
-
-        // A fresh process isolates the global tracing subscriber and LOCALAPPDATA.
-        let dir = env::temp_dir().join(format!("Island startup log {}", std::process::id()));
-        fs::create_dir(&dir)?;
-        let child = Command::new(env::current_exe()?)
-            .args([
-                "--exact",
-                "plugins::tests::an_early_stage_failure_is_logged_and_the_writer_is_closed",
-            ])
-            .env(FIXTURE, &dir)
-            .env("LOCALAPPDATA", &dir)
-            .output();
-        let log = fs::read_to_string(dir.join("Island/logs/island.log"));
-        fs::remove_dir_all(dir)?;
-        let child = child?;
-        assert!(child.status.success(), "{child:?}");
-        assert!(log?.contains(FAILURE));
+        let error = run_services(None, PluginRouter::default(), |_| {
+            Err(island_win::Error::Check(FAILURE))
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), FAILURE);
+        let dir = PathBuf::from(env::var_os("LOCALAPPDATA").unwrap());
+        let log = fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(dir.join("Island/logs/island.log"))?;
+        assert!(io::read_to_string(log)?.contains(FAILURE));
         Ok(())
     }
 
@@ -451,7 +490,6 @@ mod tests {
 
     #[test]
     fn a_failed_deployment_preserves_ownership_and_can_be_retried() -> io::Result<()> {
-        use std::os::windows::fs::OpenOptionsExt;
         let profile =
             std::env::temp_dir().join(format!("Island failed deployment {}", std::process::id()));
         fs::create_dir_all(profile.join("deps"))?;

@@ -210,7 +210,7 @@ pub enum PrefsNode {
         message: Option<String>,
         action: Option<Action>,
     },
-    IslandPreview(Box<PreviewResponse>),
+    IslandPreview(Arc<PreviewResponse>),
     Collection {
         items: Vec<EntityItem>,
         empty: Option<Empty>,

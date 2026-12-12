@@ -1,3 +1,5 @@
+#[path = "../common/cdylib.rs"]
+mod cdylib;
 use super::support::{Fixture, next};
 use island_core::{activity::HostCommand, view::ViewKind};
 use island_script::UnloadResult;
@@ -5,8 +7,6 @@ use std::{
     fs,
     io::{BufRead, BufReader, Write},
     net::TcpListener,
-    path::Path,
-    process::Command,
     thread,
     time::Duration,
 };
@@ -14,50 +14,13 @@ use std::{
 #[test]
 fn official_modules_run_in_the_plugin_vm() {
     let f = Fixture::new();
-    // cargo test creates test harnesses for cdylibs. Build the distribution targets
-    // explicitly, sharing the cache with the existing standalone ABI tests.
-    let exe = std::env::current_exe().unwrap();
-    let target = exe.ancestors().nth(3).unwrap();
-    let triple = "x86_64-pc-windows-msvc";
-    let target = if target.ends_with(triple) {
-        target.parent().unwrap()
-    } else {
-        target
-    };
-    let build = Command::new(env!("CARGO"))
-        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")))
-        .args([
-            "build",
-            "--locked",
-            "--lib",
-            "--target",
-            triple,
-            "--target-dir",
-        ])
-        .arg(target)
-        .args([
-            "-p",
-            "island-http",
-            "-p",
-            "island-process",
-            "-p",
-            "island-utf8",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        build.status.success(),
-        "{}",
-        String::from_utf8_lossy(&build.stderr)
-    );
+    let names = ["http", "process", "utf8"];
+    let target = cdylib::build(&names, false);
     let lib = f.dir.join("lib/island");
     fs::create_dir_all(&lib).unwrap();
-    for name in ["http", "process", "utf8"] {
+    for name in names {
         fs::copy(
-            target
-                .join(triple)
-                .join("debug")
-                .join(format!("island_{name}.dll")),
+            target.join(format!("island_{name}.dll")),
             lib.join(format!("{name}.dll")),
         )
         .unwrap();

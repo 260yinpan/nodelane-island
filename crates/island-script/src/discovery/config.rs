@@ -5,10 +5,7 @@ use super::{
 };
 use island_core::{
     HotkeyConfig, MonitorPolicy,
-    activity::{
-        ChannelPolicy, DEFAULT_ACTIVITY_CHANNEL, DEFAULT_ALERT_CHANNEL, HOST_ALERT_CHANNEL,
-        InterruptionLevel, Residency,
-    },
+    activity::{ChannelPolicy, HOST_ALERT_CHANNEL, InterruptionLevel, Residency},
     arbiter::ChannelOverride,
     prefs::{ChannelMeta, SettingValue, SettingValues, SettingsSchema, ValidationError},
     stage::ReducedMotionPolicy,
@@ -376,10 +373,7 @@ pub(super) fn channels(
     let mut policies = BTreeMap::new();
     let mut metadata = BTreeMap::new();
     let Some(section) = section.filter(|s| !s.doc.is_empty()) else {
-        for (name, policy) in [
-            (DEFAULT_ACTIVITY_CHANNEL, ChannelPolicy::DEFAULT_ACTIVITY),
-            (DEFAULT_ALERT_CHANNEL, ChannelPolicy::DEFAULT_ALERT),
-        ] {
+        for (name, policy) in ChannelPolicy::IMPLICIT {
             policies.insert(name.into(), policy);
             metadata.insert(
                 name.into(),

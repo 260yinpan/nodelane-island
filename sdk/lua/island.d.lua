@@ -236,7 +236,7 @@
 ---@field page fun(spec: {tabs: IslandPrefsTab[], subview?: IslandPrefsSubview}): IslandPrefsPage
 ---@field section fun(spec: {title: string, description?: string, collapsible?: boolean, actions?: IslandPrefsAction[], children: IslandPrefsNode[]}): IslandPrefsNode
 ---@field row fun(spec: {title: string, description?: string, icon?: string, badge?: IslandPrefsBadge, modified?: boolean, on_reset?: IslandActionId, trailing?: IslandPrefsNode}): IslandPrefsNode
----@field subview fun(spec: {title: string, on_close: IslandActionId, children: IslandPrefsNode[], footer_actions?: IslandPrefsAction[]}): IslandPrefsSubview # Draft only; no immediate setting or settings_section nodes, including nested ones.
+---@field subview fun(spec: {title: string, on_close: IslandActionId, children: IslandPrefsNode[], footer_actions?: IslandPrefsAction[]}): IslandPrefsSubview # Draft only; no immediate setting or settings_section nodes, including nested ones. Reuse the on_close name or function for a cancel button.
 ---@field empty fun(spec: {icon: string, title: string, description: string, primary_action?: IslandPrefsAction, quick_picks?: IslandPrefsAction[]}): IslandPrefsEmpty
 ---@field summary_strip fun(spec: {items: {label: string, value: string, sub?: string, tone?: IslandPrefsTone, icon?: string}[]}): IslandPrefsNode
 ---@field meter fun(spec: {value: number, max?: number, text?: string, sub?: string, tone?: IslandPrefsTone, markers?: number[]}): IslandPrefsMeter

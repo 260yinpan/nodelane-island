@@ -35,7 +35,7 @@ pub(crate) const INBOX_FULL: &str = "plugin inbox is full";
 /// A Stage reply can arrive after an id has been reused, even in a successor VM.
 pub(crate) fn next_alert_revision() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
         .expect("exhausted all Alert revisions")
 }
 

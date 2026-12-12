@@ -151,15 +151,7 @@ pub fn process_cpu() -> Result<Duration, Error> {
 }
 
 pub(crate) fn write_png(path: &Path, mut pixels: Pixels) -> Result<(), Error> {
-    // PNG carries straight alpha; the swap chain supplies premultiplied BGRA.
-    for px in pixels.bgra.chunks_exact_mut(4) {
-        let a = u32::from(px[3]);
-        if (1..255).contains(&a) {
-            for c in &mut px[..3] {
-                *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
-            }
-        }
-    }
+    crate::render::unpremultiply(&mut pixels.bgra);
     // SAFETY: COM is initialized on this thread; WIC owns the stream. The BGRA buffer
     // covers every row at the specified stride and remains live until WritePixels returns.
     unsafe {

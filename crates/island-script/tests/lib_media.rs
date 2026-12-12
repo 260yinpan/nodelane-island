@@ -1,4 +1,6 @@
 //! Exercise island.media through the Lua C loader and a real plugin generation.
+#[path = "common/cdylib.rs"]
+mod cdylib;
 #[path = "shadow/files.rs"]
 mod files;
 #[path = "../src/fs_retry.rs"]
@@ -10,10 +12,9 @@ use island_script::{PluginHost, UnloadResult, trusted_vm};
 use mlua::{LightUserData, Lua, Table};
 use std::{
     collections::BTreeMap,
-    ffi::{CStr, OsStr, c_char, c_int},
+    ffi::{CStr, c_char, c_int},
     fs,
     path::{Path, PathBuf},
-    process::Command,
     sync::{
         Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -28,58 +29,10 @@ type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 const FIRST_EVENT_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn media_dll(fixture: bool) -> &'static Path {
-    const TARGET: &str = "x86_64-pc-windows-msvc";
     static DLL: OnceLock<PathBuf> = OnceLock::new();
     static FIXTURE: OnceLock<PathBuf> = OnceLock::new();
     let dll = if fixture { &FIXTURE } else { &DLL };
-    dll.get_or_init(|| {
-        // A targeted cargo test only builds island-script and its dependencies.
-        let exe = std::env::current_exe().unwrap();
-        let profile = exe.ancestors().nth(2).expect("Cargo profile directory");
-        let name = profile.file_name().unwrap();
-        let target = profile.parent().unwrap();
-        let target = if target.ends_with(TARGET) {
-            target.parent().unwrap()
-        } else {
-            target
-        };
-        // Keep the test-only export out of the DLL used by the loader and unload tests.
-        let target = if fixture {
-            target.join("media-fixture")
-        } else {
-            target.to_owned()
-        };
-        let mut build = Command::new(env!("CARGO"));
-        build
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .arg(if fixture { "rustc" } else { "build" })
-            .args([
-                "--locked",
-                "--lib",
-                "-p",
-                "island-media",
-                "--target",
-                TARGET,
-            ])
-            .arg("--target-dir")
-            .arg(&target)
-            .arg("--profile")
-            .arg(if name == "debug" {
-                OsStr::new("dev")
-            } else {
-                name
-            });
-        if fixture {
-            build.args(["--", "--cfg", "test"]);
-        }
-        let build = build.output().expect("building island_media.dll");
-        assert!(
-            build.status.success(),
-            "{}",
-            String::from_utf8_lossy(&build.stderr)
-        );
-        target.join(TARGET).join(name).join("island_media.dll")
-    })
+    dll.get_or_init(|| cdylib::build(&["media"], fixture).join("island_media.dll"))
 }
 
 fn install(files: &Files) -> Result<PathBuf> {

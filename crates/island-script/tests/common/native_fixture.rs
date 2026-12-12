@@ -23,12 +23,7 @@ fn build() -> io::Result<PathBuf> {
     // cargo test alone does not build cdylib distribution targets. Keep the outputs
     // away from the test executable so its search path cannot satisfy a missing import.
     const TARGET: &str = "x86_64-pc-windows-msvc";
-    let exe = std::env::current_exe()?;
-    let target = exe
-        .ancestors()
-        .nth(2)
-        .expect("Cargo profile directory")
-        .join("native-fixtures");
+    let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/native-fixtures");
     let output = Command::new(env!("CARGO"))
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args([

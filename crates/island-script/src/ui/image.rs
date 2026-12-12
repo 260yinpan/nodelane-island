@@ -202,7 +202,7 @@ impl Decoder {
         if target != natural {
             // Cubic interpolation can overshoot at an alpha edge (e.g. R=134, A=122).
             // Keep the texture in the valid range for premultiplied composition.
-            for pixel in bgra.chunks_exact_mut(4) {
+            for pixel in bgra.as_chunks_mut::<4>().0 {
                 let alpha = pixel[3];
                 for channel in &mut pixel[..3] {
                     *channel = (*channel).min(alpha);

@@ -14,7 +14,8 @@
 | 动画帧 | UI 线程 CPU p99 < 2 ms（4K@200%），Rust 侧稳态逐帧零堆分配（文本布局与解码位图按内容缓存） | `tracing` span + 自带帧统计覆盖层 |
 | 刷新率 | 跟随所在显示器（60–240 Hz），无丢帧 | PresentMon |
 | 冷启动 | 进程启动到 Island 可见 < 300 ms（插件随后异步加载） | 启动日志时间戳 |
-| 内存 | 宿主 0 插件时私有内存 < 40 MB；每个插件 VM 基线 < 2 MB | 任务管理器 / VMMap |
+| 宿主私有内存 | Release、0 插件：启动空闲 < 40 MiB；预热后空闲 < 48 MiB | 首次打开偏好前、连续开关 6 次并关窗静置 60–90 s 后，分别记录进程 `PrivateUsage`（[实测](adr/0013-gpui-preferences-window.md)） |
+| 插件内存 | 每个插件 VM 基线 < 2 MB | VMMap |
 | 插件到屏幕 | 快照到达后 ≤ 1 帧开始过渡 | 帧统计覆盖层 |
 
 ## 分层与 crate
@@ -23,11 +24,11 @@
 crates/
   island-core/    纯逻辑，零 Windows 依赖，任何平台可 cargo test
                   Activity 模型 · Alert 与 Channel 策略 · Arbiter · View 树 · 布局 · 弹簧 ·
-                  场景差分与迁移 · 多 Blob 几何、附着展开与拖动脱离/融合 · 偏好页面模型与布局
+                  场景差分与迁移 · 多 Blob 几何、附着展开与拖动脱离/融合 · 偏好值契约与校验
   island-script/  mlua + LuaJIT：插件发现、Header 显式 Schema 与 Channel 解析、每插件线程、
                   Lua 表 ↔ View / 偏好页转换、island.secrets、热重载、Safe Mode、island.h ABI
   island-win/     Win32 窗口 · DirectComposition · D3D11/D2D/DirectWrite 渲染 ·
-                  输入与命中测试 · 显示器/DPI/全屏检测 · 原生 Mica 偏好窗口与 EDIT 混合桥接
+                  输入与命中测试 · 显示器/DPI/全屏检测 · GPUI 偏好窗口与同源离屏预览
   island/         二进制：组装、托盘、Island 插件与偏好、配置、Placement 持久化、单实例、日志
 libs/               官方库（Rust cdylib 编译的 Lua C 模块，只用公开契约）：
                     island-http · island-process · island-utf8 · island-media · island-power · …
@@ -43,7 +44,7 @@ plugins/             官方插件，同时是插件 API 的狗粮
 **接缝（seam）**：
 
 - `island-core::TextMeasurer` trait：布局需要测量文本；生产实现是 DirectWrite（在 `island-win`），测试实现是等宽假实现。
-- `island-core::Clock`：弹簧推进用的时间源；测试中手动拨动。
+- `island_core::Stage::advance`：宿主传入帧间隔与当前时间；测试中可手动推进。
 - `island-script` 的 `PluginHost` 接收 `PluginEvent`、输出 `HostCommand`。`Supervisor` 协调生命周期与重扫，`PluginRouter` 路由动作、订阅诊断和打开偏好会话。均可无头集成测试。
 
 ## 线程模型
@@ -178,10 +179,12 @@ Arbiter 是 core 中的纯函数：`(Activity 集合, Alert 队列, Channel 用�
 
 ## Island 插件与偏好
 
-- 托盘、紧凑菜单、宿主诊断 Alert、键盘导航和二次启动都向同一窗口投递打开目标。首次打开才创建独立 Win32 消息泵与后台服务，窗口线程负责 Mica、D2D/DirectWrite/DComp 绘制和原生 `EDIT` 输入。关窗释放服务订阅、偏好会话、句柄与图形资源。
-- 后台服务同时等待命令、诊断、选中插件的页面和预览事件。诊断生产者只置位，读者按需构建快照；扫描未完成或有发现错误时禁止据此清理 Placement。离线 `@icon` 在服务线程复用 WIC 解码。插件页面与真实 `preview` 仍在原 VM 线程生成，窗口内用独立 Stage 渲染，试发经桌面 Arbiter 执行现行 Channel 策略。
+- 托盘、紧凑菜单、宿主诊断 Alert、键盘导航和二次启动都向同一窗口投递打开目标。首次打开才创建独立 GPUI 消息泵与后台服务。GPUI 负责窗口、控件、输入、裁剪和焦点；关窗释放服务订阅、偏好会话和图形资源。
+- 后台服务同时等待命令、诊断、选中插件的页面和预览事件。快照携带已处理的末条命令序号；托管 Settings 每键只保留最新的待确认值，避免旧快照覆盖连续编辑。诊断生产者只置位，读者按需构建快照；页面和预览回包共享 `Arc<[Plugin]>`。扫描未完成或有发现错误时禁止清理 Placement。离线 `@icon` 在服务线程复用 WIC 解码。
+- 全局渠道、全屏穿透计数及总览只纳入正在运行的插件（含告警）；离线治理保留在插件详情。可见卡片在原 VM 线程独立请求 `preview`，无需挂载插件偏好页。后台服务通过独立 Stage 与桌面 SDF 渲染并读回静态快照；手动试发另行请求并交给桌面 Arbiter。
+- 偏好窗口打开且静止时要求 0 新增绘制，单独计量官方 Windows 后端的垂直同步唤醒。关窗释放后端，桌面 Island 的空闲预算和零唤醒约束照常执行。
 - 紧凑菜单和窗口共用后台配置写入器。宿主策略重扫叠加已接受的未落盘编辑；普通 Settings 按 `120 ms` 节流推送，插件处理后才刷新预览，`400 ms` 防抖保注释差分写盘。外部编辑触发重扫，语法错时保留上次有效值并锁定写回。
-- `p.subview` 草稿只在显式 `ctx.config.commit` 时合并校验，凭据与 TOML 分流，文件发布失败时恢复凭据。删除的 `5 s` 撤销期由写入线程管理，独立于偏好窗口。清理失败等下次成功重扫再试；正常退出仅结转插件 ID、槽名、凭据版本和期限，下次启动取得 Header 后再复核。详见 [两层契约](adr/0011-plugin-preferences-two-tier-contract.md)、[原生窗口](adr/0012-native-d2d-preferences-window.md) 与 [交互规范](design/preferences-and-plugins.md)。
+- `p.subview` 草稿只在显式 `ctx.config.commit` 时合并校验，凭据与 TOML 分流，文件发布失败时恢复凭据。删除的 `5 s` 撤销期由写入线程管理，独立于偏好窗口。清理失败等下次成功重扫再试；正常退出仅结转插件 ID、槽名、凭据版本和期限，下次启动取得 Header 后再复核。详见 [两层契约](adr/0011-plugin-preferences-two-tier-contract.md)、[GPUI 窗口](adr/0013-gpui-preferences-window.md) 与 [交互规范](design/preferences-and-plugins.md)。
 
 ## 测试策略
 

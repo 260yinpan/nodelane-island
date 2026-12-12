@@ -9,9 +9,6 @@ impl<M: TextMeasurer> Stage<M> {
                 if matches!(s.owner, Owner::Overflow(_)) {
                     // 更多入口只有点组自身变亮，任何模式都不绘制按钮底。
                     segment.surface_alpha = 0.;
-                } else if self.frame.high_contrast.is_some() {
-                    segment.surface_alpha = f32::from(s.feedback.target > 0.)
-                        * (b.hidden.value * b.opacity.value).clamp(0., 1.);
                 }
                 segment
             })
@@ -21,22 +18,14 @@ impl<M: TextMeasurer> Stage<M> {
     /// Full motion moves one hover surface between Segments. Reduced motion
     /// changes brightness in place so the pressed surface stays under the pointer.
     pub fn segment_surfaces(&self, blob: &BlobId, mut draw: impl FnMut(Rect, f32)) {
-        // Keep Highlight directly under the Segment whose foreground is HighlightText.
-        let high_contrast = self.frame.high_contrast.is_some();
-        if (self.reduced || high_contrast)
+        if self.reduced
             && let Some(b) = self.body(blob)
+            && b.surface_alpha.value > 0.
         {
-            let alpha = if high_contrast {
-                f32::from(b.capsule_highlighted)
-            } else {
-                b.surface_alpha.value
-            };
-            if alpha > 0. {
-                draw(
-                    b.contour(self.reduced).rect().outset(-4.),
-                    alpha * (b.hidden.value * b.opacity.value).clamp(0., 1.),
-                );
-            }
+            draw(
+                b.contour(self.reduced).rect().outset(-4.),
+                b.surface_alpha.value * (b.hidden.value * b.opacity.value).clamp(0., 1.),
+            );
         }
         let mut alpha = 0.;
         let mut rect = Rect::default();
@@ -45,7 +34,7 @@ impl<M: TextMeasurer> Stage<M> {
             .filter(|s| s.surface_alpha > 0. && s.rect.width > 0.)
         {
             let r = crate::motion::scaled(s.rect, s.rect.midpoint(), s.scale);
-            if self.reduced || high_contrast {
+            if self.reduced {
                 draw(r, s.surface_alpha);
                 continue;
             }

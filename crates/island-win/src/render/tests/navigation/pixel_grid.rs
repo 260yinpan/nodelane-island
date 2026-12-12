@@ -1,6 +1,5 @@
 use super::*;
 use crate::{native::Display, region::InputRegion};
-use island_core::view::HighContrastPalette;
 use windows::Win32::{Foundation::POINT, Graphics::Gdi::*};
 
 fn display(d: &Desktop) -> Display {
@@ -108,16 +107,16 @@ fn pointer_pixel_centers_and_keyboard_menu_have_four_single_pixel_edges() -> Tes
 }
 
 #[test]
-fn clamped_menu_keeps_the_work_areas_last_pixel_and_clears_the_next() -> Result<()> {
+fn clamped_menu_paints_the_work_areas_last_pixel_and_leaves_the_next_untouched() -> Result<()> {
     let mut d = Desktop::new(1.25, true)?;
     let mut display = display(&d);
     display.work.right -= 23;
     display.work.bottom -= 31;
     d.input(Input::Viewport(display.viewport()));
-    d.input(Input::HighContrast(Some(DARK)));
     let id = d.activity("corner", 1, ActivityViews::default());
     d.restore(vec![id.clone()], 1., 1.);
     d.settle();
+    let before = d.capture(None)?;
     let p = d
         .blob(BlobId::Anchor(d.stage.anchor_for(&id).unwrap()))
         .contour
@@ -135,65 +134,17 @@ fn clamped_menu_keeps_the_work_areas_last_pixel_and_clears_the_next() -> Result<
         (r.center().0 * d.scale) as i32,
         (r.center().1 * d.scale) as i32,
     );
-    assert_eq!(pixel(&image, right - 1, cy), bgra(DARK.window_text));
-    assert_eq!(pixel_or_clear(&image, right, cy), [0; 4]);
-    assert_eq!(pixel(&image, cx, bottom - 1), bgra(DARK.window_text));
-    assert_eq!(pixel_or_clear(&image, cx, bottom), [0; 4]);
-    Ok(())
-}
-
-fn pure_corner_ink(d: &Desktop, image: &Pixels, palette: HighContrastPalette) {
-    let menu = d.stage.menu().unwrap();
-    let r = menu.bounds;
-    let radius = (menu.radius * d.scale).ceil() as i32;
-    for (x, dx) in [(r.x, 1), (r.right(), -1)] {
-        for (y, dy) in [(r.y, 1), (r.bottom(), -1)] {
-            let x = (x * d.scale).floor() as i32;
-            let y = (y * d.scale).floor() as i32;
-            let mut samples = 0;
-            for ix in 0..=radius {
-                for iy in 0..=radius {
-                    let actual = pixel_or_clear(image, x + ix * dx, y + iy * dy);
-                    if (1..255).contains(&actual[3]) {
-                        let alpha = f32::from(actual[3]) / 255.;
-                        near(actual, over([0; 4], palette.window_text, alpha));
-                        samples += 1;
-                    }
-                }
-            }
-            assert!(samples > 0, "antialiased arc at ({x}, {y})");
-        }
-    }
-}
-
-#[test]
-fn dark_and_light_menu_outer_arcs_contain_only_window_text_ink() -> TestResult {
-    use super::super::high_contrast::LIGHT;
-    for scale in SCALES {
-        let mut d = Desktop::new(scale, true)?;
-        d.settle();
-        d.input(Input::BeginNavigation);
-        d.input(Input::Key(NavigationKey::ContextMenu));
-        for (p, menu_name, focus_name) in [
-            (DARK, "keyboard-menu-dark", "focus-dark"),
-            (LIGHT, "keyboard-menu-light", "focus-light"),
-        ] {
-            d.input(Input::HighContrast(Some(p)));
-            d.settle();
-            let menu = d.capture(None)?;
-            pure_corner_ink(&d, &menu, p);
-            d.input(Input::Key(NavigationKey::Escape));
-            d.input(Input::BeginNavigation);
-            d.settle();
-            let ring = d.capture(None)?;
-            let rect = d.stage.focus_ring().unwrap().contour.rect();
-            assert_eq!(
-                d.pixel(&ring, Point::new(rect.center().0, rect.y)),
-                bgra(p.highlight)
-            );
-            export(scale, vec![(menu_name, menu), (focus_name, ring)])?;
-            d.input(Input::Key(NavigationKey::ContextMenu));
-        }
+    // Detached Blob 的阴影可越过工作区，菜单外的像素应与打开前一致。
+    for (x, y, dx, dy) in [(right - 1, cy, 1, 0), (cx, bottom - 1, 0, 1)] {
+        let fill = over(pixel_or_clear(&before, x, y), Color::rgba(0x1414_16F2), 1.);
+        near(
+            pixel(&image, x, y),
+            over(fill, Color::rgba(0xFFFF_FF1F), 1.),
+        );
+        assert_eq!(
+            pixel_or_clear(&image, x + dx, y + dy),
+            pixel_or_clear(&before, x + dx, y + dy)
+        );
     }
     Ok(())
 }

@@ -15,7 +15,7 @@ fn blank_anchor() -> ActivityViews {
 }
 
 #[test]
-fn reduced_idle_and_compact_press_leave_a_black_rim_inside_the_stroke() -> Result<()> {
+fn reduced_idle_and_compact_feedback_leave_a_black_rim_inside_the_stroke() -> Result<()> {
     for occupied in [false, true] {
         let mut d = Desktop::new(2., true)?;
         if occupied {
@@ -24,6 +24,13 @@ fn reduced_idle_and_compact_press_leave_a_black_rim_inside_the_stroke() -> Resul
         d.settle();
         let dock = BlobId::Anchor(Anchor::Dock);
         let rest = d.blob(dock).contour;
+        let idle = d.capture(None)?;
+        assert_eq!(d.pixel(&idle, rest.center), [0, 0, 0, 255]);
+        d.input(Input::Move(rest.center));
+        d.settle();
+        let hover = d.capture(None)?;
+        assert_eq!(d.blob(dock).contour, rest);
+        assert_eq!(d.pixel(&hover, rest.center), [41, 41, 41, 255]);
         d.input(Input::Down(rest.center, Gesture::Left));
         d.settle();
         let pressed = d.capture(None)?;
@@ -37,7 +44,7 @@ fn reduced_idle_and_compact_press_leave_a_black_rim_inside_the_stroke() -> Resul
 
 #[test]
 fn seamless_segments_paint_one_concentric_surface_and_leave_the_seam_black() -> Result<()> {
-    for scale in [1., 1.25, 1.5, 2., 2.5] {
+    for scale in SCALES {
         let mut d = Desktop::new(scale, false)?;
         for (id, priority) in [("left", 2), ("right", 1)] {
             d.activity(
@@ -137,6 +144,41 @@ fn seamless_segments_paint_one_concentric_surface_and_leave_the_seam_black() -> 
 }
 
 #[test]
+fn normal_expanded_button_and_shadow() -> Result<()> {
+    for scale in SCALES {
+        let mut d = Desktop::new(scale, false)?;
+        let mut views = blank_anchor();
+        views.expanded.bottom =
+            Some(View::button(View::text("Resume", TextStyle::Title)).frame(Some(120.), None));
+        d.activity("playback", 1, views);
+        d.settle();
+        d.open();
+        d.settle();
+        let body = d.blob(BlobId::Expanded(Anchor::Dock)).contour.rect();
+        let mut button = None;
+        d.stage.draw_commands(|cmd| {
+            if matches!(cmd.paint, Paint::Button(_)) {
+                assert!(button.replace(cmd.rect).is_none());
+            }
+        });
+        let button = button.expect("expanded button");
+        let fill = Point::new(button.x + 10., button.midpoint().y);
+        let rest = d.capture(None)?;
+        assert_eq!(d.pixel(&rest, fill), [26, 26, 26, 255]);
+        let x = (body.midpoint().x * scale) as i32;
+        let bottom = (body.bottom() * scale).round() as i32;
+        assert!((19..=22).contains(&pixel(&rest, x, bottom - 1)[0]));
+        assert_eq!(pixel(&rest, x, bottom - 2), [0, 0, 0, 255]);
+        assert!(pixel(&rest, x, bottom + 1)[3] > pixel(&rest, x, bottom + 12)[3]);
+        d.input(Input::Move(button.midpoint()));
+        d.settle();
+        let hover = d.capture(None)?;
+        assert_eq!(d.pixel(&hover, fill), [41, 41, 41, 255]);
+    }
+    Ok(())
+}
+
+#[test]
 fn identically_keyed_buttons_in_neighboring_segments_receive_independent_feedback() -> Result<()> {
     let mut d = Desktop::new(1., false)?;
     let dock = BlobId::Anchor(Anchor::Dock);
@@ -203,7 +245,7 @@ fn blur_and_digit_primitive_errors_leave_the_context_reusable() -> Result<()> {
     let layers = s.buffers.as_mut().unwrap().layers.as_mut().unwrap();
     let target = layers.targets[0].clone();
     let local = s.offset.unwrap();
-    let painter = &mut d.gpu.painter;
+    let painter = &mut d.gpu.pipeline.painter;
     // SAFETY: Draw and finish on the fixture's owning context and inspect only its own target.
     unsafe {
         painter.dc.SetTarget(&target);
@@ -515,9 +557,11 @@ fn reduced_text_replacements_only_change_the_alpha_of_the_two_glyph_runs() -> Re
         let mut exclusive = [0; 2];
         for ((old, mid), new) in before
             .bgra
-            .chunks_exact(4)
-            .zip(during.bgra.chunks_exact(4))
-            .zip(after.bgra.chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(during.bgra.as_chunks::<4>().0)
+            .zip(after.bgra.as_chunks::<4>().0)
         {
             let red = old[2].saturating_sub(old[0]);
             let green = new[1].saturating_sub(new[0]);
@@ -835,6 +879,46 @@ fn coincident_top_edges_in_a_short_work_area_show_only_the_upper_accent_stroke()
 }
 
 #[test]
+fn decorative_arcs_stay_behind_the_expansion_and_outside_its_hits() -> Result<()> {
+    let mut d = Desktop::new(2., false)?;
+    let mut views = ActivityViews::default();
+    views.expanded.size = island_core::activity::ExpandedSize::S;
+    d.activity("front", 1, views);
+    d.settle();
+    d.open();
+    d.settle();
+    d.gpu.draw(&d.stage, None)?;
+    // 只改变装饰层数，使用同一条交换链和同一份前景内容检查背弧。
+    let mut frame = Frame {
+        blobs: d.stage.frame().blobs.clone(),
+        clusters: d.stage.frame().clusters.clone(),
+    };
+    let i = frame
+        .blobs
+        .iter()
+        .position(|b| b.id == BlobId::Expanded(Anchor::Dock))
+        .unwrap();
+    let r = frame.blobs[i].contour.rect();
+    let sample = |y| Point::new(r.midpoint().x, r.bottom() + y);
+    let surface = d.gpu.order[0];
+    let origin = d.gpu.pool[surface].offset.unwrap();
+    for (depth, reveal) in [(1, 1.), (2, 0.5), (2, 1.)] {
+        frame.blobs[i].stack_depth = depth;
+        frame.blobs[i].stack_reveal = reveal;
+        let c = Constants::from_cluster(&frame, &frame.clusters[0], d.scale, origin);
+        d.gpu.paint(&d.stage, 0, surface, &c, None)?;
+        let image = d.gpu.capture(d.extent)?;
+        let bottom = 6. * f32::from(depth) * reveal;
+        assert!(frame.hit(sample(bottom - 2.5)).is_none());
+        assert_eq!(d.pixel(&image, sample(bottom - 2.5)), [0, 0, 0, 255]);
+        assert!(d.pixel(&image, sample(bottom + 1.))[3] < 255);
+        let rim = d.pixel(&image, sample(bottom - 0.5));
+        assert!((20..=22).contains(&rim[0]), "{rim:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn bridge_blends_prominent_stroke_and_opacity_with_the_same_smooth_min_weight() -> Result<()> {
     let mut d = Desktop::new(2., false)?;
     d.activity("first", 1, blank_anchor());
@@ -844,7 +928,6 @@ fn bridge_blends_prominent_stroke_and_opacity_with_the_same_smooth_min_weight() 
     d.capture(None)?;
     let base = d.stage.frame();
     let mut frame = Frame {
-        high_contrast: base.high_contrast,
         blobs: base.blobs.clone(),
         clusters: base.clusters.clone(),
     };
@@ -883,7 +966,9 @@ fn bridge_blends_prominent_stroke_and_opacity_with_the_same_smooth_min_weight() 
         assert!(
             image
                 .bgra
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .all(|p| p[..3].iter().all(|&v| v <= p[3])),
             "premultiplied BGRA"
         );
@@ -1112,7 +1197,9 @@ fn chinese_fallback_has_the_same_glyph_ink_as_explicit_yahei_ui() -> Result<()> 
     assert!(
         reference
             .bgra
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|p| p[3] > 120)
             .count()
             > 20
@@ -1155,7 +1242,7 @@ fn dead_image_and_path_sources_are_collected_without_uploading_another_asset() -
         ];
         let s = &d.gpu.pool[d.gpu.order[0]];
         let layers = s.buffers.as_ref().unwrap().content_layers();
-        let painter = &mut d.gpu.painter;
+        let painter = &mut d.gpu.pipeline.painter;
         let origin = s.offset.unwrap();
         // SAFETY: Both test sources stay live during a balanced D2D draw.
         unsafe {
@@ -1183,7 +1270,7 @@ fn dead_image_and_path_sources_are_collected_without_uploading_another_asset() -
     for _ in 0..1024 {
         d.gpu.draw(&d.stage, None)?;
     }
-    assert_eq!(d.gpu.painter.cache_counts(), (0, 0));
-    assert!(!d.gpu.painter.has_image_binding());
+    assert_eq!(d.gpu.pipeline.painter.cache_counts(), (0, 0));
+    assert!(!d.gpu.pipeline.painter.has_image_binding());
     Ok(())
 }

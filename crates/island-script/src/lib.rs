@@ -20,14 +20,15 @@ mod watch;
 mod watchdog;
 
 pub use diagnostics::{
-    ActivityStatus, ConfigDiagnostic, DiagnosticsSnapshot, DiagnosticsSubscription,
-    GlobalPreferences, LogLevel, PluginDiagnostics, PluginLogEntry, UndoNotice,
+    ConfigDiagnostic, DiagnosticsSnapshot, DiagnosticsSubscription, GlobalPreferences, LogLevel,
+    PluginDiagnostics, PluginLogEntry, UndoNotice,
 };
 pub use discovery::{
     Discovery, DiscoveryError, OverrideDiagnostic, PluginSpec, RejectedEntry, discover, same_toml,
     setting_from_toml, setting_to_toml,
 };
 pub use host::{HostError, PluginEvent, PluginHost, PluginRouter, SettingsUpdate, UnloadResult};
+pub use island_core::prefs::window::Activity as ActivityStatus;
 pub use mailbox::{diagnostic_banner, host_banner, preview_alert};
 pub use native::{GenerationState, ISLAND_API, IslandApi};
 pub use prefs::{
