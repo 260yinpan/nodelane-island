@@ -1,4 +1,8 @@
+mod edits;
 mod preferences;
+mod window;
+
+pub(crate) use window::demo_preferences;
 
 use crate::{
     logging::Log,
@@ -8,11 +12,11 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use island_core::{
-    activity::ChannelId,
+    prefs::window::{ChannelEdit, Target},
     stage::{Input, MenuAction, StageEvent},
 };
 use island_script::{PluginEvent, PluginRouter, Supervisor};
-use island_win::{InputSender, NotificationIcon, Options};
+use island_win::{InputSender, NotificationIcon, Options, preferences::Preferences};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -48,7 +52,12 @@ fn run_host(stats: bool, primary: Option<&mut Primary>) -> Result<()> {
 
 struct StageConnection {
     ready: mpsc::SyncSender<(InputSender, mpsc::Receiver<()>)>,
-    menu: mpsc::Sender<MenuAction>,
+    menu: mpsc::Sender<Request>,
+}
+
+enum Request {
+    Menu(MenuAction),
+    Diagnostic(Arc<str>),
 }
 
 fn run_services(
@@ -57,8 +66,7 @@ fn run_services(
     stage: impl FnOnce(StageConnection) -> Result<(), island_win::Error>,
 ) -> Result<()> {
     let (ready, input) = mpsc::sync_channel::<(InputSender, mpsc::Receiver<()>)>(1);
-    // Only user menu selections enter this channel. Stage can enqueue one even if the
-    // bounded UI input queue is full. The startup thread sleeps until a selection arrives.
+    // 仅接收用户菜单和诊断点击；即使反向 UI 输入队列已满，Stage 也不等待。
     let (menu, actions) = mpsc::channel();
     // The writer outlives both the UI and its startup thread, including failed connections.
     let mut log = None;
@@ -76,9 +84,8 @@ fn run_services(
                     let _ = out.quit();
                 })?;
                 let services = Services::start(primary, plugins, &out, loaded);
-                let runtime = services.runtime.as_ref().ok().map(|(s, _)| s.as_ref());
                 for action in actions {
-                    if let Err(error) = dispatch_menu(action, &services.controls, runtime) {
+                    if let Err(error) = services.dispatch(action) {
                         services.controls.report(error);
                     }
                 }
@@ -108,6 +115,18 @@ fn run_stage(
     connect: StageConnection,
 ) -> Result<(), island_win::Error> {
     let presentation_routes = routes.clone();
+    let menu = Arc::new(connect.menu);
+    // 路由由运行时共享，只有 Stage 持有发送端。否则退出时启动线程将等不到断开。
+    let requests = Arc::downgrade(&menu);
+    if !routes.set_diagnostic_handler(move |id| {
+        if let Some(requests) = requests.upgrade() {
+            let _ = requests.send(Request::Diagnostic(id));
+        }
+    }) {
+        return Err(island_win::Error::Check(
+            "diagnostic handler already installed",
+        ));
+    }
     island_win::run(
         Options {
             stats,
@@ -128,7 +147,7 @@ fn run_stage(
             Ok(move |event| match event {
                 StageEvent::Placements(groups) => store.update(groups),
                 StageEvent::Menu(action) => {
-                    let _ = connect.menu.send(action);
+                    let _ = menu.send(Request::Menu(action));
                 }
                 other => {
                     routes.route(other);
@@ -141,7 +160,14 @@ fn run_stage(
 struct Services<'a> {
     controls: Arc<tray::Tray>,
     tray: Result<Option<(Listener<'a>, NotificationIcon)>>,
-    runtime: Result<(Arc<Supervisor>, preferences::Writers)>,
+    window: Arc<Preferences>,
+    runtime: Result<Arc<Runtime>>,
+}
+
+struct Runtime {
+    routes: PluginRouter,
+    supervisor: Supervisor,
+    writers: preferences::Writers,
 }
 
 impl<'a> Services<'a> {
@@ -155,31 +181,44 @@ impl<'a> Services<'a> {
             let exe = std::env::current_exe()?;
             prepare_development_libs(exe.parent().context("missing executable directory")?)?;
             loaded.recv()?;
-            let (plugins, writers) = preferences::connect(plugins)?;
+            let (routes, writers) = preferences::connect(plugins)?;
             let out = out.clone();
-            let supervisor = Supervisor::installed(plugins, move |input| out.send(input).is_ok())?;
-            Ok((Arc::new(supervisor), writers))
+            let supervisor =
+                Supervisor::installed(routes.clone(), move |input| out.send(input).is_ok())?;
+            Ok(Arc::new(Runtime {
+                routes,
+                supervisor,
+                writers,
+            }))
         })()
         .inspect_err(|error| {
             let message = format!("插件运行时启动失败：{error}");
             let _ = out.send(Input::Hotkey(Default::default()));
-            let _ = out.send(Input::Command(island_script::host_banner(
+            let _ = out.send(Input::Command(island_script::diagnostic_banner(
                 "runtime-start",
+                "",
                 &message,
             )));
         });
-        let supervisor = runtime.as_ref().ok().map(|(s, _)| Arc::downgrade(s));
+        let source = runtime.as_ref().ok().map(Arc::downgrade);
         let controls = Arc::new(tray::Tray::new(out.clone()));
+        let window = window::installed(controls.clone(), &runtime);
         let tray = primary
             .map(|primary| -> Result<_> {
-                let icon = tray::start(controls.clone(), tray::Mode::Installed, move || {
-                    supervisor
-                        .as_ref()
-                        .and_then(Weak::upgrade)
-                        .context("插件运行时尚未启动，无法重载")?
-                        .reload_all();
-                    Ok(())
-                })?;
+                let icon = tray::start(
+                    controls.clone(),
+                    tray::Mode::Installed,
+                    window.clone(),
+                    move || {
+                        source
+                            .as_ref()
+                            .and_then(Weak::upgrade)
+                            .context("插件运行时尚未启动，无法重载")?
+                            .supervisor
+                            .reload_all();
+                        Ok(())
+                    },
+                )?;
                 let activate = icon.activation();
                 let listener = primary.listen(move || {
                     if let Err(error) = activate.activate() {
@@ -196,8 +235,44 @@ impl<'a> Services<'a> {
         Self {
             controls,
             tray,
+            window,
             runtime,
         }
+    }
+
+    fn dispatch(&self, request: Request) -> Result<()> {
+        let action = match request {
+            Request::Diagnostic(id) => {
+                let target = if id.is_empty() {
+                    Target::Home
+                } else {
+                    Target::Diagnostic(id)
+                };
+                return Ok(self.window.open(target)?);
+            }
+            Request::Menu(action) => action,
+        };
+        let runtime = || self.runtime.as_deref().ok().context("插件运行时尚未启动");
+        match action {
+            MenuAction::Preferences(channel) => {
+                self.window
+                    .open(channel.map_or(Target::Home, Target::Channel))?;
+            }
+            MenuAction::SetResidency(channel, resident) => {
+                runtime()?.channel(&channel, ChannelEdit::Resident(resident))?
+            }
+            MenuAction::DisableAlerts(channel) => {
+                runtime()?.channel(&channel, ChannelEdit::Enabled(false))?
+            }
+            MenuAction::ReloadPlugin(plugin) => runtime()?.supervisor.reload_plugin(plugin),
+            MenuAction::ReloadAll => runtime()?.supervisor.reload_all(),
+            MenuAction::HideIdle => runtime()?.idle_visible(false)?,
+            MenuAction::HideIsland => {
+                self.controls.set_paused(true)?;
+                self.window.refresh();
+            }
+        }
+        Ok(())
     }
 
     fn shutdown(self) -> Result<()> {
@@ -209,50 +284,18 @@ impl<'a> Services<'a> {
             }
             Ok(())
         });
-        let runtime = self.runtime.and_then(|(runtime, writers)| {
-            let supervisor =
-                Arc::into_inner(runtime).context("tray reload callback is still running")?;
-            let stopped = supervisor.shutdown();
-            writers.config.flush()?;
+        // 窗口线程必须先撤销会话、释放运行时，再让插件执行 on_unload 并清空写队列。
+        let window = self.window.shutdown();
+        let runtime = self.runtime.and_then(|runtime| {
+            let runtime =
+                Arc::into_inner(runtime).context("preference service is still running")?;
+            let stopped = runtime.supervisor.shutdown();
+            runtime.writers.config.flush()?;
             Ok(stopped?)
         });
         tray?;
+        window?;
         runtime
-    }
-}
-
-pub(crate) fn dispatch_menu(
-    action: MenuAction,
-    controls: &tray::Tray,
-    runtime: Option<&Supervisor>,
-) -> Result<()> {
-    let supervisor = || runtime.context("插件运行时尚未启动");
-    match action {
-        MenuAction::Preferences(target) => open_preferences(controls, target.as_ref())?,
-        MenuAction::SetResidency(channel, resident) => {
-            supervisor()?.set_residency(channel, resident)
-        }
-        MenuAction::DisableAlerts(channel) => supervisor()?.disable_alerts(channel),
-        MenuAction::ReloadPlugin(plugin) => supervisor()?.reload_plugin(plugin),
-        MenuAction::ReloadAll => supervisor()?.reload_all(),
-        MenuAction::HideIdle => match runtime {
-            Some(supervisor) => supervisor.hide_idle(),
-            None => controls.hide_idle()?,
-        },
-        MenuAction::HideIsland => controls.set_paused(true)?,
-    }
-    Ok(())
-}
-
-pub(crate) fn open_preferences(tray: &tray::Tray, target: Option<&ChannelId>) -> Result<()> {
-    tray.set_paused(false)?;
-    const MESSAGE: &str = "Island 插件与偏好窗口将在后续波次接入";
-    match target {
-        Some(ChannelId { plugin, channel }) => tray.banner(
-            &format!("open-preferences/{plugin}/{channel}"),
-            &format!("{MESSAGE}（插件 {plugin} · Channel {channel}）"),
-        ),
-        None => tray.banner("open-preferences", MESSAGE),
     }
 }
 

@@ -1,13 +1,14 @@
 //! Phase 1 snapshots. This producer uses the same commands and click identities as a plugin.
-use crate::{placement::Store, plugins::dispatch_menu, tray};
+use crate::{placement::Store, plugins::demo_preferences, tray};
 use island_core::{
     activity::*,
     arbiter::{ChannelOverride, Owner, PluginPolicy},
     layout::{Identity, NodeId},
+    prefs::window::Target,
     stage::{Input, MenuAction, StageEvent},
     view::*,
 };
-use island_win::{Error, InputSender, Options};
+use island_win::{Error, InputSender, Options, preferences::Preferences};
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
     sync::{
@@ -487,6 +488,7 @@ impl Demo {
         &mut self,
         action: MenuAction,
         controls: &tray::Tray,
+        window: &Preferences,
         out: &InputSender,
     ) -> anyhow::Result<()> {
         match action {
@@ -512,7 +514,16 @@ impl Demo {
                 out.send(Input::Reload(PLUGIN.into()))?;
                 return Ok(self.publish(out)?);
             }
-            other => return dispatch_menu(other, controls, None),
+            MenuAction::Preferences(_) => return Ok(window.open(Target::Home)?),
+            MenuAction::HideIdle => return controls.hide_idle(),
+            MenuAction::HideIsland => {
+                controls.set_paused(true)?;
+                window.refresh();
+                return Ok(());
+            }
+            MenuAction::SetResidency(..) | MenuAction::DisableAlerts(_) => {
+                anyhow::bail!("未找到演示插件的渠道")
+            }
         }
         Ok(out.send(Input::Configure(PLUGIN.into(), self.policy.clone()))?)
     }
@@ -674,6 +685,7 @@ fn run_demo(
     use anyhow::Context;
     out.send(Input::Hotkey(Default::default()))?;
     let controls = Arc::new(tray::Tray::new(out.clone()));
+    let window = demo_preferences(controls.clone());
     // Only the UI owns the sender. Its drop also releases an idle producer and the icon.
     let _icon = if fixture {
         None
@@ -681,6 +693,7 @@ fn run_demo(
         Some(tray::start(
             controls.clone(),
             tray::Mode::Demo,
+            window.clone(),
             move || {
                 events
                     .upgrade()
@@ -714,14 +727,14 @@ fn run_demo(
         };
         match event {
             StageEvent::Menu(action) => {
-                if let Err(error) = demo.menu(action, &controls, out) {
+                if let Err(error) = demo.menu(action, &controls, &window, out) {
                     controls.report(error);
                 }
             }
             other => demo.event(out, other)?,
         }
     }
-    Ok(())
+    Ok(window.shutdown()?)
 }
 
 #[cfg(test)]
@@ -739,7 +752,8 @@ mod tests {
             },
             |out| {
                 let mut demo = Demo::new();
-                let controls = tray::Tray::new(out.clone());
+                let controls = Arc::new(tray::Tray::new(out.clone()));
+                let window = demo_preferences(controls.clone());
                 demo.solo = true;
                 for action in [
                     MenuAction::SetResidency(ChannelId::new(PLUGIN, "music"), Residency::OnDemand),
@@ -747,7 +761,7 @@ mod tests {
                     MenuAction::ReloadPlugin(PLUGIN.into()),
                     MenuAction::ReloadAll,
                 ] {
-                    demo.menu(action, &controls, &out).unwrap();
+                    demo.menu(action, &controls, &window, &out).unwrap();
                 }
                 assert!(!demo.solo);
                 assert_eq!(

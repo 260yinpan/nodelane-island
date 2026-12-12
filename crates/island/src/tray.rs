@@ -1,9 +1,8 @@
-use crate::autostart;
 use anyhow::{Context, Result};
-use island_core::stage::Input;
+use island_core::{prefs::window::Target, stage::Input};
 use island_win::{
     InputSender, NotificationEvent, NotificationIcon, NotificationMenuItem, open_path,
-    open_text_file,
+    open_text_file, preferences::Preferences,
 };
 use std::{
     fs::{self, File},
@@ -19,7 +18,6 @@ const fn id(value: u16) -> NonZeroU16 {
 const PREFERENCES: NonZeroU16 = id(1);
 const RELOAD: NonZeroU16 = id(2);
 const PAUSE: NonZeroU16 = id(3);
-const AUTOSTART: NonZeroU16 = id(4);
 const PLUGINS: NonZeroU16 = id(5);
 const CONFIG: NonZeroU16 = id(6);
 const QUIT: NonZeroU16 = id(7);
@@ -30,18 +28,18 @@ pub(crate) enum Mode {
     Demo,
 }
 
-fn menu(paused: bool, installed_autostart: Option<bool>) -> Vec<NotificationMenuItem> {
+fn menu(paused: bool, mode: Mode) -> Vec<NotificationMenuItem> {
     use NotificationMenuItem::Separator;
-    let item = |id, label: &str, checked| NotificationMenuItem::Command {
+    let item = |id, label: &str| NotificationMenuItem::Command {
         id,
         label: label.into(),
-        checked,
+        checked: false,
         default: id == PREFERENCES,
     };
     let mut rows = vec![
-        item(PREFERENCES, "打开插件与偏好", false),
+        item(PREFERENCES, "打开插件与偏好"),
         Separator,
-        item(RELOAD, "重载全部插件", false),
+        item(RELOAD, "重载全部插件"),
         item(
             PAUSE,
             if paused {
@@ -49,22 +47,27 @@ fn menu(paused: bool, installed_autostart: Option<bool>) -> Vec<NotificationMenu
             } else {
                 "暂停显示"
             },
-            false,
         ),
     ];
-    if let Some(enabled) = installed_autostart {
+    if matches!(mode, Mode::Installed) {
         rows.extend([
-            item(AUTOSTART, "开机自动启动", enabled),
             Separator,
-            item(PLUGINS, "打开插件目录", false),
-            item(CONFIG, "编辑 config.toml", false),
+            item(PLUGINS, "打开插件目录"),
+            item(CONFIG, "编辑 config.toml"),
         ]);
     }
-    rows.extend([Separator, item(QUIT, "退出 Island", false)]);
+    rows.extend([Separator, item(QUIT, "退出 Island")]);
     rows
 }
 
-fn app_dir() -> Result<PathBuf> {
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
+    Preferences,
+    ReloadAll,
+    VisibilityChanged,
+}
+
+pub(crate) fn app_dir() -> Result<PathBuf> {
     Ok(PathBuf::from(std::env::var_os("APPDATA").context("APPDATA missing")?).join("Island"))
 }
 
@@ -74,7 +77,7 @@ fn open_plugins() -> Result<()> {
     Ok(open_path(&path)?)
 }
 
-fn edit_config() -> Result<()> {
+pub(crate) fn edit_config() -> Result<()> {
     let path = ensure_config(&app_dir()?)?;
     Ok(open_text_file(&path)?)
 }
@@ -91,7 +94,7 @@ fn ensure_config(dir: &Path) -> io::Result<PathBuf> {
 }
 
 pub(crate) struct Tray {
-    ui: InputSender,
+    pub(crate) ui: InputSender,
     paused: Mutex<bool>,
 }
 
@@ -141,17 +144,16 @@ impl Tray {
     fn dispatch(
         &self,
         event: NotificationEvent,
-        reload_all: &impl Fn() -> Result<()>,
+        action: &impl Fn(Action) -> Result<()>,
     ) -> Result<()> {
         match event {
             NotificationEvent::Activate | NotificationEvent::Menu(PREFERENCES) => {
-                crate::plugins::open_preferences(self, None)
+                action(Action::Preferences)
             }
-            NotificationEvent::Menu(RELOAD) => reload_all(),
-            NotificationEvent::Menu(PAUSE) => self.update_paused(|paused| !paused),
-            NotificationEvent::Menu(AUTOSTART) => {
-                let enabled = autostart::enabled().context("读取开机自动启动状态失败")?;
-                autostart::set_enabled(!enabled).context("更改开机自动启动失败")
+            NotificationEvent::Menu(RELOAD) => action(Action::ReloadAll),
+            NotificationEvent::Menu(PAUSE) => {
+                self.update_paused(|paused| !paused)?;
+                action(Action::VisibilityChanged)
             }
             NotificationEvent::Menu(PLUGINS) => open_plugins().context("打开插件目录失败"),
             NotificationEvent::Menu(CONFIG) => edit_config().context("打开 config.toml 失败"),
@@ -164,26 +166,26 @@ impl Tray {
 pub(crate) fn start(
     tray: Arc<Tray>,
     mode: Mode,
+    window: Arc<Preferences>,
     reload_all: impl Fn() -> Result<()> + Send + 'static,
 ) -> Result<NotificationIcon> {
     let menu_state = tray.clone();
+    let action = move |action| match action {
+        Action::Preferences => Ok(window.open(Target::Home)?),
+        Action::ReloadAll => reload_all(),
+        Action::VisibilityChanged => {
+            window.refresh();
+            Ok(())
+        }
+    };
     Ok(NotificationIcon::spawn(
         match mode {
             Mode::Installed => "Island",
             Mode::Demo => "Island 演示",
         },
-        move || {
-            let enabled = match mode {
-                Mode::Demo => None,
-                Mode::Installed => Some(autostart::enabled().unwrap_or_else(|error| {
-                    menu_state.report(error.context("读取开机自动启动状态失败"));
-                    false
-                })),
-            };
-            menu(menu_state.paused(), enabled)
-        },
+        move || menu(menu_state.paused(), mode),
         move |event| {
-            if let Err(error) = tray.dispatch(event, &reload_all) {
+            if let Err(error) = tray.dispatch(event, &action) {
                 tray.report(error);
             }
         },
@@ -196,7 +198,7 @@ mod tests {
 
     #[test]
     fn menu_keeps_separators_default_and_live_state() {
-        let demo: Vec<_> = menu(true, None)
+        let demo: Vec<_> = menu(true, Mode::Demo)
             .into_iter()
             .filter_map(|item| match item {
                 NotificationMenuItem::Command { id, .. } => Some(id),
@@ -204,8 +206,8 @@ mod tests {
             })
             .collect();
         assert_eq!(demo, [PREFERENCES, RELOAD, PAUSE, QUIT]);
-        for (paused, autostart) in [(false, true), (true, false)] {
-            let items = menu(paused, Some(autostart));
+        for paused in [false, true] {
+            let items = menu(paused, Mode::Installed);
             let rows: Vec<_> = items
                 .iter()
                 .map(|item| match item {
@@ -234,7 +236,6 @@ mod tests {
                         false,
                         false
                     )),
-                    Some((AUTOSTART, "开机自动启动", autostart, false)),
                     None,
                     Some((PLUGINS, "打开插件目录", false, false)),
                     Some((CONFIG, "编辑 config.toml", false, false)),
@@ -246,86 +247,45 @@ mod tests {
     }
 
     #[test]
-    fn activation_and_default_command_restore_hidden_before_delivering_the_host_banner()
-    -> Result<()> {
-        use island_core::{
-            activity::{AlertEndReason, AlertId, ChannelId},
-            stage::{MenuAction, StageEvent},
-        };
-        use island_win::{DesktopProbe, Error, Options, Sample};
-
-        struct BeforeFirstFrame;
-        impl DesktopProbe for BeforeFirstFrame {
-            fn observe(&mut self, _: Sample<'_>) -> Result<bool, Error> {
-                Err(Error::Check(
-                    "expected Alert outcomes before the first frame",
-                ))
-            }
-            fn deadline(&self) -> Option<std::time::Duration> {
-                None
-            }
-        }
-
-        let mut ended = Vec::new();
-        let sink = &mut ended;
+    fn activation_and_default_command_keep_manual_hidden_until_explicit_resume() -> Result<()> {
+        use std::cell::RefCell;
         island_win::run(
-            Options {
-                probe: Some(&mut BeforeFirstFrame),
+            island_win::Options {
+                skip_global_hotkey: true,
                 ..Default::default()
             },
             |ui| {
                 let tray = Tray::new(ui.clone());
-                let reload = || panic!("unexpected reload");
+                let actions = RefCell::new(Vec::new());
+                let dispatch = |action| {
+                    actions.borrow_mut().push(action);
+                    Ok(())
+                };
+                tray.dispatch(NotificationEvent::Menu(PAUSE), &dispatch)
+                    .unwrap();
                 for entry in [
                     NotificationEvent::Activate,
                     NotificationEvent::Menu(PREFERENCES),
+                    NotificationEvent::Menu(RELOAD),
                 ] {
-                    tray.dispatch(NotificationEvent::Menu(PAUSE), &reload)
-                        .unwrap();
+                    tray.dispatch(entry, &dispatch).unwrap();
                     assert!(tray.paused());
-                    tray.banner("hidden-probe", "hidden").unwrap();
-                    tray.dispatch(entry, &reload).unwrap();
-                    assert!(!tray.paused());
-                    ui.send(Input::OutsideDown)?;
                 }
-                let menu = |action| crate::plugins::dispatch_menu(action, &tray, None);
-                menu(MenuAction::HideIsland).unwrap();
-                assert!(tray.paused());
-                tray.dispatch(NotificationEvent::Menu(PAUSE), &reload)
-                    .unwrap();
+                assert_eq!(
+                    actions.into_inner(),
+                    [
+                        Action::VisibilityChanged,
+                        Action::Preferences,
+                        Action::Preferences,
+                        Action::ReloadAll
+                    ]
+                );
+                tray.set_paused(false).unwrap();
                 assert!(!tray.paused());
-                tray.dispatch(NotificationEvent::Menu(PAUSE), &reload)
-                    .unwrap();
-                menu(MenuAction::Preferences(Some(ChannelId::new(
-                    "music", "playing",
-                ))))
-                .unwrap();
-                assert!(!tray.paused());
-                ui.send(Input::OutsideDown)?;
-                Ok(move |event| {
-                    if let StageEvent::AlertEnded(id, _, reason) = event {
-                        sink.push((id, reason));
-                        ui.quit().unwrap();
-                    }
-                })
+                ui.quit()?;
+                Ok(|_| {})
             },
         )?;
-        let hidden = (
-            AlertId::new("host", "hidden-probe"),
-            AlertEndReason::Suppressed,
-        );
-        let shown = (
-            AlertId::new("host", "open-preferences"),
-            AlertEndReason::User,
-        );
-        let targeted = (
-            AlertId::new("host", "open-preferences/music/playing"),
-            AlertEndReason::User,
-        );
-        assert_eq!(
-            ended,
-            [hidden.clone(), shown.clone(), hidden, shown, targeted]
-        );
         Ok(())
     }
 

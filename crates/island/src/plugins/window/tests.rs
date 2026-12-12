@@ -1,0 +1,499 @@
+use super::*;
+use crate::plugins::{Request, Services, preferences};
+use island_core::{
+    MonitorPolicy, ReducedMotionPolicy,
+    activity::{ChannelId, InterruptionLevel, Residency},
+    prefs::{
+        ActionId, PluginHealth, PrefsActionEvent, PrefsNode, PreviewUnavailable, SettingValue,
+        window::ChannelEdit,
+    },
+    stage::MenuAction,
+    view::Color,
+};
+use island_script::{Credentials, PluginRouter, Supervisor};
+use std::{
+    env, fs, process, thread,
+    time::{Duration, Instant},
+};
+
+const PLUGIN: &str = r##"--[[
+==IslandPlugin==
+@id probe
+@name 偏好探针
+@api 1
+@version 1
+==/IslandPlugin==
+==Settings==
+count = { type = "number", label = "数量", min = 1, max = 10, default = 1 }
+==/Settings==
+==Channels==
+empty = { kind = "activity" }
+live = { kind = "activity" }
+notice = { kind = "alert", level = "peek" }
+unavailable = { kind = "alert" }
+==/Channels==
+]]
+local ui, p = island.ui, island.prefs
+local count = 1
+island.on("settings", function(s) count = s.count end)
+island.preferences {
+  mount = function(ctx)
+    local draft = 0
+    return {
+      actions = {
+        edit = function(n) draft = n; ctx.session:set({}) end,
+        remove = function()
+          ctx.config.commit {
+            settings = {count=1},
+            remove = {title="条目", slots={"missing-" .. os.getenv("ISLAND_WINDOW_TEST_ROOT")}},
+          }
+        end,
+        fail = function() error("action failed") end,
+      },
+      view = function()
+        return p.page { tabs = {{id="main", title="草稿" .. draft, children = {
+          p.number {value=draft, on_change="edit"},
+          p.action {label="保存", on_click=function() ctx.config.commit {settings={count=draft}} end},
+          p.action {label="移除", on_click="remove"},
+          p.action {label="出错", on_click="fail"},
+        }}} }
+      end,
+    }
+  end,
+  preview = function(r)
+    if r.channel == "empty" or r.channel == "unavailable" then return nil end
+    if r.kind == "alert" then
+      assert(r.channel == "notice" and r.level == "prominent")
+      return {view = {expanded = {center = ui.text("试发")}}}
+    end
+    assert(r.channel == "live")
+    return {accent = count == 7 and "#abcdef" or "#123456", view = {minimal = ui.text("预览")}}
+  end,
+}
+island.activity { id = "ready", channel = "live", priority = 26 }
+"##;
+
+#[track_caller]
+fn until(window: &mut Window, check: impl Fn(&Snapshot) -> bool) -> Snapshot {
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        let snapshot = window.snapshot();
+        if check(&snapshot) {
+            return snapshot;
+        }
+        assert!(
+            Instant::now() < end,
+            "等待插件快照超时：{:?}，{:?}，{:?}",
+            snapshot.error,
+            snapshot.rejected,
+            snapshot.plugins.first().map(|p| (&p.health, &p.log))
+        );
+        thread::yield_now();
+    }
+}
+
+fn title(snapshot: &Snapshot) -> Option<&str> {
+    Some(&snapshot.session.as_ref()?.page.as_ref()?.tabs[0].title)
+}
+
+fn accent(snapshot: &Snapshot) -> Option<Color> {
+    snapshot.preview.as_ref()?.1.as_ref().ok()?.accent
+}
+
+fn stale_secret_commands(
+    window: &mut Window,
+    plugin: &str,
+    config: &std::path::Path,
+) -> Result<()> {
+    let store = Credentials::for_plugin(plugin)?;
+    assert!(!store.has("token")? && !store.has("other")?);
+    let queued = |slot: &str| {
+        [None, Some("private-draft".into())].map(|value| Command::Secret {
+            plugin: plugin.into(),
+            key: "token".into(),
+            expected_slot: slot.into(),
+            value,
+        })
+    };
+    let reject = |window: &mut Window, commands| -> Result<()> {
+        for command in commands {
+            assert_eq!(
+                window.command(command).unwrap_err(),
+                "凭据引用已变更，请重新确认后操作"
+            );
+        }
+        assert!(!store.has("token")? && !store.has("other")?);
+        Ok(())
+    };
+    // 空引用解析为键名；两条命令均已入队，外部改指新槽后不消费任何窗口快照。
+    let from_header = queued("token");
+    let text = fs::read_to_string(config)?;
+    fs::write(
+        config,
+        format!("{text}[plugins.{plugin}.settings]\ntoken = \"other\"\n"),
+    )?;
+    reject(window, from_header)?;
+    until(window, |s| {
+        s.plugins.iter().any(|p| {
+            p.id.as_ref() == plugin && p.settings["token"] == SettingValue::String("other".into())
+        })
+    });
+    // 反向复原仍在写入队列，磁盘和上次发现结果都指向旧槽。
+    let from_file = queued("other");
+    window
+        .runtime
+        .writers
+        .config
+        .set_setting(plugin, "token", &"".into(), None)?;
+    reject(window, from_file)
+}
+
+fn exercise(controls: Arc<tray::Tray>) -> Result<()> {
+    let dir = tray::app_dir()?;
+    let config = dir.join("config.toml");
+    let state = PathBuf::from(env::var_os("LOCALAPPDATA").unwrap()).join("Island/state");
+    fs::create_dir_all(&state)?;
+    fs::write(state.join("initializing.plugin"), "suspect\n")?;
+    fs::create_dir_all(dir.join("plugins"))?;
+    fs::write(dir.join("plugins/probe.lua"), PLUGIN)?;
+    let credential_plugin = format!("z-island-window-test-{}", process::id());
+    fs::write(
+        dir.join("plugins/credentials.lua"),
+        format!(
+            "--[[\n==IslandPlugin==\n@id {credential_plugin}\n@name 凭据探针\n@api 1\n@version 1\n==/IslandPlugin==\n==Settings==\ntoken = {{type='secret_ref', label='凭据', default=''}}\n==/Settings==\n]]"
+        ),
+    )?;
+    fs::write(
+        dir.join("plugins/suspect.lua"),
+        // 普通 Lua 错误只会告警，用运行时约定的异常标记覆盖致命停用分支。
+        "--[[\n==IslandPlugin==\n@id suspect\n@name 隔离探针\n@api 1\n@version 1\n==/IslandPlugin==\n]]\nerror('C++ exception')",
+    )?;
+    fs::write(
+        dir.join("plugins/bad.lua"),
+        "--[[\n==IslandPlugin==\n@api invalid\n==/IslandPlugin==\n]]",
+    )?;
+    fs::write(
+        &config,
+        format!(
+            "# user comment\n[plugins.probe.channels.live]\nextra = 9 # keep\n[plugins.{credential_plugin}]\nenabled = false\n"
+        ),
+    )?;
+    let (routes, writers) = preferences::connect(PluginRouter::default())?;
+    let supervisor = Supervisor::installed(routes.clone(), |_| true)?;
+    let runtime = Ok(Arc::new(Runtime {
+        routes,
+        supervisor,
+        writers,
+    }));
+    let services = Services {
+        window: installed(controls.clone(), &runtime),
+        controls: controls.clone(),
+        tray: Ok(None),
+        runtime,
+    };
+    let mut window = Window::connect(controls, services.runtime.as_ref().unwrap().clone())?;
+    let first = until(&mut window, |s| {
+        s.plugins
+            .iter()
+            .any(|p| p.preview && p.reported_priority == Some(26))
+            && s.plugins
+                .iter()
+                .any(|p| matches!(p.health, PluginHealth::SafeMode { .. }))
+            && s.plugins.iter().any(|p| p.id.as_ref() == credential_plugin)
+    });
+    assert_eq!(first.plugins[0].health, PluginHealth::Running);
+    assert!(
+        matches!(first.rejected.as_slice(), [PluginHealth::Unloaded{reason, ..}] if reason.contains("行"))
+    );
+    assert_eq!(first.environment.default_dir, dir.join("plugins"));
+    assert_eq!(window.handles().len(), 1);
+    assert!(window.dispatch(Command::Retry("probe".into())).is_err());
+    window.dispatch(Command::Retry("suspect".into()))?;
+    let retried = until(&mut window, |s| {
+        s.plugins
+            .iter()
+            .any(|p| matches!(p.health, PluginHealth::Fatal { .. }) && !p.preview)
+    });
+    assert_eq!(retried.plugins[0].generation, first.plugins[0].generation);
+    stale_secret_commands(&mut window, &credential_plugin, &config)?;
+    services.dispatch(Request::Menu(MenuAction::HideIsland))?;
+    assert!(window.snapshot().hidden);
+    window.dispatch(Command::Resume)?;
+    assert!(!window.snapshot().hidden);
+    let select = Command::Select(Some("probe".into()));
+    window.dispatch(select.clone())?;
+    let first = until(&mut window, |s| {
+        title(s) == Some("草稿0") && accent(s) == Some(Color::rgb(0x123456))
+    });
+    let live = ChannelId::new("probe", "live");
+    assert_eq!(first.preview.unwrap().0, live);
+    assert_eq!(window.handles().len(), 2);
+    let action = |session, id: &str, payload| Command::Action {
+        session,
+        event: PrefsActionEvent {
+            id: ActionId::Named(id.into()),
+            payload,
+        },
+    };
+    let session = first.session.unwrap();
+    let old = session.id;
+    let page = session.page.unwrap();
+    let PrefsNode::Action(save) = &page.tabs[0].children[1] else {
+        panic!("缺少内联保存动作");
+    };
+    window.dispatch(action(old, "edit", Some(SettingValue::Integer(4))))?;
+    until(&mut window, |s| title(s) == Some("草稿4"));
+    // 失焦先重绘，再送达同一会话上一页的保存；不得执行新页回调或丢掉草稿。
+    let save = Command::Action {
+        session: old,
+        event: PrefsActionEvent {
+            id: save.on_click.clone(),
+            payload: None,
+        },
+    };
+    window.dispatch(save.clone())?;
+    let stale = until(&mut window, |s| {
+        s.session.as_ref().is_some_and(|p| p.error.is_some())
+    });
+    assert_eq!(title(&stale), Some("草稿4"));
+    assert_eq!(
+        stale.session.unwrap().error.as_deref(),
+        Some("偏好页操作未完成，请重新确认后重试")
+    );
+    assert_eq!(stale.plugins[0].health, PluginHealth::Running);
+    assert!(
+        window
+            .runtime
+            .writers
+            .config
+            .settings_overrides("probe")?
+            .is_empty()
+    );
+    window.dispatch(Command::Select(None))?;
+    assert_eq!(window.handles().len(), 1);
+    window.dispatch(select.clone())?;
+    let current = until(&mut window, |s| title(s) == Some("草稿0"))
+        .session
+        .unwrap()
+        .id;
+    assert_ne!(old, current);
+    assert!(window.dispatch(save).is_err());
+    window.dispatch(action(current, "fail", None))?;
+    let failed = until(&mut window, |s| {
+        s.session.as_ref().is_some_and(|p| p.error.is_some())
+            && matches!(s.plugins[0].health, PluginHealth::Warning { .. })
+    });
+    assert_eq!(title(&failed), Some("草稿0"));
+    assert_eq!(
+        failed.session.unwrap().error.as_deref(),
+        Some("偏好页操作未完成，请重新确认后重试")
+    );
+    let setting = |n| Command::Setting {
+        plugin: "probe".into(),
+        key: "count".into(),
+        value: Some(SettingValue::Integer(n)),
+    };
+    assert!(window.dispatch(setting(22)).is_err());
+    window.dispatch(setting(7))?;
+    assert_eq!(
+        window.snapshot().plugins[0].settings["count"],
+        SettingValue::Integer(7)
+    );
+    until(&mut window, |s| accent(s) == Some(Color::rgb(0xabcdef)));
+    let secret = "debug-must-never-show-this";
+    let error = window
+        .command(Command::Secret {
+            plugin: "probe".into(),
+            key: "count".into(),
+            expected_slot: "count".into(),
+            value: Some(secret.into()),
+        })
+        .unwrap_err();
+    assert!(!error.contains(secret));
+    let notice = ChannelId::new("probe", "notice");
+    services.dispatch(Request::Menu(MenuAction::SetResidency(
+        live.clone(),
+        Residency::OnDemand,
+    )))?;
+    services.dispatch(Request::Menu(MenuAction::HideIdle))?;
+    window.dispatch(Command::Channel(
+        notice.clone(),
+        ChannelEdit::Level(InterruptionLevel::Prominent),
+    ))?;
+    window.dispatch(Command::Priorities(vec![("probe".into(), Some(42))]))?;
+    window.dispatch(Command::Monitor(MonitorPolicy::Foreground))?;
+    window.dispatch(Command::Motion(ReducedMotionPolicy::Reduced))?;
+    window.dispatch(Command::FullscreenHide(false))?;
+    until(&mut window, |s| {
+        let p = &s.plugins[0].policy;
+        p.priority == Some(42)
+            && p.overrides.get("live").and_then(|o| o.resident) == Some(Residency::OnDemand)
+            && p.overrides.get("notice").and_then(|o| o.level) == Some(InterruptionLevel::Prominent)
+            && s.environment.monitor_policy == MonitorPolicy::Foreground
+            && s.environment.reduced_motion == ReducedMotionPolicy::Reduced
+            && !s.environment.idle_visible
+            && !s.environment.fullscreen_hide
+    });
+    window.dispatch(Command::TestAlert(notice.clone()))?;
+    let end = Instant::now() + Duration::from_secs(5);
+    while window.trial.is_some() {
+        assert!(Instant::now() < end, "试发结果超时");
+        window.snapshot();
+        thread::yield_now();
+    }
+    assert_eq!(accent(&window.snapshot()), Some(Color::rgb(0xabcdef)));
+    assert!(window.snapshot().trial_error.is_none());
+    let unavailable = ChannelId::new("probe", "unavailable");
+    window.dispatch(Command::TestAlert(unavailable.clone()))?;
+    let failed_trial = until(&mut window, |s| s.trial_error.is_some());
+    assert_eq!(accent(&failed_trial), Some(Color::rgb(0xabcdef)));
+    assert_eq!(
+        failed_trial.trial_error,
+        Some((unavailable, PreviewUnavailable::NotImplemented))
+    );
+    window.dispatch(setting(5))?;
+    let refreshed = until(&mut window, |s| accent(s) == Some(Color::rgb(0x123456)));
+    assert_eq!(refreshed.preview.unwrap().0, live);
+    assert_eq!(refreshed.trial_error, failed_trial.trial_error);
+    window.dispatch(setting(7))?;
+    until(&mut window, |s| accent(s) == Some(Color::rgb(0xabcdef)));
+    services.dispatch(Request::Menu(MenuAction::DisableAlerts(notice.clone())))?;
+    until(&mut window, |s| {
+        s.plugins[0].policy.overrides["notice"].enabled == Some(false)
+    });
+    window.dispatch(Command::TestAlert(notice.clone()))?;
+    assert!(
+        matches!(window.snapshot().trial_error, Some((id, PreviewUnavailable::Failed(_))) if id == notice)
+    );
+    assert_eq!(accent(&window.snapshot()), Some(Color::rgb(0xabcdef)));
+    // 真实事务只查询当前临时目录独有的空槽，无需写入任何凭据；撤销应独立于页面会话。
+    window.dispatch(action(current, "remove", None))?;
+    let removed = until(&mut window, |s| s.undo.is_some());
+    let (id, label) = removed.undo.unwrap();
+    assert_eq!(label, "条目");
+    assert_eq!(
+        removed.plugins[0].settings["count"],
+        SettingValue::Integer(1)
+    );
+    window.dispatch(Command::Select(None))?;
+    assert!(window.dispatch(Command::Undo(id + 1)).is_err());
+    window.dispatch(Command::Undo(id))?;
+    let restored = window.snapshot();
+    assert!(restored.undo.is_none());
+    assert_eq!(
+        restored.plugins[0].settings["count"],
+        SettingValue::Integer(7)
+    );
+    window.dispatch(select)?;
+    let before = until(&mut window, |s| title(s).is_some())
+        .session
+        .unwrap()
+        .id;
+    window.dispatch(Command::Reload("probe".into()))?;
+    until(&mut window, |s| {
+        s.session
+            .as_ref()
+            .is_some_and(|s| s.id != before && s.page.is_some())
+    });
+    assert!(window.dispatch(action(before, "remove", None)).is_err());
+    window.dispatch(Command::Channel(live, ChannelEdit::Reset))?;
+    window.dispatch(Command::Enable("probe".into(), false))?;
+    let offline = until(&mut window, |s| {
+        matches!(s.plugins[0].health, PluginHealth::Disabled) && s.session.is_none()
+    });
+    assert!(offline.preview.is_none());
+    window.dispatch(setting(3))?;
+    assert_eq!(
+        window.snapshot().plugins[0].settings["count"],
+        SettingValue::Integer(3)
+    );
+    window.runtime.writers.config.flush()?;
+    let text = fs::read_to_string(&config)?;
+    // 新增的根字段必须排在表之前，原表的前置注释和行尾注释仍附着在原位置。
+    assert!(
+        text.contains("# user comment\n[plugins.probe.channels.live]\nextra = 9 # keep"),
+        "{text}"
+    );
+    assert!(!text.contains(secret));
+    let file = text.parse::<toml::Table>()?;
+    let plugin = &file["plugins"]["probe"];
+    assert_eq!(plugin["settings"]["count"].as_integer(), Some(3));
+    assert_eq!(
+        plugin["channels"]["notice"]["enabled"].as_bool(),
+        Some(false)
+    );
+    assert!(plugin["channels"]["live"].get("resident").is_none());
+    fs::write(&config, "# broken\nbad = ]\n")?;
+    let locked = until(&mut window, |s| {
+        s.config_error
+            .as_ref()
+            .is_some_and(|e| e.contains("第 2 行"))
+    });
+    assert_eq!(
+        locked.plugins[0].settings["count"],
+        SettingValue::Integer(3)
+    );
+    assert!(window.dispatch(setting(6)).is_err());
+    assert!(
+        services
+            .dispatch(Request::Menu(MenuAction::HideIdle))
+            .is_err()
+    );
+    assert_eq!(fs::read_to_string(config)?, "# broken\nbad = ]\n");
+    drop(window);
+    services.shutdown()
+}
+
+#[test]
+fn installed_window_tracks_sessions_previews_and_shared_writes() -> Result<()> {
+    const ROOT: &str = "ISLAND_WINDOW_TEST_ROOT";
+    if let Some(root) = env::var_os(ROOT) {
+        let root = PathBuf::from(root);
+        assert_eq!(
+            env::var_os("APPDATA"),
+            Some(root.join("roaming").into_os_string())
+        );
+        assert_eq!(
+            env::var_os("LOCALAPPDATA"),
+            Some(root.join("local").into_os_string())
+        );
+        // 只借用消息队列；首帧前退出，既不显示窗口，也不注册快捷键。插件输出交给无头接收端。
+        let mut result = None;
+        island_win::run(
+            island_win::Options {
+                skip_global_hotkey: true,
+                ..Default::default()
+            },
+            |ui| {
+                ui.quit()?;
+                result = Some(
+                    thread::spawn(move || exercise(Arc::new(tray::Tray::new(ui))))
+                        .join()
+                        .unwrap(),
+                );
+                Ok(|_| {})
+            },
+        )?;
+        return result.unwrap();
+    }
+    let root = env::temp_dir().join(format!("Island window {}", process::id()));
+    fs::create_dir(&root)?;
+    let child = process::Command::new(env::current_exe()?)
+        .args([
+            "--exact",
+            "plugins::window::tests::installed_window_tracks_sessions_previews_and_shared_writes",
+        ])
+        .env(ROOT, &root)
+        .env("APPDATA", root.join("roaming"))
+        .env("LOCALAPPDATA", root.join("local"))
+        .output();
+    fs::remove_dir_all(&root)?;
+    let output = child?;
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
