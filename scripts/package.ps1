@@ -1,0 +1,181 @@
+﻿#Requires -Version 5.1
+[CmdletBinding(DefaultParameterSetName = 'Signed')]
+param(
+    [Parameter(ParameterSetName = 'Signed')][string]$CertificateThumbprint,
+    [Parameter(ParameterSetName = 'Signed')][string]$TimestampUrl,
+    [Parameter(ParameterSetName = 'Unsigned')][switch]$Unsigned
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+
+if (!$Unsigned) {
+    if ($CertificateThumbprint -notmatch '^[0-9a-f]{40}$' -or
+        !(Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Where-Object {
+            $_.Thumbprint -eq $CertificateThumbprint -and $_.HasPrivateKey
+        })) {
+        throw '正式包需要 -CertificateThumbprint 指定当前用户的代码签名证书和私钥。仅验收可用 -Unsigned。'
+    }
+    if ($TimestampUrl -notmatch '^https?://\S+$') { throw '请用 -TimestampUrl 指定 RFC 3161 时间戳服务。' }
+}
+
+function Sign-ReleaseFile($Path) {
+    # /sha1 只选择证书；文件和时间戳均用 SHA-256。时间戳警告也阻止发布。
+    & $signTool sign /sha1 $CertificateThumbprint /fd SHA256 /tr $TimestampUrl /td SHA256 $Path
+    if ($LASTEXITCODE) { throw "签名失败：$Path" }
+    & $signTool verify /pa /tw /sha1 $CertificateThumbprint $Path
+    if ($LASTEXITCODE) { throw "验签失败：$Path" }
+}
+
+function Copy-RequiredCrt($Path) {
+    $headers = & $dumpbin /nologo /headers /dependents $Path
+    if ($LASTEXITCODE -or !($headers -match '^\s*8664\s+.*\(x64\)')) { throw "不是 x64 PE：$Path" }
+    # 递归收齐导入表中的动态 CRT；UCRT 由 Windows 11 提供，绝不从系统目录或 PATH 拾取 DLL。
+    foreach ($line in $headers) {
+        if ($line -notmatch '^\s+((?:vcruntime|msvcp|concrt|vccorlib|vcomp)\d+\w*\.dll)\s*$') { continue }
+        $name = $Matches[1].ToLowerInvariant()
+        if ($files.Contains($name)) { continue }
+        $dest = Join-Path $stage $name
+        [IO.File]::Copy((Join-Path $crt $name), $dest)
+        & $signTool verify /pa /r Microsoft $dest
+        if ($LASTEXITCODE) { throw "VC++ 运行库验签失败：$name" }
+        $files.Add($name)
+        Copy-RequiredCrt $dest
+    }
+}
+
+function Write-BundleZip($Path, $Hashes) {
+    $archive = [IO.Compression.ZipFile]::Open($Path, 'Create')
+    try {
+        foreach ($name in $files) {
+            # ZIP 存储本地墙上时间；固定日期、属性和条目顺序，忽略工作区时间与权限。
+            $entry = $archive.CreateEntry($name, 'Optimal')
+            $entry.LastWriteTime = [DateTimeOffset]::new(2000, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
+            $entry.ExternalAttributes = 0
+            $output = $entry.Open()
+            $source = [IO.File]::OpenRead((Join-Path $stage $name))
+            try { $source.CopyTo($output) } finally { $source.Dispose(); $output.Dispose() }
+        }
+    } finally { $archive.Dispose() }
+
+    # 回读真实 ZIP，避免把缺项或与清单不一致的字节交给签名步骤。
+    $archive = [IO.Compression.ZipFile]::OpenRead($Path)
+    try {
+        if ($archive.Entries.Count -ne $files.Count) { throw 'ZIP 文件数不符。' }
+        foreach ($name in $files) {
+            $stream = $archive.GetEntry($name).Open()
+            try { $hash = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash } finally { $stream.Dispose() }
+            if ($hash -ne $Hashes[$name]) { throw "ZIP 内文件校验失败：$name" }
+        }
+    } finally { $archive.Dispose() }
+}
+
+$root = Split-Path $PSScriptRoot
+$dist = Join-Path $root 'dist'
+$work = Join-Path $dist ([guid]::NewGuid().ToString())
+$stage = Join-Path $work 'payload'
+$notices = Join-Path $PSScriptRoot 'notices.ps1'
+if (!(Test-Path -LiteralPath $notices -PathType Leaf)) { throw "缺少许可生成脚本：$notices" }
+
+Push-Location -LiteralPath $root
+$encoding = [Console]::OutputEncoding
+try {
+    # Windows PowerShell 默认按 OEM 代码页解码，而 Cargo 总是输出 UTF-8 路径。
+    [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+    $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+    $vs = & $vswhere -utf8 -latest -prerelease -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    if (!$vs -or $LASTEXITCODE) { throw '未找到 Visual Studio x64 C++ 工具。' }
+    $tools = (Get-Content "$vs\VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt" -Raw).Trim()
+    $redist = (Get-Content "$vs\VC\Auxiliary\Build\Microsoft.VCRedistVersion.default.txt" -Raw).Trim()
+    $dumpbin = "$vs\VC\Tools\MSVC\$tools\bin\Hostx64\x64\dumpbin.exe"
+    $crt = (Get-Item "$vs\VC\Redist\MSVC\$redist\x64\Microsoft.VC*.CRT").FullName
+    $kits = Get-ItemPropertyValue 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots' KitsRoot10
+    $signTool = Get-Item (Join-Path $kits 'bin\*\x64\signtool.exe') |
+        Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1 -ExpandProperty FullName
+
+    $libraries = 'utf8', 'http', 'process', 'media', 'power', 'devices'
+    $packages = foreach ($name in $libraries) { '-p'; "island-$name" }
+    $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+    if ($LASTEXITCODE) { throw '无法读取 workspace 版本。' }
+    $version = ($metadata.packages | Where-Object name -eq 'island').version
+    $scriptId = ($metadata.packages | Where-Object name -eq 'island-script').id
+    $messages = cargo build --release --locked --message-format=json-render-diagnostics -p island @packages
+    if ($LASTEXITCODE) { throw '生产构建失败。' }
+
+    # 只认本次构建报告（包括 Cargo 判定可复用的产物），不扫描 release、deps 或旧的 lib/island。
+    $binaries = @{}
+    foreach ($message in ($messages | ConvertFrom-Json)) {
+        if ($message.reason -eq 'compiler-artifact') {
+            if ($message.features -contains 'dev-tools') { throw "生产构建启用了 dev-tools：$($message.package_id)" }
+            if ($message.target.kind -contains 'bin' -or $message.target.kind -contains 'cdylib') {
+                foreach ($path in $message.filenames) { $binaries[[IO.Path]::GetFileName($path)] = $path }
+            }
+        } elseif ($message.reason -eq 'build-script-executed' -and $message.package_id -eq $scriptId) {
+            # 取 island-script 实际链接的那份 LuaJIT，而非上回运行留在宿主旁的副本。
+            $link = @($message.linked_paths -match '^native=')
+            if ($link.Count -ne 1) { throw '无法唯一确定 LuaJIT 链接目录。' }
+            $binaries['lua51.dll'] = Join-Path $link[0].Substring(7) 'lua51.dll'
+        }
+    }
+    $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($binaries['island.exe'])
+    if ($info.FileVersion -cne $version -or $info.ProductVersion -cne $version) { throw "宿主版本应为 $version。" }
+
+    $files = [Collections.Generic.List[string]]::new()
+    [void][IO.Directory]::CreateDirectory("$stage\lib\island")
+    [void][IO.Directory]::CreateDirectory("$stage\plugins")
+    & $notices -OutputFile "$stage\THIRD-PARTY-NOTICES.txt"
+    if (!$? -or !(Get-Item -LiteralPath "$stage\THIRD-PARTY-NOTICES.txt").Length) { throw '第三方许可生成失败或为空。' }
+    $files.Add('THIRD-PARTY-NOTICES.txt')
+    foreach ($plugin in 'battery', 'devices', 'media', 'privacy', 'timer') {
+        $name = "plugins/$plugin.lua"
+        [IO.File]::Copy((Join-Path $root $name), (Join-Path $stage $name))
+        $files.Add($name)
+    }
+
+    $pe = [ordered]@{'island.exe' = 'island.exe'; 'lua51.dll' = 'lua51.dll'}
+    foreach ($name in $libraries) { $pe["lib/island/$name.dll"] = "island_$name.dll" }
+    foreach ($name in $pe.Keys) {
+        $dest = Join-Path $stage $name
+        if (!$binaries[$pe[$name]]) { throw "Cargo 未报告产物：$($pe[$name])" }
+        [IO.File]::Copy($binaries[$pe[$name]], $dest)
+        Copy-RequiredCrt $dest
+        if (!$Unsigned) { Sign-ReleaseFile $dest }
+        $files.Add($name)
+    }
+
+    # 签名会改变 PE 字节。清单只覆盖最终载荷，不自列；ZIP 整体由外部目录文件签名。
+    $hashes = [ordered]@{}
+    $files.Sort([StringComparer]::Ordinal)
+    foreach ($name in $files) {
+        $hashes[$name] = (Get-FileHash -LiteralPath (Join-Path $stage $name) -Algorithm SHA256).Hash
+    }
+    $manifest = [ordered]@{
+        version = $version
+        target = 'x86_64-pc-windows-msvc'
+        signer = if ($Unsigned) { 'UNSIGNED' } else { $CertificateThumbprint.ToUpperInvariant() }
+        sha256 = $hashes
+    }
+    [IO.File]::WriteAllText("$stage\manifest.json", ($manifest | ConvertTo-Json -Depth 3) + "`n")
+    $hashes['manifest.json'] = (Get-FileHash -LiteralPath "$stage\manifest.json" -Algorithm SHA256).Hash
+    $files.Add('manifest.json')
+    $files.Sort([StringComparer]::Ordinal)
+    $stem = "Island-$version-windows-x64"
+    if ($Unsigned) { $stem += '-UNSIGNED' }
+    $zip = Join-Path $work "$stem.zip"
+    Write-BundleZip $zip $hashes
+    if (!$Unsigned) {
+        New-FileCatalog -Path $zip -CatalogFilePath "$zip.cat" -CatalogVersion 2.0 | Out-Null
+        Sign-ReleaseFile "$zip.cat"
+        if ((Test-FileCatalog -Path $zip -CatalogFilePath "$zip.cat") -ne 'Valid') { throw '签名目录与 ZIP 不匹配。' }
+    }
+    $digest = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+    [IO.File]::WriteAllText("$zip.sha256", "$digest  $stem.zip`n")
+    if (!$Unsigned) { Move-Item -LiteralPath "$zip.cat" -Destination $dist -Force }
+    Move-Item -LiteralPath "$zip.sha256", $zip -Destination $dist -Force
+    Write-Output "$digest  $dist\$stem.zip"
+} finally {
+    [Console]::OutputEncoding = $encoding
+    Pop-Location
+    if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Force -Recurse }
+}
