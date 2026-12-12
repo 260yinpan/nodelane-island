@@ -826,13 +826,7 @@ pub struct Frame {
 }
 
 impl Frame {
-    pub(crate) fn rebuild(
-        &mut self,
-        bodies: &[Body],
-        viewport: Viewport,
-        reduced: bool,
-        fullscreen_alert: bool,
-    ) {
+    pub(crate) fn rebuild(&mut self, bodies: &[Body], reduced: bool, fullscreen_alert: bool) {
         self.blobs.clear();
         self.blobs.extend(
             bodies
@@ -927,7 +921,8 @@ impl Frame {
                 .map(|&i| self.blobs[i].contour.rect())
                 .reduce(Rect::union)
                 .expect("empty clusters were removed");
-            c.bounds = bleed_bounds(bounds, viewport.monitor.y);
+            // 由显示器边界裁掉屏外出血；提前截短画布会让贴顶平移触发换桶和重绘。
+            c.bounds = bounds.outset(BLEED);
         }
         self.clusters
             .sort_unstable_by_key(|c| c.indices[c.count - 1]);

@@ -6,6 +6,7 @@ use crate::{
 };
 
 pub const TOP_MARGIN: f32 = 8.0;
+pub const BLEED: f32 = 48.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Blob {
@@ -301,12 +302,4 @@ pub fn bucket_pixels(dip: f32, dpi_scale: f32) -> u32 {
     ((dip.max(0.) * dpi_scale).ceil() as u32)
         .div_ceil(64)
         .saturating_mul(64)
-}
-
-pub fn bleed_bounds(rect: Rect, monitor_top: f32) -> Rect {
-    let mut bounds = rect.outset(48.);
-    let top = bounds.y.max(monitor_top);
-    bounds.height = (bounds.bottom() - top).max(0.);
-    bounds.y = top;
-    bounds
 }

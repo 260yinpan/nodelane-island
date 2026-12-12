@@ -425,6 +425,36 @@ fn attached_expansion_couples_its_anchor_and_reduced_motion_paints_in_z_order() 
 }
 
 #[test]
+fn dock_translation_across_the_top_bleed_only_moves_the_visual() -> Result<()> {
+    let mut d = Desktop::new(1.5, false)?;
+    d.input(Input::IdleVisible(true));
+    d.settle();
+    let original = d.capture(None)?;
+    let presents = d.gpu.presents;
+    let monitor = Rect::new(0., 0., 952., 512.);
+    for top in [80., 0.] {
+        d.input(Input::Viewport(Viewport {
+            monitor,
+            work: Rect::new(0., top, monitor.width, monitor.height - top),
+        }));
+        for _ in 0..180 {
+            if d.advance(Duration::from_millis(7)) {
+                d.gpu.draw(&d.stage, None)?;
+            }
+            if d.stage.is_settled() {
+                break;
+            }
+        }
+        assert!(d.stage.is_settled());
+        let s = &d.gpu.pool[d.gpu.order[0]];
+        assert_eq!(s.offset.unwrap().1, (top + 8. - 48.) * d.scale);
+        assert_eq!(d.gpu.presents, presents);
+    }
+    assert_eq!(d.capture(None)?.bgra, original.bgra);
+    Ok(())
+}
+
+#[test]
 fn a_static_cluster_skips_present_while_another_cluster_animates() -> Result<()> {
     let mut d = Desktop::new(1., false)?;
     let id = ActivityId::new("test", "parked");
