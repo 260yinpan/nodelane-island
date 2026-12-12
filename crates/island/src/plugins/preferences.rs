@@ -193,67 +193,62 @@ fn install_writer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugins::tests::{isolated_installation, start_runtime};
     use island_core::{activity::HostCommand, prefs::ActionId, stage::Input};
     use island_script::{Credentials, PluginEvent, Supervisor};
     use std::{
         fs,
         os::windows::fs::OpenOptionsExt,
-        process::Command,
-        sync::mpsc,
         time::{Duration, Instant},
     };
 
-    fn isolated_installation(case: &str) -> Result<Option<PathBuf>> {
-        const CHILD: &str = "ISLAND_PREFS_TEST_ROOT";
-        if let Some(root) = std::env::var_os(CHILD) {
-            return Ok(Some(PathBuf::from(root).join("roaming/Island")));
-        }
-        let root = std::env::temp_dir().join(format!("Island {case} {}", std::process::id()));
-        fs::create_dir(&root)?;
-        let child = Command::new(std::env::current_exe()?)
-            .args(["--exact", &format!("plugins::preferences::tests::{case}")])
-            .env(CHILD, &root)
-            .env("APPDATA", root.join("roaming"))
-            .env("LOCALAPPDATA", root.join("local"))
-            .output();
-        fs::remove_dir_all(root)?;
-        let child = child?;
-        assert!(
-            child.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&child.stdout),
-            String::from_utf8_lossy(&child.stderr)
-        );
-        Ok(None)
+    fn entry(id: &str, settings: &str) -> String {
+        format!(
+            "--[[\n==IslandPlugin==\n@id {id}\n@name {id}\n@version 1\n@api 1\n==/IslandPlugin==\n{settings}]]\n"
+        )
     }
 
-    fn wait_activity(rx: &mpsc::Receiver<Input>, id: &str) -> Result<()> {
+    fn marker(plugin: &str, id: &str) -> String {
+        entry(plugin, "") + &format!("island.activity {{id='{id}'}}")
+    }
+
+    fn amount(n: u8) -> String {
+        format!("==Settings==\namount={{type='number',default={n},label='数量'}}\n==/Settings==\n")
+    }
+
+    fn wait_input(rx: &mpsc::Receiver<Input>, mut done: impl FnMut(Input) -> bool) -> Result<()> {
         let end = Instant::now() + Duration::from_secs(5);
         loop {
-            let input = rx.recv_timeout(end.saturating_duration_since(Instant::now()))?;
-            if let Input::Command(HostCommand::Upsert(a)) = input
-                && a.id.id.as_ref() == id
-            {
+            let remaining = end
+                .checked_duration_since(Instant::now())
+                .context("等待插件输入超时")?;
+            if done(rx.recv_timeout(remaining)?) {
                 return Ok(());
             }
         }
     }
 
+    fn wait_activity(rx: &mpsc::Receiver<Input>, id: &str) -> Result<()> {
+        wait_input(rx, |input| {
+            matches!(input, Input::Command(HostCommand::Upsert(a)) if a.id.id.as_ref() == id)
+        })
+        .with_context(|| format!("等待 Activity {id}"))
+    }
+
+    fn start(first: &str) -> Result<(PluginRouter, Writers, Supervisor, mpsc::Receiver<Input>)> {
+        let (tx, rx) = mpsc::channel();
+        let runtime = start_runtime(move |input| tx.send(input).is_ok())?;
+        wait_activity(&rx, first)?;
+        Ok((runtime.routes, runtime.writers, runtime.supervisor, rx))
+    }
+
     #[test]
     fn priority_worker_coalesces_concurrent_reports_and_drains_the_successor_snapshot() -> Result<()>
     {
-        const CASE: &str =
-            "priority_worker_coalesces_concurrent_reports_and_drains_the_successor_snapshot";
-        let Some(dir) = isolated_installation(CASE)? else {
+        let Some(dir) = isolated_installation()? else {
             return Ok(());
         };
         let plugins = dir.join("plugins");
-        fs::create_dir_all(&plugins)?;
-        let script = |id: &str, body: &str| {
-            format!(
-                "--[[\n==IslandPlugin==\n@id {id}\n@name {id}\n@version 1\n@api 1\n==/IslandPlugin==\n]]\n{body}"
-            )
-        };
         let mut expected = BTreeMap::from([("offline".to_owned(), 50)]);
         for n in 0..5 {
             let id = format!("plugin-{n}");
@@ -267,7 +262,7 @@ mod tests {
                 island.activity {{id="ready", priority=1}}
             "#
             );
-            fs::write(plugins.join(format!("{id}.lua")), script(&id, &body))?;
+            fs::write(plugins.join(format!("{id}.lua")), entry(&id, "") + &body)?;
             expected.insert(id, priority);
         }
         let router = PluginRouter::default();
@@ -289,18 +284,17 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let supervisor =
             Supervisor::installed(router.clone(), move |event| tx.send(event).is_ok())?;
-        let wait_all = |marker: &str| -> Result<()> {
-            let end = Instant::now() + Duration::from_secs(5);
+        let wait_all = |marker: &str| {
             let mut seen = std::collections::BTreeSet::new();
-            while seen.len() < 5 {
-                if let Input::Command(HostCommand::Upsert(a)) =
-                    rx.recv_timeout(end.saturating_duration_since(Instant::now()))?
+            wait_input(&rx, |input| {
+                if let Input::Command(HostCommand::Upsert(a)) = input
                     && a.id.id.as_ref() == marker
                 {
-                    seen.insert(a.id.plugin.clone());
+                    seen.insert(a.id.plugin);
                 }
-            }
-            Ok(())
+                seen.len() == 5
+            })
+            .with_context(|| format!("等待全部插件的 Activity {marker}，已收到 {seen:?}"))
         };
         entered.recv_timeout(Duration::from_secs(5))?;
         wait_all("ready")?;
@@ -317,10 +311,7 @@ mod tests {
         let old = router.generation("plugin-0").unwrap();
         fs::write(
             plugins.join("plugin-0.lua"),
-            script(
-                "plugin-0",
-                "island.activity {id='replacement', priority=97}",
-            ),
+            entry("plugin-0", "") + "island.activity {id='replacement', priority=97}",
         )?;
         wait_activity(&rx, "replacement")?;
         assert!(!old.is_active());
@@ -337,38 +328,20 @@ mod tests {
 
     #[test]
     fn removing_a_header_key_during_debounce_keeps_other_plugins_edits() -> Result<()> {
-        let Some(dir) = isolated_installation(
-            "removing_a_header_key_during_debounce_keeps_other_plugins_edits",
-        )?
-        else {
+        let Some(dir) = isolated_installation()? else {
             return Ok(());
         };
-        fs::create_dir_all(dir.join("plugins"))?;
         let config = dir.join("config.toml");
         fs::write(
             &config,
             "[plugins.first]\nenabled=false\n[plugins.second]\nenabled=false\n[plugins.third]\nenabled=false\n[plugins.third.settings]\nlegacy = true # manual\n",
         )?;
-        let entry = |id: &str, settings: &str| {
-            format!(
-                "--[[\n==IslandPlugin==\n@id {id}\n@name {id}\n@version 1\n@api 1\n==/IslandPlugin==\n{settings}]]\n"
-            )
-        };
-        let amount = |n: u8| {
-            format!(
-                "==Settings==\namount={{type='number',default={n},label='数量'}}\n==/Settings==\n"
-            )
-        };
         for id in ["first", "second", "third"] {
             fs::write(dir.join(format!("plugins/{id}.lua")), entry(id, &amount(5)))?;
         }
         let witness = dir.join("plugins/witness.lua");
-        let marker = |id: &str| entry("witness", "") + &format!("island.activity {{id='{id}'}}");
-        fs::write(&witness, marker("ready"))?;
-        let (router, writers) = connect(PluginRouter::default())?;
-        let (tx, rx) = mpsc::channel();
-        let supervisor = Supervisor::installed(router.clone(), move |i| tx.send(i).is_ok())?;
-        wait_activity(&rx, "ready")?;
+        fs::write(&witness, marker("witness", "ready"))?;
+        let (router, writers, supervisor, rx) = start("ready")?;
 
         // Pin the old file until the real watcher has scanned the changed Header, even on
         // a slow machine where that scan could outlast the disk debounce.
@@ -380,7 +353,7 @@ mod tests {
         }
         fs::write(dir.join("plugins/first.lua"), entry("first", ""))?;
         fs::write(dir.join("plugins/third.lua"), entry("third", &amount(12)))?;
-        fs::write(witness, marker("rescanned"))?;
+        fs::write(witness, marker("witness", "rescanned"))?;
         wait_activity(&rx, "rescanned")?;
         assert!(router.plugin_spec("first").unwrap().schema.is_empty());
         assert_eq!(
@@ -412,29 +385,17 @@ mod tests {
 
     #[test]
     fn accepted_policy_reaches_stage_and_directory_watches_before_disk_flush() -> Result<()> {
-        let Some(dir) = isolated_installation(
-            "accepted_policy_reaches_stage_and_directory_watches_before_disk_flush",
-        )?
-        else {
+        let Some(dir) = isolated_installation()? else {
             return Ok(());
         };
         let path = dir.join("config.toml");
         let source = "# user notes\n[plugins.first]\npriority = 8\n";
-        fs::create_dir_all(dir.join("plugins"))?;
         fs::create_dir(dir.join("extra"))?;
         fs::write(&path, source)?;
         for (folder, id) in [("plugins", "first"), ("extra", "second")] {
-            fs::write(
-                dir.join(format!("{folder}/{id}.lua")),
-                format!(
-                    "--[[\n==IslandPlugin==\n@id {id}\n@name {id}\n@version 1\n@api 1\n==/IslandPlugin==\n]]\nisland.activity {{id='{id}'}}"
-                ),
-            )?;
+            fs::write(dir.join(format!("{folder}/{id}.lua")), marker(id, id))?;
         }
-        let (router, writers) = connect(PluginRouter::default())?;
-        let (tx, rx) = mpsc::channel();
-        let supervisor = Supervisor::installed(router.clone(), move |i| tx.send(i).is_ok())?;
-        wait_activity(&rx, "first")?;
+        let (router, writers, supervisor, rx) = start("first")?;
         // 固定文件使 400 ms 到期也不能替换，证明重扫消费的是内存策略。
         let pinned = fs::File::options().read(true).share_mode(1).open(&path)?;
         use crate::config_writer::ConfigEdit;
@@ -473,13 +434,9 @@ mod tests {
 
     #[test]
     fn failed_replacement_does_not_retrigger_a_scan_inside_plugin_dirs() -> Result<()> {
-        let Some(dir) = isolated_installation(
-            "failed_replacement_does_not_retrigger_a_scan_inside_plugin_dirs",
-        )?
-        else {
+        let Some(dir) = isolated_installation()? else {
             return Ok(());
         };
-        fs::create_dir_all(&dir)?;
         let path = dir.join("config.toml");
         let source = "plugin_dirs = ['.', '..']\n";
         fs::write(&path, source)?;
@@ -513,39 +470,27 @@ mod tests {
     #[test]
     fn channel_conflict_does_not_restart_an_independently_disabled_plugin() -> Result<()> {
         use crate::config_writer::ConfigEdit;
-        let Some(dir) = isolated_installation(
-            "channel_conflict_does_not_restart_an_independently_disabled_plugin",
-        )?
-        else {
+        let Some(dir) = isolated_installation()? else {
             return Ok(());
         };
         let path = dir.join("config.toml");
-        fs::create_dir_all(dir.join("plugins"))?;
         fs::write(&path, "# initial\n")?;
         for id in ["a", "b"] {
-            fs::write(
-                dir.join(format!("plugins/{id}.lua")),
-                format!(
-                    "--[[\n==IslandPlugin==\n@id {id}\n@name {id}\n@version 1\n@api 1\n==/IslandPlugin==\n]]\nisland.activity {{id='{id}'}}"
-                ),
-            )?;
+            fs::write(dir.join(format!("plugins/{id}.lua")), marker(id, id))?;
         }
-        let (router, writers) = connect(PluginRouter::default())?;
-        let (tx, rx) = mpsc::channel();
-        let supervisor = Supervisor::installed(router.clone(), move |i| tx.send(i).is_ok())?;
-        wait_activity(&rx, "b")?;
-        let disabled = || -> Result<()> {
-            let end = Instant::now() + Duration::from_secs(5);
-            loop {
-                if let Input::Configure(id, policy) =
-                    rx.recv_timeout(end.saturating_duration_since(Instant::now()))?
+        let (router, writers, supervisor, rx) = start("b")?;
+        let disabled = || {
+            wait_input(&rx, |input| {
+                if let Input::Configure(id, policy) = input
                     && id.as_ref() == "a"
                 {
                     assert!(!policy.enabled, "重扫重新启用了 a");
                     assert!(router.generation("a").is_none());
-                    return Ok(());
+                    return true;
                 }
-            }
+                false
+            })
+            .context("等待插件 a 的停用策略")
         };
         // 允许外部原地编辑，禁止写入器替换文件，让两笔独立提交都留在内存中。
         let pinned = fs::File::options().read(true).share_mode(3).open(&path)?;
@@ -590,34 +535,16 @@ mod tests {
 
     #[test]
     fn repair_starts_a_non_listening_plugin_with_the_overdue_setting() -> Result<()> {
-        let Some(dir) =
-            isolated_installation("repair_starts_a_non_listening_plugin_with_the_overdue_setting")?
-        else {
+        let Some(dir) = isolated_installation()? else {
             return Ok(());
         };
         let path = dir.join("config.toml");
-        fs::create_dir_all(dir.join("plugins"))?;
         fs::write(&path, "plugins.a.settings.amount=12\n")?;
         fs::write(
             dir.join("plugins/a.lua"),
-            r#"--[[
-==IslandPlugin==
-@id a
-@name a
-@version 1
-@api 1
-==/IslandPlugin==
-==Settings==
-amount = { type="number", label="数量", default=5 }
-==/Settings==
-]]
-island.activity { id="a-" .. island.settings.amount }
-"#,
+            entry("a", &amount(5)) + "island.activity {id='a-' .. island.settings.amount}",
         )?;
-        let (router, writers) = connect(PluginRouter::default())?;
-        let (tx, rx) = mpsc::channel();
-        let supervisor = Supervisor::installed(router.clone(), move |i| tx.send(i).is_ok())?;
-        wait_activity(&rx, "a-12")?;
+        let (router, writers, supervisor, rx) = start("a-12")?;
         writers
             .config
             .set_setting("a", "amount", &5.into(), Some(&14.into()))?;
@@ -631,15 +558,14 @@ island.activity { id="a-" .. island.settings.amount }
         assert!(diag.writer_error.is_some());
         fs::write(&path, "plugins.a.settings.amount=15 # repaired\n")?;
         // 必须检查第一代的实际输入，不能等到最终正确的 Activity 掩盖中间一次错误执行。
-        let end = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Input::Command(HostCommand::Upsert(activity)) =
-                rx.recv_timeout(end.saturating_duration_since(Instant::now()))?
-            {
-                assert_eq!(activity.id.id.as_ref(), "a-14");
-                break;
-            }
-        }
+        wait_input(&rx, |input| {
+            let Input::Command(HostCommand::Upsert(activity)) = input else {
+                return false;
+            };
+            assert_eq!(activity.id.id.as_ref(), "a-14");
+            true
+        })
+        .context("等待修复后的首个 Activity")?;
         supervisor.shutdown()?;
         Ok(())
     }
@@ -669,15 +595,11 @@ island.activity { id="a-" .. island.settings.amount }
 
     #[test]
     fn a_managed_secret_cannot_overwrite_a_draft_that_reassigned_its_slot() -> Result<()> {
-        let Some(dir) = isolated_installation(
-            "a_managed_secret_cannot_overwrite_a_draft_that_reassigned_its_slot",
-        )?
-        else {
+        let Some(dir) = isolated_installation()? else {
             return Ok(());
         };
         let (plugin, cleanup) = account_store()?;
         let store = &cleanup.0;
-        fs::create_dir_all(dir.join("plugins"))?;
         fs::write(dir.join("plugins/secret.lua"), r#"--[[
 ==IslandPlugin==
 @id fixture-id
@@ -703,10 +625,7 @@ island.preferences { mount=function(ctx)
 end }
 island.activity {id="ready"}
 "#.replace("fixture-id", &plugin))?;
-        let (routes, writers) = connect(PluginRouter::default())?;
-        let (tx, rx) = mpsc::channel();
-        let supervisor = Supervisor::installed(routes.clone(), move |i| tx.send(i).is_ok())?;
-        wait_activity(&rx, "ready")?;
+        let (routes, writers, supervisor, rx) = start("ready")?;
         let session = routes
             .open_preferences(&plugin)?
             .context("fixture offline")?;
@@ -742,10 +661,7 @@ island.activity {id="ready"}
 
     #[test]
     fn pending_cleanup_survives_exit_and_rechecks_disk_and_live_refs_after_repair() -> Result<()> {
-        let Some(dir) = isolated_installation(
-            "pending_cleanup_survives_exit_and_rechecks_disk_and_live_refs_after_repair",
-        )?
-        else {
+        let Some(dir) = isolated_installation()? else {
             return Ok(());
         };
         let (plugin, cleanup) = account_store()?;
@@ -762,7 +678,6 @@ island.activity {id="ready"}
             .read(true)
             .share_mode(0)
             .open(&backlog)?;
-        fs::create_dir_all(dir.join("plugins"))?;
         fs::write(dir.join("plugins/cleanup.lua"), r#"--[[
 ==IslandPlugin==
 @id fixture-id
@@ -794,14 +709,7 @@ island.activity {id="ready"}
         let path = dir.join("config.toml");
         let section = format!("[plugins.{plugin}.settings]\n");
         fs::write(&path, format!("{section}name='original'\n"))?;
-        let start = || -> Result<_> {
-            let (routes, writers) = connect(PluginRouter::default())?;
-            let (tx, rx) = mpsc::channel();
-            let supervisor = Supervisor::installed(routes.clone(), move |i| tx.send(i).is_ok())?;
-            wait_activity(&rx, "ready")?;
-            Ok((routes, writers, supervisor, rx))
-        };
-        let (routes, writers, supervisor, rx) = start()?;
+        let (routes, writers, supervisor, rx) = start("ready")?;
         let session = routes
             .open_preferences(&plugin)?
             .context("fixture offline")?;
@@ -823,7 +731,7 @@ island.activity {id="ready"}
         );
         assert!(store.has("orphan")? && store.has("earlier")?);
 
-        let (routes, writers, supervisor, _rx) = start()?;
+        let (routes, writers, supervisor, _rx) = start("ready")?;
         fs::write(&path, "[plugins.broken\n")?;
         thread::sleep(expiry.saturating_duration_since(Instant::now()));
         let limit = Instant::now() + Duration::from_secs(5);
@@ -870,10 +778,7 @@ island.activity {id="ready"}
     #[test]
     fn account_draft_rolls_back_on_locked_config_and_expires_after_session_close() -> Result<()> {
         use island_core::prefs::{PrefsNode, PrefsUpdate, SettingValue};
-        let Some(dir) = isolated_installation(
-            "account_draft_rolls_back_on_locked_config_and_expires_after_session_close",
-        )?
-        else {
+        let Some(dir) = isolated_installation()? else {
             return Ok(());
         };
         const SLOT: &str = "account.1";
@@ -889,13 +794,9 @@ island.activity {id = "ready"}
 "#;
         let file = dir.join("config.toml");
         let original = "# 手写配置\n";
-        fs::create_dir_all(dir.join("plugins"))?;
         fs::write(dir.join("plugins/account.lua"), script)?;
         fs::write(&file, original)?;
-        let (routes, writers) = connect(PluginRouter::default())?;
-        let (tx, rx) = mpsc::channel();
-        let supervisor = Supervisor::installed(routes.clone(), move |i| tx.send(i).is_ok())?;
-        wait_activity(&rx, "ready")?;
+        let (routes, writers, supervisor, rx) = start("ready")?;
         let session = routes
             .open_preferences(&plugin)?
             .context("fixture not running")?;
@@ -1054,14 +955,10 @@ island.activity {id = "ready"}
     #[test]
     fn installed_session_writes_overrides_tracks_external_edits_and_remembers_priority()
     -> Result<()> {
-        let Some(dir) = isolated_installation(
-            "installed_session_writes_overrides_tracks_external_edits_and_remembers_priority",
-        )?
-        else {
+        let Some(dir) = isolated_installation()? else {
             return Ok(());
         };
         let file = dir.join("config.toml");
-        fs::create_dir_all(dir.join("plugins"))?;
         fs::write(&file, "# hand edited\r\n")?;
         fs::write(
             dir.join("plugins/roundtrip.lua"),
