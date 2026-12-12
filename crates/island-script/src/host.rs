@@ -368,7 +368,7 @@ impl PluginHost {
 }
 
 type DiagnosticHandler = dyn Fn(Arc<str>) + Send + Sync;
-type PolicySource = dyn Fn() -> Result<Option<String>, ConfigDiagnostic> + Send + Sync;
+type PolicySource = dyn Fn(Option<&str>) -> Result<Option<String>, ConfigDiagnostic> + Send + Sync;
 
 /// UI-thread routes. The lifecycle coordinator only holds this lock to replace
 /// a sender; file operations, plugin shutdown and Lua run outside it.
@@ -445,10 +445,13 @@ impl PluginRouter {
         self.config_writer.commit = Some(Arc::new(writer));
     }
 
-    /// 仅无待应用策略时直接读盘；读取失败保留上次有效配置。成功发布 Header 后再通知写入器重试。
+    /// 重试时传入隔离插件 ID，取它尚未推送的编辑。读取失败保留上次有效配置。
     pub fn set_policy_source(
         &mut self,
-        source: impl Fn() -> Result<Option<String>, ConfigDiagnostic> + Send + Sync + 'static,
+        source: impl Fn(Option<&str>) -> Result<Option<String>, ConfigDiagnostic>
+        + Send
+        + Sync
+        + 'static,
         after_scan: impl Fn() + Send + Sync + 'static,
     ) {
         self.policy_source = Some(Arc::new(source));

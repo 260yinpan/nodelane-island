@@ -38,7 +38,7 @@ enum Command {
         reply: Sender<Result<()>>,
     },
     Overrides(Sender<Result<Table>>),
-    Policy(Sender<Result<Option<String>>>),
+    Policy(Option<String>, Sender<Result<Option<String>>>),
     Scanned,
     Commit(Box<PreferenceDraft>, Sender<Result<Table>>),
     Undo(u64, Sender<Result<()>>),
@@ -176,9 +176,9 @@ impl ConfigWriter {
         rx.recv().context("preferences writer stopped")?
     }
 
-    pub(crate) fn policy_source(&self) -> Result<Option<String>> {
+    pub(crate) fn policy_source(&self, retry: Option<&str>) -> Result<Option<String>> {
         let (tx, rx) = mpsc::channel();
-        self.send(Command::Policy(tx))?;
+        self.send(Command::Policy(retry.map(str::to_owned), tx))?;
         rx.recv().context("preferences writer stopped")?
     }
 
@@ -374,13 +374,16 @@ impl Pending {
         &self,
         path: &Path,
         validate: &Validate<'_>,
+        retry: Option<&str>,
         on_conflict: impl Fn(anyhow::Error),
     ) -> Result<Option<String>> {
         // 仍在节流期的 Settings 只呈现上次推送；写保护期间已到期的值必须赶在新 VM 启动前合入。
         let now = Instant::now();
         let include = |i: usize, edit: &ConfigEdit| {
             edit.setting_key().is_none_or(|(id, _)| {
-                self.transactions[i].delivered.contains(id)
+                // 解除隔离时目标还没有 VM，不应等实时推送或写盘才使用刚编辑的值。
+                Some(id) == retry
+                    || self.transactions[i].delivered.contains(id)
                     || self
                         .live
                         .get(id)
@@ -400,6 +403,10 @@ impl Pending {
         let source = render_config(path, &bytes, |table| {
             // 与写盘共用整笔事务和重叠路径的冲突判定。这里只投影，不消耗队列或提前淘汰旧 Header。
             let plan = plan_flush(&mut table.clone(), &self.transactions, validate)?;
+            ensure!(
+                !retry.is_some_and(|id| plan.blocked_plugins.contains(id)),
+                "隔离插件的待写设置存在冲突，请核对配置后重试"
+            );
             self.overlay(table, |i, edit| plan.commits(i) && include(i, edit))?;
             for error in plan.errors {
                 if matches!(error, TransactionError::ExternalConflict { .. }) {
@@ -1004,10 +1011,13 @@ fn run(
             Some(Command::Overrides(reply)) => {
                 let _ = reply.send(pending.overrides(path, validate));
             }
-            Some(Command::Policy(reply)) => {
-                let _ = reply.send(pending.policy_source(path, validate, |error| {
-                    report(Some(Retry::Config), error);
-                }));
+            Some(Command::Policy(retry, reply)) => {
+                let _ =
+                    reply.send(
+                        pending.policy_source(path, validate, retry.as_deref(), |error| {
+                            report(Some(Retry::Config), error);
+                        }),
+                    );
             }
             Some(Command::Scanned) => {
                 // 只恢复已到期的工作；正常重扫不能抢在节流或防抖期限之前。

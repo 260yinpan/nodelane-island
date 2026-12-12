@@ -245,7 +245,7 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     )?;
     fs::write(
         dir.join("plugins/suspect.lua"),
-        "--[[\n==IslandPlugin==\n@id suspect\n@name 隔离探针\n@api 1\n@version 1\n==/IslandPlugin==\n]]\nerror('初始化失败')",
+        "--[[\n==IslandPlugin==\n@id suspect\n@name 隔离探针\n@api 1\n@version 1\n==/IslandPlugin==\n==Settings==\ncount = {type='number', label='数量', default=8}\n==/Settings==\n]]\nerror('初始化失败:' .. island.settings.count)",
     )?;
     fs::write(
         dir.join("plugins/bad.lua"),
@@ -299,12 +299,22 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     routes.report_writer_error(None);
     assert!(window.snapshot().error.is_none());
     assert!(window.dispatch(Command::Retry("probe".into())).is_err());
+    // 在实时推送和落盘前立即重试；首次执行必须看到刚接受的离线修改。
+    window.dispatch(Command::Setting {
+        plugin: "suspect".into(),
+        key: "count".into(),
+        value: Some(SettingValue::Integer(9)),
+    })?;
     window.dispatch(Command::Retry("suspect".into()))?;
     let retried = until(&mut window, |s| {
         s.plugins
             .iter()
             .any(|p| matches!(p.health, PluginHealth::Fatal { .. }) && !p.preview)
     });
+    assert!(
+        matches!(&retried.plugins[1].health, PluginHealth::Fatal { error }
+        if error.contains("初始化失败:9"))
+    );
     assert_eq!(retried.plugins[0].generation, first.plugins[0].generation);
     stale_secret_commands(&mut window, &credential_plugin, &config)?;
     services.dispatch(Request::Menu(MenuAction::HideIsland))?;

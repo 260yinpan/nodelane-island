@@ -149,11 +149,11 @@ fn install_writer(
     let source = Arc::downgrade(&writer);
     let scanned = source.clone();
     router.set_policy_source(
-        move || {
+        move |retry| {
             source
                 .upgrade()
                 .context("preference writer has stopped")
-                .and_then(|writer| writer.policy_source())
+                .and_then(|writer| writer.policy_source(retry))
                 .map_err(|error| diagnostic(&error))
         },
         move || {
@@ -450,7 +450,7 @@ mod tests {
         island_script::discover(&dir)?;
         let (tx, scans) = mpsc::channel();
         let mut router = PluginRouter::default();
-        router.set_policy_source(|| Ok(None), move || tx.send(()).unwrap());
+        router.set_policy_source(|_| Ok(None), move || tx.send(()).unwrap());
         let supervisor = Supervisor::installed(router, |_| true)?;
         scans.recv_timeout(Duration::from_secs(5))?;
         // 配置目录自身及其父目录都可能被递归监听。写盘失败时只有临时文件变化。
@@ -556,7 +556,7 @@ mod tests {
             .set_setting("a", "amount", &5.into(), Some(&14.into()))?;
         fs::write(&path, "# editing\n[unfinished")?;
         thread::sleep(Duration::from_millis(400));
-        let error = writers.config.policy_source().unwrap_err();
+        let error = writers.config.policy_source(None).unwrap_err();
         assert_eq!(error.downcast_ref::<SyntaxError>().unwrap().line, 2);
         assert!(writers.config.overrides().is_err());
         let diag = router.diagnostics();

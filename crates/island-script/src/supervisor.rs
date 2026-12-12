@@ -338,6 +338,12 @@ enum Start {
     Reload,
 }
 
+enum Scan<'a> {
+    Startup,
+    Changes { preferences: bool },
+    Retry(&'a str),
+}
+
 #[derive(Default)]
 struct Batch {
     reloads: Vec<Launch>,
@@ -368,7 +374,7 @@ impl Coordinator {
                     &format!("Safe Mode 已停用插件 {id}"),
                 )));
         }
-        self.rescan(&bundled, true, true);
+        self.rescan(&bundled, Scan::Startup);
         let mut healthy = (self
             .session
             .initializing
@@ -381,24 +387,28 @@ impl Coordinator {
             match self.changes.wait(healthy) {
                 Wake::Stop => return Ok(()),
                 Wake::Retry(id) => {
-                    let Some(spec) = self
-                        .host
-                        .plugins()
-                        .iter()
-                        .find(|p| p.id == id && p.policy.enabled)
-                        .cloned()
-                    else {
+                    // 隔离期间 Header、启用状态和待写 Settings 都可能变化，不能重启上次缓存的入口。
+                    if self.session.crash.suspect() != Some(&id) {
                         continue;
+                    }
+                    let Some(spec) = self.rescan(&bundled, Scan::Retry(&id)) else {
+                        continue;
+                    };
+                    let launch = match self.prepare(spec) {
+                        Ok(launch) => launch,
+                        Err(error) => {
+                            self.launch_error(&id, &error);
+                            continue;
+                        }
                     };
                     if self.session.crash.release(&id) {
                         self.host.router.diagnostics.quarantine(None);
-                        if let Err(error) = self
-                            .prepare(spec)
-                            .and_then(|launch| self.start(launch, Start::Retry))
-                        {
+                        if let Err(error) = self.start(launch, Start::Retry) {
                             self.launch_error(&id, &error);
                         }
                         healthy = Some(Instant::now() + Duration::from_secs(5));
+                    } else {
+                        remove_shadow(&launch.dir);
                     }
                 }
                 Wake::Healthy => {
@@ -414,14 +424,18 @@ impl Coordinator {
                     self.deferred.merge(changes);
                     self.reload_all |= reload_all;
                     self.reload_plugins.append(&mut reload_plugins);
-                    self.rescan(&bundled, false, preferences);
+                    self.rescan(&bundled, Scan::Changes { preferences });
                 }
             }
         }
     }
 
-    fn rescan(&mut self, bundled: &Bundled, startup: bool, preferences: bool) {
+    fn rescan(&mut self, bundled: &Bundled, scan: Scan<'_>) -> Option<PluginSpec> {
         let started = Instant::now();
+        let retry = match scan {
+            Scan::Retry(id) => Some(id),
+            _ => None,
+        };
         self.host.router.diagnostics.scan_complete(false);
         let config = &self.paths.config_dir;
         let result = self
@@ -429,7 +443,7 @@ impl Coordinator {
             .router
             .policy_source
             .as_ref()
-            .map_or(Ok(None), |read| read())
+            .map_or(Ok(None), |read| read(retry))
             .and_then(|pending| {
                 discover_watching(
                     config,
@@ -450,11 +464,11 @@ impl Coordinator {
                 self.host.router.report_config_error(error);
                 self.host.router.diagnostics.scan_complete(true);
                 self.update_hotkey(None, false);
-                return;
+                return None;
             }
         };
         let edits = std::mem::take(&mut self.deferred);
-        let config_changed = preferences
+        let config_changed = !matches!(scan, Scan::Changes { preferences: false })
             || self.reload_all
             || edits.affects(|p, _| {
                 p.parent() == Some(config)
@@ -501,14 +515,23 @@ impl Coordinator {
             self.host.forget(&id);
         }
         self.host.router.diagnostics.scanned(&mut found);
+        let mut candidate = None;
         for spec in found.plugins {
             if self.changes.stopped() {
                 break;
             }
             let id = spec.id.clone();
-            if let Err(error) =
-                self.apply(spec, &edits, config_changed, startup, started, &mut batch)
-            {
+            if retry == Some(&id) && spec.policy.enabled {
+                candidate = Some(spec.clone());
+            }
+            if let Err(error) = self.apply(
+                spec,
+                &edits,
+                config_changed,
+                matches!(scan, Scan::Startup),
+                started,
+                &mut batch,
+            ) {
                 self.launch_error(&id, &error);
             }
         }
@@ -543,6 +566,7 @@ impl Coordinator {
         if let Some(done) = &self.host.router.after_scan {
             done();
         }
+        candidate
     }
 
     fn launch_error(&self, id: &str, error: &HostError) {

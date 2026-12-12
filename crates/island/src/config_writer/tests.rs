@@ -492,7 +492,9 @@ fn policy_rescan_keeps_the_last_delivered_value_until_the_next_push() -> Result<
     assert_eq!(rx.recv_timeout(Duration::from_secs(5))?, int(17));
     writer.submit(vec![set_number("low", 18)])?;
     writer.submit(vec![set_number("low", 19)])?;
-    let source = writer.policy_source()?.context("lost delivered override")?;
+    let source = writer
+        .policy_source(None)?
+        .context("lost delivered override")?;
     assert_eq!(
         source.parse::<Table>()?["plugins"]["meter"]["settings"]["low"],
         int(17)
