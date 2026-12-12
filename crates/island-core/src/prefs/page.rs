@@ -2,7 +2,7 @@
 use super::{SelectOption, SelectValue, SettingValue};
 use crate::{
     activity::{ActivityViews, InterruptionLevel},
-    view::Color,
+    view::{Color, SymbolId},
 };
 use std::{fmt, sync::Arc, time::Duration};
 
@@ -116,7 +116,7 @@ pub enum ActionStyle {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Action {
     pub label: String,
-    pub icon: Option<String>,
+    pub icon: Option<SymbolId>,
     pub style: ActionStyle,
     pub loading: bool,
     pub disabled: bool,
@@ -127,7 +127,7 @@ pub struct Action {
 pub struct Badge {
     pub text: String,
     pub tone: PrefsTone,
-    pub icon: Option<String>,
+    pub icon: Option<SymbolId>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -136,7 +136,7 @@ pub struct SummaryMetric {
     pub value: String,
     pub sub: Option<String>,
     pub tone: PrefsTone,
-    pub icon: Option<String>,
+    pub icon: Option<SymbolId>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -151,7 +151,7 @@ pub struct Meter {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Empty {
-    pub icon: String,
+    pub icon: SymbolId,
     pub title: String,
     pub description: String,
     pub primary_action: Option<Action>,
@@ -161,7 +161,7 @@ pub struct Empty {
 #[derive(Clone, Debug, PartialEq)]
 pub struct EntityItem {
     pub id: String,
-    pub icon: Option<String>,
+    pub icon: Option<SymbolId>,
     pub title: String,
     pub subtitle: Option<String>,
     pub badges: Vec<Badge>,
@@ -179,7 +179,7 @@ pub struct PrefsTemplate {
     pub id: String,
     pub title: String,
     pub description: Option<String>,
-    pub icon: Option<String>,
+    pub icon: Option<SymbolId>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -194,7 +194,7 @@ pub enum PrefsNode {
     Row {
         title: String,
         description: Option<String>,
-        icon: Option<String>,
+        icon: Option<SymbolId>,
         badge: Option<Badge>,
         modified: bool,
         on_reset: Option<ActionId>,

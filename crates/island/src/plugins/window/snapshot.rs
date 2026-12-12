@@ -81,7 +81,7 @@ fn plugin(diagnostic: PluginDiagnostics, file: Option<&Table>, last: Option<&Plu
     };
     let mut secrets = BTreeSet::new();
     for (key, declaration) in spec.schema.iter() {
-        // 只查询槽是否存在；旧版未声明键不进入窗口，避免把用户的任意数据带入页面。
+        // 页面只接收槽是否存在，不读取凭据内容。
         if let Some(slot) = declaration.secret_slot(key, &settings[key]) {
             match Credentials::for_plugin(&spec.id).and_then(|store| store.has(slot)) {
                 Ok(true) => {

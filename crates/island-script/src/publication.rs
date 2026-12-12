@@ -247,8 +247,9 @@ impl Alert {
         let (views, buttons) = match &self.view {
             Some(AlertView::Function(view)) => ui::views(view.call(())?)?,
             Some(AlertView::Table(table)) => ui::views(table.clone())?,
-            None => Default::default(),
+            None => return Err(Error::runtime("Alert.view required")),
         };
+        ui::validate_alert(&views)?;
         self.revision = next_alert_revision();
         let snapshot = AlertSnapshot {
             id: id.clone(),

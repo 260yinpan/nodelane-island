@@ -518,13 +518,13 @@ fn debounce_merges_keys_reads_pending_and_validates_against_latest_disk() -> Res
         path.clone(),
         move |id, table, keys| {
             let result = thresholds(id, table, keys)?;
-            if result.get("external") == Some(&int(11)) && result["low"] == int(12) {
-                tx.send((Instant::now(), result.clone()))?;
+            if table.get("external") == Some(&int(11)) && result["low"] == int(12) {
+                tx.send((Instant::now(), table.clone()))?;
             }
             Ok(result)
         },
         move |id, live_settings| {
-            live.send((Instant::now(), id.to_owned(), live_settings.effective))
+            live.send((Instant::now(), id.to_owned(), live_settings))
                 .unwrap()
         },
         |e| panic!("{e:#}"),
@@ -548,9 +548,8 @@ fn debounce_merges_keys_reads_pending_and_validates_against_latest_disk() -> Res
     let (live_at, id, snapshot) = delivered.recv_timeout(Duration::from_secs(5))?;
     assert!(live_at.duration_since(first) >= Duration::from_millis(120));
     assert_eq!(id, "meter");
-    assert_eq!(snapshot["external"], int(9));
-    assert_eq!(snapshot["low"], int(12));
-    assert_eq!(snapshot["critical"], int(11));
+    assert_eq!(snapshot.overrides["external"], int(9));
+    assert_eq!(snapshot.effective, toml::toml! { low = 12 critical = 11 });
     fs::write(
         &path,
         "[plugins.meter.settings]\nexternal=11 # second external edit\n",
@@ -567,9 +566,24 @@ fn debounce_merges_keys_reads_pending_and_validates_against_latest_disk() -> Res
     Ok(())
 }
 
-fn thresholds(_: &str, overrides: &Table, _: &[&str]) -> Result<Table> {
-    let mut merged = Table::from_iter([("low".into(), int(20)), ("critical".into(), int(10))]);
-    merged.extend(overrides.clone());
+// 写入器夹具用默认值表表示 Header 声明的顶层键。
+fn mock_settings(mut defaults: Table, overrides: &Table) -> Table {
+    for (key, value) in &mut defaults {
+        if let Some(patch) = overrides.get(key) {
+            value.clone_from(patch);
+        }
+    }
+    defaults
+}
+
+fn thresholds(id: &str, overrides: &Table, _: &[&str]) -> Result<Table> {
+    if id == "b" {
+        return Ok(mock_settings(
+            toml::toml! { coupled = 0 free = 0 },
+            overrides,
+        ));
+    }
+    let merged = mock_settings(toml::toml! { low = 20 critical = 10 }, overrides);
     ensure!(
         merged["low"].as_integer() >= merged["critical"].as_integer(),
         "low < critical"
@@ -590,7 +604,7 @@ fn stale_header_retires_the_whole_submission_and_other_transactions_reach_disk()
         let path = f.config();
         fs::write(
             &path,
-            "[plugins.a.settings]\nlimit=12 # manual\nlegacy='keep'\n",
+            "[plugins.a.settings]\nlimit=12 # manual\nunrelated='keep'\n",
         )?;
         let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let schema = Arc::clone(&changed);
@@ -600,10 +614,8 @@ fn stale_header_retires_the_whole_submission_and_other_transactions_reach_disk()
             path.clone(),
             move |plugin, overrides, touched| {
                 let updated = schema.load(Ordering::SeqCst);
-                let mut merged = Table::from_iter([
-                    ("style".into(), int(if updated { 2 } else { 1 })),
-                    ("shared".into(), int(0)),
-                ]);
+                let style = if updated { 2 } else { 1 };
+                let mut defaults = toml::toml! { style = style };
                 if plugin == "a" {
                     if updated {
                         match change {
@@ -621,14 +633,15 @@ fn stale_header_retires_the_whole_submission_and_other_transactions_reach_disk()
                             ),
                         }
                     }
-                    merged.insert("limit".into(), int(10));
+                    if !updated || !matches!(change, Change::DeletedKey) {
+                        defaults.insert("limit".into(), int(10));
+                    }
+                } else {
+                    defaults.extend(toml::toml! { shared = 0 independent = 0 confirmed = 0 });
                 }
-                merged.extend(overrides.clone()); // legacy hand-written keys deliberately pass through
+                let merged = mock_settings(defaults, overrides);
                 if plugin == "b" {
-                    let independent = merged
-                        .get("independent")
-                        .and_then(Value::as_integer)
-                        .unwrap_or(0);
+                    let independent = merged["independent"].as_integer().unwrap();
                     ensure!(
                         independent + merged["shared"].as_integer().unwrap() <= 10,
                         "B limit exceeded"
@@ -686,7 +699,7 @@ fn stale_header_retires_the_whole_submission_and_other_transactions_reach_disk()
         assert!(!writer.flush()?);
         assert!(reported.try_recv().is_err());
         let saved = fs::read_to_string(path)?;
-        assert!(saved.contains("limit=12 # manual\nlegacy='keep'"));
+        assert!(saved.contains("limit=12 # manual\nunrelated='keep'"));
         let saved: Table = saved.parse()?;
         assert!(!saved.contains_key("host_coupled"));
         assert_eq!(saved["idle_visible"], false.into());
@@ -717,7 +730,12 @@ fn a_later_valid_value_cannot_publish_half_an_obsolete_batch_and_io_is_retryable
                     "limit too high"
                 );
             }
-            Ok(overrides.clone())
+            let defaults = if id == "a" {
+                toml::toml! { limit = 0 color = 0 }
+            } else {
+                toml::toml! { coupled = 0 free = 0 }
+            };
+            Ok(mock_settings(defaults, overrides))
         },
         |_, _| {},
         move |e| errors.send(e).unwrap(),
@@ -820,9 +838,9 @@ fn changed_header_defaults_prune_only_the_submitted_paths_before_live_and_disk()
             if let Some(Value::Table(values)) = overrides.get("options") {
                 options.extend(values.clone());
             }
-            let mut effective =
+            let defaults =
                 Table::from_iter([("amount".into(), default), ("manual".into(), int(12))]);
-            effective.extend(overrides.clone());
+            let mut effective = mock_settings(defaults, overrides);
             effective.insert("options".into(), Value::Table(options));
             Ok(effective)
         },
@@ -865,9 +883,11 @@ fn live_validation_uses_current_defaults_even_after_an_explicit_disk_flush() -> 
                 keys.is_empty() || keys == ["speed"],
                 "unexpected touched keys"
             );
-            let mut merged = overrides.clone();
-            merged.insert("style".into(), int(schema.load(Ordering::SeqCst) as i64));
-            Ok(merged)
+            let style = schema.load(Ordering::SeqCst) as i64;
+            Ok(mock_settings(
+                toml::toml! { speed = 0 style = style },
+                overrides,
+            ))
         },
         move |_, snapshot| live.send(snapshot).unwrap(),
         |e| panic!("{e:#}"),
@@ -936,11 +956,13 @@ fn concurrent_related_settings_validate_and_acknowledge_on_one_worker() -> Resul
     assert_eq!(snapshots["second"]["low"], int(30));
     assert_eq!(writer.set_setting("meter", key, &default, None)?, default);
     assert!(writer.settings_overrides("meter")?.is_empty());
-    assert!(
-        writer
-            .set_setting("meter", "undeclared", &int(1), None)
-            .is_err()
-    );
+    for value in [Some(&int(2)), None] {
+        assert!(
+            writer
+                .set_setting("meter", "undeclared", &int(1), value)
+                .is_err()
+        );
+    }
     writer.flush()?;
     assert!(
         fs::read_to_string(path)?.parse::<Table>()?["plugins"]
@@ -1121,7 +1143,7 @@ fn external_save_during_validation_is_never_replaced_with_the_stale_candidate() 
                 if inject.swap(false, Ordering::AcqRel) {
                     fs::write(&editor_path, "# external\n[bad")?;
                 }
-                Ok(t.clone())
+                Ok(mock_settings(toml::toml! { low = 0 }, t))
             },
             move |_, _| {
                 let _ = live_tx.send(());

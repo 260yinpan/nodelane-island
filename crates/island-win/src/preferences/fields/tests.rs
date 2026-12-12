@@ -186,6 +186,21 @@ fn gpui_drafts_preview_and_close_use_the_live_form() {
     probe(&prefs, |p, _, cx| {
         p.select_plugin(Some("timer".into()), Tab::First, cx)
     });
+    // refresh 只唤醒后台。等窗口收到本次页面与设置，再等排版，否则 Tab 可能跳过「采用」。
+    let refresh = || {
+        let page = |s: &Snapshot| s.session.as_ref()?.page.as_ref().map(Arc::as_ptr);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        prefs.refresh();
+        loop {
+            let seen = probe(&prefs, |p, _, _| p.snapshot.clone());
+            frame(&prefs);
+            let expected = state.lock().unwrap();
+            if Arc::ptr_eq(&seen.plugins, &expected.plugins) && page(&seen) == page(&expected) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "表单快照未送达");
+        }
+    };
     let image = |expected| {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -251,8 +266,7 @@ fn gpui_drafts_preview_and_close_use_the_live_form() {
             nodes.pop();
         }
         drop(s);
-        prefs.refresh();
-        frame(&prefs);
+        refresh();
         if duplicate {
             assert_eq!(probe(&prefs, |p, _, _| p.fields.edits.len()), 2);
             type_text(&prefs, true, "draft".into());
@@ -284,8 +298,7 @@ fn gpui_drafts_preview_and_close_use_the_live_form() {
             }),
         }));
     }
-    prefs.refresh();
-    frame(&prefs);
+    refresh();
     focus_secret(&prefs);
     press(&prefs, "tab");
     assert!(probe(&prefs, |p, _, _| p.scroll.offset().y < px(-100.)));
@@ -305,8 +318,7 @@ fn gpui_drafts_preview_and_close_use_the_live_form() {
         .unwrap()
         .settings
         .insert("name".into(), Value::String("外部".into()));
-    prefs.refresh();
-    frame(&prefs);
+    refresh();
     let text = || {
         probe(&prefs, |p, _, cx| {
             p.fields
@@ -322,6 +334,9 @@ fn gpui_drafts_preview_and_close_use_the_live_form() {
     };
     assert_eq!(text(), "草稿");
     press(&prefs, "tab");
+    assert!(probe(&prefs, |p, w, cx| p.fields.edits.values().any(
+        |e| matches!(e.kind, Entry::Text) && e.dirty && e.group.contains_focused(w, cx)
+    )));
     assert!(probe(&prefs, |p, _, _| p.scroll.offset().y < px(0.)));
     press(&prefs, "enter");
     assert_eq!(text(), "外部");
@@ -370,11 +385,14 @@ fn gpui_read_only_navigation_respects_the_scroll_mask() {
     assert!(probe(&prefs, |p, _, _| p.scroll.offset().y > px(-100.)));
     // 诊断是最后一项；直达、切换和重新 Tab 到它时，横向子页栏都要把它完整露出。
     let diagnostic_visible = || {
-        probe(&prefs, |p, _, _| {
+        probe(&prefs, |p, w, _| {
             let tabs = &p.plugins.tabs;
-            tabs.offset().x < px(0.)
-                && tabs.bounds_for_item(4).unwrap().right() + tabs.offset().x
-                    <= tabs.bounds().right()
+            // GPUI 的滚动上限保留两位小数，分数缩放下按实际设备像素核对两侧边界。
+            let item = tabs.bounds_for_item(4).unwrap();
+            let x = tabs.offset().x;
+            x < px(0.)
+                && w.pixel_snap(item.left() + x) >= w.pixel_snap(tabs.bounds().left())
+                && w.pixel_snap(item.right() + x) <= w.pixel_snap(tabs.bounds().right())
         })
     };
     probe(&prefs, |p, _, cx| p.inspect("timer".into(), cx));

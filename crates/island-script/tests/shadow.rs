@@ -346,6 +346,8 @@ fn an_abrupt_process_exit_leaves_loader_files_in_the_generation() {
         ffi.cdef [[ uint32_t fixture_next(void); ]]
         local lib = ffi.load(island.native("原生/组件%TEMP%🐚-island_native_fixture.dll"))
         assert(lib.fixture_next() == 1)
+        package.cpath = package.cpath .. ";missing/?.dll"
+        assert(require("./原生/组件%TEMP%🐚-island_native_fixture").next() == 2)
         assert(require("shipped-island_native_fixture").next() == 1)
         island.activity {id="ready"}
     "#,
@@ -433,7 +435,7 @@ fn a_missing_module_or_luaopen_export_leaves_both_loaders_usable() {
         assert(not pcall(ffi.load, island.native("missing.dll")))
         ffi.cdef [[ uint32_t fixture_next(void); ]]
         assert(ffi.load(island.native("island_native_fixture.dll")).fixture_next() == 1)
-        local c = require "island_native_fixture"
+        local c = require "./island_native_fixture"
         assert(c.next() == 2)
         assert(type(c.guard()) == "userdata")
         collectgarbage("collect")

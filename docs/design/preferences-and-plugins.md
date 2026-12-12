@@ -87,14 +87,14 @@ Activity 状态用文字区分已脱离、Dock 中、待命、未显示、未发
 
 解析 Header 不执行 Lua。`@icon` 接受语义名、单个 UTF-8 码位或插件内相对图像路径。`==Channels==` 声明类型、默认策略及可选 `label`、`description`；未声明时隐含 `default`（常驻 Activity）和 `alert`（横幅 Alert）。
 
-`==Settings==` 每键一表，必填 `type`、`default`、`label`，可附 `group`、`description`。合并覆盖后 `island.settings` 仍读纯值。只为显式声明生成控件，不猜键名或值格式。无配置页时提供「编辑 config.toml」与「打开源码」。
+`==Settings==` 每键一表，必填 `type`、`default`、`label`，可附 `group`、`description`。控件与 `island.settings` 只使用显式声明并通过校验的项，见[插件 API](../PLUGIN_API.md#header)。无配置页时提供「编辑 config.toml」与「打开源码」。
 
 | 类型 | GPUI 控件与约束 |
 |---|---|
 | `toggle` | 布尔开关 |
 | `number` / `slider` | 精确步进器 / 滑块与数值，支持范围、步长、单位及 `lte` / `gte` 跨键校验。滑块必填上下限，关联阈值不可交叉 |
 | `select` | 按 `options` 选择，默认 `≤ 4` 项分段，更多用下拉；可显式指定 `style` |
-| `color` | `#RRGGBB` 取色与预设，黑底实样，对比度不足 `4.5:1` 提示提亮效果 |
+| `color` | `#RRGGBB` 取色与预设，展示原色的黑底实样和对比度 |
 | `text` | 单行输入，按 Unicode 码位校验长度，格式错误就地提示 |
 | `tags` | 按 `item_type` 增删、排序，校验唯一性、范围与数量上限 |
 | `secret_ref` | 掩码输入，配置仅存凭据槽名，空串使用设置键名 |
@@ -119,7 +119,7 @@ Activity 状态用文字区分已脱离、Dock 中、待命、未显示、未发
 ### 3.3 真实预览与手动试发
 
 1. **只请求可见卡**。按当前页、筛选和滚动视口确定可见 Channel；不预取屏外卡、不轮询，预览无需 `mount`。合并相同的窗内请求，插件处理完 Settings 变更后再刷新受影响的可见卡。切页、滚动、换等级或重载后，迟到结果不得串卡或覆盖新快照。
-2. **只用插件真实 View**。运行中的插件通过 `island.preview(fn)` 或 `island.preferences { …, preview = fn }` 注册。请求为 `{kind="activity", channel=id}` 或 `{kind="alert", channel=id, level=生效等级}`。插件用当前状态或示例数据调用自身 View 构建逻辑，返回 `{view=IslandViews, accent?="#RRGGBB"}`。五个[官方插件](../../plugins/)均提供真实预览。
+2. **只用插件真实 View**。插件用当前状态或示例数据调用自身 View 构建逻辑；Alert 预览与发布共用内容校验。注册和返回值见[插件 API](../PLUGIN_API.md#真实业务预览与本机凭据)。五个[官方插件](../../plugins/)均提供真实预览。
 3. **窗内静态展示**。宿主在独立 Stage 中按桌面同源的布局、SDF、Slot、强调色和辅助功能规则生成静止快照，居中等比适配舞台，不裁掉锚点或展开体。GPUI 展示快照，不重画模拟胶囊、不截取桌面。浏览、切换呈现或改等级均不发布 Activity 或 Alert。
 4. **桌面试发单独处理**。仅在插件运行、Alert Channel 已开启且支持预览时允许手动试发。重新核对插件代次、渠道与生效等级，丢弃失效结果；交由桌面 Arbiter 按现行隐藏、穿透、排队和抢占规则处理。窗内预览回包不能触发试发。
 5. **失败就在本卡说明**。未运行、未注册、该 Channel 返回 `nil`、入队起 `300 ms` 超时、调用失败分别提示。禁用不可用的预览或试发操作，保留策略编辑；错误或超时提供「查看日志」。不只靠悬停，不展示原始异常文本，不用旧图或宿主合成占位冒充结果。

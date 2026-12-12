@@ -2,23 +2,40 @@
 use super::*;
 use crate::{
     FUNCTIONS,
-    media::{Command, tests::state},
+    media::{Command, Source, tests::state},
     push_state,
-    runtime::Wait,
 };
 use std::{cell::Cell, sync::Arc};
 use windows::{Win32::Foundation::E_UNEXPECTED, core::Error};
 
-thread_local! {
-    static SESSION: Cell<Option<(Host, Command, Option<bool>)>> = const { Cell::new(None) };
+#[derive(Clone, Copy)]
+struct Session {
+    host: Host,
+    expected: Command,
+    response: Option<bool>,
+    id: u32,
 }
 
-fn send(command: Command, _: &Wait) -> windows::core::Result<Option<bool>> {
-    let (host, expected, response) = SESSION.get().expect("fixture session installed");
-    if command != expected || !host.post(c"fixture.command") {
+thread_local! {
+    static SESSION: Cell<Option<Session>> = const { Cell::new(None) };
+}
+
+pub(crate) fn send(
+    source: &Source,
+    command: Command,
+    target: &crate::Target,
+) -> windows::core::Result<Option<bool>> {
+    let session = SESSION.get().expect("fixture session installed");
+    let current = fixture_state(session.expected);
+    target.check(
+        *source == Source::Fixture(session.id),
+        &current.track,
+        current.status,
+    )?;
+    if command != session.expected || !session.host.post(c"fixture.command") {
         return Err(Error::new(E_UNEXPECTED, "unexpected fixture command"));
     }
-    Ok(response)
+    Ok(session.response)
 }
 
 #[unsafe(no_mangle)]
@@ -44,15 +61,25 @@ extern "C-unwind" fn luaopen_island_media_fixture(lua: Lua) -> c_int {
     let Ok(Some(host)) = lua.host() else {
         return lua.error(c"expected fixture host");
     };
-    SESSION.set(Some((host, expected, response)));
-    let module = Module {
-        send_command: send,
-        ..Module::new(Some(host))
-    };
+    // 再次打开可模拟元数据完全相同的另一个会话，旧模块仍保留上次交付的快照。
+    let id = SESSION.get().map_or(1, |s| s.id + 1);
+    SESSION.set(Some(Session {
+        host,
+        expected,
+        response,
+        id,
+    }));
+    let mut module = Module::new(Some(host)).unwrap();
+    let session_id = module.bind(Some(&Source::Fixture(id)));
     lua.open(module, FUNCTIONS);
+    push_state(lua, &fixture_state(expected), session_id);
+    2
+}
+
+fn fixture_state(expected: Command) -> crate::State {
     let playing = matches!(
         expected,
-        Command::Play | Command::Toggle | Command::Previous
+        Command::Pause | Command::Toggle | Command::Previous
     );
     let mut s = state(if playing { "playing" } else { "paused" }, 12_500_000, 0);
     if !playing {
@@ -66,6 +93,5 @@ extern "C-unwind" fn luaopen_island_media_fixture(lua: Lua) -> c_int {
     s.can_next = expected == Command::Next;
     s.can_previous = expected == Command::Previous;
     s.can_seek = matches!(expected, Command::Seek(_));
-    push_state(lua, &s);
-    2
+    s
 }

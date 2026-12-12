@@ -8,9 +8,9 @@ use island_core::{
     },
     arbiter::Owner,
     geometry::Viewport,
-    layout::{self, Monospace, NodeId, Slot},
+    layout::{self, Monospace},
     stage::{Input, StageEvent},
-    view::{Color, Rect, View, ViewKind},
+    view::{Color, Rect, SymbolId, View, ViewKind},
 };
 use island_script::{PluginEvent, PluginHost, UnloadResult, discover};
 use std::{fs, path::Path, time::Duration};
@@ -37,13 +37,7 @@ fn text(view: &Option<View>) -> &str {
 }
 
 fn button(owner: Owner, views: &ActivityViews, index: usize) -> StageEvent {
-    let layout = layout::expanded(
-        views,
-        views.expanded.size.into(),
-        1280.,
-        matches!(owner, Owner::Alert(_)),
-        &Monospace,
-    );
+    let layout = layout::expanded(views, views.expanded.size.into(), 1280., &Monospace);
     let b = layout.buttons().nth(index).expect("button in Expanded");
     StageEvent::Click {
         owner,
@@ -52,17 +46,17 @@ fn button(owner: Owner, views: &ActivityViews, index: usize) -> StageEvent {
     }
 }
 
-fn pomodoro_icon(snapshot: &ActivitySnapshot) -> &str {
+fn pomodoro_icon(snapshot: &ActivitySnapshot) -> SymbolId {
     let ViewKind::HStack(stack) = &snapshot.views.expanded.bottom.as_ref().unwrap().kind else {
-        panic!("expected progress and playback controls");
+        panic!("expected action row");
     };
-    let ViewKind::Button { child, .. } = &stack.children[1].kind else {
+    let ViewKind::Button { child, .. } = &stack.children[0].kind else {
         panic!("expected playback button");
     };
     let ViewKind::Symbol(symbol) = &child.kind else {
         panic!("expected playback symbol");
     };
-    &symbol.name
+    symbol.id
 }
 
 #[test]
@@ -85,17 +79,20 @@ fn pomodoro_example_pauses_resumes_finishes_and_publishes_done() {
     let accent = Some(Color::rgb(0xff9f0a));
     assert_eq!(
         initial.views.compact_leading,
-        Some(View::symbol_with("Timer", None, accent))
+        Some(View::symbol_with("Clock", None, accent).key("icon"))
     );
     assert_eq!(text(&initial.views.compact_trailing), "00:01");
-    assert_eq!(initial.views.minimal, Some(View::ring(0., accent)));
     assert_eq!(initial.views.expanded.size, ExpandedSize::M);
-    assert_eq!(
-        initial.views.expanded.leading,
-        Some(View::symbol_with("Timer", Some(28.), accent))
+    let expanded = layout::expanded(&initial.views, ExpandedSize::M.into(), 1280., &Monospace);
+    let minimal = layout::minimal(&initial.views, None, &Monospace);
+    assert_eq!(minimal.primitives.len(), 2);
+    assert!(
+        layout::minimal(&initial.views, Some(&expanded), &Monospace)
+            .primitives
+            .is_empty()
     );
     assert_eq!(text(&initial.views.expanded.center), "00:01");
-    assert_eq!(pomodoro_icon(&initial), "Pause");
+    assert_eq!(pomodoro_icon(&initial), SymbolId::parse("Pause").unwrap());
     let spec = host.plugins().iter().find(|p| p.id == "pomodoro").unwrap();
     assert_eq!(
         (spec.api, spec.name.as_str(), spec.version.as_str()),
@@ -110,21 +107,26 @@ fn pomodoro_example_pauses_resumes_finishes_and_publishes_done() {
     assert_eq!(spec.policy.channels["done"], ChannelPolicy::DEFAULT_ALERT);
 
     let click = button(Owner::Activity(initial.id.clone()), &initial.views, 0);
-    assert!(
-        matches!(&click, StageEvent::Click { node: NodeId::Path(p), path, .. }
-        if p == path && path.slot == Slot::Bottom && *path.children == [1])
-    );
     assert!(host.route(click.clone()));
     let paused = activity(&host);
-    assert_eq!(pomodoro_icon(&paused), "Play");
+    assert_eq!(
+        paused.views.compact_leading,
+        Some(View::symbol_with("Pause", None, accent).key("icon"))
+    );
+    assert_eq!(pomodoro_icon(&paused), SymbolId::parse("Play").unwrap());
     assert_eq!(text(&paused.views.expanded.center), "00:01");
+    // 旧的暂停点击晚到，不能触发同一位置上的继续动作。
     assert!(host.route(click));
-    assert_eq!(pomodoro_icon(&activity(&host)), "Pause");
+    assert!(host.route(button(Owner::Activity(paused.id.clone()), &paused.views, 0)));
+    assert_eq!(
+        pomodoro_icon(&activity(&host)),
+        SymbolId::parse("Pause").unwrap()
+    );
     assert_eq!(next(&host), HostCommand::End(initial.id));
     let done = alert(&host);
     assert_eq!((&*done.id.plugin, &*done.channel), ("pomodoro", "done"));
     assert!(!done.id.id.is_empty());
-    assert_eq!(done.duration, Some(Duration::from_secs(4)));
+    assert_eq!(done.duration, None);
     assert_eq!(done.views.expanded.size, ExpandedSize::S);
     assert_eq!(text(&done.views.expanded.center), "专注完成");
 }
@@ -176,7 +178,8 @@ fn power_ffi_example_publishes_the_win32_reading() {
     );
     assert_eq!(snapshot.views.compact_leading, snapshot.views.minimal);
     assert!(
-        matches!(&snapshot.views.minimal.unwrap().kind, ViewKind::Symbol(s) if matches!(&*s.name, "BatteryCharging" | "Battery"))
+        matches!(&snapshot.views.minimal.unwrap().kind, ViewKind::Symbol(s)
+            if ["BatteryCharging", "Battery"].iter().any(|n| Some(s.id) == SymbolId::parse(n)))
     );
     let level = text(&snapshot.views.compact_trailing);
     assert!(
@@ -270,14 +273,25 @@ fn alert_view_tables_publish_and_update_in_place_and_replacement_retires_old_han
     f.plugin("messages", r##"
         local ui = island.ui
         local old, current
+        assert(not pcall(island.alert, {}))
+        assert(not pcall(island.alert, {view = {expanded = {center = ui.text("partial")}}}))
+        assert(not pcall(island.alert, {view = {
+            compact = {leading = ui.hstack {ui.spacer(), ui.vstack {}}},
+            expanded = {center = ui.text("expanded")},
+        }}))
         local function show(label, click)
-            return {expanded = {center = ui.text(label), bottom = ui.button(ui.text("ok"), click, {key = "action"})}}
+            local title = ui.text(label)
+            return {compact = {leading = title}, expanded = {center = title, bottom = ui.button(ui.text("ok"), click, {key = "action"})}}
         end
         local function ended() error("dismiss or stale handle triggered on_end") end
         old = island.alert {
             id = "shared", duration = 2.5, ttl = 9.25, accent = "#FF9F0A", on_end = ended,
             view = show("first", function()
                 assert(not pcall(function() old:update {ttl = 1, view = {expanded = {center = false}}} end))
+                assert(not pcall(function() old:update {view = {compact = {leading = ui.text("only")}}} end))
+                assert(not pcall(function() old:update {ttl = 1, view = {
+                    compact = {leading = ui.text("peek")}, expanded = {center = ui.zstack {ui.spacer()}},
+                }} end))
                 old:update {view = show("patched", function()
                     current = island.alert {
                         id = "shared", on_end = ended, view = show("replacement", function()
@@ -351,7 +365,7 @@ fn named_alert_survives_an_end_already_in_the_inbox() {
         local function publish()
             current = island.alert {
                 id = "low", duration = 1,
-                view = {expanded = {bottom = ui.button(ui.text("OK"), function()
+                view = {compact = {leading = ui.text("OK")}, expanded = {bottom = ui.button(ui.text("OK"), function()
                     island.activity {id = "clicked"}
                 end)}},
                 on_end = function(reason) island.activity {id = reason} end,
@@ -360,7 +374,9 @@ fn named_alert_survives_an_end_already_in_the_inbox() {
         island.on("publish", publish)
         island.on("refresh", function() current:update {} end)
         island.on("dismiss", function() current:dismiss() end)
-        island.alert {id = "low", on_end = function() error("stale callback") end}
+        local label = ui.text("low")
+        island.alert {id = "low", view = {compact = {leading = label}, expanded = {center = label}},
+            on_end = function() error("stale callback") end}
         assert(ffi.C.WaitForSingleObject(ffi.cast("void*", GATE), 5000) == 0)
         publish()
     "#
@@ -430,7 +446,7 @@ fn named_alert_survives_an_end_already_in_the_inbox() {
 #[test]
 fn delayed_end_from_a_retired_vm_keeps_the_successors_published_alert() {
     let f = Fixture::new();
-    f.plugin("messages", "island.alert {id = 'low'}");
+    f.plugin("messages", "local v = island.ui.text('low'); island.alert {id = 'low', view = {compact={leading=v}, expanded={center=v}}}");
     let mut host = f.start();
     let first = alert(&host);
     let spec = host.plugins()[0].clone();
@@ -457,7 +473,9 @@ fn each_alert_reports_its_end_reason_once_to_the_latest_callback() {
         "reasons",
         r#"
         for i = 1, 5 do
+            local label = island.ui.text(tostring(i))
             local a = island.alert {
+                view = {compact = {leading = label}, expanded = {center = label}},
                 duration = -1, ttl = -2, on_end = function() error("replaced callback") end,
             }
             a:update {on_end = function(reason)

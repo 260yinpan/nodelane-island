@@ -271,7 +271,13 @@ impl Preferences {
             }
             preview
                 .call::<Option<Table>>(request)?
-                .map(|t| preview_views(&t))
+                .map(|t| {
+                    let preview = preview_views(&t)?;
+                    if matches!(job.request, PreviewRequest::Alert { .. }) {
+                        ui::validate_alert(&preview.views)?;
+                    }
+                    Ok(preview)
+                })
                 .transpose()
         };
         match render() {
@@ -307,7 +313,7 @@ fn preview_views(t: &Table) -> Result<PreviewResponse> {
     let accent = t
         .raw_get::<Option<String>>("accent")?
         .as_deref()
-        .map(rgb)
+        .map(ui::color)
         .transpose()?;
     Ok(PreviewResponse { views, accent })
 }

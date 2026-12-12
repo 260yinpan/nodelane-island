@@ -637,16 +637,26 @@ mod tests {
 
     #[test]
     fn live_settings_win_over_a_scan_already_in_progress_but_not_a_later_external_edit() {
-        let watchdog = Watchdog::start().unwrap();
-        let generation = GenerationState::register(
-            "clock",
-            Default::default(),
-            &watchdog,
-            Arc::default(),
-            Arc::default(),
-        )
+        use island_core::prefs::{SettingKind, SettingSpec, SettingValue, SettingsSchema};
+        let schema = SettingsSchema::new(vec![(
+            "n".into(),
+            SettingSpec {
+                label: "N".into(),
+                description: None,
+                group: None,
+                default: SettingValue::Integer(1),
+                kind: SettingKind::Number(Default::default()),
+            },
+        )])
         .unwrap();
-        let values = |n: i64| toml::Table::from_iter([("n".to_owned(), n.into())]);
+        let watchdog = Watchdog::start().unwrap();
+        let generation =
+            GenerationState::register("clock", schema, &watchdog, Arc::default(), Arc::default())
+                .unwrap();
+        let values = |n: i64| {
+            crate::discovery::validate_edits(&generation.schema, &toml::toml! { n = n }, ["n"])
+                .unwrap()
+        };
         let start = Instant::now();
         generation.deliver_settings(values(7), None);
         assert_eq!(

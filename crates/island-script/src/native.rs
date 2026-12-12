@@ -632,19 +632,68 @@ impl Drop for Assembly {
     }
 }
 
+// 默认模板整体匹配，目录里的分号与 \\?\ 前缀都是字面量。插件在前后添加的模板仍按顺序查找。
+fn module_file(mut paths: &str, defaults: &[String; 2], name: &str) -> Result<PathBuf, String> {
+    let search = name.replace(['.', '/'], r"\");
+    let mut missing = String::new();
+    while !paths.is_empty() {
+        let file = if let Some((pattern, rest)) = defaults.iter().find_map(|pattern| {
+            let rest = paths.strip_prefix(pattern.as_str())?;
+            (rest.is_empty() || rest.starts_with(';')).then_some((pattern, rest))
+        }) {
+            paths = rest;
+            let (dir, suffix) = pattern.rsplit_once('?').expect("默认模板以模块名占位");
+            format!("{dir}{search}{suffix}")
+        } else {
+            let (pattern, rest) = paths.split_once(';').unwrap_or((paths, ""));
+            paths = rest;
+            pattern.replace('?', &search)
+        };
+        paths = paths.trim_start_matches(';');
+        if Path::new(&file).is_file() {
+            return Ok(file.into());
+        }
+        missing.push_str(&format!("\n\tno file '{file}'"));
+    }
+    Err(missing)
+}
+
 pub(crate) fn install_loaders(
     lua: &Lua,
+    package: Table,
+    source: &Path,
     dir: &Path,
     lib_dir: &Path,
     modules: &Rc<Modules>,
 ) -> mlua::Result<()> {
-    let package: Table = lua.globals().get("package")?;
-    let default_cpath = format!(
-        "{};{}",
-        dir.join("?.dll").display(),
-        lib_dir.join("?.dll").display()
-    );
-    package.set("cpath", default_cpath.as_str())?;
+    let loaders: Table = package.get("loaders")?;
+    let default_path = ["?.lua", r"?\init.lua"].map(|p| source.join(p).display().to_string());
+    package.set("path", default_path.join(";"))?;
+    let original: Function = loaders.raw_get(2)?;
+    let paths = package.clone();
+    loaders.raw_set(
+        2,
+        lua.create_function(move |lua, name: mlua::LuaString| {
+            let path: mlua::LuaString = paths.get("path")?;
+            let Ok(path) = path.to_str() else {
+                return original.call(name);
+            };
+            if !default_path.iter().any(|p| path.contains(p.as_str())) {
+                return original.call(name);
+            }
+            let name = name.to_str()?;
+            let search = name.trim_start_matches(['.', '/', '\\']);
+            match module_file(&path, &default_path, search) {
+                Ok(file) => lua
+                    .load(file.as_path())
+                    .into_function()
+                    .map(Value::Function),
+                Err(detail) => lua.create_string(detail).map(Value::String),
+            }
+        })?,
+    )?;
+    let default_cpath = [dir, lib_dir].map(|root| root.join("?.dll").display().to_string());
+    package.set("cpath", default_cpath.join(";"))?;
     let ffi: Table = package.get::<Table>("loaded")?.get("ffi")?;
     let load: Function = ffi.get("load")?;
     let native_dir = dir.to_owned();
@@ -674,13 +723,11 @@ pub(crate) fn install_loaders(
         })?,
     )?;
 
-    let loaders: Table = package.get("loaders")?;
     for (index, root) in [(3, false), (4, true)] {
         let original: Function = loaders.raw_get(index)?;
         let package = package.clone();
         let modules = modules.clone();
         let native_root = canonical_dir.clone();
-        let native_dir = dir.to_owned();
         let lib_dir = lib_dir.to_owned();
         let default_cpath = default_cpath.clone();
         loaders.raw_set(
@@ -689,41 +736,30 @@ pub(crate) fn install_loaders(
                 let Ok(module_name) = name.to_str() else {
                     return original.call::<Value>(name);
                 };
+                // ./ 与 .\ 指向插件目录，不属于模块名或 luaopen_* 导出名。
+                let module_name = module_name.trim_start_matches(['.', '/', '\\']);
                 let search = if root {
                     module_name.split_once('.').map(|(root, _)| root)
                 } else {
-                    Some(module_name.as_ref())
+                    Some(module_name)
                 };
                 let Some(search) = search else {
-                    return original.call(name);
+                    return Ok(Value::Nil);
                 };
-                let search = search.replace('.', r"\");
                 let cpath: mlua::LuaString = package.get("cpath")?;
                 let Ok(cpath) = cpath.to_str() else {
                     return original.call(name);
                 };
-                let path = if cpath.as_ref() == default_cpath {
-                    // The host knows both roots, including literal ';' or a verbatim path prefix.
-                    let filename = format!("{search}.dll");
-                    [&native_dir, &lib_dir]
-                        .into_iter()
-                        .map(|dir| dir.join(&filename))
-                        .find(|p| p.is_file())
-                } else {
-                    cpath
-                        .split(';')
-                        .map(|pattern| PathBuf::from(pattern.replace('?', &search)))
-                        .find(|p| p.is_file())
-                };
-                let Some(path) = path else {
-                    return original.call(name);
+                let path = match module_file(&cpath, &default_cpath, search) {
+                    Ok(file) => file,
+                    Err(detail) => return lua.create_string(detail).map(Value::String),
                 };
                 let module = modules.load(&path, &native_root, &lib_dir)?;
                 // Lua 5.1 strips the prefix through the first '-' and translates dots to underscores.
                 let suffix = module_name
                     .split_once('-')
-                    .map_or(module_name.as_ref(), |(_, suffix)| suffix)
-                    .replace('.', "_");
+                    .map_or(module_name, |(_, suffix)| suffix)
+                    .replace(['.', '/', '\\'], "_");
                 let symbol = CString::new(format!("luaopen_{suffix}")).into_lua_err()?;
                 // SAFETY: The owned module stays mapped through lua_close. A trusted Native Module
                 // exports luaopen_* using the C-unwind Lua 5.1 lua_CFunction calling convention.

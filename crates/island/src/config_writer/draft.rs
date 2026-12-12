@@ -92,7 +92,10 @@ pub(super) fn save(
     if let Some(remove) = &draft.remove {
         ensure!(next.is_some(), "删除必须同时移除对应设置");
         for slot in &remove.slots {
-            ensure!(!referenced(&spec, &live.effective, slot), "凭据仍在使用");
+            ensure!(
+                !referenced(&spec, &live.effective, &live.overrides, slot),
+                "凭据仍在使用"
+            );
             if let Some(revision) = draft.credentials.revision(slot)? {
                 slots.push((slot.clone(), revision));
             }
@@ -131,7 +134,7 @@ pub(super) fn save(
 }
 
 // 槽名由插件明确提供；若外部编辑又引用了它，宁可保留也不能删除在用凭据。
-fn referenced(spec: &PluginSpec, table: &Table, slot: &str) -> bool {
+fn referenced(spec: &PluginSpec, effective: &Table, overrides: &Table, slot: &str) -> bool {
     fn contains(value: &Value, slot: &str) -> bool {
         match value {
             Value::String(name) => name.to_uppercase() == slot,
@@ -141,8 +144,15 @@ fn referenced(spec: &PluginSpec, table: &Table, slot: &str) -> bool {
         }
     }
     let slot = slot.to_uppercase();
+    // 未声明的配置不进入 Settings，但其中的槽引用仍须阻止误删凭据。
+    if overrides
+        .iter()
+        .any(|(key, value)| !effective.contains_key(key) && contains(value, &slot))
+    {
+        return true;
+    }
     // 托管 secret_ref 为空串时引用的是设置键名；结构化实体的槽则存于嵌套值中。
-    table.iter().any(|(key, value)| {
+    effective.iter().any(|(key, value)| {
         contains(value, &slot)
             || value.as_str() == Some("")
                 && spec.schema.get(key).is_some_and(|field| {
@@ -230,16 +240,17 @@ impl Cleanup {
         self.plugins.retain(|plugin, slots| {
             let clean = || -> Result<()> {
                 let spec = router.plugin_spec(plugin).context("插件已移除")?;
-                let read = |doc| {
-                    spec.validate_settings(&settings(doc, plugin)?.cloned().unwrap_or_default())
-                        .map_err(anyhow::Error::from)
-                };
-                let saved = read(disk)?;
-                let live = read(pending)?;
+                let empty = Table::new();
+                let saved = settings(disk, plugin)?.unwrap_or(&empty);
+                let queued = settings(pending, plugin)?.unwrap_or(&empty);
+                let saved_values = spec.validate_settings(saved)?;
+                let live_values = spec.validate_settings(queued)?;
                 let credentials = Credentials::for_plugin(plugin)?;
                 for (slot, revision) in slots.iter() {
                     // 文件被锁时未落盘的编辑仍可能失败；两份配置都不再引用才可清理。
-                    if !referenced(&spec, &saved, slot) && !referenced(&spec, &live, slot) {
+                    if !referenced(&spec, &saved_values, saved, slot)
+                        && !referenced(&spec, &live_values, queued, slot)
+                    {
                         credentials.delete_if_current(slot, *revision)?;
                     }
                 }

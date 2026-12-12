@@ -123,83 +123,14 @@ impl Color {
         (lum + 0.05) / 0.05
     }
 
-    /// Enforces the visual spec §1.5 plugin accent guardrail: if contrast on `#000000FF` is below
-    /// `4.5:1`, preserves HSL hue `H` and raises lightness `L` until contrast `>= 4.5:1` and
-    /// `L >= 58%`.
-    pub fn guarded_accent(self) -> Self {
-        let opaque = Self { a: 0xFF, ..self };
-        if opaque.contrast_on_black() >= 4.5 {
-            return opaque;
-        }
-        let (h, s, l) = rgb_to_hsl(opaque.r, opaque.g, opaque.b);
-        let mut lo = l.max(0.58);
-        if hsl_to_color(h, s, lo).contrast_on_black() >= 4.5 {
-            return hsl_to_color(h, s, lo);
-        }
-        let mut hi = 1.0_f32;
-        for _ in 0..20 {
-            let mid = (lo + hi) * 0.5;
-            if hsl_to_color(h, s, mid).contrast_on_black() >= 4.5 {
-                hi = mid;
-            } else {
-                lo = mid;
-            }
-        }
-        hsl_to_color(h, s, hi)
-    }
-
-    /// Subtle / hover / pressed background tints (`alpha = 0.20 / 0.28 / 0.36`) for an accent button.
+    /// 常态、悬停、按下的底色透明度叠乘作者指定的透明度。
     pub fn accent_button_tints(self) -> (Self, Self, Self) {
-        let base = self.guarded_accent();
+        let alpha = f32::from(self.a) / 255.;
         (
-            base.with_alpha(0.20),
-            base.with_alpha(0.28),
-            base.with_alpha(0.36),
+            self.with_alpha(alpha * 0.20),
+            self.with_alpha(alpha * 0.28),
+            self.with_alpha(alpha * 0.36),
         )
-    }
-}
-
-fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
-    let rf = f32::from(r) / 255.0;
-    let gf = f32::from(g) / 255.0;
-    let bf = f32::from(b) / 255.0;
-    let max = rf.max(gf).max(bf);
-    let min = rf.min(gf).min(bf);
-    let l = (max + min) * 0.5;
-    let d = max - min;
-    if d <= 1e-6 {
-        return (0.0, 0.0, l);
-    }
-    let s = d / (1.0 - (2.0 * l - 1.0).abs()).max(1e-6);
-    let h = if max == rf {
-        ((gf - bf) / d).rem_euclid(6.0) / 6.0
-    } else if max == gf {
-        ((bf - rf) / d + 2.0) / 6.0
-    } else {
-        ((rf - gf) / d + 4.0) / 6.0
-    };
-    (h, s.clamp(0.0, 1.0), l)
-}
-
-fn hsl_to_color(h: f32, s: f32, l: f32) -> Color {
-    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
-    let hp = (h.rem_euclid(1.0)) * 6.0;
-    let x = c * (1.0 - (hp.rem_euclid(2.0) - 1.0).abs());
-    let (r1, g1, b1) = match hp as u32 {
-        0 => (c, x, 0.0),
-        1 => (x, c, 0.0),
-        2 => (0.0, c, x),
-        3 => (0.0, x, c),
-        4 => (x, 0.0, c),
-        _ => (c, 0.0, x),
-    };
-    let m = l - c * 0.5;
-    let byte = |v: f32| ((v + m).clamp(0.0, 1.0) * 255.0).round() as u8;
-    Color {
-        r: byte(r1),
-        g: byte(g1),
-        b: byte(b1),
-        a: 0xFF,
     }
 }
 
@@ -232,10 +163,18 @@ impl Insets {
     }
 }
 
-/// Fixed width and/or height in DIP. `None` keeps the measured size on that axis.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Width {
+    #[default]
+    Intrinsic,
+    Fixed(f32),
+    /// 不预留内容宽度，平分父级分配的剩余空间。
+    Fill,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Frame {
-    pub width: Option<f32>,
+    pub width: Width,
     pub height: Option<f32>,
 }
 
@@ -288,6 +227,8 @@ pub enum ViewKind {
     Button {
         child: Box<View>,
         accent: Option<Color>,
+        /// 回调所属代次，宿主按钮为 0。与视觉迁移的 Key 无关。
+        generation: u64,
     },
 }
 
@@ -377,9 +318,7 @@ pub struct Text {
 pub struct DecodedImage {
     pub width: u32,
     pub height: u32,
-    /// Hash of the pre-scaled source data (file bytes, `bytes` or `HICON` raw pixels). Used for
-    /// liquid migration identity across sizes (ADR-0008) and, paired with `(width, height)`, for
-    /// GPU texture caching.
+    /// 缩放前的内容哈希与目标尺寸一起作为 GPU 纹理缓存键。
     pub source_hash: u64,
     pub bgra: Box<[u8]>,
 }
@@ -394,10 +333,11 @@ pub struct Image {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Symbol {
-    /// Built-in semantic name or a single UTF-8 code point of `Segoe Fluent Icons`.
-    pub name: Arc<str>,
+    pub id: SymbolId,
     pub size: Option<f32>,
     pub color: Option<Color>,
+    /// 显式指定徽标底色时，按当前呈现使用封面尺寸与圆角。
+    pub badge: Option<Color>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -436,11 +376,6 @@ pub struct Canvas {
     pub ops: Arc<[CanvasOp]>,
 }
 
-/// Resolves a semantic symbol name (or single-codepoint string) to its `Segoe Fluent Icons` glyph.
-pub fn symbol_glyph(name: &str) -> char {
-    SymbolId::parse(name).map_or('\u{E946}', SymbolId::glyph)
-}
-
 /// A resolved Segoe Fluent Icons glyph, shared by Views and offline plugin identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SymbolId(char);
@@ -467,7 +402,7 @@ impl SymbolId {
             "Volume" => '\u{E767}',
             "Mute" => '\u{E74F}',
             "Battery" => '\u{E83F}',
-            "BatteryCharging" | "Bolt" => '\u{E945}',
+            "BatteryCharging" => '\u{E945}',
             "BatteryLow" => '\u{E851}',
             "Bluetooth" => '\u{E702}',
             "Headphones" => '\u{E7F6}',
@@ -508,7 +443,10 @@ impl View {
     }
 
     pub fn frame(mut self, width: Option<f32>, height: Option<f32>) -> Self {
-        self.common.frame = Frame { width, height };
+        self.common.frame = Frame {
+            width: width.map_or(Width::Intrinsic, Width::Fixed),
+            height,
+        };
         self
     }
 
@@ -543,18 +481,15 @@ impl View {
     }
 
     pub fn symbol(name: &str) -> Self {
-        Self::new(ViewKind::Symbol(Symbol {
-            name: name.into(),
-            size: None,
-            color: None,
-        }))
+        Self::symbol_with(name, None, None)
     }
 
     pub fn symbol_with(name: &str, size: Option<f32>, color: Option<Color>) -> Self {
         Self::new(ViewKind::Symbol(Symbol {
-            name: name.into(),
+            id: SymbolId::parse(name).expect("宿主只使用已注册的符号或单个字形"),
             size,
             color,
+            badge: None,
         }))
     }
 
@@ -586,6 +521,7 @@ impl View {
         Self::new(ViewKind::Button {
             child: Box::new(child),
             accent: None,
+            generation: 0,
         })
     }
 
@@ -593,6 +529,7 @@ impl View {
         Self::new(ViewKind::Button {
             child: Box::new(child),
             accent: Some(accent),
+            generation: 0,
         })
     }
 
@@ -660,29 +597,25 @@ mod tests {
     }
 
     #[test]
-    fn accent_guardrail_preserves_passing_colors_and_lifts_dark_colors_in_hsl() {
-        assert_eq!(
-            Color::ACCENT_DEFAULT.guarded_accent(),
-            Color::ACCENT_DEFAULT
-        );
+    fn accent_button_tints_keep_dark_rgb_in_all_states() {
         assert!(Color::ACCENT_DEFAULT.contrast_on_black() >= 5.5);
-
         let dark_blue = Color::rgb(0x102870);
         assert!(dark_blue.contrast_on_black() < 4.5);
-        let lifted = dark_blue.guarded_accent();
-        assert!(lifted.contrast_on_black() >= 4.5);
-        let (h_before, _, _) = rgb_to_hsl(dark_blue.r, dark_blue.g, dark_blue.b);
-        let (h_after, _, l_after) = rgb_to_hsl(lifted.r, lifted.g, lifted.b);
-        assert!((h_before - h_after).abs() < 0.02);
-        assert!(l_after >= 0.575);
-
-        let (subtle, hover, pressed) = dark_blue.accent_button_tints();
-        assert_eq!((subtle.a, hover.a, pressed.a), (51, 71, 92));
+        let clear = dark_blue.with_alpha(0.);
+        assert_eq!(clear.accent_button_tints(), (clear, clear, clear));
+        assert_eq!(
+            dark_blue.accent_button_tints(),
+            (
+                Color::rgba(0x1028_7033),
+                Color::rgba(0x1028_7047),
+                Color::rgba(0x1028_705C),
+            )
+        );
     }
 
     #[test]
     fn symbol_lookup_handles_semantic_names_and_direct_codepoints() {
-        assert_eq!(symbol_glyph("Timer"), '\u{E916}');
-        assert_eq!(symbol_glyph("\u{E768}"), '\u{E768}');
+        assert_eq!(SymbolId::parse("Timer").unwrap().glyph(), '\u{E916}');
+        assert_eq!(SymbolId::parse("\u{E768}").unwrap().glyph(), '\u{E768}');
     }
 }

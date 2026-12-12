@@ -27,6 +27,7 @@ resident = "always"
 local ffi = require "ffi"
 local bit = require "bit"
 local ui = island.ui
+local p = require "island.presentation"
 
 ffi.cdef [[
   typedef void *HKEY;
@@ -105,8 +106,8 @@ local function qword(key, field)
   end
 end
 
-local camera = { capability = "webcam", symbol = "Video", accent = "#FF453A", label = "摄像头", status = "拍摄中" }
-local microphone = { capability = "microphone", symbol = "Mic", accent = "#FF9F0A", label = "麦克风", status = "收音中" }
+local camera = { capability = "webcam", symbol = "Video", accent = p.color.destructive, label = "摄像头", status = "拍摄中" }
+local microphone = { capability = "microphone", symbol = "Mic", accent = p.color.warning, label = "麦克风", status = "收音中" }
 
 local function app_name(name, desktop)
   if desktop then
@@ -158,68 +159,56 @@ local function expanded_names(names)
   return names[1] .. " 等 " .. #names .. " 个应用"
 end
 
-local function rounded_rect(w, h, corner, color)
-  return ui.canvas(w, h, function(g)
-    g:rect(0, 0, w, h, { corner = corner, color = color })
+local function dot(sensor)
+  return ui.canvas(6, 6, function(g)
+    g:rect(0, 0, 6, 6, { corner = 3, color = sensor.accent })
   end)
 end
 
 local function symbol(sensor, size)
-  return ui.symbol(sensor.symbol, { size = size, color = sensor.accent .. "FF" })
-end
-
-local function badge(sensor, side, corner, icon_size)
-  return ui.zstack { align = "center",
-    rounded_rect(side, side, corner, sensor.accent .. "33"), symbol(sensor, icon_size),
-  }
+  return ui.symbol(sensor.symbol, { key = sensor.capability, size = size, color = sensor.accent })
 end
 
 local function changing_text(value, key, style, color)
-  return ui.text(value, { key = key, style = style, color = color or "#FFFFFFFF", lines = 1, transition = "blur" })
+  return ui.text(value, { key = key, style = style, color = color, transition = "blur" })
 end
 
-local function pill(sensor, key, value)
-  return ui.zstack { align = "center",
-    rounded_rect(165, 38, 19, "#FFFFFF1A"),
-    ui.hstack { spacing = 6, align = "center", padding = { x = 14, y = 0 }, frame = { w = 165, h = 38 },
-      rounded_rect(6, 6, 3, sensor.accent .. "FF"),
-      ui.text(sensor.label, { style = "caption", color = "#EBEBF58A", lines = 1 }),
-      ui.spacer(0),
-      ui.zstack { align = "end", frame = { w = 76 }, changing_text(value, key, "label") },
-    },
+local function source(sensor, key, value)
+  return ui.hstack { spacing = p.gap.inline, frame = { w = "fill" },
+    dot(sensor), ui.text(sensor.label, { style = "caption" }),
+    ui.zstack { align = "start", frame = { w = "fill" }, changing_text(value, key, "label") },
   }
 end
 
 local function views(s)
   local primary = s.cam and camera or microphone
   local both = s.cam and s.mic
-  local icon = symbol(primary, 16)
+  local icon = symbol(primary, p.size.icon)
   local compact = { leading = icon, trailing = changing_text(s.compact_app, "app", "label") }
   local minimal = icon
   local expanded = {
     size = both and "m" or "s",
-    leading = badge(primary, both and 56 or 52, both and 16 or 14, 24),
-    center = ui.vstack { spacing = 2, align = "start",
+    leading = p.badge(primary.symbol, primary.accent, primary.capability),
+    center = ui.vstack { spacing = p.gap.title, align = "start",
       changing_text(s.expanded_app, "app", "title"),
-      changing_text("正在使用" .. (both and "摄像头与麦克风" or primary.label), "desc", "subtitle", "#EBEBF5B8"),
+      changing_text("正在使用" .. (both and "摄像头与麦克风" or primary.label), "desc", "subtitle"),
     },
   }
   if both then
-    compact.leading = ui.hstack { spacing = 6, align = "center", icon, symbol(microphone, 16) }
+    compact.leading = ui.hstack { spacing = p.gap.inline, icon, symbol(microphone, p.size.icon) }
     minimal = ui.zstack { align = "center", symbol(camera, 14),
-      ui.canvas(22, 22, function(g)
-        g:rect(14, 14, 8, 8, { corner = 4, color = "#000000FF" })
-        g:rect(15, 15, 6, 6, { corner = 3, color = microphone.accent .. "FF" })
-      end),
+      ui.canvas(p.size.minimal, p.size.minimal, function(g)
+        g:rect(14, 14, 8, 8, { corner = 4, color = p.color.background })
+        g:rect(15, 15, 6, 6, { corner = 3, color = microphone.accent })
+      end, { key = microphone.capability }),
     }
-    expanded.trailing = badge(microphone, 36, 18, 20)
-    expanded.bottom = ui.hstack { spacing = 10, align = "center",
-      pill(camera, "cam_app", s.cam_app), pill(microphone, "mic_app", s.mic_app),
+    expanded.trailing = symbol(microphone, 20)
+    expanded.bottom = ui.hstack { spacing = p.gap.columns,
+      source(camera, "cam_app", s.cam_app), source(microphone, "mic_app", s.mic_app),
     }
   else
-    local color = primary.accent .. "FF"
-    expanded.trailing = ui.hstack { spacing = 6, align = "center",
-      rounded_rect(6, 6, 3, color), ui.text(primary.status, { style = "caption", color = color }),
+    expanded.trailing = ui.hstack { spacing = p.gap.inline,
+      dot(primary), ui.text(primary.status, { style = "caption", color = primary.accent }),
     }
   end
   return { compact = compact, minimal = minimal, expanded = expanded }
@@ -265,7 +254,7 @@ local function refresh()
   local cam, mic = #cams > 0, #mics > 0
   local both = cam and mic
   local primary = cam and camera or microphone
-  local show = island.settings.show_app_name ~= false
+  local show = island.settings.show_app_name
   local state = {
     cam = cam, mic = mic,
     compact_app = show and compact_names(all) or (both and "音视频" or primary.label),

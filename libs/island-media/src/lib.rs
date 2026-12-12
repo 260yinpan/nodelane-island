@@ -8,11 +8,14 @@ mod watch;
 
 use callbacks::Callbacks;
 use lua::{Host, Lua};
-use media::{Command, State};
+use media::{Command, Source, State, Target};
 use runtime::{Apartment, Wait};
 use std::{
     ffi::{CStr, CString, c_int},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use watch::{Snapshot, Worker};
 use windows::core::Result;
@@ -23,37 +26,56 @@ struct Module {
     host: Option<Host>,
     worker: Option<Worker>,
     callbacks: Option<Callbacks>,
-    send_command: fn(Command, &Wait) -> Result<Option<bool>>,
+    source: Option<Source>,
+    session_id: u64,
+    // 会话跨调用保留，须先释放所有 WinRT 引用，再平衡本线程的 COM 初始化。
+    _apartment: Option<Apartment>,
 }
 
 impl Module {
-    fn new(host: Option<Host>) -> Self {
-        Self {
+    fn new(host: Option<Host>) -> Result<Self> {
+        Ok(Self {
             host,
             worker: None,
             callbacks: None,
-            send_command: media::control,
-        }
+            source: None,
+            session_id: 0,
+            _apartment: Apartment::for_query()?,
+        })
     }
 
-    fn query<T>(&mut self, run: impl FnOnce(&Wait) -> Result<T>) -> Result<T> {
+    fn bind(&mut self, source: Option<&Source>) -> u64 {
+        // 只保留上次交给 Lua 的会话。监听线程即便先发布下一份快照也不能接管旧命令。
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        if self.source.as_ref() != source {
+            self.source = source.cloned();
+            self.session_id = NEXT.fetch_add(1, Ordering::Relaxed);
+        }
+        self.session_id
+    }
+
+    fn query<T>(&mut self, run: impl FnOnce(&Wait, Option<&Source>) -> Result<T>) -> Result<T> {
         let _busy = self.host.map(Host::busy);
-        let _apartment = Apartment::for_query()?;
         let callbacks = match &mut self.callbacks {
             Some(callbacks) => callbacks,
             None => self.callbacks.insert(Callbacks::new()?),
         };
         let wait = Wait::new(callbacks, None);
-        let result = run(&wait)?;
+        let result = run(&wait, self.source.as_ref())?;
         wait.check()?;
         Ok(result)
     }
 
-    fn current(&mut self, fetch: impl FnOnce(&Wait) -> Result<Option<State>>) -> Snapshot {
+    fn current(
+        &mut self,
+        fetch: impl FnOnce(&Wait, Option<&Source>) -> Result<Option<State>>,
+    ) -> Snapshot {
         if let Some(snapshot) = self.worker.as_ref().and_then(Worker::cached) {
             return snapshot;
         }
-        let value = self.query(fetch);
+        // 监听缓存失效时，旧管理器可能已经断连；首次回读就要重新获取，成功后唤醒监听。
+        let watching = self.worker.is_some();
+        let value = self.query(|wait, source| fetch(wait, if watching { None } else { source }));
         if value.is_ok()
             && let Some(worker) = &self.worker
         {
@@ -96,23 +118,35 @@ extern "C-unwind" fn luaopen_island_media(lua: Lua) -> c_int {
         Ok(host) => host,
         Err(message) => return lua.error(message),
     };
-    lua.open(Module::new(host), FUNCTIONS)
+    match Module::new(host) {
+        Ok(module) => lua.open(module, FUNCTIONS),
+        Err(_) => lua.error(c"media COM initialization failed"),
+    }
 }
 
 extern "C-unwind" fn current(lua: Lua) -> c_int {
-    let Some(snapshot) = lua.with_module(|m| m.current(media::current)) else {
+    let Some((snapshot, id)) = lua.with_module(|m| {
+        let snapshot = m.current(media::current);
+        let id = m.bind(match snapshot.as_ref() {
+            Ok(Some(state)) => Some(&state.source),
+            _ => None,
+        });
+        (snapshot, id)
+    }) else {
         return lua.failure(CLOSED);
     };
     match snapshot.as_ref() {
         Err(message) => return lua.failure(message),
         Ok(None) => lua.nil(),
-        Ok(Some(state)) => push_state(lua, state),
+        Ok(Some(state)) => push_state(lua, state, id),
     }
     1
 }
 
-fn push_state(lua: Lua, state: &State) {
-    lua.table(15);
+fn push_state(lua: Lua, state: &State, id: u64) {
+    lua.table(16);
+    lua.bytes(id.to_string().as_bytes());
+    lua.set(c"session_id");
     for (key, value) in [
         (c"app_id", state.track.app_id.as_str()),
         (c"title", state.track.title.as_str()),
@@ -162,9 +196,17 @@ extern "C-unwind" fn watch(lua: Lua) -> c_int {
 }
 
 fn control(lua: Lua, command: Command) -> c_int {
+    let Some(target) = lua.target() else {
+        return lua.error(c"expected media state from current()");
+    };
     let result = lua.with_module(|m| {
-        let send = m.send_command;
-        m.query(|wait| send(command, wait))
+        if target.session_id != m.session_id {
+            return Err(media::changed());
+        }
+        m.query(|wait, source| match source {
+            Some(source) => media::control(source, command, &target, wait),
+            None => Ok(None),
+        })
     });
     let message = match result {
         Some(Ok(Some(true))) => {

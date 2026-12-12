@@ -137,15 +137,16 @@ impl Worker {
             .parent()
             .expect("discovered entry has a directory");
         let package: Table = lua.globals().get("package")?;
-        package.set(
-            "path",
-            format!(
-                "{};{}",
-                source_dir.join("?.lua").display(),
-                source_dir.join(r"?\init.lua").display()
-            ),
+        // 只注册加载器：未使用呈现令牌的 VM 不编译 Lua 源码，也无需额外搜索路径。
+        package.get::<Table>("preload")?.set(
+            "island.presentation",
+            lua.create_function(|lua, ()| {
+                lua.load(include_str!("../../../sdk/lua/island/presentation.lua"))
+                    .set_name("@island/presentation.lua")
+                    .eval::<Table>()
+            })?,
         )?;
-        native::install_loaders(lua, native_dir, lib_dir, modules)?;
+        native::install_loaders(lua, package, source_dir, native_dir, lib_dir, modules)?;
         let island = lua.create_table()?;
         island.set("settings", settings_table(lua, &spec.settings)?)?;
         install_log(lua, &island, &self.state)?;
@@ -154,7 +155,7 @@ impl Worker {
         island.set("secrets", crate::secrets::table(lua, credentials.clone())?)?;
         native::install(lua, &island, native_dir, self.state.handle)?;
         let subs = Subscriptions::install(lua, &island, self.state.clone())?;
-        island.set("ui", ui::install(lua, source_dir)?)?;
+        island.set("ui", ui::install(lua, source_dir, self.state.handle)?)?;
         let publications = publication::install(lua, &island, &spec.id, self.out.clone())?;
         let script = spec.script.clone();
         let name = format!("@{}", spec.source.display());

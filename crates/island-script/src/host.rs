@@ -55,7 +55,7 @@ pub enum PluginEvent {
     },
     AlertEnded(AlertId, u64, AlertEndReason),
     Presentation(Arc<str>, Option<Presentation>),
-    /// Complete settings after applying the user's overrides to the Header defaults.
+    /// 只投递按目标代次 Header 合并并校验过的完整 Settings，不能直接传入配置覆盖表。
     Settings(toml::Table),
     PrefsOpen(PrefsSessionId),
     PrefsAction(PrefsSessionId, PrefsActionEvent),
@@ -282,9 +282,8 @@ impl PluginHost {
         }
     }
 
-    /// Coordinator entry point for merged Settings from the configuration file. A plugin
-    /// with a settings listener receives a merged event. Other active plugins restart with
-    /// the new table already installed before their top-level code runs.
+    /// 调用方须先按当前 Header 生成完整的生效 Settings（见 [`PluginSpec::validate_settings`]）。
+    /// 此处不重复校验：已监听的插件接收事件，其余运行中的插件以新 Settings 重启。
     ///
     /// # Safety
     /// On replacement, the script and modules must still be trusted. A supplied native

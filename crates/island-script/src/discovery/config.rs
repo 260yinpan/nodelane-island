@@ -193,13 +193,12 @@ impl Config {
 }
 
 impl PluginSpec {
-    /// Validate a proposed batch against Header defaults, including existing hand-written
-    /// overrides. The caller gets the complete effective table only when the whole edit is valid.
+    /// 按 Header 声明合并并校验覆盖值，返回完整的生效 Settings。
     pub fn validate_settings(&self, overrides: &Table) -> Result<Table, ValidationError> {
         validate_edits(&self.schema, overrides, [])
     }
 
-    /// Historical overrides may be undeclared. A preference write may only touch declared keys.
+    /// 写入和复原都必须校验本次涉及的键，即使复原后覆盖表中已没有该键。
     pub fn validate_setting_edits(
         &self,
         overrides: &Table,
@@ -232,8 +231,11 @@ pub(crate) fn validate_edits<'a>(
 
 fn merged_values(schema: &SettingsSchema, overrides: &Table) -> SettingValues {
     let mut values = schema.defaults();
-    for (key, value) in overrides {
-        merge_value(&mut values, key.clone(), setting_from_toml(value));
+    // Header 决定顶层键；已声明的 custom 表仍可包含任意嵌套字段。
+    for (key, _) in schema.iter() {
+        if let Some(value) = overrides.get(key) {
+            merge_value(&mut values, key.to_owned(), setting_from_toml(value));
+        }
     }
     values
 }

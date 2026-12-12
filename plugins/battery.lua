@@ -59,41 +59,18 @@ level = "prominent"
 ]]
 
 local power = require "island.power"
-local ui = island.ui
-local green, orange, red = "#30D158FF", "#FF9F0AFF", "#FF453AFF"
-local primary, secondary, tertiary = "#FFFFFFFF", "#EBEBF5B8", "#EBEBF58A"
+local p = require "island.presentation"
+local ui, cfg = island.ui, island.settings
+local green, orange, red = p.color.positive, p.color.warning, p.color.destructive
+local primary = p.color.primary
 local plugged_idle = "电源供电，未在充电"
-
-local function normalize_settings(raw)
-  local function threshold(key, default)
-    local value = tonumber(raw[key])
-    if value and math.abs(value) < math.huge then
-      return math.max(0, math.min(100, math.floor(value)))
-    end
-    island.log.warn(string.format("电量阈值 %s 无效，使用默认值 %d%%", key, default))
-    return default
-  end
-  local low, critical = threshold("low", 20), threshold("critical", 10)
-  return { low = math.max(low, critical), critical = critical }
-end
-
-local cfg = normalize_settings(island.settings)
-
-local function badge(sym, accent, side, corner, glyph)
-  return ui.zstack {
-    ui.canvas(side, side, function(g)
-      g:rect(0, 0, side, side, { corner = corner, color = accent:sub(1, 7) .. "33" })
-    end),
-    ui.symbol(sym, { size = glyph, color = accent }),
-  }
-end
 
 local function percentage(pct, style, color, key)
   return ui.text(pct .. "%", { key = key, style = style, color = color, transition = "numeric" })
 end
 
 local function caption(text)
-  return ui.text(text, { style = "caption", color = tertiary, transition = "blur" })
+  return ui.text(text, { style = "caption", transition = "blur" })
 end
 
 local function remaining_time(seconds)
@@ -122,7 +99,7 @@ local function level_state(s, estimate)
     elseif s.percent >= 100 then
       sub = "电池已充满"
     elseif s.charging then
-      title, sub = "正在充电", "正在为电池充电"
+      sub = "正在充电"
     end
   end
   return {
@@ -140,59 +117,28 @@ local function level_changed(previous, state)
 end
 
 local function level_views(s)
-  local icon = ui.symbol(s.sym, { size = 16, color = s.accent })
-  return {
-    compact = { leading = icon, trailing = percentage(s.pct, "metric", s.pct_color, "pct") },
-    minimal = icon,
-    expanded = {
-      size = "m",
-      leading = badge(s.sym, s.accent, 56, 16, 24),
-      center = ui.vstack { spacing = 2, align = "start",
-        ui.text(s.title, { key = "title", style = "title", color = primary, lines = 1, transition = "blur" }),
-        ui.text(s.sub, { key = "sub", style = "subtitle", color = secondary, lines = 1, transition = "blur" }),
-      },
-      trailing = percentage(s.pct, "kpi", s.pct_color, "pct"),
-      bottom = ui.vstack { spacing = 6, align = "start",
-        ui.progress(math.min(1, math.max(0, s.pct / 100)), { key = "bar", color = s.accent }),
-        ui.hstack { spacing = 8, align = "center",
-          caption(s.saver and "节电模式已开启" or ("低电量提醒 " .. s.low .. "%")),
-          ui.spacer(0),
-          caption(s.plugged and "交流电源已连接" or ("告急提醒 " .. s.critical .. "%")),
-        },
+  return p.activity {
+    size = "m", icon = s.sym, color = s.accent, title = s.title, subtitle = s.sub,
+    status = percentage(s.pct, "metric", s.pct_color, "pct"),
+    trailing = percentage(s.pct, "kpi", s.pct_color, "pct"),
+    bottom = ui.vstack { spacing = p.gap.controls, align = "start",
+      ui.progress(s.pct / 100, { key = "bar", color = s.accent }),
+      ui.hstack { spacing = p.gap.controls,
+        caption(s.saver and "节电模式已开启" or ("低电量提醒 " .. s.low .. "%")),
+        ui.spacer(),
+        caption(s.plugged and "交流电源已连接" or ("告急提醒 " .. s.critical .. "%")),
       },
     },
-  }
-end
-
-local function alert_compact(sym, title, label_color, pct, accent, key)
-  return {
-    leading = ui.hstack { spacing = 6, align = "center",
-      ui.symbol(sym, { size = 16, color = accent }),
-      ui.text(title, { style = "label", color = label_color, lines = 1 }),
-    },
-    trailing = percentage(pct, "metric", accent, key),
   }
 end
 
 local function charging_views(s)
   local pct = s.percent
-  local label, sub = "已接通", plugged_idle
-  if pct >= 100 then
-    label, sub = "已充满", "电池已充满"
-  elseif s.charging then
-    label, sub = "充电中", "正在充电"
-  end
-  return {
-    compact = alert_compact("BatteryCharging", label, primary, pct, green, "pct"),
-    expanded = {
-      size = "s",
-      leading = badge("BatteryCharging", green, 52, 14, 24),
-      center = ui.vstack { spacing = 2, align = "start",
-        ui.text("已连接电源", { style = "title", color = primary }),
-        ui.text(sub, { style = "subtitle", color = secondary }),
-      },
-      trailing = percentage(pct, "metric", green, "pct"),
-    },
+  local sub = pct >= 100 and "电池已充满" or (s.charging and "正在充电" or plugged_idle)
+  local metric = percentage(pct, "metric", green, "pct")
+  return p.alert {
+    size = "s", icon = "BatteryCharging", color = green, compact_title = true,
+    title = "已连接电源", subtitle = sub, status = metric, trailing = metric,
   }
 end
 
@@ -205,51 +151,35 @@ local function dismiss(id)
   end
 end
 
-local function publish_alert(id, view, accent, duration, ttl)
+local function publish_alert(id, view, accent)
   if alerts[id] then
     alerts[id]:update { view = view }
   else
     alerts[id] = island.alert {
-      id = id, channel = id, view = view, accent = accent:sub(1, 7), duration = duration, ttl = ttl,
+      id = id, channel = id, view = view, accent = accent,
       on_end = function() alerts[id] = nil end,
     }
   end
 end
 
 local function low_views(pct)
-  return {
-    compact = alert_compact("BatteryLow", "电量偏低", primary, pct, orange),
-    expanded = {
-      size = "s",
-      leading = badge("BatteryLow", orange, 52, 14, 24),
-      center = ui.vstack { spacing = 2, align = "start",
-        ui.text("电量偏低", { style = "title", color = primary, lines = 1 }),
-        ui.text("剩余 " .. pct .. "%", { style = "subtitle", color = secondary, lines = 1, transition = "blur" }),
-      },
-      trailing = ui.button(ui.symbol("Dismiss", { size = 16, color = secondary }),
-        function() dismiss("low") end, { key = "dismiss", frame = { w = 36, h = 36 } }),
-    },
+  return p.alert {
+    size = "s", icon = "BatteryLow", color = orange, compact_title = true,
+    title = "电量偏低", subtitle = "剩余 " .. pct .. "%", status = percentage(pct, "metric", orange),
+    trailing = ui.button(ui.symbol("Dismiss"), function() dismiss("low") end, { key = "dismiss" }),
   }
 end
 
 local function critical_views(pct, estimate)
-  return {
-    compact = alert_compact("Warning", "电量告急", red, pct, red),
-    expanded = {
-      size = "l",
-      leading = badge("Warning", red, 64, 20, 28),
-      center = ui.vstack { spacing = 2, align = "start",
-        ui.text("电量告急", { style = "title", color = primary, lines = 1 }),
-        ui.text("请立即连接电源，防止系统休眠或关机", { style = "subtitle", color = secondary, lines = 1 }),
-      },
-      trailing = percentage(pct, "kpi", red, "pct"),
-      bottom = ui.vstack { spacing = 10, align = "start",
-        ui.progress(math.max(0.01, pct / 100), { color = red }),
-        caption(estimate or "请保存正在处理的工作"),
-        ui.spacer(0),
-        ui.button(ui.text("知道了", { style = "label", color = red }), function() dismiss("critical") end,
-          { key = "dismiss", accent = red, frame = { w = 432, h = 38 } }),
-      },
+  return p.alert {
+    size = "l", icon = "Warning", color = red, compact_title = true,
+    title = "电量告急", subtitle = "请立即连接电源",
+    status = percentage(pct, "metric", red, "pct"), trailing = percentage(pct, "kpi", red, "pct"),
+    bottom = ui.vstack { spacing = p.gap.controls, align = "start",
+      ui.progress(pct / 100, { color = red }),
+      caption(estimate or "请保存正在处理的工作"),
+      ui.spacer(),
+      p.actions { { key = "dismiss", label = "知道了", on_click = function() dismiss("critical") end } },
     },
   }
 end
@@ -260,15 +190,15 @@ local low_latched, critical_latched = false, false
 island.preview(function(request)
   if request.kind == "activity" and request.channel == "level" then
     local state = level_state({ percent = 76, plugged = false, saver = false }, remaining_time(7200))
-    return { view = level_views(state), accent = state.accent:sub(1, 7) }
+    return { view = level_views(state), accent = state.accent }
   end
   if request.kind ~= "alert" then return end
   if request.channel == "charging" then
-    return { view = charging_views { percent = 58, charging = true }, accent = green:sub(1, 7) }
+    return { view = charging_views { percent = 58, charging = true }, accent = green }
   elseif request.channel == "low" then
-    return { view = low_views(cfg.low), accent = orange:sub(1, 7) }
+    return { view = low_views(cfg.low), accent = orange }
   elseif request.channel == "critical" then
-    return { view = critical_views(cfg.critical, remaining_time(300)), accent = red:sub(1, 7) }
+    return { view = critical_views(cfg.critical, remaining_time(300)), accent = red }
   end
 end)
 
@@ -332,14 +262,14 @@ local function refresh()
       critical_latched = true
     end
   elseif pct <= cfg.low and (not low_latched or (alerts.low and changed)) then
-    publish_alert("low", low_views(pct), orange, 3, 10)
+    publish_alert("low", low_views(pct), orange)
     low_latched = true
   end
 end
 
 island.on("island.power", refresh)
 island.on("settings", function(settings)
-  cfg = normalize_settings(settings)
+  cfg = settings
   refresh()
 end)
 local watch, err = power.watch()

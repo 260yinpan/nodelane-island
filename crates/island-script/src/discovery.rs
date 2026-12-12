@@ -249,6 +249,10 @@ fn install_luals(dir: &Path) -> bool {
             include_str!("../../../sdk/lua/island.d.lua"),
         ),
         (
+            ".island/island/presentation.lua",
+            include_str!("../../../sdk/lua/island/presentation.lua"),
+        ),
+        (
             ".island/island/http.d.lua",
             include_str!("../../../sdk/lua/island/http.d.lua"),
         ),

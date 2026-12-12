@@ -60,7 +60,11 @@ pub fn cluster_spike() -> Result<(), Error> {
     let layouts = TextLayouts::new()?;
     let mut stage = Stage::new(d.viewport(), false, layouts.clone());
     let mut gpu = Renderer::new(render.0, d.scale, layouts, false)?;
-    gpu.measurements = Some(Measurements::default());
+    // 预热和正式采样共用统计表，避免计时器自身在平移帧扩容。
+    gpu.measurements = Some(Measurements {
+        offsets: Vec::with_capacity(4096),
+        ..Default::default()
+    });
     let mut region = InputRegion::default();
     let mut now = Duration::ZERO;
     let dt = Duration::from_secs_f64(1. / f64::from(d.hz));

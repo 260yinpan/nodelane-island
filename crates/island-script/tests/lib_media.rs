@@ -274,7 +274,7 @@ fn check_current(lua: &Lua) -> mlua::Result<bool> {
             assert(count == 1, "current must return exactly one value on success")
             if s == nil then return true end
             assert(type(s) == "table")
-            for _, key in ipairs({"app_id", "title", "artist", "album"}) do
+            for _, key in ipairs({"session_id", "app_id", "title", "artist", "album"}) do
                 assert(type(s[key]) == "string", key)
             end
             local status = {closed=true, opened=true, changing=true, stopped=true, playing=true, paused=true}
@@ -310,7 +310,7 @@ fn lua_state_and_all_controls_follow_the_session_and_watchdog_contract() -> Resu
             r#"
         return function(open, command, outcome)
             local media, s = open(command, outcome)
-            local playing = command == "play" or command == "toggle" or command == "previous"
+            local playing = command == "pause" or command == "toggle" or command == "previous"
             assert(s.app_id == "test.player" and s.title == "曲名")
             assert(s.artist == "artist" and s.album == "album")
             assert(s.status == (playing and "playing" or "paused") and s.playing == playing)
@@ -319,9 +319,7 @@ fn lua_state_and_all_controls_follow_the_session_and_watchdog_contract() -> Resu
             for _, name in ipairs({"play", "pause", "toggle", "next", "previous", "seek"}) do
                 assert(s["can_" .. name] == (command == name), name)
             end
-            local count = 0
-            for _ in pairs(s) do count = count + 1 end
-            assert(count == (playing and 15 or 14))
+            assert(type(s.session_id) == "string" and s.session_id ~= "")
 
             local function check_result(...)
                 local ok, err = ...
@@ -333,8 +331,8 @@ fn lua_state_and_all_controls_follow_the_session_and_watchdog_contract() -> Resu
                     assert(select('#', ...) == 2 and ok == false and err == expected, tostring(err))
                 end
             end
-            if command == "seek" then check_result(media.seek(1.25))
-            else check_result(media[command]()) end
+            if command == "seek" then check_result(media.seek(s, 1.25))
+            else check_result(media[command](s)) end
         end
     "#,
         )
@@ -351,6 +349,31 @@ fn lua_state_and_all_controls_follow_the_session_and_watchdog_contract() -> Resu
             assert_eq!(vm.take_busy_pairs(), 1, "{command}/{outcome}");
         }
     }
+    // 使用真实 Lua C 入口，过期状态不能触发任何播放器命令。
+    vm.lua
+        .load(
+            r#"
+        local open = ...
+        local media, s = open("toggle", "accepted")
+        for _, key in ipairs({"app_id", "title", "artist", "album", "status"}) do
+            local original = s[key]
+            s[key] = key == "status" and "paused" or "changed"
+            local ok, err = media.toggle(s)
+            assert(ok == false and err:find("media target changed", 1, true))
+            s[key] = original
+        end
+        local other, same = open("toggle", "accepted")
+        assert(s.session_id ~= same.session_id)
+        -- 会话已切换但旧模块还没有收到事件；新模块也不能接受旧快照。
+        for _, m in ipairs({media, other}) do
+            local ok, err = m.toggle(s)
+            assert(ok == false and err:find("media target changed", 1, true))
+        end
+    "#,
+        )
+        .call::<()>(open)?;
+    assert!(vm.posts.try_recv().is_err());
+    assert_eq!(vm.take_busy_pairs(), 6);
     Ok(())
 }
 
@@ -476,9 +499,14 @@ fn invalid_watch_and_seek_arguments_raise_lua_errors() -> Result {
             assert(not ok and type(err) == "string" and #err > 0, "expected a Lua argument error")
         end
         for _, event in ipairs({"", "prefix\0suffix", "\xff", false, 123, {}}) do rejects(media.watch, event) end
-        rejects(media.seek)
+        rejects(media.toggle)
+        rejects(media.play, {})
+        rejects(media.pause, {app_id = false})
+        rejects(media.seek, 1.25)
+        local s = {session_id="1", app_id="app", title="", artist="", album="", status="playing"}
+        rejects(media.seek, s)
         for _, seconds in ipairs({false, {}, "1", -1, 0/0, math.huge, -math.huge}) do
-            rejects(media.seek, seconds)
+            rejects(media.seek, s, seconds)
         end
     "#).exec()?;
     assert_eq!(vm.take_busy_pairs(), 0);

@@ -2,10 +2,13 @@ use island_core::{
     activity::{ActivityViews, ExpandedTier, ExpandedViews},
     layout::{
         CompactKind::{Segment, Single},
-        Layout, Monospace, NodeId, Paint, Primitive, Slot, TextMeasurer, compact, expanded,
-        minimal,
+        Identity, Layout, Monospace, NodeId, Paint, Primitive, Slot, TextMeasurer, compact,
+        expanded, minimal,
     },
-    view::{Align, CanvasOp, Color, DecodedImage, Insets, Rect, Size, TextStyle, View, ViewKind},
+    view::{
+        Align, CanvasOp, Color, DecodedImage, Insets, Rect, Size, SymbolId, TextStyle, View,
+        ViewKind,
+    },
 };
 use std::sync::Arc;
 
@@ -57,7 +60,7 @@ fn compact_caps_slots_and_uses_the_single_or_shared_spacing_budget() {
         ),
         (168., Single, 168., 12., 20., 34.),
     ] {
-        let l = compact(&views, budget, kind, None, false, &Monospace);
+        let l = compact(&views, budget, kind, None, &Monospace);
         assert_eq!(l.size, Size::new(expected_width, height));
         let left = slot(&l, Slot::CompactLeading).rect;
         let right = slot(&l, Slot::CompactTrailing).rect;
@@ -65,23 +68,14 @@ fn compact_caps_slots_and_uses_the_single_or_shared_spacing_budget() {
         assert_eq!((left.x, l.size.width - right.right()), (pad, pad));
         assert_eq!(right.x - left.right(), gap);
     }
-    let empty = compact(
-        &ActivityViews::default(),
-        320.,
-        Single,
-        None,
-        false,
-        &Monospace,
-    );
+    let empty = compact(&ActivityViews::default(), 320., Single, None, &Monospace);
     assert_eq!(empty.size, Size::new(216., 34.));
     let views = ActivityViews {
         compact_leading: Some(View::symbol("Play")),
         ..ActivityViews::default()
     };
     assert_eq!(
-        compact(&views, 800., Single, None, false, &Monospace)
-            .size
-            .width,
+        compact(&views, 800., Single, None, &Monospace).size.width,
         168.
     );
 }
@@ -97,7 +91,7 @@ fn minimal_and_compact_use_concentric_insets_for_edge_circles() {
         minimal: Some(View::ring(0.5, None)),
         ..ActivityViews::default()
     };
-    let c = compact(&views, 800., Single, None, false, &Monospace);
+    let c = compact(&views, 800., Single, None, &Monospace);
     assert_eq!(c.primitives[0].rect, Rect::new(6., 6., 22., 22.));
     assert_eq!((c.primitives[0].radius, c.primitives[2].radius), (11., 11.));
     assert_eq!(c.size.width - c.primitives[2].rect.right(), 6.);
@@ -107,14 +101,7 @@ fn minimal_and_compact_use_concentric_insets_for_edge_circles() {
         (false, false, 8., 8.),
         (false, true, 8., 2.),
     ] {
-        let segment = compact(
-            &views,
-            320.,
-            Segment { first, last },
-            None,
-            false,
-            &Monospace,
-        );
+        let segment = compact(&views, 320., Segment { first, last }, None, &Monospace);
         assert_eq!(segment.radius, 13.);
         assert_eq!(segment.primitives[0].rect, Rect::new(left, 2., 22., 22.));
         assert_eq!(
@@ -134,12 +121,17 @@ fn minimal_and_compact_use_concentric_insets_for_edge_circles() {
 
 #[test]
 fn compact_twenty_dip_cover_uses_the_specified_optical_inset() {
+    let mut badge = View::symbol("Music");
+    let ViewKind::Symbol(symbol) = &mut badge.kind else {
+        unreachable!()
+    };
+    symbol.badge = Some(Color::ACCENT_DEFAULT);
     let views = ActivityViews {
-        compact_leading: Some(image(1, 20, 6.)),
+        compact_leading: Some(badge),
         compact_trailing: Some(image(2, 20, 6.)),
         ..ActivityViews::default()
     };
-    let l = compact(&views, 800., Single, None, false, &Monospace);
+    let l = compact(&views, 800., Single, None, &Monospace);
     for p in &l.primitives {
         assert_eq!((p.radius, p.rect.y), (6., 7.));
     }
@@ -168,7 +160,7 @@ fn every_expanded_tier_reserves_the_four_slot_budgets() {
         (ExpandedTier::L, 380., 204., 38., 20., 18., 56., 14., 98.),
         (ExpandedTier::Xl, 480., 260., 40., 24., 20., 64., 16., 140.),
     ] {
-        let l = expanded(&views, tier, 1920., false, &Monospace);
+        let l = expanded(&views, tier, 1920., &Monospace);
         assert_eq!((l.size, l.radius), (Size::new(w, h), r));
         let lead = slot(&l, Slot::Leading).rect;
         let mid = slot(&l, Slot::Center).rect;
@@ -186,7 +178,7 @@ fn every_expanded_tier_reserves_the_four_slot_budgets() {
             assert!(!l.primitives.iter().any(|p| p.path.slot == Slot::Bottom));
         }
         for monitor in [0., 32., 128., 260., 360.] {
-            let l = expanded(&views, tier, monitor, false, &Monospace);
+            let l = expanded(&views, tier, monitor, &Monospace);
             assert_eq!(l.size.width, (monitor - 32.).max(0.));
             assert!(l.primitives.iter().all(|p| p.rect.x >= 0.
                 && p.rect.y >= 0.
@@ -211,14 +203,14 @@ fn multiline_text_wraps_at_its_final_center_slot_width() {
         },
         ..ActivityViews::default()
     };
-    let l = expanded(&views, ExpandedTier::M, 1920., false, &Monospace);
+    let l = expanded(&views, ExpandedTier::M, 1920., &Monospace);
     let mid = slot(&l, Slot::Center);
     // Twenty 13 DIP cells need two lines inside 340 - 56 - 24 - 88 = 172 DIP.
     assert_eq!(
         mid.rect.height,
         2. * TextStyle::Subtitle.metrics().line_height
     );
-    let l = compact(&views, 800., Single, None, false, &Monospace);
+    let l = compact(&views, 800., Single, None, &Monospace);
     let Paint::Text(run) = &l.primitives[0].paint else {
         panic!("expected text")
     };
@@ -250,7 +242,7 @@ fn stack_alignment_spacer_frame_padding_opacity_and_button_paths_compose() {
         },
         ..ActivityViews::default()
     };
-    let l = compact(&views, 800., Single, None, false, &Monospace);
+    let l = compact(&views, 800., Single, None, &Monospace);
     let left = &l.primitives[0];
     let btn = l.buttons().next().unwrap();
     assert_eq!(left.rect, Rect::new(14., 9., 16., 16.));
@@ -261,7 +253,7 @@ fn stack_alignment_spacer_frame_padding_opacity_and_button_paths_compose() {
     assert_eq!(child.parent_button.as_ref(), Some(&btn.id));
     assert_eq!(&*child.path.children, &[2, 0]);
     assert_eq!(child.opacity, 0.4);
-    let l = expanded(&views, ExpandedTier::M, 800., false, &Monospace);
+    let l = expanded(&views, ExpandedTier::M, 800., &Monospace);
     let background = l.primitives[0].rect;
     let first = l.primitives[1].rect;
     let second = l.primitives[2].rect;
@@ -276,8 +268,8 @@ fn migration_prunes_only_the_first_source_identity_and_reflows_the_anchor() {
         compact_leading: Some(View::hstack(
             6.,
             vec![
-                image(11, 20, 6.),
-                image(11, 12, 6.),
+                image(11, 20, 6.).key("cover"),
+                image(11, 12, 6.).key("cover"),
                 View::text("x", TextStyle::Label),
             ],
         )),
@@ -289,7 +281,7 @@ fn migration_prunes_only_the_first_source_identity_and_reflows_the_anchor() {
             ],
         )),
         expanded: ExpandedViews {
-            leading: Some(image(11, 56, 16.)),
+            leading: Some(image(12, 56, 16.).key("cover")),
             center: Some(View::vstack(
                 2.,
                 vec![
@@ -302,8 +294,8 @@ fn migration_prunes_only_the_first_source_identity_and_reflows_the_anchor() {
         },
         ..ActivityViews::default()
     };
-    let destination = expanded(&views, ExpandedTier::M, 800., false, &Monospace);
-    let anchor = compact(&views, 800., Single, Some(&destination), false, &Monospace);
+    let destination = expanded(&views, ExpandedTier::M, 800., &Monospace);
+    let anchor = compact(&views, 800., Single, Some(&destination), &Monospace);
     assert!(anchor.has_elements());
     assert!(anchor.size.width < 168.);
     assert_eq!(anchor.primitives.len(), 3);
@@ -318,10 +310,10 @@ fn migration_prunes_only_the_first_source_identity_and_reflows_the_anchor() {
         20.
     );
     let only = ActivityViews {
-        compact_leading: Some(image(11, 22, 11.)),
+        compact_leading: Some(image(11, 22, 11.).key("cover")),
         ..ActivityViews::default()
     };
-    let empty = compact(&only, 800., Single, Some(&destination), false, &Monospace);
+    let empty = compact(&only, 800., Single, Some(&destination), &Monospace);
     let closed = compact(
         &only,
         320.,
@@ -330,7 +322,6 @@ fn migration_prunes_only_the_first_source_identity_and_reflows_the_anchor() {
             last: false,
         },
         Some(&destination),
-        false,
         &Monospace,
     );
     assert_eq!(closed.size, Size::new(0., 26.));
@@ -340,7 +331,7 @@ fn migration_prunes_only_the_first_source_identity_and_reflows_the_anchor() {
 }
 
 #[test]
-fn fallback_for_each_alert_presentation_keeps_action_paths() {
+fn missing_alert_slots_do_not_borrow_content_or_buttons_from_another_presentation() {
     let views = ActivityViews {
         expanded: ExpandedViews {
             leading: Some(View::button(View::symbol("Bell"))),
@@ -350,30 +341,20 @@ fn fallback_for_each_alert_presentation_keeps_action_paths() {
         },
         ..ActivityViews::default()
     };
-    let peek = compact(&views, 800., Single, None, true, &Monospace);
-    assert_eq!(peek.buttons().next().unwrap().path.slot, Slot::Leading);
-    assert!(
-        matches!(&slot(&peek, Slot::Center).paint, Paint::Text(t) if &*t.text.content == "center")
-    );
-    assert!(
-        !peek
-            .primitives
-            .iter()
-            .any(|p| p.path.slot == Slot::Trailing)
-    );
+    let peek = compact(&views, 800., Single, None, &Monospace);
+    assert!(!peek.has_elements());
     let views = ActivityViews {
         compact_leading: Some(View::progress(0.5, None)),
         compact_trailing: Some(View::button(View::symbol("Next"))),
         ..ActivityViews::default()
     };
-    for tier in [ExpandedTier::M, ExpandedTier::Xl] {
-        let alert = expanded(&views, tier, 800., true, &Monospace);
-        let progress = slot(&alert, Slot::CompactLeading);
-        let button = alert.buttons().next().unwrap();
-        assert!(matches!(progress.paint, Paint::Progress(_)));
-        assert!(progress.rect.width > 0.);
-        assert!(progress.rect.right() <= button.rect.x);
-        assert_eq!(button.path.slot, Slot::CompactTrailing);
+    for tier in [
+        ExpandedTier::S,
+        ExpandedTier::M,
+        ExpandedTier::L,
+        ExpandedTier::Xl,
+    ] {
+        assert!(!expanded(&views, tier, 800., &Monospace).has_elements());
     }
 }
 
@@ -381,15 +362,15 @@ fn fallback_for_each_alert_presentation_keeps_action_paths() {
 fn a_spacer_left_after_migration_has_no_content_to_hold_an_anchor_open() {
     let views = ActivityViews {
         compact_leading: Some(View::spacer(0.)),
-        compact_trailing: Some(View::symbol("Clock")),
+        compact_trailing: Some(View::symbol("Clock").key("clock")),
         expanded: ExpandedViews {
-            leading: Some(View::symbol("Clock")),
+            leading: Some(View::symbol("Clock").key("clock")),
             ..ExpandedViews::default()
         },
         ..ActivityViews::default()
     };
-    let destination = expanded(&views, ExpandedTier::S, 800., false, &Monospace);
-    let anchor = compact(&views, 800., Single, Some(&destination), false, &Monospace);
+    let destination = expanded(&views, ExpandedTier::S, 800., &Monospace);
+    let anchor = compact(&views, 800., Single, Some(&destination), &Monospace);
     assert!(!anchor.has_elements());
     assert_eq!(anchor.size, Size::new(34., 34.));
 }
@@ -397,23 +378,23 @@ fn a_spacer_left_after_migration_has_no_content_to_hold_an_anchor_open() {
 #[test]
 fn a_destination_clipped_to_zero_width_keeps_its_element_on_the_anchor() {
     let views = ActivityViews {
-        compact_leading: Some(View::symbol("Timer")),
+        compact_leading: Some(View::symbol("Timer").key("timer")),
         expanded: ExpandedViews {
-            trailing: Some(View::symbol("Timer")),
+            trailing: Some(View::symbol("Timer").key("timer")),
             ..ExpandedViews::default()
         },
         ..ActivityViews::default()
     };
-    let destination = expanded(&views, ExpandedTier::M, 210., false, &Monospace);
+    let destination = expanded(&views, ExpandedTier::M, 210., &Monospace);
     assert!(!destination.has_elements());
-    let anchor = compact(&views, 210., Single, Some(&destination), false, &Monospace);
+    let anchor = compact(&views, 210., Single, Some(&destination), &Monospace);
     assert!(
-        matches!(&slot(&anchor, Slot::CompactLeading).paint, Paint::Symbol(s) if &*s.name == "Timer")
+        matches!(&slot(&anchor, Slot::CompactLeading).paint, Paint::Symbol(s) if Some(s.id) == SymbolId::parse("Timer"))
     );
 }
 
 #[test]
-fn explicit_keys_precede_image_and_symbol_fallback_and_duplicates_keep_original_paths() {
+fn only_matching_keys_migrate_and_duplicates_keep_original_paths() {
     let views = ActivityViews {
         compact_leading: Some(View::hstack(
             2.,
@@ -438,10 +419,10 @@ fn explicit_keys_precede_image_and_symbol_fallback_and_duplicates_keep_original_
         },
         ..ActivityViews::default()
     };
-    let dest = expanded(&views, ExpandedTier::M, 800., false, &Monospace);
+    let dest = expanded(&views, ExpandedTier::M, 800., &Monospace);
     assert!(matches!(slot(&dest, Slot::Center).id, NodeId::Stable(_)));
     assert!(matches!(slot(&dest, Slot::Bottom).id, NodeId::Path(_)));
-    let anchor = compact(&views, 800., Single, Some(&dest), false, &Monospace);
+    let anchor = compact(&views, 800., Single, Some(&dest), &Monospace);
     assert_eq!(anchor.primitives.len(), 3);
     assert!(matches!(anchor.primitives[0].paint, Paint::Image(_)));
     assert!(matches!(anchor.primitives[1].paint, Paint::Symbol(_)));
@@ -469,7 +450,7 @@ fn nested_stacks_wrap_each_text_using_its_own_final_width() {
         },
         ..ActivityViews::default()
     };
-    let l = expanded(&views, ExpandedTier::M, 1920., false, &Monospace);
+    let l = expanded(&views, ExpandedTier::M, 1920., &Monospace);
     let text = &l.primitives[0];
     assert!(text.rect.width < 156. && text.rect.width >= 78.);
     assert_eq!(text.rect.height, 36.);
@@ -477,47 +458,55 @@ fn nested_stacks_wrap_each_text_using_its_own_final_width() {
 }
 
 #[test]
-fn a_migrating_keyed_container_does_not_consume_its_external_siblings_identities() {
-    let inside = vec![image(42, 20, 6.), View::symbol("Play")];
+fn a_keyed_container_migrates_by_relative_path_but_identical_unkeyed_visuals_stay() {
+    let icons = || View::hstack(2., vec![image(42, 20, 6.), View::symbol("Play")]);
     let views = ActivityViews {
-        compact_leading: Some(View::hstack(
-            2.,
-            vec![
-                View::hstack(2., inside.clone()).key("group"),
-                View::hstack(2., inside),
-            ],
-        )),
+        compact_leading: Some(View::hstack(2., vec![icons().key("group"), icons()])),
+        minimal: Some(icons()),
         expanded: ExpandedViews {
-            leading: Some(
-                View::hstack(2., vec![View::text("group", TextStyle::Title)]).key("group"),
-            ),
+            leading: Some(icons().key("group")),
             center: Some(image(42, 56, 16.)),
             trailing: Some(View::symbol("Play")),
             ..Default::default()
         },
         ..Default::default()
     };
-    let destination = expanded(&views, ExpandedTier::M, 800., false, &Monospace);
-    let anchor = compact(&views, 800., Single, Some(&destination), false, &Monospace);
-    assert_eq!(anchor.primitives.len(), 0);
-    assert_eq!(anchor.size.width, 34.);
+    let source = compact(&views, 800., Single, None, &Monospace);
+    let destination = expanded(&views, ExpandedTier::M, 800., &Monospace);
+    let anchor = compact(&views, 800., Single, Some(&destination), &Monospace);
+    let small = minimal(&views, Some(&destination), &Monospace);
+    assert_eq!(anchor.primitives.len(), 2);
+    assert_eq!(small.primitives.len(), 2);
+    for i in 0..2 {
+        let child = NodeId::Stable(Identity::Child("group".into(), [i].into()));
+        assert_eq!(source.primitives[i].id, child);
+        assert_eq!(destination.primitives[i].id, child);
+        assert_eq!(anchor.primitives[i].id, source.primitives[i + 2].id);
+        for p in [
+            &anchor.primitives[i],
+            &small.primitives[i],
+            &destination.primitives[i + 2],
+        ] {
+            assert_eq!(p.id, NodeId::Path(p.path.clone()));
+        }
+    }
 }
 
 #[test]
-fn a_clipped_peer_key_leaves_a_nested_image_eligible_to_migrate_on_its_own() {
+fn a_nested_image_can_migrate_by_its_own_key_when_the_destination_container_is_clipped() {
     let views = ActivityViews {
-        compact_leading: Some(View::hstack(2., vec![image(42, 20, 6.)]).key("group")),
+        compact_leading: Some(View::hstack(2., vec![image(42, 20, 6.).key("cover")]).key("group")),
         expanded: ExpandedViews {
-            center: Some(image(42, 32, 6.)),
+            center: Some(image(42, 32, 6.).key("cover")),
             trailing: Some(View::hstack(2., vec![View::symbol("Play")]).key("group")),
             ..Default::default()
         },
         ..Default::default()
     };
-    let destination = expanded(&views, ExpandedTier::M, 210., false, &Monospace);
+    let destination = expanded(&views, ExpandedTier::M, 210., &Monospace);
     assert_eq!(destination.primitives.len(), 1);
     assert_eq!(destination.primitives[0].path.slot, Slot::Center);
-    let anchor = compact(&views, 210., Single, Some(&destination), false, &Monospace);
+    let anchor = compact(&views, 210., Single, Some(&destination), &Monospace);
     assert!(!anchor.has_elements());
 }
 
@@ -563,7 +552,7 @@ fn numeric_uses_advances_of_the_shaped_run_including_negative_tracking() {
         },
         ..Default::default()
     };
-    let l = expanded(&views, ExpandedTier::M, 800., false, &Kerned);
+    let l = expanded(&views, ExpandedTier::M, 800., &Kerned);
     let p = slot(&l, Slot::Center);
     let Paint::Text(run) = &p.paint else {
         panic!("expected numeric text")
@@ -581,7 +570,7 @@ fn numeric_uses_advances_of_the_shaped_run_including_negative_tracking() {
             Kerned.measure(text, style, width, lines)
         }
     }
-    let l = expanded(&views, ExpandedTier::M, 800., false, &PrefixOnly);
+    let l = expanded(&views, ExpandedTier::M, 800., &PrefixOnly);
     let p = slot(&l, Slot::Center);
     let Paint::Text(run) = &p.paint else {
         panic!("expected numeric text")
@@ -617,9 +606,9 @@ fn implicit_image_corners_follow_presentation_and_an_only_ring_has_two_optical_i
         (ExpandedTier::L, 16.),
         (ExpandedTier::Xl, 20.),
     ] {
-        let destination = expanded(&views, tier, 800., false, &Monospace);
+        let destination = expanded(&views, tier, 800., &Monospace);
         assert_eq!(destination.primitives[0].radius, corner);
-        let anchor = compact(&views, 800., Single, Some(&destination), false, &Monospace);
+        let anchor = compact(&views, 800., Single, Some(&destination), &Monospace);
         assert_eq!(anchor.size, Size::new(34., 34.));
         assert_eq!(anchor.primitives[0].rect, Rect::new(6., 6., 22., 22.));
     }

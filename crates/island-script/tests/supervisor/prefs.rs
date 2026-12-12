@@ -1,4 +1,4 @@
-use super::{SESSION, Temp, receive_until, upsert, write_entry};
+use super::{SESSION, Temp, receive_until, upsert, write_entry_with_header};
 use island_core::prefs::{ActionId, PrefsNode, PreviewRequest, PreviewUnavailable, SettingValue};
 use island_script::{PluginRouter, PrefsUpdate, RuntimePaths, Supervisor};
 use std::{os::windows::io::AsRawHandle, sync::mpsc, time::Duration};
@@ -17,10 +17,11 @@ fn coordinator_delivers_write_intents_from_a_stage_router_cloned_before_writer_i
         state_dir: root.0.join("state"),
         shadow_root: root.0.join("shadow"),
     };
-    write_entry(
+    write_entry_with_header(
         &paths.config_dir.join("plugins"),
         "business.lua",
         "business",
+        "==Settings==\nn = { type='number', label='Value', default=3 }\n==/Settings==\n",
         r#"
         island.preferences { mount = function(ctx) return {
             view = function() return island.prefs.page { tabs = {{ id = "main", title = "edit", children = {

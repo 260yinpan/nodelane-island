@@ -540,6 +540,7 @@ fn expanded_navigation_uses_layout_order_and_latest_button_path_through_updates(
             owner: Owner::Activity(id("reader")),
             node: NodeId::Stable(Identity::Key("next".into())),
             path: ViewPath {
+                generation: 0,
                 slot: Slot::Center,
                 children: [0].into()
             },

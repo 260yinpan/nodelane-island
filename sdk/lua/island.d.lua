@@ -21,7 +21,6 @@
 ---| "Mute"
 ---| "Battery"
 ---| "BatteryCharging"
----| "Bolt"
 ---| "BatteryLow"
 ---| "Bluetooth"
 ---| "Headphones"
@@ -47,9 +46,9 @@
 ---@field expanded? { size?: "s"|"m"|"l", leading?: IslandView, trailing?: IslandView, center?: IslandView, bottom?: IslandView }
 
 ---@class IslandViewOptions
----@field key? string
+---@field key? string # Explicit migration identity. Use distinct keys for different targets or actions.
 ---@field padding? number|{ x?: number, y?: number, [1]?: number, [2]?: number, left?: number, top?: number, right?: number, bottom?: number }
----@field frame? { w?: number, h?: number }
+---@field frame? { w?: number|"fill", h?: number } # "fill" shares the remaining width.
 ---@field opacity? number
 
 ---@class IslandStack: IslandViewOptions
@@ -73,7 +72,8 @@
 ---@field color? IslandColor
 
 ---@class IslandSymbolOptions: IslandColorOptions
----@field size? number
+---@field size? number # Positive glyph size in DIP.
+---@field badge? IslandColor # Cover-sized background; glyph size follows the presentation unless supplied.
 
 ---@class IslandButtonOptions: IslandViewOptions
 ---@field accent? IslandColor
@@ -114,17 +114,20 @@
 ---@field set fun(self: IslandActivity, patch: table)
 ---@field finish fun(self: IslandActivity)
 
----@class IslandAlertSpec
----@field id? string # Equal ids update the same Alert.
+---@class IslandAlertPatch
 ---@field channel? string # Defaults to "alert".
----@field duration? number # Seconds.
----@field ttl? number # Maximum queued time in seconds.
+---@field duration? number # Seconds for banner or prominent; peek has a fixed duration.
+---@field ttl? number # Banner queue deadline in seconds from the first enqueue.
 ---@field accent? IslandColor
----@field view? IslandViews|fun(): IslandViews
+---@field view? IslandViews|fun(): IslandViews # Replaces the complete view; supply both compact and expanded.
 ---@field on_end? fun(reason: AlertEndReason) # Dismiss and unload do not invoke this callback.
 
+---@class IslandAlertSpec: IslandAlertPatch
+---@field id? string # Equal ids update the same Alert.
+---@field view IslandViews|fun(): IslandViews # Supply both compact and expanded content.
+
 ---@class IslandAlert
----@field update fun(self: IslandAlert, spec: IslandAlertSpec)
+---@field update fun(self: IslandAlert, spec: IslandAlertPatch)
 ---@field dismiss fun(self: IslandAlert)
 
 ---@class IslandSubscription
@@ -156,8 +159,8 @@
 
 ---@alias IslandPreviewRequest {kind: "activity", channel: string}|{kind: "alert", channel: string, level: "peek"|"banner"|"prominent"}
 ---@class IslandPreviewResponse
----@field view IslandViews
----@field accent? string # #RRGGBB
+---@field view IslandViews # Alert previews require both compact and expanded content.
+---@field accent? IslandColor
 ---@alias IslandPreviewCallback fun(request: IslandPreviewRequest): IslandPreviewResponse?
 
 ---@class IslandPrefsDraft
@@ -213,7 +216,7 @@
 ---@field id string
 ---@field title string
 ---@field subtitle? string
----@field icon? string
+---@field icon? IslandSymbolName
 ---@field badges? IslandPrefsBadge[]
 ---@field meter? IslandPrefsMeter
 ---@field status_tone? IslandPrefsTone
@@ -235,20 +238,20 @@
 ---@class IslandPrefs
 ---@field page fun(spec: {tabs: IslandPrefsTab[], subview?: IslandPrefsSubview}): IslandPrefsPage
 ---@field section fun(spec: {title: string, description?: string, collapsible?: boolean, actions?: IslandPrefsAction[], children: IslandPrefsNode[]}): IslandPrefsNode
----@field row fun(spec: {title: string, description?: string, icon?: string, badge?: IslandPrefsBadge, modified?: boolean, on_reset?: IslandActionId, trailing?: IslandPrefsNode}): IslandPrefsNode
+---@field row fun(spec: {title: string, description?: string, icon?: IslandSymbolName, badge?: IslandPrefsBadge, modified?: boolean, on_reset?: IslandActionId, trailing?: IslandPrefsNode}): IslandPrefsNode
 ---@field subview fun(spec: {title: string, on_close: IslandActionId, children: IslandPrefsNode[], footer_actions?: IslandPrefsAction[]}): IslandPrefsSubview # Draft only; no immediate setting or settings_section nodes, including nested ones. Reuse the on_close name or function for a cancel button.
----@field empty fun(spec: {icon: string, title: string, description: string, primary_action?: IslandPrefsAction, quick_picks?: IslandPrefsAction[]}): IslandPrefsEmpty
----@field summary_strip fun(spec: {items: {label: string, value: string, sub?: string, tone?: IslandPrefsTone, icon?: string}[]}): IslandPrefsNode
+---@field empty fun(spec: {icon: IslandSymbolName, title: string, description: string, primary_action?: IslandPrefsAction, quick_picks?: IslandPrefsAction[]}): IslandPrefsEmpty
+---@field summary_strip fun(spec: {items: {label: string, value: string, sub?: string, tone?: IslandPrefsTone, icon?: IslandSymbolName}[]}): IslandPrefsNode
 ---@field meter fun(spec: {value: number, max?: number, text?: string, sub?: string, tone?: IslandPrefsTone, markers?: number[]}): IslandPrefsMeter
----@field badge fun(spec: {text: string, tone?: IslandPrefsTone, icon?: string}): IslandPrefsBadge
+---@field badge fun(spec: {text: string, tone?: IslandPrefsTone, icon?: IslandSymbolName}): IslandPrefsBadge
 ---@field callout fun(spec: {title: string, tone?: IslandPrefsTone, message?: string, action?: IslandPrefsAction}): IslandPrefsNode
 ---@field island_preview fun(spec: IslandPreviewResponse): IslandPrefsNode
 ---@field collection fun(spec: {items: IslandPrefsEntity[], empty?: IslandPrefsEmpty, reorderable?: boolean, on_reorder?: IslandActionId}): IslandPrefsNode
 ---@field entity_item fun(spec: IslandPrefsEntityOptions): IslandPrefsEntity
----@field template_picker fun(spec: {items: {id: string, title: string, description?: string, icon?: string}[], on_select: IslandActionId}): IslandPrefsNode
+---@field template_picker fun(spec: {items: {id: string, title: string, description?: string, icon?: IslandSymbolName}[], on_select: IslandActionId}): IslandPrefsNode
 ---@field setting fun(spec: {key: string}): IslandPrefsNode
 ---@field settings_section fun(spec: {keys?: string[], title?: string}): IslandPrefsNode
----@field action fun(spec: {label: string, icon?: string, style?: "primary"|"secondary"|"subtle"|"destructive", loading?: boolean, disabled?: boolean, on_click: IslandActionId}): IslandPrefsAction
+---@field action fun(spec: {label: string, icon?: IslandSymbolName, style?: "primary"|"secondary"|"subtle"|"destructive", loading?: boolean, disabled?: boolean, on_click: IslandActionId}): IslandPrefsAction
 ---@field secret fun(spec: {label: string, has_value: boolean, masked_hint?: string, placeholder?: string, on_change: IslandActionId, on_clear: IslandActionId}): IslandPrefsNode
 ---@field range_pair fun(spec: {low: number, high: number, min?: number, max?: number, step?: number, unit?: string, on_change: IslandActionId, on_reset?: IslandActionId}): IslandPrefsNode
 ---@field toggle fun(spec: {value: boolean, label?: string, on_change: IslandActionId}): IslandPrefsNode
@@ -264,7 +267,7 @@
 ---@field prefs IslandPrefs
 ---@field secrets IslandSecrets
 ---@field log IslandLog
----@field settings table<string, any> # Merged Header defaults and user overrides.
+---@field settings table<string, any> # Only declared keys, with validated overrides applied to Header defaults.
 island = {}
 
 ---Registers callbacks on the plugin thread. Mount runs only while its preference page is selected.
@@ -380,6 +383,7 @@ function http.post(url, body, opts) end
 ---@alias IslandMediaStatus "closed"|"opened"|"changing"|"stopped"|"playing"|"paused"
 
 ---@class IslandMediaState
+---@field session_id string # Opaque identity for this module's current session; do not persist.
 ---@field app_id string
 ---@field title string
 ---@field artist string
@@ -391,7 +395,7 @@ function http.post(url, body, opts) end
 ---@field duration number # Track duration in nonnegative seconds, 0 when unknown.
 ---@field can_play boolean
 ---@field can_pause boolean
----@field can_toggle boolean
+---@field can_toggle boolean # Native play/pause toggle, independent of can_play and can_pause.
 ---@field can_next boolean
 ---@field can_previous boolean
 ---@field can_seek boolean
@@ -399,12 +403,12 @@ function http.post(url, body, opts) end
 ---@class IslandMedia
 ---@field current fun(): IslandMediaState?, string? # Nil without an error when no session is active.
 ---@field watch fun(event?: string): IslandSubscription?, string? # Posts event (default "island.media") when state changes.
----@field play fun(): boolean, string?
----@field pause fun(): boolean, string?
----@field toggle fun(): boolean, string?
----@field next fun(): boolean, string?
----@field previous fun(): boolean, string?
----@field seek fun(seconds: number): boolean, string?
+---@field play fun(state: IslandMediaState): boolean, string?
+---@field pause fun(state: IslandMediaState): boolean, string?
+---@field toggle fun(state: IslandMediaState): boolean, string?
+---@field next fun(state: IslandMediaState): boolean, string?
+---@field previous fun(state: IslandMediaState): boolean, string?
+---@field seek fun(state: IslandMediaState, seconds: number): boolean, string?
 
 ---@alias IslandBatteryStatus "not_present"|"discharging"|"idle"|"charging"
 

@@ -52,7 +52,7 @@ pub fn check(host: &PluginHost, id: &str, channel: &str, expected: &str) {
         } else {
             views.expanded.size.into()
         };
-        let expanded = layout::expanded(&views, tier, 1920., prominent, &Monospace);
+        let expanded = layout::expanded(&views, tier, 1920., &Monospace);
         assert!(
             expanded
                 .primitives

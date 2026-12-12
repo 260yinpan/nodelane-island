@@ -22,7 +22,7 @@ use island_core::{
         SettingValue as Value, TagItemType,
         window::{Command, Open, Plugin, Session, Snapshot},
     },
-    view::{Color, symbol_glyph},
+    view::{Color, SymbolId},
 };
 use numeric::{Scale, Track};
 use std::{

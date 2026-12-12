@@ -378,7 +378,7 @@ impl DesktopProbe for Probe {
             }
             Timer if settled && active("timer") => {
                 self.capture("Segment-Switch", &s)?;
-                s.button("clock")?;
+                s.button("start")?;
                 Digits
             }
             Digits => {
@@ -418,7 +418,7 @@ impl DesktopProbe for Probe {
                     return Err(Error::Check("sole timer anchor was not absorbed"));
                 }
                 self.capture("Timer-Absorbed", &s)?;
-                s.button("solo")?;
+                s.button("all")?;
                 Wheel
             }
             Wheel if settled && s.expanded().is_none() => {

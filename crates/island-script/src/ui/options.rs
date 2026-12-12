@@ -1,4 +1,4 @@
-use island_core::view::{Color, Common, Frame, Insets, Key};
+use island_core::view::{Color, Common, Frame, Insets, Key, Width};
 use mlua::{Error, FromLua, Lua, Result, Table, Value};
 
 /// Lua numbers also represent infinities and NaN, which have no corresponding DIP coordinate.
@@ -80,7 +80,11 @@ impl Options {
             key: self.get::<String>("key")?.map(|s| Key(s.into())),
             padding,
             frame: Frame {
-                width: frame.number("w")?,
+                width: match frame.get("w")? {
+                    Some(Value::String(s)) if s == "fill" => Width::Fill,
+                    Some(v) => Width::Fixed(Finite::parse(v)?.0),
+                    None => Width::Intrinsic,
+                },
                 height: frame.number("h")?,
             },
             opacity: self.number("opacity")?.unwrap_or(1.).clamp(0., 1.),

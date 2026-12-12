@@ -455,13 +455,6 @@ impl Form<'_, '_> {
             .child(input)
             .child(swatches)
             .when_some(current, |el, s| {
-                // 仅黑底样张使用对比度护栏，保存预设原色或用户键入的原文。
-                let guarded = s.guarded_accent();
-                let hint = if guarded == s {
-                    "符合 4.5:1"
-                } else {
-                    "黑底自动提亮"
-                };
                 el.child(
                     row()
                         .flex_wrap()
@@ -477,12 +470,12 @@ impl Form<'_, '_> {
                                 .bg(black())
                                 .border_1()
                                 .border_color(c.line)
-                                .text_color(ink(guarded))
-                                .child(hex(guarded)),
+                                .text_color(ink(s))
+                                .child(hex(s)),
                         )
                         .child(caption(
                             c,
-                            format!("{:.2}:1 · {hint}", s.contrast_on_black()),
+                            format!("黑底对比度 {:.2}:1", s.contrast_on_black()),
                         )),
                 )
             })

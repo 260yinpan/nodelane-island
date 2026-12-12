@@ -50,8 +50,7 @@ pub struct ConfigWriter {
     worker: Option<JoinHandle<()>>,
 }
 
-/// Inputs and result of delivery-time validation. A host whose target generation can change
-/// between validation and enqueue can recheck touched and merge overrides on the pinned spec.
+/// 只有 effective 可交给插件。保留原始覆盖值，供目标代次按自己的 Header 复验和核对凭据引用。
 pub struct LiveSettings {
     pub effective: Table,
     pub overrides: Table,
@@ -76,12 +75,9 @@ impl ConfigWriter {
         )
     }
 
-    /// validate checks that every supplied key is declared (also on reset), overlays the
-    /// supplied Settings overrides on the current Header defaults, including legacy keys, and
-    /// returns the complete, validated values. Empty overrides and keys return the current
-    /// defaults. on_live forwards these snapshots to listening
-    /// generations. Callbacks run on the writer thread and must not wait on it or enter Lua.
-    /// Retired transactions, timer and shutdown failures go to on_error.
+    /// validate 校验本次修改的键（含复原），只合并 Header 声明的覆盖值，空输入返回默认值。
+    /// on_live 向监听中的代次推送快照；事务失效、定时处理或退出失败由 on_error 报告。
+    /// 回调在写入线程运行，不能等待该线程或进入 Lua。
     pub(crate) fn start_with_router(
         router: PluginRouter,
         path: PathBuf,

@@ -7,15 +7,21 @@ mod tests;
 mod tree;
 
 pub(crate) use options::color;
-pub(crate) use tree::{Buttons, views};
+pub(crate) use tree::{Buttons, validate_alert, views};
 
-use island_core::view::{ContentTransition, Progress, Stack, Symbol, Text, TextStyle, ViewKind};
+use island_core::view::{
+    ContentTransition, Progress, Stack, Symbol, SymbolId, Text, TextStyle, ViewKind,
+};
 use mlua::{AnyUserData, Error, Lua, Result, Table};
 use options::{Finite, Options};
 use std::path::Path;
 use tree::leaf;
 
-pub(crate) fn install(lua: &Lua, source_dir: &Path) -> Result<Table> {
+pub(crate) fn symbol(name: &str) -> Result<SymbolId> {
+    SymbolId::parse(name).ok_or_else(|| Error::runtime(format!("unknown symbol: {name}")))
+}
+
+pub(crate) fn install(lua: &Lua, source_dir: &Path, generation: u64) -> Result<Table> {
     let ui = lua.create_table()?;
     for (name, kind) in [
         ("hstack", ViewKind::HStack as fn(Stack) -> ViewKind),
@@ -43,13 +49,18 @@ pub(crate) fn install(lua: &Lua, source_dir: &Path) -> Result<Table> {
     ui.set(
         "symbol",
         lua.create_function(|lua, (name, opts): (String, Options)| {
+            let size = opts.number("size")?;
+            if size.is_some_and(|n| n <= 0.) {
+                return Err(Error::runtime("symbol size must be positive"));
+            }
             leaf(
                 lua,
                 &opts,
                 ViewKind::Symbol(Symbol {
-                    name: name.into(),
-                    size: opts.number("size")?,
+                    id: symbol(&name)?,
+                    size,
                     color: opts.color("color")?,
+                    badge: opts.color("badge")?,
                 }),
             )
         })?,
@@ -74,7 +85,10 @@ pub(crate) fn install(lua: &Lua, source_dir: &Path) -> Result<Table> {
     }
     ui.set("image", image::constructor(lua, source_dir)?)?;
     ui.set("canvas", lua.create_function(canvas::canvas)?)?;
-    ui.set("button", lua.create_function(tree::button)?)?;
+    ui.set(
+        "button",
+        lua.create_function(move |lua, args| tree::button(lua, args, generation))?,
+    )?;
     Ok(ui)
 }
 

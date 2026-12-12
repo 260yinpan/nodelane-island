@@ -13,7 +13,7 @@ use island_core::{
     scene::{Anchor, BlobId, Cluster, Frame, MAX_CLUSTER_BLOBS},
 };
 use navigation::{MenuCache, Overlay};
-pub(crate) use preview::{PreviewRenderer, render_image};
+pub(crate) use preview::PreviewRenderer;
 use std::{
     slice,
     time::{Duration, Instant},
@@ -37,7 +37,7 @@ use windows::{
     core::{Error, Interface, Result},
 };
 
-// D2D/WIC 内部数据是预乘 BGRA，PNG 和 GPUI 均要求直通透明度。
+// 将 D2D/WIC 的预乘 BGRA 转为直通透明度，保持通道顺序。
 pub(crate) fn unpremultiply(bgra: &mut [u8]) {
     for pixel in bgra.as_chunks_mut::<4>().0 {
         let a = u16::from(pixel[3]);

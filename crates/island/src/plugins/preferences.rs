@@ -334,7 +334,11 @@ mod tests {
         let config = dir.join("config.toml");
         fs::write(
             &config,
-            "[plugins.first]\nenabled=false\n[plugins.second]\nenabled=false\n[plugins.third]\nenabled=false\n[plugins.third.settings]\nlegacy = true # manual\n",
+            concat!(
+                "[plugins.first]\nenabled=false\n[plugins.first.settings]\namount = 9 # user\n",
+                "[plugins.second]\nenabled=false\n",
+                "[plugins.third]\nenabled=false\n[plugins.third.settings]\nunrelated = true # manual\n",
+            ),
         )?;
         for id in ["first", "second", "third"] {
             fs::write(dir.join(format!("plugins/{id}.lua")), entry(id, &amount(5)))?;
@@ -355,17 +359,19 @@ mod tests {
         fs::write(dir.join("plugins/third.lua"), entry("third", &amount(12)))?;
         fs::write(witness, marker("witness", "rescanned"))?;
         wait_activity(&rx, "rescanned")?;
-        assert!(router.plugin_spec("first").unwrap().schema.is_empty());
+        let first = router.plugin_spec("first").unwrap();
+        assert!(first.schema.is_empty() && first.settings.is_empty());
         assert_eq!(
-            router.plugin_spec("third").unwrap().settings["amount"].as_integer(),
-            Some(12)
+            router.plugin_spec("third").unwrap().settings,
+            toml::toml! { amount = 12 }
         );
         drop(pinned);
         writers.config.flush()?;
         let source = fs::read_to_string(&config)?;
-        assert!(source.contains("legacy = true # manual"));
+        assert!(source.contains("amount = 9 # user"));
+        assert!(source.contains("unrelated = true # manual"));
         let saved: toml::Table = source.parse()?;
-        assert!(saved["plugins"]["first"].get("settings").is_none());
+        assert_eq!(saved["plugins"]["first"]["settings"]["amount"], 9.into());
         assert!(
             saved["plugins"]["third"]["settings"]
                 .get("amount")
@@ -570,17 +576,28 @@ mod tests {
         Ok(())
     }
 
-    struct TestCredentials(Credentials);
+    struct TestCredentials {
+        store: Credentials,
+        _lock: fs::File,
+    }
 
     impl Drop for TestCredentials {
         fn drop(&mut self) {
-            for slot in self.0.list().unwrap() {
-                self.0.delete(&slot).unwrap();
+            for slot in self.store.list().unwrap() {
+                self.store.delete(&slot).unwrap();
             }
         }
     }
 
     fn account_store() -> Result<(String, TestCredentials)> {
+        // 隔离 APPDATA 的子进程仍共享用户的 CredMan，并行写不同槽也可能读空。
+        // 持锁到清理结束；用例内的插件线程和配置写入线程仍并发执行。
+        let lock = fs::File::options()
+            .read(true)
+            .append(true)
+            .create(true)
+            .open(std::env::current_exe()?.with_extension("credman.lock"))?;
+        lock.lock()?;
         let plugin = format!(
             "test-account-{}-{}",
             std::process::id(),
@@ -590,7 +607,7 @@ mod tests {
         );
         let store = Credentials::for_plugin(&plugin)?;
         ensure!(store.list()?.is_empty(), "fixture credential collision");
-        Ok((plugin, TestCredentials(store)))
+        Ok((plugin, TestCredentials { store, _lock: lock }))
     }
 
     #[test]
@@ -599,7 +616,7 @@ mod tests {
             return Ok(());
         };
         let (plugin, cleanup) = account_store()?;
-        let store = &cleanup.0;
+        let store = &cleanup.store;
         fs::write(dir.join("plugins/secret.lua"), r#"--[[
 ==IslandPlugin==
 @id fixture-id
@@ -665,8 +682,15 @@ island.activity {id="ready"}
             return Ok(());
         };
         let (plugin, cleanup) = account_store()?;
-        let store = &cleanup.0;
-        for slot in ["token", "saved", "pending", "orphan", "earlier"] {
+        let store = &cleanup.store;
+        for slot in [
+            "token",
+            "saved",
+            "pending",
+            "orphan",
+            "earlier",
+            "protected",
+        ] {
             store.set(slot, b"private-fixture")?;
         }
         // 启动期间独占旧记录，退出时解锁。新旧两批待删槽都必须保留到下次启动。
@@ -699,7 +723,7 @@ island.preferences { mount=function(ctx)
     return p.page {tabs={{id="tab",title="test",children={p.action{label="remove",on_click="remove"}}}}}
   end, actions={remove=function()
     local ok, e = pcall(ctx.config.commit, {settings={name=""}, remove={
-      title="private-title", slots={"token","saved","pending","orphan"}}})
+      title="private-title", slots={"token","saved","pending","orphan","protected"}}})
     if not ok then assert(tostring(e):find("凭据仍在使用")) end
     island.activity {id=ok and "removed" or "blocked"}
   end}}
@@ -717,6 +741,13 @@ island.activity {id="ready"}
         assert!(session.action(ActionId::Named("remove".into()), None));
         wait_activity(&rx, "blocked")?;
         assert!(routes.diagnostics().undo.is_none());
+        // 未声明的嵌套引用也要阻止删除，不能因插件看不到它就清理对应凭据。
+        fs::write(
+            &path,
+            format!("{section}name='original'\ntoken='spare'\narchive.slot='protected'\n"),
+        )?;
+        assert!(session.action(ActionId::Named("remove".into()), None));
+        wait_activity(&rx, "blocked")?;
         fs::write(&path, format!("{section}name='original'\ntoken='spare'\n"))?;
         assert!(session.action(ActionId::Named("remove".into()), None));
         wait_activity(&rx, "removed")?;
@@ -759,7 +790,7 @@ island.activity {id="ready"}
             .read(true)
             .share_mode(1)
             .open(&backlog)?;
-        let repaired = format!("{section}token=''\nother='saved'\n");
+        let repaired = format!("{section}token=''\nother='saved'\narchive.slot='protected'\n");
         fs::write(&path, &repaired)?;
         supervisor.refresh_preferences();
         let limit = Instant::now() + Duration::from_secs(5);
@@ -778,7 +809,7 @@ island.activity {id="ready"}
         writers.config.overrides()?;
         assert!(!backlog.try_exists()?);
         assert!(routes.diagnostics().writer_error.is_none());
-        assert_eq!(store.list()?, ["pending", "saved", "token"]);
+        assert_eq!(store.list()?, ["pending", "protected", "saved", "token"]);
         supervisor.shutdown()?;
         Ok(())
     }
@@ -792,7 +823,7 @@ island.activity {id="ready"}
         const SLOT: &str = "account.1";
         const TOKEN: &str = "fixture-only-credential";
         let (plugin, cleanup) = account_store()?;
-        let store = &cleanup.0;
+        let store = &cleanup.store;
         let script = include_str!("../../../../sdk/examples/account.lua")
             .replace("example-account", &plugin)
             + r#"
@@ -967,7 +998,10 @@ island.activity {id = "ready"}
             return Ok(());
         };
         let file = dir.join("config.toml");
-        fs::write(&file, "# hand edited\r\n")?;
+        fs::write(
+            &file,
+            "# hand edited\r\n[plugins.roundtrip.settings]\r\nunrelated = 'keep' # manual\r\n",
+        )?;
         fs::write(
             dir.join("plugins/roundtrip.lua"),
             r#"--[[
@@ -982,9 +1016,17 @@ amount = { type="number", label="数量", default=5, min=1, max=99 }
 ==/Settings==
 ]]
 local function ack(id) island.activity { id=id, priority=24 } end
-island.on("settings", function(settings) ack("live-" .. settings.amount) end)
+assert(island.settings.unrelated == nil)
+island.on("settings", function(settings)
+  assert(settings.unrelated == nil)
+  ack("live-" .. settings.amount)
+end)
 island.preferences {
   mount = function(ctx)
+    assert(ctx.settings.unrelated == nil and ctx.config.get("unrelated") == nil)
+    assert(not pcall(ctx.config.set, "unrelated", "new"))
+    assert(not pcall(ctx.config.reset, "unrelated"))
+    assert(not pcall(ctx.config.commit, {settings={unrelated="new"}}))
     local p = island.prefs
     return {
       actions = {
@@ -1035,6 +1077,7 @@ ack("ready")
         writers.config.flush()?;
         let saved = fs::read_to_string(&file)?;
         assert!(saved.starts_with("# hand edited\r\n"));
+        assert!(saved.contains("unrelated = 'keep' # manual\r\n"));
         assert_eq!(
             saved.parse::<toml::Table>()?["plugins"]["roundtrip"]["settings"]["amount"]
                 .as_integer(),
@@ -1068,7 +1111,7 @@ ack("ready")
         assert!(recovered.writer_error.is_none());
         fs::write(
             &file,
-            "# repaired\r\n[plugins.roundtrip.settings]\r\namount = 18 # note\r\n",
+            "# repaired\r\n[plugins.roundtrip.settings]\r\namount = 18 # note\r\nunrelated = +42 # keep\r\n",
         )?;
         wait("live-18")?;
         assert!(supervisor.diagnostics().config_error.is_none());
@@ -1077,7 +1120,11 @@ ack("ready")
         writers.config.flush()?;
         let restored = fs::read_to_string(&file)?;
         assert!(restored.contains("# repaired") && restored.contains("# note"));
-        assert!(restored.parse::<toml::Table>()?.is_empty());
+        assert!(restored.contains("unrelated = +42 # keep\r\n"));
+        assert_eq!(
+            restored.parse::<toml::Table>()?,
+            toml::toml! { [plugins.roundtrip.settings] unrelated = 42 }
+        );
         assert_eq!(routes.generation("roundtrip").unwrap().handle, generation);
         drop(session);
         supervisor.shutdown()?;

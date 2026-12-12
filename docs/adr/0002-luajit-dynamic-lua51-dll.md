@@ -9,7 +9,7 @@
 
 ## Consequences
 
-- 插件语义是 Lua 5.1（+ LuaJIT 扩展）：无 `//` 整除、无原生 `utf8` 库（宿主提供 `island.utf8`），64 位整数用 FFI `int64_t`。
+- 插件语义是 Lua 5.1（+ LuaJIT 扩展）：无 `//` 整除，UTF-8 操作用官方库 `island.utf8`，64 位整数用 FFI `int64_t`。
 - 构建将 LuaJIT 2.1 固定在 `third_party/luajit`，经 `msvcbuild.bat`（动态 UCRT `/MD`）产出 `lua51.dll`/`lua51.lib`；`.cargo/config.toml` 统一注入 `LUA_INC`、`LUA_LIB`、`LUA_LIB_NAME=lua51`、`LUA_LINK=dylib`。`island-script` 的构建脚本将 DLL 复制到 `island.exe` 旁和 `deps`，向 Cargo 注册链接搜索目录，测试不依赖全局 `PATH` 或 `pkg-config`。
 - `island.exe`、`lua51.dll` 与插件 C 模块统一使用动态 UCRT（`/MD`），避免跨模块传递 `FILE*` 时 CRT 堆与句柄表分裂。
 - mlua 默认的安全模式会禁止加载 C 模块与 `ffi`，必须用 `Lua::unsafe_new_with` 创建 VM（见 ADR-0003）。

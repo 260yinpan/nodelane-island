@@ -31,91 +31,13 @@ resident = "always"
 ]]
 local media = require "island.media"
 local utf8 = require "island.utf8"
-local ui = island.ui
+local p = require "island.presentation"
+local ui, cfg = island.ui, island.settings
 local activity_id = "playback"
-local primary, secondary, tertiary = "#FFFFFFFF", "#EBEBF5B8", "#EBEBF58A"
+local color = p.color
 local act, presentation, tick, last_read_error
+local track_id = 0
 local toggle_details
-
--- Color::guarded_accent uses f32. Rounding can change both the 4.5 cutoff and an sRGB byte.
-local float = require("ffi").typeof("float")
-local function f32(value)
-    return tonumber(float(value))
-end
-
-local function linear(byte)
-    local c = byte / 255
-    if c <= 0.04045 then return c / 12.92 end
-    return ((c + 0.055) / 1.055) ^ 2.4
-end
-
-local function contrast_on_black(r, g, b)
-    local luminance = 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
-    return f32((luminance + 0.05) / 0.05)
-end
-
-local function chroma_limit(l)
-    return f32(1 - math.abs(f32(2 * l - 1)))
-end
-
-local function rgb_to_hsl(r, g, b)
-    local hi, lo = math.max(r, g, b), math.min(r, g, b)
-    local l, delta = f32(hi + lo) * 0.5, f32(hi - lo)
-    if delta == 0 then return 0, 0, l end
-
-    local function slope(a, b) return f32(f32(a - b) / delta) end
-    local h
-    if hi == r then h = f32(slope(g, b) % 6)
-    elseif hi == g then h = f32(slope(b, r) + 2)
-    else h = f32(slope(r, g) + 4) end
-    return f32(h / 6), math.min(1, f32(delta / chroma_limit(l))), l
-end
-
-local function hsl_to_rgb(h, s, l)
-    local c, hp = f32(chroma_limit(l) * s), f32(h * 6)
-    local x = f32(c * f32(1 - math.abs(f32(hp % 2 - 1))))
-    local m = f32(l - c * 0.5)
-    local function byte(v) return math.floor(f32(f32(v + m) * 255) + 0.5) end
-    local hi, mid, lo = byte(c), byte(x), byte(0)
-    if hp < 1 then return hi, mid, lo end
-    if hp < 2 then return mid, hi, lo end
-    if hp < 3 then return lo, hi, mid end
-    if hp < 4 then return lo, mid, hi end
-    if hp < 5 then return mid, lo, hi end
-    return hi, lo, mid
-end
-
-local function guarded_accent(accent)
-    local r = tonumber(accent:sub(2, 3), 16)
-    local g = tonumber(accent:sub(4, 5), 16)
-    local b = tonumber(accent:sub(6, 7), 16)
-    if contrast_on_black(r, g, b) >= 4.5 then return accent:sub(1, 7):upper() end
-
-    local h, s, l = rgb_to_hsl(f32(r / 255), f32(g / 255), f32(b / 255))
-    local lo, hi = math.max(f32(0.58), l), 1
-    r, g, b = hsl_to_rgb(h, s, lo)
-    if contrast_on_black(r, g, b) >= 4.5 then return string.format("#%02X%02X%02X", r, g, b) end
-    for _ = 1, 20 do
-        local mid = f32(lo + hi) * 0.5
-        if contrast_on_black(hsl_to_rgb(h, s, mid)) >= 4.5 then hi = mid else lo = mid end
-    end
-    return string.format("#%02X%02X%02X", hsl_to_rgb(h, s, hi))
-end
-
-local function normalize_settings(raw)
-    local accent, show_progress = raw.accent, raw.show_progress
-    if type(accent) ~= "string" or (#accent ~= 7 and #accent ~= 9) or not accent:match("^#%x+$") then
-        island.log.warn("Expected accent in #RRGGBB or #RRGGBBAA format. Using #30D158.")
-        accent = "#30D158"
-    end
-    if type(show_progress) ~= "boolean" then
-        island.log.warn("Expected a boolean for show_progress. Using true.")
-        show_progress = true
-    end
-    return { accent = guarded_accent(accent), show_progress = show_progress }
-end
-
-local cfg = normalize_settings(island.settings)
 
 local function fmt_time(seconds)
     return string.format("%d:%02d", math.floor(seconds / 60), math.floor(seconds % 60))
@@ -131,18 +53,18 @@ local function track_seed(s)
 end
 
 local function spectrum(s)
-    local color = s.playing and cfg.accent or tertiary
+    local tint = s.playing and cfg.accent or color.tertiary
     return ui.canvas(26, 22, function(g)
         for i = 0, 6 do
             local h = s.playing and heights[(i + s.seed) % 7 + 1] or 4
-            g:rect(i * 4, (22 - h) * 0.5, 2, h, { corner = 1, color = color })
+            g:rect(i * 4, (22 - h) * 0.5, 2, h, { corner = 1, color = tint })
         end
     end, { key = "spectrum" })
 end
 
 local cover_opts = {
-    compact  = { key = "cover", size = 20, corner = 6 },
-    minimal  = { key = "cover", size = 22, corner = 11 },
+    compact  = { key = "cover", size = p.size.cover, corner = 6 },
+    minimal  = { key = "cover", size = p.size.minimal, corner = 11 },
     expanded = { key = "cover", size = 56, corner = 16 },
 }
 
@@ -159,32 +81,27 @@ local function decode_cover(bytes)
     return images
 end
 
-local function music_icon(size, color)
-    return ui.symbol("Music", { key = "cover_icon", size = size, color = color })
-end
-
-local function badge()
-    return ui.zstack { align = "center",
-        ui.canvas(56, 56, function(g)
-            g:rect(0, 0, 56, 56, { corner = 16, color = cfg.accent .. "33" })
-        end),
-        music_icon(24, cfg.accent),
-    }
-end
-
-local col_w = (340 - 20) / 3
-local control_frame = { w = col_w, h = 38 }
-local function control(key, name, size, enabled, action, accent)
-    local glyph = ui.symbol(name, { size = size, color = enabled and (accent or primary) or "#FFFFFF40" })
-    if enabled then
-        return ui.button(glyph, action, { key = key, frame = control_frame, accent = accent })
-    end
-    return ui.zstack { key = key .. "_off", frame = control_frame, glyph }
-end
-
 local function show_timeline(s)
     return cfg.show_progress and s.details and s.duration > 0
 end
+
+local function same_track(a, b)
+    return a.session_id == b.session_id and a.app_id == b.app_id
+        and a.title == b.title and a.artist == b.artist and a.album == b.album
+end
+
+local function control(command)
+    return function()
+        local state = act.state
+        local ok, err = command(state)
+        if err then island.log.warn(err) end
+        -- 只反馈命令结果，播放状态等播放器事件确认。
+        local failed = not ok
+        if state.control_failed ~= failed then act:set { control_failed = failed } end
+    end
+end
+local prev_track, next_track = control(media.previous), control(media.next)
+local play, pause, toggle = control(media.play), control(media.pause), control(media.toggle)
 
 local function view(s)
     local title = s.title ~= "" and s.title or "正在播放"
@@ -192,21 +109,26 @@ local function view(s)
     local bars = spectrum(s)
     local trailing = bars
     if cfg.show_progress and s.duration > 0 then
-        trailing = ui.button(bars, toggle_details, { key = "toggle_details", frame = { w = 36, h = 36 } })
+        trailing = ui.button(bars, toggle_details, { key = s.details and "fold" or "expand" })
     end
-    local bottom = ui.hstack { spacing = 10, align = "center",
-        control("prev", "Previous", 16, s.can_previous, media.previous),
-        control("play", s.playing and "Pause" or "Play", 20, s.can_toggle, media.toggle, cfg.accent),
-        control("next", "Next", 16, s.can_next, media.next),
+    -- 优先发明确的播放或暂停命令；有些播放器只提供切换。
+    local command = s.can_toggle and toggle or nil
+    if s.playing and s.can_pause then command = pause end
+    if not s.playing and s.can_play then command = play end
+    local bottom = p.actions {
+        { key = track_id .. ":prev", icon = "Previous", disabled = not s.can_previous, on_click = s.can_previous and prev_track or nil },
+        { key = track_id .. (s.playing and ":pause" or ":play"), icon = s.playing and "Pause" or "Play", size = 20,
+          disabled = not command, on_click = command, accent = cfg.accent },
+        { key = track_id .. ":next", icon = "Next", disabled = not s.can_next, on_click = s.can_next and next_track or nil },
     }
     local timeline = show_timeline(s)
     if timeline then
-        bottom = ui.vstack { spacing = 8, align = "start",
-            ui.progress(math.min(1, math.max(0, s.position / s.duration)), { key = "bar", color = cfg.accent }),
-            ui.hstack { spacing = 8, align = "center",
-                ui.text(fmt_time(s.position), { key = "pos", style = "caption", color = tertiary, transition = "numeric" }),
+        bottom = ui.vstack { spacing = p.gap.controls, align = "start",
+            ui.progress(s.position / s.duration, { key = "bar", color = cfg.accent }),
+            ui.hstack { spacing = p.gap.controls,
+                ui.text(fmt_time(s.position), { key = "pos", style = "caption", color = color.tertiary, transition = "numeric" }),
                 ui.spacer(0),
-                ui.text(fmt_time(s.duration), { key = "dur", style = "caption", color = tertiary, transition = "blur" }),
+                ui.text(fmt_time(s.duration), { key = "dur", style = "caption", color = color.tertiary, transition = "blur" }),
             },
             ui.spacer(0),
             bottom,
@@ -214,20 +136,17 @@ local function view(s)
     end
     return {
         compact = {
-            leading = ui.hstack { spacing = 6, align = "center",
-                s.images.compact or music_icon(16, cfg.accent),
-                ui.text(title, { key = "title", style = "label", color = primary, lines = 1, transition = "blur" }),
+            leading = ui.hstack { spacing = p.gap.inline,
+                s.images.compact or ui.symbol("Music", { key = "cover_icon", color = cfg.accent }),
+                ui.text(title, { key = "title", color = color.primary, transition = "blur" }),
             },
             trailing = bars,
         },
-        minimal = s.images.minimal or music_icon(16, s.playing and cfg.accent or secondary),
+        minimal = s.images.minimal or ui.symbol("Music", { key = "cover_icon", color = s.playing and cfg.accent or color.secondary }),
         expanded = {
             size = timeline and "l" or "m",
-            leading = s.images.expanded or badge(),
-            center = ui.vstack { spacing = 2, align = "start",
-                ui.text(title, { key = "title", style = "title", color = primary, lines = 1, transition = "blur" }),
-                ui.text(artist, { key = "artist", style = "subtitle", color = secondary, lines = 1, transition = "blur" }),
-            },
+            leading = s.images.expanded or p.badge("Music", cfg.accent, "cover_icon"),
+            center = p.titles(title, s.control_failed and "播控失败，请在播放器中重试" or artist),
             trailing = trailing,
             bottom = bottom,
         },
@@ -280,6 +199,9 @@ local function refresh(details, accent_changed)
     end
     last_read_error = nil
     local previous = act and act.state
+    -- 曲目或播放器切换后，拒绝上一首的迟到点击；同曲进度更新保留动作身份。
+    if not previous or not same_track(previous, s) then track_id = track_id + 1 end
+    s.control_failed = false
     if details == nil then details = not previous or previous.details end
     s.details = details
     s.seed = track_seed(s)
@@ -324,8 +246,7 @@ island.on("presentation", function(id, p)
         stop_tick()
     end
 end)
-island.on("settings", function(raw)
-    local new_cfg = normalize_settings(raw)
+island.on("settings", function(new_cfg)
     local accent_changed = cfg.accent ~= new_cfg.accent
     cfg = new_cfg
     if not act then return end

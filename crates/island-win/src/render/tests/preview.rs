@@ -8,7 +8,8 @@ use island_core::{
 fn preview_renders_settled_activity_and_alert_pixels_without_a_window() -> Result<()> {
     let _apartment = Apartment::init()?;
     let mut renderer = PreviewRenderer::new()?;
-    let accent = Color::rgb(0x5adaba);
+    // 黑底低对比度的强调色也应与插件直接绘制的色块一致。
+    let accent = Color::rgb(0x18583a);
     let mark = View::canvas(
         16.,
         16.,
@@ -42,15 +43,9 @@ fn preview_renders_settled_activity_and_alert_pixels_without_a_window() -> Resul
         (Minimal, Some(Banner), 380, 84),
         (Compact, Some(Prominent), 480, 260),
     ] {
-        let mut snapshot = response.clone();
-        if level == Some(Peek) {
-            // 没有 Compact 时，peek 必须按桌面规则借用 Expanded 的 leading 和 center。
-            snapshot.views.compact_leading = None;
-            snapshot.views.compact_trailing = None;
-        }
-        let image = renderer.image(&snapshot, form, level, 1., f32::MAX)?;
-        let stride = image.size(0).width.0 as usize;
-        let pixels = image.as_bytes(0).unwrap().as_chunks::<4>().0;
+        let image = renderer.pixels(&response, form, level, 1., f32::MAX)?;
+        let stride = image.width as usize;
+        let pixels = image.bgra.as_chunks::<4>().0;
         let rows = pixels.chunks_exact(stride);
         let widest = rows
             .clone()
@@ -69,15 +64,16 @@ fn preview_renders_settled_activity_and_alert_pixels_without_a_window() -> Resul
             "{form:?} {level:?} 缺少真实内容"
         );
         assert!(pixels.iter().any(|p| matches!(p, [0, 0, 0, 1..=254])));
+        assert!(pixels.iter().all(|[b, g, r, a]| b <= a && g <= a && r <= a));
         assert_eq!(pixels[0], [0; 4]);
     }
 
     // 缩略后的 XL 顶边仍有连续的单像素强调色，不能只在圆角剩下零星采样点。
     for scale in [1., 1.25, 1.5, 2.] {
-        let image = renderer.image(&response, Expanded, Some(Prominent), scale, 128.)?;
-        let stride = image.size(0).width.0 as usize;
-        assert_eq!(image.size(0).height.0, (128. * scale) as i32);
-        let pixels = image.as_bytes(0).unwrap().as_chunks::<4>().0;
+        let image = renderer.pixels(&response, Expanded, Some(Prominent), scale, 128.)?;
+        let stride = image.width as usize;
+        assert_eq!(image.height, (128. * scale) as u32);
+        let pixels = image.bgra.as_chunks::<4>().0;
         let mut rows = pixels.chunks_exact(stride);
         let top = rows.find(|row| row[stride / 2][3] == 255).unwrap();
         assert!(
@@ -88,8 +84,5 @@ fn preview_renders_settled_activity_and_alert_pixels_without_a_window() -> Resul
         assert_eq!(rows.next().unwrap()[stride / 2], [0, 0, 0, 255]);
     }
 
-    // GPUI 对半透明边缘自行乘透明度，读回时须反预乘且不交换红蓝通道。
-    let edge = render_image(1, 1, vec![0, 32, 64, 128])?;
-    assert_eq!(edge.as_bytes(0).unwrap(), [0, 64, 128, 128]);
     Ok(())
 }

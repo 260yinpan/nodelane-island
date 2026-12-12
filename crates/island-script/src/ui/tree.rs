@@ -1,6 +1,6 @@
 use super::options::Options;
 use island_core::{
-    activity::{ActivityViews, ExpandedSize, ExpandedViews, Presentation},
+    activity::{ActivityViews, ExpandedSize, ExpandedViews},
     layout::{Identity, NodeId, Slot, ViewPath},
     view::{Align, Color, Common, Key, Stack, View, ViewKind},
 };
@@ -21,7 +21,7 @@ enum Kind {
         spacing: f32,
         align: Align,
     },
-    Button(Option<Color>),
+    Button(Option<Color>, u64),
 }
 
 pub(super) fn leaf(lua: &Lua, opts: &Options, kind: ViewKind) -> Result<AnyUserData> {
@@ -73,10 +73,11 @@ pub(super) fn stack(lua: &Lua, args: Table, build: fn(Stack) -> ViewKind) -> Res
 pub(super) fn button(
     lua: &Lua,
     (child, click, opts): (AnyUserData, Function, Options),
+    generation: u64,
 ) -> Result<AnyUserData> {
     let element = lua.create_any_userdata(Element {
         common: opts.common()?,
-        kind: Kind::Button(opts.color("accent")?),
+        kind: Kind::Button(opts.color("accent")?, generation),
     })?;
     element.set_user_value(view_arg(child)?)?;
     element.set_nth_user_value(2, click)?;
@@ -99,29 +100,12 @@ impl Buttons {
                 .0
                 .iter()
                 .find(|c| c.identity.is_none() && &c.path == path),
-            // A keyed group can move while the click is in flight. The same identity can
-            // also occur in Compact and Expanded, each with its own callback.
             NodeId::Stable(id) => self
                 .0
                 .iter()
-                .filter(|c| c.identity.as_ref() == Some(id))
-                .min_by_key(|c| {
-                    (
-                        presentation(c.path.slot) != presentation(path.slot),
-                        c.path.slot != path.slot,
-                        &c.path != path,
-                    )
-                }),
+                .find(|c| c.identity.as_ref() == Some(id) && c.path.same_scope(path)),
         }?;
         Some(callback.click.clone())
-    }
-}
-
-fn presentation(slot: Slot) -> Presentation {
-    match slot {
-        Slot::CompactLeading | Slot::CompactTrailing | Slot::Overflow => Presentation::Compact,
-        Slot::Minimal => Presentation::Minimal,
-        Slot::Leading | Slot::Center | Slot::Trailing | Slot::Bottom => Presentation::Expanded,
     }
 }
 
@@ -174,7 +158,7 @@ impl Snapshot {
                     align: *align,
                 })
             }
-            Kind::Button(accent) => {
+            Kind::Button(accent, generation) => {
                 self.buttons.0.push(Callback {
                     identity: match &element.common.key {
                         Some(_) => key.cloned().map(Identity::Key),
@@ -185,6 +169,7 @@ impl Snapshot {
                     path: ViewPath {
                         slot,
                         children: self.path.as_slice().into(),
+                        generation: *generation,
                     },
                     click: value.nth_user_value(2)?,
                 });
@@ -194,6 +179,7 @@ impl Snapshot {
                 ViewKind::Button {
                     child: Box::new(child),
                     accent: *accent,
+                    generation: *generation,
                 }
             }
         };
@@ -234,4 +220,37 @@ pub(crate) fn views(table: Table) -> Result<(ActivityViews, Buttons)> {
         },
         tree.buttons,
     ))
+}
+
+// 用户可随时切换打扰等级；发布和预览都必须有对应内容，不能从另一种呈现拼凑。
+pub(crate) fn validate_alert(views: &ActivityViews) -> Result<()> {
+    // 只验证结构，不根据颜色、透明度或文案猜测作者意图。
+    fn content(view: &View) -> bool {
+        match &view.kind {
+            ViewKind::Spacer { .. } => false,
+            ViewKind::HStack(s) | ViewKind::VStack(s) | ViewKind::ZStack(s) => {
+                s.children.iter().any(content)
+            }
+            ViewKind::Button { child, .. } => content(child),
+            ViewKind::Text(t) => !t.content.is_empty(),
+            ViewKind::Canvas(c) => !c.ops.is_empty(),
+            _ => true,
+        }
+    }
+    let expanded = &views.expanded;
+    let compact = [&views.compact_leading, &views.compact_trailing]
+        .into_iter()
+        .flatten()
+        .any(content);
+    let top = [&expanded.leading, &expanded.center, &expanded.trailing]
+        .into_iter()
+        .flatten()
+        .any(content);
+    let bottom = expanded.size != ExpandedSize::S && expanded.bottom.as_ref().is_some_and(content);
+    if !compact || !(top || bottom) {
+        return Err(Error::runtime(
+            "Alert requires both compact and expanded content",
+        ));
+    }
+    Ok(())
 }

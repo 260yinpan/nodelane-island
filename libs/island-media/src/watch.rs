@@ -247,7 +247,7 @@ fn listen(stop: &Event, added: &Event, shared: &Shared, host: Host) -> Result<()
             Ok(())
         };
         let value = binding.and_then(|()| match &bound {
-            Some(bound) => media::snapshot(&bound.source, &wait, &mut track),
+            Some(bound) => media::snapshot(&manager.source, &bound.source, &wait, &mut track),
             None => Ok(None),
         });
         if stop.signaled() {
@@ -338,6 +338,10 @@ mod tests {
         let mut artwork = next_track();
         Arc::get_mut(&mut artwork.track).unwrap().cover = None;
         publish(artwork, 6);
+        let mut same_track = next_track();
+        Arc::get_mut(&mut same_track.track).unwrap().cover = None;
+        same_track.source = media::Source::Fixture(2);
+        publish(same_track, 7);
     }
 
     #[test]
@@ -356,7 +360,7 @@ mod tests {
                 added: added.clone(),
                 thread: None,
             }),
-            ..Module::new(None)
+            ..Module::new(None)?
         };
         shared.add(c"media".to_owned());
         let notified = Cell::new(false);
@@ -369,21 +373,25 @@ mod tests {
             "startup failure still delivers the first notification"
         );
         assert!(shared.read().is_none());
-        let recovered = module.current(|_| Ok(Some(state("paused", 0, 0))));
+        let recovered = module.current(|_, _| Ok(Some(state("paused", 0, 0))));
         assert!(matches!(&*recovered, Ok(Some(s)) if s.status == "paused"));
         assert_eq!(
             wait_for([&added], 0)?,
             0,
             "live query should wake the listener"
         );
-        shared.publish(Ok(None), |_| true);
-        let cached = module.current(|_| panic!("ready cache queried the system"));
-        assert!(matches!(&*cached, Ok(None)));
+        let playing = state("playing", 0, 0);
+        module.bind(Some(&playing.source));
+        shared.publish(Ok(Some(playing)), |_| true);
+        let cached = module.current(|_, _| panic!("ready cache queried the system"));
+        assert!(matches!(&*cached, Ok(Some(s)) if s.status == "playing"));
         shared.publish(Err(E_FAIL.into()), |_| true);
-        assert!(
-            shared.read().is_none(),
-            "disconnection invalidates the last snapshot"
-        );
+        let current = module.current(|_, previous| match previous {
+            Some(_) => Err(E_FAIL.into()),
+            None => Ok(None),
+        });
+        assert!(matches!(&*current, Ok(None)));
+        assert_eq!(wait_for([&added], 0)?, 0, "断连后首次回读应恢复监听");
         Ok(())
     }
 }
