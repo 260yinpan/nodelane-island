@@ -4,6 +4,7 @@ use crate::{
     HostError, PluginHost, PluginRouter, PluginSpec,
     crash::CrashState,
     discovery::{discover_watching, same_settings},
+    host::Generation,
     mailbox::Retirement,
     shadow,
     watch::{Change, Changes, Notifications, Wake, WatchSet},
@@ -37,13 +38,13 @@ pub struct RuntimePaths {
 struct Initializers {
     pending: Vec<Arc<str>>,
     started: usize,
-    retry: Option<Arc<str>>,
+    retry: bool,
 }
 
 pub(crate) struct Session {
     pub crash: CrashState,
-    // Ordered by entry into top-level code. None closes the one-shot health window.
-    initializing: Mutex<Option<Initializers>>,
+    // 每个待完成代次独占一个标记，健康窗关闭后迟到的完成事件失效。
+    initializing: Mutex<Initializers>,
     // An abandoned thread retains this lease. Even a second supervisor in the
     // same process must not sweep its generation while it might still be in Lua.
     pub shadow_lease: Arc<File>,
@@ -68,48 +69,53 @@ impl Session {
         }
         Ok(Self {
             crash,
-            initializing: Mutex::new(Some(Initializers::default())),
+            initializing: Mutex::default(),
             shadow_lease: Arc::new(lease),
         })
     }
 
-    fn begin(self: &Arc<Self>, id: &str, ready: mpsc::Sender<()>) -> io::Result<Initialization> {
-        let mut initializing = self.initializing.lock().expect("startup markers");
-        self.crash.mark_initializing(id)?;
-        let batch = initializing.get_or_insert_with(Initializers::default);
+    fn begin(self: &Arc<Self>, id: &str, retry: bool) -> io::Result<Initialization> {
+        let mut batch = self.initializing.lock().expect("startup markers");
+        // 没有线程归因时只记录唯一候选；并发执行时不能按启动顺序猜测肇事插件。
+        if retry || batch.pending.is_empty() {
+            self.crash.mark_initializing(id)?;
+        } else if batch.pending.len() == 1 {
+            self.crash.awaiting_health()?;
+        }
         let id: Arc<str> = id.into();
-        batch.pending.push(id.clone());
+        let token = Arc::downgrade(&id);
+        batch.pending.push(id);
         batch.started += 1;
+        batch.retry = retry;
         Ok(Initialization {
             session: Arc::downgrade(self),
-            id,
-            ready,
+            token,
         })
     }
 
-    fn finished(&self, id: &str) -> io::Result<()> {
-        let mut initializing = self.initializing.lock().expect("startup markers");
-        if let Some(batch) = &mut *initializing {
-            let current = batch.pending.last().is_some_and(|last| &**last == id);
-            batch.pending.retain(|pending| &**pending != id);
-            if current {
-                return match batch.pending.last().or(batch.retry.as_ref()) {
-                    // begin already persisted this retry. Keep its marker continuously
-                    // readable until the new five-second health window expires.
-                    Some(marker) if marker.as_ref() == id => Ok(()),
-                    Some(other) => self.crash.mark_initializing(other),
-                    // Preserve the sole startup candidate through the five-second window.
-                    None if batch.started == 1 => Ok(()),
-                    None => self.crash.awaiting_health(),
-                };
-            }
+    fn finished(&self, id: &str) {
+        let mut batch = self.initializing.lock().expect("startup markers");
+        let Some(index) = batch.pending.iter().position(|p| &**p == id) else {
+            return;
+        };
+        batch.pending.swap_remove(index);
+        // 唯一启动项和用户显式重试的标记保留整个健康窗，不被其他代次的完成事件覆盖。
+        if batch.retry || batch.started == 1 {
+            return;
         }
-        Ok(())
+        let result = match &batch.pending[..] {
+            [other] => self.crash.mark_initializing(other),
+            [] => self.crash.awaiting_health(),
+            _ => return,
+        };
+        if let Err(error) = result {
+            tracing::error!(plugin = id, %error, "recording completed plugin initialization");
+        }
     }
 
     fn healthy(&self) -> io::Result<()> {
         let mut initializing = self.initializing.lock().expect("startup markers");
-        *initializing = None;
+        *initializing = Initializers::default();
         self.crash.clear_initializing()
     }
 }
@@ -117,18 +123,16 @@ impl Session {
 /// Dropped on return from top-level Lua, including errors and failed starts.
 pub(crate) struct Initialization {
     session: Weak<Session>,
-    id: Arc<str>,
-    ready: mpsc::Sender<()>,
+    pub token: Weak<str>,
 }
 
 impl Drop for Initialization {
     fn drop(&mut self) {
         if let Some(session) = self.session.upgrade()
-            && let Err(error) = session.finished(&self.id)
+            && let Some(id) = self.token.upgrade()
         {
-            tracing::error!(plugin = %self.id, %error, "recording completed plugin initialization");
+            session.finished(&id);
         }
-        let _ = self.ready.send(());
     }
 }
 
@@ -321,6 +325,25 @@ struct Coordinator {
     hotkey: Option<HotkeyConfig>,
 }
 
+struct Launch {
+    spec: PluginSpec,
+    dir: PathBuf,
+    generation: u64,
+}
+
+enum Start {
+    Startup,
+    Retry,
+    Enable,
+    Reload,
+}
+
+#[derive(Default)]
+struct Batch {
+    reloads: Vec<Launch>,
+    retiring: Vec<(Generation, Option<Launch>)>,
+}
+
 impl Coordinator {
     fn run(&mut self, armed: mpsc::Sender<()>) -> Result<(), HostError> {
         let config = std::path::absolute(&self.paths.config_dir)?;
@@ -348,14 +371,14 @@ impl Coordinator {
                 )));
         }
         self.rescan(true, true);
-        let mut healthy = self
+        let mut healthy = (self
             .session
             .initializing
             .lock()
             .expect("startup markers")
-            .as_ref()
-            .filter(|batch| batch.started > 0)
-            .map(|_| Instant::now() + Duration::from_secs(5));
+            .started
+            > 0)
+        .then(|| Instant::now() + Duration::from_secs(5));
         loop {
             match self.changes.wait(healthy) {
                 Wake::Stop => return Ok(()),
@@ -371,14 +394,9 @@ impl Coordinator {
                     };
                     if self.session.crash.release(&id) {
                         self.host.router.diagnostics.quarantine(None);
-                        self.session
-                            .initializing
-                            .lock()
-                            .expect("startup markers")
-                            .get_or_insert_with(Initializers::default)
-                            .retry = Some(id.as_str().into());
-                        if let Err(error) =
-                            self.apply(spec, &Changes::default(), true, true, Instant::now())
+                        if let Err(error) = self
+                            .prepare(spec)
+                            .and_then(|launch| self.start(launch, Start::Retry))
                         {
                             self.launch_error(&id, &error);
                         }
@@ -479,8 +497,9 @@ impl Coordinator {
                 .control(Input::FullscreenHide(found.fullscreen_hide));
             self.fullscreen_hide = Some(found.fullscreen_hide);
         }
+        let mut batch = Batch::default();
         for id in removed {
-            self.unload(&id);
+            self.unload(&id, &mut batch);
             self.host.forget(&id);
         }
         self.host.router.diagnostics.scanned(&mut found);
@@ -490,11 +509,37 @@ impl Coordinator {
             }
             let id = spec.id.clone();
             self.host.router.diagnostics.remember(&spec);
-            if let Err(error) = self.apply(spec, &edits, config_changed, startup, started) {
+            if let Err(error) =
+                self.apply(spec, &edits, config_changed, startup, started, &mut batch)
+            {
                 self.launch_error(&id, &error);
-                tracing::warn!(plugin = %id, %error, "updating plugin generation");
             }
         }
+        // 影子拷贝可能等待链接器释放文件。全部准备完再发 Reload，避免占用其他 Activity 的宽限期。
+        for launch in batch.reloads {
+            let id = &launch.spec.id;
+            let old = self
+                .host
+                .transition(
+                    id,
+                    Retirement::Reload,
+                    [self.policy(&launch.spec), Input::Reload(id.as_str().into())],
+                )
+                .expect("running generation belongs to the coordinator");
+            self.session.finished(id);
+            batch.retiring.push((old, Some(launch)));
+        }
+        if self.changes.stopped() {
+            self.retire_all(&mut batch.retiring);
+        }
+        Generation::finish_batch(batch.retiring, |next| {
+            if let Some(launch) = next {
+                let id = launch.spec.id.clone();
+                if let Err(error) = self.start(launch, Start::Reload) {
+                    self.launch_error(&id, &error);
+                }
+            }
+        });
         self.reload_all = false;
         self.reload_plugins.clear();
         self.host.router.diagnostics.scan_complete(true);
@@ -504,6 +549,7 @@ impl Coordinator {
     }
 
     fn launch_error(&self, id: &str, error: &HostError) {
+        tracing::warn!(plugin = id, %error, "updating plugin generation");
         self.host
             .router
             .diagnostics
@@ -541,13 +587,14 @@ impl Coordinator {
         config_changed: bool,
         startup: bool,
         scan_start: Instant,
+        batch: &mut Batch,
     ) -> Result<(), HostError> {
         let old = self.host.plugins().iter().find(|p| p.id == spec.id);
         let running = self.host.generation(&spec.id);
         if !spec.policy.enabled || self.session.crash.suspect() == Some(&spec.id) {
             let publish_policy = config_changed || old.is_none();
             if running.is_some() {
-                self.unload(&spec.id);
+                self.unload(&spec.id, batch);
             }
             if publish_policy {
                 self.host.out.control(self.policy(&spec));
@@ -587,6 +634,23 @@ impl Coordinator {
             return Ok(());
         }
 
+        // 先验证本代入口与整套影子拷贝，准备失败时旧代继续服务。
+        let launch = self.prepare(spec)?;
+        if running.is_none() {
+            return self.start(
+                launch,
+                if startup {
+                    Start::Startup
+                } else {
+                    Start::Enable
+                },
+            );
+        }
+        batch.reloads.push(launch);
+        Ok(())
+    }
+
+    fn prepare(&mut self, spec: PluginSpec) -> Result<Launch, HostError> {
         self.generation = self
             .generation
             .checked_add(1)
@@ -606,23 +670,32 @@ impl Coordinator {
                 self.changes.changed_path(spec.source.clone());
             }
         })?;
-        let (ready, initialized) = mpsc::channel();
+        Ok(Launch {
+            spec,
+            dir,
+            generation: self.generation,
+        })
+    }
+
+    fn start(&mut self, launch: Launch, kind: Start) -> Result<(), HostError> {
+        let Launch {
+            spec,
+            dir,
+            generation,
+        } = launch;
+        if self.changes.stopped() {
+            remove_shadow(&dir);
+            return Ok(());
+        }
         let id = spec.id.clone();
         let result = (|| {
-            let init = if startup {
-                Some(self.session.begin(&spec.id, ready)?)
-            } else {
-                None
+            let init = match kind {
+                Start::Startup => Some(self.session.begin(&id, false)?),
+                Start::Retry => Some(self.session.begin(&id, true)?),
+                Start::Enable | Start::Reload => None,
             };
-            if running.is_some() {
-                self.host.transition(
-                    &spec.id,
-                    Retirement::Reload,
-                    [self.policy(&spec), Input::Reload(spec.id.as_str().into())],
-                );
-                self.host
-                    .stop(&spec.id, Duration::from_secs(1), Retirement::Reload);
-            } else {
+            // 重载的策略已与旧代输出撤销、Reload 在同一把邮箱锁内发布。
+            if !matches!(kind, Start::Reload) {
                 self.host.out.control(self.policy(&spec));
             }
             // SAFETY: The installed or explicitly trusted runtime paths supply this
@@ -632,30 +705,34 @@ impl Coordinator {
         if result.is_err() {
             remove_shadow(&dir);
         } else {
-            tracing::info!(plugin = %id, generation = self.generation, "plugin generation started");
-            if startup {
-                // Mark plugins in execution order. A stuck top-level chunk must not keep
-                // healthy siblings from starting; the wait has one deadline and no polling.
-                let _ = initialized.recv_timeout(Duration::from_secs(1));
-            }
+            tracing::info!(plugin = %id, generation, "plugin generation started");
         }
         result
     }
 
-    fn unload(&mut self, id: &str) {
-        self.host
-            .transition(id, Retirement::Unload, [Input::Unload(id.into())]);
-        self.host.unload(id);
+    fn unload(&mut self, id: &str, batch: &mut Batch) {
+        if let Some(old) = self
+            .host
+            .transition(id, Retirement::Unload, [Input::Unload(id.into())])
+        {
+            self.session.finished(id);
+            batch.retiring.push((old, None));
+        }
+    }
+
+    fn retire_all(&mut self, batch: &mut Vec<(Generation, Option<Launch>)>) {
+        let ids: Vec<_> = self.host.plugins().iter().map(|p| p.id.clone()).collect();
+        for id in ids {
+            if let Some(old) = self.host.transition(&id, Retirement::Unload, []) {
+                batch.push((old, None));
+            }
+        }
     }
 
     fn stop(&mut self) {
-        let ids: Vec<_> = self.host.plugins().iter().map(|p| p.id.clone()).collect();
-        for id in &ids {
-            self.host.retire(id, Retirement::Unload);
-        }
-        for id in ids {
-            self.host.unload(&id);
-        }
+        let mut batch = Vec::new();
+        self.retire_all(&mut batch);
+        Generation::finish_batch(batch, |_| {});
         if let Err(error) = self.session.healthy() {
             tracing::error!(%error, "clearing plugin initialization on orderly shutdown");
         }

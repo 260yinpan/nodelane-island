@@ -65,8 +65,7 @@ fn dll_rebuilt_during_invalid_configuration_is_reloaded_on_recovery() {
     let valid = "idle_visible = true";
     fs::write(&config, valid).unwrap();
     let rt = Runtime::open(&root.0);
-    let startup = rt.until(|i| upsert(i, "untouched", 15));
-    assert!(startup.iter().any(|i| upsert(i, "native", 1)));
+    rt.until_upserts(&[("native", 1), ("untouched", 15)]);
     let generation = |id| rt.routes.generation(id).unwrap().handle;
     let old = generation("native");
     let untouched = generation("untouched");
@@ -96,11 +95,14 @@ fn dll_rebuilt_during_invalid_configuration_is_reloaded_on_recovery() {
     assert_ne!(current, old);
     assert_eq!(generation("untouched"), untouched);
 
-    // Policies are published in plugin id order. By the time untouched is
-    // configured again, native has consumed the deferred edit exactly once.
+    // 未换代的策略按发现顺序发出；若重复消费 DLL 编辑，native 会推迟到批量交接时才配置。
     fs::write(&config, "idle_visible = false").unwrap();
     rt.until(|i| matches!(i, Input::IdleVisible(false)));
-    rt.until(|i| matches!(i, Input::Configure(id, _) if &**id == "untouched"));
+    let seen = rt.until(|i| matches!(i, Input::Configure(id, _) if &**id == "untouched"));
+    assert!(
+        seen.iter()
+            .any(|i| matches!(i, Input::Configure(id, _) if &**id == "native"))
+    );
     assert_eq!(generation("native"), current);
 }
 

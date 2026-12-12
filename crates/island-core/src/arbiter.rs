@@ -564,7 +564,9 @@ impl Arbiter {
             .values_mut()
             .filter(|a| a.snapshot.id.plugin.as_ref() == plugin)
         {
-            a.grace = Some(now.saturating_add(Duration::from_secs(1)));
+            // 只有同 ID 的新快照能接管 Activity；连续重载不能给无人接管的旧快照续期。
+            a.grace
+                .get_or_insert(now.saturating_add(Duration::from_secs(1)));
         }
         self.alerts
             .retain(|a| a.snapshot.id.plugin.as_ref() != plugin);

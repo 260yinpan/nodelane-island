@@ -98,6 +98,26 @@ fn priority_overrides_reorder_the_dock_and_reload_preserves_surviving_arrivals()
 }
 
 #[test]
+fn consecutive_reloads_only_give_republished_activities_a_new_grace_period() {
+    let mut arbiter = Arbiter::default();
+    for name in ["kept", "lost"] {
+        arbiter.command(activity(id(name), "default", 1), ms(0));
+    }
+    arbiter.reload("test", ms(100));
+    arbiter.command(activity(id("kept"), "default", 2), ms(500));
+    arbiter.reload("test", ms(850));
+    assert_eq!(arbiter.next_deadline(), Some(ms(1100)));
+    arbiter.expire(ms(1100));
+    assert!(arbiter.activity(&id("lost")).is_none());
+    assert_eq!(arbiter.activity(&id("kept")).unwrap().priority, 2);
+    assert_eq!(arbiter.next_deadline(), Some(ms(1850)));
+    arbiter.command(activity(id("kept"), "default", 3), ms(1849));
+    arbiter.expire(ms(1850));
+    assert_eq!(arbiter.activity(&id("kept")).unwrap().priority, 3);
+    assert_eq!(arbiter.next_deadline(), None);
+}
+
+#[test]
 fn implicit_channels_wrong_kind_and_independent_defaults_resolve_before_display() {
     let mut policy = levels(&[("headsup", InterruptionLevel::Peek)]);
     policy.overrides.insert(

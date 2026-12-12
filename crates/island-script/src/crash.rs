@@ -20,7 +20,7 @@ use std::{
     ptr,
     rc::Rc,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicPtr, Ordering},
     },
 };
@@ -40,6 +40,30 @@ const INITIALIZING: &str = "initializing.plugin";
 // Native const TLS on Windows x64. A new OS thread cannot inherit the old
 // thread's table index even if Windows gives it the same thread ID.
 thread_local! { static THREAD_SLOT: Cell<Option<usize>> = const { Cell::new(None) }; }
+
+// ExitProcess 不经过异常过滤器。Windows 只在发起退出的线程上运行 TLS 析构；
+// 用仍在健康窗内的初始化标记精确归因，不能等待已被系统终止的其他线程释放锁。
+pub(crate) fn watch_initializer(token: Weak<str>) {
+    struct Interrupted(Weak<str>);
+    impl Drop for Interrupted {
+        fn drop(&mut self) {
+            let Some(id) = self.0.upgrade() else { return };
+            filter::with_target(|target, _| {
+                if let Ok(mut file) = target.initializing.try_lock()
+                    && file.set_len(0).is_ok()
+                    && file.rewind().is_ok()
+                    && file.write_all(id.as_bytes()).is_ok()
+                    && file.write_all(b"\n").is_ok()
+                {
+                    return;
+                }
+                target.record_thread();
+            });
+        }
+    }
+    thread_local! { static INIT: Cell<Option<Interrupted>> = const { Cell::new(None) }; }
+    INIT.set(Some(Interrupted(token)));
+}
 
 pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty()
@@ -332,8 +356,7 @@ impl CrashState {
         self.write_initializing(line(id)?.as_bytes())
     }
 
-    /// All entry points returned. Keep the health-window marker until five
-    /// seconds have elapsed, without naming an already initialized sibling.
+    /// 多个入口仍在执行或都已返回时，保留健康窗标记，不猜测肇事插件。
     pub fn awaiting_health(&self) -> io::Result<()> {
         self.write_initializing(b"\n")
     }

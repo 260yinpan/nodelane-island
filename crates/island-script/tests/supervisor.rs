@@ -1,4 +1,6 @@
 //! Exercise the production coordinator, OS notifications, native loader and outbox.
+#[path = "supervisor/batch.rs"]
+mod batch;
 #[path = "supervisor/dll_edits.rs"]
 mod dll_edits;
 #[path = "../src/fs_retry.rs"]
@@ -130,6 +132,15 @@ impl Runtime {
 
     fn until(&self, predicate: impl FnMut(&Input) -> bool) -> Vec<Input> {
         receive_until(&self.rx, predicate)
+    }
+
+    // 插件独立初始化，首份快照可以按任意顺序到达。
+    fn until_upserts(&self, expected: &[(&str, u8)]) -> Vec<Input> {
+        let mut pending = expected.to_vec();
+        self.until(|i| {
+            pending.retain(|&(id, priority)| !upsert(i, id, priority));
+            pending.is_empty()
+        })
     }
 
     fn post(&self, id: &str, event: &str) {
@@ -313,13 +324,7 @@ fn reload_all_replaces_unchanged_enabled_generations_and_keeps_disabled_plugins_
     )
     .unwrap();
     let rt = Runtime::open(&root.0);
-    let wait_for_both = || {
-        let mut pending = enabled.to_vec();
-        rt.until(|input| {
-            pending.retain(|id| !upsert(input, id, 41));
-            pending.is_empty()
-        })
-    };
+    let wait_for_both = || rt.until_upserts(&enabled.map(|id| (id, 41)));
     wait_for_both();
     let old = enabled.map(|id| rt.routes.generation(id).unwrap().handle);
     rt.host.as_ref().unwrap().reload_all();
@@ -949,6 +954,12 @@ fn child_entry() {
     }
     // SAFETY: This disposable child owns its process-wide Windows error-dialog policy.
     unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
+    if case == "batch" {
+        return batch::check_batch(&root);
+    }
+    if case == "overlap-init" {
+        return batch::interrupt_initializer(&root);
+    }
     let rt = Runtime::open(&root);
     rt.until(|i| upsert(i, "healthy", 31));
     match case.as_str() {
@@ -1011,11 +1022,23 @@ fn child_entry() {
             std::thread::sleep(3 * SECOND);
             panic!("expected an unhandled access violation");
         }
-        "slow-init" => {
-            std::thread::sleep(4 * SECOND);
-            panic!("the delayed plugin initializer did not terminate its child");
+        "init" | "slow-init" => {
+            if case == "slow-init" {
+                // 收到回调的快照时 healthy 必已返回，磁盘上应只剩唯一未完成的入口。
+                assert!(rt.routes.send(
+                    "healthy",
+                    PluginEvent::Presentation("main".into(), Some(Presentation::Expanded))
+                ));
+                rt.until(|i| upsert(i, "healthy", 32));
+                assert_eq!(
+                    fs::read(root.join("state/initializing.plugin")).unwrap(),
+                    b"fault\n"
+                );
+            }
+            // healthy 可以先发布；等 fault 自己结束进程，不能提前触发 Runtime 的正常卸载。
+            rt.until(|_| false);
         }
-        _ => panic!("unexpectedly survived startup in {case}"),
+        _ => panic!("unknown child case {case}"),
     }
 }
 
@@ -1124,6 +1147,10 @@ fn check_recovery(case: &str) {
             0xc0000005
         }
     );
+    if case.ends_with("init") {
+        // 即使归因回归也只能让断言失败，不能让夹具在测试主进程里再次执行 ExitProcess。
+        write_entry(&plugin, "init.lua", "fault", "");
+    }
     let rt = Runtime::open(&root);
     let seen = rt.until(|i| upsert(i, "healthy", 31));
     assert!(

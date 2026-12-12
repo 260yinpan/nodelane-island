@@ -20,14 +20,14 @@ use std::{
     io,
     os::windows::io::{AsRawHandle, BorrowedHandle},
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock, RwLock, atomic::Ordering},
+    sync::{Arc, OnceLock, RwLock, atomic::Ordering, mpsc},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 use thiserror::Error;
 use windows::Win32::{
     Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
-    System::Threading::WaitForSingleObject,
+    System::{SystemServices::MAXIMUM_WAIT_OBJECTS, Threading::WaitForMultipleObjects},
 };
 
 #[derive(Debug, Error)]
@@ -82,7 +82,7 @@ pub enum SettingsUpdate {
     Reloaded(UnloadResult),
 }
 
-struct Generation {
+pub(crate) struct Generation {
     state: Arc<GenerationState>,
     out: Sender,
     thread: JoinHandle<()>,
@@ -225,6 +225,9 @@ impl PluginHost {
                         }
                     };
                     drop(session);
+                    if let Some(init) = &initialized {
+                        crate::crash::watch_initializer(init.token.clone());
+                    }
                     worker.run(spec, &worker_native_dir, &lib_dir, initialized);
                 })
                 .inspect_err(|_| {
@@ -258,24 +261,21 @@ impl PluginHost {
         self.plugins.retain(|spec| spec.id != plugin);
     }
 
-    pub(crate) fn retire(&self, plugin: &str, reason: Retirement) {
-        if let Some(g) = self.running.get(plugin) {
-            g.out.retire_as(reason);
-        }
-    }
-
     pub(crate) fn transition<const N: usize>(
-        &self,
+        &mut self,
         plugin: &str,
         reason: Retirement,
         controls: [Input; N],
-    ) {
-        if let Some(g) = self.running.get(plugin) {
+    ) -> Option<Generation> {
+        if let Some(g) = self.running.remove(plugin) {
+            self.router.detach(plugin, reason);
             g.out.transition(reason, controls);
+            Some(g)
         } else {
             for input in controls {
                 self.out.control(input);
             }
+            None
         }
     }
 
@@ -602,43 +602,98 @@ impl PluginHost {
         self.stop(plugin, timeout, Retirement::Unload)
     }
 
-    pub(crate) fn stop(
-        &mut self,
-        plugin: &str,
-        timeout: Duration,
-        reason: Retirement,
-    ) -> UnloadResult {
-        let Some(g) = self.running.remove(plugin) else {
+    fn stop(&mut self, plugin: &str, timeout: Duration, reason: Retirement) -> UnloadResult {
+        let Some(g) = self.transition(plugin, reason, []) else {
             return UnloadResult::NotLoaded;
         };
-        self.router.detach(plugin, reason);
-        g.out.retire_as(reason);
-        let start = Instant::now();
-        loop {
-            let left = timeout.saturating_sub(start.elapsed());
-            // SAFETY: JoinHandle owns this thread handle until the wait finishes. Waiting
-            // neither enters Lua nor terminates the plugin's thread.
-            let result =
-                unsafe { WaitForSingleObject(HANDLE(g.thread.as_raw_handle()), wait_ms(left)) };
-            match result {
-                WAIT_OBJECT_0 => {
-                    if g.thread.join().is_err() {
-                        tracing::error!(%plugin, "plugin thread panicked");
-                    }
-                    if self.session.is_some() {
-                        crate::supervisor::remove_shadow(&g.native_dir);
-                    }
-                    tracing::debug!(%plugin, handle = g.state.handle, "plugin generation exited");
-                    return UnloadResult::Exited;
-                }
-                WAIT_TIMEOUT if start.elapsed() < timeout => continue,
-                _ => {
-                    g.out.abandon();
-                    tracing::warn!(%plugin, handle = g.state.handle, "abandoned plugin generation");
-                    return UnloadResult::Abandoned;
-                }
-            }
+        let exited = wait_any(&[g.handle()], Instant::now(), timeout).is_some();
+        g.finish(exited, self.session.is_some())
+    }
+}
+
+impl Generation {
+    fn handle(&self) -> HANDLE {
+        HANDLE(self.thread.as_raw_handle())
+    }
+
+    fn finish(self, exited: bool, managed: bool) -> UnloadResult {
+        let plugin = &self.state.plugin;
+        if !exited {
+            self.out.abandon();
+            tracing::warn!(%plugin, handle = self.state.handle, "abandoned plugin generation");
+            return UnloadResult::Abandoned;
         }
+        if self.thread.join().is_err() {
+            tracing::error!(%plugin, "plugin thread panicked");
+        }
+        if managed {
+            crate::supervisor::remove_shadow(&self.native_dir);
+        }
+        tracing::debug!(%plugin, handle = self.state.handle, "plugin generation exited");
+        UnloadResult::Exited
+    }
+
+    /// 同批先全部通知，再按线程退出顺序交接，避免卡死的旧代耗尽健康插件的 Activity 宽限期。
+    pub(crate) fn finish_batch<T: Send>(batch: Vec<(Self, T)>, mut ready: impl FnMut(T)) {
+        let start = Instant::now();
+        let mut finish = |(generation, next): (Self, T), exited| {
+            generation.finish(exited, true);
+            ready(next);
+        };
+        const LIMIT: usize = MAXIMUM_WAIT_OBJECTS as usize;
+        if batch.len() <= LIMIT {
+            return Self::wait_group(batch, start, finish);
+        }
+        // Win32 单次最多等待 64 个句柄。超限才分组并行等，所有组仍共用同一起点。
+        thread::scope(|scope| {
+            let (tx, rx) = mpsc::channel();
+            let mut remaining = batch.into_iter();
+            while remaining.len() != 0 {
+                let group = remaining.by_ref().take(LIMIT).collect();
+                let tx = tx.clone();
+                scope.spawn(move || {
+                    Self::wait_group(group, start, |item, exited| {
+                        let _ = tx.send((item, exited));
+                    });
+                });
+            }
+            drop(tx);
+            for (item, exited) in rx {
+                finish(item, exited);
+            }
+        });
+    }
+
+    fn wait_group<T>(
+        mut group: Vec<(Self, T)>,
+        start: Instant,
+        mut finish: impl FnMut((Self, T), bool),
+    ) {
+        let mut handles: Vec<_> = group.iter().map(|(g, _)| g.handle()).collect();
+        while !handles.is_empty() {
+            let Some(index) = wait_any(&handles, start, Duration::from_secs(1)) else {
+                // 整组都未退出，只放弃剩余线程，不跨线程关闭 VM 或删除影子目录。
+                for item in group {
+                    finish(item, false);
+                }
+                return;
+            };
+            handles.swap_remove(index);
+            finish(group.swap_remove(index), true);
+        }
+    }
+}
+
+fn wait_any(handles: &[HANDLE], start: Instant, timeout: Duration) -> Option<usize> {
+    loop {
+        let left = timeout.saturating_sub(start.elapsed());
+        // SAFETY: 每个句柄由对应的 JoinHandle 持有，直到退出或本批等待截止。
+        let result = unsafe { WaitForMultipleObjects(handles, false, wait_ms(left)) };
+        if result == WAIT_TIMEOUT && start.elapsed() < timeout {
+            continue;
+        }
+        let index = (result.0 - WAIT_OBJECT_0.0) as usize;
+        return (index < handles.len()).then_some(index);
     }
 }
 
