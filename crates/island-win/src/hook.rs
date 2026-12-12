@@ -39,6 +39,7 @@ pub(crate) const WINDOW_INTERACTION: u32 = WM_APP + 10;
 const READING_CURSOR: u32 = WM_APP + 16;
 pub(super) const INSTALLED: u32 = WM_APP + 17;
 pub(super) const MENU_KEY: u32 = WM_APP + 18;
+pub(super) const HOST_FOREGROUND: u32 = WM_APP + 20;
 const _: () = assert!(isize::BITS == 64, "hook points require a 64-bit LPARAM");
 const INTERACTION_EVENTS: [u32; 5] = [
     EVENT_SYSTEM_FOREGROUND,
@@ -159,6 +160,7 @@ enum HookInput {
     Down(POINT),
     PointerInteraction(POINT),
     WindowInteraction(POINT),
+    HostForeground(HWND),
     ReadingCursor,
 }
 
@@ -211,10 +213,12 @@ impl InteractionEvent {
         self,
         source_pid: NonZeroU32,
         host_pid: u32,
+        selector: bool,
         is_top_level: impl FnOnce() -> bool,
     ) -> bool {
-        // SKIPOWNPROCESS filters the producer, which can still name an Island HWND.
-        source_pid.get() != host_pid && (self != Self::Foreground || is_top_level())
+        // SKIPOWNPROCESS 只过滤事件发起者，外部进程仍能引用本进程的 HWND。
+        (source_pid.get() != host_pid || selector && self == Self::Foreground)
+            && (self != Self::Foreground || is_top_level())
     }
 
     fn at_cursor(
@@ -236,17 +240,22 @@ impl InteractionEvent {
         }
     }
 
-    fn input(self, hwnd: HWND) -> Option<HookInput> {
+    fn input(self, hwnd: HWND, selector: bool) -> Option<HookInput> {
         #[cfg(test)]
         tests::window_query(hwnd);
         let source_pid = visible_window_pid(hwnd)?;
         // SAFETY: USER32 validates these window handles. All calls query window state or
         // write the current screen coordinates to local storage on the hook thread.
         unsafe {
-            if !self.accepts_source(source_pid, GetCurrentProcessId(), || {
+            let host = GetCurrentProcessId();
+            if !self.accepts_source(source_pid, host, selector, || {
                 GetAncestor(hwnd, GA_ROOT) == hwnd
             }) {
                 return None;
+            }
+            // 二次启动可直接激活偏好窗口，无须鼠标位移，也不能把它当作岛外按下。
+            if source_pid.get() == host {
+                return Some(HookInput::HostForeground(hwnd));
             }
             let mut point = POINT::default();
             GetCursorPos(&mut point).ok()?;
@@ -321,13 +330,19 @@ impl HookMessages {
         unsafe { PostThreadMessageW(self.ui, msg, w, l) }.is_ok()
     }
 
+    fn is_selector(&self) -> bool {
+        self.keyboard
+            .as_ref()
+            .is_some_and(|k| k.scope == KeyScope::Selector)
+    }
+
     fn forward(&self, input: HookInput, post: impl FnOnce(u32, WPARAM, LPARAM) -> bool) {
         fn post_once(pending: &AtomicBool, post: impl FnOnce() -> bool) {
             if !pending.swap(true, Ordering::AcqRel) && !post() {
                 pending.store(false, Ordering::Release);
             }
         }
-        let (kind, point) = match input {
+        let (kind, data) = match input {
             HookInput::Move(point) => {
                 self.latest_move.store(pack_point(point), Ordering::Relaxed);
                 post_once(&self.pending, || {
@@ -345,15 +360,12 @@ impl HookMessages {
                 }
                 return;
             }
-            HookInput::Down(point) => (DOWN, point),
-            HookInput::PointerInteraction(point) => (POINTER_INTERACTION, point),
-            HookInput::WindowInteraction(point) => (WINDOW_INTERACTION, point),
+            HookInput::Down(p) => (DOWN, pack_point(p) as isize),
+            HookInput::PointerInteraction(p) => (POINTER_INTERACTION, pack_point(p) as isize),
+            HookInput::WindowInteraction(p) => (WINDOW_INTERACTION, pack_point(p) as isize),
+            HookInput::HostForeground(hwnd) => (HOST_FOREGROUND, hwnd.0 as isize),
         };
-        post(
-            kind,
-            WPARAM(self.activation),
-            LPARAM(pack_point(point) as isize),
-        );
+        post(kind, WPARAM(self.activation), LPARAM(data));
     }
 
     fn matches(&self, msg: &MSG, kind: u32) -> bool {
@@ -469,10 +481,14 @@ unsafe extern "system" fn window_interaction(
     _: u32,
     _: u32,
 ) {
-    if let Some(event) = InteractionEvent::decode(event, OBJECT_IDENTIFIER(object), child)
-        && let Some(input) = event.input(hwnd)
-    {
-        input.post();
+    if let Some(event) = InteractionEvent::decode(event, OBJECT_IDENTIFIER(object), child) {
+        DESTINATION.with(|dest| {
+            if let Some(messages) = dest.get()
+                && let Some(input) = event.input(hwnd, messages.is_selector())
+            {
+                messages.forward(input, |msg, w, l| messages.post(msg, w, l));
+            }
+        });
     }
 }
 
@@ -549,15 +565,12 @@ fn run_hook_thread(messages: &HookMessages, installed: impl FnOnce()) -> Result<
         };
         let mut events = Vec::with_capacity(INTERACTION_EVENTS.len());
         for event in INTERACTION_EVENTS {
-            let hook = SetWinEventHook(
-                event,
-                event,
-                None,
-                Some(window_interaction),
-                0,
-                0,
-                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-            );
+            let flags = if event == EVENT_SYSTEM_FOREGROUND && messages.is_selector() {
+                WINEVENT_OUTOFCONTEXT
+            } else {
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+            };
+            let hook = SetWinEventHook(event, event, None, Some(window_interaction), 0, 0, flags);
             if hook.is_invalid() {
                 return Err(Error::Check(
                     "SetWinEventHook failed for outside interaction",
@@ -694,6 +707,19 @@ impl OutsideHook {
             .keyboard
             .as_ref()
             .map(|target| HWND(target.foreground as *mut _))
+    }
+
+    pub fn selector_foreground_changed(&self, msg: &MSG, input: HWND) -> bool {
+        if !self.messages.is_selector() || msg.wParam.0 != self.messages.activation {
+            return false;
+        }
+        // 安装完成时补查订阅前的切换。异步事件到达时则只认仍在前台的那个顶层窗。
+        let hwnd = crate::keyboard::foreground_window();
+        !hwnd.is_invalid()
+            && hwnd != input
+            && Some(hwnd) != self.foreground()
+            && (msg.message == INSTALLED
+                || msg.message == HOST_FOREGROUND && msg.lParam.0 == hwnd.0 as isize)
     }
 
     pub fn take_menu_key(&self, msg: &MSG) -> Option<(VIRTUAL_KEY, bool)> {
@@ -1065,7 +1091,7 @@ pub(super) mod tests {
                 InteractionEvent::CaptureOrMoveSize,
                 InteractionEvent::Menu,
             ] {
-                assert!(event.input(hwnd).is_none());
+                assert!(event.input(hwnd, true).is_none());
             }
         };
         check(HWND::default());
@@ -1139,19 +1165,22 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn every_event_rejects_island_and_only_foreground_requires_a_top_level_window() {
+    fn only_selector_accepts_a_host_foreground_root() {
         use InteractionEvent::*;
         let host = NonZeroU32::new(11).unwrap();
         let other = NonZeroU32::new(21).unwrap();
         let unexpected_query = || panic!("unnecessary ancestor query");
         for event in [Foreground, CaptureOrMoveSize, Menu] {
-            assert!(!event.accepts_source(host, host.get(), unexpected_query));
+            assert!(!event.accepts_source(host, host.get(), false, unexpected_query));
         }
         for event in [CaptureOrMoveSize, Menu] {
-            assert!(event.accepts_source(other, host.get(), unexpected_query));
+            assert!(!event.accepts_source(host, host.get(), true, unexpected_query));
+            assert!(event.accepts_source(other, host.get(), false, unexpected_query));
         }
-        assert!(!Foreground.accepts_source(other, host.get(), || false));
-        assert!(Foreground.accepts_source(other, host.get(), || true));
+        for (pid, selector) in [(host, true), (other, true), (other, false)] {
+            assert!(!Foreground.accepts_source(pid, host.get(), selector, || false));
+            assert!(Foreground.accepts_source(pid, host.get(), selector, || true));
+        }
     }
 
     #[test]
