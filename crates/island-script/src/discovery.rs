@@ -3,7 +3,7 @@ mod config;
 mod header;
 
 use config::Config;
-use island_core::{MonitorPolicy, arbiter::PluginPolicy, stage::ReducedMotionPolicy};
+use island_core::{HotkeyConfig, MonitorPolicy, arbiter::PluginPolicy, stage::ReducedMotionPolicy};
 use mlua::{IntoLua, Lua, Table, Value};
 use std::{
     collections::{BTreeMap, btree_map::Entry},
@@ -41,6 +41,8 @@ pub struct Discovery {
     pub monitor_policy: MonitorPolicy,
     pub reduced_motion: ReducedMotionPolicy,
     pub fullscreen_hide: bool,
+    /// A malformed shortcut leaves other settings and plugins available.
+    pub hotkey: Result<HotkeyConfig, DiscoveryError>,
     /// Entry points that could not be read or parsed during this scan.
     pub(crate) rejected: Vec<PathBuf>,
 }
@@ -118,6 +120,9 @@ pub(crate) fn discover_watching(
         monitor_policy: config.monitor_policy,
         reduced_motion: config.reduced_motion,
         fullscreen_hide: config.fullscreen_hide.unwrap_or(true),
+        hotkey: config
+            .hotkey()
+            .map_err(|error| DiscoveryError::at(&path, error)),
         rejected,
     })
 }

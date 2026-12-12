@@ -200,7 +200,7 @@ fn blur_and_digit_primitive_errors_leave_the_context_reusable() -> Result<()> {
         bgra: Box::new([]),
     }));
     let s = &mut d.gpu.pool[d.gpu.order[0]];
-    let layers = &mut s.buffers.as_mut().unwrap().layers;
+    let layers = s.buffers.as_mut().unwrap().layers.as_mut().unwrap();
     let target = layers.targets[0].clone();
     let local = s.offset.unwrap();
     let painter = &mut d.gpu.painter;
@@ -1154,7 +1154,7 @@ fn dead_image_and_path_sources_are_collected_without_uploading_another_asset() -
             }),
         ];
         let s = &d.gpu.pool[d.gpu.order[0]];
-        let layers = &s.buffers.as_ref().unwrap().layers;
+        let layers = s.buffers.as_ref().unwrap().content_layers();
         let painter = &mut d.gpu.painter;
         let origin = s.offset.unwrap();
         // SAFETY: Both test sources stay live during a balanced D2D draw.

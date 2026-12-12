@@ -139,7 +139,10 @@ impl<M: TextMeasurer> Stage<M> {
 
     /// A user-opened Activity stays open in the leave margin or at its original click.
     pub fn keeps_user_expansion(&self, p: Point) -> bool {
-        self.within_expanded(p) || self.at_stationary_click(p)
+        self.menu_open()
+            || self.navigating()
+            || self.within_expanded(p)
+            || self.at_stationary_click(p)
     }
 
     fn within_expanded(&self, p: Point) -> bool {
@@ -160,12 +163,16 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn track_pointer(&mut self) {
+        if self.menu_open() {
+            return;
+        }
         let Some(p) = self.cursor else {
             return;
         };
         let hit = self.hit_test(p);
         if let Some(press) = &mut self.pressed
             && Some(&press.hit) != hit.as_ref()
+            && press.gesture != Gesture::Right
         {
             press.clickable = false;
         }
@@ -179,13 +186,17 @@ impl<M: TextMeasurer> Stage<M> {
             matches!(b.id, BlobId::Expanded(Anchor::Dock)) && b.presence == Presence::Live
         });
         self.arbiter.dock_hover(
-            hit.as_ref().is_some_and(|h| h.blob.dock()) || dock_expansion && reading,
+            self.navigating()
+                || hit.as_ref().is_some_and(|h| h.blob.dock())
+                || dock_expansion && reading,
             self.now,
         );
         self.arbiter.banner_hover(
-            hit.as_ref().is_some_and(|h| {
-                matches!(h.blob, BlobId::Expanded(_)) && h.owner == self.arbiter.decision().expanded
-            }),
+            self.navigating()
+                || hit.as_ref().is_some_and(|h| {
+                    matches!(h.blob, BlobId::Expanded(_))
+                        && h.owner == self.arbiter.decision().expanded
+                }),
             self.now,
         );
         if user_expanded {
@@ -214,8 +225,15 @@ impl<M: TextMeasurer> Stage<M> {
         self.cursor = None;
         self.hover = None;
         self.hover_at = None;
-        if let Some(press) = &mut self.pressed {
+        if let Some(press) = &mut self.pressed
+            && press.gesture != Gesture::Right
+        {
             press.clickable = false;
+        }
+        if self.menu_open() || self.navigating() {
+            self.hold_reading();
+            self.feedback();
+            return;
         }
         self.arbiter.dock_hover(false, self.now);
         self.arbiter.banner_hover(false, self.now);
@@ -449,9 +467,7 @@ impl<M: TextMeasurer> Stage<M> {
             saved.placement = self.viewport.placement(park.center);
             park.requested = Some((self.viewport, saved.placement));
         }
-        self.events.push(StageEvent::Placements(
-            self.placements.values().cloned().collect(),
-        ));
+        self.publish_placements();
         self.sync(None);
     }
 
@@ -463,71 +479,75 @@ impl<M: TextMeasurer> Stage<M> {
         if let Some(press) = self.pressed.take()
             && click
             && press.clickable
-            && press.gesture != Gesture::Right
             && let Some(p) = self.cursor
             && let Some(hit) = self.hit_test(p)
-            && hit == press.hit
         {
-            if let (Some(owner), Some((node, path))) = (&hit.owner, hit.button) {
-                self.events.push(StageEvent::Click {
-                    owner: owner.clone(),
-                    node,
-                    path,
-                });
-                if let Owner::Alert(id) = owner {
-                    self.arbiter.finish(id, AlertEndReason::User, self.now);
-                }
-            } else if matches!(hit.blob, BlobId::Anchor(_)) {
-                match hit.owner {
-                    Some(Owner::Activity(id)) => {
-                        let before = self.arbiter.decision().expanded.clone();
-                        self.arbiter.click_activity(&id, self.now);
-                        if self.arbiter.decision().expanded != before {
-                            let opened = matches!(
-                                self.arbiter.decision().expanded,
-                                Some(Owner::Activity(_))
-                            );
-                            let multi = self.body_mut(&hit.blob).filter(|b| b.segments.len() > 1);
-                            let keep_click = opened || multi.is_some();
-                            if let Some(body) = multi {
-                                for s in &mut body.segments {
-                                    s.feedback.snap(0.);
-                                }
-                                body.content_revision = body.content_revision.wrapping_add(1);
-                                body.dirty = true;
-                            }
-                            self.stationary_click = keep_click.then_some((hit.blob, p));
-                        }
-                    }
-                    Some(Owner::Alert(id)) => {
-                        self.arbiter.finish(&id, AlertEndReason::User, self.now)
-                    }
-                    None if hit.blob.dock()
-                        && matches!(self.arbiter.decision().expanded, Some(Owner::Alert(_)))
-                        && self.arbiter.allows_anchor_click() =>
-                    {
-                        // A blank anchor dismisses a banner. A prominent Alert
-                        // waits for its own button, an outside click or its deadline.
-                        self.close();
-                    }
-                    None if hit.blob.dock() && self.arbiter.decision().dock.is_empty() => {
-                        let idle =
-                            self.arbiter.decision().expanded.is_none() && !self.arbiter.hidden();
-                        self.arbiter.click_idle(self.now);
-                        if idle
-                            && self.arbiter.decision().dock.is_empty()
-                            && !self.reduced
-                            && let Some(b) = self.body_mut(&hit.blob)
-                        {
-                            b.scale_x.target = 1.05;
-                        }
-                    }
-                    _ => {}
-                }
+            if press.gesture == Gesture::Right {
+                self.open_menu(hit, p, false);
+                return;
             }
-            self.sync(None);
-        } else {
-            self.feedback();
+            if hit == press.hit {
+                self.activate_hit(hit, Some(p));
+                return;
+            }
         }
+        self.feedback();
+    }
+
+    pub(super) fn activate_hit(&mut self, hit: Hit, click_point: Option<Point>) {
+        if let (Some(owner), Some((node, path))) = (&hit.owner, hit.button) {
+            self.events.push(StageEvent::Click {
+                owner: owner.clone(),
+                node,
+                path,
+            });
+            if let Owner::Alert(id) = owner {
+                self.arbiter.finish(id, AlertEndReason::User, self.now);
+            }
+        } else if matches!(hit.blob, BlobId::Anchor(_)) {
+            match hit.owner {
+                Some(Owner::Activity(id)) => {
+                    let before = self.arbiter.decision().expanded.clone();
+                    self.arbiter.click_activity(&id, self.now);
+                    if self.arbiter.decision().expanded != before {
+                        let opened =
+                            matches!(self.arbiter.decision().expanded, Some(Owner::Activity(_)));
+                        let multi = self.body_mut(&hit.blob).filter(|b| b.segments.len() > 1);
+                        let keep_click = opened || multi.is_some();
+                        if let Some(body) = multi {
+                            for s in &mut body.segments {
+                                s.feedback.snap(0.);
+                            }
+                            body.content_revision = body.content_revision.wrapping_add(1);
+                            body.dirty = true;
+                        }
+                        self.stationary_click =
+                            click_point.filter(|_| keep_click).map(|p| (hit.blob, p));
+                    }
+                }
+                Some(Owner::Alert(id)) => self.arbiter.finish(&id, AlertEndReason::User, self.now),
+                None if hit.blob.dock()
+                    && matches!(self.arbiter.decision().expanded, Some(Owner::Alert(_)))
+                    && self.arbiter.allows_anchor_click() =>
+                {
+                    // A blank anchor dismisses a banner. A prominent Alert
+                    // waits for its own button, an outside click or its deadline.
+                    self.close();
+                }
+                None if hit.blob.dock() && self.arbiter.decision().dock.is_empty() => {
+                    let idle = self.arbiter.decision().expanded.is_none() && !self.arbiter.hidden();
+                    self.arbiter.click_idle(self.now);
+                    if idle
+                        && self.arbiter.decision().dock.is_empty()
+                        && !self.reduced
+                        && let Some(b) = self.body_mut(&hit.blob)
+                    {
+                        b.scale_x.target = 1.05;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.sync(None);
     }
 }

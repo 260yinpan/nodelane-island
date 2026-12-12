@@ -24,6 +24,68 @@ use windows::{
     core::BOOL,
 };
 
+#[test]
+#[ignore = "briefly activates Island on the input desktop; run alone with a visible external foreground"]
+fn escape_returns_the_real_foreground_before_the_next_frame() -> Result<(), Error> {
+    let _desktop = init_desktop()?;
+    let mut app = App::new(false)?;
+    let mut now = Duration::ZERO;
+    app.stage.handle(activity("foreground", 1), now);
+    settle(&mut app.stage, &mut now);
+    app.draw(false, now)?;
+    let previous = keyboard::foreground_window();
+    let mut pid = 0;
+    // SAFETY: Verify the foreground eligibility of the explicit desktop fixture.
+    unsafe {
+        assert!(IsWindowVisible(previous).as_bool());
+        assert_ne!(GetWindowThreadProcessId(previous, Some(&mut pid)), 0);
+        assert_ne!(pid, std::process::id());
+    }
+    app.begin_navigation(now)?;
+    assert!(
+        app.stage.navigating(),
+        "the foreground policy must allow the host to activate"
+    );
+    assert_eq!(keyboard::foreground_window(), app.input_window.0);
+    let before = app.stats.frame;
+    app.keyboard_message(
+        &MSG {
+            hwnd: app.input_window.0,
+            message: WM_KEYDOWN,
+            wParam: WPARAM(VK_ESCAPE.0 as usize),
+            ..Default::default()
+        },
+        now,
+    )?;
+    assert!(!app.stage.navigating());
+    // SAFETY: WM_NULL synchronizes with the target thread's activation message.
+    // The UI has already returned focus and the test does not advance the compositor.
+    unsafe {
+        assert_ne!(
+            SendMessageTimeoutW(
+                previous,
+                WM_NULL,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                1000,
+                None
+            )
+            .0,
+            0,
+            "foreground thread processed activation"
+        );
+        assert_ne!(
+            GetWindowLongPtrW(app.input_window.0, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0,
+            0
+        );
+    }
+    assert_eq!(keyboard::foreground_window(), previous);
+    assert_eq!(app.stats.frame, before);
+    eprintln!("foreground_returned=true frame_delta=0");
+    Ok(())
+}
+
 thread_local! {
     static CURSOR: Cell<Option<Option<POINT>>> = const { Cell::new(None) };
     static WAITS: Cell<Waits> = const { Cell::new(Waits { infinite: 0, queue_wakes: 0, mailbox_wakes: 0, finite: 0, timeouts: 0 }) };
@@ -581,6 +643,21 @@ fn right_drag_and_alt_left_drag_move_the_whole_detached_blob() -> Result<(), Err
             app.pointer_message(&mouse(&app, WM_RBUTTONDOWN, p), now)?;
             app.pointer_message(&mouse(&app, WM_RBUTTONUP, Point::new(p.x + 2., p.y)), now)?;
             assert!(app.stage.arbiter().decision().expanded.is_none());
+            let menu = app
+                .stage
+                .menu()
+                .expect("stationary right release opens the menu");
+            assert_eq!(&*menu.labels[1], "归位到 Dock");
+            app.keyboard_message(
+                &MSG {
+                    hwnd: app.input_window.0,
+                    message: WM_KEYDOWN,
+                    wParam: WPARAM(VK_ESCAPE.0 as usize),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            assert!(!app.stage.menu_open());
             assert!(
                 !app.stage
                     .drain_events()

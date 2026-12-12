@@ -416,7 +416,7 @@ impl PluginRouter {
                 tracing::warn!(plugin = %id.plugin, channel = %id.channel, "undeclared Channel");
                 false
             }
-            StageEvent::Placements(_) => false,
+            StageEvent::Placements(_) | StageEvent::Menu(_) => false,
         }
     }
 }

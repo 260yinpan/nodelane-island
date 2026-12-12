@@ -2,6 +2,7 @@ mod app;
 mod cluster_spike;
 mod fullscreen;
 mod hook;
+mod keyboard;
 mod mailbox;
 mod monitor;
 pub mod named_objects;
@@ -15,6 +16,7 @@ mod spike;
 
 pub use app::run;
 pub use cluster_spike::cluster_spike;
+pub use keyboard::HotkeyStatus;
 pub use mailbox::InputSender;
 pub use notification_icon::{
     NotificationActivation, NotificationEvent, NotificationIcon, NotificationMenuItem, open_path,
@@ -28,6 +30,8 @@ use island_core::activity::{ActivityId, Presentation};
 #[derive(Default)]
 pub struct Options<'a> {
     pub stats: bool,
+    /// Plugin self-tests run the ordinary host without claiming a desktop-wide shortcut.
+    pub skip_global_hotkey: bool,
     pub probe: Option<&'a mut dyn DesktopProbe>,
     /// Receives coalesced Activity Presentation changes on the UI thread.
     pub presentations: Option<&'a mut dyn FnMut(ActivityId, Option<Presentation>)>,

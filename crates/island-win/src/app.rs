@@ -1,15 +1,18 @@
 use crate::{
-    DisplayCounts, Error, InputSender, Options, Stats, fullscreen, hook, mailbox, monitor,
+    DisplayCounts, Error, InputSender, Options, Stats, fullscreen, hook,
+    keyboard::{self, Hotkeys, KeyboardFocus, Registration},
+    mailbox, monitor,
     native::*,
     probe::{self, Sample},
     region::InputRegion,
     render::{Renderer, TextLayouts, device_loss},
 };
 use island_core::{
-    MonitorPolicy, Stage,
+    HotkeyConfig, MonitorPolicy, Stage,
     arbiter::Owner,
+    geometry::Point,
     scene::{BlobId, Frame},
-    stage::{Gesture, Input, StageEvent},
+    stage::{Gesture, Input, NavigationKey, StageEvent},
 };
 use std::{
     os::windows::io::{AsRawHandle, OwnedHandle},
@@ -23,8 +26,12 @@ use windows::{
             Dxgi::*,
             Gdi::{ClientToScreen, HMONITOR},
         },
-        System::Threading::INFINITE,
-        UI::{Controls::WM_MOUSELEAVE, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+        System::Threading::{GetCurrentThreadId, INFINITE},
+        UI::{
+            Controls::WM_MOUSELEAVE,
+            Input::{Ime::ImmDisableIME, KeyboardAndMouse::*},
+            WindowsAndMessaging::*,
+        },
     },
     core::w,
 };
@@ -44,6 +51,8 @@ fn cursor_position() -> Option<POINT> {
 struct App {
     fullscreen: Option<fullscreen::FullscreenMonitor>,
     hook: Option<hook::OutsideHook>,
+    hotkeys: Option<Hotkeys<Registration>>,
+    keyboard_focus: Option<KeyboardFocus>,
     tracker: monitor::Tracker,
     renderer: Option<Renderer>,
     _power: DisplayPower,
@@ -70,6 +79,11 @@ impl App {
     fn new(test: bool) -> Result<Self, Error> {
         let target = primary_monitor();
         let display = Display::on(target)?;
+        // SAFETY: Only this Island popup thread is affected. Its windows accept navigation
+        // keys, never text composition. Disable the default IME before creating either HWND.
+        unsafe {
+            let _ = ImmDisableIME(GetCurrentThreadId());
+        }
         let render_window = Window::new(
             w!("Island"),
             WS_EX_LAYERED | WS_EX_TRANSPARENT,
@@ -89,6 +103,8 @@ impl App {
         Ok(Self {
             fullscreen: None,
             hook: None,
+            hotkeys: None,
+            keyboard_focus: None,
             tracker: monitor::Tracker::default(),
             renderer: None,
             _power: power,
@@ -164,8 +180,7 @@ impl App {
         }
         if moved {
             self.sample_fullscreen(now);
-            self.region
-                .update(&self.input_window, display, self.stage.frame())?;
+            self.update_region()?;
             self.sync_cursor(now)?;
         }
         Ok(())
@@ -184,6 +199,8 @@ impl App {
     fn requested_monitor(&mut self, current: Option<HMONITOR>) -> Option<HMONITOR> {
         let blocked = self.captured.is_some()
             || self.stage.capturing()
+            || self.stage.menu_open()
+            || self.stage.navigating()
             || self.stage.arbiter().decision().expanded.is_some();
         self.tracker.target(
             current,
@@ -276,12 +293,15 @@ impl App {
         for input in rx.queue.try_iter().take_while(|_| !rx.quitting()) {
             let now = start.elapsed();
             self.check_cursor_deadline(now)?;
-            if let Input::MonitorPolicy(policy) = input {
-                if let Err(error) = self.tracker.set_policy(policy, self.render_window.0) {
-                    tracing::warn!(%error, "monitor policy subscription failed");
+            match input {
+                Input::MonitorPolicy(policy) => {
+                    if let Err(error) = self.tracker.set_policy(policy, self.render_window.0) {
+                        tracing::warn!(%error, "monitor policy subscription failed");
+                    }
                 }
-            } else {
-                self.stage.handle(input, now);
+                Input::Hotkey(config) => self.configure_hotkey(config, rx),
+                Input::BeginNavigation => self.begin_navigation(now)?,
+                other => self.stage.handle(other, now),
             }
             self.sync_hook(now)?;
             self.follow_monitor(now)?;
@@ -320,6 +340,12 @@ impl App {
                 {
                     self.discard_renderer();
                 }
+            }
+            if (msg.hwnd == self.input_window.0
+                || msg.hwnd.is_invalid() && msg.message == hook::MENU_KEY)
+                && self.keyboard_message(&msg, now)?
+            {
+                continue;
             }
             if msg.hwnd == self.input_window.0
                 || msg.hwnd.is_invalid()
@@ -361,13 +387,141 @@ impl App {
         self.redraw = true;
     }
 
-    fn sync_hook(&mut self, now: Duration) -> Result<(), Error> {
-        let expanded = self.stage.arbiter().decision().expanded.is_some();
-        if expanded && self.hook.is_none() {
-            self.hook = Some(hook::OutsideHook::start()?);
+    fn configure_hotkey(&mut self, config: HotkeyConfig, rx: &mailbox::InputReceiver) {
+        if let Some(keys) = &mut self.hotkeys {
+            let window = self.input_window.0;
+            rx.publish_hotkey(keys.apply(config, |id, key| Registration::new(window, id, key)));
         }
-        if !expanded {
+    }
+
+    fn begin_navigation(&mut self, now: Duration) -> Result<(), Error> {
+        if self.captured.is_some() || !self.stage.can_navigate() {
+            return Ok(());
+        }
+        if !self.test {
+            self.set_windows_visible(true)?;
+            let Some(focus) = KeyboardFocus::enter(self.input_window.0)? else {
+                return Ok(());
+            };
+            self.keyboard_focus = Some(focus);
+        }
+        self.stage.handle(Input::BeginNavigation, now);
+        self.sync_hook(now)
+    }
+
+    fn keyboard_message(&mut self, msg: &MSG, now: Duration) -> Result<bool, Error> {
+        if self.hotkeys.as_ref().is_some_and(|keys| keys.matches(msg)) {
+            self.begin_navigation(now)?;
+            return Ok(true);
+        }
+        if msg.message == FOCUS_LOST {
+            // SAFETY: GetFocus inspects this UI thread's focus; discard a stale loss
+            // notification if a subsequent navigation already regained the HWND.
+            if self.keyboard_focus.is_some() && unsafe { GetFocus() } != self.input_window.0 {
+                self.stage.handle(Input::EndNavigation, now);
+                self.sync_hook(now)?;
+            }
+            return Ok(true);
+        }
+        if !self.stage.navigating() && !self.stage.menu_open() {
+            return Ok(false);
+        }
+        let (key, up, modifiers) = if msg.message == hook::MENU_KEY {
+            let Some((key, up)) = self.hook.as_ref().and_then(|h| h.take_menu_key(msg)) else {
+                return Ok(true);
+            };
+            (key, up, HOT_KEY_MODIFIERS(0))
+        } else if matches!(
+            msg.message,
+            WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP
+        ) {
+            // SAFETY: Read the modifier state corresponding to this dequeued key message.
+            let down = |key: VIRTUAL_KEY| unsafe { GetKeyState(i32::from(key.0)) < 0 };
+            let mut modifiers = HOT_KEY_MODIFIERS(0);
+            for (modifier, held) in [
+                (MOD_SHIFT, down(VK_SHIFT)),
+                (MOD_CONTROL, down(VK_CONTROL)),
+                (MOD_ALT, down(VK_MENU) || msg.lParam.0 & (1 << 29) != 0),
+                (MOD_WIN, down(VK_LWIN) || down(VK_RWIN)),
+            ] {
+                if held {
+                    modifiers |= modifier;
+                }
+            }
+            (
+                VIRTUAL_KEY(msg.wParam.0 as u16),
+                matches!(msg.message, WM_KEYUP | WM_SYSKEYUP),
+                modifiers,
+            )
+        } else {
+            return Ok(false);
+        };
+        if self.stage.navigating() && key == VK_F4 && modifiers == MOD_ALT && !up {
+            // DefWindowProc would close this resident host's input popup.
+            self.stage.handle(Input::EndNavigation, now);
+            self.sync_hook(now)?;
+            return Ok(true);
+        }
+        // A modifier pressed between Enter/Space down and up must not strand a pressed row.
+        let modifiers = if up && matches!(key, VK_RETURN | VK_SPACE) && self.stage.menu_open() {
+            HOT_KEY_MODIFIERS(0)
+        } else {
+            modifiers
+        };
+        let Some(key) = keyboard::navigation_key(key, modifiers) else {
+            return Ok(false);
+        };
+        let input = if up {
+            if !matches!(key, NavigationKey::Enter | NavigationKey::Space) {
+                return Ok(true);
+            }
+            Input::KeyUp(key)
+        } else {
+            if msg.lParam.0 & (1 << 30) != 0
+                && matches!(
+                    key,
+                    NavigationKey::Enter
+                        | NavigationKey::Space
+                        | NavigationKey::Escape
+                        | NavigationKey::ContextMenu
+                        | NavigationKey::Preferences
+                )
+            {
+                return Ok(true);
+            }
+            Input::Key(key)
+        };
+        self.stage.handle(input, now);
+        self.sync_hook(now)?;
+        Ok(true)
+    }
+
+    fn sync_hook(&mut self, now: Duration) -> Result<(), Error> {
+        let menu = self.stage.menu_open();
+        let navigating = self.stage.navigating();
+        if !navigating && self.keyboard_focus.is_some() {
+            if self.captured.is_some() {
+                self.release_capture()?;
+                self.stage.handle(Input::CaptureLost, now);
+            }
+            self.keyboard_focus = None;
+        }
+        let pointer_menu = menu && !navigating && !self.test;
+        let observe = menu || navigating || self.stage.arbiter().decision().expanded.is_some();
+        if !observe {
             self.hook = None;
+        } else if self
+            .hook
+            .as_ref()
+            .is_none_or(|h| h.menu_foreground().is_some() != pointer_menu)
+        {
+            self.hook = Some(hook::OutsideHook::start(
+                pointer_menu.then(keyboard::foreground_window),
+            )?);
+        }
+        if self.windows_visible && self.captured.is_none() && menu != self.region.has_menu() {
+            self.update_region()?;
+            self.sync_cursor(now)?;
         }
         self.sync_reading_cursor(now)
     }
@@ -381,6 +535,8 @@ impl App {
 
     fn needs_reading_cursor(&self) -> bool {
         !self.test
+            && !self.stage.menu_open()
+            && !self.stage.navigating()
             && !self.tracking_leave
             && self.captured.is_none()
             && !self.stage.capturing()
@@ -458,7 +614,7 @@ impl App {
         self.track_leave(inside)?;
         let point = screen.map(|p| self.display.point(p)).filter(|&p| {
             // If another HWND covers the Island, do not restore hover through it.
-            inside || self.user_expanded() && self.stage.frame().hit(p).is_none()
+            inside || self.user_expanded() && !self.hits_island(p)
         });
         self.stage.sample_pointer(point, now);
         Ok(())
@@ -469,11 +625,15 @@ impl App {
         unsafe { WindowFromPoint(screen) == self.input_window.0 }
     }
 
+    fn hits_island(&self, p: Point) -> bool {
+        self.stage.menu_contains(p) || self.stage.frame().hit(p).is_some()
+    }
+
     fn pointer_motion(&mut self, screen: POINT, now: Duration) -> Result<(), Error> {
         let p = self.display.point(screen);
         if !self.test && self.captured.is_none() {
             let inside = self.input_at(screen);
-            if !inside && self.stage.frame().hit(p).is_some() {
+            if !inside && self.hits_island(p) {
                 // A covering HWND can receive the mouse while the global hook still reports moves.
                 return self.sync_cursor(now);
             }
@@ -485,25 +645,40 @@ impl App {
         self.sync_hook(now)
     }
 
-    fn dismisses_expansion(&self, msg: &MSG) -> bool {
-        let Some(hook) = &self.hook else { return false };
+    fn outside_input(&self, msg: &MSG) -> Option<Input> {
+        let hook = self.hook.as_ref()?;
         let screen = if msg.message == hook::DOWN {
             hook.take_down(msg)
         } else {
             hook.take_window_interaction(msg)
         };
-        let Some(screen) = screen else { return false };
+        let screen = screen?;
         let p = self.display.point(screen);
-        if self.input_at(screen) && self.stage.frame().hit(p).is_some() {
-            return false;
+        let inside = self.input_at(screen) && self.hits_island(p);
+        if msg.message != hook::DOWN
+            && let Some(owner) = hook.menu_foreground()
+        {
+            // An external activation (including Alt+Tab), or capture outside the Island
+            // where UIPI withheld the mouse down, ends the menu without dismissing its owner.
+            return (keyboard::foreground_window() != owner
+                || !inside && msg.message == hook::POINTER_INTERACTION)
+                .then_some(Input::Key(NavigationKey::Escape));
         }
-        match &self.stage.arbiter().decision().expanded {
-            Some(Owner::Activity(_)) => {
-                msg.message == hook::DOWN || !self.stage.keeps_user_expansion(p)
-            }
-            Some(Owner::Alert(_)) => matches!(msg.message, hook::DOWN | hook::POINTER_INTERACTION),
+        if inside {
+            return None;
+        }
+        if msg.message == hook::DOWN {
+            return Some(Input::OutsideDown);
+        }
+        if self.stage.menu_open() || self.stage.navigating() {
+            return None;
+        }
+        let dismiss = match &self.stage.arbiter().decision().expanded {
+            Some(Owner::Activity(_)) => !self.stage.keeps_user_expansion(p),
+            Some(Owner::Alert(_)) => msg.message == hook::POINTER_INTERACTION,
             _ => false,
-        }
+        };
+        dismiss.then_some(Input::OutsideDown)
     }
 
     fn pointer_message(&mut self, msg: &MSG, now: Duration) -> Result<(), Error> {
@@ -536,7 +711,7 @@ impl App {
                         } else {
                             Gesture::Left
                         };
-                        if self.stage.hit_test(p).is_some() {
+                        if self.hits_island(p) {
                             if !self.test {
                                 // SAFETY: Capture only an accepted press, on its own UI thread.
                                 unsafe {
@@ -590,10 +765,11 @@ impl App {
                 };
                 return self.pointer_motion(p, now);
             }
-            hook::DOWN | hook::POINTER_INTERACTION | hook::WINDOW_INTERACTION
-                if !self.test && self.dismisses_expansion(msg) =>
-            {
-                Input::OutsideDown
+            hook::DOWN | hook::POINTER_INTERACTION | hook::WINDOW_INTERACTION if !self.test => {
+                let Some(input) = self.outside_input(msg) else {
+                    return Ok(());
+                };
+                input
             }
             probe::OUTSIDE_DOWN if self.test => Input::OutsideDown,
             probe::WORK_WIDTH if self.test => {
@@ -614,10 +790,13 @@ impl App {
             // A single interaction can queue both a button down and a WinEvent.
             // Retire this activation even if closing immediately reveals a queued Alert.
             self.hook = None;
+            self.keyboard_focus = None;
+            if self.captured.is_some() && !self.stage.capturing() {
+                self.release_capture()?;
+            }
         }
         if was_captured && self.captured.is_none() {
-            self.region
-                .update(&self.input_window, self.display, self.stage.frame())?;
+            self.update_region()?;
             self.sync_cursor(now)?;
         }
         self.follow_monitor(now)?;
@@ -647,6 +826,15 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    fn update_region(&mut self) -> Result<bool, Error> {
+        Ok(self.region.update_with_menu(
+            &self.input_window,
+            self.display,
+            self.stage.frame(),
+            self.stage.menu().map(|m| m.hit_contour()),
+        )?)
     }
 
     fn needs_windows(&self) -> bool {
@@ -716,10 +904,7 @@ impl App {
         if let Some(renderer) = &mut self.renderer {
             renderer.draw(&self.stage, overlay.then_some(&self.stats))?;
         }
-        let region_changed = self.captured.is_none()
-            && self
-                .region
-                .update(&self.input_window, self.display, self.stage.frame())?;
+        let region_changed = self.captured.is_none() && self.update_region()?;
         if region_changed || visibility_changed {
             self.sync_cursor(now)?;
             self.sync_reading_cursor(now)?;
@@ -846,6 +1031,9 @@ fn run_app<F: FnMut(StageEvent)>(
 ) -> Result<(), Error> {
     let mut probe = options.probe;
     let (out, receiver) = mailbox::channel()?;
+    if !cfg!(test) && !options.skip_global_hotkey && probe.is_none() {
+        app.hotkeys = Some(Hotkeys::default());
+    }
     let mut events = connect(out)?;
     // On every exit unblock producers before the event sink joins its workers.
     let rx = receiver;

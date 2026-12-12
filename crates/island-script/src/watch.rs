@@ -1,6 +1,10 @@
 //! Each watched directory has one outstanding ReadDirectoryChangesW. Both completion
 //! and cancellation wake its worker; the lifecycle thread sleeps until an edit settles.
-use crate::mailbox::{event, signal};
+use crate::{
+    mailbox::{event, signal},
+    supervisor::ChannelEdit,
+};
+use island_core::activity::ChannelId;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
@@ -91,6 +95,9 @@ impl Changes {
 struct Pending {
     stop: bool,
     reload_all: bool,
+    reload_plugins: BTreeSet<Arc<str>>,
+    channels: BTreeMap<ChannelId, ChannelEdit>,
+    hide_idle: bool,
     changes: Changes,
     first_edit: Option<Instant>,
     due: Option<Instant>,
@@ -105,10 +112,41 @@ pub(crate) struct Notifications {
 pub(crate) enum Wake {
     Stop,
     Healthy,
-    Rescan { changes: Changes, reload_all: bool },
+    Rescan {
+        changes: Changes,
+        reload_all: bool,
+        reload_plugins: BTreeSet<Arc<str>>,
+    },
+    Display {
+        channels: BTreeMap<ChannelId, ChannelEdit>,
+        hide_idle: bool,
+    },
 }
 
 impl Notifications {
+    pub fn hide_idle(&self) {
+        self.pending.lock().expect("file notifications").hide_idle = true;
+        self.wake.notify_one();
+    }
+
+    pub fn set_channel(&self, channel: ChannelId, edit: ChannelEdit) {
+        self.pending
+            .lock()
+            .expect("file notifications")
+            .channels
+            .insert(channel, edit);
+        self.wake.notify_one();
+    }
+
+    pub fn reload_plugin(&self, plugin: Arc<str>) {
+        self.pending
+            .lock()
+            .expect("file notifications")
+            .reload_plugins
+            .insert(plugin);
+        self.wake.notify_one();
+    }
+
     pub fn reload_all(&self) {
         self.pending.lock().expect("file notifications").reload_all = true;
         self.wake.notify_one();
@@ -157,12 +195,21 @@ impl Notifications {
             }
             // A manual reload wakes an idle coordinator immediately. Preserve a pending
             // save's trailing edge so we don't consume its only notification mid-write.
-            if p.due.map_or(p.reload_all, |at| at <= now) {
+            if p.due
+                .map_or(p.reload_all || !p.reload_plugins.is_empty(), |at| at <= now)
+            {
                 p.due = None;
                 p.first_edit = None;
                 return Wake::Rescan {
                     changes: std::mem::take(&mut p.changes),
                     reload_all: std::mem::take(&mut p.reload_all),
+                    reload_plugins: std::mem::take(&mut p.reload_plugins),
+                };
+            }
+            if p.hide_idle || !p.channels.is_empty() {
+                return Wake::Display {
+                    channels: std::mem::take(&mut p.channels),
+                    hide_idle: std::mem::take(&mut p.hide_idle),
                 };
             }
             p = match [healthy, p.due].into_iter().flatten().min() {
@@ -430,6 +477,7 @@ mod tests {
         let Wake::Rescan {
             changes,
             reload_all,
+            ..
         } = notifications.wait(None)
         else {
             panic!("expected one combined rescan");

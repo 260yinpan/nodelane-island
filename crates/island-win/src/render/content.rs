@@ -4,7 +4,9 @@ use super::{
 };
 use island_core::{
     DrawCommand,
+    geometry::Point,
     layout::Paint,
+    scene::MenuSnapshot,
     view::{
         CanvasOp, Color, DecodedImage, HighContrastPalette, Rect, Size, TextStyle, symbol_glyph,
     },
@@ -105,6 +107,33 @@ fn rounded(r: Rect, radius: f32) -> D2D1_ROUNDED_RECT {
         radiusX: radius,
         radiusY: radius,
     }
+}
+
+/// Final panel in menu-local DIP. Match the native region's horizontal runs
+/// and its first/last included scanline, including centers exactly on the rim.
+fn snapped_menu_panel(menu: &MenuSnapshot<'_>, dpi: f32) -> Rect {
+    let c = MenuSnapshot { scale: 1., ..*menu }.hit_contour();
+    let half = c.blob.width * 0.5;
+    let left = ((c.center.x - half) * dpi - 0.5).ceil();
+    let right = ((c.center.x + half) * dpi - 0.5).floor() + 1.;
+    let bounds = c.rect();
+    let mut top = (bounds.y * dpi).floor();
+    let mut bottom = (bounds.bottom() * dpi).ceil();
+    // Test in DIP, as the input region does. Rounding an endpoint back to
+    // pixels can otherwise put a half-pixel tie on the other side at 144 DPI.
+    let outside = |row: f32| c.sdf(Point::new(c.center.x, (row + 0.5) / dpi)) > 0.;
+    if outside(top) {
+        top += 1.;
+    }
+    if outside(bottom - 1.) {
+        bottom -= 1.;
+    }
+    Rect::new(
+        (left - menu.bounds.x * dpi) / dpi,
+        (top - menu.bounds.y * dpi) / dpi,
+        (right - left) / dpi,
+        (bottom - top).max(0.) / dpi,
+    )
 }
 fn props(scale: f32, options: D2D1_BITMAP_OPTIONS) -> D2D1_BITMAP_PROPERTIES1 {
     D2D1_BITMAP_PROPERTIES1 {
@@ -341,16 +370,17 @@ impl Painter {
         self.paths.retain(|_, p| p.points.strong_count() > 0);
     }
 
-    fn surface(&self, r: Rect, radius: f32, fill: Color, border: Option<Color>, alpha: f32) {
+    fn surface(&self, r: Rect, radius: f32, fill: Color, border: Option<(Color, f32)>, alpha: f32) {
         // SAFETY: Both rounded rectangles use the current DIP transform and live cluster target.
         unsafe {
             self.dc
                 .FillRoundedRectangle(&rounded(r, radius), self.ink(fill, alpha));
-            let width = 1_f32.min(r.width).min(r.height);
-            if let Some(border) = border
-                && width > 0.
+            if let Some((border, width)) = border
+                && r.width > 0.
+                && r.height > 0.
             {
                 // D2D centers its stroke on the geometry. Inset it by half the width.
+                let width = width.min(r.width).min(r.height);
                 let inset = width * 0.5;
                 self.dc.DrawRoundedRectangle(
                     &rounded(r.outset(-inset), (radius - inset).max(0.)),
@@ -370,7 +400,93 @@ impl Painter {
         let fill = self
             .high_contrast
             .map_or(Color::TEXT_PRIMARY, |p| p.highlight);
-        self.surface(r, r.height * 0.5, fill, border, alpha);
+        self.surface(
+            r,
+            r.height * 0.5,
+            fill,
+            border.map(|color| (color, 1.)),
+            alpha,
+        );
+    }
+
+    pub fn menu(&self, menu: &MenuSnapshot<'_>, origin: (f32, f32), dpi: f32) -> Result<()> {
+        let bounds = menu.bounds;
+        let scale = menu.scale;
+        let panel = snapped_menu_panel(menu, dpi);
+        let transform = Matrix3x2::scale(scale, scale)
+            * Matrix3x2::translation(
+                bounds.x - origin.0 / dpi + (1. - scale) * bounds.width * 0.5,
+                bounds.y - origin.1 / dpi + (1. - scale) * bounds.height * 0.5,
+            );
+        // SAFETY: Geometry and text share one center-scaled DIP transform. The menu
+        // target is transparent and uses the context's grayscale text antialiasing.
+        unsafe {
+            self.dc.SetTransform(&transform);
+            if let Some(p) = self.high_contrast {
+                // Only WindowText contributes to partial coverage on the outer arc.
+                self.dc.FillRoundedRectangle(
+                    &rounded(panel, menu.radius),
+                    self.ink(p.window_text, 1.),
+                );
+                let stroke = 2.;
+                let inner = panel.outset(-stroke);
+                if inner.width > 0. && inner.height > 0. {
+                    self.dc.FillRoundedRectangle(
+                        &rounded(inner, (menu.radius - stroke).max(0.)),
+                        self.ink(p.window, 1.),
+                    );
+                }
+            } else {
+                self.surface(
+                    panel,
+                    menu.radius,
+                    Color::rgba(0x1414_16F2),
+                    Some((Color::rgba(0xFFFF_FF1F), 1. / (dpi * scale))),
+                    1.,
+                );
+            }
+            for (index, label) in menu.labels.iter().enumerate() {
+                let mut row = menu.row_rect(index);
+                row.x -= bounds.x;
+                row.y -= bounds.y;
+                let pressed = menu.pressed == Some(index);
+                let highlighted = pressed || menu.selected == Some(index);
+                if highlighted {
+                    let fill = self.high_contrast.map_or(
+                        if pressed {
+                            Color::SURFACE_PRESSED
+                        } else {
+                            Color::SURFACE_HOVER
+                        },
+                        |p| p.highlight,
+                    );
+                    self.dc.FillRoundedRectangle(
+                        &rounded(row, (menu.radius - menu.padding).max(0.)),
+                        self.ink(fill, 1.),
+                    );
+                }
+                let (layout, size) = self.layouts.layout(
+                    label,
+                    Face::text(TextStyle::Subtitle),
+                    (row.width - 2. * menu.padding).max(0.),
+                    1,
+                )?;
+                let ink = self.high_contrast.map_or(Color::TEXT_PRIMARY, |p| {
+                    if highlighted {
+                        p.highlight_text
+                    } else {
+                        p.window_text
+                    }
+                });
+                self.dc.DrawTextLayout(
+                    Vector2::new(row.x + menu.padding, row.center().1 - size.height * 0.5),
+                    &layout,
+                    self.ink(ink, 1.),
+                    D2D1_DRAW_TEXT_OPTIONS_NO_SNAP | D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+            }
+        }
+        Ok(())
     }
 
     fn primitive(&mut self, c: &DrawCommand<'_>, r: Rect) -> Result<()> {
@@ -461,7 +577,7 @@ impl Painter {
                 }
                 Paint::Button(_) if let Some(p) = palette => {
                     let fill = if c.highlighted { p.highlight } else { p.window };
-                    self.surface(r, c.radius, fill, Some(p.button_text), c.opacity);
+                    self.surface(r, c.radius, fill, Some((p.button_text, 1.)), c.opacity);
                 }
                 Paint::Button(accent) => {
                     let (idle, hover, pressed) = accent.map_or(

@@ -91,6 +91,9 @@ impl<M: TextMeasurer> Stage<M> {
     /// presenting its first frame. Interpolating from the old coordinates can cross other Blobs
     /// or leave the work area entirely. Resizing the same monitor keeps its position springs.
     pub fn move_to_monitor(&mut self, viewport: Viewport, now: Duration) {
+        if self.menu_open() || self.navigating() {
+            self.handle(Input::EndNavigation, now);
+        }
         if self.capturing() || self.pressed.is_some() {
             // A monitor can be disconnected between button-down and button-up.
             self.handle(Input::CaptureLost, now);
@@ -505,6 +508,11 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn sync_content(&mut self, wheel: Option<Anchor>, handoff_at: Option<Duration>) {
+        self.compose(wheel, handoff_at);
+        self.reconcile_interaction();
+    }
+
+    fn compose(&mut self, wheel: Option<Anchor>, handoff_at: Option<Duration>) {
         if !self.arbiter.allows_anchor_click() {
             self.density_hover = None;
             self.peek_origin = None;

@@ -389,6 +389,9 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn update_density(&mut self) {
+        if self.menu_open() {
+            return;
+        }
         let new = self
             .hover
             .as_ref()

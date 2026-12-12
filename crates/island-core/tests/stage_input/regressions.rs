@@ -1301,8 +1301,10 @@ fn desktop_groups_accept_an_ordered_sequence_between_segments_and_tear_it_apart_
         // Right click without motion cannot switch expansion or write Placement.
         restarted.input(Input::Down(restarted.segment_center("x"), Gesture::Right));
         restarted.input(Input::Up(restarted.segment_center("x")));
+        assert!(restarted.stage.menu_open());
         assert!(restarted.stage.arbiter().decision().expanded.is_none());
         assert!(restarted.stage.drain_events().next().is_none());
+        restarted.input(Input::Key(island_core::stage::NavigationKey::Escape));
 
         let from = restarted.segment_center("a");
         let new_place = Point::new(520., 450.);

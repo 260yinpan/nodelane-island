@@ -9,10 +9,15 @@ use crate::{
     watch::{Change, Changes, Notifications, Wake, WatchSet},
 };
 use island_core::{
-    MonitorPolicy,
+    HotkeyConfig, MonitorPolicy,
+    activity::{
+        ChannelId, ChannelPolicy, DEFAULT_ACTIVITY_CHANNEL, DEFAULT_ALERT_CHANNEL, Residency,
+    },
+    arbiter::{ChannelOverride, PluginPolicy},
     stage::{Input, ReducedMotionPolicy},
 };
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io,
     os::windows::fs::OpenOptionsExt,
@@ -138,6 +143,45 @@ pub struct Supervisor {
     worker: Option<JoinHandle<Result<(), HostError>>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChannelEdit {
+    Residency(Residency),
+    AlertsEnabled(bool),
+}
+
+impl ChannelEdit {
+    fn accepts(self, policy: &PluginPolicy, name: &str) -> bool {
+        match self {
+            Self::Residency(_) => {
+                name == DEFAULT_ACTIVITY_CHANNEL
+                    || matches!(
+                        policy.channels.get(name),
+                        Some(ChannelPolicy::Activity { .. })
+                    )
+            }
+            Self::AlertsEnabled(_) => {
+                name == DEFAULT_ALERT_CHANNEL
+                    || matches!(policy.channels.get(name), Some(ChannelPolicy::Alert { .. }))
+            }
+        }
+    }
+
+    fn field(self, policy: &PluginPolicy, name: &str) -> Option<Self> {
+        let value = policy.overrides.get(name)?;
+        match self {
+            Self::Residency(_) => value.resident.map(Self::Residency),
+            Self::AlertsEnabled(_) => value.enabled.map(Self::AlertsEnabled),
+        }
+    }
+
+    fn apply(self, value: &mut ChannelOverride) {
+        match self {
+            Self::Residency(resident) => value.resident = Some(resident),
+            Self::AlertsEnabled(enabled) => value.enabled = Some(enabled),
+        }
+    }
+}
+
 impl Supervisor {
     /// Launch the trusted per-user installation described by the Island plugin contract.
     pub fn installed(
@@ -207,6 +251,26 @@ impl Supervisor {
         self.notifications.reload_all();
     }
 
+    /// Rediscover the selected plugin before retiring its current generation.
+    pub fn reload_plugin(&self, plugin: impl Into<Arc<str>>) {
+        self.notifications.reload_plugin(plugin.into());
+    }
+
+    /// Session preferences share the configuration delivery path with file edits.
+    pub fn set_residency(&self, channel: ChannelId, resident: Residency) {
+        self.notifications
+            .set_channel(channel, ChannelEdit::Residency(resident));
+    }
+
+    pub fn disable_alerts(&self, channel: ChannelId) {
+        self.notifications
+            .set_channel(channel, ChannelEdit::AlertsEnabled(false));
+    }
+
+    pub fn hide_idle(&self) {
+        self.notifications.hide_idle();
+    }
+
     /// Call after disconnecting the UI receiver, so a producer waiting for space can exit.
     pub fn shutdown(mut self) -> Result<(), HostError> {
         self.notifications.stop();
@@ -251,11 +315,14 @@ fn supervise(
         watches: WatchSet::default(),
         deferred: Changes::default(),
         reload_all: false,
+        reload_plugins: BTreeSet::new(),
+        channel_edits: BTreeMap::new(),
         generation: 0,
         idle_visible: None,
         monitor_policy: None,
         reduced_motion: None,
         fullscreen_hide: None,
+        hotkey: None,
     };
     let result = coordinator.run(armed);
     coordinator.stop();
@@ -275,11 +342,15 @@ struct Coordinator {
     // A failed discovery keeps the last configuration and all edits since it was read.
     deferred: Changes,
     reload_all: bool,
+    reload_plugins: BTreeSet<Arc<str>>,
+    channel_edits: BTreeMap<Arc<str>, BTreeMap<Arc<str>, ChannelEdit>>,
     generation: u64,
-    idle_visible: Option<bool>,
+    // The initial scan and an explicit return to the default can both reveal the Idle Dock.
+    idle_visible: Option<Option<bool>>,
     monitor_policy: Option<MonitorPolicy>,
     reduced_motion: Option<ReducedMotionPolicy>,
     fullscreen_hide: Option<bool>,
+    hotkey: Option<HotkeyConfig>,
 }
 
 impl Coordinator {
@@ -322,10 +393,25 @@ impl Coordinator {
                 Wake::Rescan {
                     changes,
                     reload_all,
+                    mut reload_plugins,
                 } => {
                     self.deferred.merge(changes);
                     self.reload_all |= reload_all;
+                    self.reload_plugins.append(&mut reload_plugins);
                     self.rescan(false);
+                }
+                Wake::Display {
+                    channels,
+                    hide_idle,
+                } => {
+                    if hide_idle {
+                        // A rejected first config still leaves the default visible Idle Dock.
+                        self.idle_visible.get_or_insert(None);
+                        self.host.out.control(Input::IdleVisible(false));
+                    }
+                    for (channel, edit) in channels {
+                        self.set_channel(channel, edit);
+                    }
                 }
             }
         }
@@ -341,14 +427,32 @@ impl Coordinator {
             Ok(found) => found,
             Err(error) => {
                 tracing::warn!(%error, "keeping last plugin configuration");
+                self.update_hotkey(None);
                 return;
             }
         };
         let edits = std::mem::take(&mut self.deferred);
-        let idle = found.idle_visible.unwrap_or(true);
-        if self.idle_visible != Some(idle) {
-            self.host.out.control(Input::IdleVisible(idle));
-            self.idle_visible = Some(idle);
+        let config_changed = startup
+            || self.reload_all
+            || edits.affects(|p, _| {
+                p.parent() == Some(config)
+                    && p.file_name()
+                        .is_some_and(|n| n.eq_ignore_ascii_case("config.toml"))
+            });
+        let hotkey = found
+            .hotkey
+            .inspect_err(|error| {
+                if config_changed || self.hotkey.is_none() {
+                    tracing::warn!(%error, "keeping last valid keyboard shortcut");
+                }
+            })
+            .ok();
+        self.update_hotkey(hotkey);
+        if self.idle_visible != Some(found.idle_visible) {
+            self.host
+                .out
+                .control(Input::IdleVisible(found.idle_visible.unwrap_or(true)));
+            self.idle_visible = Some(found.idle_visible);
         }
         if self.monitor_policy != Some(found.monitor_policy) {
             self.host
@@ -368,13 +472,6 @@ impl Coordinator {
                 .control(Input::FullscreenHide(found.fullscreen_hide));
             self.fullscreen_hide = Some(found.fullscreen_hide);
         }
-        let config_changed = startup
-            || self.reload_all
-            || edits.affects(|p, _| {
-                p.parent() == Some(config)
-                    && p.file_name()
-                        .is_some_and(|n| n.eq_ignore_ascii_case("config.toml"))
-            });
         let removed: Vec<_> = self
             .host
             .plugins()
@@ -388,6 +485,7 @@ impl Coordinator {
         for id in removed {
             self.unload(&id);
             self.host.forget(&id);
+            self.channel_edits.remove(id.as_str());
         }
         for mut spec in found.plugins {
             if self.changes.stopped() {
@@ -402,6 +500,43 @@ impl Coordinator {
             }
         }
         self.reload_all = false;
+        self.reload_plugins.clear();
+    }
+
+    fn update_hotkey(&mut self, requested: Option<HotkeyConfig>) {
+        let hotkey = requested.or(self.hotkey).unwrap_or_default();
+        if self.hotkey != Some(hotkey) {
+            self.host.out.control(Input::Hotkey(hotkey));
+            self.hotkey = Some(hotkey);
+        }
+    }
+
+    fn set_channel(&mut self, channel: ChannelId, edit: ChannelEdit) {
+        let Some(spec) = self
+            .host
+            .plugins()
+            .iter()
+            .find(|p| p.id == channel.plugin.as_ref())
+        else {
+            return;
+        };
+        if spec.policy.enabled && edit.accepts(&spec.policy, &channel.channel) {
+            self.channel_edits
+                .entry(channel.plugin)
+                .or_default()
+                .insert(channel.channel, edit);
+            self.host.out.control(self.policy(spec));
+        }
+    }
+
+    fn policy(&self, spec: &PluginSpec) -> Input {
+        let mut policy = spec.policy.clone();
+        if let Some(edits) = self.channel_edits.get(spec.id.as_str()) {
+            for (name, edit) in edits {
+                edit.apply(policy.overrides.entry(name.clone()).or_default());
+            }
+        }
+        Input::Configure(spec.id.as_str().into(), policy)
     }
 
     fn apply(
@@ -412,6 +547,16 @@ impl Coordinator {
         startup: bool,
     ) -> Result<(), HostError> {
         let old = self.host.plugins().iter().find(|p| p.id == spec.id);
+        if let Some(edits) = self.channel_edits.get_mut(spec.id.as_str()) {
+            // Unrelated saves and VM replacements retain a menu choice. An external
+            // edit to that field or a new Channel declaration takes precedence.
+            edits.retain(|name, edit| {
+                old.is_some_and(|old| {
+                    old.policy.channels.get(name) == spec.policy.channels.get(name)
+                        && edit.field(&old.policy, name) == edit.field(&spec.policy, name)
+                })
+            });
+        }
         let running = self.host.generation(&spec.id);
         if !spec.policy.enabled {
             let publish_policy = config_changed || old.is_none();
@@ -419,12 +564,13 @@ impl Coordinator {
                 self.unload(&spec.id);
             }
             if publish_policy {
-                self.host.out.control(policy(&spec));
+                self.host.out.control(self.policy(&spec));
             }
             self.host.remember(spec);
             return Ok(());
         }
         let source_changed = self.reload_all
+            || self.reload_plugins.contains(spec.id.as_str())
             || old.is_none_or(|p| p.source != spec.source || p.script != spec.script)
             || touched(&spec, edits);
         let settings_changed = old.is_some_and(|p| p.settings != spec.settings);
@@ -433,7 +579,7 @@ impl Coordinator {
             .is_some_and(|g| g.is_active() && g.settings_listeners.load(Ordering::Acquire) > 0);
         if running.is_some() && !source_changed && (!settings_changed || listener) {
             if config_changed {
-                self.host.out.control(policy(&spec));
+                self.host.out.control(self.policy(&spec));
             }
             if settings_changed {
                 self.host
@@ -474,12 +620,12 @@ impl Coordinator {
                 self.host.transition(
                     &spec.id,
                     Retirement::Reload,
-                    [policy(&spec), Input::Reload(spec.id.as_str().into())],
+                    [self.policy(&spec), Input::Reload(spec.id.as_str().into())],
                 );
                 self.host
                     .stop(&spec.id, Duration::from_secs(1), Retirement::Reload);
             } else {
-                self.host.out.control(policy(&spec));
+                self.host.out.control(self.policy(&spec));
             }
             // SAFETY: The installed or explicitly trusted runtime paths supply this
             // generation's source, modules and subsequent edits. Lua stays on its thread.
@@ -516,10 +662,6 @@ impl Coordinator {
             tracing::error!(%error, "clearing plugin initialization on orderly shutdown");
         }
     }
-}
-
-fn policy(spec: &PluginSpec) -> Input {
-    Input::Configure(spec.id.as_str().into(), spec.policy.clone())
 }
 
 fn touched(spec: &PluginSpec, edits: &Changes) -> bool {

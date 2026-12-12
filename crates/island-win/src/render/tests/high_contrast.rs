@@ -6,10 +6,10 @@ mod absorption;
 mod segments;
 
 type TestResult = std::result::Result<(), crate::Error>;
-const SCALES: [f32; 5] = [1., 1.25, 1.5, 2., 2.5];
+pub(super) const SCALES: [f32; 5] = [1., 1.25, 1.5, 2., 2.5];
 
 // Distinct opaque system colors expose swapped roles, hard-coded black/white and BGRA swaps.
-const DARK: HighContrastPalette = HighContrastPalette {
+pub(super) const DARK: HighContrastPalette = HighContrastPalette {
     window: Color::rgb(0x111829),
     window_text: Color::rgb(0xf5efdc),
     gray_text: Color::rgb(0xa2aabc),
@@ -17,7 +17,7 @@ const DARK: HighContrastPalette = HighContrastPalette {
     highlight_text: Color::rgb(0x241606),
     button_text: Color::rgb(0x63dbed),
 };
-const LIGHT: HighContrastPalette = HighContrastPalette {
+pub(super) const LIGHT: HighContrastPalette = HighContrastPalette {
     window: Color::rgb(0xfbf6e9),
     window_text: Color::rgb(0x182331),
     gray_text: Color::rgb(0x536476),
@@ -111,7 +111,7 @@ fn normal_expanded_button_and_shadow() -> TestResult {
     Ok(())
 }
 
-fn bgra(color: Color) -> [u8; 4] {
+pub(super) fn bgra(color: Color) -> [u8; 4] {
     [color.b, color.g, color.r, color.a]
 }
 

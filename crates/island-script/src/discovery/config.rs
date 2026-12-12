@@ -1,6 +1,6 @@
 use super::{PluginSpec, ReadError};
 use island_core::{
-    MonitorPolicy,
+    HotkeyConfig, MonitorPolicy,
     activity::{
         ChannelPolicy, DEFAULT_ACTIVITY_CHANNEL, DEFAULT_ALERT_CHANNEL, HOST_ALERT_CHANNEL,
         InterruptionLevel, Residency,
@@ -27,6 +27,9 @@ pub(super) struct Config {
     #[serde(default, with = "MotionPolicy")]
     pub reduced_motion: ReducedMotionPolicy,
     pub fullscreen_hide: Option<bool>,
+    // Validate the pair separately so an invalid shortcut cannot stop plugin discovery.
+    hotkey_enabled: Option<Value>,
+    hotkey: Option<Value>,
     // Decode each plugin's options separately so a bad override only affects its owner.
     #[serde(default)]
     plugins: BTreeMap<String, Value>,
@@ -60,6 +63,27 @@ struct PluginConfig {
 }
 
 impl Config {
+    pub(super) fn hotkey(&self) -> Result<HotkeyConfig, ReadError> {
+        let mut config = HotkeyConfig::default();
+        if let Some(value) = &self.hotkey_enabled {
+            config.enabled = value.as_bool().ok_or_else(|| {
+                ReadError::Invalid(format!(
+                    "hotkey_enabled expects a boolean, got {}",
+                    value.type_str()
+                ))
+            })?;
+        }
+        if let Some(value) = &self.hotkey {
+            let text = value.as_str().ok_or_else(|| {
+                ReadError::Invalid(format!("hotkey expects a string, got {}", value.type_str()))
+            })?;
+            config.binding = text
+                .parse()
+                .map_err(|error| ReadError::Invalid(format!("invalid hotkey {text:?}: {error}")))?;
+        }
+        Ok(config)
+    }
+
     pub(super) fn read(path: &Path) -> Result<Self, ReadError> {
         match super::read_source(path) {
             Ok(source) => Ok(toml::from_str(

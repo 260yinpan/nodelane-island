@@ -1,17 +1,17 @@
 //! Phase 1 snapshots. This producer uses the same commands and click identities as a plugin.
-use crate::placement::Store;
+use crate::{placement::Store, plugins::dispatch_menu, tray};
 use island_core::{
     activity::*,
     arbiter::{ChannelOverride, Owner, PluginPolicy},
     layout::{Identity, NodeId},
-    stage::{Input, StageEvent},
+    stage::{Input, MenuAction, StageEvent},
     view::*,
 };
-use island_win::{Error, InputSender};
+use island_win::{Error, InputSender, Options};
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
     sync::{
-        Arc,
+        Arc, Weak,
         mpsc::{self, RecvTimeoutError},
     },
     thread,
@@ -167,6 +167,7 @@ fn spectrum(playing: bool, track: usize) -> View {
 }
 
 struct Demo {
+    policy: PluginPolicy,
     covers: [Cover; 3],
     track: usize,
     playing: bool,
@@ -181,6 +182,7 @@ struct Demo {
 impl Demo {
     fn new() -> Self {
         Self {
+            policy: Self::policy(),
             covers: std::array::from_fn(cover),
             track: 0,
             playing: true,
@@ -428,8 +430,11 @@ impl Demo {
         Input::Command(HostCommand::Alert(Box::new(a)))
     }
 
-    fn publish(&self, out: &InputSender) -> Result<(), Error> {
-        let mut p = PluginPolicy::default();
+    fn policy() -> PluginPolicy {
+        let mut p = PluginPolicy {
+            name: Some("Island 演示".into()),
+            ..Default::default()
+        };
         for name in ["music", "timer", "download", "level"] {
             p.channels.insert(
                 name.into(),
@@ -462,8 +467,12 @@ impl Demo {
                 ..Default::default()
             },
         );
+        p
+    }
+
+    fn publish(&self, out: &InputSender) -> Result<(), Error> {
         for input in [
-            Input::Configure(PLUGIN.into(), p),
+            Input::Configure(PLUGIN.into(), self.policy.clone()),
             self.music(),
             self.timer(),
             self.download(),
@@ -472,6 +481,40 @@ impl Demo {
             out.send(input)?;
         }
         Ok(())
+    }
+
+    fn menu(
+        &mut self,
+        action: MenuAction,
+        controls: &tray::Tray,
+        out: &InputSender,
+    ) -> anyhow::Result<()> {
+        match action {
+            MenuAction::SetResidency(target, resident) if target.plugin.as_ref() == PLUGIN => {
+                self.policy
+                    .overrides
+                    .entry(target.channel)
+                    .or_default()
+                    .resident = Some(resident);
+            }
+            MenuAction::DisableAlerts(target) if target.plugin.as_ref() == PLUGIN => {
+                self.policy
+                    .overrides
+                    .entry(target.channel)
+                    .or_default()
+                    .enabled = Some(false);
+            }
+            MenuAction::ReloadPlugin(id) if id.as_ref() != PLUGIN => {
+                anyhow::bail!("未找到演示插件 {id}")
+            }
+            MenuAction::ReloadPlugin(_) | MenuAction::ReloadAll => {
+                self.solo = false;
+                out.send(Input::Reload(PLUGIN.into()))?;
+                return Ok(self.publish(out)?);
+            }
+            other => return dispatch_menu(other, controls, None),
+        }
+        Ok(out.send(Input::Configure(PLUGIN.into(), self.policy.clone()))?)
     }
     fn event(&mut self, out: &InputSender, event: StageEvent) -> Result<(), Error> {
         if self.hidden
@@ -575,68 +618,152 @@ impl Demo {
     }
 }
 
-pub fn connect(out: InputSender, fixture: bool) -> Result<impl FnMut(StageEvent), Error> {
-    let (store, loaded) = if fixture {
-        (None, None)
-    } else {
-        let (s, r) = Store::start(out.clone())?;
-        (Some(s), Some(r))
-    };
-    let (send, rx) = mpsc::sync_channel(64);
-    thread::Builder::new()
-        .name("Island demo".into())
-        .spawn(move || {
-            if let Some(loaded) = loaded {
-                let _ = loaded.recv();
-            }
-            let result = (|| -> Result<(), Error> {
-                let mut demo = Demo::new();
-                demo.publish(&out)?;
-                loop {
-                    demo.expire(&out, Instant::now())?;
-                    let next = [demo.tick, demo.hidden_alert, demo.reveal]
-                        .into_iter()
-                        .flatten()
-                        .min();
-                    let event = match next {
-                        Some(t) => {
-                            match rx.recv_timeout(t.saturating_duration_since(Instant::now())) {
-                                Ok(e) => e,
-                                Err(RecvTimeoutError::Timeout) => continue,
-                                Err(RecvTimeoutError::Disconnected) => break,
-                            }
-                        }
-                        None => match rx.recv() {
-                            Ok(e) => e,
-                            Err(_) => break,
-                        },
-                    };
-                    demo.event(&out, event)?;
+pub(crate) fn run(options: Options<'_>, fixture: bool) -> anyhow::Result<()> {
+    let mut producer = None;
+    let ui =
+        island_win::run(options, |out| {
+            let (store, loaded) = if fixture {
+                (None, None)
+            } else {
+                let (s, r) = Store::start(out.clone())?;
+                (Some(s), Some(r))
+            };
+            let (send, rx) = mpsc::sync_channel(64);
+            let send = Arc::new(send);
+            let live = Arc::downgrade(&send);
+            producer = Some(thread::Builder::new().name("Island demo".into()).spawn(
+                move || {
+                    let result = run_demo(&out, fixture, loaded, rx, live.clone());
+                    if result.is_err() && live.strong_count() > 0 {
+                        let _ = out.quit();
+                        return result;
+                    }
+                    Ok(())
+                },
+            )?);
+            Ok(move |event| match event {
+                StageEvent::Placements(groups) => {
+                    if let Some(store) = &store {
+                        store.update(groups);
+                    }
                 }
-                Ok(())
-            })();
-            if let Err(e) = result {
-                tracing::warn!(%e,"demo producer stopped");
+                other => {
+                    if let Err(error) = send.try_send(other) {
+                        tracing::warn!(%error, "demo event queue unavailable");
+                    }
+                }
+            })
+        });
+    // The UI receiver has disconnected, so neither the producer nor a tray callback can
+    // be stuck sending a final snapshot while we join the notification icon's OS thread.
+    let result = producer.map(|worker| worker.join());
+    ui?;
+    if let Some(result) = result {
+        result.map_err(|_| anyhow::anyhow!("demo producer panicked"))??;
+    }
+    Ok(())
+}
+
+fn run_demo(
+    out: &InputSender,
+    fixture: bool,
+    loaded: Option<mpsc::Receiver<()>>,
+    rx: mpsc::Receiver<StageEvent>,
+    events: Weak<mpsc::SyncSender<StageEvent>>,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+    out.send(Input::Hotkey(Default::default()))?;
+    let controls = Arc::new(tray::Tray::new(out.clone()));
+    // Only the UI owns the sender. Its drop also releases an idle producer and the icon.
+    let _icon = if fixture {
+        None
+    } else {
+        Some(tray::start(
+            controls.clone(),
+            tray::Mode::Demo,
+            move || {
+                events
+                    .upgrade()
+                    .context("演示已关闭")?
+                    .try_send(StageEvent::Menu(MenuAction::ReloadAll))
+                    .context("无法重载演示插件")
+            },
+        )?)
+    };
+    if let Some(loaded) = loaded {
+        let _ = loaded.recv();
+    }
+    let mut demo = Demo::new();
+    demo.publish(out)?;
+    loop {
+        demo.expire(out, Instant::now())?;
+        let next = [demo.tick, demo.hidden_alert, demo.reveal]
+            .into_iter()
+            .flatten()
+            .min();
+        let event = match next {
+            Some(t) => match rx.recv_timeout(t.saturating_duration_since(Instant::now())) {
+                Ok(e) => e,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            },
+            None => match rx.recv() {
+                Ok(e) => e,
+                Err(_) => break,
+            },
+        };
+        match event {
+            StageEvent::Menu(action) => {
+                if let Err(error) = demo.menu(action, &controls, out) {
+                    controls.report(error);
+                }
             }
-        })?;
-    Ok(move |event| match event {
-        StageEvent::Placements(groups) => {
-            if let Some(store) = &store {
-                store.update(groups);
-            }
+            other => demo.event(out, other)?,
         }
-        other => {
-            if let Err(e) = send.try_send(other) {
-                tracing::warn!(%e,"demo event queue unavailable");
-            }
-        }
-    })
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use island_core::layout::{Layout, Monospace, Paint, Slot, expanded};
+
+    #[test]
+    fn demo_menu_keeps_session_channel_choices_when_republishing_its_activities()
+    -> Result<(), Error> {
+        island_win::run(
+            Options {
+                skip_global_hotkey: true,
+                ..Default::default()
+            },
+            |out| {
+                let mut demo = Demo::new();
+                let controls = tray::Tray::new(out.clone());
+                demo.solo = true;
+                for action in [
+                    MenuAction::SetResidency(ChannelId::new(PLUGIN, "music"), Residency::OnDemand),
+                    MenuAction::DisableAlerts(ChannelId::new(PLUGIN, "charging")),
+                    MenuAction::ReloadPlugin(PLUGIN.into()),
+                    MenuAction::ReloadAll,
+                ] {
+                    demo.menu(action, &controls, &out).unwrap();
+                }
+                assert!(!demo.solo);
+                assert_eq!(
+                    demo.policy.overrides["music"].resident,
+                    Some(Residency::OnDemand)
+                );
+                assert_eq!(demo.policy.overrides["charging"].enabled, Some(false));
+                assert_eq!(
+                    demo.policy.overrides["critical"].break_fullscreen,
+                    Some(true)
+                );
+                out.quit()?;
+                Ok(|_| {})
+            },
+        )
+    }
 
     fn panel(input: Input, tier: ExpandedTier) -> Layout {
         let (views, alert) = match input {

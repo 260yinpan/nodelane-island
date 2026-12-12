@@ -8,6 +8,7 @@ use std::{
 use windows::Win32::{System::Threading::CREATE_NO_WINDOW, UI::Accessibility::NotifyWinEvent};
 
 const EVENT_SOURCE: &str = "ISLAND_TEST_EXTERNAL_WINEVENT_SOURCE";
+const FOCUS_DESKTOP: &str = "ISLAND_TEST_FOCUS_DESKTOP";
 const READY: u32 = WM_APP + 40;
 const SENT: u32 = WM_APP + 41;
 const EMIT: u32 = WM_APP + 50;
@@ -56,6 +57,25 @@ fn receive(hwnd: HWND, first: u32, last: u32) -> MSG {
 }
 
 fn serve(parent: HWND) -> Result<(), Error> {
+    let desktop = env::var_os(FOCUS_DESKTOP)
+        .map(|name| {
+            use windows::{
+                Win32::System::StationsAndDesktops::*,
+                core::{HSTRING, Owned},
+            };
+            // SAFETY: This fresh fixture thread has no HWND yet. Its parent retains the desktop.
+            unsafe {
+                let desktop = Owned::new(OpenDesktopW(
+                    &HSTRING::from(name),
+                    Default::default(),
+                    false,
+                    GENERIC_ALL.0,
+                )?);
+                SetThreadDesktop(*desktop)?;
+                Ok::<_, Error>(desktop)
+            }
+        })
+        .transpose()?;
     let _apartment = init_desktop()?;
     let window = Window::new(
         w!("Island external WinEvent source"),
@@ -67,6 +87,9 @@ fn serve(parent: HWND) -> Result<(), Error> {
         WINDOW_EX_STYLE(0),
         RECT::default(),
     )?;
+    if desktop.is_some() {
+        window.visible(true);
+    }
     post(parent, READY, window.0.0 as usize, sibling.0.0 as isize)?;
     let mut msg = MSG::default();
     loop {
@@ -92,16 +115,24 @@ fn serve(parent: HWND) -> Result<(), Error> {
     }
 }
 
-struct Source {
+pub(super) struct Source {
     process: Child,
     parent: HWND,
-    window: HWND,
-    sibling: HWND,
+    pub(super) window: HWND,
+    pub(super) sibling: HWND,
 }
 
 impl Source {
     fn start(parent: HWND) -> Result<Self, Error> {
-        let process = Command::new(env::current_exe()?)
+        Self::on_desktop(parent, None)
+    }
+
+    pub(super) fn on_desktop(parent: HWND, desktop: Option<&str>) -> Result<Self, Error> {
+        let mut command = Command::new(env::current_exe()?);
+        if let Some(name) = desktop {
+            command.env(FOCUS_DESKTOP, name);
+        }
+        let process = command
             .args([
                 "--exact",
                 concat!(

@@ -1,0 +1,332 @@
+use super::*;
+use crate::{
+    geometry::Contour,
+    scene::FocusRing,
+    spring::{Limits, Spring},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavigationKey {
+    Tab,
+    BackTab,
+    Left,
+    Right,
+    Up,
+    Down,
+    Enter,
+    Space,
+    Escape,
+    Preferences,
+    ContextMenu,
+}
+
+pub(super) struct Navigation {
+    focus: Hit,
+    opacity: Spring,
+}
+
+impl Navigation {
+    pub(super) fn advance(&mut self, dt: f32, reduced: bool) {
+        self.opacity.advance(
+            dt,
+            if reduced {
+                Preset::REDUCED_MICRO
+            } else {
+                Preset::FOCUS
+            },
+            Limits::NORMALIZED,
+        );
+    }
+
+    pub(super) fn settled(&self) -> bool {
+        self.opacity.is_settled()
+    }
+}
+
+pub(super) fn cycle(current: Option<usize>, count: usize, reverse: bool) -> usize {
+    if reverse {
+        current.unwrap_or(0).checked_sub(1).unwrap_or(count - 1)
+    } else {
+        current.map_or(0, |i| (i + 1) % count)
+    }
+}
+
+impl<M: TextMeasurer> Stage<M> {
+    pub fn navigating(&self) -> bool {
+        self.navigation.is_some()
+    }
+
+    pub fn focus_ring(&self) -> Option<FocusRing> {
+        let nav = self.navigation.as_ref()?;
+        let (target, outline_of) = self.focus_contour(&nav.focus)?;
+        let width = 2.;
+        let centerline = 2. + width * 0.5;
+        Some(FocusRing {
+            contour: Contour::new(
+                target.rect().outset(centerline),
+                target.blob.radius + centerline,
+                target.blob.exponent,
+            ),
+            outline_of,
+            width,
+            opacity: nav.opacity.value,
+        })
+    }
+
+    fn focus_contour(&self, hit: &Hit) -> Option<(Contour, Option<BlobId>)> {
+        let body = self.body(&hit.blob)?;
+        if let Some((node, _)) = &hit.button {
+            let mut visible = None;
+            self.content.draw(body, self.reduced, |cmd| {
+                if cmd.interactive
+                    && cmd.node == node
+                    && Some(cmd.owner) == hit.owner.as_ref()
+                    && matches!(cmd.paint, Paint::Button(_))
+                {
+                    visible = Some(Contour::new(cmd.rect, cmd.radius, 2.));
+                }
+            });
+            if let Some(contour) = visible {
+                return Some((contour, None));
+            }
+            // New Expanded ink can be waiting for its entry deadline. Resolve
+            // the Button in that same layout before its first nonzero-alpha frame.
+            let layout = &self
+                .last_targets
+                .iter()
+                .find(|t| t.id == hit.blob)?
+                .segments
+                .first()?
+                .layout;
+            let button = layout.buttons().find(|p| &p.id == node)?;
+            let (center, sx, sy) = body.transform(self.reduced);
+            let rect = Rect::new(
+                center.x + (button.rect.x - layout.size.width * 0.5) * sx,
+                center.y + (button.rect.y - layout.size.height * 0.5) * sy,
+                button.rect.width * sx,
+                button.rect.height * sy,
+            );
+            return Some((Contour::new(rect, button.radius * sy, 2.), None));
+        }
+        if let BlobId::Anchor(anchor) = hit.blob {
+            let segment = self
+                .segments(&hit.blob)
+                .find(|s| Some(s.owner) == hit.owner.as_ref());
+            if (body.presence == Presence::Absorbed || segment.is_some_and(|s| s.rect.width <= 0.))
+                && let Some(expanded) = self.body(&BlobId::Expanded(anchor))
+                && expanded.owner == hit.owner
+            {
+                return Some((expanded.contour(self.reduced), Some(expanded.id)));
+            }
+            if body.segments.len() > 1
+                && let Some(segment) = segment
+            {
+                let rect =
+                    crate::motion::scaled(segment.rect, segment.rect.midpoint(), segment.scale);
+                return Some((Contour::new(rect, rect.height * 0.5, 2.), None));
+            }
+        }
+        Some((body.contour(self.reduced), Some(body.id)))
+    }
+
+    /// Built only on input or a new layout, in layout order (never paint/Z order).
+    fn navigation_targets(&self) -> Vec<Hit> {
+        let mut targets = Vec::new();
+        let mut empty = None;
+        if let Some(t) = self
+            .last_targets
+            .iter()
+            .find(|t| matches!(t.id, BlobId::Expanded(_)))
+        {
+            let slot = &t.segments[0];
+            let hit = Hit {
+                blob: t.id,
+                owner: Some(slot.owner.clone()),
+                button: None,
+            };
+            targets.extend(
+                slot.layout
+                    .buttons()
+                    .filter(|p| p.opacity > 0. && p.rect.width > 0. && p.rect.height > 0.)
+                    .map(|p| Hit {
+                        button: Some((p.id.clone(), p.path.clone())),
+                        ..hit.clone()
+                    }),
+            );
+            if !targets.is_empty() {
+                return targets;
+            }
+            // A prominent Alert owns input until it ends. A buttonless banner
+            // can still be focused when no Activity is available.
+            if !self.arbiter.allows_anchor_click() {
+                targets.push(hit);
+                return targets;
+            }
+            if matches!(slot.owner, Owner::Alert(_)) {
+                empty = Some(hit);
+            }
+        }
+        for target in self
+            .last_targets
+            .iter()
+            .filter(|t| matches!(t.id, BlobId::Anchor(_)))
+        {
+            if self.body(&target.id).is_none_or(|b| b.hidden.target == 0.) {
+                continue;
+            }
+            if target.segments.is_empty() && !target.absorbed && empty.is_none() {
+                empty = Some(Hit {
+                    blob: target.id,
+                    owner: None,
+                    button: None,
+                });
+            }
+            targets.extend(
+                target
+                    .segments
+                    .iter()
+                    .filter(|s| !matches!(s.owner, Owner::Overflow(_)))
+                    .map(|s| Hit {
+                        blob: target.id,
+                        owner: Some(s.owner.clone()),
+                        button: None,
+                    }),
+            );
+        }
+        targets.extend(empty);
+        targets
+    }
+
+    fn initial_focus(&self, targets: &[Hit]) -> Option<Hit> {
+        let expanded = self.arbiter.decision().expanded.as_ref();
+        expanded
+            .and_then(|owner| targets.iter().find(|h| h.owner.as_ref() == Some(owner)))
+            .or_else(|| targets.first())
+            .cloned()
+    }
+
+    fn entry_focus(&self) -> Option<Hit> {
+        if self.navigating() || self.concealed() || self.capturing() || self.pressed.is_some() {
+            return None;
+        }
+        self.initial_focus(&self.navigation_targets())
+    }
+
+    /// Whether the window host can start a new navigation session in the current scene.
+    pub fn can_navigate(&self) -> bool {
+        self.entry_focus().is_some()
+    }
+
+    pub(super) fn begin_navigation(&mut self) {
+        if let Some(focus) = self.entry_focus() {
+            self.navigation = Some(Navigation {
+                focus,
+                opacity: Spring::with_velocity(0., 1., 0.),
+            });
+            self.hold_reading();
+            self.dirty = true;
+        }
+    }
+
+    pub(super) fn reconcile_interaction(&mut self) {
+        self.reconcile_menu();
+        if let Some(nav) = &self.navigation {
+            let targets = self.navigation_targets();
+            // Re-resolve a stable Button's latest callback path, including after
+            // its siblings reorder or its Detached Blob returns to the Dock.
+            let next = targets
+                .iter()
+                .find(|h| **h == nav.focus)
+                .or_else(|| {
+                    targets
+                        .iter()
+                        .find(|h| h.owner.is_some() && h.owner == nav.focus.owner)
+                })
+                .cloned()
+                .or_else(|| self.initial_focus(&targets));
+            if let Some(next) = next {
+                let nav = self.navigation.as_mut().expect("active navigation");
+                self.dirty |= nav.focus != next;
+                nav.focus = next;
+            } else {
+                self.exit_interaction();
+            }
+        }
+        if self.menu_open() || self.navigating() {
+            self.hold_reading();
+        }
+    }
+
+    pub(super) fn hold_reading(&mut self) {
+        self.collapse_at = None;
+        self.arbiter.dock_hover(true, self.now);
+        self.arbiter.banner_hover(true, self.now);
+    }
+
+    pub(super) fn resume_pointer(&mut self) {
+        if self.cursor.is_some() {
+            self.track_pointer();
+        } else {
+            self.leave();
+        }
+        self.update_density();
+    }
+
+    pub(super) fn exit_interaction(&mut self) {
+        let menu = self.menu.take();
+        let navigation = self.navigation.take();
+        if menu.is_some() || navigation.is_some() {
+            self.dirty = true;
+            self.resume_pointer();
+        }
+    }
+
+    pub(super) fn navigation_key(&mut self, key: NavigationKey) {
+        let Some(nav) = &self.navigation else { return };
+        match key {
+            NavigationKey::Escape => {
+                self.exit_interaction();
+                self.close();
+            }
+            NavigationKey::Preferences => {
+                let channel = nav
+                    .focus
+                    .owner
+                    .as_ref()
+                    .and_then(|o| self.arbiter.channel(o))
+                    .map(|(id, _)| id);
+                self.host_action(MenuAction::Preferences(channel));
+            }
+            NavigationKey::ContextMenu => {
+                if let Some((contour, _)) = self.focus_contour(&nav.focus) {
+                    self.open_menu(
+                        nav.focus.clone(),
+                        Point::new(contour.center.x, contour.rect().bottom()),
+                        true,
+                    );
+                }
+            }
+            NavigationKey::Enter | NavigationKey::Space => {
+                self.activate_hit(nav.focus.clone(), None)
+            }
+            NavigationKey::Tab
+            | NavigationKey::BackTab
+            | NavigationKey::Left
+            | NavigationKey::Right => {
+                let targets = self.navigation_targets();
+                if !targets.is_empty() {
+                    let index = targets.iter().position(|h| h == &nav.focus);
+                    let reverse = matches!(key, NavigationKey::BackTab | NavigationKey::Left);
+                    let next = &targets[cycle(index, targets.len(), reverse)];
+                    self.dirty |= &nav.focus != next;
+                    self.navigation
+                        .as_mut()
+                        .expect("active navigation")
+                        .focus
+                        .clone_from(next);
+                }
+            }
+            NavigationKey::Up | NavigationKey::Down => {}
+        }
+    }
+}

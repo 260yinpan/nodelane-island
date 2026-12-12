@@ -5,7 +5,10 @@ use crate::{
     tray,
 };
 use anyhow::{Context, Result};
-use island_core::stage::{Input, StageEvent};
+use island_core::{
+    activity::ChannelId,
+    stage::{Input, MenuAction, StageEvent},
+};
 use island_script::{PluginEvent, PluginRouter, Supervisor};
 use island_win::{InputSender, NotificationIcon, Options};
 use std::{
@@ -35,19 +38,26 @@ pub(crate) fn self_test(root: &Path) -> Result<()> {
 
 fn run_host(stats: bool, primary: Option<&mut Primary>) -> Result<()> {
     let routes = PluginRouter::default();
+    let skip_global_hotkey = primary.is_none();
     run_services(primary, routes.clone(), |connect| {
-        run_stage(stats, routes, connect)
+        run_stage(stats, skip_global_hotkey, routes, connect)
     })
 }
 
-type StageConnection = mpsc::SyncSender<(InputSender, mpsc::Receiver<()>)>;
+struct StageConnection {
+    ready: mpsc::SyncSender<(InputSender, mpsc::Receiver<()>)>,
+    menu: mpsc::Sender<MenuAction>,
+}
 
 fn run_services(
     primary: Option<&mut Primary>,
     plugins: PluginRouter,
     stage: impl FnOnce(StageConnection) -> Result<(), island_win::Error>,
 ) -> Result<()> {
-    let (connect, input): (StageConnection, _) = mpsc::sync_channel(1);
+    let (ready, input) = mpsc::sync_channel::<(InputSender, mpsc::Receiver<()>)>(1);
+    // Only user menu selections enter this channel. Stage can enqueue one even if the
+    // bounded UI input queue is full. The startup thread sleeps until a selection arrives.
+    let (menu, actions) = mpsc::channel();
     // The writer outlives both the UI and its startup thread, including failed connections.
     let mut log = None;
     let result = thread::scope(|scope| {
@@ -63,9 +73,16 @@ fn run_services(
                 logging.inspect_err(|_| {
                     let _ = out.quit();
                 })?;
-                Ok(Services::start(primary, plugins, &out, loaded))
+                let services = Services::start(primary, plugins, &out, loaded);
+                let runtime = services.runtime.as_deref().ok();
+                for action in actions {
+                    if let Err(error) = dispatch_menu(action, &services.controls, runtime) {
+                        services.controls.report(error);
+                    }
+                }
+                Ok(services)
             })?;
-        let ui = stage(connect);
+        let ui = stage(StageConnection { ready, menu });
         let services = startup
             .join()
             .map_err(|_| anyhow::anyhow!("plugin startup panicked"))?;
@@ -84,6 +101,7 @@ fn run_services(
 
 fn run_stage(
     stats: bool,
+    skip_global_hotkey: bool,
     routes: PluginRouter,
     connect: StageConnection,
 ) -> Result<(), island_win::Error> {
@@ -91,6 +109,7 @@ fn run_stage(
     island_win::run(
         Options {
             stats,
+            skip_global_hotkey,
             presentations: Some(&mut |id, value| {
                 presentation_routes.send(&id.plugin, PluginEvent::Presentation(id.id, value));
             }),
@@ -99,10 +118,14 @@ fn run_stage(
         move |out| {
             let (store, loaded) = Store::start(out.clone())?;
             connect
+                .ready
                 .send((out, loaded))
                 .map_err(|_| island_win::Error::Check("plugin startup stopped"))?;
             Ok(move |event| match event {
                 StageEvent::Placements(groups) => store.update(groups),
+                StageEvent::Menu(action) => {
+                    let _ = connect.menu.send(action);
+                }
                 other => {
                     routes.route(other);
                 }
@@ -112,6 +135,7 @@ fn run_stage(
 }
 
 struct Services<'a> {
+    controls: Arc<tray::Tray>,
     tray: Result<Option<(Listener<'a>, NotificationIcon)>>,
     runtime: Result<Arc<Supervisor>>,
 }
@@ -134,15 +158,17 @@ impl<'a> Services<'a> {
         })()
         .inspect_err(|error| {
             let message = format!("插件运行时启动失败：{error}");
+            let _ = out.send(Input::Hotkey(Default::default()));
             let _ = out.send(Input::Command(island_script::host_banner(
                 "runtime-start",
                 &message,
             )));
         });
+        let controls = Arc::new(tray::Tray::new(out.clone()));
         let supervisor = runtime.as_ref().ok().map(Arc::downgrade);
         let tray = primary
             .map(|primary| -> Result<_> {
-                let icon = tray::start(out.clone(), open_preferences, move || {
+                let icon = tray::start(controls.clone(), tray::Mode::Installed, move || {
                     supervisor
                         .as_ref()
                         .and_then(Weak::upgrade)
@@ -163,7 +189,11 @@ impl<'a> Services<'a> {
                 tracing::error!(%error, "starting resident controls");
                 let _ = out.quit();
             });
-        Self { tray, runtime }
+        Self {
+            controls,
+            tray,
+            runtime,
+        }
     }
 
     fn shutdown(self) -> Result<()> {
@@ -185,11 +215,39 @@ impl<'a> Services<'a> {
     }
 }
 
-pub(crate) fn open_preferences(tray: &tray::Tray) -> Result<()> {
-    if tray.paused() {
-        tray.set_paused(false)?;
+pub(crate) fn dispatch_menu(
+    action: MenuAction,
+    controls: &tray::Tray,
+    runtime: Option<&Supervisor>,
+) -> Result<()> {
+    let supervisor = || runtime.context("插件运行时尚未启动");
+    match action {
+        MenuAction::Preferences(target) => open_preferences(controls, target.as_ref())?,
+        MenuAction::SetResidency(channel, resident) => {
+            supervisor()?.set_residency(channel, resident)
+        }
+        MenuAction::DisableAlerts(channel) => supervisor()?.disable_alerts(channel),
+        MenuAction::ReloadPlugin(plugin) => supervisor()?.reload_plugin(plugin),
+        MenuAction::ReloadAll => supervisor()?.reload_all(),
+        MenuAction::HideIdle => match runtime {
+            Some(supervisor) => supervisor.hide_idle(),
+            None => controls.hide_idle()?,
+        },
+        MenuAction::HideIsland => controls.set_paused(true)?,
     }
-    tray.banner("open-preferences", "Island 插件与偏好窗口将在后续波次接入")
+    Ok(())
+}
+
+pub(crate) fn open_preferences(tray: &tray::Tray, target: Option<&ChannelId>) -> Result<()> {
+    tray.set_paused(false)?;
+    const MESSAGE: &str = "Island 插件与偏好窗口将在后续波次接入";
+    match target {
+        Some(ChannelId { plugin, channel }) => tray.banner(
+            &format!("open-preferences/{plugin}/{channel}"),
+            &format!("{MESSAGE}（插件 {plugin} · Channel {channel}）"),
+        ),
+        None => tray.banner("open-preferences", MESSAGE),
+    }
 }
 
 fn prepare_development_libs(profile: &Path) -> io::Result<()> {

@@ -20,6 +20,7 @@ use windows::{
 };
 
 mod high_contrast;
+mod navigation;
 mod regressions;
 
 struct Desktop {
@@ -214,7 +215,7 @@ fn dpi_changes_reuse_the_compact_chain_and_keep_the_stroke_one_physical_pixel() 
         let image = d.capture(None)?;
         let c = &d.stage.frame().clusters[0];
         let s = &d.gpu.pool[d.gpu.order[0]];
-        let target = &s.buffers.as_ref().unwrap().layers.targets[0];
+        let target = &s.buffers.as_ref().unwrap().content_layers().targets[0];
         let pair = (s.chain.clone(), s.visual.clone());
         assert_eq!(&pair, identity.get_or_insert_with(|| pair.clone()));
         if let Some(previous) = old_target.replace(target.clone()) {
@@ -295,7 +296,7 @@ fn expanded_shadow_matches_both_gaussian_layers_after_rebuilding_the_pipeline() 
 fn read_first_layer(d: &Desktop) -> Result<Pixels> {
     let surface = &d.gpu.pool[d.gpu.order[0]];
     let origin = surface.offset.unwrap();
-    let view = &surface.buffers.as_ref().unwrap().layers.view;
+    let view = &surface.buffers.as_ref().unwrap().content_layers().view;
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     let mut map = D3D11_MAPPED_SUBRESOURCE::default();
     // SAFETY: The staging copy owns its storage. Read the selected array slice using
@@ -636,7 +637,7 @@ fn paint_first_layer(
 ) -> Result<Pixels> {
     let surface = &d.gpu.pool[d.gpu.order[0]];
     let origin = surface.offset.unwrap();
-    let layers = &surface.buffers.as_ref().unwrap().layers;
+    let layers = surface.buffers.as_ref().unwrap().content_layers();
     let mut result = Ok(());
     // SAFETY: The test paints selected DrawCommands from Stage into its own
     // offscreen target and unbinds it before mapping the D3D11 staging copy.
@@ -1120,7 +1121,7 @@ fn fifty_detach_fuse_cycles_reuse_gpu_pool_and_windows_handles() -> Result<()> {
                     s.visual.as_raw() as usize,
                     s.size,
                     desc.BufferCount,
-                    buffers.layers.targets.len(),
+                    buffers.content_layers().targets.len(),
                 ))
             })
             .collect()
