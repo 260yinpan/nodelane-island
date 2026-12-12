@@ -27,7 +27,7 @@ fn pixel(size: f32, x: usize, y: usize) -> u32 {
     u32::from_le_bytes([gray, gray, gray, (coverage * 255.0).round() as u8])
 }
 
-pub(super) fn dib(width: i32, height: i32) -> Result<(Owned<HBITMAP>, *mut u32), Error> {
+pub(crate) fn dib(width: i32, height: i32) -> Result<(Owned<HBITMAP>, *mut u32), Error> {
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -56,7 +56,7 @@ pub(super) fn dib(width: i32, height: i32) -> Result<(Owned<HBITMAP>, *mut u32),
     Ok((bitmap, bits.cast()))
 }
 
-pub(super) fn create(size: i32) -> Result<Owned<HICON>, Error> {
+pub(crate) fn create(size: i32) -> Result<Owned<HICON>, Error> {
     if !(1..=i32::from(u16::MAX)).contains(&size) {
         return Err(Error::Check("invalid notification icon size"));
     }
