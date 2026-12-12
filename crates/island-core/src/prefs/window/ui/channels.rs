@@ -254,7 +254,7 @@ impl<'a> Layout<'a> {
         );
         self.y += 56.;
         let mut any = false;
-        for plugin in &self.snapshot.plugins {
+        for plugin in self.snapshot.plugins.iter() {
             let mut group = false;
             for (key, policy, allow) in policies(plugin, None) {
                 let show = match self.ui.filter {

@@ -31,11 +31,13 @@ pub enum Preview {
     },
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Activity {
     pub id: Arc<str>,
+    /// Arbiter 回退后的实际 Channel。
     pub channel: Arc<str>,
     pub presentation: Option<Presentation>,
+    /// 关闭渠道保留 Placement，但不再是活跃的 Detached Blob 成员。
     pub detached: bool,
 }
 
@@ -68,7 +70,8 @@ pub struct Plugin {
 
 #[derive(Clone, Default)]
 pub struct Snapshot {
-    pub plugins: Vec<Plugin>,
+    /// 仅诊断更新时重建，页面和预览回包共享同一份插件列表。
+    pub plugins: Arc<[Plugin]>,
     pub rejected: Vec<PluginHealth>,
     pub placements: Vec<DetachedGroup>,
     pub hidden: bool,

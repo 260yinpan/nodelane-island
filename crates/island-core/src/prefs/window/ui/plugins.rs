@@ -2,10 +2,7 @@ use super::channels::{ActivityState, policies};
 use super::*;
 
 pub(super) fn running(p: &Plugin) -> bool {
-    matches!(
-        p.health,
-        PluginHealth::Running | PluginHealth::Warning { .. }
-    )
+    p.health.running()
 }
 
 impl Ui {
@@ -129,7 +126,7 @@ impl Layout<'_> {
 
     fn plugin_list(&mut self) {
         let mut any = false;
-        for p in &self.snapshot.plugins {
+        for p in self.snapshot.plugins.iter() {
             if !self.ui.matches(p) {
                 continue;
             }

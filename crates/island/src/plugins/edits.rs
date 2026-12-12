@@ -3,7 +3,7 @@ use super::{Runtime, tray};
 use crate::config_writer::ConfigEdit;
 use anyhow::{Context, Result, bail, ensure};
 use island_core::{
-    HotkeyConfig, MonitorPolicy, ReducedMotionPolicy,
+    Hotkey, HotkeyConfig, MonitorPolicy, ReducedMotionPolicy,
     activity::{
         ChannelId, ChannelPolicy, DEFAULT_ACTIVITY_CHANNEL, DEFAULT_ALERT_CHANNEL,
         InterruptionLevel, Residency,
@@ -17,6 +17,14 @@ use island_script::{PluginSpec, setting_to_toml};
 use island_win::{HotkeyStatus, InputSender};
 use std::{path::PathBuf, sync::Arc};
 use toml::Value;
+
+pub(super) fn active_hotkey(status: HotkeyStatus) -> Option<Hotkey> {
+    match status {
+        HotkeyStatus::Registered(key) => Some(key),
+        HotkeyStatus::Conflict { active, .. } => active,
+        HotkeyStatus::Disabled => None,
+    }
+}
 
 fn edit(path: &[&str], default: impl Into<Value>, value: impl Into<Value>) -> ConfigEdit {
     ConfigEdit::new(path, Some(&default.into()), Some(&value.into()))
@@ -86,10 +94,7 @@ impl Runtime {
     }
 
     pub(super) fn writable(&self) -> Result<()> {
-        ensure!(
-            self.routes.diagnostics().config_error.is_none(),
-            "请先修复 config.toml"
-        );
+        ensure!(!self.routes.has_config_error(), "请先修复 config.toml");
         Ok(())
     }
 
@@ -115,11 +120,7 @@ impl Runtime {
         let catalog = self.routes.diagnostics();
         let mut edits = Vec::with_capacity(changes.len());
         for (id, priority) in changes {
-            let plugin = catalog
-                .plugins
-                .iter()
-                .find(|p| p.spec.id == id.as_ref())
-                .context("插件已移除，请重新排列")?;
+            let plugin = catalog.plugin(&id).context("插件已移除，请重新排列")?;
             ensure!(
                 plugin
                     .spec
@@ -191,11 +192,7 @@ impl Runtime {
 
     pub(super) fn hotkey(&self, ui: &InputSender, next: HotkeyConfig) -> Result<()> {
         self.writable()?;
-        let previous = match ui.hotkey_status() {
-            HotkeyStatus::Registered(active) => Some(active),
-            HotkeyStatus::Conflict { active, .. } => active,
-            HotkeyStatus::Disabled => None,
-        };
+        let previous = active_hotkey(ui.hotkey_status());
         if matches!(ui.apply_hotkey(next)?, HotkeyStatus::Conflict { .. }) {
             // 注册状态订阅已把冲突交给录制器原地提示，不提交也不重复弹出全局错误。
             return Ok(());

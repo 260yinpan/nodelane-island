@@ -6,8 +6,8 @@ use crate::{
 };
 use island_core::{
     HotkeyConfig, MonitorPolicy, ReducedMotionPolicy,
-    activity::{DetachedGroup, HostCommand, Presentation, Residency},
-    prefs::PluginHealth,
+    activity::{DetachedGroup, HostCommand, Residency},
+    prefs::{PluginHealth, window::Activity},
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -40,16 +40,6 @@ pub struct PluginLogEntry {
 }
 
 #[derive(Clone, Debug)]
-pub struct ActivityStatus {
-    pub id: Arc<str>,
-    /// Arbiter 回退后的实际 Channel。
-    pub channel: Arc<str>,
-    pub presentation: Option<Presentation>,
-    /// 关闭渠道保留 Placement，但不再是活跃的 Detached Blob 成员。
-    pub detached: bool,
-}
-
-#[derive(Clone, Debug)]
 pub struct PluginDiagnostics {
     pub spec: Arc<PluginSpec>,
     pub generation: Option<u64>,
@@ -58,7 +48,7 @@ pub struct PluginDiagnostics {
     /// 仅在该代插件已处理 Settings 后递增，避免用写入请求时的旧状态生成预览。
     pub settings_revision: u64,
     pub capabilities: PrefsCapabilities,
-    pub activities: Vec<ActivityStatus>,
+    pub activities: Vec<Activity>,
     pub recent_log: Vec<PluginLogEntry>,
     /// Last observed default, including the previous session. None means not yet observed.
     pub reported_priority: Option<u8>,
@@ -124,10 +114,21 @@ pub struct DiagnosticsSnapshot {
     pub placements: Vec<DetachedGroup>,
     pub undo: Option<UndoNotice>,
     pub writer_error: Option<Arc<str>>,
+    /// 沿用诊断目录 BTreeMap 的插件 id 升序。
     pub plugins: Vec<PluginDiagnostics>,
     pub rejected: Vec<RejectedEntry>,
     /// The watcher retains the last valid configuration while this is present.
     pub config_error: Option<ConfigDiagnostic>,
+}
+
+impl DiagnosticsSnapshot {
+    pub fn plugin(&self, id: &str) -> Option<&PluginDiagnostics> {
+        let i = self
+            .plugins
+            .binary_search_by(|p| p.spec.id.as_str().cmp(id))
+            .ok()?;
+        Some(&self.plugins[i])
+    }
 }
 
 /// 每个订阅独占一个手动复位事件；生产者只置位，由后台订阅读者按需构建快照。
@@ -154,11 +155,14 @@ impl DiagnosticsSubscription {
     }
 }
 
-impl RejectedEntry {
-    pub fn health(&self) -> PluginHealth {
-        PluginHealth::Unloaded {
-            path: self.path.clone(),
-            reason: self.reason.as_str().into(),
+impl From<RejectedEntry> for PluginHealth {
+    fn from(entry: RejectedEntry) -> Self {
+        Self::Unloaded {
+            path: entry.path,
+            reason: match entry.line {
+                Some(line) => format!("第 {line} 行：{}", entry.reason).into(),
+                None => entry.reason.into(),
+            },
         }
     }
 }
@@ -411,6 +415,15 @@ impl PluginRouter {
         self.diagnostics.config_error(error);
     }
 
+    pub fn has_config_error(&self) -> bool {
+        self.diagnostics
+            .catalog
+            .read()
+            .expect("plugin catalog")
+            .config_error
+            .is_some()
+    }
+
     /// Revalidate a delayed write against the listening generation's own Header. A reload
     /// during validation can retire this inbox, but cannot redirect this event to its successor.
     pub fn update_live_settings(
@@ -488,7 +501,7 @@ impl PluginRouter {
                                     entry.spec.policy.activity_channel(requested);
                                 // 折叠或 Hidden 时也可能没有 Presentation，不能据此丢弃有效分组。
                                 let enabled = resident != Residency::Off;
-                                ActivityStatus {
+                                Activity {
                                     id: local.clone(),
                                     channel,
                                     detached: enabled

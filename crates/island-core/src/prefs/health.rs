@@ -22,3 +22,9 @@ pub enum PluginHealth {
         reason: Arc<str>,
     },
 }
+
+impl PluginHealth {
+    pub fn running(&self) -> bool {
+        matches!(self, Self::Running | Self::Warning { .. })
+    }
+}

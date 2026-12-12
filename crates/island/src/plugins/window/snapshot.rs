@@ -1,13 +1,11 @@
 use super::{Window, autostart, tray};
-use island_core::prefs::{
-    PluginHealth,
-    window::{Activity, Plugin},
-};
+use crate::plugins::edits::active_hotkey;
+use island_core::prefs::window::Plugin;
 use island_script::{
     Credentials, DiagnosticsSnapshot, LogLevel, PluginDiagnostics, PluginSpec, setting_from_toml,
 };
 use island_win::HotkeyStatus;
-use std::{collections::BTreeSet, fmt::Write, time::UNIX_EPOCH};
+use std::{collections::BTreeSet, fmt::Write, sync::Arc, time::UNIX_EPOCH};
 use toml::{Table, Value};
 
 fn config_error(line: Option<usize>) -> String {
@@ -96,6 +94,8 @@ fn plugin(diagnostic: PluginDiagnostics, file: Option<&Table>, last: Option<&Plu
             }
         }
     }
+    // 停用策略可能先于旧代退役到达，不能再向窗口公布它的动态页或预览能力。
+    let running = diagnostic.health.running();
     Plugin {
         id: spec.id.as_str().into(),
         name: spec.name.clone(),
@@ -111,30 +111,22 @@ fn plugin(diagnostic: PluginDiagnostics, file: Option<&Table>, last: Option<&Plu
         settings,
         secrets,
         reported_priority: diagnostic.reported_priority,
-        activities: diagnostic
-            .activities
-            .into_iter()
-            .map(|a| Activity {
-                id: a.id,
-                channel: a.channel,
-                presentation: a.presentation,
-                detached: a.detached,
-            })
-            .collect(),
+        activities: diagnostic.activities,
         health: diagnostic.health,
         generation: diagnostic.generation,
         listens_to_settings: diagnostic.listens_to_settings,
-        dynamic_preferences: diagnostic.capabilities.preferences,
-        preview: diagnostic.capabilities.preview,
+        dynamic_preferences: running && diagnostic.capabilities.preferences,
+        preview: running && diagnostic.capabilities.preview,
         log,
     }
 }
 
 impl Window {
     pub(super) fn update(&mut self, snapshot: DiagnosticsSnapshot) {
-        if let Some(diagnostic) = snapshot.plugins.iter().find(|p| {
-            self.selected.as_deref() == Some(&p.spec.id) && p.generation == self.generation
-        }) {
+        if let Some(id) = &self.selected
+            && let Some(diagnostic) = snapshot.plugin(id)
+            && diagnostic.generation == self.generation
+        {
             self.settings_applied(diagnostic.settings_revision);
         }
         let state = &mut self.state;
@@ -162,11 +154,7 @@ impl Window {
         environment.luals_synced = globals.luals_synced;
         environment.hotkey = globals.hotkey;
         let hotkey = self.controls.ui.hotkey_status();
-        environment.active_hotkey = match hotkey {
-            HotkeyStatus::Registered(key) => Some(key),
-            HotkeyStatus::Conflict { active, .. } => active,
-            HotkeyStatus::Disabled => None,
-        };
+        environment.active_hotkey = active_hotkey(hotkey);
         environment.hotkey_error = globals
             .hotkey_error
             .map(|error| {
@@ -189,17 +177,7 @@ impl Window {
         // 到期和撤销都由写入线程主动通知，关窗无需转移计时器。
         state.undo = snapshot.undo.map(|notice| (notice.id, notice.title));
         state.placements = snapshot.placements;
-        state.rejected = snapshot
-            .rejected
-            .into_iter()
-            .map(|e| PluginHealth::Unloaded {
-                path: e.path,
-                reason: match e.line {
-                    Some(line) => format!("第 {line} 行：{}", e.reason).into(),
-                    None => e.reason.into(),
-                },
-            })
-            .collect();
+        state.rejected = snapshot.rejected.into_iter().map(Into::into).collect();
         // 同一快照只取一次含防抖队列的文档，避免跨插件读到不同版本。
         let file = if state.config_error.is_none() {
             match self.runtime.writers.config.overrides() {
@@ -217,21 +195,15 @@ impl Window {
         } else {
             None
         };
-        let plugins: Vec<_> = snapshot
+        // 新旧列表都按诊断 id 升序，跳过已移除的插件，新增插件不消耗后面的历史。
+        let mut history = state.plugins.iter().peekable();
+        let plugins: Arc<[_]> = snapshot
             .plugins
             .into_iter()
-            .map(|mut p| {
-                // 停用策略可能先于旧代退役到达，不能再向窗口公布它的动态页或预览能力。
-                if !matches!(
-                    p.health,
-                    PluginHealth::Running | PluginHealth::Warning { .. }
-                ) {
-                    p.capabilities = Default::default();
-                }
-                let last = state
-                    .plugins
-                    .iter()
-                    .find(|prev| prev.id.as_ref() == p.spec.id);
+            .map(|p| {
+                let id = p.spec.id.as_str();
+                while history.next_if(|old| old.id.as_ref() < id).is_some() {}
+                let last = history.next_if(|old| old.id.as_ref() == id);
                 plugin(p, file.as_ref(), last)
             })
             .collect();

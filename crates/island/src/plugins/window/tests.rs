@@ -297,6 +297,7 @@ fn exercise(controls: Arc<tray::Tray>) -> Result<()> {
     });
     let live = ChannelId::new("probe", "live");
     assert_eq!(first.preview.unwrap().0, live);
+    assert!(Arc::ptr_eq(&first.plugins, &window.state.plugins));
     assert_eq!(window.handles().len(), 2);
     let action = |session, id: &str, payload| Command::Action {
         session,
@@ -360,6 +361,7 @@ fn exercise(controls: Arc<tray::Tray>) -> Result<()> {
             && matches!(s.plugins[0].health, PluginHealth::Warning { .. })
     });
     assert_eq!(title(&failed), Some("草稿0"));
+    assert!(failed.plugins[0].preview);
     assert_eq!(
         failed.session.unwrap().error.as_deref(),
         Some("偏好页操作未完成，请重新确认后重试")

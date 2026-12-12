@@ -34,6 +34,7 @@ fn fixture() -> Snapshot {
     snapshot.environment.fullscreen_hide = true;
     snapshot.environment.default_dir = r"C:\Island Test\plugins".into();
     snapshot.environment.luals_synced = true;
+    let mut plugins = Vec::new();
     for (id, name, glyph, priority) in [
         ("timer", "专注计时", "Timer", 80),
         ("music", "正在播放", "Play", 70),
@@ -41,7 +42,7 @@ fn fixture() -> Snapshot {
         ("display", "外接显示器", "\u{e7f4}", 40),
     ] {
         let detached = id == "battery";
-        snapshot.plugins.push(Plugin {
+        plugins.push(Plugin {
             id: id.into(),
             name: name.into(),
             version: "1.2.0".into(),
@@ -94,6 +95,7 @@ fn fixture() -> Snapshot {
             log: "[info] 已载入偏好设置\r\n[info] 已启动".into(),
         });
     }
+    snapshot.plugins = plugins.into();
     snapshot.placements.push(DetachedGroup {
         members: vec![ActivityId::new("battery", "current")],
         placement: Placement::clamped(0.75, 0.35),
@@ -237,16 +239,18 @@ fn caption_buttons_resize_border_and_scroll_thumb_have_distinct_hits() -> Result
 #[test]
 fn wheel_pages_use_the_hit_viewport_and_preserve_fractional_turns() {
     let mut snapshot = fixture();
-    snapshot.plugins[0].policy.channels = (0..12)
+    let mut plugins = snapshot.plugins.to_vec();
+    plugins[0].policy.channels = (0..12)
         .map(|i| (format!("c{i:02}").into(), ChannelPolicy::DEFAULT_ACTIVITY))
         .collect();
     for i in 4..20 {
-        snapshot.plugins.push(Plugin {
+        plugins.push(Plugin {
             id: format!("p{i}").into(),
             name: format!("插件 {i}"),
-            ..snapshot.plugins[1].clone()
+            ..plugins[1].clone()
         });
     }
+    snapshot.plugins = plugins.into();
     let mut ui = Ui::default();
     ui.input(
         &snapshot,
@@ -308,7 +312,7 @@ fn scrolling_and_close_commit_native_edits_once_even_after_focus_moves() -> Resu
     page.snapshot = fixture();
     page.snapshot.session = None;
     page.snapshot.environment.reduced_motion = ReducedMotionPolicy::Reduced;
-    let plugin = &mut page.snapshot.plugins[0];
+    let plugin = &mut Arc::make_mut(&mut page.snapshot.plugins)[0];
     plugin.policy.channels.clear();
     plugin.schema = SettingsSchema::new(
         (0..16)
@@ -470,7 +474,7 @@ fn retired_edit_pixels_leave_the_parent_surface() -> Result<(), Error> {
     let hwnd = host.window.0;
     let mut page = Page::new(hwnd)?;
     page.snapshot = fixture();
-    page.snapshot.plugins[0].log = "[info] 日志\r\n".repeat(32);
+    Arc::make_mut(&mut page.snapshot.plugins)[0].log = "[info] 日志\r\n".repeat(32);
     page.snapshot.environment.reduced_motion = ReducedMotionPolicy::Reduced;
     let scale = page.scale;
     eprintln!("scale={scale} mica={}", host.mica);

@@ -39,7 +39,7 @@ fn closed_channels_keep_their_placement_without_claiming_an_active_detached_blob
     assert!(w.has("已关闭") && !w.has("归位到 Dock"));
 
     // 折叠或 Hidden 也可能没有 Presentation，不能据此否认仍活跃的 Detached Blob。
-    w.state.plugins[0].policy.overrides.clear();
+    w.plugins_mut()[0].policy.overrides.clear();
     assert!(w.has("1 个已脱离") && w.has("归位到 Dock"));
     w.choose("总览与停靠");
     assert!(w.has("已脱离") && !w.has("已记忆"));
@@ -66,13 +66,13 @@ fn only_published_waiting_on_demand_activities_get_a_dock_hint() {
     assert!(w.has("未发布") && !w.has("待命") && !w.has("滚动切换"));
     let mut a = activity("live");
     a.presentation = None;
-    w.state.plugins[0].activities.push(a);
+    w.plugins_mut()[0].activities.push(a);
     assert!(w.has("待命") && w.has("在 Dock 上滚动切换"));
     w.choose("插件");
     assert!(w.has("在 Dock 上滚动切换"));
-    w.state.plugins[0].activities[0].presentation = Some(Presentation::Compact);
+    w.plugins_mut()[0].activities[0].presentation = Some(Presentation::Compact);
     assert!(w.has("Dock 中") && !w.has("滚动切换"));
-    w.state.plugins[0].activities[0].detached = true;
+    w.plugins_mut()[0].activities[0].detached = true;
     assert!(w.has("已脱离") && !w.has("滚动切换"));
 }
 
@@ -101,9 +101,9 @@ fn hidden_idle_hint_uses_the_registered_key_until_a_resident_returns_to_the_dock
     assert!(w.has("Ctrl+Alt+H") && w.has("临时唤出首项") && !w.has("Ctrl+Alt+T"));
     w.state.environment.active_hotkey = None;
     assert!(w.has("启用空闲胶囊或改为常驻") && !w.has("Ctrl+Alt"));
-    w.state.plugins[1].activities[0].detached = false;
+    w.plugins_mut()[1].activities[0].detached = false;
     assert!(w.has("在 Dock 上滚动切换") && !w.has("启用空闲胶囊"));
-    w.state.plugins[1]
+    w.plugins_mut()[1]
         .policy
         .overrides
         .entry("default".into())
@@ -127,7 +127,7 @@ fn extra_only_tables_have_no_reset_and_no_implicit_rows() {
     w.choose("打扰与渠道");
     assert!(w.has("ring"));
     assert!(!w.has("↺") && !w.has("alert") && !w.has("default"));
-    w.state.plugins[0]
+    w.plugins_mut()[0]
         .policy
         .overrides
         .get_mut("ring")
@@ -149,10 +149,10 @@ fn implicit_channels_follow_actual_publication_menu_target_or_matching_override(
     let mut w = Window::new(1120., 860., vec![p]);
     w.choose("打扰与渠道");
     assert!(!w.has("default"));
-    w.state.plugins[0].activities.push(activity("default"));
+    w.plugins_mut()[0].activities.push(activity("default"));
     assert!(w.has("default") && w.has("Dock 中"));
-    w.state.plugins[0].activities.clear();
-    let policy = &mut w.state.plugins[0].policy;
+    w.plugins_mut()[0].activities.clear();
+    let policy = &mut w.plugins_mut()[0].policy;
     policy
         .overrides
         .entry("default".into())
@@ -165,8 +165,8 @@ fn implicit_channels_follow_actual_publication_menu_target_or_matching_override(
         matches!(w.actions().as_slice(), [Command::Channel(id, ChannelEdit::Resident(Residency::Always))]
         if *id == ChannelId::new("mixed", "default"))
     );
-    w.state.plugins[0].policy.overrides.clear();
-    w.state.plugins[0]
+    w.plugins_mut()[0].policy.overrides.clear();
+    w.plugins_mut()[0]
         .policy
         .channels
         .insert("ring".into(), ChannelPolicy::DEFAULT_ACTIVITY);

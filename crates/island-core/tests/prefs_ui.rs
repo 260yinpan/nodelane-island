@@ -59,7 +59,7 @@ impl Window {
         Self {
             ui: Ui::default(),
             state: Snapshot {
-                plugins,
+                plugins: plugins.into(),
                 ..Snapshot::default()
             },
             size: Size::new(width, height),
@@ -68,6 +68,10 @@ impl Window {
                 ..Theme::default()
             },
         }
+    }
+
+    fn plugins_mut(&mut self) -> &mut [Plugin] {
+        Arc::make_mut(&mut self.state.plugins)
     }
 
     fn draw(&mut self) -> &[Draw] {
@@ -250,7 +254,7 @@ fn all_channel_actions_use_effective_policy_and_no_placeholder_preview() {
             ChannelEdit::Level(InterruptionLevel::Prominent)
         )]
     ));
-    w.state.plugins[0].policy.overrides.insert(
+    w.plugins_mut()[0].policy.overrides.insert(
         "alert".into(),
         ChannelOverride {
             level: Some(InterruptionLevel::Prominent),
@@ -272,7 +276,7 @@ fn all_channel_actions_use_effective_policy_and_no_placeholder_preview() {
         PreviewUnavailable::TimedOut,
     ));
     assert!(w.has("预览超时"));
-    w.state.plugins[0]
+    w.plugins_mut()[0]
         .policy
         .overrides
         .get_mut("alert")
@@ -280,7 +284,7 @@ fn all_channel_actions_use_effective_policy_and_no_placeholder_preview() {
         .enabled = Some(false);
     w.choose("试发");
     assert!(w.actions().is_empty());
-    w.state.plugins[0].preview = false;
+    w.plugins_mut()[0].preview = false;
     let (x, y) = w.label("试发").center();
     w.send(Input::Move(x, y));
     assert!(w.has("未提供预览视图"));
@@ -758,18 +762,18 @@ fn diagnostics_stay_accessible_when_offline_or_in_safe_mode_and_log_is_a_read_on
         w.actions().as_slice(),
         [Command::Enable(_, false)]
     ));
-    w.state.plugins[0].health = PluginHealth::Warning {
+    w.plugins_mut()[0].health = PluginHealth::Warning {
         recent_errors: 2,
         watchdog_hits: 1,
         abandoned_generations: 1,
     };
     assert!(w.has("旧代卡死线程"));
-    w.state.plugins[0].health = PluginHealth::Fatal {
+    w.plugins_mut()[0].health = PluginHealth::Fatal {
         error: "C++ exception".into(),
     };
     w.choose("重新加载");
     assert!(matches!(w.actions().as_slice(), [Command::Reload(_)]));
-    w.state.plugins[0].health = PluginHealth::Disabled;
+    w.plugins_mut()[0].health = PluginHealth::Disabled;
     w.choose("配置与渠道");
     assert!(w.has("启用插件后可查看真实预览与试发"));
     assert!(!w.draw().iter().any(|d| matches!(
@@ -920,7 +924,7 @@ fn master_and_detail_scroll_independently_and_content_shrink_clamps_in_one_frame
     });
     assert!(w.has("Plugin 19"));
     assert!(w.has("编辑 config.toml"));
-    w.state.plugins.truncate(1);
+    w.state.plugins = w.state.plugins[..1].into();
     assert!(w.draw().iter().any(
         |d| matches!(d, Draw::Text { text, rect, .. } if text == "Plugin 00" && rect.x < 468.)
     ));
@@ -951,7 +955,7 @@ fn text_plugin() -> Plugin {
 #[test]
 fn mounting_shows_host_channels_and_diagnostics_but_no_disposable_edit() {
     let mut w = Window::new(1120., 900., vec![text_plugin()]);
-    w.state.plugins[0].dynamic_preferences = true;
+    w.plugins_mut()[0].dynamic_preferences = true;
     w.choose("插件");
     assert!(!w.has("标题"));
     w.state.session = Some(Session {
@@ -998,8 +1002,8 @@ fn static_edit_survives_reload_and_keyboard_can_adopt_before_committing() {
     let key = w.edit(EditKind::Text).id;
     w.send(Input::Focus(key));
     w.send(Input::Change(key, "我的输入".into()));
-    w.state.plugins[0].generation = Some(2);
-    w.state.plugins[0]
+    w.plugins_mut()[0].generation = Some(2);
+    w.plugins_mut()[0]
         .settings
         .insert("title".into(), SettingValue::String("外部值".into()));
     assert_eq!(w.edit(EditKind::Text).value, "我的输入");

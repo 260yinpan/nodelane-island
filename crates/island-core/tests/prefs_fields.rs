@@ -9,6 +9,7 @@ use island_core::{
     },
     view::{Color, Rect, Size, View},
 };
+use std::sync::Arc;
 
 fn fixture(settings: Vec<(&str, Kind, V)>) -> Snapshot {
     let schema = SettingsSchema::new(
@@ -30,7 +31,7 @@ fn fixture(settings: Vec<(&str, Kind, V)>) -> Snapshot {
     )
     .unwrap();
     Snapshot {
-        plugins: vec![Plugin {
+        plugins: Arc::new([Plugin {
             id: "test".into(),
             name: "测试".into(),
             version: "1".into(),
@@ -52,7 +53,7 @@ fn fixture(settings: Vec<(&str, Kind, V)>) -> Snapshot {
             dynamic_preferences: false,
             preview: false,
             log: String::new(),
-        }],
+        }]),
         ..Default::default()
     }
 }
@@ -188,7 +189,7 @@ fn linked_slider_clamps_to_grid_and_only_streams_to_listeners() {
         ),
     ]);
     for live in [false, true] {
-        s.plugins[0].listens_to_settings = live;
+        Arc::make_mut(&mut s.plugins)[0].listens_to_settings = live;
         let (mut ui, d) = open(&s);
         let r = track(&d);
         ui.input(&s, Input::Down(r.x + r.width * 0.1, r.y));
@@ -259,13 +260,17 @@ fn managed_fields_in_dynamic_pages_use_settings_and_adopt_only_explicit_external
     assert_eq!(edit(&d, EditKind::Number).value, "0.3");
     ui.input(&s, Input::Focus(key));
     ui.input(&s, Input::Change(key, "0.12".into()));
-    s.plugins[0].settings.insert("offset".into(), V::Float(0.3));
+    Arc::make_mut(&mut s.plugins)[0]
+        .settings
+        .insert("offset".into(), V::Float(0.3));
     let d = draw(&mut ui, &s);
     assert!(
         !d.iter()
             .any(|d| matches!(d, Draw::Text {text,..} if text == "采用"))
     );
-    s.plugins[0].settings.insert("offset".into(), V::Float(0.1));
+    Arc::make_mut(&mut s.plugins)[0]
+        .settings
+        .insert("offset".into(), V::Float(0.1));
     let d = draw(&mut ui, &s);
     assert_eq!(edit(&d, EditKind::Number).value, "0.12");
     label(&d, "外部已更新为 0.1");
@@ -314,7 +319,7 @@ fn enter_and_repeated_steps_survive_the_pre_dispatch_frame_and_intermediate_acks
     ui.input(&s, Input::Commit(key));
     assert!(ui.take_commands().is_empty());
     for ack in ["旧", "新", "新版"] {
-        s.plugins[0]
+        Arc::make_mut(&mut s.plugins)[0]
             .settings
             .insert("名称".into(), V::String(ack.into()));
         let d = draw(&mut ui, &s);
@@ -339,7 +344,9 @@ fn enter_and_repeated_steps_survive_the_pre_dispatch_frame_and_intermediate_acks
         assert_eq!(edit(&d, EditKind::Number).value, expected.to_string());
         setting(&mut ui, "n", Some(V::Integer(expected)));
     }
-    s.plugins[0].settings.insert("n".into(), V::Integer(11));
+    Arc::make_mut(&mut s.plugins)[0]
+        .settings
+        .insert("n".into(), V::Integer(11));
     assert_eq!(edit(&draw(&mut ui, &s), EditKind::Number).value, "13");
     s.error = Some("写入失败".into());
     let d = draw(&mut ui, &s);
@@ -434,7 +441,7 @@ fn offline_settings_respect_unicode_reset_and_credential_boundaries() {
             V::Array(vec![V::String("private".into())]),
         ),
     ]);
-    let p = &mut s.plugins[0];
+    let p = &mut Arc::make_mut(&mut s.plugins)[0];
     p.health = PluginHealth::Disabled;
     p.generation = None;
     p.settings.insert("title".into(), V::String("乙".into()));
@@ -471,7 +478,7 @@ fn offline_settings_respect_unicode_reset_and_credential_boundaries() {
     ));
     ui.input(&s, Input::Focus(secret.id));
     ui.input(&s, Input::Change(secret.id, "temporary".into()));
-    s.plugins[0]
+    Arc::make_mut(&mut s.plugins)[0]
         .settings
         .insert("token".into(), V::String("another".into()));
     let d = draw(&mut ui, &s);
@@ -533,7 +540,7 @@ fn tags_validate_add_remove_and_drag_across_wrapped_rows() {
     let (tx, ty) = label(&d, "15分钟").center();
     ui.input(&s, Input::Down(x, y));
     ui.input(&s, Input::Move(tx, ty));
-    s.plugins[0]
+    Arc::make_mut(&mut s.plugins)[0]
         .settings
         .insert("presets".into(), values(&[5, 10, 25]));
     draw(&mut ui, &s);
