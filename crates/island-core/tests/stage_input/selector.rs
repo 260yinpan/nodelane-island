@@ -164,6 +164,55 @@ fn wheel_accumulates_one_detent_per_throttle_interval_and_wraps_in_both_directio
 }
 
 #[test]
+fn scrubbing_interrupts_a_turn_and_shows_only_the_current_labels_on_every_frame() {
+    for reduced in [false, true] {
+        let mut h = timers(20, reduced);
+        // 最后一项与插件同名，切到单行时必须同时清掉原副标题。
+        let mut p = policy();
+        p.channels.insert("时钟".into(), p.channels["timer"]);
+        h.input(Input::Configure("test".into(), p));
+        let mut last = timer(20);
+        last.channel = "时钟".into();
+        h.upsert(last);
+        let card = open(&mut h);
+        let at = |n: u8| {
+            Point::new(
+                card.x + 36. + (card.width - 72.) * f32::from(n - 1) / 19.,
+                card.y + 74.,
+            )
+        };
+        h.input(Input::Wheel {
+            point: card.midpoint(),
+            delta: 120,
+        });
+        h.tick();
+        // 在滚轮刚切到的同一项按下，再连续跨项、反向，不能等过渡结束才读到名称。
+        h.input(left_down(at(3)));
+        for n in [3, 4, 5, 18, 7, 20, 1] {
+            h.input(Input::Move(at(n)));
+            h.tick();
+            if n == 20 {
+                assert_eq!(labels(&h), ["时钟"]);
+            } else {
+                assert_eq!(labels(&h), ["计时", &format!("时钟 · T{n}")]);
+            }
+            h.stage.draw_commands(|cmd| {
+                if *cmd.blob == CARD && matches!(cmd.paint, Paint::Text(_)) {
+                    near(cmd.opacity, 1.);
+                    near(cmd.blur, 0.);
+                    near(cmd.scale, 1.);
+                    assert!(cmd.interactive);
+                }
+            });
+        }
+        h.input(Input::Up(at(1)));
+        h.ticks(180);
+        assert_eq!(labels(&h), ["计时", "时钟 · T1"]);
+        assert_eq!(h.ticks(144), 0);
+    }
+}
+
+#[test]
 fn scrubbing_across_and_beyond_both_ends_never_selects_or_tears_out_on_release() {
     let mut h = timers(20, false);
     let card = open(&mut h);
