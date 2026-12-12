@@ -1,4 +1,4 @@
-use super::channels::policies;
+use super::channels::{ActivityState, policies};
 use super::*;
 
 pub(super) fn running(p: &Plugin) -> bool {
@@ -166,17 +166,21 @@ impl Layout<'_> {
             );
             let title = Rect::new(self.x + 52., self.y + 8., self.w - 108., 20.);
             self.text(title, &p.name, Font::Strong, self.c.text);
-            let detached = p.activities.iter().filter(|a| a.detached).count();
+            let states = p.activities.iter().map(|a| p.activity_state(a));
+            let detached = states
+                .clone()
+                .filter(|s| *s == ActivityState::Detached)
+                .count();
             let detail = if !matches!(p.health, PluginHealth::Running) {
                 status.to_owned()
             } else if detached != 0 {
                 format!("{detached} 个已脱离")
-            } else if p.activities.iter().any(|a| a.presentation.is_some()) {
-                "Dock 中".into()
+            } else if let Some(state) = states.max() {
+                state.label().into()
             } else if policies(p, None).all(|(_, c, _)| matches!(c, ChannelPolicy::Alert { .. })) {
                 "仅 Alert".into()
             } else {
-                "运行中 · 待命".into()
+                "运行中 · 未发布".into()
             };
             self.text(
                 Rect {
@@ -529,15 +533,10 @@ impl Layout<'_> {
         });
         for a in &p.activities {
             self.card(self.c.line, |l| {
-                let status = if a.detached {
-                    "已脱离"
-                } else if a.presentation.is_some() {
-                    "Dock 中"
-                } else {
-                    "待命"
-                };
+                let state = p.activity_state(a);
+                let status = l.activity_description(state);
                 l.caption(&format!("{} · {} · {status}", a.id, a.channel), l.c.text);
-                if a.detached
+                if state == ActivityState::Detached
                     && let Some(group) = l
                         .snapshot
                         .placements

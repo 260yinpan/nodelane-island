@@ -1,5 +1,57 @@
 use super::*;
 use crate::activity::{DEFAULT_ACTIVITY_CHANNEL, DEFAULT_ALERT_CHANNEL};
+use crate::prefs::window::Activity;
+
+// 同一插件或渠道发布多个 Activity 时，优先报告已脱离和 Dock 中的单元。
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum ActivityState {
+    Unpublished,
+    Off,
+    NotShown,
+    Standby,
+    Dock,
+    Detached,
+}
+
+impl ActivityState {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Unpublished => "未发布",
+            Self::Off => "渠道已关闭",
+            Self::NotShown => "未显示",
+            Self::Standby => "待命",
+            Self::Dock => "Dock 中",
+            Self::Detached => "已脱离",
+        }
+    }
+}
+
+impl Plugin {
+    fn residency(&self, key: &str) -> Residency {
+        if !self.policy.enabled || !running(self) {
+            return Residency::Off;
+        }
+        self.policy
+            .overrides
+            .get(key)
+            .and_then(|o| o.resident)
+            .unwrap_or_else(|| match self.policy.channels.get(key) {
+                Some(ChannelPolicy::Activity { resident }) => *resident,
+                _ => Residency::Always,
+            })
+    }
+
+    pub(super) fn activity_state(&self, a: &Activity) -> ActivityState {
+        // 关闭渠道保留 Placement；折叠或 Hidden 也没有 Presentation，不能单凭它判断脱离。
+        match self.residency(&a.channel) {
+            Residency::Off => ActivityState::Off,
+            _ if a.detached => ActivityState::Detached,
+            _ if a.presentation.is_some() => ActivityState::Dock,
+            Residency::OnDemand => ActivityState::Standby,
+            Residency::Always => ActivityState::NotShown,
+        }
+    }
+}
 
 // 手写表可能只有额外键，或只有另一类 Channel 的字段；都不是本行的策略覆盖。
 fn overridden(plugin: &Plugin, key: &str, kind: ChannelPolicy) -> bool {
@@ -78,6 +130,27 @@ fn reason(plugin: &Plugin) -> Option<&'static str> {
 }
 
 impl<'a> Layout<'a> {
+    pub(super) fn activity_description(&self, state: ActivityState) -> String {
+        if state != ActivityState::Standby {
+            return state.label().into();
+        }
+        let env = &self.snapshot.environment;
+        // 已脱离的常驻单元不占 Dock；空闲胶囊关闭时，须先把首个按需单元唤出。
+        if env.idle_visible
+            || self.snapshot.plugins.iter().any(|p| {
+                p.activities
+                    .iter()
+                    .any(|a| !a.detached && p.residency(&a.channel) == Residency::Always)
+            })
+        {
+            "待命 · 在 Dock 上滚动切换".into()
+        } else if let Some(key) = env.active_hotkey {
+            format!("待命 · 按 {key} 临时唤出首项，再在 Dock 上滚动切换")
+        } else {
+            "待命 · 请启用空闲胶囊或改为常驻".into()
+        }
+    }
+
     pub(super) fn fullscreen_channels(&self) -> Vec<(&'a Plugin, &'a str)> {
         self.snapshot
             .plugins
@@ -303,32 +376,26 @@ impl<'a> Layout<'a> {
                 l.y += l.wrap(title, label, Font::Strong, l.c.text);
                 let mut description = info;
                 if activity {
-                    let detached = p
+                    let state = p
                         .activities
                         .iter()
-                        .any(|a| a.channel == channel.channel && a.detached);
-                    let dock = p.activities.iter().any(|a| {
-                        a.channel == channel.channel && a.presentation.is_some() && !a.detached
-                    });
-                    let status = if detached {
-                        "已脱离"
-                    } else if dock {
-                        "Dock 中"
-                    } else {
-                        "待命"
-                    };
+                        .filter(|a| a.channel == channel.channel)
+                        .map(|a| p.activity_state(a))
+                        .max()
+                        .unwrap_or(ActivityState::Unpublished);
                     l.rect(
                         Rect::new(l.x, l.y + 4., 8., 8.),
                         4.,
-                        if dock || detached {
+                        if matches!(state, ActivityState::Dock | ActivityState::Detached) {
                             l.c.positive
                         } else {
                             l.c.disabled
                         },
                         None,
                     );
+                    let status = l.activity_description(state);
                     description = if description.is_empty() {
-                        status.into()
+                        status
                     } else {
                         format!("{status} · {description}")
                     };

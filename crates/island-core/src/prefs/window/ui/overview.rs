@@ -395,7 +395,7 @@ impl Layout<'_> {
         let members = || groups.iter().flat_map(|g| g.members.iter());
         self.text(
             self.line(32.),
-            "已脱离的 Detached Blob",
+            "Detached Blob 停放位置",
             Font::Section,
             self.c.text,
         );
@@ -408,17 +408,17 @@ impl Layout<'_> {
         );
         self.y += 40.;
         if groups.is_empty() {
-            self.caption(
-                "所有单元都在 Dock 中，没有已记忆的停放位置。",
-                self.c.secondary,
-            );
+            self.caption("暂无已记忆的停放位置。", self.c.secondary);
         }
         let plugin = |key: &str| self.snapshot.plugins.iter().find(|p| p.id.as_ref() == key);
         for group in groups {
             self.card(self.c.line, |l| {
                 let active = group.members.iter().any(|a| {
-                    plugin(&a.plugin)
-                        .is_some_and(|p| p.activities.iter().any(|b| b.id == a.id && b.detached))
+                    plugin(&a.plugin).is_some_and(|p| {
+                        p.activities.iter().any(|b| {
+                            b.id == a.id && p.activity_state(b) == channels::ActivityState::Detached
+                        })
+                    })
                 });
                 let p = group.placement;
                 let map = Rect::new(l.x, l.y, 56., 36.);
