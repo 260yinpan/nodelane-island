@@ -17,16 +17,15 @@ fn bar(c: &Colors, glyph: &'static str, color: Hsla) -> Div {
         .items_center()
         .flex_shrink_0()
         .min_w_0()
-        .min_h(px(48.))
-        .gap(px(12.))
-        .px(px(16.))
-        .py(px(8.))
-        .rounded(px(6.))
-        .border_1()
+        .min_h(control::BAR_MIN_HEIGHT)
+        .gap(space::MD)
+        .px(space::CARD_X)
+        .py(space::SM)
+        .rounded(radius::FEEDBACK)
+        .border(stroke::LINE)
         .border_color(c.line)
         .text_color(c.text)
-        .text_size(px(14.))
-        .line_height(px(20.))
+        .map(typography::body)
         .whitespace_normal()
         .child(icon(glyph).flex_none().text_color(color))
 }
@@ -45,7 +44,7 @@ pub fn info_bar(c: Colors, severity: Severity, message: impl Into<SharedString>)
         .min_w_0();
     bar(&c, glyph, color)
         .w_full()
-        .bg(c.elevated.blend(color.opacity(0.10)))
+        .bg(c.elevated.blend(tint(color)))
         .child(if matches!(severity, Severity::Error) {
             message.assertive()
         } else {
@@ -54,12 +53,10 @@ pub fn info_bar(c: Colors, severity: Severity, message: impl Into<SharedString>)
 }
 
 pub fn notice(c: Colors, message: impl Into<SharedString>) -> Div {
-    bar(&c, "\u{e930}", c.positive)
+    c.floating(bar(&c, "\u{e930}", c.positive))
         .self_center()
         .w_auto()
         .max_w_full()
-        .bg(c.elevated)
-        .shadow_sm()
         // 可见正文就是播报节点；固定身份，按钮变化或重绘时不重复播报。
         .child(LiveRegion::new("preferences-notice", message).min_w_0())
 }
@@ -91,11 +88,11 @@ pub fn confirm(
         let cancel = finish.clone();
         let click = finish.clone();
         let focus = accept_focus.clone();
-        let inset = px(24.);
+        let inset = space::XL;
         dialog
             .centered()
             .entrance(DialogEntrance::Fade)
-            .rounded(px(8.))
+            .rounded(radius::CARD)
             .bg(cx.theme().popover)
             .p(inset)
             .pb_0()
@@ -113,12 +110,11 @@ pub fn confirm(
                     // 库默认聚焦首个 Tab 停靠点；视觉上「取消」仍在右侧。
                     .flex_row_reverse()
                     .w_auto()
-                    .gap(px(8.))
                     .mx(-inset)
                     .px(inset)
-                    .py(px(20.))
-                    .rounded_b(px(8.))
-                    .border_t_1()
+                    .py(space::SECTION)
+                    .rounded_b(radius::CARD)
+                    .border_t(stroke::LINE)
                     .border_color(cx.theme().border)
                     .bg(cx.theme().muted)
                     .child(

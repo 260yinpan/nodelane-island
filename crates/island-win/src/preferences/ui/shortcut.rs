@@ -22,8 +22,8 @@ pub fn shortcut(
 ) -> Div {
     focus_target(row())
         .justify_end()
-        .w(px(224.))
-        .h(px(32.))
+        .w(control::SHORTCUT)
+        .h(control::HEIGHT)
         .child(container_query(move |_, w, cx| {
             let state = w.use_keyed_state(
                 ("hotkey", locked as usize),
@@ -59,11 +59,11 @@ pub fn shortcut(
                     .tab_stop(true)
                     .role(Role::Button)
                     .aria_label(hint)
-                    .border_2()
+                    .border(stroke::STRONG)
                     .border_color(gpui_component::ActiveTheme::theme(cx).ring)
-                    .rounded(px(4.))
-                    .px(px(12.))
-                    .py(px(4.))
+                    .rounded(radius::CONTROL)
+                    .px(space::MD)
+                    .py(space::XS)
                     .child(hint)
                     .on_key_down(move |event, w, cx| {
                         let stroke = &event.keystroke;

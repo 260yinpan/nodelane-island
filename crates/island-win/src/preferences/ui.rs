@@ -5,6 +5,7 @@ mod feedback;
 mod identity;
 mod package;
 mod shortcut;
+mod tokens;
 mod viewport;
 
 pub use appearance::*;
@@ -13,6 +14,7 @@ pub use feedback::*;
 pub use identity::*;
 pub use package::*;
 pub use shortcut::*;
+pub use tokens::*;
 pub use viewport::*;
 
 use gpui::{prelude::*, *};
@@ -30,43 +32,33 @@ pub fn key(value: impl Hash) -> u64 {
 }
 
 pub fn row() -> Div {
-    div().flex().min_w_0().items_center().gap(px(8.))
+    div().flex().min_w_0().items_center().gap(space::SM)
 }
 
 pub fn column() -> Div {
-    div().flex().flex_col().min_w_0().gap(px(8.))
+    div().flex().flex_col().min_w_0().gap(space::SM)
 }
 
 pub fn title(label: impl Into<SharedString>) -> Div {
-    heading(label).text_size(px(26.)).line_height(px(34.))
+    heading(label).map(typography::title)
 }
 
 pub fn heading(label: impl Into<SharedString>) -> Div {
-    div()
-        .min_w_0()
-        .font_family("Microsoft YaHei UI")
-        .text_size(px(16.))
-        .line_height(px(22.))
-        .font_weight(FontWeight::BOLD)
-        .child(label.into())
+    div().min_w_0().map(typography::heading).child(label.into())
 }
 
 pub fn caption(c: Colors, text: impl Into<SharedString>) -> Div {
     div()
         .min_w_0()
         .text_color(c.secondary)
-        .text_size(px(12.))
-        .line_height(px(18.))
+        .map(typography::caption)
         .child(text.into())
 }
 
 pub fn icon(glyph: impl Into<SharedString>) -> Div {
     div()
         .flex_shrink_0()
-        .font_family("Segoe Fluent Icons")
-        .font_weight(FontWeight::NORMAL)
-        .text_size(px(16.))
-        .line_height(px(20.))
+        .map(typography::icon)
         .child(glyph.into())
 }
 
@@ -74,9 +66,9 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Butto
     focus_target(
         Button::new(id)
             .label(label)
-            .with_size(px(32.))
-            .px(px(14.))
-            .h(px(32.)),
+            .with_size(control::HEIGHT)
+            .px(control::BUTTON_X)
+            .h(control::HEIGHT),
     )
 }
 
@@ -89,7 +81,7 @@ pub fn icon_button(
     focus_target(
         Button::new(id)
             .ghost()
-            .size(px(32.))
+            .size(control::HEIGHT)
             .p_0()
             .child(icon(glyph))
             .accessibility_label(label.clone())
@@ -101,16 +93,16 @@ pub fn text_box(state: &Entity<InputState>, label: impl Into<SharedString>) -> I
     Input::new(state)
         .aria_label(label)
         // Input 的自定义 Size 设置的是字高；外框高度单独约束。
-        .text_size(px(14.))
-        .min_h(px(32.))
-        .max_h(px(32.))
+        .text_size(typography::BODY)
+        .min_h(control::HEIGHT)
+        .max_h(control::HEIGHT)
         .min_w_0()
 }
 
 pub fn search_box(state: &Entity<InputState>, label: &'static str) -> Div {
-    focus_target(div()).w(px(220.)).max_w_full().child(
+    focus_target(div()).w(control::SEARCH).max_w_full().child(
         text_box(state, label)
-            .prefix(icon("\u{e721}").text_size(px(14.)))
+            .prefix(icon("\u{e721}").text_size(typography::BODY))
             .cleanable(true),
     )
 }
@@ -120,18 +112,21 @@ pub fn group(c: Colors) -> Div {
         .w_full()
         .flex_shrink_0()
         .gap_0()
-        .rounded(px(8.))
+        .rounded(radius::CARD)
         .bg(c.section)
-        .border_1()
+        .border(stroke::LINE)
         .border_color(c.line)
 }
 
 pub fn card(c: Colors) -> Div {
-    group(c).px(px(16.)).py(px(12.)).gap(px(10.))
+    group(c)
+        .px(space::CARD_X)
+        .py(space::CARD_Y)
+        .gap(space::INSET)
 }
 
 pub fn divider(c: Colors) -> Div {
-    div().w_full().flex_shrink_0().h(px(1.)).bg(c.line)
+    div().w_full().flex_shrink_0().h(stroke::LINE).bg(c.line)
 }
 
 pub fn setting(
@@ -142,17 +137,17 @@ pub fn setting(
 ) -> Div {
     row()
         .w_full()
-        .min_h(px(58.))
+        .min_h(field::ROW_MIN_HEIGHT)
         .flex_wrap()
         .flex_shrink_0()
-        .px(px(16.))
-        .py(px(12.))
-        .gap_x(px(20.))
+        .px(space::CARD_X)
+        .py(space::CARD_Y)
+        .gap_x(space::SECTION)
         .child(
             column()
-                .gap(px(2.))
+                .gap(space::XXS)
                 .flex_1()
-                .min_w(px(148.))
+                .min_w(field::LABEL_MIN)
                 .child(label.into())
                 .when_some(description.filter(|d| !d.is_empty()), |el, d| {
                     el.child(caption(c, d.to_owned()))
@@ -174,15 +169,15 @@ pub fn empty(c: Colors, glyph: &'static str, message: impl Into<SharedString>) -
         .flex_shrink_0()
         .items_center()
         .justify_center()
-        .py(px(44.))
+        .py(space::EMPTY_Y)
         .text_color(c.secondary)
-        .child(icon(glyph).text_size(px(30.)).line_height(px(40.)))
+        .child(icon(glyph).map(typography::empty_icon))
         .child(message.into())
 }
 
-pub fn grid(width: Pixels, minimum: f32) -> Div {
-    let gap = px(16.);
-    let count = ((width + gap) / (px(minimum) + gap)) as u16;
+pub fn grid(width: Pixels, minimum: Pixels) -> Div {
+    let gap = space::LG;
+    let count = ((width + gap) / (minimum + gap)) as u16;
     div()
         .grid()
         .grid_cols(count.max(1))

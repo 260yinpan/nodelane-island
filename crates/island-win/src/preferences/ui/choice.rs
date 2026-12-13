@@ -26,13 +26,16 @@ pub fn toggle(
             change(&next, w, cx);
         });
 
-    let frame = div().flex_none().w(px(40.)).h(px(20.));
+    let track_size = control::SWITCH;
+    let frame = div().flex_none().w(track_size.width).h(track_size.height);
     frame.child(container_query(move |_, w, cx| {
         let focus = w.use_keyed_state(id.clone(), cx, |_, cx| cx.focus_handle());
+        // 圆点和轨道使用相同的四边内缩，三个交互状态的行程都等于轨道宽高差。
+        let travel = track_size.width - track_size.height;
         // 弹簧保留反向切换时的速度，减弱动态时直接落到端点。
         let x = spring(
             (id, "thumb"),
-            px(if checked { 20. } else { 0. }),
+            if checked { travel } else { Pixels::ZERO },
             cx.theme().motion_tokens().spring_move,
             w,
             cx,
@@ -44,7 +47,7 @@ pub fn toggle(
             (t.list_hover, t.list_active)
         };
         let gray = if disabled {
-            t.foreground.opacity(0.32)
+            disabled_track(t)
         } else {
             t.muted_foreground
         };
@@ -54,14 +57,13 @@ pub fn toggle(
             .size_full()
             .flex()
             .rounded_full()
-            .border_1()
+            .border(stroke::LINE)
             .border_color(if checked { t.transparent } else { gray })
-            .when(checked, |el| el.bg(if disabled { gray } else { t.primary }))
-            // 一圈 1 DIP 描边和 3 DIP 内边距让圆点静止时直径为 12。
-            .p(px(3.))
+            .when(checked, |el| el.bg(if disabled { gray } else { t.switch }))
+            .p(control::THUMB_REST)
             .when(!disabled, |el| {
-                el.hover(|s| s.p(px(2.)).bg(hover))
-                    .active(|s| s.p(px(1.)).bg(pressed))
+                el.hover(|s| s.p(control::THUMB_HOVER).bg(hover))
+                    .active(|s| s.p(control::THUMB_PRESSED).bg(pressed))
             })
             .child(
                 SwitchThumb::new(checked)
@@ -71,7 +73,7 @@ pub fn toggle(
                     .aspect_square()
                     .rounded_full()
                     .left(x)
-                    .bg(if checked { t.primary_foreground } else { gray }),
+                    .bg(if checked { t.switch_thumb } else { gray }),
             );
         let focus = focus.read(cx);
         let show_ring = !disabled && w.last_input_was_keyboard() && focus.is_focused(w);
@@ -155,11 +157,11 @@ pub fn combo(
         }
     });
     let trigger = div()
-        .w(px(180.))
+        .w(control::COMBO)
         .max_w_full()
         .min_w_0()
-        .h(px(32.))
-        .min_h(px(32.));
+        .h(control::HEIGHT)
+        .min_h(control::HEIGHT);
     focus_target(trigger).child(container_query(move |_, w, cx| {
         // 禁用时一并撤下已展开的菜单；正常刷新保留焦点，订阅只取最新回调。
         let state = w.use_keyed_state(("combo", key((id, disabled))), cx, |w, cx| {
@@ -191,10 +193,10 @@ pub fn combo(
             .placeholder("—")
             .w_full()
             .min_w_0()
-            .h(px(32.))
-            .px(px(11.))
+            .h(control::HEIGHT)
+            .px(control::COMBO_X)
             .py_0()
-            .text_size(px(14.))
+            .text_size(typography::BODY)
             .bg(cx.theme().button)
     }))
 }
@@ -207,7 +209,11 @@ pub fn selector(
 ) -> Div {
     let count = labels.len();
     let change = Rc::new(change);
-    let bar = div().w_full().min_w_0().h(px(36.)).flex_shrink_0();
+    let bar = div()
+        .w_full()
+        .min_w_0()
+        .h(control::HEIGHT + control::TRACK_INSET * 2.)
+        .flex_shrink_0();
     focus_target(bar).child(container_query(move |size, w, cx| {
         let scroll = w.use_keyed_state(("selector-scroll", id), cx, |_, _| {
             (ScrollHandle::new(), None)
@@ -235,16 +241,16 @@ pub fn selector(
                 .accessibility_label(label.clone())
                 .flex()
                 .flex_1()
-                .min_w(px(64.))
+                .min_w(control::SEGMENT_MIN)
                 .h_full()
                 .items_center()
                 .justify_center()
-                .px(px(8.))
-                .rounded(px(5.))
-                .border_1()
+                .px(space::SM)
+                .rounded(radius::ITEM)
+                .border(stroke::LINE)
                 .border_color(if chosen { t.border } else { t.transparent })
                 .when(chosen, |el| {
-                    el.bg(t.button).font_weight(FontWeight::SEMIBOLD)
+                    el.bg(t.button).font_weight(typography::EMPHASIS)
                 })
                 .hover(|s| s.bg(hover))
                 .active(|s| s.bg(pressed))
@@ -257,14 +263,10 @@ pub fn selector(
             .axis(Axis::Horizontal)
             .size_full()
             .flex()
-            .p(px(2.))
-            .gap(px(2.))
-            .rounded(px(7.))
-            .bg(if t.is_dark() {
-                black().opacity(0.28)
-            } else {
-                t.list_active.opacity(0.75)
-            })
+            .p(control::TRACK_INSET)
+            .gap(space::XXS)
+            .rounded(radius::ITEM + control::TRACK_INSET)
+            .bg(t.tab_bar_segmented)
             .overflow_x_scroll()
             .track_scroll(&handle)
             .children(segments)

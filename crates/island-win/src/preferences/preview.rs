@@ -1,8 +1,8 @@
 use super::{Panel, Service, ui::*};
 use crate::render::PreviewRenderer;
 use gpui::{
-    Context, Div, InteractiveElement, KeyDownEvent, ObjectFit, ParentElement, RenderImage, Role,
-    StatefulInteractiveElement, Styled, StyledImage, Window, img, px,
+    Context, Div, InteractiveElement, KeyDownEvent, ObjectFit, ParentElement, Pixels, RenderImage,
+    Role, StatefulInteractiveElement, Styled, StyledImage, Window, img, px,
 };
 use island_core::{
     activity::{ActivityViews, ExpandedSize, InterruptionLevel, Presentation},
@@ -15,9 +15,23 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-pub(super) const STAGE_HEIGHT: f32 = 200.;
-const CONTROLS: f32 = 36.;
-const IMAGE_HEIGHT: f32 = STAGE_HEIGHT - CONTROLS;
+// 离屏栅格化和窗口排版共用同一个可用高度，控件区不占用预览图。
+fn image_height() -> Pixels {
+    tile::PREVIEW_HEIGHT - tile::PREVIEW_CONTROLS
+}
+
+pub(super) fn stage_frame(c: Colors) -> Div {
+    column()
+        .gap_0()
+        .w_full()
+        .h(tile::PREVIEW_HEIGHT)
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .bg(c.stage)
+        .rounded(radius::CARD)
+        .overflow_hidden()
+}
 
 pub(super) struct Tile {
     response: Arc<PreviewResponse>,
@@ -41,7 +55,7 @@ impl Tile {
                     self.presentation,
                     self.level,
                     self.scale,
-                    IMAGE_HEIGHT,
+                    image_height().into(),
                 )
                 .ok()?;
             super::render_image(pixels.width, pixels.height, pixels.bgra)
@@ -150,16 +164,7 @@ impl Panel {
         cx: &mut Context<Self>,
     ) -> Div {
         let c = self.colors;
-        let root = column()
-            .gap_0()
-            .w_full()
-            .h(px(STAGE_HEIGHT))
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .bg(c.stage)
-            .rounded(px(8.))
-            .overflow_hidden();
+        let root = stage_frame(c);
         let scale = self.previews.scale;
         let stage = self.previews.stages.entry(id).or_default();
         let mut choices = presentations(&response.views, level, stage.selected);
@@ -174,7 +179,7 @@ impl Panel {
             Presentation::Expanded if level == Some(InterruptionLevel::Prominent) => "Expanded XL",
             Presentation::Expanded => "Expanded",
         };
-        let mut controls = row().h(px(CONTROLS)).items_center().justify_center();
+        let mut controls = row().h(tile::PREVIEW_CONTROLS).justify_center();
         if let Some(next) = choices.next() {
             let previous = choices.next().unwrap_or(next);
             let button = |glyph: &'static str, title: &str, target| {
@@ -184,7 +189,7 @@ impl Panel {
             };
             controls = controls
                 .child(button("\u{e76b}", "上一形态", previous))
-                .child(caption(c, label).w(px(76.)).text_center())
+                .child(caption(c, label).w(tile::PREVIEW_LABEL).text_center())
                 .child(button("\u{e76c}", "下一形态", next))
                 .on_key_down(cx.listener(move |panel, event: &KeyDownEvent, _, cx| {
                     if event.keystroke.modifiers.modified() {
@@ -221,8 +226,8 @@ impl Panel {
         }
         let mut content = row()
             .w_full()
-            .h(px(IMAGE_HEIGHT))
-            .px(px(8.))
+            .h(image_height())
+            .px(space::SM)
             .items_center()
             .justify_center();
         match cached.and_then(|tile| tile.frame.get()) {

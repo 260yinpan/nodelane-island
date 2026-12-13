@@ -43,7 +43,7 @@ impl Control {
             .whitespace_normal()
             .child(setting(c, label.to_owned(), description, end))
             .when_some(self.detail, |el, detail| {
-                el.child(column().px(px(16.)).pb(px(12.)).child(detail))
+                el.child(column().px(space::CARD_X).pb(space::CARD_Y).child(detail))
             })
     }
 }
@@ -59,7 +59,7 @@ impl Panel {
         self.fields
             .begin(scope, &self.snapshot, None, self.received);
         let c = self.colors;
-        let mut body = column().gap(px(16.));
+        let mut body = column().gap(space::LG);
         if plugin.health.running() && !plugin.listens_to_settings {
             body = body.child(caption(c, "修改设置后会自动重新加载此插件。"));
         }
@@ -347,7 +347,7 @@ impl Form<'_, '_> {
         let labels = options.iter().map(|o| o.label.clone().into()).collect();
         Control::inline(if style == SelectStyle::Segmented && !self.locked() {
             div()
-                .w(px((options.len() as f32 * 84.).clamp(128., 320.)))
+                .w((field::SEGMENT * options.len()).clamp(field::SELECT_MIN, field::SELECT_MAX))
                 .max_w_full()
                 .child(selector(id, labels, selected, change))
         } else {
@@ -426,12 +426,12 @@ impl Form<'_, '_> {
             text
         };
         let summary = column()
-            .gap(px(2.))
-            .max_w(px(224.))
+            .gap(space::XXS)
+            .max_w(field::TEXT_MAX)
             .child(
                 caption(c, preview.to_owned())
                     .whitespace_normal()
-                    .line_clamp(2),
+                    .line_clamp(typography::SUMMARY_LINES),
             )
             .children(error.map(|e| caption(c, e.to_owned()).text_color(c.danger)));
         self.expander(b, label, summary, |form| {
@@ -459,7 +459,7 @@ impl Form<'_, '_> {
         } else {
             "未设置"
         };
-        let preview = caption(self.panel.colors, status.to_owned()).max_w(px(208.));
+        let preview = caption(self.panel.colors, status.to_owned()).max_w(field::SECRET_MAX);
         self.expander(b, label, preview, |form| {
             let hint = hint.unwrap_or(if saved {
                 "输入新凭据以替换"
@@ -509,9 +509,9 @@ impl Form<'_, '_> {
         let preview = row()
             .child(
                 div()
-                    .size(px(22.))
-                    .rounded(px(4.))
-                    .border_1()
+                    .size(field::SWATCH)
+                    .rounded(radius::CONTROL)
+                    .border(stroke::LINE)
                     .border_color(c.line)
                     .bg(color(current)),
             )
@@ -520,7 +520,7 @@ impl Form<'_, '_> {
             let input = form.edit(b, Entry::Color, label, text.to_owned(), "#RRGGBB");
             let selected = parse_color(&form.panel.fields.edits[&b.id].state.read(form.cx).value())
                 .unwrap_or(current);
-            let mut line = row().flex_wrap().child(input.w(px(132.)));
+            let mut line = row().flex_wrap().child(input.w(field::COLOR));
             if !form.locked() {
                 line = line.child(form.picker(b, label, selected));
             }
@@ -545,9 +545,9 @@ impl Form<'_, '_> {
                     focus_target(ColorSwatch::new(id, rgb))
                         .selected(chosen)
                         .disabled(form.locked())
-                        .size(px(30.))
-                        .rounded(px(4.))
-                        .border_2()
+                        .size(field::PRESET)
+                        .rounded(radius::CONTROL)
+                        .border(stroke::STRONG)
                         .border_color(if chosen { c.accent } else { c.line })
                         .focus_visible(|s| s.border_color(c.text))
                         .bg(rgb)
@@ -612,7 +612,7 @@ impl Form<'_, '_> {
                 binding: b.clone(),
                 values: values.clone(),
             };
-            let mut body = column().gap(px(4.));
+            let mut body = column().gap(space::XS);
             let mut occurrences = HashMap::<u64, usize>::new();
             for (i, value) in values.iter().enumerate() {
                 let text = match value {
@@ -626,7 +626,7 @@ impl Form<'_, '_> {
                 let item = key((identity, *count));
                 let remove = list.clone();
                 let entry = row()
-                    .rounded(px(4.))
+                    .rounded(radius::CONTROL)
                     .hover(|s| s.bg(c.hover))
                     .child(form.grip(&list, item, i, &text))
                     .child(
@@ -647,7 +647,7 @@ impl Form<'_, '_> {
             }
             // 动态标签可混合类型，不能把用户输入的文本「001」自动变成数字。
             let numeric = form.panel.fields.number_tags.contains(&id);
-            let mut add = row().flex_wrap().mt(px(4.));
+            let mut add = row().flex_wrap().mt(space::XS);
             if kind.is_none() && !form.locked() {
                 let change = form.cx.listener(move |p, &n: &usize, w, cx| {
                     if p.fields.visible.contains(&id) && p.blur_field(w, cx) {
@@ -659,7 +659,7 @@ impl Form<'_, '_> {
                         cx.notify();
                     }
                 });
-                add = add.child(div().w(px(144.)).child(selector(
+                add = add.child(div().w(field::TAG).child(selector(
                     key((id, "type")),
                     vec!["文本".into(), "数字".into()],
                     usize::from(numeric),
@@ -679,7 +679,7 @@ impl Form<'_, '_> {
                 "输入标签，按 Enter 添加",
             );
             body.child(
-                add.child(input.flex_1().min_w(px(144.))).child(
+                add.child(input.flex_1().min_w(field::TAG)).child(
                     icon_button(key((id, "add")), "\u{e710}", "添加标签")
                         .disabled(form.locked())
                         .on_click(form.cx.listener(move |p, _, w, cx| {
@@ -749,8 +749,8 @@ impl Form<'_, '_> {
         };
         focus_target(row())
             .id(key((item, "grip")))
-            .size(px(32.))
-            .rounded(px(4.))
+            .size(control::HEIGHT)
+            .rounded(radius::CONTROL)
             .justify_center()
             .text_color(c.secondary)
             .child(icon("\u{e700}"))
@@ -760,7 +760,7 @@ impl Form<'_, '_> {
                     .role(Role::ListItem)
                     .aria_label(format!("{label}，拖动或按方向键排序"))
                     .cursor(CursorStyle::OpenHand)
-                    .focus_visible(|s| s.border_1().border_color(c.accent))
+                    .focus_visible(|s| s.border(stroke::LINE).border_color(c.accent))
                     .on_drag(drag, |_, _, _, cx| cx.new(|_| Empty))
                     .on_key_down(self.cx.listener(move |p, e: &KeyDownEvent, w, cx| {
                         let to = match e.keystroke.key.as_str() {

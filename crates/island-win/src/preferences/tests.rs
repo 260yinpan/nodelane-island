@@ -102,8 +102,8 @@ fn type_input(prefs: &Preferences, text: &'static str) {
 }
 
 fn action(prefs: &Preferences, name: &'static str) {
-    drive(prefs, move |p, _, cx| {
-        p.send(
+    let receipt = drive(prefs, move |p, _, cx| {
+        let serial = p.post(
             Command::Action {
                 session: p.snapshot.session.as_ref().unwrap().id,
                 event: PrefsActionEvent {
@@ -112,8 +112,23 @@ fn action(prefs: &Preferences, name: &'static str) {
                 },
             },
             cx,
-        );
+        )?;
+        // 连续两帧可能都早于后台回执。先等对应快照，再按新布局点击或截图。
+        let (tx, rx) = mpsc::channel();
+        let mut done = Some(tx);
+        cx.observe_self(move |p, _| {
+            if p.received >= serial
+                && let Some(tx) = done.take()
+            {
+                let _ = tx.send(());
+            }
+        })
+        .detach();
+        Some(rx)
     });
+    if let Some(rx) = receipt {
+        rx.recv_timeout(Duration::from_secs(5)).expect("动作未回执");
+    }
     settle(prefs);
 }
 
@@ -533,6 +548,7 @@ fn draft() {
     settle(&prefs);
     action(&prefs, "new");
     action(&prefs, "lock");
+    assert!(drive(&prefs, |p, _, _| p.snapshot.config_error.is_some()));
     shot(&prefs, "draft-locked");
     rx.try_iter().for_each(drop);
     click(&prefs, 50., 37.);
@@ -808,7 +824,7 @@ impl Sample {
             )
             .child(
                 row()
-                    .child(tile_icon(c, "timer", symbol.as_ref(), None, 48.))
+                    .child(tile_icon(c, "timer", symbol.as_ref(), None, tile::ICON))
                     .child(
                         column()
                             .gap_0()

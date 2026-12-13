@@ -34,6 +34,18 @@ pub fn color(value: Color) -> Hsla {
     rgba(u32::from_be_bytes([value.r, value.g, value.b, value.a])).into()
 }
 
+pub fn tint(ink: Hsla) -> Hsla {
+    ink.opacity(0.10)
+}
+
+pub(super) fn disabled_track(t: &Theme) -> Hsla {
+    t.foreground.opacity(0.32)
+}
+
+pub(super) fn drawer_shadow() -> BoxShadow {
+    BoxShadow::new(px(-3.), px(0.), black().opacity(0.14)).blur_radius(px(18.))
+}
+
 impl Colors {
     pub fn new(dark: bool, accent: Option<Color>) -> Self {
         let shade = |light, deep| rgba(if dark { deep } else { light }).into();
@@ -74,6 +86,29 @@ impl Colors {
         }
     }
 
+    pub fn floating(self, el: Div) -> Div {
+        el.bg(self.elevated).shadow_sm()
+    }
+
+    pub(super) fn scrim(self) -> Hsla {
+        black().opacity(if self.dark { 0.32 } else { 0.09 })
+    }
+
+    pub(super) fn tile_colors(self, id: &str) -> (Hsla, Hsla) {
+        // 图标色相只跟随稳定 ID，重排、切源和打开详情时保持一致。
+        const HUES: [f32; 7] = [211., 171., 269., 19., 334., 227., 151.];
+        let hue = HUES[key(id) as usize % HUES.len()];
+        let ink = hsla(hue / 360., 0.83, if self.dark { 0.73 } else { 0.42 }, 1.);
+        (
+            ink,
+            if self.dark {
+                ink.opacity(0.17)
+            } else {
+                tint(ink)
+            },
+        )
+    }
+
     pub fn apply(self, cx: &mut App) {
         Theme::change(
             if self.dark {
@@ -84,12 +119,14 @@ impl Colors {
             None,
             cx,
         );
+        // update 同步组件库的背景令牌和 gpui-base 的主题，直接改全局字段会留下上一套状态色。
         Theme::update(cx, |t| {
-            t.font_family = "Segoe UI Variable".into();
-            t.mono_font_family = "Cascadia Mono".into();
-            t.font_size = px(14.);
-            t.radius = px(4.);
-            t.radius_lg = px(8.);
+            t.font_family = typography::UI.into();
+            t.mono_font_family = typography::MONO.into();
+            t.font_size = typography::BODY;
+            t.mono_font_size = typography::CODE;
+            t.radius = radius::CONTROL;
+            t.radius_lg = radius::CARD;
             t.shadow = false;
             t.focus_ring = true;
             t.background = self.bg;
@@ -103,8 +140,17 @@ impl Colors {
             t.selection = self.accent.opacity(0.28);
             t.popover = self.elevated;
             t.popover_foreground = self.text;
+            t.colors.list = self.elevated;
             t.list_hover = self.hover;
             t.list_active = self.pressed;
+            t.list_active_border = self.accent;
+            t.list_highlight_foreground = self.accent;
+            t.tab_bar_segmented = if self.dark {
+                black().opacity(0.28)
+            } else {
+                self.pressed.opacity(0.75)
+            };
+            t.secondary_foreground = self.text;
             t.accent = self.hover;
             t.accent_foreground = self.text;
             t.primary = self.accent;
@@ -124,13 +170,20 @@ impl Colors {
             t.button_primary_foreground = self.on_accent;
             t.button_primary_hover = t.primary_hover;
             t.button_primary_active = t.primary_active;
+            t.switch = self.accent;
+            t.switch_thumb = self.on_accent;
             t.slider_bar = self.accent;
             t.slider_thumb = self.accent;
+            t.success = self.positive;
+            t.warning = self.warning;
             t.danger = self.danger;
-            t.button_danger = self.danger;
-            t.button_danger_foreground = if self.dark { black() } else { white() };
-            t.button_danger_hover = self.danger.opacity(0.9);
-            t.button_danger_active = self.danger.opacity(0.8);
+            t.danger_foreground = if self.dark { black() } else { white() };
+            t.danger_hover = self.danger.opacity(0.9);
+            t.danger_active = self.danger.opacity(0.8);
+            t.button_danger = t.danger;
+            t.button_danger_foreground = t.danger_foreground;
+            t.button_danger_hover = t.danger_hover;
+            t.button_danger_active = t.danger_active;
         });
     }
 }
@@ -205,4 +258,43 @@ pub(in crate::preferences) fn observe_system(
     })
     .detach();
     colors
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Color, Colors, PrefsTone, Theme, color, radius, typography};
+    use gpui::{TestAppContext, black, white};
+
+    #[gpui::test]
+    fn theme_changes_reach_controls_and_base(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            // 同一模式只换强调色时，已解析的按钮背景、焦点环和开关也必须同步切换。
+            for (dark, accent, foreground) in [
+                (false, 0x003566, white()),
+                (false, 0xffd166, black()),
+                (true, 0x76daff, black()),
+            ] {
+                let accent = Color::rgb(accent);
+                let palette = Colors::new(dark, Some(accent));
+                palette.apply(cx);
+                let theme = Theme::global(cx);
+                let base = gpui_base::Theme::global(cx).tokens;
+                assert_eq!(base.colors.ring, color(accent));
+                assert_eq!(
+                    base.colors.destructive,
+                    palette.tone(PrefsTone::Destructive)
+                );
+                assert_eq!(theme.tokens.button_primary.color, base.colors.primary);
+                assert_eq!(theme.tokens.switch.color, color(accent));
+                assert_eq!(theme.tokens.switch_thumb.color, foreground);
+                assert_ne!(
+                    theme.tokens.button_primary_hover.color,
+                    theme.tokens.button_primary_active.color
+                );
+                assert_eq!(base.radius.md, radius::CONTROL);
+                assert_eq!(base.typography.md.size, typography::BODY);
+            }
+        });
+    }
 }

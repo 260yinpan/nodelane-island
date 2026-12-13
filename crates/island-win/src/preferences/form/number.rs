@@ -439,7 +439,7 @@ impl Form<'_, '_> {
             .unwrap_or(scale);
         let mut inputs = row().flex_wrap().justify_end().max_w_full();
         if slider && current.high.is_none() {
-            inputs = inputs.child(self.track(b, label, scale, current).w(px(136.)));
+            inputs = inputs.child(self.track(b, label, scale, current).w(field::NUMBER));
         }
         for (upper, n) in [(false, Some(current.low)), (true, current.high)] {
             let Some(n) = n else { continue };
@@ -452,8 +452,8 @@ impl Form<'_, '_> {
             let spin = self.edit(b, Entry::Number(current, upper), &name, display(n), "");
             inputs = inputs.child(
                 column()
-                    .w(px(136.))
-                    .gap(px(4.))
+                    .w(field::NUMBER)
+                    .gap(space::XS)
                     .when(current.high.is_some(), |el| el.child(caption(c, side)))
                     .child(spin),
             );
@@ -513,8 +513,8 @@ impl Form<'_, '_> {
             None => format!("{label}，{}", display(current.low)),
         };
         focus_target(row())
-            .px(px(10.))
-            .h(px(32.))
+            .px(space::INSET)
+            .h(control::HEIGHT)
             .capture_key_down(self.cx.listener(move |p, e: &KeyDownEvent, w, cx| {
                 let delta = match e.keystroke.key.as_str() {
                     "left" | "down" => -1,

@@ -743,7 +743,7 @@ impl Form<'_, '_> {
             }
         }
         let mut body = focus_target(column())
-            .gap(px(4.))
+            .gap(space::XS)
             .track_focus(&edit.group)
             .on_action(
                 self.cx
@@ -762,11 +762,11 @@ impl Form<'_, '_> {
             );
         body = if numeric {
             body.child(
-                row().h(px(32.)).child(
+                row().h(control::HEIGHT).child(
                     NumberInput::new(&edit.state)
                         .accessibility_label(label.to_owned())
                         .disabled(locked)
-                        .h(px(32.)),
+                        .h(control::HEIGHT),
                 ),
             )
         } else {

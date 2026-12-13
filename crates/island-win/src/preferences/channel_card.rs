@@ -1,5 +1,5 @@
-use super::{Command, Panel, preview::STAGE_HEIGHT, ui::*};
-use gpui::{ClickEvent, Div, Pixels, Role, SharedString, prelude::*, px};
+use super::{Command, Panel, preview::stage_frame, ui::*};
+use gpui::{ClickEvent, Div, Pixels, Role, SharedString, prelude::*};
 use gpui_component::{Disableable, tooltip::Tooltip};
 use island_core::{
     activity::{ChannelId, ChannelPolicy, InterruptionLevel::*, Residency::*},
@@ -29,7 +29,7 @@ impl Panel {
         cx: &mut Context<Self>,
     ) -> Div {
         let c = self.colors;
-        let mut grid = grid(width, 390.);
+        let mut grid = grid(width, tile::CHANNEL_MIN);
         let mut ids = Vec::with_capacity(entries.len());
         for (plugin, channel) in entries {
             let id = ChannelId::new(&plugin.id, channel.name);
@@ -45,12 +45,18 @@ impl Panel {
             let image = plugin.image.as_deref().and_then(|i| self.images.get(i));
             let tooltip = name.clone();
             let header = row()
-                .gap(px(12.))
-                .child(tile_icon(c, &plugin.id, plugin.icon.as_ref(), image, 48.))
+                .gap(space::MD)
+                .child(tile_icon(
+                    c,
+                    &plugin.id,
+                    plugin.icon.as_ref(),
+                    image,
+                    tile::ICON,
+                ))
                 .child(
                     column()
                         .flex_1()
-                        .gap(px(2.))
+                        .gap(space::XXS)
                         .child(heading(SharedString::new(label)).truncate())
                         .child(caption(c, SharedString::new(&plugin.name)).truncate()),
                 )
@@ -58,18 +64,12 @@ impl Panel {
                 .tooltip(move |w, cx| Tooltip::new(tooltip.clone()).build(w, cx));
 
             let placeholder = |message: SharedString| {
-                row()
-                    .h(px(STAGE_HEIGHT))
-                    .flex_none()
-                    .rounded(px(8.))
-                    .bg(c.stage)
-                    .justify_center()
-                    .child(
-                        caption(c, message.clone())
-                            .id("preview-status")
-                            .role(Role::Status)
-                            .aria_label(message),
-                    )
+                stage_frame(c).child(
+                    caption(c, message.clone())
+                        .id("preview-status")
+                        .role(Role::Status)
+                        .aria_label(message),
+                )
             };
             let running = plugin.health.running();
             let available = running && plugin.preview;
@@ -96,7 +96,7 @@ impl Panel {
                     .when_some(description, |d, text| {
                         let text = SharedString::new(text);
                         d.aria_description(text.clone())
-                            .child(caption(c, text).line_clamp(2))
+                            .child(caption(c, text).line_clamp(typography::SUMMARY_LINES))
                     })
                     .child(preview.mt_auto())
                     .child(controls),
@@ -119,17 +119,21 @@ impl Panel {
         let locked = self.snapshot.config_error.is_some();
         let switch = |label: &'static str, checked, edit: fn(bool) -> ChannelEdit| {
             let target = id.clone();
-            row().flex_none().gap(px(6.)).child(label).child(toggle(
-                key((id, label)),
-                format!("{name}：{label}"),
-                checked,
-                locked,
-                cx.listener(move |p, next, _, cx| {
-                    p.send(Command::Channel(target.clone(), edit(*next)), cx)
-                }),
-            ))
+            row()
+                .flex_none()
+                .gap(space::COMPACT)
+                .child(label)
+                .child(toggle(
+                    key((id, label)),
+                    format!("{name}：{label}"),
+                    checked,
+                    locked,
+                    cx.listener(move |p, next, _, cx| {
+                        p.send(Command::Channel(target.clone(), edit(*next)), cx)
+                    }),
+                ))
         };
-        let mut footer = row().flex_wrap().gap_x(px(12.));
+        let mut footer = row().flex_wrap().gap_x(space::MD);
         let reset = Command::Channel(id.clone(), Reset);
         let mut actions = row().ml_auto().flex_none().child(
             self.action("reset-channel", "复原", reset, cx)

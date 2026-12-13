@@ -1,5 +1,5 @@
 use super::{Command, Panel, navigation::Leave, ui::*};
-use gpui::{ClipboardItem, Div, Pixels, Window, div, prelude::*, px};
+use gpui::{ClipboardItem, Div, Pixels, Window, div, prelude::*};
 use gpui_component::{Disableable, button::ButtonVariants, tooltip::Tooltip};
 use island_core::prefs::{
     PluginHealth, Subpage,
@@ -51,7 +51,7 @@ impl Panel {
         let error = session.and_then(|s| s.error.as_deref());
         let feedback = error.map(|e| info_bar(c, Severity::Error, e.to_owned()));
         let page = session.and_then(|s| s.page.as_ref());
-        let body = column().gap(px(16.));
+        let body = column().gap(space::LG);
         if let Some(session) = session
             && page.is_some_and(|page| page.subview.is_some())
         {
@@ -97,7 +97,7 @@ impl Panel {
         let body = body
             .child(
                 row()
-                    .gap(px(12.))
+                    .gap(space::MD)
                     .child(back)
                     .child(self.installed_identity(plugin, cx).flex_1()),
             )
@@ -107,7 +107,7 @@ impl Panel {
             })
             .child(
                 div()
-                    .w(px(120. * (diagnostics + 1) as f32))
+                    .w(layout::PLUGIN_TAB * (diagnostics + 1))
                     .max_w_full()
                     .child(switch),
             )
@@ -147,8 +147,14 @@ impl Panel {
         .join(" · ");
         let tip = format!("{}\n{meta}", plugin.name);
         let mut header = row()
-            .gap(px(12.))
-            .child(tile_icon(c, &plugin.id, plugin.icon.as_ref(), image, 48.))
+            .gap(space::MD)
+            .child(tile_icon(
+                c,
+                &plugin.id,
+                plugin.icon.as_ref(),
+                image,
+                tile::ICON,
+            ))
             .child(
                 column()
                     .flex_1()
@@ -238,11 +244,11 @@ impl Panel {
                     "运行警告：近期错误 {recent_errors} 次，响应超时 {watchdog_hits} 次，已放弃 {abandoned_generations} 个代次。"
                 ),
             ),
-            Fatal { error } => {
-                info_bar(c, Severity::Error, format!("插件因错误停止运行：{error}")).line_clamp(3)
-            }
+            Fatal { error } => info_bar(c, Severity::Error, format!("插件因错误停止运行：{error}"))
+                .line_clamp(typography::ERROR_LINES),
             Unloaded { reason, .. } => {
-                info_bar(c, Severity::Error, format!("插件未加载：{reason}")).line_clamp(3)
+                info_bar(c, Severity::Error, format!("插件未加载：{reason}"))
+                    .line_clamp(typography::ERROR_LINES)
             }
             SafeMode { reason, .. } => {
                 let id = plugin.id.clone();
@@ -308,7 +314,7 @@ impl Panel {
             self.channel_cards(width, entries, cx)
         });
         let diagnostics = self.plugin_diagnostics(plugin, cx);
-        let body = column().gap(px(16.));
+        let body = column().gap(space::LG);
         // 离线渠道直达时优先目标卡；诊断直达时不能让长渠道列表挡住日志和重载。
         if filtered {
             body.child(channels).child(diagnostics)
@@ -379,7 +385,7 @@ impl Panel {
                 .gap_0()
                 .children(plugin.log.lines().take(4).map(|line| {
                     caption(c, line.to_owned())
-                        .font_family("Cascadia Mono")
+                        .font_family(typography::MONO)
                         .truncate()
                 }))
         };

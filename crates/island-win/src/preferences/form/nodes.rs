@@ -56,11 +56,11 @@ fn badge(c: Colors, badge: &Badge) -> Div {
     let ink = c.tone(badge.tone);
     row()
         .max_w_full()
-        .gap(px(4.))
-        .px(px(8.))
-        .py(px(3.))
-        .rounded(px(4.))
-        .bg(ink.opacity(0.10))
+        .gap(space::XS)
+        .px(space::SM)
+        .py(field::BADGE_Y)
+        .rounded(radius::CONTROL)
+        .bg(tint(ink))
         .text_color(ink)
         .children(badge.icon.map(symbol))
         .child(caption(c, badge.text.clone()).text_color(ink))
@@ -73,7 +73,7 @@ fn meter(c: Colors, id: u64, m: &Meter) -> Div {
         .clone()
         .unwrap_or_else(|| format!("{} / {}", m.value, m.max));
     let bar = Progress::new(id)
-        .xsmall()
+        .with_size(field::METER_HEIGHT)
         .color(ink)
         .accessibility_label(text.clone())
         .value((m.value / m.max * 100.) as f32);
@@ -94,9 +94,9 @@ fn meter(c: Colors, id: u64, m: &Meter) -> Div {
                     div()
                         .absolute()
                         .left(relative((mark / m.max) as f32))
-                        .top(px(-2.))
-                        .w(px(1.))
-                        .h(px(8.))
+                        .top(-field::MARKER_OVERHANG)
+                        .w(stroke::LINE)
+                        .h(field::METER_HEIGHT + field::MARKER_OVERHANG * 2.)
                         .bg(c.text)
                 })),
         )
@@ -145,7 +145,7 @@ impl Panel {
         self.fields
             .begin(scope, &self.snapshot, Some(session), self.received);
         let c = self.colors;
-        let mut body = column().gap(px(16.)).whitespace_normal();
+        let mut body = column().gap(space::LG).whitespace_normal();
         if let Some(draft) = draft {
             body = body.child(row().child(heading(draft.title.clone()).flex_1()).child(
                 button(key((scope, "cancel")), "取消").on_click(cx.listener(|p, _, w, cx| {
@@ -262,7 +262,7 @@ impl Form<'_, '_> {
 
     fn compose(&mut self, session: &Session, scope: u64, nodes: &[Node]) -> Div {
         let c = self.panel.colors;
-        let mut body = column().gap(px(16.));
+        let mut body = column().gap(space::LG);
         let is_row = |node: &Node| {
             matches!(
                 node,
@@ -303,7 +303,7 @@ impl Form<'_, '_> {
             } => {
                 let mut head = row()
                     .flex_wrap()
-                    .child(heading(title.clone()).flex_1().min_w(px(128.)));
+                    .child(heading(title.clone()).flex_1().min_w(field::HEADING_MIN));
                 if *collapsible {
                     let (open, button) = self.disclosure(id, title, true);
                     head = head.child(button);
@@ -351,7 +351,7 @@ impl Form<'_, '_> {
                 if let Some(icon) = icon {
                     row()
                         .gap_0()
-                        .pl(px(16.))
+                        .pl(space::CARD_X)
                         .child(symbol(*icon))
                         .child(field.flex_1())
                 } else {
@@ -405,8 +405,8 @@ impl Form<'_, '_> {
                     .children(metrics.iter().map(|m| {
                         column()
                             .flex_1()
-                            .min_w(px(112.))
-                            .gap(px(3.))
+                            .min_w(field::METRIC_MIN)
+                            .gap(field::METRIC_GAP)
                             .child(
                                 row()
                                     .children(m.icon.map(symbol))
@@ -506,7 +506,7 @@ impl Form<'_, '_> {
                     );
                     row()
                         .gap_0()
-                        .when_some(item.icon, |el, s| el.pl(px(16.)).child(symbol(s)))
+                        .when_some(item.icon, |el, s| el.pl(space::CARD_X).child(symbol(s)))
                         .child(
                             setting(c, item.title.clone(), item.description.as_deref(), select)
                                 .flex_1(),
@@ -571,7 +571,7 @@ impl Form<'_, '_> {
                 )
             }
             Node::Meter(m) => {
-                Control::inline(meter(self.panel.colors, id, m).w(px(204.)).max_w_full())
+                Control::inline(meter(self.panel.colors, id, m).w(field::METER).max_w_full())
             }
             Node::Action(_) | Node::Badge(_) => Control::inline(self.node(session, id, node)),
             _ => Control {
@@ -586,11 +586,10 @@ impl Form<'_, '_> {
         let actions = empty.primary_action.iter().chain(&empty.quick_picks);
         card(c)
             .items_center()
-            .py(px(28.))
+            .py(space::CARD_EMPTY_Y)
             .child(
                 symbol(empty.icon)
-                    .text_size(px(28.))
-                    .line_height(px(34.))
+                    .map(typography::card_empty_icon)
                     .text_color(c.secondary),
             )
             .child(heading(empty.title.clone()))
@@ -651,14 +650,14 @@ impl Form<'_, '_> {
             )
             .children(item.badges.iter().map(|b| badge(c, b)));
         let label = column()
-            .gap(px(2.))
+            .gap(space::XXS)
             .flex_1()
-            .min_w(px(148.))
+            .min_w(field::LABEL_MIN)
             .child(title)
             .children(item.subtitle.clone().map(|s| caption(c, s)));
         column()
-            .px(px(16.))
-            .py(px(12.))
+            .px(space::CARD_X)
+            .py(space::CARD_Y)
             .flex_shrink_0()
             .child(
                 row()

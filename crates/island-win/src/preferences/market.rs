@@ -275,8 +275,9 @@ impl Panel {
         }
         let weak = cx.weak_entity();
         let width = match layer {
-            Layer::Sources => px(560.),
-            Layer::Store => (w.viewport_size().width * 0.52).clamp(px(520.), px(620.)),
+            Layer::Sources => drawer::SOURCES,
+            Layer::Store => (w.viewport_size().width * drawer::STORE_RATIO)
+                .clamp(drawer::STORE_MIN, drawer::STORE_MAX),
         };
         Some(drawer.render(
             c,
@@ -366,7 +367,7 @@ impl Panel {
         );
         let mut filters = row()
             .justify_between()
-            .child(div().w(px(346.)).flex_shrink_0().child(tabs));
+            .child(div().w(layout::MARKET_TABS).flex_shrink_0().child(tabs));
         let search = search_box(&self.market.search[tab], "搜索插件");
         if tab != INSTALLED {
             let list: Vec<_> = catalog.sources.iter().filter(|s| s.enabled).collect();
@@ -396,7 +397,7 @@ impl Panel {
                     });
                 },
             );
-            if width < px(780.) {
+            if width < layout::TOOLBAR_WRAP_AT {
                 filters = filters
                     .flex_wrap()
                     .child(row().w_full().justify_between().child(source).child(search));
@@ -406,7 +407,7 @@ impl Panel {
         } else {
             filters = filters.child(search);
         }
-        let mut body = column().gap(px(20.)).child(header).child(filters);
+        let mut body = column().gap(space::SECTION).child(header).child(filters);
         if !self.market.open()
             && let Some(e) = &catalog.error
         {
@@ -449,7 +450,7 @@ impl Panel {
                 .iter()
                 .any(|text| text.to_lowercase().contains(&query))
         };
-        let mut cards = grid(width, 258.);
+        let mut cards = grid(width, tile::PLUGIN_MIN);
         let mut ids = Vec::new();
         if tab == INSTALLED {
             for p in snapshot.plugins.iter().filter(|p| {
@@ -531,7 +532,7 @@ impl Panel {
                     &id,
                     p.icon.as_ref(),
                     p.image.as_deref().and_then(|i| self.images.get(i)),
-                    48.,
+                    tile::ICON,
                 ),
                 &p.name,
                 p.author.as_deref(),
@@ -556,7 +557,7 @@ impl Panel {
             cx.listener(move |p, checked, _, cx| p.send(Command::Enable(id.clone(), *checked), cx)),
         );
         group(c)
-            .min_h(px(190.))
+            .min_h(tile::INSTALLED_HEIGHT)
             .child(link)
             .child(
                 footer()
@@ -579,7 +580,7 @@ impl Panel {
                     &id,
                     symbol.as_ref(),
                     item.image.as_deref().and_then(|i| self.images.get(i)),
-                    48.,
+                    tile::ICON,
                 ),
                 &item.name,
                 item.author.as_deref(),
@@ -593,15 +594,15 @@ impl Panel {
             );
         let count = row()
             .flex_1()
-            .gap(px(4.))
+            .gap(space::XS)
             .text_color(c.secondary)
             .when_some(item.downloads, |r, n| {
-                r.child(icon("\u{e896}").text_size(px(13.)))
+                r.child(icon("\u{e896}").text_size(typography::ICON_SMALL))
                     .child(caption(c, n.to_string()))
             })
             .child(caption(c, item.source.clone()).truncate());
         group(c)
-            .min_h(px(192.))
+            .min_h(tile::STORE_HEIGHT)
             .child(link)
             .when_some(
                 item.error.clone().filter(|_| {
@@ -610,7 +611,7 @@ impl Panel {
                         .as_ref()
                         .is_some_and(|(ticket, _)| *ticket == item.ticket)
                 }),
-                |d, e| d.child(caption(c, e).px(px(16.)).text_color(c.danger)),
+                |d, e| d.child(caption(c, e).px(space::CARD_X).text_color(c.danger)),
             )
             .child(footer().child(count).child(self.install_button(item, cx)))
             .id(key(("store", &item.id)))
@@ -647,18 +648,13 @@ impl Panel {
 }
 
 fn identity(c: Colors, icon: Div, name: &str, author: Option<&str>, version: Div) -> Div {
-    row().w_full().gap(px(12.)).child(icon).child(
+    row().w_full().gap(space::MD).child(icon).child(
         column()
             .flex_1()
             .gap_0()
             .child(heading(name.to_owned()).truncate())
             .children(author.map(|s| caption(c, s.to_owned()).truncate()))
-            .child(
-                version
-                    .text_size(px(12.))
-                    .line_height(px(18.))
-                    .overflow_hidden(),
-            ),
+            .child(version.map(typography::caption).overflow_hidden()),
     )
 }
 
@@ -666,16 +662,18 @@ fn description(c: Colors, text: String) -> Div {
     div()
         .w_full()
         .whitespace_normal()
-        .line_clamp(2)
+        .line_clamp(typography::SUMMARY_LINES)
         .text_color(c.secondary)
         .child(text)
 }
 
 fn footer() -> Div {
+    // 与卡片可点击区的内边距一致，底部留出一行完整操作高度。
+    let bottom = tile::link_inset();
     row()
         .w_full()
-        .px(px(16.))
-        .pb(px(14.))
-        .min_h(px(46.))
+        .px(space::CARD_X)
+        .pb(bottom)
+        .min_h(control::HEIGHT + bottom)
         .justify_between()
 }

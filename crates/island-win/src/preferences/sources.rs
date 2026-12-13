@@ -297,8 +297,7 @@ impl Panel {
                             el.child(
                                 LiveRegion::new(("source-error", i), message)
                                     .text_color(c.danger)
-                                    .text_size(px(12.))
-                                    .line_height(px(18.)),
+                                    .map(typography::caption),
                             )
                         }),
                 );

@@ -1,5 +1,5 @@
 use super::{Panel, ui::*};
-use gpui::{Context, Div, ParentElement, Pixels, Styled, div, px};
+use gpui::{Context, Div, ParentElement, Pixels, Styled, div};
 use island_core::activity::ChannelPolicy;
 
 impl Panel {
@@ -10,7 +10,7 @@ impl Panel {
             .iter()
             .filter(|p| p.health.running())
             .collect();
-        let mut page = column().gap(px(20.)).child(title("打扰与渠道"));
+        let mut page = column().gap(space::SECTION).child(title("打扰与渠道"));
         if plugins.is_empty() {
             return page.child(empty(self.colors, "\u{ea8f}", "暂无运行中的插件"));
         }
@@ -64,7 +64,7 @@ impl Panel {
             page = page.child(
                 row()
                     .justify_between()
-                    .child(div().w(px(312.)).child(kinds))
+                    .child(div().w(layout::CHANNEL_FILTER).child(kinds))
                     .child(filter),
             );
         }

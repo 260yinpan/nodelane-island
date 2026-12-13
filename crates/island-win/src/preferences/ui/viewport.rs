@@ -75,10 +75,10 @@ pub fn viewport(id: &'static str, scroll: &ScrollHandle, body: Div) -> Div {
                 .on_action(move |action: &Reveal, w, _| {
                     let Some(rect) = action.0.get() else { return };
                     let area = handle.bounds();
-                    let delta = (area.top() - rect.top()).max(px(0.))
-                        + (area.bottom() - rect.bottom()).min(px(0.));
-                    if delta != px(0.) {
-                        handle.set_offset(handle.offset() + point(px(0.), delta));
+                    let delta = (area.top() - rect.top()).max(Pixels::ZERO)
+                        + (area.bottom() - rect.bottom()).min(Pixels::ZERO);
+                    if delta != Pixels::ZERO {
+                        handle.set_offset(handle.offset() + point(Pixels::ZERO, delta));
                         w.refresh();
                     }
                 }),
@@ -131,10 +131,14 @@ impl Drawer {
         cx: &mut App,
     ) -> gpui_base::Sheet {
         let header = row()
-            .px(px(22.))
-            .h(px(58.))
+            .px(drawer::INSET)
+            .h(drawer::HEADER)
             .flex_shrink_0()
-            .child(heading(self.title).text_size(px(19.)).flex_1())
+            .child(
+                heading(self.title)
+                    .text_size(typography::DRAWER_TITLE)
+                    .flex_1(),
+            )
             .child(icon_button("close-drawer", "\u{e711}", "关闭").on_click(close.clone()));
         let pane = column()
             .id("drawer")
@@ -149,32 +153,24 @@ impl Drawer {
             .bg(c.elevated)
             .text_color(c.text)
             .occlude()
-            .border_l_1()
+            .border_l(stroke::LINE)
             .border_color(c.line)
-            .shadow(vec![
-                BoxShadow::new(px(-3.), px(0.), black().opacity(0.14)).blur_radius(px(18.)),
-            ])
+            .shadow(vec![drawer_shadow()])
             .child(header)
             .child(divider(c))
             .child(viewport(
                 "drawer-body",
                 &state.scroll,
-                self.body.p(px(22.)).gap(px(18.)),
+                self.body.p(drawer::INSET).gap(drawer::GAP),
             ))
             .when_some(self.footer, |pane, footer| {
                 pane.child(divider(c))
-                    .child(footer.px(px(22.)).py(px(16.)).flex_shrink_0())
+                    .child(footer.px(drawer::INSET).py(space::LG).flex_shrink_0())
             });
         gpui_base::Sheet::new(cx)
             .focus_handle(state.focus.clone())
             .on_close(close)
-            .overlay(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .bg(black().opacity(if c.dark { 0.32 } else { 0.09 }))
-                    .occlude(),
-            )
+            .overlay(div().absolute().inset_0().bg(c.scrim()).occlude())
             .surface(pane)
     }
 }

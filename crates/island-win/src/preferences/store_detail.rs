@@ -1,8 +1,8 @@
 use super::{
     Command, Panel,
-    ui::{self, Colors, caption, column, heading, row},
+    ui::{self, *},
 };
-use gpui::{Div, FontWeight, ObjectFit, Role, SharedString, div, img, prelude::*, px};
+use gpui::{Div, ObjectFit, Role, SharedString, div, img, prelude::*};
 use gpui_component::{Disableable, live_region::LiveRegion};
 use island_core::prefs::{
     PluginIcon,
@@ -32,7 +32,10 @@ impl Panel {
         if fields.iter().any(|(_, value)| value.is_some()) {
             let rows = fields.into_iter().filter_map(|(label, value)| {
                 let text = div().flex_1().min_w_0().child(value?.to_owned());
-                let name = div().w(px(78.)).flex_shrink_0().text_color(c.secondary);
+                let name = div()
+                    .w(drawer::META_LABEL)
+                    .flex_shrink_0()
+                    .text_color(c.secondary);
                 Some(row().items_start().child(name.child(label)).child(text))
             });
             body = body.child(ui::divider(c)).child(column().children(rows));
@@ -85,22 +88,20 @@ impl Panel {
         let c = self.colors;
         let icon = item.icon.as_deref().and_then(PluginIcon::parse);
         let image = item.image.as_deref().and_then(|im| self.images.get(im));
-        let tile = ui::tile_icon(c, &item.id, icon.as_ref(), image, 56.)
+        let tile = ui::tile_icon(c, &item.id, icon.as_ref(), image, tile::ICON_DETAIL)
             .id("detail-icon")
             .role(Role::Image)
             .aria_label(item.name.clone());
-        let title = heading(item.name.clone())
-            .text_size(px(21.))
-            .line_height(px(28.));
+        let title = heading(item.name.clone()).map(typography::detail_title);
         let info = column()
             .flex_1()
-            .gap(px(2.))
+            .gap(space::XXS)
             .child(title)
             .when_some(item.author.as_deref().and_then(present), |el, author| {
                 el.child(caption(c, author.to_owned()))
             });
         let identity = row()
-            .gap(px(14.))
+            .gap(drawer::IDENTITY_GAP)
             .child(tile)
             .child(info)
             .when_some(present(&item.version), |el, v| {
@@ -113,20 +114,25 @@ impl Panel {
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("island"))
             .peekable();
         column()
-            .gap(px(12.))
+            .gap(space::MD)
             .child(identity)
             .when_some(item.description.as_deref().and_then(present), |el, desc| {
                 el.child(desc.to_owned())
             })
             .when(tags.peek().is_some(), |el| {
-                el.child(row().flex_wrap().gap(px(6.)).children(tags.map(|tag| {
-                    caption(c, tag.to_owned())
-                        .max_w_full()
-                        .px(px(9.))
-                        .py(px(2.))
-                        .rounded(px(4.))
-                        .bg(c.hover)
-                })))
+                el.child(
+                    row()
+                        .flex_wrap()
+                        .gap(space::COMPACT)
+                        .children(tags.map(|tag| {
+                            caption(c, tag.to_owned())
+                                .max_w_full()
+                                .px(drawer::TAG_X)
+                                .py(space::XXS)
+                                .rounded(radius::CONTROL)
+                                .bg(c.hover)
+                        })),
+                )
             })
     }
 
@@ -169,11 +175,11 @@ impl Panel {
         let c = self.colors;
         let stage = row()
             .w_full()
-            .aspect_ratio(16. / 9.)
+            .aspect_ratio(drawer::SCREENSHOT_RATIO)
             .justify_center()
-            .rounded(px(8.))
+            .rounded(radius::CARD)
             .overflow_hidden()
-            .border_1()
+            .border(stroke::LINE)
             .border_color(c.line)
             .bg(c.stage);
         let image = shot.image.as_deref().and_then(|im| self.images.get(im));
@@ -193,8 +199,7 @@ impl Panel {
 
         let counter = LiveRegion::new("shot-count", format!("{} / {count}", index + 1))
             .flex_shrink_0()
-            .text_size(px(12.))
-            .line_height(px(18.))
+            .map(typography::caption)
             .text_color(c.secondary);
         let bar = row().child(caption(c, shot.alt.clone()).flex_1());
         let bar = if count > 1 {
@@ -213,7 +218,11 @@ impl Panel {
         // 只按图片区域的裁剪结果请求，图注进入视口不算图片可见。
         let panel = cx.weak_entity();
         Some(ui::visible_items(
-            column().gap(px(4.)).flex_shrink_0().child(stage).child(bar),
+            column()
+                .gap(space::XS)
+                .flex_shrink_0()
+                .child(stage)
+                .child(bar),
             vec![Some(index), None],
             move |visible, cx| {
                 if let [index] = visible.as_slice() {
@@ -246,22 +255,22 @@ fn blocks(text: &str) -> impl Iterator<Item = (&'static str, String)> + '_ {
 
 fn introduction(c: Colors, text: &str) -> Div {
     column()
-        .gap(px(6.))
+        .gap(space::COMPACT)
         .children(blocks(text).map(|(prefix, text)| {
             match prefix {
                 "# " => heading(text),
-                "### " => div().font_weight(FontWeight::BOLD).child(text),
+                "### " => div().font_weight(typography::STRONG).child(text),
                 "│ " => div()
-                    .border_l_2()
+                    .border_l(stroke::STRONG)
                     .border_color(c.line)
-                    .pl(px(10.))
+                    .pl(space::INSET)
                     .text_color(c.secondary)
                     .child(text),
                 "    " => div()
-                    .font_family("Cascadia Mono")
-                    .text_size(px(13.))
-                    .rounded(px(4.))
-                    .p(px(10.))
+                    .font_family(typography::MONO)
+                    .text_size(typography::CODE)
+                    .rounded(radius::CONTROL)
+                    .p(space::INSET)
                     .bg(c.hover)
                     .child(text),
                 _ => div().child(text),

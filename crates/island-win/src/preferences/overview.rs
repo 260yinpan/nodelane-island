@@ -106,12 +106,11 @@ struct Grip {
 
 impl Render for Grip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        group(self.colors)
+        self.colors
+            .floating(group(self.colors))
             .w_auto()
-            .max_w(px(240.))
-            .p(px(10.))
-            .shadow_sm()
-            .bg(self.colors.elevated)
+            .max_w(layout::DRAG_LABEL_MAX)
+            .p(space::INSET)
             .text_color(self.colors.text)
             .child(div().truncate().child(self.name.clone()))
     }
@@ -120,7 +119,7 @@ impl Render for Grip {
 impl Panel {
     pub(super) fn overview(&self, width: gpui::Pixels, cx: &Context<Self>) -> Div {
         column()
-            .gap(px(20.))
+            .gap(space::SECTION)
             .child(title("总览与停靠"))
             .child(self.dock_order(width, cx))
             .child(self.parking_section(cx))
@@ -163,8 +162,14 @@ impl Panel {
             .child(caption(c, detail).truncate());
         row()
             .flex_1()
-            .gap(px(12.))
-            .child(tile_icon(c, &p.id, p.icon.as_ref(), image, 36.))
+            .gap(space::MD)
+            .child(tile_icon(
+                c,
+                &p.id,
+                p.icon.as_ref(),
+                image,
+                tile::ICON_COMPACT,
+            ))
             .child(text)
     }
 
@@ -226,7 +231,7 @@ impl Panel {
                 .id(key(("grip", id)))
                 .role(Role::Image)
                 .aria_label(format!("{}的顺位拖动手柄", p.name))
-                .size(px(32.))
+                .size(control::HEIGHT)
                 .justify_center()
                 .text_color(if movable { c.secondary } else { c.disabled })
                 .child(icon("\u{e76f}"))
@@ -267,7 +272,7 @@ impl Panel {
                 .min_w_0()
                 .flex_row()
                 .items_center()
-                .p(px(4.))
+                .p(space::XS)
                 .child(self.overview_label(p, p.name.clone(), status))
                 .when(movable, |el| {
                     el.aria_description("按上、下方向键调整顺位")
@@ -298,16 +303,16 @@ impl Panel {
                 .disabled(locked || item.override_priority.is_none());
             let to = id.clone();
             let entry = row()
-                .pl(px(8.))
-                .pr(px(16.))
-                .py(px(6.))
-                .when(width < px(640.), |r| r.gap(px(4.)))
+                .pl(space::SM)
+                .pr(space::CARD_X)
+                .py(space::COMPACT)
+                .when(width < layout::DOCK_COMPACT_AT, |r| r.gap(space::XS))
                 .child(grip)
                 .child(link)
                 .child(arrows)
                 .child(reset)
                 .when(movable, |r| {
-                    r.drag_over::<Grip>(move |style, _, _, _| style.bg(c.accent.opacity(0.1)))
+                    r.drag_over::<Grip>(move |style, _, _, _| style.bg(tint(c.accent)))
                         .on_drop(cx.listener(move |p, grip: &Grip, _, cx| {
                             p.move_plugin(&grip.id, &to, cx)
                         }))
@@ -429,8 +434,8 @@ impl Panel {
                     .accessibility_label(format!("将{}归位，{detail}", a.plugin.name));
                 block = block.when(combined, |b| b.child(divider(c))).child(
                     row()
-                        .px(px(16.))
-                        .py(px(10.))
+                        .px(space::CARD_X)
+                        .py(space::INSET)
                         .child(self.overview_label(a.plugin, a.plugin.name.clone(), detail))
                         .child(back),
                 );
@@ -471,7 +476,7 @@ impl Panel {
                 )
                 .flex_row()
                 .items_center()
-                .py(px(10.))
+                .py(space::INSET)
                 .child(self.overview_label(p, label.to_owned(), p.name.clone()))
                 .child(icon("\u{e76c}").text_color(c.secondary))
                 .on_click(cx.listener(move |p, _, w, cx| p.go_channel(id.clone(), w, cx)));
@@ -482,7 +487,7 @@ impl Panel {
         section(
             "全屏穿透名单",
             list.when(first, |l| {
-                l.p(px(16.))
+                l.p(space::LG)
                     .child(caption(c, "暂无允许在全屏时显示的强提醒。"))
             }),
         )

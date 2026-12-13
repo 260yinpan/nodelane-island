@@ -176,7 +176,7 @@ impl Panel {
         }
 
         column()
-            .gap(px(20.))
+            .gap(space::SECTION)
             .child(title("岛与环境"))
             .child(section("显示", display))
             .child(shortcuts)

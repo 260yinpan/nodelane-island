@@ -27,6 +27,7 @@ use std::{
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
 };
+use ui::layout;
 use windows::{
     Win32::{
         Foundation::POINT,
@@ -230,14 +231,20 @@ fn initial_bounds(
     if let Some(bounds) = previous.filter(|b| b.is_contained_within(&work)) {
         return Ok(bounds);
     }
-    let width = px(1100.).min(work.size.width).max(px(680.));
+    let width = layout::DEFAULT
+        .width
+        .min(work.size.width)
+        .max(layout::MIN.width);
     // 留出顶部停靠区；小屏优先保证标题栏和窗口底部可达。
-    let height = px(740.).min(work.size.height - px(56.)).max(px(480.));
-    let spare = (work.size.height - height).max(px(0.));
+    let height = layout::DEFAULT
+        .height
+        .min(work.size.height - layout::TOP_CLEARANCE)
+        .max(layout::MIN.height);
+    let spare = (work.size.height - height).max(Pixels::ZERO);
     Ok(Bounds::new(
         point(
             work.left() + (work.size.width - width) * 0.5,
-            work.top() + (spare * 0.5).max(px(56.)).min(spare),
+            work.top() + (spare * 0.5).max(layout::TOP_CLEARANCE).min(spare),
         ),
         size(width, height),
     ))
@@ -267,7 +274,7 @@ fn run(
             gpui_component::set_locale("zh-CN");
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(680.), px(480.))),
+                window_min_size: Some(layout::MIN),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Island 插件与偏好".into()),
                     ..Default::default()

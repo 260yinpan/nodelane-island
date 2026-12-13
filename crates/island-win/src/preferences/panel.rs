@@ -16,7 +16,7 @@ use island_core::{
     activity::ChannelId,
     prefs::{store::Action, window::Open},
 };
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Page {
@@ -246,7 +246,7 @@ impl Panel {
 
     pub fn completed(&mut self, message: String, cx: &mut Context<Self>) {
         // 仅完成回执短暂显示。替换时取消旧任务，不能提前关掉后一条通知。
-        let expire = cx.background_executor().timer(Duration::from_secs(4));
+        let expire = cx.background_executor().timer(control::NOTICE_LIFETIME);
         self.message = Some((
             message,
             cx.spawn(async move |weak, cx| {
@@ -457,24 +457,24 @@ impl Panel {
     fn navigation(&self, compact: bool, width: Pixels, cx: &Context<Self>) -> Div {
         let c = self.colors;
         let mut nav = column()
-            .gap(px(4.))
+            .gap(space::XS)
             .w(width)
             .h_full()
             .flex_shrink_0()
-            .pt(px(16.))
-            .px(px(8.))
+            .pt(space::LG)
+            .px(space::SM)
             .bg(c.nav)
-            .border_r_1()
+            .border_r(stroke::LINE)
             .border_color(c.line);
         for (page, label, glyph) in Page::ALL {
             let selected = page == self.page;
             let content = row()
                 .w_full()
-                .gap(px(12.))
+                .gap(space::MD)
                 .when(compact, |d| d.justify_center())
-                .child(icon(glyph).text_size(px(17.)))
+                .child(icon(glyph).text_size(typography::NAV_ICON))
                 .when(!compact, |d| {
-                    d.child(div().text_size(px(14.)).flex_1().child(label))
+                    d.child(div().text_size(typography::BODY).flex_1().child(label))
                 })
                 .when(!compact && page == Page::Plugins, |d| {
                     d.child(caption(c, self.snapshot.plugins.len().to_string()))
@@ -485,15 +485,15 @@ impl Panel {
                 .toggled(selected)
                 .accessibility_label(label)
                 .w_full()
-                .h(px(40.))
-                .px(px(if compact { 0. } else { 12. }))
+                .h(layout::NAV_ITEM)
+                .px(if compact { Pixels::ZERO } else { space::MD })
                 .when(compact, |b| b.tooltip(label))
                 .child(content)
                 .on_click(cx.listener(move |p, _, w, cx| p.navigate(page, w, cx)));
             nav = nav.child(
                 div()
                     .relative()
-                    .rounded(px(5.))
+                    .rounded(radius::ITEM)
                     .when(selected, |d| d.bg(c.pressed))
                     .child(item)
                     .when(selected, |d| {
@@ -501,9 +501,9 @@ impl Panel {
                             div()
                                 .absolute()
                                 .left_0()
-                                .top(px(9.))
-                                .h(px(22.))
-                                .w(px(4.))
+                                .top((layout::NAV_ITEM - layout::NAV_MARK.height) * 0.5)
+                                .h(layout::NAV_MARK.height)
+                                .w(layout::NAV_MARK.width)
                                 .rounded_full()
                                 .bg(c.accent),
                         )
@@ -522,7 +522,7 @@ impl Panel {
             if sample.form {
                 let snapshot = self.snapshot.clone();
                 return column()
-                    .gap(px(20.))
+                    .gap(space::SECTION)
                     .child(title("表单"))
                     .child(self.settings(&snapshot.plugins[0], w, cx));
             }
@@ -588,9 +588,12 @@ impl Render for Panel {
             cx.set_reduce_motion(self.reduced);
         }
         let c = self.colors;
-        let compact = w.viewport_size().width < px(860.);
-        let nav_width = px(if compact { 56. } else { 196. });
-        let pad = px(if compact { 20. } else { 30. });
+        let compact = w.viewport_size().width < layout::COMPACT_AT;
+        let (nav_width, pad) = if compact {
+            (layout::NAV_RAIL, layout::COMPACT_INSET)
+        } else {
+            (layout::NAV, layout::PAGE_INSET)
+        };
         let width = w.viewport_size().width - nav_width - pad * 2.;
         self.fields.visible.clear();
         self.previews.begin(w);
@@ -599,7 +602,7 @@ impl Render for Panel {
         let body = column()
             .w_full()
             .p(pad)
-            .gap(px(20.))
+            .gap(space::SECTION)
             .children(self.alerts(cx));
         let body = body.child(self.page_content(width, w, cx));
         if !self.tracking_channels {
@@ -638,16 +641,15 @@ impl Render for Panel {
             .gap_0()
             .child(viewport("page", &self.scroll, body))
             .when_some(notification, |d, bar| {
-                d.child(row().justify_center().pb(px(16.)).child(bar))
+                d.child(row().justify_center().pb(space::LG).child(bar))
             });
         row()
             .size_full()
             .gap_0()
             .bg(c.bg)
             .text_color(c.text)
-            .font_family("Segoe UI Variable")
-            .text_size(px(14.))
-            .line_height(px(20.))
+            .font_family(typography::UI)
+            .map(typography::body)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|p, e: &KeyDownEvent, w, cx| {
                 if e.keystroke.key == "escape" && !e.keystroke.modifiers.modified() {
