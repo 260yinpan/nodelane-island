@@ -31,11 +31,13 @@ pub struct DrawCommand<'a> {
     /// 符号的当前字号，或切换到降低动态效果时冻结的文本字号（DIP）。
     pub font_size: Option<f32>,
     pub blur: f32,
+    /// 已完成比例；不确定态为短条在可用行程中的位置，不代表完成度。
     pub progress: Option<f32>,
     /// 不确定进度共用的周期相位（圈），与有终点的进度弹簧分开。
     pub phase: f32,
     /// 仅同形采样序列更新时有值，空切片直接使用快照。
     pub samples: &'a [Spring],
+    pub buffer: Option<f32>,
     /// 进度末端的定位点半径，0 表示只绘制轨道。
     pub thumb_radius: f32,
     /// 按钮、开关、滑块和更多入口的反馈：0 常态，1 悬停，2 按下。
@@ -109,6 +111,7 @@ struct Track {
     font: Spring,
     progress: Spring,
     samples: Vec<Spring>,
+    buffer: Option<Spring>,
     effect: Effect,
     start: Option<Duration>,
     digits: Digits,
@@ -132,8 +135,18 @@ fn value(p: &Paint) -> f32 {
         Paint::Toggle(t) => f32::from(t.value),
         Paint::Series(s) => s.progress.clamp(0., 1.),
         Paint::Ring(ring) => ring.value.clamp(0., 1.),
+        Paint::ProgressBar(b) if !b.indeterminate => b.progress.value.clamp(0., 1.),
         _ => 0.,
     }
+}
+fn buffer(p: &Paint) -> Option<f32> {
+    match p {
+        Paint::ProgressBar(b) if !b.indeterminate => b.buffer.map(|v| v.clamp(value(p), 1.)),
+        _ => None,
+    }
+}
+fn indeterminate(p: &Paint) -> bool {
+    matches!(p, Paint::ProgressBar(b) if b.indeterminate)
 }
 fn digits(p: &Paint, reduced: bool) -> Digits {
     match p {
@@ -183,6 +196,7 @@ impl Track {
             font: Spring::new(font_size(&p.paint).unwrap_or_default()),
             progress: Spring::new(value(&p.paint)),
             samples: Vec::new(),
+            buffer: buffer(&p.paint).map(Spring::new),
             effect,
             start: (delay > 0).then(|| now.saturating_add(Duration::from_millis(delay))),
             digits: digits(&p.paint, reduced),
@@ -251,23 +265,24 @@ impl Track {
         for sample in &mut self.samples {
             sample.advance(dt, Preset::DRAG, Limits::NORMALIZED);
         }
-        self.progress.advance(
-            dt,
-            if reduced {
-                Preset::REDUCED_CONTENT
-            } else if matches!(self.item.paint, Paint::Toggle(_)) {
-                Preset::MICRO
-            } else if matches!(self.item.paint, Paint::Segmented(..) | Paint::Choice(_)) {
-                Preset::MICRO
-            } else if matches!(self.owner, Owner::Overflow(_))
-                || matches!(self.item.paint, Paint::Slider(_))
-            {
-                Preset::DRAG
-            } else {
-                Preset::CONTENT
-            },
-            Limits::NORMALIZED,
-        );
+        let preset = if reduced {
+            Preset::REDUCED_CONTENT
+        } else if matches!(
+            self.item.paint,
+            Paint::Toggle(_) | Paint::Segmented(..) | Paint::Choice(_)
+        ) {
+            Preset::MICRO
+        } else if matches!(self.owner, Owner::Overflow(_))
+            || matches!(self.item.paint, Paint::Slider(_))
+        {
+            Preset::DRAG
+        } else {
+            Preset::CONTENT
+        };
+        self.progress.advance(dt, preset, Limits::NORMALIZED);
+        if let Some(buffer) = &mut self.buffer {
+            buffer.advance(dt, preset, Limits::NORMALIZED);
+        }
         let micro = if reduced {
             Preset::REDUCED_MICRO
         } else if self.feedback.target == 2. {
@@ -301,6 +316,7 @@ impl Track {
                 .snap(font_size(&next.item.paint).unwrap_or_default());
             self.progress.snap(value(&next.item.paint));
             self.samples.clear();
+            self.buffer = buffer(&next.item.paint).map(Spring::new);
             self.digits.columns.clear();
             self.item = next.item;
             self.blob = next.blob;
@@ -312,6 +328,7 @@ impl Track {
             && self.geom.settled()
             && self.digits.settled()
             && self.samples.iter().all(Spring::is_settled)
+            && self.buffer.is_none_or(|b| b.is_settled())
             && [
                 &self.font,
                 &self.progress,
@@ -380,6 +397,9 @@ pub(crate) struct Content {
     pub pager: Option<Pager>,
     pub cycling: bool,
     phase: f64,
+    pub(crate) static_preview: bool,
+    indicator_time: f64,
+    sweep: f32,
 }
 
 impl Content {
@@ -491,18 +511,23 @@ impl Content {
 
     pub fn cycle_visible(&self, body: &Body, above: &[SceneBlob], monitor: Rect) -> bool {
         self.tracks.iter().enumerate().any(|(i, t)| {
-            let Paint::Spinner(color) = t.item.paint else {
-                return false;
+            let color = match t.item.paint {
+                Paint::Spinner(color) => color,
+                Paint::ProgressBar(b) if b.indeterminate => b.progress.color,
+                _ => return false,
             };
-            if self.pager.as_ref().is_some_and(|p| p.hidden(&t.item))
-                || t.blob != body.id
-                || t.opacity(body) <= 0.
-                || color.unwrap_or(t.accent).a == 0
-            {
+            if self.pager.as_ref().is_some_and(|p|p.hidden(&t.item)) || t.blob != body.id || t.opacity(body) <= 0. || color.unwrap_or(t.accent).a == 0 {
                 return false;
             }
             // 圆弧要扣除半个最小线宽（1 DIP）；前景端盖可能包住整圆而没包住外接矩形。
             let (rect, scale) = self.sample(t, body, false, false);
+            if indeterminate(&t.item.paint) {
+                return rect.width > 0. && rect.height > 0.
+                    && rect.right() > monitor.x && rect.x < monitor.right()
+                    && rect.bottom() > monitor.y && rect.y < monitor.bottom()
+                    && !above.iter().any(|b| b.opacity == 1. && b.contour.ink_distance(rect) <= 0.)
+                    && (t.blur.value > 0. || !self.tracks[i+1..].iter().any(|front| self.canvas_covers(front, body, rect)));
+            }
             let center = rect.midpoint();
             let radius = rect.width.min(rect.height) * 0.5;
             radius > scale
@@ -517,11 +542,11 @@ impl Content {
                 && (t.blur.value > 0.
                     || !self.tracks[i + 1..]
                         .iter()
-                        .any(|front| self.canvas_covers(front, body, center, radius)))
+                        .any(|front| self.canvas_covers(front, body, Rect::new(center.x-radius, center.y-radius, 2.*radius, 2.*radius))))
         })
     }
 
-    fn canvas_covers(&self, t: &Track, body: &Body, center: Point, radius: f32) -> bool {
+    fn canvas_covers(&self, t: &Track, body: &Body, rect: Rect) -> bool {
         let Paint::Canvas(canvas) = &t.item.paint else {
             return false;
         };
@@ -534,8 +559,9 @@ impl Content {
         }
         // 先检查实际裁剪框，留出抗锯齿边缘；再按绘制时的两轴缩放反算局部墨迹。
         let bounds = self.sample(t, body, false, false).0;
-        let r = radius + 1.;
-        if !bounds.outset(-r).contains(center.x, center.y)
+        let r = rect.outset(1.);
+        if !bounds.contains(r.x, r.y)
+            || !bounds.contains(r.right(), r.bottom())
             || canvas.width <= 0.
             || canvas.height <= 0.
         {
@@ -544,10 +570,10 @@ impl Content {
         let sx = canvas.width / bounds.width;
         let sy = canvas.height / bounds.height;
         let ink = Rect::new(
-            (center.x - bounds.x - r) * sx,
-            (center.y - bounds.y - r) * sy,
-            2. * r * sx,
-            2. * r * sy,
+            (r.x - bounds.x) * sx,
+            (r.y - bounds.y) * sy,
+            r.width * sx,
+            r.height * sy,
         );
         // 只采信能单独包住全部墨迹的实心填充，描边和路径的包围盒不能证明遮挡。
         canvas.ops.iter().any(|op| {
@@ -775,8 +801,11 @@ impl Content {
                         };
                     // 降低动态效果时仅开关变值才淡换两端；换色须沿用当前轨道和按压。
                     let progress = match (&t.item.paint, &p.paint) {
-                        (Paint::Progress(_), Paint::Progress(_))
-                        | (Paint::PageIndicator { .. }, Paint::PageIndicator { .. })
+                        (
+                            Paint::Progress(_) | Paint::ProgressBar(_),
+                            Paint::Progress(_) | Paint::ProgressBar(_),
+                        ) => indeterminate(&t.item.paint) == indeterminate(&p.paint),
+                        (Paint::PageIndicator { .. }, Paint::PageIndicator { .. })
                         | (Paint::Ring(_), Paint::Ring(_))
                         | (Paint::Slider(_), Paint::Slider(_))
                         | (Paint::Segmented(..), Paint::Segmented(..))
@@ -958,6 +987,14 @@ impl Content {
                             } else {
                                 t.samples.clear();
                             }
+                        }
+                        if changed {
+                            // 首次出现的缓冲从当前进度端点接续，之后独立保留速度。
+                            t.buffer = buffer(&p.paint).map(|target| {
+                                let mut s = t.buffer.unwrap_or(t.progress);
+                                s.target = target;
+                                s
+                            });
                         }
                         t.item = p.clone();
                         t.exit_clip = None;
@@ -1235,7 +1272,10 @@ impl Content {
         }
         // 合成器停帧时不补时；用有界双精度相位，长时间运行不损失高刷分辨率。
         if self.cycling && dt.is_finite() && dt > 0. {
-            self.phase = (self.phase + f64::from(dt) / 1.2).fract();
+            // 1.2 秒转圈、1.6 秒折返共用时钟，4.8 秒同时回到起点。
+            self.indicator_time = (self.indicator_time + f64::from(dt)) % 4.8;
+            self.phase = (self.indicator_time / 1.2).fract();
+            self.sweep = Preset::sweep(self.indicator_time);
         }
         let expanded = departing.and_then(|(a, before)| {
             bodies
@@ -1434,7 +1474,15 @@ impl Content {
                     Paint::PageIndicator { index: None, .. } if t.live => {
                         self.pager.as_ref().map(Pager::progress)
                     }
+                    Paint::ProgressBar(b) if b.indeterminate => {
+                        Some(if reduced || self.static_preview {
+                            0.5
+                        } else {
+                            self.sweep
+                        })
+                    }
                     Paint::Progress(_)
+                    | Paint::ProgressBar(_)
                     | Paint::Slider(_)
                     | Paint::Ring(_)
                     | Paint::Toggle(_)
@@ -1446,6 +1494,9 @@ impl Content {
                 },
                 phase: self.phase as f32,
                 samples: &t.samples,
+                buffer: t
+                    .buffer
+                    .map(|b| b.value.clamp(t.progress.value.clamp(0., 1.), 1.)),
                 thumb_radius,
                 button_scale: t.button_scale.value,
                 button_feedback: if t.item.path.slot == Slot::Overflow {

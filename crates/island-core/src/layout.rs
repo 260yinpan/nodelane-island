@@ -137,6 +137,7 @@ pub enum Paint {
     Image(Arc<DecodedImage>, ImageFit),
     Symbol(Symbol),
     Progress(Progress),
+    ProgressBar(ProgressBar),
     Slider(Progress),
     /// None 随宿主翻页进度采样；独立指示器由插件给定目标页。
     PageIndicator {
@@ -162,6 +163,7 @@ impl PartialEq for Paint {
             }
             (Self::Text(a), Self::Text(b)) => a == b,
             (Self::Symbol(a), Self::Symbol(b)) => a == b,
+            (Self::ProgressBar(a), Self::ProgressBar(b)) => a == b,
             (Self::Progress(a), Self::Progress(b)) | (Self::Slider(a), Self::Slider(b)) => a == b,
             (Self::Ring(a), Self::Ring(b)) => a == b,
             (Self::Toggle(a), Self::Toggle(b)) => a == b,
@@ -592,7 +594,7 @@ impl<'a> Measure<'a> {
             ViewKind::Spinner { size: None, .. } => square(22.),
             ViewKind::Spinner { size: Some(s), .. } => square(*s),
             ViewKind::Toggle { .. } => toggle_size(slot),
-            ViewKind::Progress(_) | ViewKind::Slider { .. } => {
+            ViewKind::Progress(_) | ViewKind::ProgressBar(_) | ViewKind::Slider { .. } => {
                 flex_x = true;
                 Size::new(0., if top.is_some() { 6. } else { 4. })
             }
@@ -913,6 +915,10 @@ impl<'a> Measure<'a> {
                     },
                     cells: Arc::default(),
                 })
+            }
+            ViewKind::ProgressBar(p) => {
+                radius = rect.height * 0.5;
+                Paint::ProgressBar(*p)
             }
             ViewKind::Progress(p) | ViewKind::Slider { progress: p, .. } => {
                 radius = rect.height * 0.5;

@@ -235,6 +235,8 @@ pub enum ViewKind {
     Symbol(Symbol),
     /// Linear progress, value in `[0, 1]`.
     Progress(Progress),
+    /// 带缓冲、分段、自定义轨道或不确定态的只读进度条。
+    ProgressBar(ProgressBar),
     /// 展开体内可直接调整的归一化读数。拖动只改变宿主预览，松手才提交。
     Slider {
         progress: Progress,
@@ -448,6 +450,15 @@ impl Ring {
         self.width
             .map_or_else(|| (diameter / 11.).clamp(2., 4.), |w| w.min(diameter * 0.5))
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProgressBar {
+    pub progress: Progress,
+    pub buffer: Option<f32>,
+    pub segments: u8,
+    pub track: Color,
+    pub indeterminate: bool,
 }
 
 /// Vector command recorded in [`Canvas`]. Coordinates are local DIP relative to the canvas top-left.

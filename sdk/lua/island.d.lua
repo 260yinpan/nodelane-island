@@ -164,6 +164,12 @@
 ---@class IslandWaveformOptions: IslandColorOptions
 ---@field progress? number # 已播放比例 0..1，默认全部高亮。
 
+---@class IslandProgressOptions: IslandColorOptions
+---@field buffer? number # Buffered endpoint, clamped to [v, 1].
+---@field segments? integer # 1–64 equal sections. Defaults to 1.
+---@field indeterminate? boolean # Ignore v and buffer. The host moves a short band, centered for reduced motion and previews.
+---@field track? IslandColor # Unfilled track, defaults to #FFFFFF1A.
+
 ---@class IslandSymbolOptions: IslandColorOptions
 ---@field size? number # Positive glyph size in DIP.
 ---@field badge? IslandColor # Cover-sized background; glyph size follows the presentation unless supplied.
@@ -212,7 +218,7 @@
 ---@field image fun(src: IslandImageSource|nil, opts?: IslandImageOptions): IslandView # nil requires a placeholder.
 ---@field avatar_group fun(items: IslandAvatar[], opts?: IslandAvatarGroupOptions): IslandView
 ---@field symbol fun(name: IslandSymbolName, opts?: IslandSymbolOptions): IslandView
----@field progress fun(v: number, opts?: IslandColorOptions): IslandView
+---@field progress fun(v: number, opts?: IslandProgressOptions): IslandView # Read-only linear progress. v is clamped to [0, 1].
 ---@field slider fun(v: number, on_commit: fun(value: number), opts?: IslandColorOptions): IslandView # Expanded: 0..1. Commit on release or arrow key; publish the accepted value.
 ---@field toggle fun(value: boolean, on_change: fun(enabled: boolean), opts?: IslandColorOptions): IslandView # Expanded: request the opposite state on click, Enter or Space. Publish the accepted value.
 ---@field stepper fun(value: number, on_change: fun(value: number), opts: IslandStepperOptions): IslandView # Expanded: one step per button activation. Publish the accepted tick or max. Color applies to the readout.

@@ -301,7 +301,7 @@ local ui = island.ui
 | `ui.image(src, { size=, corner=, fit=, placeholder=, fallback= })` | 图像，默认沿用原来的拉伸和加载失败报错行为；可居中裁剪、等比完整显示或指定占位色和备用源 |
 | `ui.avatar_group(items, { size=, limit= })` | 从左到右叠放的圆形头像，按成员 Key 重排和迁移；只读取显示范围内的成员 |
 | `ui.symbol(name, { size=, color=, badge= })` | 传内置语义名（见 [IslandSymbolName](../sdk/lua/island.d.lua#L11)）或单个 `Segoe Fluent Icons` 字形；未知名称报错。`size` 为正数字号。可选 `badge` 指定底色，按实际呈现使用封面尺寸、圆角与默认字号 |
-| `ui.progress(v, { color= })` | 线性进度，`v ∈ [0,1]` |
+| `ui.progress(v, { color=, buffer=, segments=, indeterminate=, track= })` | 只读线性进度，`v` 限制在 `[0,1]`，前景缺省用强调色，轨道 `track` 缺省为 `#FFFFFF1A` |
 | `ui.ring(v, opts?)` | 只读进度环，默认从正上方顺时针走一圈 |
 | `ui.gauge(v, opts?)` | 只读仪表，默认从左下经正上方到右下，满值保留底部开口 |
 | `ui.spinner({ key=, size=, color= })` | 不确定进度。可选 `size` 为正数直径，默认 `22 DIP`；可选 `color` 默认用强调色。通用选项同其他 View |
@@ -433,6 +433,19 @@ island.activity { view = function()
     expanded = { size = "s", leading = cover, center = ui.avatar_group(people, { key = "team", size = 40 }) },
   }
 end }
+```
+
+**只读进度条**：`buffer` 是已缓冲到的位置（限制在 `[v,1]`），用较浅的前景色显示。`segments` 是等长段数（整数 `1–64`，默认 `1`），段内连续填充。`indeterminate = true` 时仍传入有限数字 `v`，但不显示完成度和缓冲；用文字说明当前阶段。宿主仅在可见时驱动短条往返，降低动态效果和偏好预览中短条静止居中。
+
+```lua
+local function download(ready)
+  if not ready then
+    return ui.progress(0, { key = "download", indeterminate = true })
+  end
+  return ui.progress(0.42, {
+    key = "download", buffer = 0.73, segments = 5, color = "#64D2FF", track = "#163344",
+  })
+end
 ```
 
 **滑块提交**：常态与只读进度条相同，仅拖动时显示定位点。按下定位，拖动预览由宿主绘制，松手调用一次 `on_commit(value)`。键盘导航时用 `Tab` 移焦，`←` / `↓` 减少、`→` / `↑` 增加，每步 `0.01`，值改变即提交。`Esc`、失去捕获、换代或目标消失取消拖动。与按钮一样按最新快照解析回调，换对象时要换 `key`。拖动中同一目标可继续发布读数，松手后用下一份快照确认结果；拒绝时回传原值。

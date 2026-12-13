@@ -2,7 +2,7 @@ use super::*;
 use island_core::{
     activity::{ExpandedSize, ExpandedViews, InterruptionLevel::*, Presentation::*},
     prefs::PreviewResponse,
-    view::{DecodedImage, Image, ImageFit, Ring, RingView, Size, ViewKind},
+    view::{DecodedImage, Image, ImageFit, Progress, ProgressBar, Ring, RingView, Size, ViewKind},
 };
 use std::sync::Arc;
 
@@ -232,6 +232,84 @@ fn ring_and_gauge_keep_gaps_and_partial_arcs_at_fractional_dpi() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn progress_keeps_plain_pixels_and_separates_buffer_gaps_and_track() -> Result<()> {
+    let _apartment = Apartment::init()?;
+    let mut renderer = PreviewRenderer::new()?;
+    let accent = Color::rgb(0x64d2ff);
+    let track = Color::rgb(0x163344);
+    let mut render = |bar, scale| {
+        let response = PreviewResponse {
+            views: ActivityViews {
+                expanded: ExpandedViews {
+                    center: Some(View::text("离线地图", TextStyle::Title)),
+                    bottom: Some(bar),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            accent: Some(accent),
+        };
+        renderer.pixels(&response, Expanded, Some(Banner), scale, f32::MAX)
+    };
+    let bar = ProgressBar {
+        progress: Progress {
+            value: 0.375,
+            color: None,
+        },
+        buffer: None,
+        segments: 1,
+        track: Color::SURFACE_SUBTLE,
+        indeterminate: false,
+    };
+    let view = |b| View::new(ViewKind::ProgressBar(b));
+    for scale in [1., 1.25, 1.5, 2.] {
+        let plain = render(View::progress(0.375, None), scale)?;
+        assert!(plain.bgra == render(view(bar), scale)?.bgra);
+    }
+
+    let segmented = render(
+        view(ProgressBar {
+            track,
+            buffer: Some(0.625),
+            segments: 4,
+            ..bar
+        }),
+        2.,
+    )?;
+    let busy = render(
+        view(ProgressBar {
+            track,
+            indeterminate: true,
+            ..bar
+        }),
+        2.,
+    )?;
+    // 2× 的 Expanded-M 轨道占 680 px，四段各 167 px，间距 4 px。
+    fn track_row(image: &Pixels, accent: Color) -> &[[u8; 4]] {
+        let width = image.width as usize;
+        let row = image
+            .bgra
+            .as_chunks::<4>()
+            .0
+            .chunks_exact(width)
+            .max_by_key(|row| row.iter().filter(|p| **p == bgra(accent)).count())
+            .unwrap();
+        &row[width / 2 - 340..width / 2 + 340]
+    }
+    let row = track_row(&segmented, accent);
+    assert_eq!(row[169], [0, 0, 0, 255]);
+    assert_eq!(row[210], bgra(accent));
+    assert_eq!(row[300], row[380]);
+    assert!(track.b < row[300][0] && row[300][0] < accent.b);
+    assert_eq!(row[460], bgra(track));
+    let row = track_row(&busy, accent);
+    assert_eq!(row[90], bgra(track));
+    assert_eq!(row[340], bgra(accent));
+    assert_eq!(row[590], bgra(track));
     Ok(())
 }
 

@@ -26,6 +26,8 @@ pub fn settled<M: TextMeasurer>(
         Some(_) => Presentation::Expanded,
         None => presentation,
     });
+    // 只冻结循环指示器，保留完整动效下的锚点、液桥和形状。
+    stage.content.static_preview = true;
     let id = ActivityId::new("preview", "preview");
     if let Some(level) = level {
         let mut alert = AlertSnapshot::new(id, response.views.clone());

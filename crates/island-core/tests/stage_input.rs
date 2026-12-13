@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 mod menu_navigation;
 #[path = "stage_input/pager.rs"]
 mod pager;
+#[path = "stage_input/progress.rs"]
+mod progress;
 #[path = "stage_input/reduced_motion.rs"]
 mod reduced_motion;
 #[path = "stage_input/regressions.rs"]

@@ -287,6 +287,55 @@ fn gauge_reverses_around_the_bottom_opening_and_clamps_to_the_frame() -> Result<
 }
 
 #[test]
+fn progress_validates_options_and_keeps_defaults_on_the_plain_path() -> Result<()> {
+    let lua = vm()?;
+    let (v, _) = views(
+        lua.load(
+            r##"
+        for _, opts in ipairs {
+            {buffer=0/0}, {buffer="0.2"}, {segments=0}, {segments=65}, {segments=2.5},
+            {segments=64.0000001}, {segments="2"}, {segments=0/0},
+            {indeterminate=1}, {indeterminate="false"}, {track="#GG0000"}
+        } do
+            assert(not pcall(ui.progress, 0.5, opts))
+        end
+        assert(not pcall(ui.progress, 1/0, {indeterminate=true}))
+        return {
+            compact = {leading=ui.progress(2, {segments=1, indeterminate=false, track="#FFFFFF1A"})},
+            minimal = ui.ring(0.5, {buffer=1, segments=2, indeterminate=true}),
+            expanded = {
+                center=ui.progress(-1, {indeterminate=true}),
+                bottom=ui.progress(.6, {key="sync", buffer=.3, segments=64, track="#12345678", color="#abcdef"}),
+            },
+        }
+    "##,
+        )
+        .eval()?,
+    )?;
+    assert_eq!(v.compact_leading, Some(View::progress(1., None)));
+    // 圆环只接受自己的分段参数，线性进度的缓冲和不确定态不会串到圆环。
+    let mut ring = View::ring(0.5, None);
+    let ViewKind::Ring(r) = &mut ring.kind else {
+        unreachable!()
+    };
+    r.ring.segments = 2;
+    assert_eq!(v.minimal, Some(ring));
+    assert!(matches!(v.expanded.center.unwrap().kind, ViewKind::ProgressBar(b) if b.indeterminate));
+    let bar = v.expanded.bottom.unwrap();
+    assert_eq!(bar.common.key, Some("sync".into()));
+    let ViewKind::ProgressBar(b) = bar.kind else {
+        panic!("expected an extended progress bar");
+    };
+    assert_eq!(
+        (b.progress.value, b.buffer, b.segments),
+        (0.6, Some(0.6), 64)
+    );
+    assert_eq!(b.progress.color, Some(Color::rgb(0xabcdef)));
+    assert_eq!(b.track, Color::rgba(0x12345678));
+    Ok(())
+}
+
+#[test]
 fn canvas_records_local_geometry_immediately_and_releases_the_recorder() -> Result<()> {
     let lua = vm()?;
     let (v, _) = views(

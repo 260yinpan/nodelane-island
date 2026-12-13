@@ -860,7 +860,7 @@ fn check_ink(s: &DemoFrame<'_>, p: &Pixels, kinds: &[&str]) -> Result<(), Error>
                 Paint::Image(..) => "image",
                 Paint::Text(_) => "text",
                 Paint::Symbol(_) => "symbol",
-                Paint::Progress(_) => "progress",
+                Paint::Progress(_) | Paint::ProgressBar(_) => "progress",
                 Paint::Slider(_) => "slider",
                 Paint::PageIndicator { .. } => "page_indicator",
                 Paint::Toggle(_) => "toggle",

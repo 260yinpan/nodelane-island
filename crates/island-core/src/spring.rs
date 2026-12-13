@@ -40,6 +40,12 @@ impl SpringPreset {
         }
     }
 
+    /// 不确定态用无阻尼弹簧在两端平滑折返。按周期直接采样，长期运行也不累积振幅误差。
+    pub(crate) fn sweep(seconds: f64) -> f32 {
+        let preset = Self::new(1.6, 0.);
+        (0.5 + preset.sample(-0.5, 0., seconds % preset.response).0) as f32
+    }
+
     fn frequency(self) -> f64 {
         let ratio = self.damping_fraction;
         TAU / self.response * ((1.0 - ratio) * (1.0 + ratio)).abs().sqrt()

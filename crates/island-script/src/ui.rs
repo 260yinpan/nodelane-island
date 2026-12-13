@@ -11,8 +11,8 @@ pub(crate) use options::color;
 pub(crate) use tree::{Action, Actions, validate_alert, views};
 
 use island_core::view::{
-    ContentTransition, MAX_PAGES, Progress, Series, SeriesKind, Stack, Symbol, SymbolId, Text,
-    TextStyle, ViewKind,
+    Color, ContentTransition, MAX_PAGES, Progress, ProgressBar, Series, SeriesKind, Stack, Symbol,
+    SymbolId, Text, TextStyle, ViewKind,
 };
 use mlua::{AnyUserData, Error, Lua, Result, Table, Value};
 use options::{Finite, Options};
@@ -103,19 +103,7 @@ pub(crate) fn install(lua: &Lua, source_dir: &Path, generation: u64) -> Result<T
             )
         })?,
     )?;
-    ui.set(
-        "progress",
-        lua.create_function(|lua, (v, opts): (Finite, Options)| {
-            leaf(
-                lua,
-                &opts,
-                ViewKind::Progress(Progress {
-                    value: v.0.clamp(0., 1.),
-                    color: opts.color("color")?,
-                }),
-            )
-        })?,
-    )?;
+    ui.set("progress", lua.create_function(progress)?)?;
     for (name, gauge) in [("ring", false), ("gauge", true)] {
         ui.set(
             name,
@@ -243,6 +231,42 @@ fn series(lua: &Lua, (values, opts): (Table, Options), kind: SeriesKind) -> Resu
             samples: samples.into(),
             color: opts.color("color")?,
             progress: progress.unwrap_or(1.),
+        }),
+    )
+}
+
+fn progress(lua: &Lua, (v, opts): (Finite, Options)) -> Result<AnyUserData> {
+    let progress = Progress {
+        value: v.0.clamp(0., 1.),
+        color: opts.color("color")?,
+    };
+    let buffer = opts.number("buffer")?.map(|v| v.clamp(progress.value, 1.));
+    let track = opts.color("track")?.unwrap_or(Color::SURFACE_SUBTLE);
+    // 按 Lua 原始精度校验，避免接近整数的小数转成 f32 后被接受。
+    let segments = match opts.get("segments")? {
+        None => 1,
+        Some(Value::Integer(n @ 1..=64)) => n as u8,
+        Some(Value::Number(n)) if n.fract() == 0. && (1. ..=64.).contains(&n) => n as u8,
+        _ => return Err(Error::runtime("segments must be an integer from 1 to 64")),
+    };
+    let indeterminate = match opts.get("indeterminate")? {
+        None => false,
+        Some(Value::Boolean(b)) => b,
+        _ => return Err(Error::runtime("indeterminate must be a boolean")),
+    };
+    // 显式传默认值也沿用原绘制路径。
+    if buffer.is_none() && track == Color::SURFACE_SUBTLE && segments == 1 && !indeterminate {
+        return leaf(lua, &opts, ViewKind::Progress(progress));
+    }
+    leaf(
+        lua,
+        &opts,
+        ViewKind::ProgressBar(ProgressBar {
+            progress,
+            buffer,
+            track,
+            segments,
+            indeterminate,
         }),
     )
 }

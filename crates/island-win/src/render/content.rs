@@ -714,6 +714,46 @@ impl Painter {
                         );
                     }
                 }
+                Paint::ProgressBar(bar) => {
+                    let value = c.progress.expect("进度条已有宿主采样");
+                    let ink = bar.progress.color.unwrap_or(c.accent);
+                    let (start, end) = if bar.indeterminate {
+                        let start = value * 0.7;
+                        (start, start + 0.3)
+                    } else {
+                        (0., value)
+                    };
+                    let segments = bar.segments.max(1);
+                    let n = f32::from(segments);
+                    // 间距不占读数；窄 Slot 内为每段保留至少一半可绘制宽度。
+                    let gap = (2. * c.scale).min(r.width / (2. * n));
+                    let span = (r.width - (n - 1.) * gap) / n;
+                    for i in 0..segments {
+                        let i = f32::from(i);
+                        let x = r.x + i * (span + gap);
+                        let local = |v: f32| (v * n - i).clamp(0., 1.);
+                        let fill = |a: f32, b: f32, color, alpha| {
+                            let width = span * (b - a);
+                            if width > 0. {
+                                let rect = Rect {
+                                    x: x + span * a,
+                                    width,
+                                    ..r
+                                };
+                                dc.FillRoundedRectangle(
+                                    &rounded(rect, c.radius.min(width * 0.5)),
+                                    self.ink(color, c.opacity * alpha),
+                                );
+                            }
+                        };
+                        fill(0., 1., bar.track, 1.);
+                        // 缓冲整层垫在前景下，半透明前景跨越分段时不产生色阶。
+                        if let Some(buffer) = c.buffer {
+                            fill(0., local(buffer), ink, 0.4);
+                        }
+                        fill(local(start), local(end), ink, 1.);
+                    }
+                }
                 Paint::Ring(p) => self.ring(*p, c, r)?,
                 Paint::Spinner(color) => {
                     let side = r.height.min(r.width);
