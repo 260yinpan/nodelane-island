@@ -829,6 +829,7 @@ fn check_ink(s: &DemoFrame<'_>, p: &Pixels, kinds: &[&str]) -> Result<(), Error>
                 Paint::Text(_) => "text",
                 Paint::Symbol(_) => "symbol",
                 Paint::Progress(_) => "progress",
+                Paint::Slider(_) => "slider",
                 Paint::Ring(_) => "ring",
                 Paint::Button(_) => "button",
                 Paint::Canvas(_) => "canvas",

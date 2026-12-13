@@ -332,7 +332,7 @@ impl Preferences {
 
 /// Both preview surfaces use the Activity converter, including decoded images and all Slots.
 fn preview_views(t: &Table) -> Result<PreviewResponse> {
-    let (views, _buttons) = ui::views(t.raw_get("view")?)?;
+    let (views, _) = ui::views(t.raw_get("view")?)?;
     if [
         &views.compact_leading,
         &views.compact_trailing,

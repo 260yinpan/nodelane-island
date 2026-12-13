@@ -440,6 +440,69 @@ fn each_alert_reports_its_end_reason_once_to_the_latest_callback() {
 }
 
 #[test]
+fn slider_recovers_after_an_error_and_rejects_stale_generation_and_button_events() {
+    let f = Fixture::new();
+    f.plugin(
+        "volume",
+        r#"
+        local ui, act = island.ui
+        act = island.activity {
+            state = {level = 0},
+            view = function(s)
+                local bar = ui.slider(s.level, function(value)
+                    if value == 0.25 then error("rejected value") end
+                    act:set {level = value}
+                end, {key = "level"})
+                if s.level == 0.75 then
+                    bar = ui.button(ui.text("done"), function(...)
+                        assert(select('#', ...) == 0, "slider dispatched to a button")
+                        act:finish()
+                    end, {key = "level"})
+                end
+                return {expanded = {center = ui.text(tostring(s.level)), bottom = bar}}
+            end,
+        }
+    "#,
+    );
+    let mut host = f.start();
+    let event = |a: &ActivitySnapshot, value| {
+        let l = layout::expanded(&a.views, a.views.expanded.size.into(), 1280., &Monospace);
+        let bar = l
+            .primitives
+            .iter()
+            .find(|p| matches!(p.paint, layout::Paint::Slider(_)))
+            .unwrap();
+        StageEvent::SliderCommit {
+            owner: Owner::Activity(a.id.clone()),
+            node: bar.id.clone(),
+            path: bar.path.clone(),
+            value,
+        }
+    };
+    let stale = event(&activity(&host), 0.75);
+    let spec = host.plugins()[0].clone();
+    // SAFETY: 重载的仍是同一份受信任的临时插件。
+    assert_eq!(
+        unsafe { host.reload(spec, None) }.unwrap(),
+        UnloadResult::Exited
+    );
+    let current = activity(&host);
+    assert!(host.route(stale));
+    assert!(host.route(event(&current, 0.25)));
+    assert!(text(&alert(&host).views.expanded.center).contains("rejected value"));
+    assert!(host.route(event(&current, 0.75)));
+    let changed = activity(&host);
+    assert_eq!(text(&changed.views.expanded.center), "0.75");
+    assert!(host.route(event(&current, 0.5)));
+    assert!(host.route(button(
+        Owner::Activity(changed.id.clone()),
+        &changed.views,
+        0
+    )));
+    assert_eq!(next(&host), HostCommand::End(changed.id));
+}
+
+#[test]
 fn a_failed_view_reports_one_host_alert_and_the_next_click_can_publish() {
     let f = Fixture::new();
     f.plugin(

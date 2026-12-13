@@ -146,7 +146,7 @@ fn check_selector(name: &str) -> Result<(), Error> {
         app.draw(false, now)?;
         let card = bounds(&app, CARD);
         let hook = app.hook.as_ref().unwrap();
-        assert_eq!(hook.key_scope(), Some(hook::KeyScope::Selector));
+        assert_eq!(hook.key_scope(), Some(hook::KeyScope::Escape));
         assert_eq!(hook.foreground(), Some(source.window));
         let activation = hook.activation();
         let event = |message| MSG {

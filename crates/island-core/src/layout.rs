@@ -70,7 +70,17 @@ pub enum Slot {
     Bottom,
 }
 
-/// The path in the original snapshot, also used for unkeyed Button callbacks.
+impl Slot {
+    pub fn presentation(self) -> Presentation {
+        match self {
+            Slot::CompactLeading | Slot::CompactTrailing | Slot::Overflow => Presentation::Compact,
+            Slot::Minimal => Presentation::Minimal,
+            Slot::Leading | Slot::Center | Slot::Trailing | Slot::Bottom => Presentation::Expanded,
+        }
+    }
+}
+
+/// 快照中的原始路径，未指定 Key 的交互控件据此解析回调。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ViewPath {
     pub slot: Slot,
@@ -81,12 +91,7 @@ pub struct ViewPath {
 impl ViewPath {
     /// 同一代、同一呈现内可按 Key 重排；重载接管外观时不能接管旧点击。
     pub fn same_scope(&self, other: &Self) -> bool {
-        let presentation = |slot| match slot {
-            Slot::CompactLeading | Slot::CompactTrailing | Slot::Overflow => Presentation::Compact,
-            Slot::Minimal => Presentation::Minimal,
-            Slot::Leading | Slot::Center | Slot::Trailing | Slot::Bottom => Presentation::Expanded,
-        };
-        self.generation == other.generation && presentation(self.slot) == presentation(other.slot)
+        self.generation == other.generation && self.slot.presentation() == other.slot.presentation()
     }
 }
 
@@ -116,6 +121,7 @@ pub enum Paint {
     Image(Arc<DecodedImage>),
     Symbol(Symbol),
     Progress(Progress),
+    Slider(Progress),
     Ring(Progress),
     Canvas(Canvas),
     Button(Option<Color>),
@@ -130,10 +136,31 @@ impl PartialEq for Paint {
             }
             (Self::Text(a), Self::Text(b)) => a == b,
             (Self::Symbol(a), Self::Symbol(b)) => a == b,
-            (Self::Progress(a), Self::Progress(b)) | (Self::Ring(a), Self::Ring(b)) => a == b,
+            (Self::Progress(a), Self::Progress(b))
+            | (Self::Slider(a), Self::Slider(b))
+            | (Self::Ring(a), Self::Ring(b)) => a == b,
             (Self::Canvas(a), Self::Canvas(b)) => a == b,
             (Self::Button(a), Self::Button(b)) => a == b,
             _ => false,
+        }
+    }
+}
+
+impl Paint {
+    pub(crate) fn interactive(&self) -> bool {
+        matches!(self, Self::Button(_) | Self::Slider(_))
+    }
+
+    // 滑块与层叠通知使用相同的 20 DIP 命中高度，不撑开原有进度行。
+    pub(crate) fn control_bounds(&self, rect: Rect, radius: f32) -> (Rect, f32) {
+        if matches!(self, Self::Slider(_)) {
+            let height = rect.height.max(20.);
+            (
+                Rect::new(rect.x, rect.center().1 - height * 0.5, rect.width, height),
+                height * 0.5,
+            )
+        } else {
+            (rect, radius)
         }
     }
 }
@@ -383,7 +410,9 @@ impl<'a> Measure<'a> {
             slot,
             children: path.as_slice().into(),
             generation: match view.kind {
-                ViewKind::Button { generation, .. } => generation,
+                ViewKind::Button { generation, .. } | ViewKind::Slider { generation, .. } => {
+                    generation
+                }
                 _ => 0,
             },
         };
@@ -447,7 +476,7 @@ impl<'a> Measure<'a> {
                 square(top.unwrap_or(if slot == Slot::Minimal { 22. } else { 20. }))
             }
             ViewKind::Ring(_) => square(22.0),
-            ViewKind::Progress(_) => {
+            ViewKind::Progress(_) | ViewKind::Slider { .. } => {
                 flex_x = true;
                 Size::new(0., if top.is_some() { 6. } else { 4. })
             }
@@ -591,9 +620,17 @@ impl<'a> Measure<'a> {
                 Paint::Symbol(symbol)
             }
             ViewKind::Canvas(c) => Paint::Canvas(c.clone()),
-            ViewKind::Progress(p) => {
+            ViewKind::Progress(p) | ViewKind::Slider { progress: p, .. } => {
                 radius = rect.height * 0.5;
-                Paint::Progress(*p)
+                // 锚点保留拖出手势；按钮内的进度也不能截走外层动作。
+                if n.path.slot.presentation() == Presentation::Expanded
+                    && button.is_none()
+                    && matches!(n.view.kind, ViewKind::Slider { .. })
+                {
+                    Paint::Slider(*p)
+                } else {
+                    Paint::Progress(*p)
+                }
             }
             ViewKind::Ring(p) => {
                 radius = rect.width.min(rect.height) * 0.5;

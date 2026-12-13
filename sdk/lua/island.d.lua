@@ -97,6 +97,7 @@
 ---@field image fun(src: IslandImageSource, opts?: IslandImageOptions): IslandView
 ---@field symbol fun(name: IslandSymbolName, opts?: IslandSymbolOptions): IslandView
 ---@field progress fun(v: number, opts?: IslandColorOptions): IslandView
+---@field slider fun(v: number, on_commit: fun(value: number), opts?: IslandColorOptions): IslandView # Expanded: 0..1. Commit on release or arrow key; publish the accepted value.
 ---@field ring fun(v: number, opts?: IslandColorOptions): IslandView
 ---@field canvas fun(w: number, h: number, draw: fun(g: IslandGraphics), opts?: IslandViewOptions): IslandView
 ---@field button fun(child: IslandView, on_click: fun(), opts?: IslandButtonOptions): IslandView

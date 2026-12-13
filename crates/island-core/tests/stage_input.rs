@@ -22,6 +22,8 @@ mod reduced_motion;
 mod regressions;
 #[path = "stage_input/selector.rs"]
 mod selector;
+#[path = "stage_input/slider.rs"]
+mod slider;
 
 const FRAME: Duration = Duration::from_nanos(1_000_000_000 / 144);
 

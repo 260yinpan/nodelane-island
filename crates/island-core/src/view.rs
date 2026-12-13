@@ -219,6 +219,11 @@ pub enum ViewKind {
     Symbol(Symbol),
     /// Linear progress, value in `[0, 1]`.
     Progress(Progress),
+    /// 展开体内可直接调整的归一化读数。拖动只改变宿主预览，松手才提交。
+    Slider {
+        progress: Progress,
+        generation: u64,
+    },
     /// Circular progress, value in `[0, 1]`.
     Ring(Progress),
     /// Immediate-mode vector commands recorded off the UI thread (`ui.canvas`).
@@ -503,6 +508,13 @@ impl View {
 
     pub fn progress(value: f32, color: Option<Color>) -> Self {
         Self::new(ViewKind::Progress(Progress { value, color }))
+    }
+
+    pub fn slider(value: f32, color: Option<Color>) -> Self {
+        Self::new(ViewKind::Slider {
+            progress: Progress { value, color },
+            generation: 0,
+        })
     }
 
     pub fn ring(value: f32, color: Option<Color>) -> Self {

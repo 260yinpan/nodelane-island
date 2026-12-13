@@ -201,7 +201,10 @@ fn button_paths_and_explicit_keys_resolve_against_only_the_new_tree() -> Result<
     let compact = layout::compact(&old, 500., CompactKind::Single, None, &Monospace);
     let expanded = layout::expanded(&old, ExpandedTier::M, 500., &Monospace);
     let labels = |p: &layout::Primitive| -> Result<Option<String>> {
-        buttons.get(&p.id, &p.path).map(|f| f.call(())).transpose()
+        buttons
+            .get(&p.id, &p.path, false)
+            .map(|f| f.call(()))
+            .transpose()
     };
     assert_eq!(
         labels(compact.buttons().next().unwrap())?.as_deref(),
@@ -261,7 +264,7 @@ fn late_path_clicks_respect_layouts_duplicate_keys_and_keyed_replacements() -> R
     assert!(matches!(button.id, NodeId::Stable(Identity::Key(_))));
     let call = |p: &layout::Primitive| -> Result<Option<String>> {
         callbacks
-            .get(&p.id, &p.path)
+            .get(&p.id, &p.path, false)
             .map(|f| f.call(()))
             .transpose()
     };
@@ -277,7 +280,11 @@ fn late_path_clicks_respect_layouts_duplicate_keys_and_keyed_replacements() -> R
         )
         .eval()?,
     )?;
-    assert!(without_minimal.get(&button.id, &button.path).is_none());
+    assert!(
+        without_minimal
+            .get(&button.id, &button.path, false)
+            .is_none()
+    );
     let duplicate = expanded
         .buttons()
         .find(|p| p.path.slot == Slot::Center)
@@ -294,6 +301,37 @@ fn late_path_clicks_respect_layouts_duplicate_keys_and_keyed_replacements() -> R
 }
 
 #[test]
+fn slider_action_expires_when_the_same_key_becomes_read_only() -> Result<()> {
+    let lua = vm()?;
+    let page: Function = lua
+        .load(
+            r#"
+        return function(mode)
+            local bar = ui.slider(0.5, function() end, {key="level"})
+            if mode == "nested" then bar = ui.button(ui.hstack{bar}, function() end) end
+            if mode == "hidden" then bar = ui.vstack{opacity=0, bar} end
+            return {compact={leading=bar}, minimal=bar, expanded={bottom=bar}}
+        end
+    "#,
+        )
+        .eval()?;
+    let (views_before, actions) = views(page.call("visible")?)?;
+    let layout = layout::expanded(&views_before, ExpandedTier::M, 500., &Monospace);
+    let bar = &layout.primitives[0];
+    assert!(actions.get(&bar.id, &bar.path, true).is_some());
+    for slot in [Slot::CompactLeading, Slot::Minimal] {
+        let mut path = bar.path.clone();
+        path.slot = slot;
+        assert!(actions.get(&bar.id, &path, true).is_none());
+    }
+    for mode in ["nested", "hidden"] {
+        let (_, actions) = views(page.call(mode)?)?;
+        assert!(actions.get(&bar.id, &bar.path, true).is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn malformed_views_and_canvas_errors_leave_the_next_evaluation_usable() -> Result<()> {
     let lua = vm()?;
     lua.load(
@@ -305,6 +343,8 @@ fn malformed_views_and_canvas_errors_leave_the_next_evaluation_usable() -> Resul
         assert(not pcall(ui.symbol, "Timre"))
         assert(not pcall(ui.text, "bad", {lines=1.5}))
         assert(not pcall(ui.text, "bad", {style="Label"}))
+        assert(not pcall(ui.slider, 0/0, function() end))
+        assert(not pcall(ui.slider, 0.5, nil))
         assert(not pcall(ui.hstack, {42}))
         assert(not pcall(ui.canvas, 1, 1, function(g) g:fill({{x=1}}) end))
         assert(not pcall(ui.canvas, 1, 1, function() error("draw failed") end))

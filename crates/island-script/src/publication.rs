@@ -1,7 +1,7 @@
 //! Activity and Alert state owned by a single plugin thread.
 use crate::{
     mailbox::{Sender, next_alert_revision},
-    ui::{self, Buttons},
+    ui::{self, Actions},
 };
 use island_core::{
     activity::{
@@ -23,7 +23,7 @@ use std::{
 
 struct Publication<T> {
     spec: T,
-    buttons: Buttons,
+    actions: Actions,
 }
 
 type Live<T> = Rc<RefCell<Publication<T>>>;
@@ -45,9 +45,9 @@ impl<T> Registry<T> {
         self: &Rc<Self>,
         id: ActivityId,
         spec: T,
-        (command, buttons): (HostCommand, Buttons),
+        (command, actions): (HostCommand, Actions),
     ) -> Handle<T> {
-        let live = Rc::new(RefCell::new(Publication { spec, buttons }));
+        let live = Rc::new(RefCell::new(Publication { spec, actions }));
         let handle = Handle {
             id: id.clone(),
             registry: Rc::downgrade(self),
@@ -58,8 +58,19 @@ impl<T> Registry<T> {
         handle
     }
 
-    fn button(&self, id: &ActivityId, node: &NodeId, path: &ViewPath) -> Option<Function> {
-        self.live.borrow().get(id)?.borrow().buttons.get(node, path)
+    fn action(
+        &self,
+        id: &ActivityId,
+        node: &NodeId,
+        path: &ViewPath,
+        slider: bool,
+    ) -> Option<Function> {
+        self.live
+            .borrow()
+            .get(id)?
+            .borrow()
+            .actions
+            .get(node, path, slider)
     }
 }
 
@@ -76,9 +87,9 @@ impl<T: Clone> Handle<T> {
         Some(self.live.upgrade()?.borrow().spec.clone())
     }
 
-    fn update(&self, spec: T, (command, buttons): (HostCommand, Buttons)) {
+    fn update(&self, spec: T, (command, actions): (HostCommand, Actions)) {
         if let (Some(live), Some(registry)) = (self.live.upgrade(), self.registry.upgrade()) {
-            live.replace(Publication { spec, buttons });
+            live.replace(Publication { spec, actions });
             registry.out.send(command);
         }
     }
@@ -140,8 +151,8 @@ impl Activity {
         })
     }
 
-    fn snapshot(&self, id: &ActivityId) -> Result<(HostCommand, Buttons)> {
-        let (views, buttons) = match &self.view {
+    fn snapshot(&self, id: &ActivityId) -> Result<(HostCommand, Actions)> {
+        let (views, actions) = match &self.view {
             Some(view) => ui::views(view.call(&self.state)?)?,
             None => Default::default(),
         };
@@ -152,7 +163,7 @@ impl Activity {
             accent: self.accent,
             views,
         };
-        Ok((HostCommand::Upsert(Box::new(snapshot)), buttons))
+        Ok((HostCommand::Upsert(Box::new(snapshot)), actions))
     }
 }
 
@@ -243,8 +254,8 @@ impl Alert {
         Ok(self)
     }
 
-    fn snapshot(&mut self, id: &AlertId) -> Result<(HostCommand, Buttons)> {
-        let (views, buttons) = match &self.view {
+    fn snapshot(&mut self, id: &AlertId) -> Result<(HostCommand, Actions)> {
+        let (views, actions) = match &self.view {
             Some(AlertView::Function(view)) => ui::views(view.call(())?)?,
             Some(AlertView::Table(table)) => ui::views(table.clone())?,
             None => return Err(Error::runtime("Alert.view required")),
@@ -260,7 +271,7 @@ impl Alert {
             accent: self.accent,
             views,
         };
-        Ok((HostCommand::Alert(Box::new(snapshot)), buttons))
+        Ok((HostCommand::Alert(Box::new(snapshot)), actions))
     }
 }
 
@@ -287,14 +298,24 @@ pub(crate) struct Publications {
 }
 
 impl Publications {
-    pub(crate) fn click(&self, owner: &Owner, node: &NodeId, path: &ViewPath) -> Result<()> {
+    pub(crate) fn action(
+        &self,
+        owner: &Owner,
+        node: &NodeId,
+        path: &ViewPath,
+        value: Option<f32>,
+    ) -> Result<()> {
         let callback = match owner {
-            Owner::Activity(id) => self.activities.button(id, node, path),
-            Owner::Alert(id) => self.alerts.button(id, node, path),
+            Owner::Activity(id) => self.activities.action(id, node, path, value.is_some()),
+            Owner::Alert(id) => self.alerts.action(id, node, path, value.is_some()),
             Owner::Overflow(_) => None,
         };
         if let Some(callback) = callback {
-            callback.call::<()>(())?;
+            if let Some(value) = value {
+                callback.call::<()>(value)?;
+            } else {
+                callback.call::<()>(())?;
+            }
         }
         Ok(())
     }

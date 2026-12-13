@@ -53,7 +53,7 @@ const MENU_KEYS: [VIRTUAL_KEY; 5] = [VK_RETURN, VK_SPACE, VK_ESCAPE, VK_UP, VK_D
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum KeyScope {
     Menu,
-    Selector,
+    Escape,
 }
 
 struct KeyTarget {
@@ -62,7 +62,7 @@ struct KeyTarget {
     state: Arc<MenuState>,
 }
 
-// 菜单和选择器共享归属。新钩子在链首，必须把旧键交给原钩子排空；0 表示未占用。
+// 菜单、选择器和滑块共享归属。新钩子在链首，必须把旧键交给原钩子排空；0 表示未占用。
 struct MenuState {
     owners: [AtomicUsize; MENU_KEYS.len()],
     shutdown: OwnedHandle,
@@ -213,11 +213,11 @@ impl InteractionEvent {
         self,
         source_pid: NonZeroU32,
         host_pid: u32,
-        selector: bool,
+        escape_only: bool,
         is_top_level: impl FnOnce() -> bool,
     ) -> bool {
         // SKIPOWNPROCESS 只过滤事件发起者，外部进程仍能引用本进程的 HWND。
-        (source_pid.get() != host_pid || selector && self == Self::Foreground)
+        (source_pid.get() != host_pid || escape_only && self == Self::Foreground)
             && (self != Self::Foreground || is_top_level())
     }
 
@@ -240,7 +240,7 @@ impl InteractionEvent {
         }
     }
 
-    fn input(self, hwnd: HWND, selector: bool) -> Option<HookInput> {
+    fn input(self, hwnd: HWND, escape_only: bool) -> Option<HookInput> {
         #[cfg(test)]
         tests::window_query(hwnd);
         let source_pid = visible_window_pid(hwnd)?;
@@ -248,7 +248,7 @@ impl InteractionEvent {
         // write the current screen coordinates to local storage on the hook thread.
         unsafe {
             let host = GetCurrentProcessId();
-            if !self.accepts_source(source_pid, host, selector, || {
+            if !self.accepts_source(source_pid, host, escape_only, || {
                 GetAncestor(hwnd, GA_ROOT) == hwnd
             }) {
                 return None;
@@ -330,10 +330,10 @@ impl HookMessages {
         unsafe { PostThreadMessageW(self.ui, msg, w, l) }.is_ok()
     }
 
-    fn is_selector(&self) -> bool {
+    fn escape_only(&self) -> bool {
         self.keyboard
             .as_ref()
-            .is_some_and(|k| k.scope == KeyScope::Selector)
+            .is_some_and(|k| k.scope == KeyScope::Escape)
     }
 
     fn forward(&self, input: HookInput, post: impl FnOnce(u32, WPARAM, LPARAM) -> bool) {
@@ -395,8 +395,8 @@ impl HookMessages {
             // 前台切换可早于 WinEvent；此后只吞掉已接管按键的后续消息。
             post(VK_ESCAPE, false);
         }
-        // 选择器只接管 Esc；其他键放行到原钩子或前台窗口。
-        if target.scope == KeyScope::Selector && key != VK_ESCAPE {
+        // 选择器和滑块只接管 Esc；其他键放行到原钩子或前台窗口。
+        if target.scope == KeyScope::Escape && key != VK_ESCAPE {
             return false;
         }
         let Some(index) = MENU_KEYS.iter().position(|&k| k == key) else {
@@ -484,7 +484,7 @@ unsafe extern "system" fn window_interaction(
     if let Some(event) = InteractionEvent::decode(event, OBJECT_IDENTIFIER(object), child) {
         DESTINATION.with(|dest| {
             if let Some(messages) = dest.get()
-                && let Some(input) = event.input(hwnd, messages.is_selector())
+                && let Some(input) = event.input(hwnd, messages.escape_only())
             {
                 messages.forward(input, |msg, w, l| messages.post(msg, w, l));
             }
@@ -565,7 +565,7 @@ fn run_hook_thread(messages: &HookMessages, installed: impl FnOnce()) -> Result<
         };
         let mut events = Vec::with_capacity(INTERACTION_EVENTS.len());
         for event in INTERACTION_EVENTS {
-            let flags = if event == EVENT_SYSTEM_FOREGROUND && messages.is_selector() {
+            let flags = if event == EVENT_SYSTEM_FOREGROUND && messages.escape_only() {
                 WINEVENT_OUTOFCONTEXT
             } else {
                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
@@ -709,8 +709,8 @@ impl OutsideHook {
             .map(|target| HWND(target.foreground as *mut _))
     }
 
-    pub fn selector_foreground_changed(&self, msg: &MSG, input: HWND) -> bool {
-        if !self.messages.is_selector() || msg.wParam.0 != self.messages.activation {
+    pub fn foreground_changed(&self, msg: &MSG, input: HWND) -> bool {
+        if !self.messages.escape_only() || msg.wParam.0 != self.messages.activation {
             return false;
         }
         // 安装完成时补查订阅前的切换。异步事件到达时则只认仍在前台的那个顶层窗。
@@ -943,7 +943,7 @@ pub(super) mod tests {
         };
         assert!(posted_key().is_none());
         let menu = open(KeyScope::Menu)?;
-        let selector = open(KeyScope::Selector)?;
+        let selector = open(KeyScope::Escape)?;
         let send = |hook: &HookMessages, key, up| hook.forward_menu_key(key, up, owner, || false);
         assert!(send(&menu, VK_UP, false));
         assert_eq!(posted_key(), Some((menu.activation, VK_UP, false)));

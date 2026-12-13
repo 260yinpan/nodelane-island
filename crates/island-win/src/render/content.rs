@@ -4,7 +4,6 @@ use super::{
 };
 use island_core::{
     DrawCommand,
-    arbiter::Owner,
     geometry::Point,
     layout::{Paint, Slot},
     scene::{MAX_CLUSTER_BLOBS, MenuSnapshot},
@@ -277,6 +276,26 @@ impl Painter {
         &self.solid
     }
 
+    // 按钮底和滑块背轨共用三态透明度，切换中途从当前采样续接。
+    fn surface(&self, accent: Option<Color>, c: &DrawCommand<'_>) -> &ID2D1SolidColorBrush {
+        let (idle, hover, pressed) = accent.map_or(
+            (
+                Color::SURFACE_SUBTLE,
+                Color::SURFACE_HOVER,
+                Color::SURFACE_PRESSED,
+            ),
+            Color::accent_button_tints,
+        );
+        let t = c.button_feedback;
+        let (from, to, f) = if t <= 1. {
+            (idle, hover, t)
+        } else {
+            (hover, pressed, t - 1.)
+        };
+        let alpha = (f32::from(from.a) + (f32::from(to.a) - f32::from(from.a)) * f) / 255.;
+        self.ink(from.with_alpha(1.), alpha * c.opacity)
+    }
+
     fn prepare_image(&mut self, src: &Arc<DecodedImage>) -> Result<()> {
         let key = (src.source_hash, src.width, src.height);
         if let Some(hit) = self.images.get_mut(&key) {
@@ -483,32 +502,15 @@ impl Painter {
                     self.image.SetBitmap(None);
                 }
                 Paint::Button(accent) => {
-                    let (idle, hover, pressed) = accent.map_or(
-                        (
-                            Color::SURFACE_SUBTLE,
-                            Color::SURFACE_HOVER,
-                            Color::SURFACE_PRESSED,
-                        ),
-                        Color::accent_button_tints,
-                    );
-                    let t = c.button_feedback;
-                    let (from, to, f) = if t <= 1. {
-                        (idle, hover, t)
-                    } else {
-                        (hover, pressed, t - 1.)
-                    };
-                    let alpha =
-                        (f32::from(from.a) + (f32::from(to.a) - f32::from(from.a)) * f) / 255.;
-                    dc.FillRoundedRectangle(
-                        &rounded(r, c.radius),
-                        self.ink(from.with_alpha(1.), alpha * c.opacity),
-                    );
+                    dc.FillRoundedRectangle(&rounded(r, c.radius), self.surface(*accent, c));
                 }
-                Paint::Progress(p) => {
-                    dc.FillRoundedRectangle(
-                        &rounded(r, c.radius),
-                        self.ink(Color::SURFACE_SUBTLE, c.opacity),
-                    );
+                Paint::Progress(p) | Paint::Slider(p) => {
+                    let track = if matches!(c.paint, Paint::Slider(_)) {
+                        self.surface(None, c)
+                    } else {
+                        self.ink(Color::SURFACE_SUBTLE, c.opacity)
+                    };
+                    dc.FillRoundedRectangle(&rounded(r, c.radius), track);
                     let width = r.width * c.progress.unwrap_or(p.value);
                     let brush = self.ink(p.color.unwrap_or(c.accent), c.opacity);
                     if width > 0. {
@@ -517,13 +519,13 @@ impl Painter {
                             brush,
                         );
                     }
-                    if matches!(c.owner, Owner::Overflow(_)) {
-                        // 定位点与进度共用同一弹簧采样；在首尾仍完整显示。
+                    if c.thumb_radius > 0. {
+                        // 定位点与前景共用进度采样，在首尾仍完整显示。
                         dc.FillEllipse(
                             &D2D1_ELLIPSE {
                                 point: Vector2::new(r.x + width, r.center().1),
-                                radiusX: r.height,
-                                radiusY: r.height,
+                                radiusX: c.thumb_radius,
+                                radiusY: c.thumb_radius,
                             },
                             brush,
                         );

@@ -16,7 +16,7 @@ impl<M: TextMeasurer> Stage<M> {
         matches!(blob, BlobId::Expanded(_)) || self.arbiter.allows_anchor_click()
     }
 
-    /// Hit the live SDF and the topmost visible Button in the same frame.
+    /// 用同一帧的轮廓与可见控件命中，后绘制的控件优先。
     pub fn hit_test(&self, p: Point) -> Option<Hit> {
         let b = self.frame.hit(p)?;
         // prominent 的锚点仍属于 Island，不能把它当成外部点击，也不能命中普通单元或按钮。
@@ -25,9 +25,11 @@ impl<M: TextMeasurer> Stage<M> {
                 blob: b.id,
                 owner: None,
                 button: None,
+                slider: None,
             });
         }
         let mut button = None;
+        let mut slider = None;
         let mut owner = b.owner.clone();
         if matches!(b.id, BlobId::Anchor(_))
             && let Some(body) = self.body(&b.id)
@@ -57,14 +59,19 @@ impl<M: TextMeasurer> Stage<M> {
             && let Some(body) = self.body(&b.id)
         {
             self.content.draw(body, self.reduced, |cmd| {
-                if cmd.interactive
-                    && matches!(cmd.paint, Paint::Button(_))
-                    && cmd.rect.contains(p.x, p.y)
-                {
-                    let shape = crate::geometry::Contour::new(cmd.rect, cmd.radius, 2.);
-                    if shape.sdf(p) <= 0. {
+                if cmd.interactive && cmd.paint.interactive() {
+                    let (rect, radius) = cmd.paint.control_bounds(cmd.rect, cmd.radius);
+                    if rect.contains(p.x, p.y)
+                        && (matches!(cmd.paint, Paint::Slider(_))
+                            || crate::geometry::Contour::new(rect, radius, 2.).sdf(p) <= 0.)
+                    {
                         owner = Some(cmd.owner.clone());
-                        button = Some((cmd.node.clone(), cmd.path.clone()));
+                        let action = Some((cmd.node.clone(), cmd.path.clone()));
+                        (button, slider) = if matches!(cmd.paint, Paint::Slider(_)) {
+                            (None, action)
+                        } else {
+                            (action, None)
+                        };
                     }
                 }
             });
@@ -73,6 +80,7 @@ impl<M: TextMeasurer> Stage<M> {
             blob: b.id,
             owner,
             button,
+            slider,
         })
     }
 
@@ -87,9 +95,10 @@ impl<M: TextMeasurer> Stage<M> {
             .as_ref()
             .filter(|p| p.clickable && p.gesture != Gesture::Right)
             .map(|p| &p.hit)
-            .filter(|h| self.hover.as_ref() == Some(*h));
+            .filter(|h| h.slider.is_none() && self.hover.as_ref() == Some(*h))
+            .or_else(|| self.slider.as_ref().filter(|s| s.dragging).map(|s| &s.hit));
         fn button(hit: &Hit) -> Option<(&BlobId, &Owner, &NodeId)> {
-            Some((&hit.blob, hit.owner.as_ref()?, &hit.button.as_ref()?.0))
+            Some((&hit.blob, hit.owner.as_ref()?, &hit.control()?.0))
         }
         self.content.feedback(
             hovered.and_then(button),
@@ -104,7 +113,7 @@ impl<M: TextMeasurer> Stage<M> {
         {
             let hover = anchor_click && hovered.is_some_and(|h| h.blob == b.id);
             let down =
-                anchor_click && pressed.is_some_and(|h| h.blob == b.id && h.button.is_none());
+                anchor_click && pressed.is_some_and(|h| h.blob == b.id && h.control().is_none());
             let dragging = self
                 .drag
                 .as_ref()
@@ -161,6 +170,7 @@ impl<M: TextMeasurer> Stage<M> {
     pub fn keeps_user_expansion(&self, p: Point) -> bool {
         self.menu_open()
             || self.navigating()
+            || self.slider.is_some()
             || self.selector_open() && self.capturing()
             || self.within_expanded(p)
             || self.at_stationary_click(p)
@@ -184,7 +194,7 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn track_pointer(&mut self) {
-        if self.menu_open() {
+        if self.menu_open() || self.slider.is_some() {
             return;
         }
         let Some(p) = self.cursor else {

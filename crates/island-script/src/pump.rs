@@ -422,7 +422,15 @@ impl Pump<'_> {
             PluginEvent::Preview(job) => self.worker.call(|| self.prefs.preview(self.lua, job)),
             PluginEvent::Click { owner, node, path } => self
                 .worker
-                .call(|| self.publications.click(&owner, &node, &path)),
+                .call(|| self.publications.action(&owner, &node, &path, None)),
+            PluginEvent::SliderCommit {
+                owner,
+                node,
+                path,
+                value,
+            } => self
+                .worker
+                .call(|| self.publications.action(&owner, &node, &path, Some(value))),
             PluginEvent::AlertEnded(id, revision, reason) => self
                 .worker
                 .call(|| self.publications.ended(&id, revision, reason)),

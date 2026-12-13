@@ -45,6 +45,82 @@ fn assert_idle(d: &mut Desktop) -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn slider_readback_shows_the_thumb_only_during_drag() -> TestResult {
+    let color = Color::SEMANTIC_POSITIVE;
+    for scale in SCALES {
+        let mut d = Desktop::new(scale, false)?;
+        let views = |bar| ActivityViews {
+            compact_leading: Some(View::symbol("Music")),
+            expanded: ExpandedViews {
+                center: Some(View::text("正在播放", TextStyle::Title)),
+                bottom: Some(bar),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        d.activity("music", 1, views(View::progress(0.5, Some(color))));
+        d.settle();
+        d.open();
+        d.settle();
+        let before = d.capture(None)?;
+        d.activity("music", 1, views(View::slider(0.5, Some(color))));
+        d.settle();
+        let mut rect = None;
+        d.stage.draw_commands(|c| {
+            if matches!(c.paint, Paint::Slider(_)) {
+                rect = Some(c.rect);
+            }
+        });
+        let r = rect.unwrap();
+        let mid = r.midpoint();
+        let start = Point::new(r.x, mid.y);
+        let end = Point::new(r.right(), mid.y);
+        let track = Point::new(end.x - 16., mid.y);
+        let thumb = Point::new(mid.x, mid.y - 5.);
+        let rest = d.capture(None)?;
+        assert!(before.bgra == rest.bgra, "静止时应与只读进度逐像素一致");
+        d.input(Input::Move(mid));
+        d.settle();
+        let hover = d.capture(None)?;
+        assert_eq!(d.pixel(&hover, thumb)[1], 0);
+        d.input(Input::Down(mid, Gesture::Left));
+        d.input(Input::Move(mid));
+        d.settle();
+        let held = d.capture(None)?;
+        assert!(held.bgra == hover.bgra, "按住未拖动时不应显示定位点");
+        d.input(Input::Move(start));
+        d.settle();
+        let press = d.capture(None)?;
+        assert!(d.pixel(&rest, track)[1] < d.pixel(&hover, track)[1]);
+        assert!(d.pixel(&hover, track)[1] < d.pixel(&press, track)[1]);
+        assert_eq!(
+            d.pixel(&press, Point::new(start.x - 4., mid.y)),
+            bgra(color)
+        );
+        d.input(Input::Move(end));
+        d.advance(Duration::from_millis(24));
+        let moving = d.capture(None)?;
+        assert_eq!(
+            d.pixel(&moving, Point::new(start.x + 16., mid.y)),
+            bgra(color)
+        );
+        assert_ne!(d.pixel(&moving, track), bgra(color));
+        d.settle();
+        let last = d.capture(None)?;
+        assert_eq!(d.pixel(&last, Point::new(end.x + 4., mid.y)), bgra(color));
+        d.input(Input::Up(end));
+        // 指针仍在轨道上，按下反馈弹簧还未收回时定位点就应消失。
+        d.advance(Duration::from_millis(8));
+        let released = d.capture(None)?;
+        assert_eq!(d.pixel(&released, Point::new(end.x + 4., mid.y))[1], 0);
+        d.settle();
+        d.capture(None)?;
+        assert_idle(&mut d)?;
+    }
+    Ok(())
+}
+
 // Find real glyph ink in each expected DirectWrite cell. This checks the
 // run's position, CJK advances, font size and both foreground/background roles.
 fn assert_label(d: &Desktop, image: &Pixels, row: Rect, label: &str, bg: [u8; 4]) {

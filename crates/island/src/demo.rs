@@ -158,6 +158,7 @@ struct Demo {
     track: usize,
     playing: bool,
     details: bool,
+    position: f32,
     left: u32,
     tick: Option<Instant>,
     solo: bool,
@@ -173,6 +174,7 @@ impl Demo {
             track: 0,
             playing: true,
             details: false,
+            position: 0.38,
             left: SESSION,
             tick: None,
             solo: false,
@@ -198,7 +200,10 @@ impl Demo {
             ],
         );
         let bottom = if self.details {
-            View::vstack(12., vec![View::progress(0.38, None), controls])
+            View::vstack(
+                12.,
+                vec![View::slider(self.position, None).key(title), controls],
+            )
         } else {
             controls
         };
@@ -523,6 +528,18 @@ impl Demo {
         Ok(out.send(Input::Configure(PLUGIN.into(), self.policy.clone()))?)
     }
     fn event(&mut self, out: &InputSender, event: StageEvent) -> Result<(), Error> {
+        if let StageEvent::SliderCommit {
+            owner: Owner::Activity(owner),
+            node: NodeId::Stable(Identity::Key(key)),
+            value,
+            ..
+        } = &event
+            && *owner == id("music")
+            && key.0.as_ref() == TRACKS[self.track].0
+        {
+            self.position = *value;
+            return out.send(self.music());
+        }
         if self.hidden
             && matches!(&event,StageEvent::AlertEnded(id,..) if id.id.as_ref()=="critical")
         {
@@ -542,8 +559,11 @@ impl Demo {
         match (owner.id.as_ref(), key.0.as_ref()) {
             ("music", key) => {
                 match key {
-                    "previous" => self.track = (self.track + 2) % 3,
-                    "next" => self.track = (self.track + 1) % 3,
+                    "previous" | "next" => {
+                        self.track =
+                            (self.track + if key == "next" { 1 } else { 2 }) % TRACKS.len();
+                        self.position = 0.;
+                    }
                     "play" | "pause" => self.playing = key == "play",
                     "expand" | "fold" => self.details = key == "expand",
                     _ => return Ok(()),

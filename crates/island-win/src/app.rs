@@ -466,8 +466,8 @@ impl App {
             }
             return Ok(true);
         }
-        let selector = self.stage.selector_open();
-        if !self.stage.navigating() && !self.stage.menu_open() && !selector {
+        let escape_only = self.stage.needs_escape();
+        if !self.stage.navigating() && !self.stage.menu_open() && !escape_only {
             return Ok(false);
         }
         let (key, up, modifiers) = if msg.message == hook::MENU_KEY {
@@ -500,14 +500,14 @@ impl App {
         } else {
             return Ok(false);
         };
-        if selector && key != VK_ESCAPE {
-            return Ok(false);
-        }
         if self.stage.navigating() && key == VK_F4 && modifiers == MOD_ALT && !up {
-            // DefWindowProc would close this resident host's input popup.
+            // 即使同时捕获滑块也要先拦截 Alt+F4，DefWindowProc 会关闭常驻输入窗。
             self.stage.handle(Input::EndNavigation, now);
             self.sync_hook(now)?;
             return Ok(true);
+        }
+        if escape_only && key != VK_ESCAPE {
+            return Ok(false);
         }
         // A modifier pressed between Enter/Space down and up must not strand a pressed row.
         let modifiers = if up && matches!(key, VK_RETURN | VK_SPACE) && self.stage.menu_open() {
@@ -547,7 +547,7 @@ impl App {
         tracing::warn!(%error, "outside interaction hook unavailable");
         self.hook = None;
         let pointer_popup =
-            self.stage.selector_open() || self.stage.menu_open() && !self.stage.navigating();
+            self.stage.needs_escape() || self.stage.menu_open() && !self.stage.navigating();
         if self.captured.is_some() {
             self.release_capture()?;
             self.stage.handle(Input::CaptureLost, now);
@@ -579,17 +579,17 @@ impl App {
                 focus.allow_preferences();
             }
         }
-        let selector = self.stage.selector_open();
+        let escape_only = self.stage.needs_escape();
         let scope = if navigating || self.testing() {
             None
-        } else if selector {
-            Some(hook::KeyScope::Selector)
+        } else if escape_only {
+            Some(hook::KeyScope::Escape)
         } else if menu {
             Some(hook::KeyScope::Menu)
         } else {
             None
         };
-        let interacting = menu || navigating || selector;
+        let interacting = menu || navigating || escape_only;
         let expanded = &self.stage.arbiter().decision().expanded;
         if !interacting && expanded.is_none() {
             self.hook = None;
@@ -872,9 +872,10 @@ impl App {
                 return self.pointer_motion(p, now);
             }
             hook::HOST_FOREGROUND | hook::INSTALLED
-                if self.hook.as_ref().is_some_and(|hook| {
-                    hook.selector_foreground_changed(msg, self.input_window.0)
-                }) =>
+                if self
+                    .hook
+                    .as_ref()
+                    .is_some_and(|hook| hook.foreground_changed(msg, self.input_window.0)) =>
             {
                 Input::Key(NavigationKey::Escape)
             }

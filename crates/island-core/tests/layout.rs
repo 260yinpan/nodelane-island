@@ -39,6 +39,39 @@ fn slot(layout: &Layout, slot: Slot) -> &Primitive {
 }
 
 #[test]
+fn slider_preserves_progress_layout_and_leaves_parent_gestures_alone() {
+    let bar = View::slider(0.5, None);
+    let mut views = ActivityViews {
+        compact_leading: Some(bar.clone()),
+        expanded: ExpandedViews {
+            bottom: Some(bar.clone()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let anchor = compact(&views, 1920., Single, None, &Monospace);
+    assert!(matches!(
+        slot(&anchor, Slot::CompactLeading).paint,
+        Paint::Progress(_)
+    ));
+    let layout = |v: &ActivityViews| expanded(v, ExpandedTier::M, 1920., &Monospace);
+    let interactive = layout(&views);
+    let target = slot(&interactive, Slot::Bottom);
+    assert!(matches!(target.paint, Paint::Slider(_)));
+    views.expanded.bottom = Some(View::progress(0.5, None));
+    assert_eq!(slot(&layout(&views), Slot::Bottom).rect, target.rect);
+    views.expanded.bottom = Some(View::button(bar));
+    let button = layout(&views);
+    assert_eq!(button.buttons().count(), 1);
+    assert!(
+        button
+            .primitives
+            .iter()
+            .any(|p| matches!(p.paint, Paint::Progress(_)))
+    );
+}
+
+#[test]
 fn compact_caps_slots_and_uses_the_single_or_shared_spacing_budget() {
     let views = ActivityViews {
         compact_leading: Some(canvas(240., 20.)),

@@ -55,6 +55,12 @@ pub enum PluginEvent {
         node: NodeId,
         path: ViewPath,
     },
+    SliderCommit {
+        owner: Owner,
+        node: NodeId,
+        path: ViewPath,
+        value: f32,
+    },
     AlertEnded(AlertId, u64, AlertEndReason),
     Presentation(Arc<str>, Option<Presentation>),
     /// 只投递按目标代次 Header 合并并校验过的完整 Settings，不能直接传入配置覆盖表。
@@ -550,6 +556,26 @@ impl PluginRouter {
                     Owner::Overflow(_) => return false,
                 };
                 self.send(&plugin, PluginEvent::Click { owner, node, path })
+            }
+            StageEvent::SliderCommit {
+                owner,
+                node,
+                path,
+                value,
+            } => {
+                let plugin = match &owner {
+                    Owner::Activity(id) | Owner::Alert(id) => id.plugin.clone(),
+                    Owner::Overflow(_) => return false,
+                };
+                self.send(
+                    &plugin,
+                    PluginEvent::SliderCommit {
+                        owner,
+                        node,
+                        path,
+                        value,
+                    },
+                )
             }
             StageEvent::AlertEnded(id, revision, reason) => {
                 let plugin = id.plugin.clone();

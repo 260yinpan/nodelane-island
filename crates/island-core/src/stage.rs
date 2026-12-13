@@ -9,6 +9,7 @@ mod presentations;
 pub mod preview;
 mod segments;
 mod selector;
+mod slider;
 
 use menu::Menu;
 pub use menu::MenuAction;
@@ -129,6 +130,12 @@ pub enum StageEvent {
         node: NodeId,
         path: ViewPath,
     },
+    SliderCommit {
+        owner: Owner,
+        node: NodeId,
+        path: ViewPath,
+        value: f32,
+    },
     Placements(Vec<DetachedGroup>),
     Menu(MenuAction),
 }
@@ -171,14 +178,21 @@ struct Park {
 pub struct Hit {
     pub blob: BlobId,
     pub owner: Option<Owner>,
-    /// Stable callback identity and its path in the most recent snapshot.
+    /// 可交互 View 的稳定身份和最新路径，按钮与滑块不能互相接管按压。
     pub button: Option<(NodeId, ViewPath)>,
+    pub slider: Option<(NodeId, ViewPath)>,
+}
+impl Hit {
+    fn control(&self) -> Option<&(NodeId, ViewPath)> {
+        self.button.as_ref().or(self.slider.as_ref())
+    }
 }
 impl PartialEq for Hit {
     fn eq(&self, other: &Self) -> bool {
         self.blob == other.blob
             && self.owner == other.owner
-            && match (&self.button, &other.button) {
+            && self.slider.is_some() == other.slider.is_some()
+            && match (self.control(), other.control()) {
                 (Some((a, pa)), Some((b, pb))) => a == b && pa.same_scope(pb),
                 (None, None) => true,
                 _ => false,
@@ -196,6 +210,10 @@ struct Press {
     clickable: bool,
     origin: Point,
     gesture: Gesture,
+}
+struct SliderCapture {
+    hit: Hit,
+    dragging: bool,
 }
 struct Drag {
     id: GroupId,
@@ -252,6 +270,7 @@ pub struct Stage<M> {
     hover: Option<Hit>,
     hover_at: Option<Duration>,
     pressed: Option<Press>,
+    slider: Option<SliderCapture>,
     drag: Option<Drag>,
     menu: Option<Menu>,
     selector: Option<Selector>,
@@ -302,6 +321,7 @@ impl<M: TextMeasurer> Stage<M> {
             hover: None,
             hover_at: None,
             pressed: None,
+            slider: None,
             drag: None,
             menu: None,
             selector: None,
@@ -353,7 +373,13 @@ impl<M: TextMeasurer> Stage<M> {
         self.presentations.drain()
     }
     pub fn capturing(&self) -> bool {
-        self.drag.is_some() || self.selector.as_ref().is_some_and(|s| s.scrubbing)
+        self.drag.is_some()
+            || self.slider.is_some()
+            || self.selector.as_ref().is_some_and(|s| s.scrubbing)
+    }
+    /// 鼠标操作不激活输入窗，只向前台借用 Esc 取消当前交互。
+    pub fn needs_escape(&self) -> bool {
+        self.selector_open() || self.slider.is_some()
     }
     /// Win32 按下即捕获；抢占可能在达到起拖阈值前就取消手势。
     pub fn pointer_captured(&self) -> bool {
@@ -386,6 +412,10 @@ impl<M: TextMeasurer> Stage<M> {
     pub fn handle(&mut self, input: Input, now: Duration) {
         self.expire(now);
         let now = self.now;
+        if self.slider_input(&input) {
+            self.collect_notices();
+            return;
+        }
         if self.menu_open() && self.menu_input(&input)
             || self.selector_open() && self.selector_input(&input)
         {
@@ -411,6 +441,8 @@ impl<M: TextMeasurer> Stage<M> {
                     HostCommand::Dismiss(id) => Owner::Alert(id.clone()),
                 };
                 self.cache.retain(|k, _| k.owner != owner);
+                // 拒绝提交时插件可以原值回传；即使布局完全相同也要恢复权威值。
+                self.content.restore_sliders(&owner);
                 if self.concealed() {
                     self.content.forget_owner(&owner);
                 }
@@ -516,6 +548,16 @@ impl<M: TextMeasurer> Stage<M> {
                     self.close();
                 } else if let Some(hit) = self.hover.as_ref().filter(|h| self.allows_input(h.blob))
                 {
+                    if gesture == Gesture::Left && hit.slider.is_some() {
+                        self.slider = Some(SliderCapture {
+                            hit: hit.clone(),
+                            dragging: false,
+                        });
+                        self.hold_reading();
+                        self.scrub_slider(p);
+                        self.feedback();
+                        return;
+                    }
                     self.pressed = Some(Press {
                         hit: hit.clone(),
                         clickable: true,
@@ -647,9 +689,9 @@ impl<M: TextMeasurer> Stage<M> {
             // An empty Expanded surface has no hover paint. Remember its entry time for
             // the next Button without waking the UI solely to clear the debounce.
             self.hover_at.filter(|_| {
-                self.hover
-                    .as_ref()
-                    .is_some_and(|h| h.button.is_some() || !matches!(h.blob, BlobId::Expanded(_)))
+                self.hover.as_ref().is_some_and(|h| {
+                    h.control().is_some() || !matches!(h.blob, BlobId::Expanded(_))
+                })
             }),
             self.collapse_at,
             self.fullscreen_edge
@@ -861,7 +903,14 @@ impl<M: TextMeasurer> Stage<M> {
             b.dirty = false;
         }
         self.dirty = false;
-        self.track_pointer();
+        // 重排中的轨道仍会经过静止指针；用本帧几何续接预览，松手时不会跳位。
+        if self.slider.is_some()
+            && let Some(p) = self.cursor
+        {
+            self.scrub_slider(p);
+        } else {
+            self.track_pointer();
+        }
         true
     }
 }

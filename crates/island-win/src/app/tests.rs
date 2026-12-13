@@ -867,6 +867,41 @@ fn right_release_on_the_drag_threshold_at_fractional_dpi_is_not_a_click() {
 }
 
 #[test]
+fn alt_f4_during_slider_capture_ends_navigation_without_committing() -> Result<(), Error> {
+    let _desktop = init_desktop()?;
+    let mut app = App::new(true)?;
+    let mut now = Duration::ZERO;
+    let Input::Command(HostCommand::Upsert(mut snapshot)) = activity("volume", 1) else {
+        unreachable!()
+    };
+    snapshot.views.expanded.bottom = Some(View::slider(0.25, None));
+    app.stage
+        .handle(Input::Command(HostCommand::Upsert(snapshot)), now);
+    settle(&mut app.stage, &mut now);
+    app.stage.handle(Input::BeginNavigation, now);
+    app.stage.handle(Input::Key(NavigationKey::Enter), now);
+    settle(&mut app.stage, &mut now);
+    let p = app.stage.focus_ring().unwrap().contour.center;
+    app.pointer_message(&mouse(&app, WM_LBUTTONDOWN, p), now)?;
+    assert!(app.stage.navigating() && app.stage.capturing());
+    let close = MSG {
+        hwnd: app.input_window.0,
+        message: WM_SYSKEYDOWN,
+        wParam: WPARAM(VK_F4.0 as usize),
+        lParam: LPARAM(1 << 29),
+        ..Default::default()
+    };
+    assert!(app.keyboard_message(&close, now)?);
+    assert!(!app.stage.navigating() && app.captured.is_none());
+    assert!(
+        !app.stage
+            .drain_events()
+            .any(|e| matches!(e, StageEvent::SliderCommit { .. }))
+    );
+    Ok(())
+}
+
+#[test]
 fn right_drag_and_alt_left_drag_move_the_whole_detached_blob() -> Result<(), Error> {
     let _desktop = init_desktop()?;
     for alt in [false, true] {

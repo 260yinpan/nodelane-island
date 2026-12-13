@@ -75,15 +75,16 @@ impl<M: TextMeasurer> Stage<M> {
 
     fn focus_contour(&self, hit: &Hit) -> Option<(Contour, Option<BlobId>)> {
         let body = self.body(&hit.blob)?;
-        if let Some((node, _)) = &hit.button {
+        if let Some((node, _)) = hit.control() {
             let mut visible = None;
             self.content.draw(body, self.reduced, |cmd| {
                 if cmd.interactive
                     && cmd.node == node
                     && Some(cmd.owner) == hit.owner.as_ref()
-                    && matches!(cmd.paint, Paint::Button(_))
+                    && cmd.paint.interactive()
                 {
-                    visible = Some(Contour::new(cmd.rect, cmd.radius, 2.));
+                    let (rect, radius) = cmd.paint.control_bounds(cmd.rect, cmd.radius);
+                    visible = Some(Contour::new(rect, radius, 2.));
                 }
             });
             if let Some(contour) = visible {
@@ -98,7 +99,10 @@ impl<M: TextMeasurer> Stage<M> {
                 .segments
                 .first()?
                 .layout;
-            let button = layout.buttons().find(|p| &p.id == node)?;
+            let button = layout
+                .primitives
+                .iter()
+                .find(|p| &p.id == node && p.paint.interactive())?;
             let (center, sx, sy) = body.transform(self.reduced);
             let rect = Rect::new(
                 center.x + (button.rect.x - layout.size.width * 0.5) * sx,
@@ -106,7 +110,8 @@ impl<M: TextMeasurer> Stage<M> {
                 button.rect.width * sx,
                 button.rect.height * sy,
             );
-            return Some((Contour::new(rect, button.radius * sy, 2.), None));
+            let (rect, radius) = button.paint.control_bounds(rect, button.radius * sy);
+            return Some((Contour::new(rect, radius, 2.), None));
         }
         if let BlobId::Anchor(anchor) = hit.blob {
             let segment = self
@@ -146,13 +151,23 @@ impl<M: TextMeasurer> Stage<M> {
                 blob: t.id,
                 owner: Some(slot.owner.clone()),
                 button: None,
+                slider: None,
             };
             targets.extend(
                 slot.layout
-                    .buttons()
-                    .filter(|p| p.opacity > 0. && p.rect.width > 0. && p.rect.height > 0.)
+                    .primitives
+                    .iter()
+                    .filter(|p| {
+                        p.paint.interactive()
+                            && p.opacity > 0.
+                            && p.rect.width > 0.
+                            && p.rect.height > 0.
+                    })
                     .map(|p| Hit {
-                        button: Some((p.id.clone(), p.path.clone())),
+                        button: matches!(p.paint, Paint::Button(_))
+                            .then(|| (p.id.clone(), p.path.clone())),
+                        slider: matches!(p.paint, Paint::Slider(_))
+                            .then(|| (p.id.clone(), p.path.clone())),
                         ..hit.clone()
                     }),
             );
@@ -182,6 +197,7 @@ impl<M: TextMeasurer> Stage<M> {
                     blob: target.id,
                     owner: None,
                     button: None,
+                    slider: None,
                 });
             }
             targets.extend(
@@ -193,6 +209,7 @@ impl<M: TextMeasurer> Stage<M> {
                         blob: target.id,
                         owner: Some(s.owner.clone()),
                         button: None,
+                        slider: None,
                     }),
             );
         }
@@ -243,6 +260,12 @@ impl<M: TextMeasurer> Stage<M> {
 
     pub(super) fn reconcile_interaction(&mut self) {
         self.reconcile_menu();
+        // 同一对象上报读数不能压过正在拖动的手指；也在这里撤销失效的捕获。
+        if self.slider.is_some()
+            && let Some(p) = self.cursor
+        {
+            self.scrub_slider(p);
+        }
         if let Some(nav) = &self.navigation {
             let targets = self.navigation_targets();
             // Re-resolve a stable Button's latest callback path, including after
@@ -325,6 +348,19 @@ impl<M: TextMeasurer> Stage<M> {
             }
             NavigationKey::Enter | NavigationKey::Space => {
                 self.activate_hit(nav.focus.clone(), None)
+            }
+            NavigationKey::Left
+            | NavigationKey::Right
+            | NavigationKey::Up
+            | NavigationKey::Down
+                if nav.focus.slider.is_some() =>
+            {
+                let step = if matches!(key, NavigationKey::Left | NavigationKey::Down) {
+                    -0.01
+                } else {
+                    0.01
+                };
+                self.step_slider(nav.focus.clone(), step);
             }
             NavigationKey::Tab
             | NavigationKey::BackTab

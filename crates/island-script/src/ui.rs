@@ -8,7 +8,7 @@ mod tree;
 pub use image::decode_image;
 
 pub(crate) use options::color;
-pub(crate) use tree::{Buttons, validate_alert, views};
+pub(crate) use tree::{Actions, validate_alert, views};
 
 use island_core::view::{
     ContentTransition, Progress, Stack, Symbol, SymbolId, Text, TextStyle, ViewKind,
@@ -89,6 +89,26 @@ pub(crate) fn install(lua: &Lua, source_dir: &Path, generation: u64) -> Result<T
     ui.set(
         "button",
         lua.create_function(move |lua, args| tree::button(lua, args, generation))?,
+    )?;
+    ui.set(
+        "slider",
+        lua.create_function(
+            move |lua, (v, commit, opts): (Finite, mlua::Function, Options)| {
+                let element = leaf(
+                    lua,
+                    &opts,
+                    ViewKind::Slider {
+                        progress: Progress {
+                            value: v.0.clamp(0., 1.),
+                            color: opts.color("color")?,
+                        },
+                        generation,
+                    },
+                )?;
+                element.set_nth_user_value(2, commit)?;
+                Ok(element)
+            },
+        )?,
     )?;
     Ok(ui)
 }

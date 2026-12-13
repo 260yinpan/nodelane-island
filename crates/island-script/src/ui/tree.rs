@@ -1,6 +1,6 @@
 use super::options::Options;
 use island_core::{
-    activity::{ActivityViews, ExpandedSize, ExpandedViews},
+    activity::{ActivityViews, ExpandedSize, ExpandedViews, Presentation},
     layout::{Identity, NodeId, Slot, ViewPath},
     view::{Align, Color, Common, Key, Stack, View, ViewKind},
 };
@@ -87,14 +87,15 @@ pub(super) fn button(
 struct Callback {
     identity: Option<Identity>,
     path: ViewPath,
-    click: Function,
+    slider: bool,
+    function: Function,
 }
 
 #[derive(Default)]
-pub(crate) struct Buttons(Vec<Callback>);
+pub(crate) struct Actions(Vec<Callback>);
 
-impl Buttons {
-    pub(crate) fn get(&self, node: &NodeId, path: &ViewPath) -> Option<Function> {
+impl Actions {
+    pub(crate) fn get(&self, node: &NodeId, path: &ViewPath, slider: bool) -> Option<Function> {
         let callback = match node {
             NodeId::Path(_) => self
                 .0
@@ -105,13 +106,14 @@ impl Buttons {
                 .iter()
                 .find(|c| c.identity.as_ref() == Some(id) && c.path.same_scope(path)),
         }?;
-        Some(callback.click.clone())
+        // 同一个 Key 换成另一种动作时，迟到的点击或提交一律丢弃。
+        (callback.slider == slider).then(|| callback.function.clone())
     }
 }
 
 #[derive(Default)]
 struct Snapshot {
-    buttons: Buttons,
+    actions: Actions,
     path: Vec<usize>,
     keys: HashSet<Key>,
 }
@@ -119,7 +121,7 @@ struct Snapshot {
 impl Snapshot {
     fn slot(&mut self, opts: &Options, field: &str, slot: Slot) -> Result<Option<View>> {
         opts.get(field)?
-            .map(|v| self.node(v, slot, None))
+            .map(|v| self.node(v, slot, None, slot.presentation() == Presentation::Expanded))
             .transpose()
     }
 
@@ -128,6 +130,7 @@ impl Snapshot {
         value: AnyUserData,
         slot: Slot,
         parent: Option<(&Key, usize)>,
+        sliders: bool,
     ) -> Result<View> {
         let element = value.borrow::<Element>()?;
         // Layout grants the first occurrence of a Key in tree order stable identity.
@@ -138,6 +141,29 @@ impl Snapshot {
             .as_ref()
             .filter(|k| self.keys.insert((*k).clone()));
         let child_parent = key.map(|k| (k, self.path.len())).or(parent);
+        // 锚点与按钮内只绘制进度。重排到这些位置后，同 Key 的迟到提交也必须失效。
+        let sliders = sliders && element.common.opacity > 0.;
+        let action = match &element.kind {
+            Kind::Button(_, generation) => Some((*generation, false)),
+            Kind::Leaf(ViewKind::Slider { generation, .. }) if sliders => Some((*generation, true)),
+            _ => None,
+        };
+        if let Some((generation, slider)) = action {
+            self.actions.0.push(Callback {
+                identity: match &element.common.key {
+                    Some(_) => key.cloned().map(Identity::Key),
+                    None => parent
+                        .map(|(k, depth)| Identity::Child(k.clone(), self.path[depth..].into())),
+                },
+                path: ViewPath {
+                    slot,
+                    children: self.path.as_slice().into(),
+                    generation,
+                },
+                slider,
+                function: value.nth_user_value(2)?,
+            });
+        }
         let kind = match &element.kind {
             Kind::Leaf(kind) => kind.clone(),
             Kind::Stack {
@@ -149,7 +175,7 @@ impl Snapshot {
                 let mut children = Vec::with_capacity(items.raw_len());
                 for (i, child) in items.sequence_values().enumerate() {
                     self.path.push(i);
-                    children.push(self.node(child?, slot, child_parent)?);
+                    children.push(self.node(child?, slot, child_parent, sliders)?);
                     self.path.pop();
                 }
                 build(Stack {
@@ -159,22 +185,8 @@ impl Snapshot {
                 })
             }
             Kind::Button(accent, generation) => {
-                self.buttons.0.push(Callback {
-                    identity: match &element.common.key {
-                        Some(_) => key.cloned().map(Identity::Key),
-                        None => parent.map(|(k, depth)| {
-                            Identity::Child(k.clone(), self.path[depth..].into())
-                        }),
-                    },
-                    path: ViewPath {
-                        slot,
-                        children: self.path.as_slice().into(),
-                        generation: *generation,
-                    },
-                    click: value.nth_user_value(2)?,
-                });
                 self.path.push(0);
-                let child = self.node(value.user_value()?, slot, child_parent)?;
+                let child = self.node(value.user_value()?, slot, child_parent, false)?;
                 self.path.pop();
                 ViewKind::Button {
                     child: Box::new(child),
@@ -190,7 +202,7 @@ impl Snapshot {
     }
 }
 
-pub(crate) fn views(table: Table) -> Result<(ActivityViews, Buttons)> {
+pub(crate) fn views(table: Table) -> Result<(ActivityViews, Actions)> {
     let compact = Options(table.get("compact")?);
     let expanded = Options(table.get("expanded")?);
     let mut tree = Snapshot::default();
@@ -218,7 +230,7 @@ pub(crate) fn views(table: Table) -> Result<(ActivityViews, Buttons)> {
             minimal,
             expanded,
         },
-        tree.buttons,
+        tree.actions,
     ))
 }
 

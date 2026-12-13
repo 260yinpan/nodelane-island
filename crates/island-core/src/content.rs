@@ -32,7 +32,9 @@ pub struct DrawCommand<'a> {
     pub font_size: Option<f32>,
     pub blur: f32,
     pub progress: Option<f32>,
-    /// Animated Button or host dots, 0 = resting, 1 = hover, 2 = pressed.
+    /// 进度末端的定位点半径，0 表示只绘制轨道。
+    pub thumb_radius: f32,
+    /// 按钮、滑块和更多入口的反馈：0 常态，1 悬停，2 按下。
     pub button_feedback: f32,
     pub interactive: bool,
     /// This element is being handed between its anchor and attached expansion.
@@ -111,7 +113,7 @@ struct Track {
 }
 fn value(p: &Paint) -> f32 {
     match p {
-        Paint::Progress(p) | Paint::Ring(p) => p.value.clamp(0., 1.),
+        Paint::Progress(p) | Paint::Slider(p) | Paint::Ring(p) => p.value.clamp(0., 1.),
         _ => 0.,
     }
 }
@@ -219,7 +221,9 @@ impl Track {
             dt,
             if reduced {
                 Preset::REDUCED_CONTENT
-            } else if matches!(self.owner, Owner::Overflow(_)) {
+            } else if matches!(self.owner, Owner::Overflow(_))
+                || matches!(self.item.paint, Paint::Slider(_))
+            {
                 Preset::DRAG
             } else {
                 Preset::CONTENT
@@ -332,6 +336,45 @@ impl Content {
         self.tracks.retain(|t| &t.owner != owner);
     }
 
+    pub fn restore_sliders(&mut self, owner: &Owner) {
+        for t in &mut self.tracks {
+            if t.live && &t.owner == owner && matches!(t.item.paint, Paint::Slider(_)) {
+                t.progress.target = value(&t.item.paint);
+            }
+        }
+    }
+
+    // 用绘制时的实时几何换算指针，不能拿展开终点或上次的屏幕位置计算。
+    pub fn slider(
+        &mut self,
+        body: &Body,
+        reduced: bool,
+        owner: &Owner,
+        (node, path): &mut (NodeId, ViewPath),
+    ) -> Option<(Rect, f32, &mut Spring)> {
+        let i = self.tracks.iter().position(|t| {
+            t.live
+                && t.blob == body.id
+                && &t.owner == owner
+                && &t.item.id == node
+                && t.item.path.same_scope(path)
+                && matches!(t.item.paint, Paint::Slider(_))
+                && t.handoff.is_none()
+                && t.alpha.target > 0.
+        })?;
+        let (rect, _) = self.sample(&self.tracks[i], body, reduced);
+        let t = &mut self.tracks[i];
+        // Key 可以随重排移动，松手事件须携带同代最新路径。
+        if *path != t.item.path {
+            path.clone_from(&t.item.path);
+        }
+        (rect.width > 0. && rect.height > 0.).then_some((
+            rect,
+            value(&t.item.paint),
+            &mut t.progress,
+        ))
+    }
+
     pub fn snap_selector_labels(&mut self) {
         // 扫选可能比 blur 的入场延迟更快。清掉旧字，只让当前文案立即就位，保留进度弹簧。
         self.tracks.retain_mut(|t| {
@@ -438,7 +481,9 @@ impl Content {
                         };
                     let progress = matches!(
                         (&t.item.paint, &p.paint),
-                        (Paint::Progress(_), Paint::Progress(_)) | (Paint::Ring(_), Paint::Ring(_))
+                        (Paint::Progress(_), Paint::Progress(_))
+                            | (Paint::Ring(_), Paint::Ring(_))
+                            | (Paint::Slider(_), Paint::Slider(_))
                     );
                     let migration = moved
                         && (matches!(t.blob, BlobId::Expanded(_))
@@ -585,7 +630,10 @@ impl Content {
                             t.digits = digits(&p.paint, reduced);
                         }
                         t.geom.target(local, p.radius);
-                        t.progress.target = value(&p.paint);
+                        // 其他 Activity 的重排不能让已提交、等待插件回传的滑块跳回旧值。
+                        if changed || !t.live || !matches!(p.paint, Paint::Slider(_)) {
+                            t.progress.target = value(&p.paint);
+                        }
                         t.item = p.clone();
                         if !t.live {
                             t.effect = fx;
@@ -733,7 +781,7 @@ impl Content {
         for t in self
             .tracks
             .iter_mut()
-            .filter(|t| matches!(t.item.paint, Paint::Button(_)))
+            .filter(|t| t.item.paint.interactive())
         {
             let id = Some((&t.blob, &t.owner, &t.item.id));
             t.feedback.target = if t.live && id == press {
@@ -743,7 +791,10 @@ impl Content {
             } else {
                 0.
             };
-            t.button_scale.target = if t.feedback.target == 2. && !reduced {
+            t.button_scale.target = if t.feedback.target == 2.
+                && !reduced
+                && matches!(t.item.paint, Paint::Button(_))
+            {
                 0.94
             } else {
                 1.
@@ -914,7 +965,8 @@ impl Content {
             if alpha <= 0. {
                 continue;
             }
-            let (rect, scale) = if matches!(t.owner, Owner::Overflow(_))
+            let mut thumb_radius = 0.;
+            let (mut rect, scale) = if matches!(t.owner, Owner::Overflow(_))
                 && matches!(t.item.paint, Paint::Progress(_))
             {
                 let (rect, opacity) = selector_track(body.contour(reduced).rect());
@@ -922,10 +974,30 @@ impl Content {
                     continue;
                 }
                 alpha *= opacity;
+                thumb_radius = rect.height;
                 (rect, 1.)
             } else {
                 self.sample(t, body, reduced)
             };
+            // 滑块只沿中心线增厚，长度和命中映射不随按压缩放。
+            let mut radius = t.geom.radius.value * scale;
+            if matches!(t.item.paint, Paint::Slider(_)) {
+                if !reduced {
+                    let extra = t.feedback.value.clamp(0., 2.) * scale;
+                    rect.y -= extra * 0.5;
+                    rect.height += extra;
+                    radius = rect.height * 0.5;
+                }
+                // 仅在拖动时长出定位点，松手即隐藏，避免悬停弹簧过冲或回落时露点。
+                if t.live && t.feedback.target == 2. {
+                    thumb_radius = scale
+                        * if reduced {
+                            5.
+                        } else {
+                            7. * (t.feedback.value - 1.).clamp(0., 1.)
+                        };
+                }
+            }
             let frozen = t.handoff.as_ref().and_then(|h| h.source_font_size);
             let (font_size, type_ratio, ink_scale) = match &t.item.paint {
                 Paint::Text(run) => {
@@ -946,7 +1018,7 @@ impl Content {
                 path: &t.item.path,
                 paint: &t.item.paint,
                 rect,
-                radius: t.geom.radius.value * scale,
+                radius,
                 opacity: alpha,
                 scale: ink_scale,
                 font_size,
@@ -955,8 +1027,12 @@ impl Content {
                     t.item.rect.width * type_ratio,
                     t.item.rect.height * type_ratio,
                 ),
-                progress: matches!(t.item.paint, Paint::Progress(_) | Paint::Ring(_))
-                    .then(|| t.progress.value.clamp(0., 1.)),
+                progress: matches!(
+                    t.item.paint,
+                    Paint::Progress(_) | Paint::Slider(_) | Paint::Ring(_)
+                )
+                .then(|| t.progress.value.clamp(0., 1.)),
+                thumb_radius,
                 button_feedback: if t.item.path.slot == Slot::Overflow {
                     body.segments
                         .iter()
