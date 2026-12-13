@@ -9,7 +9,7 @@ use island_core::{
     geometry::Viewport,
     layout::{self, Monospace},
     stage::{Gesture, Input, StageEvent},
-    view::{Color, Rect, View, ViewKind},
+    view::{Color, ContentTransition, Rect, TextStyle, View, ViewKind},
 };
 use island_script::{PluginEvent, PluginHost, UnloadResult};
 use std::time::Duration;
@@ -119,6 +119,134 @@ fn activity_shallow_merges_state_and_dispatches_only_to_live_buttons_and_handles
     assert!(host.send("pages", PluginEvent::Presentation(first.id.id, None)));
     assert_eq!(activity(&host).id, ActivityId::new("pages", "ack"));
     assert!(host.try_recv().is_none());
+}
+
+#[test]
+fn countdown_rounds_up_only_the_published_seconds_and_keeps_its_numeric_key() {
+    let f = Fixture::new();
+    f.plugin(
+        "countdown",
+        r#"
+        local p = require "island.presentation"
+        for _, bad in ipairs {"1", 0/0, 1/0, -1/0} do
+            assert(not pcall(p.countdown, {key="left", remaining=bad}))
+        end
+        assert(not pcall(p.countdown, {key="", remaining=1}))
+        assert(not pcall(p.countdown, {key="left", remaining=1, style="label"}))
+        local act = island.activity {
+            state = {remaining=90061},
+            view = function(s)
+                local function time(style)
+                    return p.countdown {key="left", remaining=s.remaining, style=style}
+                end
+                return {compact={trailing=time()}, expanded={center=time("kpi")}}
+            end,
+        }
+        island.on("remaining", function(v) act:set {remaining=tonumber(v)} end)
+    "#,
+    );
+    let host = f.start();
+    let readout = |expected: &str| {
+        let views = activity(&host).views;
+        let time = |style| {
+            Some(
+                View::text_with(expected, style, None, Some(ContentTransition::Numeric))
+                    .key("left"),
+            )
+        };
+        assert_eq!(views.compact_trailing, time(TextStyle::Metric));
+        assert_eq!(views.expanded.center, time(TextStyle::Kpi));
+    };
+    readout("25:01:01");
+    for (seconds, expected) in [
+        ("1e22", "2777777777777777777:46:40"),
+        ("1e19", "2777777777777777:46:40"),
+        ("1e18", "277777777777777:46:40"),
+        ("9007199254740992", "2501999792983:36:32"),
+        ("9007199254740991", "2501999792983:36:31"),
+        ("3600", "1:00:00"),
+        ("3599.01", "1:00:00"),
+        ("3599", "59:59"),
+        ("59.5", "1:00"),
+        ("0.01", "0:01"),
+        ("0", "0:00"),
+        ("-2", "0:00"),
+    ] {
+        assert!(host.send(
+            "countdown",
+            PluginEvent::Custom {
+                name: "remaining".into(),
+                payload: Some(seconds.into()),
+            }
+        ));
+        readout(expected);
+    }
+}
+
+#[test]
+fn chip_fits_measured_content_and_keeps_its_label_when_the_icon_appears() {
+    let f = Fixture::new();
+    f.plugin(
+        "chip",
+        r#"
+        local p = require "island.presentation"
+        assert(not pcall(p.chip, {text="就绪"}))
+        for _, bad in ipairs {" ", "\u{3000}", " \u{a0}\u{3000}", "\0", "X\0Y", "两\n行",
+                "X\u{85}Y", "X\u{2028}Y", "X\u{2029}Y"} do
+            assert(not pcall(p.chip, {key="phase", text=bad}))
+        end
+        assert(p.chip {key="phase", text="已\u{3000}同步"})
+        local act = island.activity {
+            state = {text="等"},
+            view = function(s)
+                local chip = p.chip {key="phase", text=s.text, icon=s.icon, color=p.color.positive}
+                return {compact={trailing=chip}, expanded={trailing=chip}}
+            end,
+        }
+        island.on("status", function(v) act:set {text=v, icon="Check"} end)
+    "#,
+    );
+    let host = f.start();
+    let readout = |expected: &str| {
+        let v = activity(&host).views;
+        let expanded = layout::expanded(&v, v.expanded.size.into(), 1280., &Monospace);
+        let compact =
+            |anchor| layout::compact(&v, 1280., layout::CompactKind::Single, anchor, &Monospace);
+        assert!(!compact(Some(&expanded)).has_elements());
+        assert!(expanded.buttons().next().is_none());
+        let [base, label, icons @ ..] = expanded.primitives.as_slice() else {
+            panic!("missing chip")
+        };
+        assert_eq!(base.rect.height, 20.);
+        assert_eq!(base.radius, 10.);
+        assert_eq!(base.rect.right() - label.rect.right(), 8.);
+        let layout::Paint::Text(run) = &label.paint else {
+            panic!("missing label")
+        };
+        assert_eq!(&*run.text.content, expected);
+        assert_eq!(run.text.transition, Some(ContentTransition::Blur));
+        assert_eq!(run.text.color, Some(Color::SEMANTIC_POSITIVE));
+        assert_eq!(compact(None).primitives[1].id, label.id);
+        if let [icon] = icons {
+            assert_eq!(icon.rect.width, 12.);
+            assert_eq!(label.rect.x - icon.rect.right(), 6.);
+        }
+        (label.id.clone(), base.rect.width)
+    };
+    let (id, width) = readout("等");
+    assert_eq!(width, 27.);
+    for text in ["已同步", "已同步到所有设备"] {
+        assert!(host.send(
+            "chip",
+            PluginEvent::Custom {
+                name: "status".into(),
+                payload: Some(text.into()),
+            }
+        ));
+        let (updated, width) = readout(text);
+        assert_eq!(updated, id);
+        assert!((67.0..=88.).contains(&width));
+    }
 }
 
 #[test]

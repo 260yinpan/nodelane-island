@@ -92,6 +92,7 @@ impl Options {
             frame: Frame {
                 width: match frame.get("w")? {
                     Some(Value::String(s)) if s == "fill" => Width::Fill,
+                    Some(Value::String(s)) if s == "fit" => Width::Fit,
                     Some(v) => Width::Fixed(Finite::parse(v)?.0),
                     None => Width::Intrinsic,
                 },

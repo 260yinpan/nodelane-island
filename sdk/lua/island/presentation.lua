@@ -35,17 +35,33 @@ function p.titles(title, subtitle)
   }
 end
 
----@param icon IslandSymbolName
----@param tint IslandColor
----@param value number
----@param side number
----@param glyph number
+local function timestamp(seconds)
+  seconds = math.floor(seconds)
+  if seconds < 2 ^ 53 then
+    local minutes = math.floor(seconds / 60)
+    if minutes < 60 then return string.format("%d:%02d", minutes, seconds % 60) end
+    return string.format("%d:%02d:%02d", math.floor(minutes / 60), minutes % 60, seconds % 60)
+  end
+  -- 超出双精度安全整数范围后，直接除法可能提前进位。用实际秒数的十进制长除同时求小时和余秒。
+  local rest = 0
+  local hours = string.format("%.0f", seconds):gsub("%d", function(digit)
+    local part = rest * 10 + tonumber(digit)
+    rest = part % 3600
+    return math.floor(part / 3600)
+  end):gsub("^0+", "")
+  return string.format("%s:%02d:%02d", hours, math.floor(rest / 60), rest % 60)
+end
+
+---@param spec IslandCountdownSpec
 ---@return IslandView
-function p.dial(icon, tint, value, side, glyph)
-  return ui.zstack {
-    ui.ring(value, { key = "ring", color = tint, frame = { w = side, h = side } }),
-    ui.symbol(icon, { key = "icon", size = glyph, color = tint }),
-  }
+function p.countdown(spec)
+  local key, remaining, style = spec.key, spec.remaining, spec.style or "metric"
+  assert(type(key) == "string" and key ~= "", "countdown key required")
+  assert(type(remaining) == "number" and math.abs(remaining) < math.huge, "finite remaining seconds required")
+  assert(style == "metric" or style == "kpi" or style == "caption", "countdown requires tabular digits")
+  -- 只读本次快照；最后不足一秒仍显示 0:01，避免提前归零。
+  local seconds = math.max(0, math.ceil(remaining))
+  return ui.text(timestamp(seconds), { key = key, style = style, color = spec.color, transition = "numeric" })
 end
 
 -- LuaJIT 的 %s 按字节匹配，另外排除 Unicode 空白（含不换行空格和全角空格）。
@@ -57,6 +73,39 @@ local function required(text, message)
     if not spaces:find(ch, 1, true) then return text end
   end
   error(message)
+end
+
+---@param spec IslandChipSpec
+---@return IslandView
+function p.chip(spec)
+  local key = required(spec.key, "chip key required")
+  local text = required(spec.text, "chip text required")
+  -- %c 只覆盖 NUL 等 ASCII 控制字符，还要拦截正文中的 Unicode 换行、分行和分段符。
+  assert(not text:find("%c") and not text:find("\u{85}") and not text:find("\u{2028}")
+      and not text:find("\u{2029}"), "single-line chip text required")
+  local tint = spec.color or color.secondary
+  local inset, glyph = gap.controls, 12
+  return ui.zstack { key = key, frame = { w = "fit" }, align = "start",
+    -- 空轨道只提供随内容伸缩的圆底，不产生按钮命中区或悬停反馈。
+    ui.progress(0, { frame = { h = size.cover } }),
+    -- 图标占左内边距，窄 Slot 只截字；增删图标不改变文字相对 Key 的子路径。
+    ui.text(text, { style = "caption", transition = "blur", color = tint,
+      padding = { x = inset, y = 3, left = spec.icon and (inset + glyph + gap.inline) } }),
+    spec.icon and ui.symbol(spec.icon, { size = glyph, color = tint, padding = { left = inset, top = 4 } }),
+  }
+end
+
+---@param icon IslandSymbolName
+---@param tint IslandColor
+---@param value number
+---@param side number
+---@param glyph number
+---@return IslandView
+function p.dial(icon, tint, value, side, glyph)
+  return ui.zstack {
+    ui.ring(value, { key = "ring", color = tint, frame = { w = side, h = side } }),
+    ui.symbol(icon, { key = "icon", size = glyph, color = tint }),
+  }
 end
 
 -- 只读行固定子节点顺序，宿主按行 Key 和相对子路径迁移，避免多行共用子 Key。
@@ -135,14 +184,6 @@ function p.actions(actions)
     end
   end
   return ui.hstack(row)
-end
-
-local function timestamp(seconds)
-  seconds = math.floor(seconds)
-  local minutes = math.floor(seconds / 60)
-  if minutes < 60 then return string.format("%d:%02d", minutes, seconds % 60) end
-  -- 小时没有上限，避免 LuaJIT 用 %d 把极长的有限时长转成负整数。
-  return string.format("%.0f:%02d:%02d", math.floor(minutes / 60), minutes % 60, seconds % 60)
 end
 
 ---@param spec IslandTimelineSpec

@@ -616,7 +616,10 @@ impl<'a> Measure<'a> {
         };
         // fill 以零为基宽参与栈分配，长文案不会挤占相邻列。
         let (width, flex_x) = match frame.width {
-            Width::Intrinsic => (natural.width + p.left.max(0.) + p.right.max(0.), flex_x),
+            Width::Intrinsic | Width::Fit => (
+                natural.width + p.left.max(0.) + p.right.max(0.),
+                flex_x && frame.width != Width::Fit,
+            ),
             Width::Fixed(w) => (w, false),
             Width::Fill => (0., true),
         };

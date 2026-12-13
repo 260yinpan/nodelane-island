@@ -312,7 +312,7 @@ local ui = island.ui
 | `ui.canvas(w, h, draw, opts?)` | 插件线程调用 `draw(g)` 记录本地 DIP 绘制指令。使用 `g:line(x1, y1, x2, y2, opts?)` 画线、`g:rect(x, y, w, h, opts?)` 填充圆角矩形、`g:path(points, opts?)` 描边、`g:fill(points, opts?)` 填充。点列中的每个点可写成 `{x=8, y=4}` 或 `{8, 4}`。指令可指定 `color`，描边可指定 `width`，矩形可指定 `corner`，路径可指定 `closed` |
 | `ui.button(child, on_click, opts?)` | 可选 `accent` 用于浅底。点击只在同一插件代次、同一呈现的最新 View 中按 Key 或树路径查找回调。用不同 Key 区分对象和操作，回调内通过 `act.state` 核对当前状态 |
 
-通用选项为 `key`、`padding`、`frame = { w=, h= }`、`opacity`（`ui.list` 固定排版，只接受 `key` 和列表项）。长度以 DIP 计。`frame.w = "fill"` 在水平栈中与其他弹性项平分扣除固定内容和间距后的剩余宽度。View、快照和预览的颜色接受 `#RRGGBB` / `#RRGGBBAA`，原色保留；按钮浅底与强提醒描边透明度叠乘指定的 alpha。Settings 的 `color` 只接受六位 RGB。
+通用选项为 `key`、`padding`、`frame = { w=, h= }`、`opacity`（`ui.list` 固定排版，只接受 `key` 和列表项）。长度以 DIP 计。`frame.w = "fill"` 在水平栈中与其他弹性项平分扣除固定内容和间距后的剩余宽度。`frame.w = "fit"` 按内容实测宽度收拢容器，弹性子项只在其内部伸展。例如在 `ui.zstack` 中，底层轨道可以匹配上层图文宽度。View、快照和预览的颜色接受 `#RRGGBB` / `#RRGGBBAA`，原色保留；按钮浅底与强提醒描边透明度叠乘指定的 alpha。Settings 的 `color` 只接受六位 RGB。
 
 `padding = 4` 设置四边。`padding = {8, 4}` 和 `padding = {x=8, y=4}` 都将左右设为 8、上下设为 4。表中可用 `left`、`right`、`top`、`bottom` 单独覆盖对应边。
 
@@ -560,6 +560,38 @@ local function exported()
     kind = "success", title = "已导出", subtitle = "文件已保存到下载目录",
   } }
 end
+```
+
+### 只读倒计时与状态标签
+
+以下构造器都返回单个 `IslandView`。`key` 必须是非空字符串。同一对象的读数或阶段变化时保留 Key，跨呈现复用它即可迁移。
+
+- `p.countdown { key, remaining, style?, color? }` 显示插件发布的有限剩余秒数。向上取整后，不足一小时用 `m:ss`，从一小时起用 `h:mm:ss`，不按天回绕。最后不足一秒显示 `0:01`，到期和负数显示 `0:00`。等宽数字用 `numeric` 过渡；默认 `metric`，Expanded 大号读数用 `kpi`，次标注可用 `caption`。模板不读时钟、不启动定时器；插件决定何时更新或结束 Activity。
+- `p.chip { key, text, icon?, color? }` 显示单行状态文案，不接受空串、纯空白、ASCII 控制字符或 Unicode 换行符。图文默认用 `p.color.secondary`。宽度随内容变化，超出 Slot 时文字尾部省略。切换文案用 `blur`，不接收点击。
+
+```lua
+local p = require "island.presentation"
+local act = island.activity {
+  state = { remaining = 3600 },
+  view = function(s)
+    local function left(style)
+      return p.countdown { key = "left", remaining = s.remaining, style = style }
+    end
+    local done = s.remaining <= 0
+    local phase = p.chip { key = "phase", text = done and "已结束" or "专注中",
+      icon = done and "Check" or nil, color = done and p.color.positive or p.color.warning }
+    return {
+      compact = { leading = phase, trailing = left() },
+      expanded = { size = "s", leading = p.badge("Timer", p.color.warning, "timer"),
+        center = left("kpi"), trailing = phase },
+    }
+  end,
+}
+-- 示例：来源事件的载荷是剩余秒数，结束时发 "0"。
+island.on("remaining", function(value)
+  local seconds = tonumber(value)
+  if seconds and math.abs(seconds) < math.huge then act:set { remaining = seconds } end
+end)
 ```
 
 ## 内核 API

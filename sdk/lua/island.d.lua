@@ -104,7 +104,7 @@
 ---@class IslandViewOptions
 ---@field key? string # Explicit migration identity. Use distinct keys for different targets or actions. The prefix \0list\0 is reserved.
 ---@field padding? number|{ x?: number, y?: number, [1]?: number, [2]?: number, left?: number, top?: number, right?: number, bottom?: number }
----@field frame? { w?: number|"fill", h?: number } # "fill" shares the remaining width.
+---@field frame? { w?: number|"fill"|"fit", h?: number } # "fill" shares the remaining width. "fit" stops flexible children from stretching the container.
 ---@field opacity? number
 
 ---@class IslandStack: IslandViewOptions
@@ -211,6 +211,18 @@
 ---@field color? IslandColor # 轨道前景色，默认用强调色。
 ---@field on_seek? fun(seconds: number) # 提交目标秒数，保留小数；省略则只读。
 ---@field controls? IslandView # Expanded-L 的底部动作行，如 p.actions 的返回值。
+
+---@class IslandCountdownSpec
+---@field key string # 同一倒计时跨呈现、刷新时复用。
+---@field remaining number # 插件发布的有限剩余秒数，向上取整，最小为零。
+---@field style? "metric"|"kpi"|"caption" # 默认 metric，Expanded 大号读数用 kpi。
+---@field color? IslandColor
+
+---@class IslandChipSpec
+---@field key string # 标签的稳定 Key，不随文案或图标变化。
+---@field text string # 单行状态文案，不能只有空白或包含 ASCII 控制字符。
+---@field icon? IslandSymbolName
+---@field color? IslandColor # 图文颜色，默认 p.color.secondary。
 
 ---@class IslandActivitySpec
 ---@field id? string # Defaults to "main".

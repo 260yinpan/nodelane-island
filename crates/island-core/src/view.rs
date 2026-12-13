@@ -167,6 +167,8 @@ impl Insets {
 pub enum Width {
     #[default]
     Intrinsic,
+    /// 按内容实测宽度收拢，弹性子项只在内部伸展。
+    Fit,
     Fixed(f32),
     /// 不预留内容宽度，平分父级分配的剩余空间。
     Fill,
