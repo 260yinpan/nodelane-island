@@ -867,6 +867,7 @@ fn check_ink(s: &DemoFrame<'_>, p: &Pixels, kinds: &[&str]) -> Result<(), Error>
                 Paint::Segmented(..) => "segmented",
                 Paint::Choice(_) => "choice",
                 Paint::Ring(_) => "ring",
+                Paint::Spinner(_) => "spinner",
                 Paint::Button(_) => "button",
                 Paint::Canvas(_) => "canvas",
             };

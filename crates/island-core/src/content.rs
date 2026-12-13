@@ -3,12 +3,12 @@ use crate::{
     SpringPreset as Preset,
     arbiter::{Arbiter, Decision, Owner},
     digits::{Digits, TRAVEL},
-    geometry::Point,
+    geometry::{Contour, Point},
     layout::{Layout, NodeId, PagerLayout, Paint, Primitive, Slot, ViewPath, selector_track},
     motion::{AxisTransform, BoxMotion, scaled, translated},
-    scene::{Anchor, BlobId, Body, Presence},
+    scene::{Anchor, BlobId, Body, Presence, SceneBlob},
     spring::{Limits, Spring},
-    view::{Color, ContentTransition, Rect, Size},
+    view::{CanvasOp, Color, ContentTransition, Rect, Size},
 };
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
@@ -32,6 +32,8 @@ pub struct DrawCommand<'a> {
     pub font_size: Option<f32>,
     pub blur: f32,
     pub progress: Option<f32>,
+    /// 不确定进度共用的周期相位（圈），与有终点的进度弹簧分开。
+    pub phase: f32,
     /// 进度末端的定位点半径，0 表示只绘制轨道。
     pub thumb_radius: f32,
     /// 按钮、开关、滑块和更多入口的反馈：0 常态，1 悬停，2 按下。
@@ -138,6 +140,16 @@ fn digits(p: &Paint, reduced: bool) -> Digits {
 }
 
 impl Track {
+    fn opacity(&self, body: &Body) -> f32 {
+        // 迁移墨迹跨越液桥，不随被吸收的锚点一起淡出。
+        let fill = if self.migrating {
+            1.
+        } else {
+            body.opacity.value
+        };
+        (fill * body.hidden.value * self.alpha.value).clamp(0., 1.)
+    }
+
     fn center(&self, body: &Body, reduced: bool) -> Point {
         let live = body.transform(reduced).0;
         self.fixed_center.map_or(live, |fixed| {
@@ -357,6 +369,8 @@ impl Pager {
 pub(crate) struct Content {
     tracks: Vec<Track>,
     pub pager: Option<Pager>,
+    pub cycling: bool,
+    phase: f64,
 }
 
 impl Content {
@@ -464,6 +478,76 @@ impl Content {
                 .iter()
                 .filter(visible)
                 .eq(b.primitives.iter().filter(visible))
+    }
+
+    pub fn cycle_visible(&self, body: &Body, above: &[SceneBlob], monitor: Rect) -> bool {
+        self.tracks.iter().enumerate().any(|(i, t)| {
+            let Paint::Spinner(color) = t.item.paint else {
+                return false;
+            };
+            if self.pager.as_ref().is_some_and(|p| p.hidden(&t.item))
+                || t.blob != body.id
+                || t.opacity(body) <= 0.
+                || color.unwrap_or(t.accent).a == 0
+            {
+                return false;
+            }
+            // 圆弧要扣除半个最小线宽（1 DIP）；前景端盖可能包住整圆而没包住外接矩形。
+            let (rect, scale) = self.sample(t, body, false, false);
+            let center = rect.midpoint();
+            let radius = rect.width.min(rect.height) * 0.5;
+            radius > scale
+                && center.x + radius > monitor.x
+                && center.x - radius < monitor.right()
+                && center.y + radius > monitor.y
+                && center.y - radius < monitor.bottom()
+                && !above
+                    .iter()
+                    .any(|b| b.opacity == 1. && b.contour.sdf(center) <= -radius)
+                // 同一 Blob 内按轨道顺序合成；模糊时墨迹可能超出圆弧。
+                && (t.blur.value > 0.
+                    || !self.tracks[i + 1..]
+                        .iter()
+                        .any(|front| self.canvas_covers(front, body, center, radius)))
+        })
+    }
+
+    fn canvas_covers(&self, t: &Track, body: &Body, center: Point, radius: f32) -> bool {
+        let Paint::Canvas(canvas) = &t.item.paint else {
+            return false;
+        };
+        if self.pager.as_ref().is_some_and(|p| p.hidden(&t.item))
+            || t.blob != body.id
+            || t.opacity(body) != 1.
+            || t.blur.value > 0.
+        {
+            return false;
+        }
+        // 先检查实际裁剪框，留出抗锯齿边缘；再按绘制时的两轴缩放反算局部墨迹。
+        let bounds = self.sample(t, body, false, false).0;
+        let r = radius + 1.;
+        if !bounds.outset(-r).contains(center.x, center.y)
+            || canvas.width <= 0.
+            || canvas.height <= 0.
+        {
+            return false;
+        }
+        let sx = canvas.width / bounds.width;
+        let sy = canvas.height / bounds.height;
+        let ink = Rect::new(
+            (center.x - bounds.x - r) * sx,
+            (center.y - bounds.y - r) * sy,
+            2. * r * sx,
+            2. * r * sy,
+        );
+        // 只采信能单独包住全部墨迹的实心填充，描边和路径的包围盒不能证明遮挡。
+        canvas.ops.iter().any(|op| {
+            matches!(*op, CanvasOp::Rect { rect, corner, color }
+                if color.a == 255
+                    && corner >= 0.
+                    && 2. * corner <= rect.width.min(rect.height)
+                    && Contour::new(rect, corner, 2.).ink_distance(ink) <= 0.)
+        })
     }
 
     pub fn move_to_monitor(&mut self, bodies: &[Body]) {
@@ -1029,7 +1113,8 @@ impl Content {
             .min()
     }
     pub fn settled(&self, fullscreen: bool) -> bool {
-        self.pager.as_ref().is_none_or(|p| p.position.is_settled())
+        !self.cycling
+            && self.pager.as_ref().is_none_or(|p| p.position.is_settled())
             && self
                 .tracks
                 .iter()
@@ -1107,6 +1192,10 @@ impl Content {
                 Preset::WHEEL
             };
             p.position.advance(dt, preset, Limits::NORMALIZED);
+        }
+        // 合成器停帧时不补时；用有界双精度相位，长时间运行不损失高刷分辨率。
+        if self.cycling && dt.is_finite() && dt > 0. {
+            self.phase = (self.phase + f64::from(dt) / 1.2).fract();
         }
         let expanded = departing.and_then(|(a, before)| {
             bodies
@@ -1206,8 +1295,7 @@ impl Content {
     ) {
         let (center, sx, sy) = body.transform(reduced);
         for t in self.tracks.iter().filter(|t| t.blob == body.id) {
-            let fill = if t.migrating { 1. } else { body.opacity.value };
-            let mut alpha = (fill * body.hidden.value * t.alpha.value).clamp(0., 1.);
+            let mut alpha = t.opacity(body);
             if alpha <= 0. {
                 continue;
             }
@@ -1315,6 +1403,7 @@ impl Content {
                     | Paint::PageIndicator { .. } => Some(t.progress.value.clamp(0., 1.)),
                     _ => None,
                 },
+                phase: self.phase as f32,
                 thumb_radius,
                 button_scale: t.button_scale.value,
                 button_feedback: if t.item.path.slot == Slot::Overflow {

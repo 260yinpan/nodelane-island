@@ -21,6 +21,11 @@ pub fn settled<M: TextMeasurer>(
         false,
         measurer,
     );
+    stage.preview = Some(match level {
+        Some(InterruptionLevel::Peek) => Presentation::Compact,
+        Some(_) => Presentation::Expanded,
+        None => presentation,
+    });
     let id = ActivityId::new("preview", "preview");
     if let Some(level) = level {
         let mut alert = AlertSnapshot::new(id, response.views.clone());
@@ -38,7 +43,6 @@ pub fn settled<M: TextMeasurer>(
             .arbiter
             .command(HostCommand::Alert(Box::new(alert)), Duration::ZERO);
     } else {
-        stage.preview_minimal = presentation == Presentation::Minimal;
         stage.arbiter.command(
             HostCommand::Upsert(Box::new(ActivitySnapshot {
                 id: id.clone(),

@@ -251,6 +251,11 @@ pub enum ViewKind {
     },
     /// Circular progress, value in `[0, 1]`.
     Ring(Progress),
+    /// 不确定进度，只声明外观；相位由宿主统一采样。
+    Spinner {
+        size: Option<f32>,
+        color: Option<Color>,
+    },
     /// Immediate-mode vector commands recorded off the UI thread (`ui.canvas`).
     Canvas(Canvas),
     /// Clickable area. The host keeps only the newest callback for the node identity.
@@ -611,6 +616,10 @@ impl View {
 
     pub fn ring(value: f32, color: Option<Color>) -> Self {
         Self::new(ViewKind::Ring(Progress { value, color }))
+    }
+
+    pub fn spinner(size: Option<f32>, color: Option<Color>) -> Self {
+        Self::new(ViewKind::Spinner { size, color })
     }
 
     pub fn canvas(width: f32, height: f32, ops: impl Into<Arc<[CanvasOp]>>) -> Self {

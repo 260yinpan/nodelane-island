@@ -5,6 +5,37 @@ use island_core::{
 };
 
 #[test]
+fn spinner_preview_has_a_static_open_arc_in_accent_or_explicit_color() -> Result<()> {
+    let _apartment = Apartment::init()?;
+    let mut renderer = PreviewRenderer::new()?;
+    let response = PreviewResponse {
+        views: ActivityViews {
+            compact_leading: Some(View::spinner(None, None)),
+            compact_trailing: Some(View::spinner(Some(16.), Some(Color::rgb(0x00ff00)))),
+            ..Default::default()
+        },
+        accent: Some(Color::rgb(0xff0000)),
+    };
+    for scale in [1., 1.5, 2.] {
+        let image = renderer.pixels(&response, Compact, None, scale, f32::MAX)?;
+        let pixels = image.bgra.as_chunks::<4>().0;
+        // 限定着色面积，既能发现空白预览，也能排除画成实心圆或完整闭环。
+        for (channel, diameter) in [(2, 22.), (1, 16.)] {
+            let area = pixels
+                .iter()
+                .map(|p| f32::from(p[channel].saturating_sub(p[0])) / 255.)
+                .sum::<f32>();
+            let ring = std::f32::consts::TAU * (diameter - 2.) * scale * scale;
+            assert!(
+                (0.65..0.9).contains(&(area / ring)),
+                "{scale}: {area}/{ring}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn preview_renders_settled_activity_and_alert_pixels_without_a_window() -> Result<()> {
     let _apartment = Apartment::init()?;
     let mut renderer = PreviewRenderer::new()?;

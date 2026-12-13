@@ -145,7 +145,7 @@ impl<M: TextMeasurer> Stage<M> {
             1 => {
                 let entry =
                     selector.then(|| self.segment_plan(Owner::Overflow(anchor), Form::Selector));
-                let form = if self.preview_minimal
+                let form = if self.preview == Some(Presentation::Minimal)
                     || self
                         .drag
                         .as_ref()
@@ -171,7 +171,7 @@ impl<M: TextMeasurer> Stage<M> {
                 }
                 p.rect = Rect::around(Point::default(), size);
                 // 预览只展示一个同舱单元，仍保留胶囊两侧各 4 DIP 的外缘。
-                let capsule = if self.preview_minimal {
+                let capsule = if self.preview == Some(Presentation::Minimal) {
                     Size::new(size.width + 8., 34.)
                 } else {
                     size

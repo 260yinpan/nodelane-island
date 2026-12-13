@@ -6,7 +6,7 @@ use island_core::{
     layout::{Identity, Monospace, NodeId, Paint},
     scene::{Anchor, BlobId},
     stage::{Gesture, Input},
-    view::{Color, ContentTransition as Transition, Rect, Size, TextStyle, View},
+    view::{Align, CanvasOp, Color, ContentTransition as Transition, Rect, Size, TextStyle, View},
 };
 use std::{cell::Cell, rc::Rc, time::Duration};
 
@@ -741,6 +741,257 @@ fn snapshot(id: &str, priority: u8, accent: Option<Color>, views: ActivityViews)
         accent,
         views,
     })))
+}
+
+fn busy(indicator: View) -> Input {
+    snapshot(
+        "work",
+        1,
+        Some(Color::SEMANTIC_POSITIVE),
+        ActivityViews {
+            compact_leading: Some(indicator.key("busy")),
+            compact_trailing: Some(View::text("同步", TextStyle::Label)),
+            expanded: ExpandedViews {
+                leading: Some(View::spinner(Some(48.), None).key("busy")),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+}
+
+fn spinner_phase(h: &Host) -> f32 {
+    let mut phase = None;
+    h.stage.draw_commands(|c| {
+        if matches!(c.paint, Paint::Spinner(_)) {
+            assert!(c.progress.is_none() && phase.replace(c.phase).is_none());
+        }
+    });
+    phase.expect("仅有一个可见圆弧")
+}
+
+#[test]
+fn transparent_parent_snaps_hidden_tracks_but_preserves_the_visible_fade() {
+    let update = |size, opacity| {
+        busy(
+            View::hstack(
+                0.,
+                vec![
+                    View::spinner(Some(size), None).key("spin"),
+                    View::ring(size / 22., None),
+                    View::text(if size == 22. { "A" } else { "B" }, TextStyle::Label),
+                ],
+            )
+            .frame(Some(80.), Some(22.))
+            .opacity(opacity),
+        )
+    };
+    for reduced in [false, true] {
+        let mut h = Host::new(reduced);
+        h.input(update(22., 1.));
+        for _ in 0..100 {
+            h.tick(10);
+        }
+        h.input(update(22., 0.));
+        h.tick(16);
+        let alpha = h.samples("spin")[0].alpha;
+        assert!(alpha > 0. && alpha < 1.);
+        h.settle();
+        h.input(update(14., 0.));
+        h.tick(7);
+        assert!(h.stage.is_settled() && h.stage.next_deadline().is_none());
+        assert!(!h.tick(1000) && h.samples("spin").is_empty());
+        h.input(update(14., 1.));
+        h.tick(7);
+        near(h.samples("spin")[0].rect.width, 14.);
+        h.stage.draw_commands(|c| {
+            if matches!(c.paint, Paint::Ring(_)) {
+                near(c.progress.unwrap(), 14. / 22.);
+            }
+        });
+    }
+}
+
+#[test]
+fn spinner_sleeps_only_behind_fully_opaque_canvas_ink() {
+    let fill = |width, color| {
+        View::canvas(
+            22.,
+            22.,
+            [CanvasOp::Rect {
+                rect: Rect::new(0., 0., width, 22.),
+                corner: 0.,
+                color,
+            }],
+        )
+    };
+    let solid = fill(22., Color::TEXT_PRIMARY);
+    let spinner = View::spinner(Some(12.), None).key("spin");
+    let covered = |layer| busy(View::zstack(Align::Center, vec![spinner.clone(), layer]));
+    let mut h = Host::new(false);
+    h.input(covered(solid.clone()));
+    h.settle();
+    let revision = h.stage.frame().blobs[0].content_revision;
+    assert!((0..1440).all(|_| !h.tick(7)));
+    assert_eq!(h.stage.frame().blobs[0].content_revision, revision);
+    for input in [
+        covered(solid.clone().opacity(0.99)),
+        covered(fill(22., Color::TEXT_SECONDARY)),
+        covered(fill(15., Color::TEXT_PRIMARY)),
+        covered(View::canvas(
+            22.,
+            22.,
+            [CanvasOp::Path {
+                points: [(0., 0.), (22., 0.), (22., 22.), (0., 22.)].into(),
+                width: 1.,
+                closed: true,
+                fill: false,
+                color: Color::TEXT_PRIMARY,
+            }],
+        )),
+        busy(View::zstack(Align::Center, vec![solid, spinner])),
+    ] {
+        h.input(input);
+        for _ in 0..100 {
+            h.tick(10);
+        }
+        let before = spinner_phase(&h);
+        assert!(h.tick(7));
+        assert_ne!(spinner_phase(&h), before);
+    }
+}
+
+#[test]
+fn spinner_uses_elapsed_frame_time_and_sleeps_under_reduced_motion() {
+    for hz in [60, 120, 144, 240] {
+        let mut h = Host::new(true);
+        h.input(busy(View::spinner(None, None)));
+        h.settle();
+        assert_eq!(spinner_phase(&h), 0.);
+        h.input(Input::ReducedMotion(false));
+        let measurements = h.measured.get();
+        let mut timing = Vec::with_capacity(hz * 2);
+        let dt = 1. / hz as f32;
+        let mut last = spinner_phase(&h);
+        for tick in 1..=hz * 2 {
+            let now =
+                Duration::from_millis(h.now) + Duration::from_secs_f64(tick as f64 / hz as f64);
+            let revision = h.stage.frame().blobs[0].content_revision;
+            let start = std::time::Instant::now();
+            assert!(h.stage.advance(dt, now));
+            let phase = spinner_phase(&h);
+            timing.push(start.elapsed());
+            assert_ne!(h.stage.frame().blobs[0].content_revision, revision);
+            assert!(h.stage.frame().clusters[0].dirty);
+            assert_eq!(h.stage.next_deadline(), None);
+            assert!(((phase - last).rem_euclid(1.) - dt / 1.2).abs() < 1e-6);
+            last = phase;
+        }
+        h.now += 2000;
+        near(last, 2. / 3.);
+        assert_eq!(h.measured.get(), measurements);
+        h.input(Input::ReducedMotion(true));
+        h.settle();
+        assert_eq!(spinner_phase(&h), last);
+        assert_eq!(h.stage.next_deadline(), None);
+        let idle = (0..600).filter(|_| h.tick(1000)).count();
+        assert_eq!(idle, 0);
+        timing.sort_unstable();
+        let p99 = timing[(timing.len() * 99).div_ceil(100) - 1];
+        eprintln!(
+            "spinner {hz} Hz: 2s={} frames, advance+commands p99={p99:?}, reduced 600s={idle} frames",
+            timing.len()
+        );
+    }
+}
+
+#[test]
+fn spinner_migrates_once_and_invisible_or_replaced_ink_does_not_request_frames() {
+    let mut h = Host::new(false);
+    let spinner = View::spinner(None, None);
+    h.input(busy(spinner.clone()));
+    h.tick(60);
+    assert!(h.samples("busy").is_empty());
+    h.tick(20);
+    let entry = &h.samples("busy")[0];
+    assert!(entry.alpha > 0. && entry.alpha < 1. && entry.scale < 1.);
+    for _ in 0..100 {
+        h.tick(10);
+    }
+    let before = spinner_phase(&h);
+    h.open();
+    assert_eq!(spinner_phase(&h), before);
+    h.tick(40);
+    near((spinner_phase(&h) - before).rem_euclid(1.), 0.04 / 1.2);
+    for _ in 0..100 {
+        h.tick(10);
+    }
+    let expanded = &h.samples("busy")[0];
+    assert_eq!(expanded.rect.width, 48.);
+    assert_eq!(expanded.accent, Color::SEMANTIC_POSITIVE);
+    h.input(Input::Hidden(true));
+    h.stage.settle_occluded_hidden();
+    assert!(h.stage.is_settled() && h.stage.next_deadline().is_none());
+    assert!(!h.tick(600_000));
+    h.input(Input::Hidden(false));
+    for _ in 0..100 {
+        h.tick(10);
+    }
+    assert!(!h.stage.is_settled());
+    h.input(busy(View::ring(0.6, None)));
+    h.tick(40);
+    assert_eq!(h.samples("busy").len(), 2);
+    h.settle();
+    for invisible in [
+        spinner.clone().opacity(0.),
+        View::spinner(None, Some(Color::rgba(0x00ff0000))),
+        View::spinner(Some(2.), None),
+        spinner.clone().frame(Some(0.), None),
+    ] {
+        h.input(busy(invisible));
+        h.settle();
+        assert!(!h.tick(1000) && h.stage.next_deadline().is_none());
+    }
+    h.input(busy(spinner));
+    h.tick(100);
+    h.input(Input::Command(HostCommand::End(ActivityId::new(
+        "sample", "work",
+    ))));
+    h.settle();
+    assert!(!h.tick(1000) && h.stage.next_deadline().is_none());
+}
+
+#[test]
+fn spinner_repaints_only_its_own_cluster_and_sleeps_behind_an_expansion() {
+    let mut h = Host::new(false);
+    h.update("dock", "42", Transition::Fade);
+    h.input(Input::Restore(DetachedGroup {
+        members: vec![ActivityId::new("sample", "work")],
+        placement: Placement::clamped(0.5, 0.16),
+    }));
+    h.input(busy(View::spinner(None, None)));
+    for _ in 0..150 {
+        h.tick(10);
+    }
+    let frame = h.stage.frame();
+    assert_eq!(frame.clusters.len(), 2);
+    for cluster in &frame.clusters {
+        let blob = &frame.blobs[cluster.blobs()[0]];
+        assert_eq!(
+            cluster.dirty,
+            matches!(blob.id, BlobId::Anchor(Anchor::Detached(_)))
+        );
+    }
+    h.open();
+    h.settle();
+    assert!(!h.tick(1000) && h.stage.next_deadline().is_none());
+    let frozen = spinner_phase(&h);
+    h.input(Input::OutsideDown);
+    for _ in 0..100 {
+        h.tick(10);
+    }
+    assert_ne!(spinner_phase(&h), frozen);
+    assert!(!h.stage.is_settled());
 }
 
 #[test]

@@ -110,6 +110,23 @@ pub(crate) fn install(lua: &Lua, source_dir: &Path, generation: u64) -> Result<T
             })?,
         )?;
     }
+    ui.set(
+        "spinner",
+        lua.create_function(|lua, opts: Options| {
+            let size = opts.number("size")?;
+            if size.is_some_and(|n| n <= 0.) {
+                return Err(Error::runtime("spinner size must be positive"));
+            }
+            leaf(
+                lua,
+                &opts,
+                ViewKind::Spinner {
+                    size,
+                    color: opts.color("color")?,
+                },
+            )
+        })?,
+    )?;
     ui.set("image", image::constructor(lua, source_dir)?)?;
     ui.set("canvas", lua.create_function(canvas::canvas)?)?;
     ui.set(

@@ -147,6 +147,7 @@ pub enum Paint {
     Segmented(Progress, usize),
     Choice(Choice),
     Ring(Progress),
+    Spinner(Option<Color>),
     Canvas(Canvas),
     Button(Option<Color>),
 }
@@ -167,7 +168,7 @@ impl PartialEq for Paint {
             (Self::Segmented(a, n), Self::Segmented(b, m)) => a == b && n == m,
             (Self::Choice(a), Self::Choice(b)) => a == b,
             (Self::Canvas(a), Self::Canvas(b)) => a == b,
-            (Self::Button(a), Self::Button(b)) => a == b,
+            (Self::Button(a), Self::Button(b)) | (Self::Spinner(a), Self::Spinner(b)) => a == b,
             (
                 Self::PageIndicator { index: a, count: n },
                 Self::PageIndicator { index: b, count: m },
@@ -567,7 +568,8 @@ impl<'a> Measure<'a> {
             ViewKind::Image(_) | ViewKind::Symbol(_) => {
                 square(top.unwrap_or(if slot == Slot::Minimal { 22. } else { 20. }))
             }
-            ViewKind::Ring(_) => square(22.0),
+            ViewKind::Ring(_) | ViewKind::Spinner { size: None, .. } => square(22.),
+            ViewKind::Spinner { size: Some(s), .. } => square(*s),
             ViewKind::Toggle { .. } => toggle_size(slot),
             ViewKind::Progress(_) | ViewKind::Slider { .. } => {
                 flex_x = true;
@@ -876,6 +878,10 @@ impl<'a> Measure<'a> {
                 radius = rect.width.min(rect.height) * 0.5;
                 Paint::Ring(*p)
             }
+            ViewKind::Spinner { color, .. } => {
+                radius = rect.width.min(rect.height) * 0.5;
+                Paint::Spinner(*color)
+            }
             ViewKind::Button { accent, .. } => {
                 radius = rect.height * 0.5;
                 Paint::Button(*accent)
@@ -978,7 +984,7 @@ fn edge_padding(n: &Node<'_>, leading: bool) -> f32 {
             n.children.last()
         })
         .map_or(12., |c| edge_padding(c, leading)),
-        ViewKind::Ring(_) => 6.,
+        ViewKind::Ring(_) | ViewKind::Spinner { .. } => 6.,
         ViewKind::Image(i)
             if n.size.width == n.size.height
                 && i.corner.is_some_and(|r| r >= n.size.width * 0.5) =>

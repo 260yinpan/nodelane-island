@@ -265,8 +265,8 @@ pub struct Stage<M> {
     system_reduced: bool,
     reduced: bool,
     idle_visible: bool,
-    /// 仅供偏好窗口单独预览 Minimal；桌面单元仍按可用宽度决定呈现。
-    preview_minimal: bool,
+    /// 偏好窗口指定静态预览；桌面单元仍按可用宽度决定呈现。
+    preview: Option<Presentation>,
     cache: HashMap<LayoutKey, Arc<Layout>>,
     more: Arc<Layout>,
     placements: BTreeMap<GroupId, DetachedGroup>,
@@ -318,7 +318,7 @@ impl<M: TextMeasurer> Stage<M> {
             system_reduced: reduced_motion,
             reduced: reduced_motion,
             idle_visible: true,
-            preview_minimal: false,
+            preview: None,
             cache: HashMap::new(),
             placements: BTreeMap::new(),
             parks: BTreeMap::new(),
@@ -819,14 +819,18 @@ impl<M: TextMeasurer> Stage<M> {
         self.frame
             .rebuild(&self.bodies, self.reduced, fullscreen_alert);
         let concealed = self.concealed();
+        let can_cycle = !concealed && !self.reduced && self.preview.is_none();
+        self.content.cycling = false;
         for c in &mut self.frame.clusters {
             let mut settled = true;
             let mut dirty = false;
+            // 同簇共用液桥遮罩，只检查合成在整簇上方的不透明 Blob。
+            let top = *c.blobs().last().expect("簇内至少有一个 Blob");
             for &i in c.blobs() {
                 let id = &self.frame.blobs[i].id;
                 let b = self
                     .bodies
-                    .iter()
+                    .iter_mut()
                     .find(|b| &b.id == id)
                     .expect("frame Blob has a Body");
                 settled &= if concealed {
@@ -834,6 +838,18 @@ impl<M: TextMeasurer> Stage<M> {
                 } else {
                     b.settled() && self.content.blob_settled(id, self.now)
                 };
+                // 仅刷新有可见循环的簇。外形弹簧仍能落位，保持静止吸附与交换链复用。
+                if can_cycle
+                    && self.content.cycle_visible(
+                        b,
+                        &self.frame.blobs[top + 1..],
+                        self.viewport.monitor,
+                    )
+                {
+                    self.content.cycling = true;
+                    b.invalidate_content();
+                    self.frame.blobs[i].content_revision = b.content_revision;
+                }
                 dirty |= b.dirty;
             }
             c.settled = settled;

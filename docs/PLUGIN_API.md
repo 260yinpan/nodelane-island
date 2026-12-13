@@ -301,6 +301,7 @@ local ui = island.ui
 | `ui.image(src, { size=, corner= })` | `src`：插件内相对路径、`{ bytes = s }`、`{ hicon = ptr }`；均在插件线程即时通过 WIC 解码拷贝（`HICON` 调用后插件可立即释放） |
 | `ui.symbol(name, { size=, color=, badge= })` | 传内置语义名（见 [IslandSymbolName](../sdk/lua/island.d.lua#L11)）或单个 `Segoe Fluent Icons` 字形；未知名称报错。`size` 为正数字号。可选 `badge` 指定底色，按实际呈现使用封面尺寸、圆角与默认字号 |
 | `ui.progress(v, { color= })` / `ui.ring(v, { color= })` | 线性 / 环形进度，`v ∈ [0,1]` |
+| `ui.spinner({ key=, size=, color= })` | 不确定进度。可选 `size` 为正数直径，默认 `22 DIP`；可选 `color` 默认用强调色。通用选项同其他 View |
 | `ui.slider(v, on_commit, opts?)` | 可拖动滑块，数值限制在 `[0,1]`，可选 `color`，缺省用强调色。仅在 Expanded 内独立交互，在 Compact、Minimal 或按钮内显示为只读进度 |
 | `ui.toggle(value, on_change, opts?)` | 状态开关，`value` 必须是布尔值。可选 `color` 指定开启色，缺省用强调色。仅在 Expanded 内独立交互，在 Compact、Minimal 或按钮内只读 |
 | `ui.stepper(value, on_change, opts)` | 受控步进器。必填 `key`、`min`、`max`、`step`，可选 `color` 为读数着色。Expanded 左减右加，Compact、Minimal 或按钮内只显示读数 |
@@ -354,6 +355,25 @@ focus = island.activity {
     }
   end,
 }
+```
+
+**不确定进度**：等待时声明一次 `ui.spinner`，宿主按合成器帧时间驱动圆弧，无需插件定时器。降低动态效果和偏好预览显示静态弧。拿到读数后可换成 `ui.ring`，结束时从 View 移除。跨呈现使用相同 `key` 可让圆弧随单元迁移：
+
+```lua
+local function status(fraction, size)
+  if fraction == nil then
+    return ui.spinner { key = "download", size = size }
+  end
+  return ui.ring(fraction, { key = "download", frame = { w = size, h = size } })
+end
+
+local function view(s)
+  return {
+    compact = { leading = status(s.fraction, 22), trailing = ui.text("下载中") },
+    minimal = status(s.fraction, 22),
+    expanded = { size = "s", leading = status(s.fraction, 48), center = ui.text("下载中") },
+  }
+end
 ```
 
 **滑块提交**：常态与只读进度条相同，仅拖动时显示定位点。按下定位，拖动预览由宿主绘制，松手调用一次 `on_commit(value)`。键盘导航时用 `Tab` 移焦，`←` / `↓` 减少、`→` / `↑` 增加，每步 `0.01`，值改变即提交。`Esc`、失去捕获、换代或目标消失取消拖动。与按钮一样按最新快照解析回调，换对象时要换 `key`。拖动中同一目标可继续发布读数，松手后用下一份快照确认结果；拒绝时回传原值。

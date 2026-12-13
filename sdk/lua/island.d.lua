@@ -145,6 +145,9 @@
 ---@field key string # Stable group identity, unique in this Presentation.
 ---@field [integer] IslandSegmentedOption # 2–4 consecutive entries.
 
+---@class IslandSpinnerOptions: IslandColorOptions
+---@field size? number # Positive diameter in DIP. Defaults to 22.
+
 ---@class IslandSymbolOptions: IslandColorOptions
 ---@field size? number # Positive glyph size in DIP.
 ---@field badge? IslandColor # Cover-sized background; glyph size follows the presentation unless supplied.
@@ -191,6 +194,7 @@
 ---@field stepper fun(value: number, on_change: fun(value: number), opts: IslandStepperOptions): IslandView # Expanded: one step per button activation. Publish the accepted tick or max. Color applies to the readout.
 ---@field segmented fun(value: string, on_change: fun(key: string), opts: IslandSegmentedOptions): IslandView # Expanded: publish the accepted option key to move the shared highlight.
 ---@field ring fun(v: number, opts?: IslandColorOptions): IslandView
+---@field spinner fun(opts?: IslandSpinnerOptions): IslandView # Host-driven indeterminate progress. Static under reduced motion.
 ---@field canvas fun(w: number, h: number, draw: fun(g: IslandGraphics), opts?: IslandViewOptions): IslandView
 ---@field button fun(child: IslandView, on_click: fun(), opts?: IslandButtonOptions): IslandView
 

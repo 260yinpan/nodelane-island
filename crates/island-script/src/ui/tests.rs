@@ -108,6 +108,39 @@ fn all_slots_and_view_options_survive_snapshotting() -> Result<()> {
 }
 
 #[test]
+fn spinner_snapshots_use_ring_sizing_and_validate_options() -> Result<()> {
+    let lua = vm()?;
+    let (v, _) = views(
+        lua.load(
+            r##"
+            for _, size in ipairs({0, -1, 0/0, 1/0, "22"}) do
+                assert(not pcall(ui.spinner, {key="busy", size=size}))
+            end
+            assert(not pcall(ui.spinner, {key="busy", color="#123"}))
+            local opts = {key="busy", size=48, color="#11aabbcc", opacity=0.8}
+            local large = ui.spinner(opts)
+            opts.size = 0
+            return {compact={leading=ui.spinner{key="busy"}}, expanded={leading=large}}
+        "##,
+        )
+        .eval()?,
+    )?;
+    let compact = layout::compact(&v, 500., CompactKind::Single, None, &Monospace);
+    assert_eq!(compact.primitives[0].rect, Rect::new(6., 6., 22., 22.));
+    let expanded = layout::expanded(&v, ExpandedTier::M, 500., &Monospace);
+    assert_eq!(compact.primitives[0].id, expanded.primitives[0].id);
+    assert_eq!(
+        v.expanded.leading,
+        Some(
+            View::spinner(Some(48.), Some(Color::rgba(0x11aabbcc)))
+                .key("busy")
+                .opacity(0.8)
+        )
+    );
+    Ok(())
+}
+
+#[test]
 fn canvas_records_local_geometry_immediately_and_releases_the_recorder() -> Result<()> {
     let lua = vm()?;
     let (v, _) = views(
