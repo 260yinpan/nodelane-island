@@ -107,6 +107,14 @@
 ---@field canvas fun(w: number, h: number, draw: fun(g: IslandGraphics), opts?: IslandViewOptions): IslandView
 ---@field button fun(child: IslandView, on_click: fun(), opts?: IslandButtonOptions): IslandView
 
+---@class IslandTimelineSpec
+---@field key string # 轨道 Key，切换对象时更换；时标另占 key .. ":pos" 和 key .. ":dur"。
+---@field position number # 有限秒数，限制在 [0, duration]。
+---@field duration number # 已知的总秒数，必须有限且大于零。
+---@field color? IslandColor # 轨道前景色，默认用强调色。
+---@field on_seek? fun(seconds: number) # 提交目标秒数，保留小数；省略则只读。
+---@field controls? IslandView # Expanded-L 的底部动作行，如 p.actions 的返回值。
+
 ---@class IslandActivitySpec
 ---@field id? string # Defaults to "main".
 ---@field channel? string # Defaults to "default".

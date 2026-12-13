@@ -19,6 +19,8 @@
 
 同一对象的多页详情用 `ui.pager` 放在一个 Expanded Slot 中，封面和标题等身份信息留在固定 Slot。第一页放最常用的操作，后续页放补充信息。右侧自动显示页码，单页隐藏。插件自行切换整页时才单独用 `ui.page_indicator`。
 
+已知时长可用[时间轴](../PLUGIN_API.md#时间轴) `p.timeline`。轨道下方左侧为当前位置（`numeric`），右侧为总时长（`blur`），均用 `caption` 和 `p.color.tertiary`。轨道、时标与底部动作行之间用 `p.gap.controls`，多余高度留在时标与动作行之间。
+
 动作 Key 标识**对象和操作**，例如 `map:pause` 与 `map:resume`。异步操作先显示「正在暂停」，禁用冲突动作，收到结果再显示「已暂停」。回调核对当前对象与请求轮次。失败说明原因，有可行的下一步才提供动作。移除数据等有损操作先说明后果；关闭提醒或收起展开体不代替业务确认。
 
 持续状态用 Activity，发生变化用 Alert。同一事实用稳定 ID 更新，失效时撤回。Alert 按[所属等级](../adr/0008-display-model-channels-attached-expansion.md)停留，重要的后续操作留在 Activity 或来源应用。预览与发布共用构建函数，只替换数据。

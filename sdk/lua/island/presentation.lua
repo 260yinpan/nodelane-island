@@ -82,6 +82,41 @@ function p.actions(actions)
   return ui.hstack(row)
 end
 
+local function timestamp(seconds)
+  seconds = math.floor(seconds)
+  local minutes = math.floor(seconds / 60)
+  if minutes < 60 then return string.format("%d:%02d", minutes, seconds % 60) end
+  -- 小时没有上限，避免 LuaJIT 用 %d 把极长的有限时长转成负整数。
+  return string.format("%.0f:%02d:%02d", math.floor(minutes / 60), minutes % 60, seconds % 60)
+end
+
+---@param spec IslandTimelineSpec
+---@return IslandView
+function p.timeline(spec)
+  local key, seek = spec.key, spec.on_seek
+  local position, duration = spec.position, spec.duration
+  assert(type(key) == "string" and key ~= "", "timeline key required")
+  assert(type(duration) == "number" and duration > 0 and duration < math.huge, "positive finite duration required")
+  assert(type(position) == "number" and math.abs(position) < math.huge, "finite position required")
+  assert(seek == nil or type(seek) == "function", "on_seek must be a function")
+
+  -- 轨道与时标共用越界修正后的秒数；只在显示时舍去小数。
+  position = math.max(0, math.min(position, duration))
+  local value, opts = position / duration, { key = key, color = spec.color }
+  local bar = seek and ui.slider(value, function(v) seek(v * duration) end, opts)
+      or ui.progress(value, opts)
+  return ui.vstack { spacing = gap.controls, align = "start",
+    bar,
+    ui.hstack { spacing = gap.controls,
+      ui.text(timestamp(position), { key = key .. ":pos", style = "caption", color = color.tertiary, transition = "numeric" }),
+      ui.spacer(0),
+      ui.text(timestamp(duration), { key = key .. ":dur", style = "caption", color = color.tertiary, transition = "blur" }),
+    },
+    spec.controls and ui.spacer(0),
+    spec.controls,
+  }
+end
+
 ---@class IslandPresentationSpec
 ---@field size "s"|"m"|"l"
 ---@field icon IslandSymbolName

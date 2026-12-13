@@ -353,7 +353,7 @@ island.activity {
 
 ## 可选呈现模块
 
-`local p = require "island.presentation"` 在当前 VM 首次使用时加载。可只取 `p.color`、`p.gap`、`p.size`，也可组合 `p.badge`、`p.titles`、`p.dial` 与 `p.actions`。`p.activity` 和 `p.alert` 返回普通 `IslandViews` 表，任何 Slot 都能替换：
+`local p = require "island.presentation"` 在当前 VM 首次使用时加载。可只取 `p.color`、`p.gap`、`p.size`，也可组合 `p.badge`、`p.titles`、`p.dial`、`p.actions` 与 `p.timeline`。`p.activity` 和 `p.alert` 返回普通 `IslandViews` 表，任何 Slot 都能替换：
 
 ```lua
 local p, ui = require "island.presentation", island.ui
@@ -365,6 +365,37 @@ views.expanded.bottom = ui.progress(0.64, { key = "progress", color = p.color.ac
 ```
 
 模板中 `status` 放在 Compact 右侧，`trailing`、`bottom` 属于 Expanded。`p.actions` 接收一至三项，每项需要非空 `key`、`label` 或 `icon` 二选一，以及 `on_click`；设 `disabled = true` 时省略回调。签名与完整令牌见[模块源码](../sdk/lua/island/presentation.lua)，样式与交互见[插件呈现](design/plugin-presentation.md)。
+
+### 时间轴
+
+`p.timeline { key, position, duration, color?, on_seek?, controls? }` 返回 Expanded 的 `bottom` View。单独使用选 M；`controls` 可传入 `p.actions` 返回的动作行，此时选 L。
+
+- `position` 和 `duration` 都是有限的**秒数**，可含小数。`duration` 必须大于零，时长未知时省略时间轴。当前位置限制在 `[0, duration]`，只有时标向下取整，分别显示为 `m:ss` 或满一小时后的 `h:mm:ss`。
+- 省略 `on_seek` 时显示只读 `ui.progress`；提供回调时使用 `ui.slider`。`color` 缺省用强调色。松手或键盘调节时，`on_seek(seconds)` 收到最新快照对应的目标秒数（含首尾，保留小数），插件用下一份快照确认或回传原值。时间轴不自行计时。
+- `key` 是轨道的非空字符串 Key，读数更新时保持不变，切换目标时更换，避免迟到的提交作用到新对象。两端时标占用 `key .. ":pos"` 与 `key .. ":dur"`，同一呈现内不要重复使用这些 Key。
+
+```lua
+local p = require "island.presentation"
+local act
+local function seek(seconds) act:set { position = seconds } end
+act = island.activity {
+  state = { clip = "clip-7", position = 96.5, duration = 243, locked = false },
+  view = function(s)
+    return p.activity {
+      size = "l", title = "片段预览", compact_title = true, icon = "Video", color = p.color.accent,
+      bottom = p.timeline {
+        key = s.clip .. ":seek", position = s.position, duration = s.duration,
+        on_seek = not s.locked and seek or nil,
+        controls = p.actions {
+          { key = s.clip .. (s.locked and ":unlock" or ":lock"),
+            label = s.locked and "允许定位" or "设为只读",
+            on_click = function() act:set { locked = not s.locked } end },
+        },
+      },
+    }
+  end,
+}
+```
 
 ## 内核 API
 

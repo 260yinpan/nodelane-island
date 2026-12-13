@@ -544,6 +544,119 @@ fn pager_recovers_invalid_pages_and_resolves_the_latest_action_after_reorder() {
 }
 
 #[test]
+fn timeline_seeks_in_seconds_and_rejects_commits_for_the_previous_target() {
+    use island_core::{
+        layout::Paint,
+        view::{ContentTransition, TextStyle},
+    };
+
+    let f = Fixture::new();
+    f.plugin(
+        "timeline",
+        r#"
+        local p = require "island.presentation"
+        for _, duration in ipairs {0, -1, math.huge, 0/0} do
+            assert(not pcall(p.timeline, {key = "bad", position = 0, duration = duration}))
+        end
+        assert(not pcall(p.timeline, {key = "bad", position = 0/0, duration = 1}))
+        assert(not pcall(p.timeline, {key = "", position = 0, duration = 1, on_seek = function() end}))
+        local act
+        act = island.activity {
+            state = {clip = "a", position = -1, duration = 7201.5},
+            view = function(s)
+                local function seek(seconds)
+                    assert(s.clip == "a" and seconds == 3600.75)
+                    act:set {position = seconds}
+                end
+                local function advance()
+                    if s.clip == "a" then act:set {clip = "b", position = 200, duration = 123.5}
+                    else act:set {locked = true} end
+                end
+                return {expanded = {size = s.locked and "m" or "l", bottom = p.timeline {
+                    key = s.clip .. ":seek", position = s.position, duration = s.duration, color = p.color.positive,
+                    on_seek = not s.locked and seek or nil,
+                    controls = not s.locked and p.actions {
+                        {key = s.clip .. ":next", icon = "Next", on_click = advance},
+                    } or nil,
+                }}}
+            end,
+        }
+    "#,
+    );
+    let host = f.start();
+    let panel = |a: &ActivitySnapshot, pos: &str, dur: &str| {
+        let l = layout::expanded(&a.views, a.views.expanded.size.into(), 1280., &Monospace);
+        for (i, time, transition) in [
+            (1, pos, ContentTransition::Numeric),
+            (2, dur, ContentTransition::Blur),
+        ] {
+            let Paint::Text(run) = &l.primitives[i].paint else {
+                panic!("expected timeline caption");
+            };
+            assert_eq!(&*run.text.content, time);
+            assert_eq!(run.text.style, TextStyle::Caption);
+            assert_eq!(run.text.color, Some(Color::TEXT_TERTIARY));
+            assert_eq!(run.text.transition, Some(transition));
+        }
+        l
+    };
+    let first = activity(&host);
+    let owner = Owner::Activity(first.id.clone());
+    let tint = Some(Color::SEMANTIC_POSITIVE);
+    let l = panel(&first, "0:00", "2:00:01");
+    let bar = &l.primitives[0];
+    assert!(matches!(bar.paint, Paint::Slider(p) if p.value == 0. && p.color == tint));
+    assert_eq!(bar.rect, Rect::new(20., 88., 340., 6.));
+    assert_eq!(l.primitives[1].rect.y, bar.rect.bottom() + 8.);
+    assert_eq!(l.primitives[2].rect.right(), bar.rect.right());
+    let action = l.buttons().next().unwrap();
+    assert_eq!(action.rect, Rect::new(20., 148., 340., 38.));
+    let seek = StageEvent::SliderCommit {
+        owner: owner.clone(),
+        node: bar.id.clone(),
+        path: bar.path.clone(),
+        value: 0.5,
+    };
+    assert!(host.route(seek.clone()));
+    let updated = activity(&host);
+    let l = panel(&updated, "1:00:00", "2:00:01");
+    assert_eq!(l.primitives[0].id, bar.id);
+    assert!(matches!(l.primitives[0].paint, Paint::Slider(p) if p.value == 0.5));
+
+    assert!(host.route(button(owner.clone(), &updated.views, 0)));
+    let other = activity(&host);
+    // 旧目标的提交先于锁定按钮到达，新目标仍可拖动，不能凭相同路径误投。
+    assert!(host.route(seek));
+    assert!(host.route(button(owner, &other.views, 0)));
+    let locked = panel(&activity(&host), "2:03", "2:03");
+    assert!(
+        matches!(locked.primitives[0].paint, Paint::Progress(p) if p.value == 1. && p.color == tint)
+    );
+    assert_eq!(locked.primitives.len(), 3);
+}
+
+#[test]
+fn timeline_hours_do_not_overflow_luajit_integers() {
+    let f = Fixture::new();
+    f.plugin(
+        "long-time",
+        r#"
+        local p = require "island.presentation"
+        island.activity { view = function()
+            return {expanded = {bottom = p.timeline {key = "long", position = 1e25, duration = 1e25}}}
+        end }
+        "#,
+    );
+    let host = f.start();
+    let a = activity(&host);
+    let l = layout::expanded(&a.views, a.views.expanded.size.into(), 1280., &Monospace);
+    let layout::Paint::Text(run) = &l.primitives[1].paint else {
+        panic!("expected a position caption");
+    };
+    assert!(run.text.content.starts_with("277777777777777"));
+}
+
+#[test]
 fn a_failed_view_reports_one_host_alert_and_the_next_click_can_publish() {
     let f = Fixture::new();
     f.plugin(
