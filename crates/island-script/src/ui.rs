@@ -139,7 +139,7 @@ pub(crate) fn install(lua: &Lua, source_dir: &Path, generation: u64) -> Result<T
             )
         })?,
     )?;
-    ui.set("image", image::constructor(lua, source_dir)?)?;
+    image::install(lua, &ui, source_dir)?;
     ui.set("canvas", lua.create_function(canvas::canvas)?)?;
     ui.set(
         "list",

@@ -2,8 +2,132 @@ use super::*;
 use island_core::{
     activity::{ExpandedSize, ExpandedViews, InterruptionLevel::*, Presentation::*},
     prefs::PreviewResponse,
-    view::{Ring, RingView, ViewKind},
+    view::{DecodedImage, Image, ImageFit, Ring, RingView, Size, ViewKind},
 };
+use std::sync::Arc;
+
+#[test]
+fn preview_image_fit_and_avatar_masks_use_the_actual_slot_without_a_window() -> Result<()> {
+    let _apartment = Apartment::init()?;
+    let mut renderer = PreviewRenderer::new()?;
+    let red = [0, 0, 255, 255];
+    let blue = [255, 0, 0, 255];
+    let black = [0, 0, 0, 255];
+    let image = |fit, side, solid| {
+        // 横图两侧蓝、中间红。居中裁剪后蓝边消失，完整显示时上下留黑。
+        let row = if solid {
+            blue.repeat(80)
+        } else {
+            [blue.repeat(20), red.repeat(40), blue.repeat(20)].concat()
+        };
+        View::new(ViewKind::Image(Image {
+            source: Arc::new(DecodedImage {
+                natural: (80, 40),
+                width: 80,
+                height: 40,
+                source_hash: u64::from(solid),
+                bgra: row.repeat(40).into_boxed_slice(),
+            }),
+            size: Some(Size::new(side, side)),
+            corner: Some(0.),
+            fit,
+        }))
+    };
+    let response = PreviewResponse {
+        views: ActivityViews {
+            compact_leading: Some(View::new(ViewKind::AvatarGroup(Arc::from([
+                image(ImageFit::Avatar, 22., false),
+                image(ImageFit::Avatar, 22., true),
+            ])))),
+            compact_trailing: Some(View::hstack(
+                0.,
+                [ImageFit::Cover, ImageFit::Contain, ImageFit::Stretch]
+                    .map(|fit| image(fit, 20., false))
+                    .into(),
+            )),
+            ..Default::default()
+        },
+        accent: None,
+    };
+    for scale in [1., 2.] {
+        let img = renderer.pixels(&response, Compact, None, scale, f32::MAX)?;
+        let left = (img.width as i32 - (168. * scale) as i32) / 2;
+        let top = (0..img.height as i32)
+            .find(|&y| pixel(&img, img.width as i32 / 2, y)[3] == 255)
+            .unwrap();
+        let at = |x: f32, y: f32| pixel(&img, left + (x * scale) as i32, top + (y * scale) as i32);
+        assert_eq!(at(8., 8.), black, "头像左上角应在圆外");
+        assert_eq!(at(11., 17.), red);
+        // 100% 时采样像素跨越圆弧的外轮廓，抗锯齿会混入少量后方红色。
+        let seam = at(22.5, 17.);
+        if scale == 1. {
+            assert!(matches!(seam, [0, 0, 0..=20, 255]), "{seam:?}");
+        } else {
+            assert_eq!(seam, black, "覆盖在前一个头像上的纯黑边");
+        }
+        assert_eq!(at(25., 17.), blue);
+        assert_eq!(at(99., 17.), red);
+        assert_eq!(at(119., 17.), blue);
+        assert_eq!(at(126., 9.), black);
+        assert_eq!(at(139., 9.), blue);
+    }
+    Ok(())
+}
+
+#[test]
+fn preview_contain_and_cover_follow_the_original_ratio_after_rounding() -> Result<()> {
+    let _apartment = Apartment::init()?;
+    let mut renderer = PreviewRenderer::new()?;
+    // 512×384 经 WIC 预缩放到 3×2；用绿色定位图像，用中间的红色分量核对裁剪范围。
+    let source = Arc::new(DecodedImage {
+        natural: (512, 384),
+        width: 3,
+        height: 2,
+        source_hash: 1,
+        bgra: [0, 255, 0, 255, 0, 255, 255, 255, 0, 255, 0, 255]
+            .repeat(2)
+            .into(),
+    });
+    let image = |fit, side, width| {
+        View::new(ViewKind::Image(Image {
+            source: source.clone(),
+            size: Some(Size::new(side, side)),
+            corner: Some(0.),
+            fit,
+        }))
+        .frame(Some(width), Some(24.))
+    };
+    let response = PreviewResponse {
+        views: ActivityViews {
+            compact_leading: Some(image(ImageFit::Contain, 1., 80.)),
+            compact_trailing: Some(image(ImageFit::Cover, 0.8, 24.)),
+            ..Default::default()
+        },
+        accent: None,
+    };
+    let img = renderer.pixels(&response, Compact, None, 2., f32::MAX)?;
+    let mut rows = img
+        .bgra
+        .as_chunks::<4>()
+        .0
+        .chunks_exact(img.width as usize)
+        .filter(|row| row.iter().any(|p| p[1] > 200));
+    let (left, right) = rows.next().unwrap().split_at(img.width as usize / 2);
+    let ink = |row: &[[u8; 4]]| {
+        row.iter()
+            .filter(|p| p[1] > 200)
+            .map(|p| p[2])
+            .collect::<Vec<_>>()
+    };
+    let (full, crop) = (ink(left), ink(right));
+    assert_eq!(rows.count() + 1, 48);
+    assert_eq!((full.len(), crop.len()), (64, 48));
+    // 两框等高，右图应恰好是左图 64×48 的正中 48×48。
+    for (a, b) in full[8..56].iter().zip(crop) {
+        assert!(a.abs_diff(b) <= 1, "{a} vs {b}");
+    }
+    Ok(())
+}
 
 #[test]
 fn spinner_preview_has_a_static_open_arc_in_accent_or_explicit_color() -> Result<()> {

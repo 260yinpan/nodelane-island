@@ -126,6 +126,19 @@
 ---@class IslandImageOptions: IslandViewOptions
 ---@field size? number|{ w: number, h: number }
 ---@field corner? number
+---@field fit? "stretch"|"cover"|"contain" # Default stretch. Cover crops centrally; contain centers the full image.
+---@field placeholder? IslandColor # Fill while src is nil, or if loading fails after any fallback.
+---@field fallback? IslandImageSource # Tried once on load failure. Without either option failures raise errors.
+
+---@class IslandAvatar
+---@field key? string # Stable member Key across reorders and presentations.
+---@field src? IslandImageSource
+---@field placeholder? IslandColor # Defaults to #FFFFFF1A.
+---@field fallback? IslandImageSource
+
+---@class IslandAvatarGroupOptions: IslandViewOptions
+---@field size? number # Circle diameter in DIP, 1–64, default 22.
+---@field limit? integer # Only the first 1–8 members are loaded, default 4.
 
 ---@class IslandColorOptions: IslandViewOptions
 ---@field color? IslandColor
@@ -196,7 +209,8 @@
 ---@field list fun(spec: IslandList): IslandView # Directly in expanded.bottom or as a whole page in its pager.
 ---@field spacer fun(min?: number, opts?: IslandViewOptions): IslandView
 ---@field text fun(str: string, opts?: IslandTextOptions): IslandView
----@field image fun(src: IslandImageSource, opts?: IslandImageOptions): IslandView
+---@field image fun(src: IslandImageSource|nil, opts?: IslandImageOptions): IslandView # nil requires a placeholder.
+---@field avatar_group fun(items: IslandAvatar[], opts?: IslandAvatarGroupOptions): IslandView
 ---@field symbol fun(name: IslandSymbolName, opts?: IslandSymbolOptions): IslandView
 ---@field progress fun(v: number, opts?: IslandColorOptions): IslandView
 ---@field slider fun(v: number, on_commit: fun(value: number), opts?: IslandColorOptions): IslandView # Expanded: 0..1. Commit on release or arrow key; publish the accepted value.

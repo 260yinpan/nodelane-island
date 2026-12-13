@@ -3,7 +3,7 @@ use island_core::{
     activity::ExpandedViews,
     geometry::{Contour, smooth_min},
     scene::Frame,
-    view::{DecodedImage, SymbolId},
+    view::{DecodedImage, ImageFit, SymbolId},
 };
 use std::sync::Arc;
 
@@ -235,12 +235,16 @@ fn blur_and_digit_primitive_errors_leave_the_context_reusable() -> Result<()> {
     d.activity("shape", 1, blank_anchor());
     d.settle();
     d.capture(None)?;
-    let bad = Paint::Image(Arc::new(DecodedImage {
-        source_hash: 42,
-        width: 16,
-        height: 16,
-        bgra: Box::new([]),
-    }));
+    let bad = Paint::Image(
+        Arc::new(DecodedImage {
+            source_hash: 42,
+            natural: (16, 16),
+            width: 16,
+            height: 16,
+            bgra: Box::new([]),
+        }),
+        ImageFit::Stretch,
+    );
     let s = &mut d.gpu.pool[d.gpu.order[0]];
     let layers = s.buffers.as_mut().unwrap().layers.as_mut().unwrap();
     let target = layers.target(0).clone();
@@ -1217,13 +1221,14 @@ fn dead_image_and_path_sources_are_collected_without_uploading_another_asset() -
     {
         let source = Arc::new(DecodedImage {
             source_hash: 119,
+            natural: (1, 1),
             width: 1,
             height: 1,
             bgra: Box::new([0, 0, 255, 255]),
         });
         let points: Arc<[(f32, f32)]> = Arc::from([(0., 0.), (3., 0.), (3., 3.)]);
         let paints = [
-            Paint::Image(source),
+            Paint::Image(source, ImageFit::Stretch),
             Paint::Canvas(Canvas {
                 width: 4.,
                 height: 4.,

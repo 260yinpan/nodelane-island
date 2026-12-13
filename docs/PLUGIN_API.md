@@ -298,7 +298,8 @@ local ui = island.ui
 | `ui.list{ key=, ...items }` | `expanded.bottom` 的紧凑短列表，M 一行，L 一至两行。每行可只读或整行点击 |
 | `ui.spacer(min?)` | 弹性空白 |
 | `ui.text(str, { style=, color=, lines=, transition= })` | `style` 对应视觉规格的字号阶梯：`label` `metric` `title` `subtitle` `kpi` `caption`（`metric` `kpi` `caption` 自带等宽数字）；`transition`：`numeric`（数字滚动）`blur`（模糊替换）`fade`（淡入缩放） |
-| `ui.image(src, { size=, corner= })` | `src`：插件内相对路径、`{ bytes = s }`、`{ hicon = ptr }`；均在插件线程即时通过 WIC 解码拷贝（`HICON` 调用后插件可立即释放） |
+| `ui.image(src, { size=, corner=, fit=, placeholder=, fallback= })` | 图像，默认沿用原来的拉伸和加载失败报错行为；可居中裁剪、等比完整显示或指定占位色和备用源 |
+| `ui.avatar_group(items, { size=, limit= })` | 从左到右叠放的圆形头像，按成员 Key 重排和迁移；只读取显示范围内的成员 |
 | `ui.symbol(name, { size=, color=, badge= })` | 传内置语义名（见 [IslandSymbolName](../sdk/lua/island.d.lua#L11)）或单个 `Segoe Fluent Icons` 字形；未知名称报错。`size` 为正数字号。可选 `badge` 指定底色，按实际呈现使用封面尺寸、圆角与默认字号 |
 | `ui.progress(v, { color= })` | 线性进度，`v ∈ [0,1]` |
 | `ui.ring(v, opts?)` | 只读进度环，默认从正上方顺时针走一圈 |
@@ -408,6 +409,30 @@ local load = ui.gauge(0.64, {
   key = "load", frame = { w = 56, h = 56 }, width = 5, color = "#30D158",
   center = ui.text("64%", { style = "metric", transition = "numeric" }),
 })
+```
+
+**图像与头像**：`src` 和 `fallback` 接受插件内相对路径、`{ bytes = s }` 或 `{ hicon = ptr }`。插件线程在构造 View 时通过 WIC 解码拷贝，返回后即可释放 `HICON`。源不变时可复用已构造的 View，避免每次更新都读取文件。
+
+- `ui.image` 的 `size` 为正数边长或 `{w=, h=}`，省略时使用当前呈现的封面尺寸。`corner` 指定圆角半径。`fit` 取 `"stretch"`（默认，拉伸填满）、`"cover"`（等比铺满，居中裁剪）或 `"contain"`（等比居中，完整显示）。留白透出底色。
+- 数据未就绪时传 `ui.image(nil, { placeholder = "#FFFFFF1A" })`，就绪后用同一 Key 发布图像。宿主不轮询。文件读取、解码或图标拷贝失败，或预缩放后任一边超过 `16384` 像素时，仅尝试一次 `fallback`；仍失败或未提供备用源时，若有 `placeholder` 就在原位置填入指定颜色，否则抛出 Lua 错误。PNG 块截断或缺少完整 `IEND` 视为加载失败；块内数据损坏仍以 WIC 的解码结果为准。参数类型错误直接报错。
+- `ui.avatar_group` 接受连续数组，每项为 `{ key?, src?, placeholder?, fallback? }`。源缺失或加载失败默认用 `#FFFFFF1A`。`size` 为直径（`1–64`，默认 `22`），`limit` 为显示数量上限（整数 `1–8`，默认 `4`）。超出部分不读取、不解码。推荐给每个成员使用唯一且不随排序改变的 `key`；只指定组 Key 时未命名成员按位置匹配。人数多时可另用 `ui.text` 表示总数。
+
+```lua
+local people = {
+  { key = "lin", src = "lin.jpg" },
+  { key = "mo", src = "mo.png", fallback = "guest.png" },
+  { key = "yu", placeholder = "#395377" },
+}
+local cover = ui.image("lake.jpg", {
+  key = "cover", size = 52, fit = "cover", fallback = "default.jpg", placeholder = "#FFFFFF1A",
+})
+island.activity { view = function()
+  return {
+    compact = { leading = ui.avatar_group(people, { key = "team" }), trailing = ui.text("一起听") },
+    minimal = ui.avatar_group(people, { key = "team", limit = 1 }),
+    expanded = { size = "s", leading = cover, center = ui.avatar_group(people, { key = "team", size = 40 }) },
+  }
+end }
 ```
 
 **滑块提交**：常态与只读进度条相同，仅拖动时显示定位点。按下定位，拖动预览由宿主绘制，松手调用一次 `on_commit(value)`。键盘导航时用 `Tab` 移焦，`←` / `↓` 减少、`→` / `↑` 增加，每步 `0.01`，值改变即提交。`Esc`、失去捕获、换代或目标消失取消拖动。与按钮一样按最新快照解析回调，换对象时要换 `key`。拖动中同一目标可继续发布读数，松手后用下一份快照确认结果；拒绝时回传原值。

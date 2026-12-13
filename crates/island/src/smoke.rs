@@ -264,7 +264,7 @@ impl DesktopProbe for Probe {
             Migration if s.expanded().is_some_and(|b| b.contour.blob.height > 40.) => {
                 let mut images = 0;
                 s.stage()
-                    .draw_commands(|c| images += usize::from(matches!(c.paint, Paint::Image(_))));
+                    .draw_commands(|c| images += usize::from(matches!(c.paint, Paint::Image(..))));
                 if images != 1 {
                     return Err(Error::Check("duplicate migrating image"));
                 }
@@ -342,7 +342,7 @@ impl DesktopProbe for Probe {
                 let mut covers = [None; 2];
                 let mut peak = 0;
                 s.stage().draw_commands(|c| {
-                    if let Paint::Image(src) = c.paint
+                    if let Paint::Image(src, _) = c.paint
                         && matches!(c.node, NodeId::Stable(Identity::Key(k)) if k.0.as_ref() == "cover")
                         && c.opacity > 0.
                     {
@@ -857,7 +857,7 @@ fn check_ink(s: &DemoFrame<'_>, p: &Pixels, kinds: &[&str]) -> Result<(), Error>
         let mut found = false;
         s.stage().draw_commands(|c| {
             let name = match c.paint {
-                Paint::Image(_) => "image",
+                Paint::Image(..) => "image",
                 Paint::Text(_) => "text",
                 Paint::Symbol(_) => "symbol",
                 Paint::Progress(_) => "progress",

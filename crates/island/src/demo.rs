@@ -122,6 +122,7 @@ fn cover(track: usize) -> Cover {
     large.hash(&mut hash);
     let make = |width, bgra| {
         Arc::new(DecodedImage {
+            natural: (112, 112),
             width,
             height: width,
             source_hash: hash.finish(),

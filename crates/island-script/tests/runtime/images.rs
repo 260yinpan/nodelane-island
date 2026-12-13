@@ -1,7 +1,10 @@
 use super::support::*;
 use island_core::{
-    activity::{ActivityViews, HostCommand},
-    view::{Image, Size, View, ViewKind},
+    activity::{ActivityId, ActivityViews, HostCommand},
+    arbiter::Owner,
+    layout::{self, CompactKind, Identity, Monospace, NodeId},
+    stage::StageEvent,
+    view::{Image, ImageFit, Size, View, ViewKind},
 };
 use island_script::{PluginEvent, PluginHost};
 use std::{fs, sync::Arc};
@@ -136,6 +139,188 @@ fn wic_file_and_bytes_share_pixels_and_hash_the_encoded_source_before_scaling() 
     assert!(
         weak.upgrade().is_none(),
         "the live VM cache retained the pixels"
+    );
+}
+
+#[test]
+fn image_fit_scales_uniformly_and_load_failure_is_opt_in() {
+    let f = Fixture::new();
+    fs::write(f.dir.join("plugins/good.png"), PNG).unwrap();
+    image::RgbaImage::new(16_385, 1)
+        .save(f.dir.join("plugins/wide.png"))
+        .unwrap();
+    f.plugin("fit", r##"
+        local image = island.ui.image
+        assert(not pcall(image, "good.png", {fit="bad"}))
+        assert(not pcall(image, {bytes=123}, {placeholder="#FFFFFF"}))
+        assert(not pcall(image, "good.png", {fallback={bytes=false}}))
+        assert(not pcall(image, "missing", {fallback={bytes=""}}))
+        assert(not pcall(image, nil))
+        island.activity {view=function()
+            return {
+                compact={
+                    leading=image("good.png", {fit="cover", size=1.1}),
+                    trailing=image("missing", {fit="contain", size=1.6, fallback="good.png"}),
+                },
+                minimal=image(nil, {size={w=22,h=14}, corner=4, placeholder="#FF800080", fallback="good.png"}),
+                expanded={
+                    leading=image({bytes="bad"}, {fit="cover", size=1.1, fallback="good.png"}),
+                    center=image("missing", {fallback="also-missing", placeholder="#FF800080"}),
+                    trailing=image("wide.png", {fit="cover", size=1.1, fallback="good.png"}),
+                },
+            }
+        end}
+    "##);
+    let host = f.start();
+    let v = published(&host);
+    let cover = image(&v.compact_leading);
+    let contain = image(&v.compact_trailing);
+    assert_eq!(
+        (cover.fit, cover.source.width, cover.source.height),
+        (ImageFit::Cover, 6, 3)
+    );
+    assert_eq!(
+        (contain.fit, contain.source.width, contain.source.height),
+        (ImageFit::Contain, 4, 2)
+    );
+    assert!(Arc::ptr_eq(
+        &cover.source,
+        &image(&v.expanded.leading).source
+    ));
+    assert!(Arc::ptr_eq(
+        &cover.source,
+        &image(&v.expanded.trailing).source
+    ));
+    let pending = image(&v.minimal);
+    assert_eq!(
+        (pending.size, pending.corner),
+        (Some(Size::new(22., 14.)), Some(4.))
+    );
+    assert_eq!(&*pending.source.bgra, &[0, 64, 128, 128]);
+    assert_eq!(pending.source, image(&v.expanded.center).source);
+}
+
+#[test]
+fn wic_preserves_original_dimensions_and_rejects_truncated_png_before_caching() {
+    let f = Fixture::new();
+    let dir = f.dir.join("plugins");
+    image::RgbaImage::from_pixel(512, 384, image::Rgba([255, 0, 0, 255]))
+        .save(dir.join("full.png"))
+        .unwrap();
+    let png = fs::read(dir.join("full.png")).unwrap();
+    let half = &png[..png.len() / 2];
+    fs::write(dir.join("half.png"), half).unwrap();
+    fs::write(dir.join("unfinished.png"), &png[..png.len() - 12]).unwrap();
+    // 在截断的 IDAT 内补上原来的结束字节，不能被当成完整的 IEND 块。
+    fs::write(
+        dir.join("fake.png"),
+        [half, &png[png.len() - 12..]].concat(),
+    )
+    .unwrap();
+    f.plugin(
+        "scaled",
+        r##"
+        local image = island.ui.image
+        assert(not pcall(image, "fake.png"))
+        island.activity {view=function()
+            return {
+                compact={
+                    leading=image("full.png", {size=1, fit="contain", frame={w=80,h=24}}),
+                    trailing=image("full.png", {size=0.8, fit="cover"}),
+                },
+                minimal=image("full.png", {size=0.4, fit="contain"}),
+                expanded={
+                    leading=image("half.png", {size=1, fit="contain", fallback="full.png"}),
+                    center=image("unfinished.png", {placeholder="#123456"}),
+                },
+            }
+        end}
+    "##,
+    );
+    let host = f.start();
+    let v = published(&host);
+    let full = &image(&v.compact_leading).source;
+    assert_eq!((full.width, full.height, full.natural), (3, 2, (512, 384)));
+    assert!(Arc::ptr_eq(full, &image(&v.compact_trailing).source));
+    let tiny = &image(&v.minimal).source;
+    assert_eq!((tiny.width, tiny.height, tiny.natural), (1, 1, (512, 384)));
+    assert!(Arc::ptr_eq(full, &image(&v.expanded.leading).source));
+    assert_eq!(
+        &*image(&v.expanded.center).source.bgra,
+        &[0x56, 0x34, 0x12, 255]
+    );
+}
+
+#[test]
+fn avatar_group_caps_work_before_loading_and_keeps_member_keys_and_round_bounds() {
+    let f = Fixture::new();
+    fs::write(f.dir.join("plugins/good.png"), PNG).unwrap();
+    f.plugin("avatars", r##"
+        local ui = island.ui
+        for _, n in ipairs({0, -1, 1.5, 9, 0/0}) do
+            assert(not pcall(ui.avatar_group, {}, {limit=n}))
+        end
+        assert(not pcall(ui.avatar_group, {}, {size=65}))
+        assert(not pcall(island.alert, {view={
+            compact={leading=ui.avatar_group({})}, expanded={center=ui.text("empty")}
+        }}))
+        local people = {
+            {key="lin", src="good.png"}, {key="wei", src="missing", fallback="good.png"},
+            {placeholder="#123456"}, {src={bytes="bad"}}, {src=false},
+        }
+        assert(not pcall(ui.avatar_group, people, {limit=5}))
+        local group = ui.avatar_group(people, {key="team"})
+        local action = ui.button(ui.text("ok"), function() island.activity {id="clicked"} end, {key="lin"})
+        island.activity {view=function()
+            return {compact={leading=group}, minimal=group, expanded={
+                leading=ui.image("good.png"), center=ui.avatar_group(people, {key="team", limit=2}),
+                trailing=action,
+            }}
+        end}
+    "##);
+    let host = f.start();
+    let v = published(&host);
+    let ViewKind::AvatarGroup(members) = &v.compact_leading.as_ref().unwrap().kind else {
+        panic!()
+    };
+    assert_eq!(members.len(), 4);
+    for member in &members[..2] {
+        let ViewKind::Image(i) = &member.kind else {
+            panic!()
+        };
+        assert_eq!(i.fit, ImageFit::Avatar);
+        assert!(Arc::ptr_eq(&i.source, &image(&v.expanded.leading).source));
+    }
+    let group = layout::compact(&v, 320., CompactKind::Single, None, &Monospace);
+    let p = &group.primitives;
+    assert_eq!(p[0].id, NodeId::Stable(Identity::Key("lin".into())));
+    assert_eq!(
+        p[2].id,
+        NodeId::Stable(Identity::Child("team".into(), [2].into()))
+    );
+    assert_eq!((p[0].rect.x, p[1].rect.x, p[0].radius), (6., 22., 11.));
+    let small = layout::minimal(&v, None, &Monospace);
+    assert_eq!(small.primitives.len(), 4);
+    for p in small.primitives {
+        assert_eq!(p.rect.width, p.rect.height);
+        assert_eq!(p.radius, p.rect.width * 0.5);
+        assert!(p.rect.x >= 1.999 && p.rect.right() <= 24.001);
+    }
+    let expanded = layout::expanded(&v, v.expanded.size.into(), 1280., &Monospace);
+    assert!(
+        !layout::compact(&v, 320., CompactKind::Single, Some(&expanded), &Monospace).has_elements()
+    );
+    // 成员先占用 lin，后面的同名按钮仍能通过原始路径接收点击。
+    let b = expanded.buttons().next().unwrap();
+    assert!(matches!(b.id, NodeId::Path(_)));
+    assert!(host.route(StageEvent::Click {
+        owner: Owner::Activity(ActivityId::new("avatars", "main")),
+        node: b.id.clone(),
+        path: b.path.clone(),
+        toggle: None,
+    }));
+    assert!(
+        matches!(next(&host), HostCommand::Upsert(a) if a.id == ActivityId::new("avatars", "clicked"))
     );
 }
 

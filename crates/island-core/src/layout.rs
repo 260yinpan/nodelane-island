@@ -134,7 +134,7 @@ pub struct Choice {
 #[derive(Clone, Debug)]
 pub enum Paint {
     Text(TextRun),
-    Image(Arc<DecodedImage>),
+    Image(Arc<DecodedImage>, ImageFit),
     Symbol(Symbol),
     Progress(Progress),
     Slider(Progress),
@@ -156,9 +156,9 @@ pub enum Paint {
 impl PartialEq for Paint {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            // Use the immutable texture-cache identity; diff never scans BGRA pixels.
-            (Self::Image(a), Self::Image(b)) => {
-                (a.source_hash, a.width, a.height) == (b.source_hash, b.width, b.height)
+            // 预缩放尺寸只区分 GPU 纹理；同源同模式换清晰度时续接几何弹簧，不淡换或扫描像素。
+            (Self::Image(a, fit), Self::Image(b, other_fit)) => {
+                fit == other_fit && a.source_hash == b.source_hash
             }
             (Self::Text(a), Self::Text(b)) => a == b,
             (Self::Symbol(a), Self::Symbol(b)) => a == b,
@@ -440,19 +440,7 @@ impl<'a> Measure<'a> {
 
     // 迁走的子树不参与测量，但其 Key 仍占原树序，避免重复按钮误接隐藏按钮的回调。
     fn reserve_descendants(&mut self, view: &View) {
-        let children = match &view.kind {
-            ViewKind::HStack(s) | ViewKind::VStack(s) | ViewKind::ZStack(s) => {
-                s.children.as_slice()
-            }
-            ViewKind::Button { child, .. }
-            | ViewKind::Ring(RingView {
-                center: Some(child),
-                ..
-            }) => std::slice::from_ref(child.as_ref()),
-            ViewKind::Pager { pages, .. } => pages.as_slice(),
-            _ => return,
-        };
-        for child in children {
+        for child in view.children() {
             self.seen.extend(child.common.key.iter().cloned());
             self.reserve_descendants(child);
         }
@@ -533,13 +521,16 @@ impl<'a> Measure<'a> {
                 }
                 indicator_size(*count)
             }
-            ViewKind::HStack(s) | ViewKind::VStack(s) | ViewKind::ZStack(s) => {
-                let axis = match view.kind {
-                    ViewKind::HStack(_) => Axis::Horizontal,
-                    ViewKind::VStack(_) => Axis::Vertical,
-                    _ => Axis::Overlay,
+            ViewKind::HStack(_)
+            | ViewKind::VStack(_)
+            | ViewKind::ZStack(_)
+            | ViewKind::AvatarGroup(_) => {
+                let (axis, spacing) = match &view.kind {
+                    ViewKind::HStack(s) => (Axis::Horizontal, s.spacing),
+                    ViewKind::VStack(s) => (Axis::Vertical, s.spacing),
+                    _ => (Axis::Overlay, 0.),
                 };
-                for (i, child) in s.children.iter().enumerate() {
+                for (i, child) in view.children().iter().enumerate() {
                     path.push(i);
                     children.extend(self.node(child, slot, path, parent_key, axis, width));
                     path.pop();
@@ -553,11 +544,13 @@ impl<'a> Measure<'a> {
                 }
                 flex_x = children.iter().any(|n| n.flex_x);
                 flex_y = children.iter().any(|n| n.flex_y);
-                let main = if matches!(axis, Axis::Overlay) {
+                let main = if matches!(view.kind, ViewKind::AvatarGroup(_)) {
+                    children[0].size.width * avatar_span(children.len())
+                } else if matches!(axis, Axis::Overlay) {
                     children.iter().map(|n| n.size.width).fold(0., f32::max)
                 } else {
                     children.iter().map(|n| axis.main(n.size)).sum::<f32>()
-                        + s.spacing.max(0.) * (children.len() - 1) as f32
+                        + spacing.max(0.) * (children.len() - 1) as f32
                 };
                 axis.size(
                     main,
@@ -808,7 +801,24 @@ impl<'a> Measure<'a> {
             }
             ViewKind::Image(i) => {
                 radius = i.corner.unwrap_or_else(cover_radius);
-                Paint::Image(i.source.clone())
+                Paint::Image(i.source.clone(), i.fit)
+            }
+            ViewKind::AvatarGroup(_) => {
+                // Slot 收窄时整体等比缩小，不能逐个削宽变成椭圆或裁掉队尾。
+                let span = avatar_span(n.children.len());
+                let side = n.children[0]
+                    .size
+                    .width
+                    .min(rect.height)
+                    .min(rect.width / span);
+                let (cx, cy) = rect.center();
+                let mut x = cx - side * span * 0.5;
+                for child in &n.children {
+                    let circle = Rect::new(x, cy - side * 0.5, side, side);
+                    self.draw(child, circle, opacity, button, out);
+                    x += side * AVATAR_STEP;
+                }
+                return;
             }
             ViewKind::Symbol(s) => {
                 let mut symbol = s.clone();
@@ -984,6 +994,13 @@ fn indicator_size(count: u8) -> Size {
     Size::new(4., 12. + 9. * f32::from(count - 1))
 }
 
+// 直径 22 DIP 时相邻圆心相距 16 DIP。
+const AVATAR_STEP: f32 = 16. / 22.;
+
+fn avatar_span(count: usize) -> f32 {
+    1. + AVATAR_STEP * (count - 1) as f32
+}
+
 fn square(side: f32) -> Size {
     Size::new(side, side)
 }
@@ -1039,7 +1056,7 @@ fn edge_padding(n: &Node<'_>, leading: bool) -> f32 {
             n.children.last()
         })
         .map_or(12., |c| edge_padding(c, leading)),
-        ViewKind::Ring(_) | ViewKind::Spinner { .. } => 6.,
+        ViewKind::Ring(_) | ViewKind::AvatarGroup(_) | ViewKind::Spinner { .. } => 6.,
         ViewKind::Image(i)
             if n.size.width == n.size.height
                 && i.corner.is_some_and(|r| r >= n.size.width * 0.5) =>

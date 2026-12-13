@@ -442,7 +442,14 @@ impl Snapshot {
             Ok(children)
         };
         let kind = match &element.kind {
-            Kind::Built(kind) => kind.clone(),
+            Kind::Built(kind) => {
+                // 头像已在构造时解码，不经 Lua 子树；按布局的树序占用 Key，避免后续动作误接。
+                if let ViewKind::AvatarGroup(avatars) = kind {
+                    self.keys
+                        .extend(avatars.iter().filter_map(|v| v.common.key.clone()));
+                }
+                kind.clone()
+            }
             Kind::Pager(generation) => {
                 let pages = children(room)?;
                 if !pages.iter().all(content) {
@@ -561,6 +568,7 @@ fn is_pager(view: &View) -> bool {
 fn content(view: &View) -> bool {
     match &view.kind {
         ViewKind::Spacer { .. } | ViewKind::PageIndicator { count: 1, .. } => false,
+        ViewKind::AvatarGroup(avatars) => !avatars.is_empty(),
         ViewKind::HStack(s) | ViewKind::VStack(s) | ViewKind::ZStack(s) => {
             s.children.iter().any(content)
         }

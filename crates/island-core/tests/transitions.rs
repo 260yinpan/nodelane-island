@@ -1633,11 +1633,95 @@ fn badge_glyph_continues_independently_of_its_cover_when_reversed() {
 }
 
 #[test]
+fn avatar_reorder_and_interrupted_migration_keep_one_track_per_member() {
+    use island_core::view::{DecodedImage, Image, ImageFit, ViewKind};
+    use std::sync::Arc;
+
+    let people = |keys: [&str; 2], side: f32, anna: u8| {
+        let px = (side * 2.5) as u32;
+        let members = keys.map(|key| {
+            let blue = if key == "anna" { anna } else { 128 };
+            View::new(ViewKind::Image(Image {
+                source: Arc::new(DecodedImage {
+                    natural: (512, 512),
+                    width: px,
+                    height: px,
+                    source_hash: u64::from(blue),
+                    bgra: [blue, 0, 0, 255].repeat((px * px) as usize).into(),
+                }),
+                size: Some(Size::new(side, side)),
+                corner: Some(side * 0.5),
+                fit: ImageFit::Avatar,
+            }))
+            .key(key)
+        });
+        View::new(ViewKind::AvatarGroup(members.into())).key("team")
+    };
+    let publish = |keys, side, anna| {
+        snapshot(
+            "a",
+            1,
+            None,
+            ActivityViews {
+                compact_leading: Some(people(keys, side, anna)),
+                expanded: ExpandedViews {
+                    center: Some(people(keys, 44., anna)),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+    };
+    let rect = |h: &Host| {
+        let a = h.samples("anna");
+        assert_eq!((a.len(), h.samples("bo").len()), (1, 1));
+        a[0].rect
+    };
+    let mut h = Host::new(false);
+    h.input(publish(["anna", "bo"], 16., 255));
+    h.settle();
+    let start = rect(&h);
+    // 同源从 40 px 换到 55 px 纹理，重排与尺寸应在同一条轨道上续接。
+    h.input(publish(["bo", "anna"], 22., 255));
+    near(rect(&h).x, start.x);
+    h.tick(40);
+    let moving = rect(&h);
+    assert!(moving.x > start.x && moving.x < start.x + 16.);
+    assert!(moving.width > 16. && moving.width < 22.);
+    near(h.samples("anna")[0].alpha, 1.);
+    h.stage.draw_commands(|c| {
+        if let Paint::Image(src, ImageFit::Avatar) = c.paint {
+            assert_eq!(src.width, 55);
+        }
+    });
+    h.open();
+    near(rect(&h).x, moving.x);
+    h.tick(40);
+    let opening = rect(&h);
+    h.input(Input::OutsideDown);
+    near(rect(&h).width, opening.width);
+    h.settle();
+    near(rect(&h).x, start.x + 16.);
+    near(rect(&h).width, 22.);
+    // 同 Key 真正换图仍保留旧图淡出、新图淡入。
+    h.input(publish(["bo", "anna"], 22., 64));
+    h.tick(40);
+    let layers = h.samples("anna");
+    assert_eq!(layers.len(), 2);
+    assert!(layers.iter().all(|s| s.alpha > 0. && s.alpha < 1.));
+    assert_eq!(h.samples("bo").len(), 1);
+    h.settle();
+    near(rect(&h).width, 22.);
+    assert!(!h.tick(1000));
+}
+
+#[test]
 fn an_external_migration_starts_at_the_sibling_outside_the_migrating_container() {
     use island_core::{layout::Slot, view::DecodedImage};
     use std::sync::Arc;
     let mut h = Host::new(false);
     let pixels = Arc::new(DecodedImage {
+        natural: (1, 1),
         width: 1,
         height: 1,
         source_hash: 42,
@@ -1672,7 +1756,7 @@ fn an_external_migration_starts_at_the_sibling_outside_the_migrating_container()
         stage.draw_commands(|cmd| {
             if slots.contains(&cmd.path.slot) {
                 match cmd.paint {
-                    Paint::Image(_) => positions[0] = Some(cmd.rect.midpoint()),
+                    Paint::Image(..) => positions[0] = Some(cmd.rect.midpoint()),
                     Paint::Symbol(_) => positions[1] = Some(cmd.rect.midpoint()),
                     _ => {}
                 }

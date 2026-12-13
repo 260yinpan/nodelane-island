@@ -18,6 +18,7 @@ fn canvas(w: f32, h: f32) -> View {
 
 fn image(source_hash: u64, side: u32, corner: f32) -> View {
     let pixels = Arc::new(DecodedImage {
+        natural: (side, side),
         width: side,
         height: side,
         source_hash,
@@ -457,7 +458,7 @@ fn only_matching_keys_migrate_and_duplicates_keep_original_paths() {
     assert!(matches!(slot(&dest, Slot::Bottom).id, NodeId::Path(_)));
     let anchor = compact(&views, 800., Single, Some(&dest), &Monospace);
     assert_eq!(anchor.primitives.len(), 3);
-    assert!(matches!(anchor.primitives[0].paint, Paint::Image(_)));
+    assert!(matches!(anchor.primitives[0].paint, Paint::Image(..)));
     assert!(matches!(anchor.primitives[1].paint, Paint::Symbol(_)));
     let last = &anchor.primitives[2];
     assert!(matches!(&last.paint, Paint::Text(t) if &*t.text.content == "tail"));
@@ -616,6 +617,7 @@ fn numeric_uses_advances_of_the_shaped_run_including_negative_tracking() {
 #[test]
 fn implicit_image_corners_follow_presentation_and_an_only_ring_has_two_optical_insets() {
     let source = Arc::new(DecodedImage {
+        natural: (1, 1),
         width: 1,
         height: 1,
         source_hash: 1,

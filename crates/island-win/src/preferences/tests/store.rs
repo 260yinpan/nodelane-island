@@ -185,6 +185,7 @@ fn screenshots() -> Vec<Screenshot> {
         Screenshot {
             alt: alt.into(),
             image: Some(Arc::new(DecodedImage {
+                natural: (frame.width, frame.height),
                 width: frame.width,
                 height: frame.height,
                 source_hash: i as u64,

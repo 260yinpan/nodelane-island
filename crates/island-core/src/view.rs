@@ -230,6 +230,8 @@ pub enum ViewKind {
     },
     Text(Text),
     Image(Image),
+    /// 等径头像按树序叠放；成员仍是可独立迁移的 View。
+    AvatarGroup(Arc<[View]>),
     Symbol(Symbol),
     /// Linear progress, value in `[0, 1]`.
     Progress(Progress),
@@ -354,11 +356,22 @@ pub struct Text {
 /// Immutable premultiplied BGRA pixels decoded on a plugin thread via `ui.image`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct DecodedImage {
+    /// 预缩放前的像素宽高。纹理尺寸已取整，不能用来推断原图比例。
+    pub natural: (u32, u32),
     pub width: u32,
     pub height: u32,
     /// 缩放前的内容哈希与目标尺寸一起作为 GPU 纹理缓存键。
     pub source_hash: u64,
     pub bgra: Box<[u8]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageFit {
+    Stretch,
+    Cover,
+    Contain,
+    /// 头像组成员：居中裁剪，始终绘制正圆和纯黑分隔边。
+    Avatar,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -367,6 +380,7 @@ pub struct Image {
     pub size: Option<Size>,
     /// None uses the host's corner for the current Presentation.
     pub corner: Option<f32>,
+    pub fit: ImageFit,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -555,6 +569,20 @@ impl SymbolId {
 }
 
 impl View {
+    pub(crate) fn children(&self) -> &[View] {
+        match &self.kind {
+            ViewKind::HStack(s) | ViewKind::VStack(s) | ViewKind::ZStack(s) => &s.children,
+            ViewKind::AvatarGroup(avatars) => avatars,
+            ViewKind::Pager { pages, .. } => pages,
+            ViewKind::Button { child, .. }
+            | ViewKind::Ring(RingView {
+                center: Some(child),
+                ..
+            }) => std::slice::from_ref(child.as_ref()),
+            _ => &[],
+        }
+    }
+
     pub fn new(kind: ViewKind) -> Self {
         Self {
             common: Common::default(),
@@ -628,6 +656,7 @@ impl View {
             source,
             size,
             corner,
+            fit: ImageFit::Stretch,
         }))
     }
 

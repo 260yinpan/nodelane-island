@@ -9,7 +9,9 @@ use island_core::{
     geometry::Point,
     layout::{Paint, Slot, segmented_cell},
     scene::{MAX_CLUSTER_BLOBS, MenuSnapshot},
-    view::{CanvasOp, Color, DecodedImage, Rect, Ring, Series, SeriesKind, Size, TextStyle},
+    view::{
+        CanvasOp, Color, DecodedImage, ImageFit, Rect, Ring, Series, SeriesKind, Size, TextStyle,
+    },
 };
 use std::{
     collections::HashMap,
@@ -542,17 +544,50 @@ impl Painter {
                         D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
                     );
                 }
-                Paint::Image(source) => {
+                Paint::Image(source, fit) => {
                     self.prepare_image(source)?;
+                    let center = r.midpoint();
+                    let centered = |w, h| Rect::around(center, Size::new(w, h));
+                    let circle = |radius| D2D1_ELLIPSE {
+                        point: Vector2::new(center.x, center.y),
+                        radiusX: radius,
+                        radiusY: radius,
+                    };
+                    let mut clip = r;
+                    if *fit == ImageFit::Avatar {
+                        // 形变中两轴缩放可能不同。按短边画正圆，黑底同时隔开重叠处和透明像素。
+                        let radius = r.width.min(r.height) * 0.5;
+                        dc.FillEllipse(&circle(radius), self.ink(Color::ISLAND_BG, c.opacity));
+                        let side = 2. * (radius - (1.5 * c.scale).min(radius * 0.2));
+                        clip = centered(side, side);
+                    }
+                    // 按原图比例适配实时内容框，只有笔刷变换使用 WIC 取整后的纹理尺寸。
+                    let (w, h) = (source.natural.0 as f32, source.natural.1 as f32);
+                    let bitmap = match fit {
+                        ImageFit::Stretch => clip,
+                        ImageFit::Contain => {
+                            let k = (clip.width / w).min(clip.height / h);
+                            clip = centered(w * k, h * k);
+                            clip
+                        }
+                        ImageFit::Cover | ImageFit::Avatar => {
+                            let k = (clip.width / w).max(clip.height / h);
+                            centered(w * k, h * k)
+                        }
+                    };
                     self.image.SetTransform(
                         &(Matrix3x2::scale(
-                            r.width / source.width as f32,
-                            r.height / source.height as f32,
-                        ) * Matrix3x2::translation(r.x, r.y)),
+                            bitmap.width / source.width as f32,
+                            bitmap.height / source.height as f32,
+                        ) * Matrix3x2::translation(bitmap.x, bitmap.y)),
                     );
                     self.image.SetOpacity(c.opacity);
-                    self.dc
-                        .FillRoundedRectangle(&rounded(r, c.radius), &self.image);
+                    if *fit == ImageFit::Avatar {
+                        dc.FillEllipse(&circle(clip.width * 0.5), &self.image);
+                    } else {
+                        let radius = c.radius.min(clip.width.min(clip.height) * 0.5);
+                        dc.FillRoundedRectangle(&rounded(clip, radius), &self.image);
+                    }
                     self.image.SetBitmap(None);
                 }
                 Paint::Button(accent) => {

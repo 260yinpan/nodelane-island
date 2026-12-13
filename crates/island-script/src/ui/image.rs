@@ -3,8 +3,8 @@ use super::{
     tree::leaf,
 };
 use crate::native::handle_value;
-use island_core::view::{DecodedImage, Image, Size, ViewKind};
-use mlua::{Error, ExternalResult, Function, Lua, Result, Value};
+use island_core::view::{Color, DecodedImage, Image, ImageFit, Key, Size, View, ViewKind};
+use mlua::{Error, ExternalResult, FromLua, Lua, LuaString, Result, Table, Value};
 use std::{
     collections::HashMap,
     fs,
@@ -16,6 +16,7 @@ use std::{
 use windows::Win32::{Graphics::Imaging::*, System::Com::*, UI::WindowsAndMessaging::HICON};
 
 type Pixels = (u32, u32);
+type Target = (Option<Size>, ImageFit);
 
 impl crate::PluginSpec {
     /// 仅在后台线程调用。离线插件的 Header 图标复用 ui.image 解码，不创建 VM。
@@ -47,7 +48,7 @@ pub fn decode_image(
         Err(e) => return Err(e.to_string()),
     };
     Decoder::new()
-        .and_then(|mut decoder| decoder.encoded_with_limit(bytes, size, 16 * 1024 * 1024))
+        .and_then(|mut decoder| decoder.encoded(bytes, (size, ImageFit::Stretch), 16 * 1024 * 1024))
         .map_err(|e| e.to_string())
 }
 
@@ -66,47 +67,90 @@ fn image_size(opts: &Options) -> Result<Option<Size>> {
     Ok(Some(size))
 }
 
-fn pixel_size(size: Option<Size>, natural: Pixels) -> Pixels {
-    // Cover the maximum supported display scale (250%) without upsampling the source.
-    let axis = |dip: f32, pixels| ((dip * 2.5).ceil() as u32).min(pixels);
-    size.map_or(natural, |s| {
-        (axis(s.width, natural.0), axis(s.height, natural.1))
-    })
+fn pixel_size((size, fit): Target, natural: Pixels) -> Pixels {
+    let Some(size) = size else { return natural };
+    // 覆盖最高 250% DPI，不放大原图。只有旧的拉伸模式允许两轴独立预缩放。
+    let w = (size.width * 2.5).ceil();
+    let h = (size.height * 2.5).ceil();
+    let (x, y) = (natural.0 as f32, natural.1 as f32);
+    let k = match fit {
+        ImageFit::Stretch => return ((w as u32).min(natural.0), (h as u32).min(natural.1)),
+        ImageFit::Contain => (w / x).min(h / y),
+        ImageFit::Cover | ImageFit::Avatar => (w / x).max(h / y),
+    }
+    .min(1.);
+    (
+        (x * k).round().max(1.) as u32,
+        (y * k).round().max(1.) as u32,
+    )
 }
 
-pub(super) fn constructor(lua: &Lua, source_dir: &Path) -> Result<Function> {
+enum Source {
+    Path(String),
+    Bytes(LuaString),
+    Icon(HICON),
+}
+
+impl FromLua for Source {
+    fn from_lua(value: Value, lua: &Lua) -> Result<Self> {
+        // 参数类型错误不是图像加载失败，不能被占位或回退吞掉。
+        match value {
+            Value::String(path) => Ok(Self::Path(path.to_str()?.to_owned())),
+            Value::Table(t) => match (t.get("bytes")?, t.get("hicon")?) {
+                (Value::String(bytes), Value::Nil) => Ok(Self::Bytes(bytes)),
+                (Value::Nil, h) if !h.is_nil() => {
+                    Ok(Self::Icon(HICON(handle_value(lua, h)? as *mut _)))
+                }
+                _ => Err(Error::runtime("expected image bytes or an HICON")),
+            },
+            _ => Err(Error::runtime("expected an image path, bytes or an HICON")),
+        }
+    }
+}
+
+pub(super) fn install(lua: &Lua, ui: &Table, source_dir: &Path) -> Result<()> {
     let dir = source_dir.to_owned();
     let mut decoder = None;
-    lua.create_function_mut(move |lua, (source, opts): (Value, Options)| {
-        let size = image_size(&opts)?;
-        let decoder = match decoder.as_mut() {
-            Some(d) => d,
-            None => decoder.insert(Decoder::new()?),
-        };
-        let source = match source {
-            Value::String(path) => {
-                let path = dir.join(path.to_str()?.as_ref());
-                decoder.encoded(&fs::read(path)?, size)?
-            }
-            Value::Table(t) => match (t.get("bytes")?, t.get("hicon")?) {
-                (Value::String(bytes), Value::Nil) => decoder.encoded(&bytes.as_bytes(), size)?,
-                (Value::Nil, handle) if !handle.is_nil() => {
-                    let hicon = HICON(handle_value(lua, handle)? as *mut _);
-                    decoder.icon(hicon, size)?
-                }
-                _ => return Err(Error::runtime("expected image bytes or an HICON")),
-            },
-            _ => return Err(Error::runtime("expected an image path, bytes or an HICON")),
-        };
-        leaf(
-            lua,
-            &opts,
-            ViewKind::Image(Image {
-                source,
-                size,
-                corner: opts.number("corner")?,
-            }),
-        )
+    // 两个入口共享当前插件线程的 WIC 工厂与弱缓存。
+    let build =
+        lua.create_function_mut(move |lua, (group, source, opts): (bool, Value, Options)| {
+            let decoder = match decoder.as_mut() {
+                Some(d) => d,
+                None => decoder.insert(Decoder::new()?),
+            };
+            let kind = if group {
+                decoder.avatar_group(&dir, Table::from_lua(source, lua)?, &opts)?
+            } else {
+                let fit = match opts.get::<String>("fit")?.as_deref() {
+                    None | Some("stretch") => ImageFit::Stretch,
+                    Some("cover") => ImageFit::Cover,
+                    Some("contain") => ImageFit::Contain,
+                    _ => return Err(Error::runtime("unknown image fit")),
+                };
+                let target = (image_size(&opts)?, fit);
+                let src = Option::from_lua(source, lua)?;
+                ViewKind::Image(decoder.image(&dir, src, &opts, target)?)
+            };
+            leaf(lua, &opts, kind)
+        })?;
+    ui.set("image", build.bind(false)?)?;
+    ui.set("avatar_group", build.bind(true)?)
+}
+
+fn placeholder(color: Color) -> Arc<DecodedImage> {
+    // 纯色占位复用同一图像管线；预乘后的单像素可按比例放大到任意尺寸。
+    let premultiply = |v: u8| ((u16::from(v) * u16::from(color.a) + 127) / 255) as u8;
+    Arc::new(DecodedImage {
+        natural: (1, 1),
+        width: 1,
+        height: 1,
+        source_hash: source_hash(("placeholder", color)),
+        bgra: Box::new([
+            premultiply(color.b),
+            premultiply(color.g),
+            premultiply(color.r),
+            color.a,
+        ]),
     })
 }
 
@@ -132,30 +176,108 @@ impl Decoder {
         })
     }
 
-    fn lookup(&self, hash: u64, size: Option<Size>) -> Option<Arc<DecodedImage>> {
+    fn avatar_group(&mut self, dir: &Path, items: Table, opts: &Options) -> Result<ViewKind> {
+        let limit = opts.number("limit")?.unwrap_or(4.);
+        if limit.fract() != 0. || !(1. ..=8.).contains(&limit) {
+            return Err(Error::runtime(
+                "avatar limit must be an integer from 1 to 8",
+            ));
+        }
+        let side = opts.number("size")?.unwrap_or(22.);
+        if !(1. ..=64.).contains(&side) {
+            return Err(Error::runtime("avatar size must be from 1 to 64"));
+        }
+        let target = (Some(Size::new(side, side)), ImageFit::Avatar);
+        // 先截断再访问成员，未显示的项不触发 I/O、句柄拷贝或解码。
+        let count = items.raw_len().min(limit as usize);
+        let mut avatars = Vec::with_capacity(count);
+        for i in 1..=count {
+            let item = Options(Some(items.raw_get(i)?));
+            let image = self.image(dir, item.get("src")?, &item, target)?;
+            let mut avatar = View::new(ViewKind::Image(image));
+            avatar.common.key = item.get::<String>("key")?.map(|k| Key(k.into()));
+            avatars.push(avatar);
+        }
+        Ok(ViewKind::AvatarGroup(avatars.into()))
+    }
+
+    fn image(
+        &mut self,
+        dir: &Path,
+        src: Option<Source>,
+        opts: &Options,
+        (size, mut fit): Target,
+    ) -> Result<Image> {
+        let avatar = fit == ImageFit::Avatar;
+        let color = opts
+            .color("placeholder")?
+            .or(avatar.then_some(Color::SURFACE_SUBTLE));
+        let fallback = opts.get("fallback")?;
+        let corner = if avatar {
+            size.map(|s| s.width * 0.5)
+        } else {
+            opts.number("corner")?
+        };
+        let mut load = |src| match src {
+            Source::Path(path) => self.encoded(&fs::read(dir.join(path))?, (size, fit), u64::MAX),
+            Source::Bytes(bytes) => self.encoded(&bytes.as_bytes(), (size, fit), u64::MAX),
+            Source::Icon(icon) => self.icon(icon, (size, fit)),
+        };
+        // nil 表示尚未就绪；只有实际加载失败才尝试一次备用源。
+        let mut result = src.map(&mut load);
+        if let (Some(Err(_)), Some(fallback)) = (&result, fallback) {
+            result = Some(load(fallback));
+        }
+        let source = match (result, color) {
+            (Some(Ok(source)), _) => source,
+            (_, Some(color)) => {
+                // 占位应填满整个内容框，不能把单像素按 contain 收成正方形。
+                if !avatar {
+                    fit = ImageFit::Stretch;
+                }
+                placeholder(color)
+            }
+            (Some(Err(e)), None) => return Err(e),
+            (None, None) => {
+                return Err(Error::runtime(
+                    "an image without a source needs a placeholder",
+                ));
+            }
+        };
+        Ok(Image {
+            source,
+            size,
+            corner,
+            fit,
+        })
+    }
+
+    fn lookup(&self, hash: u64, target: Target) -> Option<Arc<DecodedImage>> {
         let variants = self.cache.get(&hash)?;
         variants
             .decoded
-            .get(&pixel_size(size, variants.natural))?
+            .get(&pixel_size(target, variants.natural))?
             .upgrade()
     }
 
-    fn encoded(&mut self, bytes: &[u8], size: Option<Size>) -> Result<Arc<DecodedImage>> {
-        self.encoded_with_limit(bytes, size, u64::MAX)
-    }
-
-    fn encoded_with_limit(
-        &mut self,
-        bytes: &[u8],
-        size: Option<Size>,
-        limit: u64,
-    ) -> Result<Arc<DecodedImage>> {
+    fn encoded(&mut self, bytes: &[u8], target: Target, limit: u64) -> Result<Arc<DecodedImage>> {
         let hash = source_hash(bytes);
-        if let Some(image) = self.lookup(hash, size) {
+        if let Some(image) = self.lookup(hash, target) {
             return Ok(image);
         }
         if bytes.is_empty() || bytes.len() > u32::MAX as usize {
             return Err(Error::runtime("invalid WIC stream length"));
+        }
+        // WIC 可能把截断的 PNG 补黑并报成功。沿块边界找完整 IEND，不误认负载中的同名字节。
+        if let Some(mut chunks) = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n") {
+            let truncated = || Error::runtime("truncated PNG");
+            while !chunks.starts_with(b"\0\0\0\0IEND\xae\x42\x60\x82") {
+                let (len, chunk) = chunks.split_first_chunk::<4>().ok_or_else(truncated)?;
+                // 块长度仅计数据，另跳过类型和 CRC 各 4 字节。
+                chunks = chunk
+                    .get(u32::from_be_bytes(*len) as usize + 8..)
+                    .ok_or_else(truncated)?;
+            }
         }
         // SAFETY: The WIC decoder only reads the buffer. The slice outlives the stream and
         // its dependent frame, scaler and converter; no COM interface is retained in the result.
@@ -172,10 +294,10 @@ impl Decoder {
         if u64::from(w) * u64::from(h) > limit {
             return Err(Error::runtime("图像像素数超出限制"));
         }
-        self.decode(&frame, hash, (w, h), size)
+        self.decode(&frame, hash, (w, h), target)
     }
 
-    fn icon(&mut self, hicon: HICON, size: Option<Size>) -> Result<Arc<DecodedImage>> {
+    fn icon(&mut self, hicon: HICON, target: Target) -> Result<Arc<DecodedImage>> {
         if hicon.is_invalid() {
             return Err(Error::runtime("expected a live HICON"));
         }
@@ -184,10 +306,10 @@ impl Decoder {
         let bitmap = unsafe { self.factory.CreateBitmapFromHICON(hicon) }.into_lua_err()?;
         let natural = dimensions(&bitmap)?;
         let hash = source_hash((natural, copy_pixels(&bitmap, natural)?));
-        if let Some(image) = self.lookup(hash, size) {
+        if let Some(image) = self.lookup(hash, target) {
             return Ok(image);
         }
-        self.decode(&bitmap, hash, natural, size)
+        self.decode(&bitmap, hash, natural, target)
     }
 
     fn decode(
@@ -195,9 +317,13 @@ impl Decoder {
         bitmap: &IWICBitmapSource,
         hash: u64,
         natural: Pixels,
-        size: Option<Size>,
+        request: Target,
     ) -> Result<Arc<DecodedImage>> {
-        let target @ (width, height) = pixel_size(size, natural);
+        let target @ (width, height) = pixel_size(request, natural);
+        // 超宽长图按短边铺满时，长边可能超过宿主 D3D11 纹理上限；在插件线程走失败回退。
+        if width.max(height) > 16_384 {
+            return Err(Error::runtime("image exceeds the D3D11 texture limit"));
+        }
         // SAFETY: All input interfaces are local to the plugin thread and remain live through
         // conversion. Interpolating premultiplied colors avoids fringes at transparent edges.
         let source = unsafe {
@@ -230,6 +356,7 @@ impl Decoder {
             }
         }
         let image = Arc::new(DecodedImage {
+            natural,
             width,
             height,
             source_hash: hash,
