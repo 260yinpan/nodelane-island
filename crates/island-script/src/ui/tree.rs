@@ -6,11 +6,14 @@ pub(super) use stepper::stepper;
 use super::options::Options;
 use island_core::{
     activity::{ActivityViews, ExpandedSize, ExpandedViews, Presentation},
-    layout::{Identity, NodeId, Slot, ViewPath},
-    view::{Align, Color, Common, Key, MAX_PAGES, Size, Stack, View, ViewKind, Width},
+    layout::{Identity, NodeId, Slot, ViewPath, segmented_cell},
+    view::{
+        Align, Color, Common, Key, MAX_PAGES, Rect, SegmentedOption, Size, Stack, View, ViewKind,
+        Width,
+    },
 };
 use mlua::{AnyUserData, Error, FromLua, Function, Lua, Result, Table, Value};
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 // Children and callbacks live in Lua user values so that the VM can collect cycles,
 // e.g. a Button whose on_click closure captures its own View.
@@ -128,9 +131,75 @@ pub(super) fn button(
     Ok(element)
 }
 
+pub(super) fn segmented(
+    lua: &Lua,
+    (value, change, args): (Value, Function, Table),
+    generation: u64,
+) -> Result<AnyUserData> {
+    // mlua 的 String 和 bool 会隐式转换数字；稳定身份与禁用标记必须按原类型核对。
+    fn string(v: Value) -> Result<Arc<str>> {
+        if let Value::String(s) = v {
+            let text = s.to_str()?;
+            if !text.trim().is_empty() {
+                return Ok(text.as_ref().into());
+            }
+        }
+        Err(Error::runtime(
+            "segmented value, keys and labels must be non-empty strings",
+        ))
+    }
+    let value = Key(string(value)?);
+    let count = args.raw_len();
+    let invalid = || Error::runtime("segmented requires 2 to 4 consecutive options");
+    if !(2..=4).contains(&count) {
+        return Err(invalid());
+    }
+    // Lua 的 # 对稀疏表不确定，尾部孤立的选项也不能静默丢掉。
+    args.for_each(|key: Value, _: Value| match key {
+        Value::String(_) => Ok(()),
+        Value::Integer(i) if (1..=count as i64).contains(&i) => Ok(()),
+        _ => Err(invalid()),
+    })?;
+    let mut options = Vec::<SegmentedOption>::with_capacity(count);
+    for i in 1..=count {
+        let item: Table = args.raw_get(i)?;
+        let key = Key(string(item.raw_get("key")?)?);
+        if options.iter().any(|o| o.key == key) {
+            return Err(Error::runtime("duplicate segmented option key"));
+        }
+        options.push(SegmentedOption {
+            key,
+            label: string(item.raw_get("label")?)?,
+            disabled: match item.raw_get("disabled")? {
+                Value::Nil => false,
+                Value::Boolean(disabled) => disabled,
+                _ => return Err(Error::runtime("segmented disabled must be boolean")),
+            },
+        });
+    }
+    if !options.iter().any(|o| o.key == value) {
+        return Err(Error::runtime("segmented value must match an option key"));
+    }
+    string(args.raw_get("key")?)?;
+    let opts = Options(Some(args));
+    let element = leaf(
+        lua,
+        &opts,
+        ViewKind::Segmented {
+            value,
+            options: options.into(),
+            color: opts.color("color")?,
+            generation,
+        },
+    )?;
+    element.set_nth_user_value(2, change)?;
+    Ok(element)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Action {
     Button,
+    Choice,
     /// 当前快照允许请求的目标值。
     Toggle(bool),
     Slider,
@@ -241,6 +310,33 @@ impl Snapshot {
             Kind::Built(ViewKind::Toggle {
                 value, generation, ..
             }) if room.is_some() => Some((*generation, Action::Toggle(!value))),
+            // 外框可见不代表选项可见；按布局的同一内缩规则检查等宽选项。
+            Kind::Built(ViewKind::Segmented {
+                value: current,
+                options,
+                generation,
+                ..
+            }) if room.is_some_and(|s| {
+                let rect = Rect::new(0., 0., s.width, s.height);
+                let cell = segmented_cell(rect, options.len(), 0., 1.);
+                cell.width > 0. && cell.height > 0.
+            }) =>
+            {
+                let group =
+                    key.ok_or_else(|| Error::runtime("segmented requires a unique group key"))?;
+                let change: Function = value.nth_user_value(2)?;
+                let path = path(*generation);
+                // 只给可切换项登记动作。即使连续点击已排队，回传新值后旧点击也会失效。
+                for option in options.iter().filter(|o| !o.disabled && o.key != *current) {
+                    self.actions.callbacks.push(Callback {
+                        identity: Some(Identity::Choice(group.clone(), option.key.clone())),
+                        path: path.clone(),
+                        action: Action::Choice,
+                        function: change.clone(),
+                    });
+                }
+                None
+            }
             _ => None,
         };
         if let Some((generation, action)) = action {

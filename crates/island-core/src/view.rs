@@ -242,6 +242,13 @@ pub enum ViewKind {
         color: Option<Color>,
         generation: u64,
     },
+    /// 选中值由快照决定，选项 Key 只在本组内唯一。
+    Segmented {
+        value: Key,
+        options: Arc<[SegmentedOption]>,
+        color: Option<Color>,
+        generation: u64,
+    },
     /// Circular progress, value in `[0, 1]`.
     Ring(Progress),
     /// Immediate-mode vector commands recorded off the UI thread (`ui.canvas`).
@@ -367,6 +374,13 @@ pub struct Symbol {
 pub struct Progress {
     pub value: f32,
     pub color: Option<Color>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SegmentedOption {
+    pub key: Key,
+    pub label: Arc<str>,
+    pub disabled: bool,
 }
 
 /// Vector command recorded in [`Canvas`]. Coordinates are local DIP relative to the canvas top-left.

@@ -182,7 +182,7 @@ impl<M: TextMeasurer> Stage<M> {
                             && p.rect.height > 0.
                     })
                     .map(|p| Hit {
-                        button: matches!(p.paint, Paint::Button(_) | Paint::Toggle(_))
+                        button: (p.paint.button() || p.paint.toggle_request().is_some())
                             .then(|| (p.id.clone(), p.path.clone())),
                         toggle: p.paint.toggle_request(),
                         slider: matches!(p.paint, Paint::Slider(_))

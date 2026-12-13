@@ -147,6 +147,10 @@ pub(crate) fn install(lua: &Lua, source_dir: &Path, generation: u64) -> Result<T
         lua.create_function(move |lua, args| tree::stepper(lua, args, generation))?,
     )?;
     ui.set(
+        "segmented",
+        lua.create_function(move |lua, args| tree::segmented(lua, args, generation))?,
+    )?;
+    ui.set(
         "slider",
         lua.create_function(
             move |lua, (v, commit, opts): (Finite, mlua::Function, Options)| {

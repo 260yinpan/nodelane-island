@@ -1162,6 +1162,102 @@ fn stepper_keys_skip_disabled_sides_and_late_clicks_use_the_latest_value() {
 }
 
 #[test]
+fn segmented_rechecks_the_latest_key_after_reorder_error_and_duplicate_clicks() {
+    let f = Fixture::new();
+    f.plugin(
+        "filter",
+        r#"
+        local ui, act = island.ui
+        act = island.activity {
+            state = {value = "all", count = 0},
+            view = function(s)
+                local all = {key="all", label="全部"}
+                local work = {key="work", label="工作"}
+                local rest = {key="rest", label="休息", disabled=s.value == "work"}
+                local fail = {key="fail", label="失败"}
+                local opts = {key="mode", all, work, rest, fail}
+                if s.count > 0 then opts = {key="mode", rest, work, all} end
+                local row = ui.segmented(s.value, function(key)
+                    if key == "fail" then error("rejected choice") end
+                    assert(key ~= s.value and key ~= "rest")
+                    act:set {value=key, count=s.count+1}
+                end, opts)
+                return {expanded={center=ui.text(s.value..s.count),bottom=row}}
+            end,
+        }
+    "#,
+    );
+    let host = f.start();
+    let first = activity(&host);
+    let event = |i| button(Owner::Activity(first.id.clone()), &first.views, i);
+    let mut stale = event(1);
+    if let StageEvent::Click { path, .. } = &mut stale {
+        path.generation += 1;
+    }
+    assert!(host.route(stale));
+    assert!(host.route(event(3)));
+    assert!(text(&alert(&host).views.expanded.center).contains("rejected choice"));
+    assert!(host.route(event(1)));
+    assert_eq!(text(&activity(&host).views.expanded.center), "work1");
+    // 旧布局中的已选、禁用、已移除项都不应调用回调；重排后的同名项按最新闭包处理。
+    for i in [1, 2, 3, 0] {
+        assert!(host.route(event(i)));
+    }
+    assert_eq!(text(&activity(&host).views.expanded.center), "all2");
+    assert!(host.try_recv().is_none());
+}
+
+#[test]
+fn segmented_late_click_follows_the_effective_alert_tier_and_inner_height() {
+    let f = Fixture::new();
+    f.plugin_with_header(
+        "notice",
+        "==Channels==\nforced={kind='alert'}\n==/Channels==\n",
+        r#"
+        local ui, count = island.ui, 0
+        local function page(size, height)
+            local title = ui.text("notice")
+            local row = ui.segmented("a", function(key)
+                assert(key == "b")
+                count = count + 1
+            end, {key="g", frame={h=height}, {key="a",label="A"}, {key="b",label="B"}})
+            return {compact={leading=title}, expanded={size=size, center=title, bottom=row}}
+        end
+        local a = island.alert{view=page("m")}
+        island.on("small", function() a:update{view=page("s")} end)
+        island.on("xl", function() a:update{channel="forced"} end)
+        island.on("tiny", function() a:update{view=page("s", 6)} end)
+        island.on("report", function() island.activity{id=tostring(count)} end)
+        "#,
+    );
+    std::fs::write(
+        f.dir.join("config.toml"),
+        "[plugins.notice.channels.forced]\nlevel='prominent'",
+    )
+    .unwrap();
+    let host = f.start();
+    let initial = alert(&host);
+    let old = button(Owner::Alert(initial.id), &initial.views, 1);
+    let send = |name: &str| {
+        assert!(host.send(
+            "notice",
+            PluginEvent::Custom {
+                name: name.into(),
+                payload: None,
+            }
+        ));
+    };
+    // 同一条旧点击只有强提醒的 XL 排版留出了可见选项。
+    for (mode, count) in [("small", "0"), ("xl", "1"), ("tiny", "1")] {
+        send(mode);
+        alert(&host);
+        assert!(host.route(old.clone()));
+        send("report");
+        assert_eq!(activity(&host).id.id.as_ref(), count, "{mode}");
+    }
+}
+
+#[test]
 fn a_failed_view_reports_one_host_alert_and_the_next_click_can_publish() {
     let f = Fixture::new();
     f.plugin(

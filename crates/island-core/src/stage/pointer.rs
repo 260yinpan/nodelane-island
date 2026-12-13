@@ -569,14 +569,21 @@ impl<M: TextMeasurer> Stage<M> {
             return;
         }
         if let (Some(owner), Some((node, path))) = (&hit.owner, hit.button) {
+            // 分段选择沿用按钮路由，但调整值不代表处理完 Alert。
+            let choice = matches!(node, NodeId::Stable(layout::Identity::Choice(..)));
+            if choice && !self.content.can_select(owner, &node) {
+                self.feedback();
+                return;
+            }
             self.events.push(StageEvent::Click {
                 owner: owner.clone(),
                 node,
                 path,
                 toggle: hit.toggle,
             });
-            // 开关和滑块都在原位调整，只有普通按钮确认并结束 Alert。
-            if hit.toggle.is_none()
+            // 分段选择、开关和滑块都在原位调整，只有普通按钮确认并结束 Alert。
+            if !choice
+                && hit.toggle.is_none()
                 && let Owner::Alert(id) = owner
             {
                 self.arbiter.finish(id, AlertEndReason::User, self.now);

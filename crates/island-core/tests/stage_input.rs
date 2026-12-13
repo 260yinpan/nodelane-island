@@ -22,6 +22,8 @@ mod pager;
 mod reduced_motion;
 #[path = "stage_input/regressions.rs"]
 mod regressions;
+#[path = "stage_input/segmented.rs"]
+mod segmented;
 #[path = "stage_input/selector.rs"]
 mod selector;
 #[path = "stage_input/slider.rs"]

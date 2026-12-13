@@ -136,6 +136,15 @@
 ---@field max number # Greater than min; the final step may be shorter.
 ---@field step number # Positive and no larger than max - min.
 
+---@class IslandSegmentedOption
+---@field key string # Stable and unique within the group.
+---@field label string
+---@field disabled? boolean
+
+---@class IslandSegmentedOptions: IslandColorOptions
+---@field key string # Stable group identity, unique in this Presentation.
+---@field [integer] IslandSegmentedOption # 2–4 consecutive entries.
+
 ---@class IslandSymbolOptions: IslandColorOptions
 ---@field size? number # Positive glyph size in DIP.
 ---@field badge? IslandColor # Cover-sized background; glyph size follows the presentation unless supplied.
@@ -180,6 +189,7 @@
 ---@field slider fun(v: number, on_commit: fun(value: number), opts?: IslandColorOptions): IslandView # Expanded: 0..1. Commit on release or arrow key; publish the accepted value.
 ---@field toggle fun(value: boolean, on_change: fun(enabled: boolean), opts?: IslandColorOptions): IslandView # Expanded: request the opposite state on click, Enter or Space. Publish the accepted value.
 ---@field stepper fun(value: number, on_change: fun(value: number), opts: IslandStepperOptions): IslandView # Expanded: one step per button activation. Publish the accepted tick or max. Color applies to the readout.
+---@field segmented fun(value: string, on_change: fun(key: string), opts: IslandSegmentedOptions): IslandView # Expanded: publish the accepted option key to move the shared highlight.
 ---@field ring fun(v: number, opts?: IslandColorOptions): IslandView
 ---@field canvas fun(w: number, h: number, draw: fun(g: IslandGraphics), opts?: IslandViewOptions): IslandView
 ---@field button fun(child: IslandView, on_click: fun(), opts?: IslandButtonOptions): IslandView

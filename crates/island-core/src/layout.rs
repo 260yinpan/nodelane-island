@@ -100,6 +100,8 @@ pub enum Identity {
     Key(Key),
     /// 未指定 Key 的后代按相对路径随最近的带 Key 容器迁移。
     Child(Key, Arc<[usize]>),
+    /// 分段选择按组和选项的 Key 路由，不能与作者的普通按钮 Key 碰撞。
+    Choice(Key, Key),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -122,6 +124,13 @@ pub struct Toggle {
     pub interactive: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Choice {
+    pub label: Arc<str>,
+    pub selected: bool,
+    pub disabled: bool,
+}
+
 #[derive(Clone, Debug)]
 pub enum Paint {
     Text(TextRun),
@@ -135,6 +144,8 @@ pub enum Paint {
         count: u8,
     },
     Toggle(Toggle),
+    Segmented(Progress, usize),
+    Choice(Choice),
     Ring(Progress),
     Canvas(Canvas),
     Button(Option<Color>),
@@ -153,6 +164,8 @@ impl PartialEq for Paint {
             | (Self::Slider(a), Self::Slider(b))
             | (Self::Ring(a), Self::Ring(b)) => a == b,
             (Self::Toggle(a), Self::Toggle(b)) => a == b,
+            (Self::Segmented(a, n), Self::Segmented(b, m)) => a == b && n == m,
+            (Self::Choice(a), Self::Choice(b)) => a == b,
             (Self::Canvas(a), Self::Canvas(b)) => a == b,
             (Self::Button(a), Self::Button(b)) => a == b,
             (
@@ -165,8 +178,12 @@ impl PartialEq for Paint {
 }
 
 impl Paint {
+    pub(crate) fn button(&self) -> bool {
+        matches!(self, Self::Button(_)) || matches!(self, Self::Choice(o) if !o.disabled)
+    }
+
     pub(crate) fn interactive(&self) -> bool {
-        matches!(self, Self::Button(_) | Self::Slider(_)) || self.toggle_request().is_some()
+        self.button() || matches!(self, Self::Slider(_)) || self.toggle_request().is_some()
     }
 
     // 取本次命中的快照值，不能用弹簧的中间位置或事件送达时的状态推断方向。
@@ -225,10 +242,20 @@ impl Layout {
         !self.primitives.is_empty()
     }
     pub fn buttons(&self) -> impl Iterator<Item = &Primitive> {
-        self.primitives
-            .iter()
-            .filter(|p| matches!(p.paint, Paint::Button(_)))
+        self.primitives.iter().filter(|p| p.paint.button())
     }
+}
+
+/// 命中、焦点和共用强调底使用同一内框；位置按首末两个选项间的行程归一化。
+pub fn segmented_cell(rect: Rect, count: usize, position: f32, scale: f32) -> Rect {
+    let inner = rect.outset(-(3. * scale).min(rect.width.min(rect.height) * 0.5));
+    let width = inner.width / count as f32;
+    Rect::new(
+        inner.x + (inner.width - width) * position,
+        inner.y,
+        width,
+        inner.height,
+    )
 }
 
 /// §1.2. The result is limited to half the actual View size when emitted.
@@ -380,6 +407,7 @@ impl Node<'_> {
 struct Measure<'a> {
     text: &'a dyn TextMeasurer,
     tier: Option<ExpandedTier>,
+    in_button: bool,
     seen: HashSet<Key>,
     omit: Option<&'a HashSet<Key>>,
 }
@@ -392,6 +420,7 @@ impl<'a> Measure<'a> {
         Self {
             text,
             tier,
+            in_button: false,
             seen: HashSet::new(),
             omit: expanded.map(|l| &l.keys),
         }
@@ -449,6 +478,7 @@ impl<'a> Measure<'a> {
             generation: match view.kind {
                 ViewKind::Button { generation, .. }
                 | ViewKind::Slider { generation, .. }
+                | ViewKind::Segmented { generation, .. }
                 | ViewKind::Pager { generation, .. }
                 | ViewKind::Toggle { generation, .. } => generation,
                 _ => 0,
@@ -543,10 +573,23 @@ impl<'a> Measure<'a> {
                 flex_x = true;
                 Size::new(0., if top.is_some() { 6. } else { 4. })
             }
+            ViewKind::Segmented { value, options, .. } => {
+                let selected = options.iter().find(|o| o.key == *value)?;
+                // 按钮内按只读标签的自然宽度排版，避免弹性列把文字挤到左侧。
+                if top.is_some() && !self.in_button {
+                    flex_x = true;
+                    Size::new(0., if slot == Slot::Bottom { 38. } else { 36. })
+                } else {
+                    self.text
+                        .measure(&selected.label, TextStyle::Label, width, 1)
+                }
+            }
             ViewKind::Canvas(c) => Size::new(c.width, c.height),
             ViewKind::Button { child, .. } => {
                 path.push(0);
+                let nested = std::mem::replace(&mut self.in_button, true);
                 children.extend(self.node(child, slot, path, parent_key, parent_axis, width));
+                self.in_button = nested;
                 path.pop();
                 let inner = children.first()?.size;
                 let min = if top.is_some() {
@@ -755,6 +798,66 @@ impl<'a> Measure<'a> {
                     value: *value,
                     color: *color,
                     interactive: self.tier.is_some() && button.is_none() && opacity > 0.,
+                })
+            }
+            ViewKind::Segmented {
+                value,
+                options,
+                color,
+                ..
+            } => {
+                let Some(selected) = options.iter().position(|o| o.key == *value) else {
+                    return;
+                };
+                // 锚点和按钮内只显示当前标签，独立操作必须有稳定的组 Key。
+                if let NodeId::Stable(Identity::Key(group)) = &n.id
+                    && self.tier.is_some()
+                    && button.is_none()
+                    && (2..=4).contains(&options.len())
+                {
+                    let count = options.len();
+                    let position = |i: usize| i as f32 / (count - 1) as f32;
+                    let progress = Progress {
+                        value: position(selected),
+                        color: *color,
+                    };
+                    let mut push = |id, rect: Rect, paint| {
+                        if rect.width > 0. && rect.height > 0. {
+                            out.primitives.push(Primitive {
+                                id,
+                                path: n.path.clone(),
+                                rect,
+                                radius: rect.width.min(rect.height) * 0.5,
+                                opacity,
+                                paint,
+                                parent_button: None,
+                                page: None,
+                            });
+                        }
+                    };
+                    push(n.id.clone(), rect, Paint::Segmented(progress, count));
+                    for (i, option) in options.iter().enumerate() {
+                        push(
+                            NodeId::Stable(Identity::Choice(group.clone(), option.key.clone())),
+                            segmented_cell(rect, count, position(i), 1.),
+                            Paint::Choice(Choice {
+                                label: option.label.clone(),
+                                selected: i == selected,
+                                disabled: option.disabled || opacity == 0.,
+                            }),
+                        );
+                    }
+                    return;
+                }
+                Paint::Text(TextRun {
+                    text: Text {
+                        content: options[selected].label.clone(),
+                        style: TextStyle::Label,
+                        color: None,
+                        lines: 1,
+                        transition: None,
+                    },
+                    cells: Arc::default(),
                 })
             }
             ViewKind::Progress(p) | ViewKind::Slider { progress: p, .. } => {

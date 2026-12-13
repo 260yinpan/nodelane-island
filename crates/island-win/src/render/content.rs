@@ -5,7 +5,7 @@ use super::{
 use island_core::{
     DrawCommand,
     geometry::Point,
-    layout::{Paint, Slot},
+    layout::{Paint, Slot, segmented_cell},
     scene::{MAX_CLUSTER_BLOBS, MenuSnapshot},
     view::{CanvasOp, Color, DecodedImage, Rect, Size, TextStyle},
 };
@@ -544,6 +544,58 @@ impl Painter {
                     dc.FillRoundedRectangle(
                         &rounded(knob, diameter * 0.5),
                         self.ink(Color::TEXT_PRIMARY, c.opacity),
+                    );
+                }
+                Paint::Segmented(p, count) => {
+                    dc.FillRoundedRectangle(
+                        &rounded(r, c.radius),
+                        self.ink(Color::SURFACE_SUBTLE, c.opacity),
+                    );
+                    let cell = segmented_cell(r, *count, c.progress.unwrap_or(p.value), c.scale);
+                    let tint = p.color.unwrap_or(c.accent).accent_button_tints().0;
+                    dc.FillRoundedRectangle(
+                        &rounded(cell, cell.height.min(cell.width) * 0.5),
+                        self.ink(tint, c.opacity),
+                    );
+                }
+                Paint::Choice(option) => {
+                    // 强调底移到新选项的同时淡出悬停层，快照到达时不突变。
+                    let selection = c.progress.unwrap_or_default();
+                    let hover = 0.06 * c.button_feedback * (1. - selection);
+                    if !option.disabled && hover > 0. {
+                        dc.FillRoundedRectangle(
+                            &rounded(r, c.radius),
+                            self.ink(Color::TEXT_PRIMARY, hover * c.opacity),
+                        );
+                    }
+                    // 用终态列宽缓存单行省略排版，按压和重排只改变绘制变换。
+                    let (layout, size) = self.layouts.layout(
+                        &option.label,
+                        Face::text(TextStyle::Label),
+                        (c.layout_size.width - 12.).max(0.),
+                        1,
+                    )?;
+                    let scale = c
+                        .scale
+                        .min(r.width / size.width.max(1.))
+                        .min(r.height / size.height.max(1.));
+                    dc.SetTransform(
+                        &(Matrix3x2::scale(scale, scale)
+                            * Matrix3x2::translation(
+                                r.center().0 - size.width * scale * 0.5,
+                                r.center().1 - size.height * scale * 0.5,
+                            )),
+                    );
+                    let ink = if option.disabled {
+                        self.ink(Color::TEXT_DISABLED, c.opacity)
+                    } else {
+                        self.ink(Color::TEXT_PRIMARY, (0.72 + 0.28 * selection) * c.opacity)
+                    };
+                    dc.DrawTextLayout(
+                        Vector2::zero(),
+                        &layout,
+                        ink,
+                        D2D1_DRAW_TEXT_OPTIONS_NO_SNAP | D2D1_DRAW_TEXT_OPTIONS_CLIP,
                     );
                 }
                 Paint::Progress(p) | Paint::Slider(p) => {

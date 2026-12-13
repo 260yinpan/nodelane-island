@@ -8,6 +8,7 @@ use crate::{
     subscriptions::Subscriptions,
     trusted_vm, ui,
 };
+use island_core::layout::{Identity, NodeId};
 use mlua::{Function, IntoLuaMulti, Lua, MultiValue, Table};
 use std::{
     cell::Cell,
@@ -425,12 +426,19 @@ impl Pump<'_> {
                 node,
                 path,
                 toggle,
-            } => self.worker.call(|| match toggle {
-                Some(value) => {
+            } => self.worker.call(|| match (toggle, &node) {
+                (Some(value), _) => {
                     self.publications
                         .action(&owner, &node, &path, ui::Action::Toggle(value), value)
                 }
-                None => self
+                (None, NodeId::Stable(Identity::Choice(_, key))) => self.publications.action(
+                    &owner,
+                    &node,
+                    &path,
+                    ui::Action::Choice,
+                    key.0.as_ref(),
+                ),
+                _ => self
                     .publications
                     .action(&owner, &node, &path, ui::Action::Button, ()),
             }),

@@ -791,6 +791,126 @@ fn stepper_drops_both_actions_when_its_gaps_consume_the_available_width() -> Res
 }
 
 #[test]
+fn segmented_requires_dense_string_options_and_keeps_actions_scoped_to_the_group() -> Result<()> {
+    let lua = vm()?;
+    let page: Function = lua
+        .load(
+            r##"
+        local a = {key="a", label="全部"}
+        local b = {key="b", label="待办"}
+        local function change() end
+        for _, opts in ipairs {
+            {a,b}, {key="",a,b}, {key=1,a,b}, {key="g",color="#oops",a,b},
+            {key="g",a}, {key="g",a,b,a,b,a},
+            {key="g",a,b,[9]=a}, {key="g",a,a}, {key="g",a,{key=1,label="空"}},
+            {key="g",a,{key="b",label=" "}}, {key="g",a,{key="b",label="空",disabled=0}},
+        } do
+            assert(not pcall(ui.segmented, "a", change, opts))
+        end
+        assert(not pcall(ui.segmented, 1, change, {key="g",{key="1",label="一"},b}))
+        assert(not pcall(ui.segmented, "missing", change, {key="g",a,b}))
+        assert(not pcall(ui.segmented, "a", nil, {key="g",a,b}))
+        return function(mode)
+            local row = ui.segmented("a", change, {key="g",color="#FF9F0A80",a,b})
+            local other = ui.segmented("a", change, {key="other",a,b})
+            local body = ui.vstack {row, other}
+            if mode == "nested" then body = ui.button(row, change) end
+            if mode == "hidden" then body = ui.hstack {opacity=0,row} end
+            if mode == "duplicate" then body = ui.hstack {row,row} end
+            return {compact={leading=row},minimal=row,expanded={size="l",bottom=body}}
+        end
+    "##,
+        )
+        .eval()?;
+    let (view, actions) = views(page.call("visible")?)?;
+    let layout = layout::expanded(&view, ExpandedTier::L, 500., &Monospace);
+    assert!(
+        matches!(&layout.primitives[0].paint, layout::Paint::Segmented(p, 2) if p.color == Some(Color::rgba(0xff9f0a80)))
+    );
+    let mut choices = layout.buttons();
+    let selected = choices.next().unwrap();
+    assert!(
+        actions
+            .get(&selected.id, &selected.path, Action::Choice, false)
+            .is_none()
+    );
+    let b = choices.next().unwrap();
+    let other = choices.nth(1).unwrap();
+    assert_ne!(b.id, other.id);
+    assert!(actions.get(&b.id, &b.path, Action::Choice, false).is_some());
+    assert!(
+        actions
+            .get(&other.id, &other.path, Action::Choice, false)
+            .is_some()
+    );
+    assert!(actions.get(&b.id, &b.path, Action::Slider, false).is_none());
+    assert!(actions.get(&b.id, &b.path, Action::Button, false).is_none());
+    let compact = layout::compact(&view, 500., CompactKind::Single, None, &Monospace);
+    assert!(
+        matches!(&compact.primitives[0].paint, layout::Paint::Text(t) if t.text.content.as_ref() == "全部")
+    );
+    for mode in ["nested", "hidden"] {
+        let (view, actions) = views(page.call(mode)?)?;
+        assert!(actions.get(&b.id, &b.path, Action::Choice, false).is_none());
+        let layout = layout::expanded(&view, ExpandedTier::L, 500., &Monospace);
+        assert!(!layout.buttons().any(|p| p.id == b.id));
+        if mode == "nested" {
+            assert_eq!(layout.buttons().count(), 1);
+            let label = &layout.primitives[1];
+            assert_eq!(label.rect.center(), layout.primitives[0].rect.center());
+            assert_eq!(label.rect.width, compact.primitives[0].rect.width);
+        }
+    }
+    assert!(views(page.call("duplicate")?).is_err());
+    Ok(())
+}
+
+#[test]
+fn segmented_rechecks_the_latest_slot_and_room_before_accepting_a_late_click() -> Result<()> {
+    let lua = vm()?;
+    let page: Function = lua
+        .load(
+            r#"
+        return function(mode)
+            local opts = {key="g", {key="a",label="A"}, {key="b",label="B"}}
+            if mode == "width" then opts.frame = {w=0} end
+            if mode == "height" then opts.frame = {h=6} end
+            if mode == "padding" then opts.padding = {x=2} end
+            local row = ui.segmented("a", function() end, opts)
+            if mode == "parent_w" then row = ui.hstack{frame={w=0}, ui.zstack{row}} end
+            if mode == "parent_h" then row = ui.vstack{frame={h=6}, row} end
+            if mode == "padding" then row = ui.hstack{frame={w=12}, padding={x=1}, row} end
+            if mode == "hgap" then row = ui.hstack{frame={w=14}, spacing=8, ui.spacer(), row} end
+            if mode == "vgap" then row = ui.vstack{frame={h=14}, spacing=4, ui.spacer(), row, ui.spacer()} end
+            if mode == "empty" then row = ui.hstack{frame={w=7}, spacing=8, ui.button(ui.vstack{ui.spacer()}, function() end), row} end
+            if mode == "overlay" then row = ui.zstack{frame={h=7}, spacing=8, ui.text("x"), row} end
+            if mode == "moved" then return {expanded={size="s", trailing=row}} end
+            return {expanded={size=mode == "small" and "s" or "m", bottom=row}}
+        end
+    "#,
+        )
+        .eval()?;
+    let (before, _) = views(page.call("visible")?)?;
+    let layout = layout::expanded(&before, ExpandedTier::M, 500., &Monospace);
+    let b = layout.buttons().nth(1).unwrap();
+    for mode in [
+        "width", "height", "parent_w", "parent_h", "padding", "hgap", "vgap", "small", "empty",
+        "overlay", "moved",
+    ] {
+        let (current, actions) = views(page.call(mode)?)?;
+        let visible = matches!(mode, "empty" | "overlay" | "moved");
+        let layout = layout::expanded(&current, current.expanded.size.into(), 500., &Monospace);
+        assert_eq!(layout.buttons().any(|p| p.id == b.id), visible, "{mode}");
+        assert_eq!(
+            actions.get(&b.id, &b.path, Action::Choice, false).is_some(),
+            visible,
+            "{mode}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn malformed_views_and_canvas_errors_leave_the_next_evaluation_usable() -> Result<()> {
     let lua = vm()?;
     lua.load(

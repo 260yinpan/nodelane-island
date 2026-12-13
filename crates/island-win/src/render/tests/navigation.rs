@@ -134,6 +134,84 @@ fn pager_readback_preserves_the_header_and_moves_only_the_active_mark() -> TestR
 }
 
 #[test]
+fn segmented_preview_moves_one_tint_and_keeps_the_disabled_label_dim() -> TestResult {
+    use island_core::{
+        activity::Presentation,
+        prefs::PreviewResponse,
+        view::{SegmentedOption, ViewKind},
+    };
+
+    let _apartment = Apartment::init()?;
+    let mut renderer = PreviewRenderer::new()?;
+    let accent = Color::rgb(0x64d2ff);
+    let labels = ["降噪", "通透", "自适应", "关闭"];
+    let track = over(bgra(Color::ISLAND_BG), Color::SURFACE_SUBTLE, 1.);
+    let selected = over(track, accent.accent_button_tints().0, 1.);
+    for scale in [1., 1.25, 1.5, 2.] {
+        let mut frames = Vec::new();
+        for (name, index) in [("segmented-before", 0), ("segmented-after", 3)] {
+            let row = View::new(ViewKind::Segmented {
+                value: labels[index].into(),
+                options: labels
+                    .map(|label| SegmentedOption {
+                        key: label.into(),
+                        label: label.into(),
+                        disabled: label == "自适应",
+                    })
+                    .into(),
+                color: None,
+                generation: 0,
+            })
+            .key("mode");
+            let response = PreviewResponse {
+                views: ActivityViews {
+                    expanded: ExpandedViews {
+                        leading: Some(View::symbol_with("Headphones", Some(24.), Some(accent))),
+                        center: Some(View::text("耳机模式", TextStyle::Title)),
+                        trailing: Some(View::text_with(
+                            labels[index],
+                            TextStyle::Label,
+                            Some(accent),
+                            None,
+                        )),
+                        bottom: Some(row),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                accent: Some(accent),
+            };
+            let image =
+                renderer.pixels(&response, Presentation::Expanded, None, scale, f32::MAX)?;
+            // 从展开体下边缘回推 M 档底行中心，排除不同 DPI 的阴影留白和取整差异。
+            let center = image.width as i32 / 2;
+            let bottom = (0..image.height as i32)
+                .rfind(|&y| pixel(&image, center, y)[3] == 255)
+                .unwrap();
+            let mid = bottom - (38. * scale) as i32;
+            for i in 0..4 {
+                let x = center + ((i as f32 - 1.5) * 83.5 * scale) as i32;
+                let bg = pixel(&image, x, mid - (12. * scale) as i32);
+                near(bg, if i == index { selected } else { track });
+                let ink = (x - 24..x + 24)
+                    .flat_map(|x| (mid - 8..mid + 8).map(move |y| (x, y)))
+                    .map(|(x, y)| pixel(&image, x, y)[2])
+                    .max()
+                    .unwrap();
+                assert!(if i == 2 {
+                    (40..110).contains(&ink)
+                } else {
+                    ink > 120
+                });
+            }
+            frames.push((name, image));
+        }
+        export(scale, frames)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn slider_readback_shows_the_thumb_only_during_drag() -> TestResult {
     let color = Color::SEMANTIC_POSITIVE;
     for scale in SCALES {

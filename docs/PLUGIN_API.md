@@ -304,6 +304,7 @@ local ui = island.ui
 | `ui.slider(v, on_commit, opts?)` | 可拖动滑块，数值限制在 `[0,1]`，可选 `color`，缺省用强调色。仅在 Expanded 内独立交互，在 Compact、Minimal 或按钮内显示为只读进度 |
 | `ui.toggle(value, on_change, opts?)` | 状态开关，`value` 必须是布尔值。可选 `color` 指定开启色，缺省用强调色。仅在 Expanded 内独立交互，在 Compact、Minimal 或按钮内只读 |
 | `ui.stepper(value, on_change, opts)` | 受控步进器。必填 `key`、`min`、`max`、`step`，可选 `color` 为读数着色。Expanded 左减右加，Compact、Minimal 或按钮内只显示读数 |
+| `ui.segmented(value, on_change, opts)` | 受控的分段单选。`opts` 包含组 `key`、可选 `color`（缺省用强调色）及连续排列的 2–4 个等宽选项。仅在 Expanded 内独立交互，在 Compact、Minimal 或按钮内显示当前标签 |
 | `ui.canvas(w, h, draw, opts?)` | 插件线程调用 `draw(g)` 记录本地 DIP 绘制指令。使用 `g:line(x1, y1, x2, y2, opts?)` 画线、`g:rect(x, y, w, h, opts?)` 填充圆角矩形、`g:path(points, opts?)` 描边、`g:fill(points, opts?)` 填充。点列中的每个点可写成 `{x=8, y=4}` 或 `{8, 4}`。指令可指定 `color`，描边可指定 `width`，矩形可指定 `corner`，路径可指定 `closed` |
 | `ui.button(child, on_click, opts?)` | 可选 `accent` 用于浅底。点击只在同一插件代次、同一呈现的最新 View 中按 Key 或树路径查找回调。用不同 Key 区分对象和操作，回调内通过 `act.state` 核对当前状态 |
 
@@ -415,6 +416,31 @@ act = island.activity {
     return {
       compact = { leading = ui.text("播放倍速"), trailing = rate },
       expanded = { size = "m", center = ui.text("播放倍速"), bottom = rate },
+    }
+  end,
+}
+```
+
+**分段选择**：组 `key` 在同一呈现内唯一，选项 `key` 在组内唯一。两者和 `label` 都是非空字符串；`value` 必须是某个选项的 `key`。`disabled = true` 保留该项宽度，允许显示为当前值，但不能选择。重排时保留 Key，切换操作对象时更换组 Key。
+
+单击或用 `Tab` / `Shift+Tab`、`←` / `→` 移焦后按 `Enter` / `Space`，仅在选择其他可用项时调用 `on_change(key)`。按同代最新快照核对组和选项，已选、禁用或已移除的选项不触发回调。通过 `act:set` 或 `a:update` 回传新值后，共用强调底才移向新选项；不回传即保留原值。切换选项不会结束 Alert。
+
+```lua
+local act
+act = island.activity {
+  id = "filter", state = { filter = "all" },
+  view = function(s)
+    return {
+      compact = { leading = ui.text("任务") },
+      expanded = { size = "m", center = ui.text("任务筛选"),
+        bottom = ui.segmented(s.filter, function(key)
+          act:set { filter = key }
+        end, {
+          key = "task-filter", color = "#64D2FF",
+          { key = "all", label = "全部" },
+          { key = "todo", label = "待办" },
+          { key = "done", label = "已完成", disabled = true },
+        }) },
     }
   end,
 }

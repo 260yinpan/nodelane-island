@@ -118,7 +118,10 @@ struct Track {
 }
 fn value(p: &Paint) -> f32 {
     match p {
-        Paint::Progress(p) | Paint::Slider(p) | Paint::Ring(p) => p.value.clamp(0., 1.),
+        Paint::Progress(p) | Paint::Slider(p) | Paint::Ring(p) | Paint::Segmented(p, _) => {
+            p.value.clamp(0., 1.)
+        }
+        Paint::Choice(option) => f32::from(option.selected),
         Paint::PageIndicator {
             index: Some(i),
             count,
@@ -234,6 +237,8 @@ impl Track {
             if reduced {
                 Preset::REDUCED_CONTENT
             } else if matches!(self.item.paint, Paint::Toggle(_)) {
+                Preset::MICRO
+            } else if matches!(self.item.paint, Paint::Segmented(..) | Paint::Choice(_)) {
                 Preset::MICRO
             } else if matches!(self.owner, Owner::Overflow(_))
                 || matches!(self.item.paint, Paint::Slider(_))
@@ -506,6 +511,16 @@ impl Content {
         }
     }
 
+    // 选中项仍可持有键盘焦点，但重复激活不产生点击。
+    pub fn can_select(&self, owner: &Owner, node: &NodeId) -> bool {
+        self.tracks.iter().any(|t| {
+            t.live
+                && &t.owner == owner
+                && &t.item.id == node
+                && matches!(&t.item.paint, Paint::Choice(o) if !o.selected && !o.disabled)
+        })
+    }
+
     // 用绘制时的实时几何换算指针，不能拿展开终点或上次的屏幕位置计算。
     pub fn slider(
         &mut self,
@@ -670,7 +685,9 @@ impl Content {
                         (Paint::Progress(_), Paint::Progress(_))
                         | (Paint::PageIndicator { .. }, Paint::PageIndicator { .. })
                         | (Paint::Ring(_), Paint::Ring(_))
-                        | (Paint::Slider(_), Paint::Slider(_)) => true,
+                        | (Paint::Slider(_), Paint::Slider(_))
+                        | (Paint::Segmented(..), Paint::Segmented(..))
+                        | (Paint::Choice(_), Paint::Choice(_)) => true,
                         (Paint::Toggle(a), Paint::Toggle(b)) => !reduced || a.value == b.value,
                         _ => false,
                     };
@@ -821,7 +838,10 @@ impl Content {
                         }
                         t.geom.target(local, p.radius);
                         // 其他 Activity 的重排不能让已提交、等待插件回传的滑块跳回旧值。
-                        if changed || !t.live || !matches!(p.paint, Paint::Slider(_)) {
+                        if matches!(p.paint, Paint::Segmented(..)) && (reduced || !progress) {
+                            // 降低动态效果或首次从锚点迁入时，强调底直接落位。
+                            t.progress.snap(value(&p.paint));
+                        } else if changed || !t.live || !matches!(p.paint, Paint::Slider(_)) {
                             t.progress.target = value(&p.paint);
                         }
                         t.item = p.clone();
@@ -977,11 +997,10 @@ impl Content {
         reduced: bool,
     ) {
         // 开关迁回只读的锚点后也要释放原来的悬停和按压。
-        for t in self
-            .tracks
-            .iter_mut()
-            .filter(|t| t.item.paint.interactive() || matches!(t.item.paint, Paint::Toggle(_)))
-        {
+        for t in self.tracks.iter_mut().filter(|t| {
+            t.item.paint.interactive()
+                || matches!(t.item.paint, Paint::Toggle(_) | Paint::Choice(_))
+        }) {
             let id = Some((&t.blob, &t.owner, &t.item.id));
             t.feedback.target = if t.live && id == press {
                 2.
@@ -992,8 +1011,10 @@ impl Content {
             };
             t.button_scale.target = if t.feedback.target == 2.
                 && !reduced
-                && matches!(t.item.paint, Paint::Button(_) | Paint::Toggle(_))
-            {
+                && matches!(
+                    t.item.paint,
+                    Paint::Button(_) | Paint::Toggle(_) | Paint::Choice(_)
+                ) {
                 0.94
             } else {
                 1.
@@ -1162,8 +1183,8 @@ impl Content {
             rect = scaled(rect, pivot, segment.scale.value);
             inherited_scale *= segment.scale.value;
         }
-        // 开关命中直接采样按压前的胶囊。逆算缩放会在像素中心恰落边界时丢失精度。
-        let scale = if hit_test && matches!(t.item.paint, Paint::Toggle(_)) {
+        // 开关和分段选项命中直接采样按压前的胶囊。逆算缩放会在像素中心恰落边界时丢失精度。
+        let scale = if hit_test && matches!(t.item.paint, Paint::Toggle(_) | Paint::Choice(_)) {
             t.scale.value
         } else {
             t.scale.value * t.button_scale.value
@@ -1289,6 +1310,8 @@ impl Content {
                     | Paint::Slider(_)
                     | Paint::Ring(_)
                     | Paint::Toggle(_)
+                    | Paint::Choice(_)
+                    | Paint::Segmented(..)
                     | Paint::PageIndicator { .. } => Some(t.progress.value.clamp(0., 1.)),
                     _ => None,
                 },
