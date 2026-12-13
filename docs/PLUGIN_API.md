@@ -298,7 +298,7 @@ local ui = island.ui
 | `ui.spacer(min?)` | 弹性空白 |
 | `ui.text(str, { style=, color=, lines=, transition= })` | `style` 对应视觉规格的字号阶梯：`label` `metric` `title` `subtitle` `kpi` `caption`（`metric` `kpi` `caption` 自带等宽数字）；`transition`：`numeric`（数字滚动）`blur`（模糊替换）`fade`（淡入缩放） |
 | `ui.image(src, { size=, corner= })` | `src`：插件内相对路径、`{ bytes = s }`、`{ hicon = ptr }`；均在插件线程即时通过 WIC 解码拷贝（`HICON` 调用后插件可立即释放） |
-| `ui.symbol(name, { size=, color=, badge= })` | 传内置语义名（见 `island.d.lua`）或单个 `Segoe Fluent Icons` 字形；未知名称报错。`size` 为正数字号。可选 `badge` 指定底色，按实际呈现使用封面尺寸、圆角与默认字号 |
+| `ui.symbol(name, { size=, color=, badge= })` | 传内置语义名（见 [IslandSymbolName](../sdk/lua/island.d.lua#L11)）或单个 `Segoe Fluent Icons` 字形；未知名称报错。`size` 为正数字号。可选 `badge` 指定底色，按实际呈现使用封面尺寸、圆角与默认字号 |
 | `ui.progress(v, { color= })` / `ui.ring(v, { color= })` | 线性 / 环形进度，`v ∈ [0,1]` |
 | `ui.slider(v, on_commit, opts?)` | 可拖动滑块，数值限制在 `[0,1]`，可选 `color`，缺省用强调色。仅在 Expanded 内独立交互，在 Compact、Minimal 或按钮内显示为只读进度 |
 | `ui.canvas(w, h, draw, opts?)` | 插件线程调用 `draw(g)` 记录本地 DIP 绘制指令。使用 `g:line(x1, y1, x2, y2, opts?)` 画线、`g:rect(x, y, w, h, opts?)` 填充圆角矩形、`g:path(points, opts?)` 描边、`g:fill(points, opts?)` 填充。点列中的每个点可写成 `{x=8, y=4}` 或 `{8, 4}`。指令可指定 `color`，描边可指定 `width`，矩形可指定 `corner`，路径可指定 `closed` |
@@ -307,6 +307,8 @@ local ui = island.ui
 通用选项为 `key`、`padding`、`frame = { w=, h= }`、`opacity`。长度以 DIP 计。`frame.w = "fill"` 在水平栈中与其他弹性项平分扣除固定内容和间距后的剩余宽度。View、快照和预览的颜色接受 `#RRGGBB` / `#RRGGBBAA`，原色保留；按钮浅底与强提醒描边透明度叠乘指定的 alpha。Settings 的 `color` 只接受六位 RGB。
 
 `padding = 4` 设置四边。`padding = {8, 4}` 和 `padding = {x=8, y=4}` 都将左右设为 8、上下设为 4。表中可用 `left`、`right`、`top`、`bottom` 单独覆盖对应边。
+
+图标与 `@icon`、偏好页共用同一组语义名。例如 `ui.symbol(saved and "HeartFill" or "Heart", { color = "#FF453A" })` 表示收藏状态，`ui.symbol("Sync", { size = 16 })` 表示同步。图标本身只显示状态，需要操作时放入按钮。
 
 **滑块提交**：常态与只读进度条相同，仅拖动时显示定位点。按下定位，拖动预览由宿主绘制，松手调用一次 `on_commit(value)`。键盘导航时用 `Tab` 移焦，`←` / `↓` 减少、`→` / `↑` 增加，每步 `0.01`，值改变即提交。`Esc`、失去捕获、换代或目标消失取消拖动。与按钮一样按最新快照解析回调，换对象时要换 `key`。拖动中同一目标可继续发布读数，松手后用下一份快照确认结果；拒绝时回传原值。
 
