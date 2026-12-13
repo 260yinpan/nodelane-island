@@ -684,6 +684,7 @@ fn digit_layer(d: &mut Desktop, which: usize, mask: bool) -> Result<(Pixels, Rec
         let selected = index == which;
         index += 1;
         if selected {
+            assert!(!c.baseline_stable, "滚动列须保留亚像素位移");
             window = Some(w);
             if !mask {
                 c.digit_window = None;
@@ -692,6 +693,45 @@ fn digit_layer(d: &mut Desktop, which: usize, mask: bool) -> Result<(Pixels, Rec
         selected
     })?;
     Ok((image, window.expect("rolling glyph")))
+}
+
+#[test]
+fn resting_text_snaps_only_its_baseline_while_moving_text_keeps_subpixels() -> Result<()> {
+    let mut d = Desktop::new(1.25, false)?;
+    d.activity(
+        "title",
+        1,
+        ActivityViews {
+            compact_leading: Some(View::text("H8", TextStyle::Title)),
+            ..Default::default()
+        },
+    );
+    d.settle();
+    d.capture(None)?;
+    // 在一个物理像素内平移。静止基线只有两个落点，运动和横向字距仍能表达中间位置。
+    for (vertical, moving) in [(true, false), (true, true), (false, false)] {
+        let mut samples = std::collections::HashSet::new();
+        for step in 0..=8 {
+            let image = paint_first_layer(&mut d, |c| {
+                assert!(c.baseline_stable);
+                c.baseline_stable = !moving;
+                let delta = step as f32 / (8. * 1.25);
+                if vertical {
+                    c.rect.y += delta;
+                } else {
+                    c.rect.x += delta;
+                }
+                true
+            })?;
+            samples.insert(image.bgra);
+        }
+        if vertical && !moving {
+            assert_eq!(samples.len(), 2);
+        } else {
+            assert!(samples.len() > 2);
+        }
+    }
+    Ok(())
 }
 
 #[test]

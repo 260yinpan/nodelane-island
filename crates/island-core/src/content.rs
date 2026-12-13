@@ -30,6 +30,8 @@ pub struct DrawCommand<'a> {
     pub scale: f32,
     /// 符号的当前字号，或切换到降低动态效果时冻结的文本字号（DIP）。
     pub font_size: Option<f32>,
+    /// 行框在簇的内容层内已纵向落位，绘制端可以对齐文字基线。
+    pub baseline_stable: bool,
     pub blur: f32,
     /// 已完成比例；不确定态为短条在可用行程中的位置，不代表完成度。
     pub progress: Option<f32>,
@@ -1562,6 +1564,12 @@ impl Content {
                 opacity: alpha,
                 scale: ink_scale,
                 font_size,
+                // 只看本行，避免同岛的进度、悬停等无关动效让静止文字来回变糊。
+                baseline_stable: ink_scale == 1.
+                    && !t.migrating
+                    && page.clip.is_none()
+                    && t.geom.y.is_settled()
+                    && body.raster_y_stable,
                 blur: t.blur.value.clamp(0., 1.) * 6.,
                 layout_size: Size::new(
                     t.item.rect.width * type_ratio,
@@ -1638,6 +1646,7 @@ impl Content {
                     let travel = (offset.abs() / TRAVEL).min(1.);
                     draw(DrawCommand {
                         glyph: Some(g.ch),
+                        baseline_stable: cmd.baseline_stable && (reduced || g.offset.is_settled()),
                         rect: if reduced {
                             window
                         } else {

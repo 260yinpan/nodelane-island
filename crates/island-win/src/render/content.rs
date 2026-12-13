@@ -45,6 +45,15 @@ fn color(c: Color, opacity: f32) -> D2D1_COLOR_F {
     }
 }
 
+// DirectWrite 只对齐静止行的纵向基线；保留横向字距和运动中的亚像素位置。
+fn text_options(stable: bool) -> D2D1_DRAW_TEXT_OPTIONS {
+    if stable {
+        D2D1_DRAW_TEXT_OPTIONS_CLIP
+    } else {
+        D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_NO_SNAP
+    }
+}
+
 fn rect(r: Rect) -> D2D_RECT_F {
     D2D_RECT_F {
         left: r.x,
@@ -484,10 +493,17 @@ impl Painter {
                     None,
                 );
             }
+            // 静止时直接用目标坐标，避免小数 DPI 下平移矩阵影响基线贴格。
+            let (x, y) = if scale == 1. {
+                self.dc.SetTransform(&Matrix3x2::identity());
+                (origin.0 / dpi, origin.1 / dpi)
+            } else {
+                (bounds.x, bounds.y)
+            };
             for (index, label) in menu.labels.iter().enumerate() {
                 let mut row = menu.row_rect(index);
-                row.x -= bounds.x;
-                row.y -= bounds.y;
+                row.x -= x;
+                row.y -= y;
                 let pressed = menu.pressed == Some(index);
                 if pressed || menu.selected == Some(index) {
                     let fill = if pressed {
@@ -510,7 +526,7 @@ impl Painter {
                     Vector2::new(row.x + menu.padding, row.center().1 - size.height * 0.5),
                     &layout,
                     self.ink(Color::TEXT_PRIMARY, 1.),
-                    D2D1_DRAW_TEXT_OPTIONS_NO_SNAP | D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    text_options(scale == 1.),
                 );
             }
         }
@@ -560,6 +576,17 @@ impl Painter {
         unsafe {
             let dc = self.dc.clone();
             dc.SetTransform(&Matrix3x2::identity());
+            // 未缩放时把实际原点交给 DirectWrite。用矩阵平移会在 125% 下多出亚像素相位。
+            let text_origin = |x, y, scale| {
+                if scale == 1. {
+                    Vector2::new(x, y)
+                } else {
+                    dc.SetTransform(
+                        &(Matrix3x2::scale(scale, scale) * Matrix3x2::translation(x, y)),
+                    );
+                    Vector2::zero()
+                }
+            };
             match c.paint {
                 Paint::Text(run) => {
                     let mut utf8 = [0; 4];
@@ -587,9 +614,7 @@ impl Painter {
                         r.center().0 - c.layout_size.width * c.scale * 0.5
                     };
                     let y = r.center().1 - c.scale * entry.size.height * 0.5;
-                    dc.SetTransform(
-                        &(Matrix3x2::scale(c.scale, c.scale) * Matrix3x2::translation(x, y)),
-                    );
+                    let origin = text_origin(x, y, c.scale);
                     let default = match run.text.style {
                         TextStyle::Subtitle => Color::TEXT_SECONDARY,
                         TextStyle::Caption => Color::TEXT_TERTIARY,
@@ -610,8 +635,8 @@ impl Painter {
                         let top = (entry.size.height - c.layout_size.height) * 0.5;
                         dc.PushAxisAlignedClip(
                             &rect(Rect::new(
-                                0.,
-                                top,
+                                origin.X,
+                                origin.Y + top,
                                 c.layout_size.width,
                                 c.layout_size.height,
                             )),
@@ -619,7 +644,9 @@ impl Painter {
                         );
                     }
                     if let Some(ink) = &entry.ink {
-                        for &(r, tint) in &ink.highlights {
+                        for &(mut r, tint) in &ink.highlights {
+                            r.x += origin.X;
+                            r.y += origin.Y;
                             dc.FillRoundedRectangle(
                                 &rounded(r, 3.0f32.min(r.width.min(r.height) * 0.5)),
                                 self.ink(tint.unwrap_or(foreground), c.opacity * 0.2),
@@ -630,10 +657,10 @@ impl Painter {
                         }
                     }
                     dc.DrawTextLayout(
-                        Vector2::zero(),
+                        origin,
                         &entry.layout,
                         self.ink(foreground, c.opacity),
-                        D2D1_DRAW_TEXT_OPTIONS_NO_SNAP | D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        text_options(c.baseline_stable),
                     );
                     if clip {
                         dc.PopAxisAlignedClip();
@@ -802,12 +829,10 @@ impl Painter {
                         .scale
                         .min(r.width / size.width.max(1.))
                         .min(r.height / size.height.max(1.));
-                    dc.SetTransform(
-                        &(Matrix3x2::scale(scale, scale)
-                            * Matrix3x2::translation(
-                                r.center().0 - size.width * scale * 0.5,
-                                r.center().1 - size.height * scale * 0.5,
-                            )),
+                    let origin = text_origin(
+                        r.center().0 - size.width * scale * 0.5,
+                        r.center().1 - size.height * scale * 0.5,
+                        scale,
                     );
                     let ink = if option.disabled {
                         self.ink(Color::TEXT_DISABLED, c.opacity)
@@ -815,10 +840,10 @@ impl Painter {
                         self.ink(Color::TEXT_PRIMARY, (0.72 + 0.28 * selection) * c.opacity)
                     };
                     dc.DrawTextLayout(
-                        Vector2::zero(),
+                        origin,
                         &layout,
                         ink,
-                        D2D1_DRAW_TEXT_OPTIONS_NO_SNAP | D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        text_options(c.baseline_stable && scale == 1.),
                     );
                 }
                 Paint::Progress(p) | Paint::Slider(p) => {

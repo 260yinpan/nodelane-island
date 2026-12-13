@@ -35,6 +35,7 @@ struct Sample {
     alpha: f32,
     scale: f32,
     font_size: Option<f32>,
+    baseline_stable: bool,
     blur: f32,
     glyph: Option<char>,
     window: Option<Rect>,
@@ -115,6 +116,7 @@ impl Host {
                         Paint::Symbol(_) => c.font_size.map(|size| size * c.scale),
                         _ => None,
                     },
+                    baseline_stable: c.baseline_stable,
                     blur: c.blur,
                     glyph: c.glyph,
                     window: c.digit_window,
@@ -657,6 +659,42 @@ fn fully_migrated_anchor_is_absorbed_only_in_full_motion_and_accepts_returning_c
         h.settle();
         assert_eq!(h.samples("value")[0].blob, BlobId::Anchor(Anchor::Dock));
     }
+}
+
+#[test]
+fn expanded_text_keeps_subpixels_until_the_returning_anchor_is_in_place() {
+    let mut h = Host::new(false);
+    let activity = |extra| {
+        let title = || Some(View::text("今日活动", TextStyle::Title).key("title"));
+        snapshot(
+            "a",
+            0,
+            None,
+            ActivityViews {
+                compact_leading: title(),
+                compact_trailing: extra,
+                expanded: ExpandedViews {
+                    center: title(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+    };
+    h.input(activity(None));
+    h.settle();
+    h.open();
+    h.settle();
+    let before = &h.samples("title")[0];
+    assert!(before.baseline_stable);
+    // 新增的符号留在锚点，展开体整体下移，标题自身的局部坐标不变。
+    h.input(activity(Some(View::symbol("Clock"))));
+    h.tick(32);
+    let during = &h.samples("title")[0];
+    assert!(during.rect.y > before.rect.y && !during.baseline_stable);
+    h.settle();
+    let after = &h.samples("title")[0];
+    assert!(after.rect.y > during.rect.y && after.baseline_stable);
 }
 
 #[test]

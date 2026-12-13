@@ -365,7 +365,7 @@
 1. **解析 SDF 抗锯齿**：在像素着色器中以屏幕空间梯度将标量场 `d_raw`（`L2`、`L_n` 或 metaball `smin`）归一化为物理像素有符号距离：`d_aa_px = d_raw / max(length(vec2(ddx(d_raw), ddy(d_raw))), 1e-4)`，覆盖率 `alpha = smoothstep(0.5, -0.5, d_aa_px)`（恒定 `1 物理像素` 过渡带，自适应 `100%–250%` DPI）。禁止硬阈值裁切或 8x MSAA 替代。
 2. **预乘 Alpha 管线**：DirectComposition 与 D3D11 严格使用 `DXGI_ALPHA_MODE_PREMULTIPLIED`；内描边、纯黑背景与离屏内容纹理在单次着色器内预乘合成，杜绝半透明黑边或白边噪点。
 3. **静止吸附与动画亚像素**：全部弹簧静止后，将 Island 中心 X 与顶边 Y 吸附至整数物理像素，使 `1px` 内描边锐利；运动中保持浮点亚像素坐标，确保 `60–240Hz` 丝滑无阶梯感。
-4. **图像与文字采样**：插件线程用 WIC 解码并按目标物理像素预缩放，Direct2D 绘制使用 `D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC`；DirectWrite 文字统一灰度抗锯齿（`D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE`）。
+4. **图像与文字采样**：插件线程用 WIC 解码并按目标物理像素预缩放，Direct2D 绘制使用 `D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC`；DirectWrite 文字统一灰度抗锯齿（`D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE`），由系统按字号选择笔画贴格方式。每行落位后仅将基线对齐物理像素，保留小数字距。迁移、缩放、翻页和数字滚动中的文字保留亚像素位置，同岛其他动效不改变静止行的采样。
 
 ---
 
