@@ -4,13 +4,13 @@ use crate::{
     arbiter::{Arbiter, Decision, Owner},
     digits::{Digits, TRAVEL},
     geometry::Point,
-    layout::{Layout, NodeId, Paint, Primitive, Slot, ViewPath, selector_track},
+    layout::{Layout, NodeId, PagerLayout, Paint, Primitive, Slot, ViewPath, selector_track},
     motion::{AxisTransform, BoxMotion, scaled, translated},
     scene::{Anchor, BlobId, Body, Presence},
     spring::{Limits, Spring},
     view::{Color, ContentTransition, Rect, Size},
 };
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 /// Draw in screen DIP, then mask by the owning cluster's SDF coverage. Cached text
 /// uses layout_size and the target style, including during a font-size migration.
@@ -43,6 +43,8 @@ pub struct DrawCommand<'a> {
     /// the top and bottom 4 DIP inside digit_window.
     pub glyph: Option<char>,
     pub digit_window: Option<Rect>,
+    /// 翻页视口在屏幕上的实际位置。数字和模糊效果也不能溢出本页。
+    pub page_clip: Option<Rect>,
 }
 
 fn font_size(paint: &Paint) -> Option<f32> {
@@ -109,11 +111,16 @@ struct Track {
     seen: bool,
     handoff: Option<Box<Handoff>>,
     fixed_center: Option<Point>,
+    exit_clip: Option<Rect>,
     migrating: bool,
 }
 fn value(p: &Paint) -> f32 {
     match p {
         Paint::Progress(p) | Paint::Slider(p) | Paint::Ring(p) => p.value.clamp(0., 1.),
+        Paint::PageIndicator {
+            index: Some(i),
+            count,
+        } => f32::from(*i) / f32::from(count - 1),
         _ => 0.,
     }
 }
@@ -162,6 +169,7 @@ impl Track {
             seen: true,
             handoff: None,
             fixed_center: None,
+            exit_clip: None,
             migrating: false,
         }
     }
@@ -294,12 +302,145 @@ pub(crate) struct ContentPlan<'a> {
     pub center: Point,
     pub accent: Color,
 }
+
+/// 展开体全局唯一，页内容和右侧指示器共用一个可打断的连续页坐标。
+pub(crate) struct Pager {
+    pub blob: BlobId,
+    pub owner: Owner,
+    pub layout: Arc<PagerLayout>,
+    pub index: u8,
+    pub position: Spring,
+    /// 起拖时的指针 Y（DIP）和连续页坐标。
+    pub drag_origin: Option<(f32, f32)>,
+}
+
+impl Pager {
+    pub fn last(&self) -> u8 {
+        self.layout.pages.len() as u8 - 1
+    }
+
+    pub fn travel(&self) -> f32 {
+        self.layout.viewport.height + 16.
+    }
+
+    fn progress(&self) -> f32 {
+        (self.position.value / f32::from(self.last().max(1))).clamp(0., 1.)
+    }
+
+    fn hidden(&self, item: &Primitive) -> bool {
+        item.page
+            .is_some_and(|i| (f32::from(i) - self.position.value).abs() >= 1.)
+    }
+
+    // 画面采样和中途退出共用相同的位移与透明度曲线。
+    fn sample(&self, distance: f32, reduced: bool) -> (f32, f32) {
+        if reduced {
+            (0., 1. - distance.abs())
+        } else {
+            (distance * self.travel(), 1. - distance * distance)
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Content {
     tracks: Vec<Track>,
+    pub pager: Option<Pager>,
 }
 
 impl Content {
+    /// 返回页结构是否改变，供输入层撤销旧手势。
+    fn sync_pager(&mut self, plans: &[ContentPlan<'_>], reduced: bool) -> bool {
+        let next = plans
+            .iter()
+            .find_map(|p| Some((p, p.layout.pager.as_ref()?)));
+        if self.pager.is_none() && next.is_none() {
+            return false;
+        }
+        let mut index = 0;
+        if let Some(old) = &mut self.pager {
+            if let Some((plan, layout)) = next
+                && plan.owner == &old.owner
+                && layout.node == old.layout.node
+                && layout.path == old.layout.path
+                && old.blob == plan.blob
+            {
+                if old.layout.pages == layout.pages {
+                    old.layout = layout.clone();
+                    return false;
+                }
+                // 增删或重排时跟随原页 Key；原页消失就取就近的有效页，并撤销旧手势。
+                let current = &old.layout.pages[usize::from(old.index)];
+                index = layout
+                    .pages
+                    .iter()
+                    .position(|id| id == current)
+                    .unwrap_or_else(|| usize::from(old.index).min(layout.pages.len() - 1))
+                    as u8;
+                // 可见页与目标页整体平移（例如首尾增页）时，仅换坐标原点，保留实时速度。
+                let shift = isize::from(index) - isize::from(old.index);
+                if old.layout.pages.iter().enumerate().all(|(i, key)| {
+                    (i as f32 - old.position.value).abs() >= 1.
+                        || layout.pages.get(i.wrapping_add_signed(shift)) == Some(key)
+                }) {
+                    self.tracks.retain_mut(|t| {
+                        if old.hidden(&t.item) {
+                            return false;
+                        }
+                        if let Some(page) = &mut t.item.page {
+                            *page = (isize::from(*page) + shift) as u8;
+                        }
+                        true
+                    });
+                    old.position.value += shift as f32;
+                    old.position.target = f32::from(index);
+                    old.index = index;
+                    old.drag_origin = None;
+                    old.layout = layout.clone();
+                    return true;
+                }
+            }
+            // 收起、换主或可见页被拆散：把两页的实时状态交回各自的退场弹簧，不能取整跳页。
+            self.tracks.retain_mut(|t| {
+                if let Some(page) = t.item.page.take() {
+                    let distance = f32::from(page) - old.position.value;
+                    if distance.abs() >= 1. {
+                        return false;
+                    }
+                    let (offset, opacity) = old.sample(distance, reduced);
+                    t.alpha.value *= opacity;
+                    if offset != 0. {
+                        let y = t.geom.y;
+                        t.geom.y = Spring::with_velocity(
+                            y.value + offset,
+                            y.target + offset,
+                            y.velocity() - old.position.velocity() * old.travel(),
+                        );
+                        t.exit_clip = Some(old.layout.viewport);
+                    }
+                }
+                if t.live && matches!(t.item.paint, Paint::PageIndicator { index: None, .. }) {
+                    t.progress.snap(old.progress());
+                }
+                true
+            });
+        }
+        self.pager = next.map(|(plan, layout)| Pager {
+            blob: plan.blob,
+            owner: plan.owner.clone(),
+            layout: layout.clone(),
+            index,
+            position: Spring::new(f32::from(index)),
+            drag_origin: None,
+        });
+        true
+    }
+
+    pub fn current_page(&self, p: &Primitive) -> bool {
+        p.page
+            .is_none_or(|i| self.pager.as_ref().is_some_and(|s| s.index == i))
+    }
+
     pub fn move_to_monitor(&mut self, bodies: &[Body]) {
         self.tracks.retain_mut(|track| {
             let source_survives = bodies.iter().any(|b| b.id == track.blob);
@@ -323,6 +464,7 @@ impl Content {
     }
 
     pub fn discard_expansion(&mut self) {
+        self.pager = None;
         self.tracks.retain(|t| {
             !matches!(t.blob, BlobId::Expanded(_))
                 && !t
@@ -357,6 +499,7 @@ impl Content {
                 && t.blob == body.id
                 && &t.owner == owner
                 && &t.item.id == node
+                && self.current_page(&t.item)
                 && t.item.path.same_scope(path)
                 && matches!(t.item.paint, Paint::Slider(_))
                 && t.handoff.is_none()
@@ -420,7 +563,12 @@ impl Content {
         now: Duration,
         reduced: bool,
         blur: Option<BlobId>,
-    ) {
+    ) -> bool {
+        let pages_changed = self.sync_pager(plans, reduced);
+        // 隐藏页只保留最新快照，跳过入场、旧墨迹退场和数字滚动，不能为不可见的变化续帧。
+        if let Some(pager) = &self.pager {
+            self.tracks.retain(|t| !pager.hidden(&t.item));
+        }
         let owners: HashSet<_> = self
             .tracks
             .iter()
@@ -441,11 +589,23 @@ impl Content {
                     plan.center.x - layout.size.width * 0.5,
                     plan.center.y - layout.size.height * 0.5,
                 );
+                if self.pager.as_ref().is_some_and(|pager| pager.hidden(p)) {
+                    let mut t = Track::new(plan, p, local, Effect::Expanded, now, reduced);
+                    t.alpha.snap(p.opacity);
+                    t.scale.snap(1.);
+                    t.blur.snap(0.);
+                    t.start = None;
+                    next.push(t);
+                    continue;
+                }
                 // 路径包含 Slot，只能在同一 Presentation 内续接；跨呈现须有显式 Key。
+                let into_page = p.page.is_some() && self.current_page(p);
                 let same = |t: &Track| {
                     !t.seen
                         && t.owner == *owner
                         && t.item.id == p.id
+                        && (t.item.page == p.page
+                            || into_page && t.item.page.is_none() && t.blob == *blob)
                         && (t.blob == *blob || matches!(owner, Owner::Activity(_)))
                 };
                 let index = self
@@ -484,6 +644,7 @@ impl Content {
                         (Paint::Progress(_), Paint::Progress(_))
                             | (Paint::Ring(_), Paint::Ring(_))
                             | (Paint::Slider(_), Paint::Slider(_))
+                            | (Paint::PageIndicator { .. }, Paint::PageIndicator { .. })
                     );
                     let migration = moved
                         && (matches!(t.blob, BlobId::Expanded(_))
@@ -563,6 +724,7 @@ impl Content {
                             returning.accent = plan.accent;
                             returning.geom.target(local, p.radius);
                             returning.item = p.clone();
+                            returning.exit_clip = None;
                             returning.fixed_center = None;
                             returning.alpha.target = p.opacity;
                             returning.scale.target = 1.;
@@ -635,6 +797,7 @@ impl Content {
                             t.progress.target = value(&p.paint);
                         }
                         t.item = p.clone();
+                        t.exit_clip = None;
                         if !t.live {
                             t.effect = fx;
                             t.start = None;
@@ -682,6 +845,7 @@ impl Content {
             };
         }
         self.tracks.append(&mut next);
+        pages_changed
     }
 
     fn freeze_migrations(&mut self, bodies: &[Body]) {
@@ -809,16 +973,22 @@ impl Content {
             .min()
     }
     pub fn settled(&self, fullscreen: bool) -> bool {
-        self.tracks
-            .iter()
-            .filter(|t| !fullscreen || t.blob.fullscreen_visible())
-            .all(Track::settled)
+        self.pager.as_ref().is_none_or(|p| p.position.is_settled())
+            && self
+                .tracks
+                .iter()
+                .filter(|t| !fullscreen || t.blob.fullscreen_visible())
+                .all(Track::settled)
     }
     pub fn blob_settled(&self, blob: &BlobId, now: Duration) -> bool {
-        self.tracks
-            .iter()
-            .filter(|t| t.blob == *blob || t.handoff.as_ref().is_some_and(|h| h.blob == *blob))
-            .all(|t| t.settled() && t.start.is_none_or(|at| now < at))
+        self.pager
+            .as_ref()
+            .is_none_or(|p| p.blob != *blob || p.position.is_settled())
+            && self
+                .tracks
+                .iter()
+                .filter(|t| t.blob == *blob || t.handoff.as_ref().is_some_and(|h| h.blob == *blob))
+                .all(|t| t.settled() && t.start.is_none_or(|at| now < at))
     }
 
     /// Screen bounds which the moving source mask still needs to cover.
@@ -872,6 +1042,16 @@ impl Content {
         bodies: &[Body],
         departing: Option<(Anchor, AxisTransform)>,
     ) {
+        if let Some(p) = &mut self.pager {
+            let preset = if reduced {
+                Preset::REDUCED_CONTENT
+            } else if p.drag_origin.is_some() {
+                Preset::DRAG
+            } else {
+                Preset::WHEEL
+            };
+            p.position.advance(dt, preset, Limits::NORMALIZED);
+        }
         let expanded = departing.and_then(|(a, before)| {
             bodies
                 .iter()
@@ -958,13 +1138,41 @@ impl Content {
         reduced: bool,
         mut draw: impl FnMut(DrawCommand<'a>),
     ) {
-        let (_, _, sy) = body.transform(reduced);
+        let (center, sx, sy) = body.transform(reduced);
         for t in self.tracks.iter().filter(|t| t.blob == body.id) {
             let fill = if t.migrating { 1. } else { body.opacity.value };
             let mut alpha = (fill * body.hidden.value * t.alpha.value).clamp(0., 1.);
             if alpha <= 0. {
                 continue;
             }
+            let mut viewport = t.exit_clip;
+            let mut offset_y = 0.;
+            let mut on_page = true;
+            if let Some(index) = t.item.page {
+                let Some(pager) = &self.pager else { continue };
+                let distance = f32::from(index) - pager.position.value;
+                if distance.abs() >= 1. {
+                    continue;
+                }
+                // 翻页中途的两页都不可点击，避免把一次点击交给经过指针的操作。
+                on_page =
+                    index == pager.index && pager.drag_origin.is_none() && distance.abs() < 0.02;
+                let (offset, opacity) = pager.sample(distance, reduced);
+                alpha *= opacity;
+                if offset != 0. {
+                    offset_y = offset * sy;
+                    viewport = Some(pager.layout.viewport);
+                }
+            }
+            let page_clip = viewport.map(|rect| {
+                let v = rect.outset(8.);
+                Rect::new(
+                    center.x + v.x * sx,
+                    center.y + v.y * sy,
+                    v.width * sx,
+                    v.height * sy,
+                )
+            });
             let mut thumb_radius = 0.;
             let (mut rect, scale) = if matches!(t.owner, Owner::Overflow(_))
                 && matches!(t.item.paint, Paint::Progress(_))
@@ -979,6 +1187,7 @@ impl Content {
             } else {
                 self.sample(t, body, reduced)
             };
+            rect.y += offset_y;
             // 滑块只沿中心线增厚，长度和命中映射不随按压缩放。
             let mut radius = t.geom.radius.value * scale;
             if matches!(t.item.paint, Paint::Slider(_)) {
@@ -1027,11 +1236,16 @@ impl Content {
                     t.item.rect.width * type_ratio,
                     t.item.rect.height * type_ratio,
                 ),
-                progress: matches!(
-                    t.item.paint,
-                    Paint::Progress(_) | Paint::Slider(_) | Paint::Ring(_)
-                )
-                .then(|| t.progress.value.clamp(0., 1.)),
+                progress: match t.item.paint {
+                    Paint::PageIndicator { index: None, .. } if t.live => {
+                        self.pager.as_ref().map(Pager::progress)
+                    }
+                    Paint::Progress(_)
+                    | Paint::Slider(_)
+                    | Paint::Ring(_)
+                    | Paint::PageIndicator { .. } => Some(t.progress.value.clamp(0., 1.)),
+                    _ => None,
+                },
                 thumb_radius,
                 button_feedback: if t.item.path.slot == Slot::Overflow {
                     body.segments
@@ -1041,13 +1255,18 @@ impl Content {
                 } else {
                     t.feedback.value.clamp(0., 2.)
                 },
-                interactive: t.live
+                interactive: on_page
+                    && t.live
                     && t.handoff.is_none()
+                    // 新动作至少淡入到自身目标的一半后才接管鼠标与键盘，不把旧画面的输入交给它。
+                    && (!t.item.paint.interactive()
+                        || t.item.opacity > 0. && alpha >= t.item.opacity * 0.5)
                     && body.presence == Presence::Live
                     && body.hidden.target > 0.,
                 migrating: t.migrating,
                 glyph: None,
                 digit_window: None,
+                page_clip,
             };
             if t.digits.columns.is_empty() {
                 draw(cmd);

@@ -11,9 +11,9 @@ pub(crate) use options::color;
 pub(crate) use tree::{Actions, validate_alert, views};
 
 use island_core::view::{
-    ContentTransition, Progress, Stack, Symbol, SymbolId, Text, TextStyle, ViewKind,
+    ContentTransition, MAX_PAGES, Progress, Stack, Symbol, SymbolId, Text, TextStyle, ViewKind,
 };
-use mlua::{AnyUserData, Error, Lua, Result, Table};
+use mlua::{AnyUserData, Error, Lua, Result, Table, Value};
 use options::{Finite, Options};
 use std::path::Path;
 use tree::leaf;
@@ -47,6 +47,32 @@ pub(crate) fn install(lua: &Lua, source_dir: &Path, generation: u64) -> Result<T
         })?,
     )?;
     ui.set("text", lua.create_function(text)?)?;
+    ui.set(
+        "pager",
+        lua.create_function(move |lua, args| tree::pager(lua, args, generation))?,
+    )?;
+    ui.set(
+        "page_indicator",
+        lua.create_function(|lua, (page, count, opts): (Value, Value, Options)| {
+            // 页码按 Lua 原始整数校验，避免转成 DIP 后小数被舍入为合法下标。
+            if let (Value::Integer(page), Value::Integer(count)) = (page, count)
+                && (1..=MAX_PAGES.into()).contains(&count)
+                && (1..=count).contains(&page)
+            {
+                return leaf(
+                    lua,
+                    &opts,
+                    ViewKind::PageIndicator {
+                        index: page as u8 - 1,
+                        count: count as u8,
+                    },
+                );
+            }
+            Err(Error::runtime(
+                "page_indicator requires integers 1 <= page <= count <= 8",
+            ))
+        })?,
+    )?;
     ui.set(
         "symbol",
         lua.create_function(|lua, (name, opts): (String, Options)| {

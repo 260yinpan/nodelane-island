@@ -2,7 +2,7 @@ use super::options::Options;
 use island_core::{
     activity::{ActivityViews, ExpandedSize, ExpandedViews, Presentation},
     layout::{Identity, NodeId, Slot, ViewPath},
-    view::{Align, Color, Common, Key, Stack, View, ViewKind},
+    view::{Align, Color, Common, Key, MAX_PAGES, Stack, View, ViewKind},
 };
 use mlua::{AnyUserData, Error, FromLua, Function, Lua, Result, Table, Value};
 use std::collections::HashSet;
@@ -21,6 +21,7 @@ enum Kind {
         spacing: f32,
         align: Align,
     },
+    Pager(u64),
     Button(Option<Color>, u64),
 }
 
@@ -39,7 +40,7 @@ fn view_arg(value: AnyUserData) -> Result<AnyUserData> {
     }
 }
 
-pub(super) fn stack(lua: &Lua, args: Table, build: fn(Stack) -> ViewKind) -> Result<AnyUserData> {
+fn children(lua: &Lua, args: &Table) -> Result<Table> {
     let mut items = Vec::with_capacity(args.raw_len());
     args.for_each(|key: Value, value: Value| {
         if let Value::Integer(index) = key {
@@ -52,6 +53,24 @@ pub(super) fn stack(lua: &Lua, args: Table, build: fn(Stack) -> ViewKind) -> Res
     for (index, (_, child)) in items.into_iter().enumerate() {
         children.raw_set(index + 1, child)?;
     }
+    Ok(children)
+}
+
+pub(super) fn pager(lua: &Lua, args: Table, generation: u64) -> Result<AnyUserData> {
+    let pages = children(lua, &args)?;
+    if !(1..=usize::from(MAX_PAGES)).contains(&pages.raw_len()) {
+        return Err(Error::runtime("pager requires 1–8 pages"));
+    }
+    let element = lua.create_any_userdata(Element {
+        common: Options(Some(args)).common()?,
+        kind: Kind::Pager(generation),
+    })?;
+    element.set_user_value(pages)?;
+    Ok(element)
+}
+
+pub(super) fn stack(lua: &Lua, args: Table, build: fn(Stack) -> ViewKind) -> Result<AnyUserData> {
+    let children = children(lua, &args)?;
     let opts = Options(Some(args));
     let element = lua.create_any_userdata(Element {
         common: opts.common()?,
@@ -116,6 +135,7 @@ struct Snapshot {
     actions: Actions,
     path: Vec<usize>,
     keys: HashSet<Key>,
+    pager: bool,
 }
 
 impl Snapshot {
@@ -164,26 +184,46 @@ impl Snapshot {
                 function: value.nth_user_value(2)?,
             });
         }
+        if matches!(element.kind, Kind::Pager(_)) {
+            if self.pager || !self.path.is_empty() || slot.presentation() != Presentation::Expanded
+            {
+                return Err(Error::runtime(
+                    "pager must be the root of one Expanded Slot",
+                ));
+            }
+            self.pager = true;
+        }
+        let mut children = || -> Result<Vec<View>> {
+            let items: Table = value.user_value()?;
+            let mut children = Vec::with_capacity(items.raw_len());
+            for (i, child) in items.sequence_values().enumerate() {
+                self.path.push(i);
+                children.push(self.node(child?, slot, child_parent, sliders)?);
+                self.path.pop();
+            }
+            Ok(children)
+        };
         let kind = match &element.kind {
             Kind::Leaf(kind) => kind.clone(),
+            Kind::Pager(generation) => {
+                let pages = children()?;
+                if !pages.iter().all(content) {
+                    return Err(Error::runtime("pager pages require content"));
+                }
+                ViewKind::Pager {
+                    pages,
+                    generation: *generation,
+                }
+            }
             Kind::Stack {
                 build,
                 spacing,
                 align,
-            } => {
-                let items: Table = value.user_value()?;
-                let mut children = Vec::with_capacity(items.raw_len());
-                for (i, child) in items.sequence_values().enumerate() {
-                    self.path.push(i);
-                    children.push(self.node(child?, slot, child_parent, sliders)?);
-                    self.path.pop();
-                }
-                build(Stack {
-                    children,
-                    spacing: *spacing,
-                    align: *align,
-                })
-            }
+            } => build(Stack {
+                children: children()?,
+                spacing: *spacing,
+                align: *align,
+            }),
             Kind::Button(accent, generation) => {
                 self.path.push(0);
                 let child = self.node(value.user_value()?, slot, child_parent, false)?;
@@ -223,6 +263,9 @@ pub(crate) fn views(table: Table) -> Result<(ActivityViews, Actions)> {
         trailing: tree.slot(&expanded, "trailing", Slot::Trailing)?,
         bottom: tree.slot(&expanded, "bottom", Slot::Bottom)?,
     };
+    if expanded.size == ExpandedSize::S && expanded.bottom.as_ref().is_some_and(is_pager) {
+        return Err(Error::runtime("Expanded-S has no bottom Slot for pager"));
+    }
     Ok((
         ActivityViews {
             compact_leading,
@@ -234,22 +277,39 @@ pub(crate) fn views(table: Table) -> Result<(ActivityViews, Actions)> {
     ))
 }
 
+fn is_pager(view: &View) -> bool {
+    matches!(view.kind, ViewKind::Pager { .. })
+}
+
+// 只验证结构，不根据颜色、透明度或文案猜测作者意图。
+fn content(view: &View) -> bool {
+    match &view.kind {
+        ViewKind::Spacer { .. } | ViewKind::PageIndicator { count: 1, .. } => false,
+        ViewKind::HStack(s) | ViewKind::VStack(s) | ViewKind::ZStack(s) => {
+            s.children.iter().any(content)
+        }
+        ViewKind::Button { child, .. } => content(child),
+        ViewKind::Text(t) => !t.content.is_empty(),
+        ViewKind::Canvas(c) => !c.ops.is_empty(),
+        _ => true,
+    }
+}
+
 // 用户可随时切换打扰等级；发布和预览都必须有对应内容，不能从另一种呈现拼凑。
 pub(crate) fn validate_alert(views: &ActivityViews) -> Result<()> {
-    // 只验证结构，不根据颜色、透明度或文案猜测作者意图。
-    fn content(view: &View) -> bool {
-        match &view.kind {
-            ViewKind::Spacer { .. } => false,
-            ViewKind::HStack(s) | ViewKind::VStack(s) | ViewKind::ZStack(s) => {
-                s.children.iter().any(content)
-            }
-            ViewKind::Button { child, .. } => content(child),
-            ViewKind::Text(t) => !t.content.is_empty(),
-            ViewKind::Canvas(c) => !c.ops.is_empty(),
-            _ => true,
-        }
-    }
     let expanded = &views.expanded;
+    if [
+        &expanded.leading,
+        &expanded.center,
+        &expanded.trailing,
+        &expanded.bottom,
+    ]
+    .into_iter()
+    .flatten()
+    .any(is_pager)
+    {
+        return Err(Error::runtime("pager requires an Activity"));
+    }
     let compact = [&views.compact_leading, &views.compact_trailing]
         .into_iter()
         .flatten()

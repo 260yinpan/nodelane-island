@@ -332,6 +332,53 @@ fn slider_action_expires_when_the_same_key_becomes_read_only() -> Result<()> {
 }
 
 #[test]
+fn pager_limits_and_scope_are_checked_before_publication() -> Result<()> {
+    let lua = vm()?;
+    lua.load(
+        r#"
+        local pages = {}
+        for i = 1, 8 do pages[i] = ui.text(tostring(i)) end
+        full = ui.pager(pages)
+        pages[9] = pages[1]
+        assert(not pcall(ui.pager, pages))
+        assert(not pcall(ui.pager, {}))
+        assert(not pcall(ui.pager, {true}))
+        assert(not pcall(ui.page_indicator, 0, 3))
+        assert(not pcall(ui.page_indicator, 2, 1))
+        assert(not pcall(ui.page_indicator, 1.5, 2))
+        assert(not pcall(ui.page_indicator, 1.00000001, 2))
+        assert(not pcall(ui.page_indicator, 2, 3.5))
+        assert(not pcall(ui.page_indicator, 1, 9))
+    "#,
+    )
+    .exec()?;
+    for bad in [
+        "{minimal=full}",
+        "{compact={leading=full}}",
+        "{expanded={size='s',bottom=full}}",
+        "{expanded={center=ui.hstack{full}}}",
+        "{expanded={center=full,bottom=full}}",
+        "{expanded={center=ui.pager{full}}}",
+        "{expanded={bottom=ui.pager{ui.text(''),ui.text('next')}}}",
+    ] {
+        assert!(views(lua.load(bad).eval()?).is_err(), "{bad}");
+    }
+    let (v, _) = views(lua.load(
+        "{compact={leading=ui.text('top')},expanded={bottom=full,trailing=ui.page_indicator(1,1)}}"
+    ).eval()?)?;
+    assert!(super::validate_alert(&v).is_err());
+    let layout = layout::expanded(&v, ExpandedTier::M, 500., &Monospace);
+    assert_eq!(layout.primitives.len(), 9);
+    assert_eq!(layout.primitives[7].page, Some(7));
+    let (v, _) = views(
+        lua.load("{expanded={trailing=ui.page_indicator(2,3)}}")
+            .eval()?,
+    )?;
+    assert_eq!(v.expanded.trailing, Some(View::page_indicator(1, 3)));
+    Ok(())
+}
+
+#[test]
 fn malformed_views_and_canvas_errors_leave_the_next_evaluation_usable() -> Result<()> {
     let lua = vm()?;
     lua.load(

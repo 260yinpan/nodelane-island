@@ -279,7 +279,7 @@ Alert 的 `view` 可以传表或返回表的函数。`a:update` 只替换提供�
 
 - **Activity** 各呈现可选。**Alert 发布、更新后的快照和预览**必须同时有 Compact 与 Expanded 内容：Compact 至少提供一侧，Expanded 至少提供一个可用 Slot。空容器、占位空白、空字符串和无绘制指令的画布不算内容。`peek` 用 Compact，`banner` / `prominent` 用 Expanded。缺项报错，更新失败保留原快照。
 - **迁移**：同一 Activity 的锚点与展开体之间，只按相同的显式 `key` 和带 Key 容器内的相对子路径迁移。需要同时显示两份时不要共用 Key。重复 Key 只有树序第一项获得稳定身份，详见 [ADR-0008](adr/0008-display-model-channels-attached-expansion.md#附着展开与液态迁移)。
-- **多页操作**：用 `state` 切换 `view` 即可（如播控 ↔ 播放列表），`size` 可随之切换档位，宿主负责形变。
+- **多页操作**：在同一档位内上下翻页用 `ui.pager`。要切换整个展开体或改变 `size`，用 `state` 切换 `view`，宿主负责形变。
 - **拖动与无缝融合**：多个 Activity 在 Dock 或桌面任意位置的 Detached Blob 中会自动无缝融合成单条连续胶囊（超宽时低 Priority 项自动以 `minimal` 单元同舱呈现）。用户可以把 `always` 或临时显示中的 `on_demand` Activity 单独拖出，或在桌面任意位置与其他 Detached Blob 无缝合体。宿主为每个 Detached Blob 持久化 Placement，其中包含 Activity 排列顺序。插件对此零感知，也不能读取或设置位置。Alert 不可拖动。
 - **Presentation 变化**：`island.on("presentation", fn(id, p))` 在 Activity 的 Presentation 变化时回调，`p` 取 `"compact" | "minimal" | "expanded"`，不可见时（排队、Hidden、`off`）为 `nil`，便于插件只在展开时加载重资源。热重载保留可见 Activity 时，新一代会收到它当前的 Presentation。
 
@@ -293,6 +293,8 @@ local ui = island.ui
 |---|---|
 | `ui.hstack{ spacing=, align=, ...children }` | 水平栈 |
 | `ui.vstack{ ... }` / `ui.zstack{ ... }` | 垂直栈 / 层叠 |
+| `ui.pager{ key=, ...pages }` | 同一 Activity 的 Expanded 内最多一个，须直接放在 Slot 根部。按顺序提供 1–8 个有内容的 View，自动在展开体右侧显示页码指示器。S 无 `bottom`，Alert 不支持分页 |
+| `ui.page_indicator(page, count, opts?)` | 独立的只读竖排页码指示器，适合插件自行管理页面的场景。两个参数均为整数，`1 ≤ page ≤ count ≤ 8`。单页不占空间 |
 | `ui.spacer(min?)` | 弹性空白 |
 | `ui.text(str, { style=, color=, lines=, transition= })` | `style` 对应视觉规格的字号阶梯：`label` `metric` `title` `subtitle` `kpi` `caption`（`metric` `kpi` `caption` 自带等宽数字）；`transition`：`numeric`（数字滚动）`blur`（模糊替换）`fade`（淡入缩放） |
 | `ui.image(src, { size=, corner= })` | `src`：插件内相对路径、`{ bytes = s }`、`{ hicon = ptr }`；均在插件线程即时通过 WIC 解码拷贝（`HICON` 调用后插件可立即释放） |
@@ -323,6 +325,31 @@ act = island.activity {
   end,
 }
 ```
+
+**上下分页**：滚轮、触控板纵向滚动或在展开体上向上拖动进入下一页，反向回上一页。键盘导航用 `PageUp` / `PageDown`，未聚焦滑块时也可用 `↑` / `↓`。从滑块上按下始终调整进度；从普通按钮起拖只翻页。`Esc` 或失去捕获取消拖动。到达首尾后不循环。
+
+```lua
+local ui = island.ui
+island.activity {
+  id = "transfer",
+  view = function()
+    return {
+      compact = { leading = ui.text("传输") },
+      expanded = {
+        center = ui.text("离线地图", { style = "title" }),
+        bottom = ui.pager {
+          key = "details",
+          ui.progress(0.64, { key = "progress" }),
+          ui.text("已下载 64 MB / 100 MB", { key = "summary" }),
+        },
+      },
+    }
+  end,
+}
+-- 自行切换整页时，可将 ui.page_indicator(2, 3) 放在 trailing。
+```
+
+宿主预排所有页，只让当前页的动作参与交互。翻页不调用 Lua，也不改变 Presentation。给每页根 View 独立的 `key`，重排后跟随当前 Key；缺省按位置，删除当前页后选原位置或末页。更换分页器 Key、重载插件或收起后重新展开从第一页开始。跨 Compact 与 Expanded 迁移的元素放在固定 Slot，分页内容不参与迁移。
 
 ## 可选呈现模块
 

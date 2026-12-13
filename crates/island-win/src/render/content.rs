@@ -504,6 +504,23 @@ impl Painter {
                 Paint::Button(accent) => {
                     dc.FillRoundedRectangle(&rounded(r, c.radius), self.surface(*accent, c));
                 }
+                Paint::PageIndicator { count, .. } => {
+                    // 伸长量在相邻两点间交接，整列始终居中，点间净距不跳动。
+                    let last = f32::from(count - 1);
+                    let position = c.progress.unwrap_or_default() * last;
+                    let unit = (r.width / 4.).min(r.height / (12. + 9. * last));
+                    let mut y = r.center().1 - (12. + 9. * last) * unit * 0.5;
+                    for i in 0..*count {
+                        let weight = (1. - (position - f32::from(i)).abs()).max(0.);
+                        let height = (4. + 8. * weight) * unit;
+                        let dot = Rect::new(r.center().0 - 2. * unit, y, 4. * unit, height);
+                        dc.FillRoundedRectangle(
+                            &rounded(dot, 2. * unit),
+                            self.ink(Color::TEXT_PRIMARY, c.opacity * (0.25 + 0.75 * weight)),
+                        );
+                        y += height + 5. * unit;
+                    }
+                }
                 Paint::Progress(p) | Paint::Slider(p) => {
                     let track = if matches!(c.paint, Paint::Slider(_)) {
                         self.surface(None, c)
@@ -708,6 +725,11 @@ impl Painter {
             ..r
         };
         let r = local(c.rect);
+        let page = c.page_clip.map(local);
+        let pad = 3. * c.blur + 1.;
+        if page.is_some_and(|v| r.bottom() + pad <= v.y || r.y - pad >= v.bottom()) {
+            return Ok(());
+        }
         let target = layers.target(index);
         // SAFETY: The scratch bitmap is a source only after switching back to the
         // content target. Blur is applied before the fixed screen-space digit mask.
@@ -729,14 +751,30 @@ impl Painter {
                 None
             };
             self.dc.SetTransform(&Matrix3x2::identity());
+            if let Some(clip) = page {
+                self.dc
+                    .PushAxisAlignedClip(&rect(clip), D2D1_ANTIALIAS_MODE_ALIASED);
+            }
             let mask = c.digit_window.map(local);
-            if let Some(w) = mask {
-                let pad = 3. * c.blur + 1.;
+            let mut pushed = 0;
+            if let Some(w) = mask.or(page) {
+                // 翻页只在墨迹碰到视口边缘时复用数字渐隐画刷，页内不增加合成层。
                 let bounds = Rect::new(w.x - pad, w.y, w.width + 2. * pad, w.height);
-                for (brush, start, end) in [
-                    (&self.fade[0], w.y, w.y + 4.),
-                    (&self.fade[1], w.bottom(), w.bottom() - 4.),
+                let top = page.map_or(w.y, |v| v.y.max(w.y));
+                let bottom = page.map_or(w.bottom(), |v| v.bottom().min(w.bottom()));
+                let fade = if mask.is_some() { 4. } else { 8. };
+                for (brush, start, end, overlaps) in [
+                    (&self.fade[0], top, top + fade, r.y - pad < top + fade),
+                    (
+                        &self.fade[1],
+                        bottom,
+                        bottom - fade,
+                        r.bottom() + pad > bottom - fade,
+                    ),
                 ] {
+                    if mask.is_none() && !overlaps {
+                        continue;
+                    }
                     brush.SetStartPoint(Vector2::new(0., start));
                     brush.SetEndPoint(Vector2::new(0., end));
                     let mut parameters = D2D1_LAYER_PARAMETERS1 {
@@ -748,6 +786,7 @@ impl Painter {
                     };
                     self.dc.PushLayer(&parameters, None);
                     ManuallyDrop::drop(&mut parameters.opacityBrush);
+                    pushed += 1;
                 }
             }
             let result = if let Some(output) = &effect {
@@ -768,9 +807,11 @@ impl Painter {
             } else {
                 self.primitive(&c, r)
             };
-            if mask.is_some() {
+            for _ in 0..pushed {
                 self.dc.PopLayer();
-                self.dc.PopLayer();
+            }
+            if page.is_some() {
+                self.dc.PopAxisAlignedClip();
             }
             if effect.is_some() {
                 // Submit the masked effect before another command reuses the scratch bitmap.

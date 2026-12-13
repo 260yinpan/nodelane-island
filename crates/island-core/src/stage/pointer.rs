@@ -171,6 +171,7 @@ impl<M: TextMeasurer> Stage<M> {
         self.menu_open()
             || self.navigating()
             || self.slider.is_some()
+            || self.turning_page()
             || self.selector_open() && self.capturing()
             || self.within_expanded(p)
             || self.at_stationary_click(p)
@@ -194,7 +195,7 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn track_pointer(&mut self) {
-        if self.menu_open() || self.slider.is_some() {
+        if self.menu_open() || self.slider.is_some() || self.turning_page() {
             return;
         }
         let Some(p) = self.cursor else {
@@ -326,6 +327,9 @@ impl<M: TextMeasurer> Stage<M> {
         press.clickable = false;
         let (hit, origin, gesture) = (press.hit.clone(), press.origin, press.gesture);
         let BlobId::Anchor(source) = hit.blob else {
+            if gesture == Gesture::Left && (p.y - origin.y).abs() > (p.x - origin.x).abs() {
+                self.begin_page_drag(origin, p);
+            }
             return;
         };
         let Some(body) = self.body(&hit.blob) else {
@@ -516,6 +520,11 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn release(&mut self, click: bool) {
+        // 合并的鼠标消息可能直到 Up 才第一次越过起拖阈值。
+        if self.turning_page() {
+            self.finish_page_drag(self.cursor.filter(|_| click));
+            return;
+        }
         if let Some(drag) = self.drag.take() {
             self.drop_group(drag);
             return;

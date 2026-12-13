@@ -110,6 +110,9 @@ enum Step {
     ResumeMotion,
     Blur,
     Track,
+    Playback,
+    Lyrics,
+    Queue,
 
     Timer,
     Digits,
@@ -373,8 +376,37 @@ impl DesktopProbe for Probe {
                 Track
             }
             Track if settled => {
-                s.click(s.center("timer")?)?;
-                Timer
+                s.button("expand")?;
+                Playback
+            }
+            Playback | Lyrics | Queue if settled && active("music") => {
+                let mut position = None;
+                s.stage().draw_commands(|c| {
+                    if matches!(c.paint, Paint::PageIndicator { count: 3, .. }) {
+                        position = c.progress;
+                    }
+                });
+                let (expected, name, next) = match self.step {
+                    Playback => (0., "Pager-Playback", Lyrics),
+                    Lyrics => (0.5, "Pager-Lyrics", Queue),
+                    _ => (1., "Pager-Queue", Timer),
+                };
+                if position != Some(expected) {
+                    return Ok(false);
+                }
+                self.capture(name, &s)?;
+                let mid = s.expanded().expect("expanded music").contour.center;
+                match self.step {
+                    Playback => s.wheel_at(mid, -120)?,
+                    Lyrics => {
+                        let up = Point::new(mid.x, mid.y - 40.);
+                        s.press(mid)?;
+                        s.move_pointer(up, true)?;
+                        s.release(up)?;
+                    }
+                    _ => s.click(s.center("timer")?)?,
+                }
+                next
             }
             Timer if settled && active("timer") => {
                 self.capture("Segment-Switch", &s)?;
@@ -830,6 +862,7 @@ fn check_ink(s: &DemoFrame<'_>, p: &Pixels, kinds: &[&str]) -> Result<(), Error>
                 Paint::Symbol(_) => "symbol",
                 Paint::Progress(_) => "progress",
                 Paint::Slider(_) => "slider",
+                Paint::PageIndicator { .. } => "page_indicator",
                 Paint::Ring(_) => "ring",
                 Paint::Button(_) => "button",
                 Paint::Canvas(_) => "canvas",

@@ -490,7 +490,7 @@ impl<M: TextMeasurer> Stage<M> {
         else {
             return;
         };
-        self.wheel_at = self.now.saturating_add(Duration::from_millis(140));
+        self.wheel_at = self.now.saturating_add(WHEEL_INTERVAL);
         if !self.reduced
             && let Some(b) = self.body_mut(&BlobId::Anchor(anchor))
         {

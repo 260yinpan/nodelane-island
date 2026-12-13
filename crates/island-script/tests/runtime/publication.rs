@@ -503,6 +503,47 @@ fn slider_recovers_after_an_error_and_rejects_stale_generation_and_button_events
 }
 
 #[test]
+fn pager_recovers_invalid_pages_and_resolves_the_latest_action_after_reorder() {
+    let f = Fixture::new();
+    f.plugin(
+        "pages",
+        r#"
+        local ui, act = island.ui
+        local fail = true
+        act = island.activity {
+            state = {n = 0},
+            view = function(s)
+                local action = ui.button(ui.text("Next"), function()
+                    if fail then
+                        fail = false
+                        act:set {n = -1}
+                    else
+                        act:set {n = s.n + 1}
+                    end
+                end, {key = "next"})
+                local info = ui.text("Info", {key = "info"})
+                local pages = s.n == 0 and {action, info} or {info, action}
+                if s.n < 0 then pages = {ui.spacer()} end
+                return {expanded = {
+                    center = ui.text(tostring(s.n)),
+                    bottom = ui.pager(pages),
+                }}
+            end,
+        }
+    "#,
+    );
+    let host = f.start();
+    let a = activity(&host);
+    let click = button(Owner::Activity(a.id.clone()), &a.views, 0);
+    assert!(host.route(click.clone()));
+    assert!(text(&alert(&host).views.expanded.center).contains("pager pages require content"));
+    for n in ["1", "2"] {
+        assert!(host.route(click.clone()));
+        assert_eq!(text(&activity(&host).views.expanded.center), n);
+    }
+}
+
+#[test]
 fn a_failed_view_reports_one_host_alert_and_the_next_click_can_publish() {
     let f = Fixture::new();
     f.plugin(

@@ -62,6 +62,9 @@ fn production_stage_draws_demo_views_restores_detached_activity_and_reaches_zero
         "Expanded-M",
         "Reduced-Motion",
         "Blur",
+        "Pager-Playback",
+        "Pager-Lyrics",
+        "Pager-Queue",
         "Segment-Switch",
         "Numeric",
         "Timer-Absorbed",
@@ -102,7 +105,8 @@ fn production_stage_draws_demo_views_restores_detached_activity_and_reaches_zero
         match name {
             "Compact" | "Compact-Hover" | "On-Demand" | "Timer-Absorbed" | "Fused" | "Minimal"
             | "Minimal-Hover" | "Overflow" => assert_eq!((clusters, blobs), (1, 1), "{line}"),
-            "Migration" | "Expanded-M" | "Reduced-Motion" | "Segment-Switch" => {
+            "Migration" | "Expanded-M" | "Reduced-Motion" | "Segment-Switch" | "Pager-Playback"
+            | "Pager-Lyrics" | "Pager-Queue" => {
                 assert_eq!((clusters, blobs), (1, 2), "{line}")
             }
             "Detached" | "Restored" | "Desktop-Fused" | "Group-Move" => {

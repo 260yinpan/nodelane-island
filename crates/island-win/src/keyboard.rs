@@ -229,6 +229,8 @@ pub(super) fn navigation_key(
         VK_RIGHT => Right,
         VK_UP => Up,
         VK_DOWN => Down,
+        VK_PRIOR => PageUp,
+        VK_NEXT => PageDown,
         VK_ESCAPE => Escape,
         VK_SPACE => Space,
         VK_RETURN => Enter,
@@ -264,6 +266,8 @@ pub(super) mod tests {
         for (key, modifiers, expected) in [
             (VK_TAB, plain, Some(Tab)),
             (VK_TAB, MOD_SHIFT, Some(BackTab)),
+            (VK_PRIOR, plain, Some(PageUp)),
+            (VK_NEXT, plain, Some(PageDown)),
             (VK_APPS, plain, Some(Preferences)),
             (VK_F10, MOD_SHIFT, Some(ContextMenu)),
             (VK_F10, plain, None),

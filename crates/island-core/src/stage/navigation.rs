@@ -13,6 +13,8 @@ pub enum NavigationKey {
     Right,
     Up,
     Down,
+    PageUp,
+    PageDown,
     Enter,
     Space,
     Escape,
@@ -58,7 +60,7 @@ impl<M: TextMeasurer> Stage<M> {
 
     pub fn focus_ring(&self) -> Option<FocusRing> {
         let nav = self.navigation.as_ref()?;
-        let (target, outline_of) = self.focus_contour(&nav.focus)?;
+        let (target, outline_of) = self.focus_contour(&nav.focus, true)?;
         let width = 2.;
         let centerline = 2. + width * 0.5;
         Some(FocusRing {
@@ -73,13 +75,14 @@ impl<M: TextMeasurer> Stage<M> {
         })
     }
 
-    fn focus_contour(&self, hit: &Hit) -> Option<(Contour, Option<BlobId>)> {
+    fn focus_contour(&self, hit: &Hit, allow_pending: bool) -> Option<(Contour, Option<BlobId>)> {
         let body = self.body(&hit.blob)?;
-        if let Some((node, _)) = hit.control() {
+        if let Some((node, path)) = hit.control() {
             let mut visible = None;
             self.content.draw(body, self.reduced, |cmd| {
                 if cmd.interactive
                     && cmd.node == node
+                    && cmd.path == path
                     && Some(cmd.owner) == hit.owner.as_ref()
                     && cmd.paint.interactive()
                 {
@@ -90,8 +93,10 @@ impl<M: TextMeasurer> Stage<M> {
             if let Some(contour) = visible {
                 return Some((contour, None));
             }
-            // New Expanded ink can be waiting for its entry deadline. Resolve
-            // the Button in that same layout before its first nonzero-alpha frame.
+            // 刚展开时允许焦点环预定位，但目标布局不能代替可见墨迹接收操作。
+            if !allow_pending {
+                return None;
+            }
             let layout = &self
                 .last_targets
                 .iter()
@@ -102,7 +107,11 @@ impl<M: TextMeasurer> Stage<M> {
             let button = layout
                 .primitives
                 .iter()
-                .find(|p| &p.id == node && p.paint.interactive())?;
+                .find(|p| &p.id == node && p.paint.interactive() && self.content.current_page(p))?;
+            if button.page.is_some() {
+                // 页内容还没到位时不能把焦点环画在上一页的操作上。
+                return None;
+            }
             let (center, sx, sy) = body.transform(self.reduced);
             let rect = Rect::new(
                 center.x + (button.rect.x - layout.size.width * 0.5) * sx,
@@ -159,6 +168,7 @@ impl<M: TextMeasurer> Stage<M> {
                     .iter()
                     .filter(|p| {
                         p.paint.interactive()
+                            && self.content.current_page(p)
                             && p.opacity > 0.
                             && p.rect.width > 0.
                             && p.rect.height > 0.
@@ -171,6 +181,11 @@ impl<M: TextMeasurer> Stage<M> {
                         ..hit.clone()
                     }),
             );
+            if slot.layout.pager.is_some() && !targets.iter().any(|h| self.page_focus(h)) {
+                // 只读页用展开体承接焦点，翻页键仍可用，回车不会误触固定 Slot 的动作。
+                targets.push(hit);
+                return targets;
+            }
             if !targets.is_empty() {
                 return targets;
             }
@@ -258,6 +273,16 @@ impl<M: TextMeasurer> Stage<M> {
         }
     }
 
+    fn page_focus(&self, hit: &Hit) -> bool {
+        self.content.pager.as_ref().is_some_and(|pager| {
+            hit.blob == pager.blob
+                && hit.owner.as_ref() == Some(&pager.owner)
+                && hit
+                    .control()
+                    .is_none_or(|(_, path)| path.slot == pager.layout.path.slot)
+        })
+    }
+
     pub(super) fn reconcile_interaction(&mut self) {
         self.reconcile_menu();
         // 同一对象上报读数不能压过正在拖动的手指；也在这里撤销失效的捕获。
@@ -273,6 +298,15 @@ impl<M: TextMeasurer> Stage<M> {
             let next = targets
                 .iter()
                 .find(|h| **h == nav.focus)
+                // 分页器换成普通内容时也优先留在原 Slot，不能跳到固定的快捷动作。
+                .or_else(|| {
+                    targets.iter().find(|h| {
+                        self.page_focus(&nav.focus) && self.page_focus(h)
+                            || h.owner == nav.focus.owner
+                                && matches!((nav.focus.control(), h.control()),
+                                    (Some((_, a)), Some((_, b))) if a.slot == b.slot)
+                    })
+                })
                 .or_else(|| {
                     targets
                         .iter()
@@ -323,6 +357,9 @@ impl<M: TextMeasurer> Stage<M> {
         if key != NavigationKey::Escape && (self.pressed.is_some() || self.capturing()) {
             return;
         }
+        // 接受连续翻页，但焦点随新页到位前，回车和调值不能触发未显示的动作。
+        let ready =
+            || nav.focus.control().is_none() || self.focus_contour(&nav.focus, false).is_some();
         match key {
             NavigationKey::Escape => {
                 self.exit_interaction();
@@ -338,7 +375,7 @@ impl<M: TextMeasurer> Stage<M> {
                 self.host_action(MenuAction::Preferences(channel));
             }
             NavigationKey::ContextMenu => {
-                if let Some((contour, _)) = self.focus_contour(&nav.focus) {
+                if let Some((contour, _)) = self.focus_contour(&nav.focus, false) {
                     self.open_menu(
                         nav.focus.clone(),
                         Point::new(contour.center.x, contour.rect().bottom()),
@@ -347,7 +384,9 @@ impl<M: TextMeasurer> Stage<M> {
                 }
             }
             NavigationKey::Enter | NavigationKey::Space => {
-                self.activate_hit(nav.focus.clone(), None)
+                if ready() {
+                    self.activate_hit(nav.focus.clone(), None);
+                }
             }
             NavigationKey::Left
             | NavigationKey::Right
@@ -360,7 +399,9 @@ impl<M: TextMeasurer> Stage<M> {
                 } else {
                     0.01
                 };
-                self.step_slider(nav.focus.clone(), step);
+                if ready() {
+                    self.step_slider(nav.focus.clone(), step);
+                }
             }
             NavigationKey::Tab
             | NavigationKey::BackTab
@@ -379,7 +420,12 @@ impl<M: TextMeasurer> Stage<M> {
                         .clone_from(next);
                 }
             }
-            NavigationKey::Up | NavigationKey::Down => {}
+            NavigationKey::Up
+            | NavigationKey::Down
+            | NavigationKey::PageUp
+            | NavigationKey::PageDown => {
+                self.turn_page(matches!(key, NavigationKey::Down | NavigationKey::PageDown));
+            }
         }
     }
 }

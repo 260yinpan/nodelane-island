@@ -56,6 +56,9 @@
 ---@field align? "start"|"center"|"end"
 ---@field [integer] IslandView
 
+---@class IslandPager: IslandViewOptions
+---@field [integer] IslandView # 1–8 pages. Give each page a stable key when reordering.
+
 ---@class IslandTextOptions: IslandViewOptions
 ---@field style? IslandTextStyle
 ---@field transition? IslandTransition
@@ -92,6 +95,8 @@
 ---@field hstack fun(children: IslandStack): IslandView
 ---@field vstack fun(children: IslandStack): IslandView
 ---@field zstack fun(children: IslandStack): IslandView
+---@field pager fun(pages: IslandPager): IslandView # Root of one Activity Expanded Slot. Includes the right-side indicator.
+---@field page_indicator fun(page: integer, count: integer, opts?: IslandViewOptions): IslandView # Read-only, 1 <= page <= count <= 8. Hidden for one page.
 ---@field spacer fun(min?: number, opts?: IslandViewOptions): IslandView
 ---@field text fun(str: string, opts?: IslandTextOptions): IslandView
 ---@field image fun(src: IslandImageSource, opts?: IslandImageOptions): IslandView

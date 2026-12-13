@@ -3,6 +3,7 @@
 mod composition;
 mod menu;
 mod navigation;
+mod pager;
 mod parking;
 mod pointer;
 mod presentations;
@@ -38,6 +39,8 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+
+const WHEEL_INTERVAL: Duration = Duration::from_millis(140);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gesture {
@@ -375,11 +378,12 @@ impl<M: TextMeasurer> Stage<M> {
     pub fn capturing(&self) -> bool {
         self.drag.is_some()
             || self.slider.is_some()
+            || self.turning_page()
             || self.selector.as_ref().is_some_and(|s| s.scrubbing)
     }
     /// 鼠标操作不激活输入窗，只向前台借用 Esc 取消当前交互。
     pub fn needs_escape(&self) -> bool {
-        self.selector_open() || self.slider.is_some()
+        self.selector_open() || self.slider.is_some() || self.turning_page()
     }
     /// Win32 按下即捕获；抢占可能在达到起拖阈值前就取消手势。
     pub fn pointer_captured(&self) -> bool {
@@ -412,7 +416,7 @@ impl<M: TextMeasurer> Stage<M> {
     pub fn handle(&mut self, input: Input, now: Duration) {
         self.expire(now);
         let now = self.now;
-        if self.slider_input(&input) {
+        if self.slider_input(&input) || self.page_input(&input) {
             self.collect_notices();
             return;
         }
@@ -581,11 +585,13 @@ impl<M: TextMeasurer> Stage<M> {
                 self.pointer_move(point);
                 // 展开体只吞掉落在自身的滚轮。先节流再累积，避免被忽略的半格抵消下一格。
                 if now >= self.wheel_at
-                    && self.drag.is_none()
+                    && !self.capturing()
                     && self.pressed.is_none()
                     && self.arbiter.allows_anchor_click()
                     && let Some(blob) = self.hover.as_ref().map(|h| h.blob)
-                    && (matches!(blob, BlobId::Anchor(_)) || self.selector_open())
+                    && (matches!(blob, BlobId::Anchor(_))
+                        || self.selector_open()
+                        || self.has_pages())
                 {
                     self.wheel_delta += i64::from(delta);
                     if self.wheel_delta.abs() >= 120 {
@@ -593,7 +599,11 @@ impl<M: TextMeasurer> Stage<M> {
                         self.wheel_delta %= 120;
                         match blob {
                             BlobId::Anchor(anchor) => self.rotate(anchor, reverse),
-                            BlobId::Expanded(_) => self.turn_card(reverse),
+                            BlobId::Expanded(_) if self.selector_open() => self.turn_card(reverse),
+                            BlobId::Expanded(_) => {
+                                self.wheel_at = now.saturating_add(WHEEL_INTERVAL);
+                                self.turn_page(reverse);
+                            }
                         }
                     }
                 }

@@ -46,6 +46,93 @@ fn assert_idle(d: &mut Desktop) -> Result<()> {
 }
 
 #[test]
+fn pager_readback_preserves_the_header_and_moves_only_the_active_mark() -> TestResult {
+    for scale in SCALES {
+        let mut d = Desktop::new(scale, false)?;
+        let views = |bottom| ActivityViews {
+            compact_leading: Some(View::symbol("Music")),
+            expanded: ExpandedViews {
+                center: Some(View::text("正在播放", TextStyle::Title)),
+                bottom: Some(bottom),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let seek = View::slider(0.4, Some(Color::SEMANTIC_POSITIVE)).key("seek");
+        d.activity("music", 1, views(seek.clone()));
+        d.settle();
+        d.open();
+        d.settle();
+        let before = d.capture(None)?;
+        d.activity("music", 1, views(View::pager(vec![seek.clone()])));
+        d.settle();
+        assert!(before.bgra == d.capture(None)?.bgra);
+        d.activity(
+            "music",
+            1,
+            views(View::pager(vec![
+                seek,
+                View::text("夜航的船，穿过星河", TextStyle::Title),
+                View::button(View::text("下一首", TextStyle::Label)).frame(Some(108.), None),
+            ])),
+        );
+        d.settle();
+        let first = d.capture(None)?;
+        let r = d.blob(BlobId::Expanded(Anchor::Dock)).contour.rect();
+        let center = r.midpoint();
+        let dot = |y| Point::new(r.right() - 9., center.y + y);
+        let white = bgra(Color::TEXT_PRIMARY);
+        let dim = [64, 64, 64, 255];
+        near(d.pixel(&first, dot(-9.)), white);
+        near(d.pixel(&first, dot(4.)), dim);
+        near(d.pixel(&first, dot(13.)), dim);
+        // 加入分页器后，右侧留白之外的滑块与顶行应逐像素一致。
+        let left = (r.x * scale).ceil() as i32;
+        let right = ((r.right() - 14.) * scale).floor() as i32;
+        let top = (r.y * scale).ceil() as i32;
+        for y in top..(r.bottom() * scale).floor() as i32 {
+            for x in left..right {
+                assert_eq!(pixel(&first, x, y), pixel(&before, x, y));
+            }
+        }
+        let wheel = Input::Wheel {
+            point: center,
+            delta: -120,
+        };
+        d.input(wheel.clone());
+        d.advance(Duration::from_millis(66));
+        let moving = d.capture(None)?;
+        // 运动中的文字和滑块必须裁在底部视口内。
+        for y in top..((r.y + 76.) * scale).floor() as i32 {
+            for x in left..right {
+                assert_eq!(pixel(&moving, x, y), pixel(&before, x, y));
+            }
+        }
+        d.settle();
+        let second = d.capture(None)?;
+        near(d.pixel(&second, dot(-13.)), dim);
+        near(d.pixel(&second, dot(0.)), white);
+        near(d.pixel(&second, dot(13.)), dim);
+        d.input(wheel);
+        d.settle();
+        let last = d.capture(None)?;
+        near(d.pixel(&last, dot(9.)), white);
+        assert_idle(&mut d)?;
+        export(
+            scale,
+            vec![
+                ("pager-before", before),
+                ("pager-first", first),
+                ("pager-turn", moving),
+                ("pager-second", second),
+                ("pager-last", last),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
 fn slider_readback_shows_the_thumb_only_during_drag() -> TestResult {
     let color = Color::SEMANTIC_POSITIVE;
     for scale in SCALES {

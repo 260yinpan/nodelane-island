@@ -205,11 +205,23 @@ pub struct View {
     pub kind: ViewKind,
 }
 
+/// 右侧每页保留一枚指示点，限制短呈现的密度与同时预排的页数。
+pub const MAX_PAGES: u8 = 8;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ViewKind {
     HStack(Stack),
     VStack(Stack),
     ZStack(Stack),
+    /// 同一 Expanded 内只切换这一组内容，其余 Slot 保持原位。
+    Pager {
+        pages: Vec<View>,
+        generation: u64,
+    },
+    PageIndicator {
+        index: u8,
+        count: u8,
+    },
     /// Flexible space with a minimum length along the parent stack axis.
     Spacer {
         min: f32,
@@ -515,6 +527,18 @@ impl View {
             progress: Progress { value, color },
             generation: 0,
         })
+    }
+
+    pub fn pager(pages: Vec<View>) -> Self {
+        Self::new(ViewKind::Pager {
+            pages,
+            generation: 0,
+        })
+    }
+
+    /// Rust 使用从 0 开始的页下标，Lua 构造入口负责转换。
+    pub fn page_indicator(index: u8, count: u8) -> Self {
+        Self::new(ViewKind::PageIndicator { index, count })
     }
 
     pub fn ring(value: f32, color: Option<Color>) -> Self {

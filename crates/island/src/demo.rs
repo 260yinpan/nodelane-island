@@ -200,10 +200,52 @@ impl Demo {
             ],
         );
         let bottom = if self.details {
-            View::vstack(
+            let playback = View::vstack(
                 12.,
                 vec![View::slider(self.position, None).key(title), controls],
             )
+            .key("playback");
+            let [before, line, after] = [
+                ["港口亮起最后一盏灯", "夜航的船，穿过星河", "把风声留在身后"],
+                ["潮水褪去以后", "沙滩留下海的纹路", "你听见了远方"],
+                ["日落漫过了屋顶", "云边还留着一线光", "等第一颗星醒来"],
+            ][self.track];
+            let mut lyrics = View::vstack(
+                8.,
+                vec![
+                    View::text(before, TextStyle::Subtitle),
+                    View::text(line, TextStyle::Title),
+                    View::text(after, TextStyle::Subtitle),
+                ],
+            )
+            .key("lyrics");
+            lyrics.common.frame.width = Width::Fill;
+            let queued = |offset: usize, key: &str| {
+                let i = (self.track + offset) % TRACKS.len();
+                let (name, artist) = TRACKS[i];
+                column(
+                    key,
+                    View::hstack(
+                        8.,
+                        vec![
+                            View::image(
+                                self.covers[i].small.clone(),
+                                Some(Size::new(22., 22.)),
+                                Some(6.),
+                            ),
+                            View::text(name, TextStyle::Label),
+                            View::spacer(0.),
+                            View::text(artist, TextStyle::Subtitle),
+                            View::symbol("Play"),
+                        ],
+                    )
+                    .padding(Insets::xy(16., 0.)),
+                    None,
+                )
+            };
+            let queue = View::vstack(8., vec![queued(1, "queue-next"), queued(2, "queue-later")])
+                .key("queue");
+            View::pager(vec![playback, lyrics, queue]).key("music-pages")
         } else {
             controls
         };
@@ -559,9 +601,15 @@ impl Demo {
         match (owner.id.as_ref(), key.0.as_ref()) {
             ("music", key) => {
                 match key {
-                    "previous" | "next" => {
-                        self.track =
-                            (self.track + if key == "next" { 1 } else { 2 }) % TRACKS.len();
+                    "previous" | "next" | "queue-next" | "queue-later" => {
+                        self.track = (self.track
+                            + if matches!(key, "next" | "queue-next") {
+                                1
+                            } else {
+                                2
+                            })
+                            % TRACKS.len();
+                        self.playing |= key.starts_with("queue-");
                         self.position = 0.;
                     }
                     "play" | "pause" => self.playing = key == "play",

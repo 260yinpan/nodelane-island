@@ -122,6 +122,11 @@ pub enum Paint {
     Symbol(Symbol),
     Progress(Progress),
     Slider(Progress),
+    /// None 随宿主翻页进度采样；独立指示器由插件给定目标页。
+    PageIndicator {
+        index: Option<u8>,
+        count: u8,
+    },
     Ring(Progress),
     Canvas(Canvas),
     Button(Option<Color>),
@@ -141,6 +146,10 @@ impl PartialEq for Paint {
             | (Self::Ring(a), Self::Ring(b)) => a == b,
             (Self::Canvas(a), Self::Canvas(b)) => a == b,
             (Self::Button(a), Self::Button(b)) => a == b,
+            (
+                Self::PageIndicator { index: a, count: n },
+                Self::PageIndicator { index: b, count: m },
+            ) => a == b && n == m,
             _ => false,
         }
     }
@@ -174,6 +183,15 @@ pub struct Primitive {
     pub opacity: f32,
     pub paint: Paint,
     pub parent_button: Option<NodeId>,
+    pub page: Option<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PagerLayout {
+    pub node: NodeId,
+    pub path: ViewPath,
+    pub pages: Vec<NodeId>,
+    pub viewport: Rect,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -181,6 +199,7 @@ pub struct Layout {
     pub size: Size,
     pub radius: f32,
     pub primitives: Vec<Primitive>,
+    pub(crate) pager: Option<Arc<PagerLayout>>,
     // 只记录实际排入 Slot 的 Key，避免在锚点上省略被裁掉的目标。
     keys: HashSet<Key>,
 }
@@ -313,7 +332,7 @@ impl Node<'_> {
                 self.children.iter().map(|c| c.size.height).sum::<f32>()
                     + self.children.len().saturating_sub(1) as f32 * s.spacing.max(0.)
             }
-            ViewKind::ZStack(_) => {
+            ViewKind::ZStack(_) | ViewKind::Pager { .. } => {
                 for c in &mut self.children {
                     c.fit_width(width, m);
                 }
@@ -371,6 +390,7 @@ impl<'a> Measure<'a> {
                 s.children.as_slice()
             }
             ViewKind::Button { child, .. } => std::slice::from_ref(child.as_ref()),
+            ViewKind::Pager { pages, .. } => pages.as_slice(),
             _ => return,
         };
         for child in children {
@@ -410,9 +430,9 @@ impl<'a> Measure<'a> {
             slot,
             children: path.as_slice().into(),
             generation: match view.kind {
-                ViewKind::Button { generation, .. } | ViewKind::Slider { generation, .. } => {
-                    generation
-                }
+                ViewKind::Button { generation, .. }
+                | ViewKind::Slider { generation, .. }
+                | ViewKind::Pager { generation, .. } => generation,
                 _ => 0,
             },
         };
@@ -428,6 +448,30 @@ impl<'a> Measure<'a> {
         let mut flex_y = false;
         let top = self.tier.map(tier_metrics).map(|m| m.row);
         let natural = match &view.kind {
+            ViewKind::Pager { pages, .. } => {
+                // 所有页共用一份空间预算，翻页时不再测字，也不改变相邻 Slot。
+                if top.is_none() || !path.is_empty() {
+                    return None;
+                }
+                for (i, page) in pages.iter().take(MAX_PAGES.into()).enumerate() {
+                    path.push(i);
+                    children.extend(self.node(page, slot, path, parent_key, Axis::Overlay, width));
+                    path.pop();
+                }
+                children.first()?;
+                flex_x = children.iter().any(|n| n.flex_x);
+                flex_y = children.len() > 1 || children.iter().any(|n| n.flex_y);
+                Size::new(
+                    children.iter().map(|n| n.size.width).fold(0., f32::max),
+                    children.iter().map(|n| n.size.height).fold(0., f32::max),
+                )
+            }
+            ViewKind::PageIndicator { index, count } => {
+                if !(2..=MAX_PAGES).contains(count) || index >= count {
+                    return None;
+                }
+                indicator_size(*count)
+            }
             ViewKind::HStack(s) | ViewKind::VStack(s) | ViewKind::ZStack(s) => {
                 let axis = match view.kind {
                     ViewKind::HStack(_) => Axis::Horizontal,
@@ -538,12 +582,14 @@ impl<'a> Measure<'a> {
         out: &mut Layout,
     ) {
         let p = n.view.common.padding;
-        let rect = inset(rect, p);
+        let mut rect = inset(rect, p);
         let opacity = parent_opacity * n.view.common.opacity.clamp(0., 1.);
         if rect.width <= 0. || rect.height <= 0. {
             return;
         }
-        if let NodeId::Stable(Identity::Key(key)) = &n.id {
+        if let NodeId::Stable(Identity::Key(key)) = &n.id
+            && !matches!(n.view.kind, ViewKind::Pager { .. })
+        {
             out.keys.insert(key.clone());
         }
         let mut radius = 0.;
@@ -555,6 +601,61 @@ impl<'a> Measure<'a> {
             None => 6.,
         };
         let paint = match &n.view.kind {
+            ViewKind::Pager { .. } => {
+                if opacity <= 0. || out.pager.is_some() {
+                    return;
+                }
+                let align = match n.path.slot {
+                    Slot::Leading => Align::Center,
+                    Slot::Trailing => Align::End,
+                    _ => Align::Start,
+                };
+                let count = n.children.len() as u8;
+                // 只有固定内容参与锚点迁移。预排的隐藏页不能抢走 Compact 的同名元素。
+                let keys = std::mem::take(&mut out.keys);
+                for (index, child) in n.children.iter().enumerate() {
+                    let start = out.primitives.len();
+                    self.draw(
+                        child,
+                        aligned(child, rect, align, Align::Center),
+                        opacity,
+                        None,
+                        out,
+                    );
+                    for item in &mut out.primitives[start..] {
+                        item.page = Some(index as u8);
+                    }
+                }
+                out.keys = keys;
+                out.pager = Some(Arc::new(PagerLayout {
+                    node: n.id.clone(),
+                    path: n.path.clone(),
+                    pages: n.children.iter().map(|c| c.id.clone()).collect(),
+                    viewport: Rect::new(
+                        rect.x - out.size.width * 0.5,
+                        rect.y - out.size.height * 0.5,
+                        rect.width,
+                        rect.height,
+                    ),
+                }));
+                if count == 1 {
+                    return;
+                }
+                // 只占用展开体原有右内边距，给滑块端点和按钮焦点环留出空间。
+                let size = indicator_size(count);
+                let height = size.height.min(out.size.height - 32.);
+                rect = Rect::new(
+                    out.size.width - 11.,
+                    (out.size.height - height) * 0.5,
+                    size.width,
+                    height,
+                );
+                Paint::PageIndicator { index: None, count }
+            }
+            ViewKind::PageIndicator { index, count } => Paint::PageIndicator {
+                index: Some(*index),
+                count: *count,
+            },
             ViewKind::HStack(s) | ViewKind::VStack(s) | ViewKind::ZStack(s) => {
                 let axis = match n.view.kind {
                     ViewKind::HStack(_) => Axis::Horizontal,
@@ -649,6 +750,7 @@ impl<'a> Measure<'a> {
             opacity,
             paint,
             parent_button: button.cloned(),
+            page: None,
         });
         if let ViewKind::Button { .. } = n.view.kind {
             let child = &n.children[0];
@@ -676,6 +778,10 @@ impl<'a> Measure<'a> {
             );
         }
     }
+}
+
+fn indicator_size(count: u8) -> Size {
+    Size::new(4., 12. + 9. * f32::from(count - 1))
 }
 
 fn square(side: f32) -> Size {

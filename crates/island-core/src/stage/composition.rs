@@ -667,13 +667,15 @@ impl<M: TextMeasurer> Stage<M> {
                 });
             }
         }
-        self.content.sync(
+        if self.content.sync(
             &plans,
             &self.bodies,
             handoff_at.unwrap_or(self.now),
             self.reduced,
             wheel.or(peek.then_some(Anchor::Dock)).map(BlobId::Anchor),
-        );
+        ) {
+            self.reset_page_input();
+        }
         self.last_targets = targets;
         scene::bridges(&mut self.bodies, self.reduced, 0.);
         self.rebuild_frame();
