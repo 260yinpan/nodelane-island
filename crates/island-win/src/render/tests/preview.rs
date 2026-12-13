@@ -174,6 +174,7 @@ fn ring_and_gauge_keep_gaps_and_partial_arcs_at_fractional_dpi() -> Result<()> {
                 value,
                 clockwise,
                 start_angle,
+                round: false,
                 segments,
                 width: Some(6.),
                 color: None,
@@ -234,6 +235,73 @@ fn ring_and_gauge_keep_gaps_and_partial_arcs_at_fractional_dpi() -> Result<()> {
                 assert_eq!(sample(142., 3., 25.), 0);
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn round_dials_extend_both_ends_without_dots_or_double_ink() -> Result<()> {
+    let _apartment = Apartment::init()?;
+    let mut renderer = PreviewRenderer::new()?;
+    let mut render = |gauge, round, value, scale| {
+        let mut dial = View::ring(value, Some(Color::rgba(0xffffff80))).frame(Some(56.), Some(56.));
+        let ViewKind::Ring(r) = &mut dial.kind else {
+            unreachable!()
+        };
+        r.ring.width = Some(if gauge { 24. } else { 10. });
+        r.ring.round = round;
+        r.ring.gauge = gauge;
+        r.ring.clockwise = !gauge;
+        r.ring.start_angle = if gauge { 135. } else { 0. };
+        let response = PreviewResponse {
+            views: ActivityViews {
+                expanded: ExpandedViews {
+                    size: ExpandedSize::M,
+                    leading: Some(dial),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            accent: None,
+        };
+        renderer.pixels(&response, Expanded, Some(Banner), scale, f32::MAX)
+    };
+    for scale in [1., 1.25, 1.5, 2.] {
+        for value in [0., 1.] {
+            assert!(
+                render(false, true, value, scale)?.bgra == render(false, false, value, scale)?.bgra
+            );
+        }
+        for (gauge, value) in [(false, 0.25), (true, 0.5), (true, 1.)] {
+            let image = render(gauge, true, value, scale)?;
+            let stride = image.width as usize;
+            let top = image
+                .bgra
+                .as_chunks::<4>()
+                .0
+                .chunks_exact(stride)
+                .position(|row| row[stride / 2][3] == 255)
+                .unwrap();
+            let at = |x: f32, y: f32| {
+                let x = (stride as f32 * 0.5 + (x - 142.) * scale) as usize;
+                let y = top + ((y + 46.) * scale) as usize;
+                image.bgra[4 * (y * stride + x)]
+            };
+            if gauge {
+                // 逆时针仪表半量指向正上，满量时粗圆头也不能在底部相交。
+                assert!(at(16., 0.) > 120 && at(-5., -16.) > 120);
+                assert_eq!(at(-16., 0.) > 120, value == 1.);
+                assert_eq!(at(0., 11.), 0);
+            } else {
+                // 四分之一圈的两端切线外仍有半径 5 的圆头，但不能填满方角。
+                assert!(at(-2., -23.) > 120 && at(23., 2.) > 120);
+                assert!(at(-4.5, -27.5) < 60 && at(27.5, 4.5) < 60);
+                assert!(at(-23., 0.) < 60);
+            }
+        }
+        // 近满环时首尾重叠，半透明前景仍只能叠在背轨上一次。
+        let almost = render(false, true, 0.99, scale)?;
+        assert!(almost.bgra.as_chunks::<4>().0.iter().all(|p| p[0] <= 142));
     }
     Ok(())
 }

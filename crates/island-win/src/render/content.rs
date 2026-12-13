@@ -197,8 +197,8 @@ struct CachedImage {
     bitmap: ID2D1Bitmap1,
 }
 
-// 最大弧长不足 3/4 圈，每段三次贝塞尔不超过 90°。
-const ARC_SEGMENTS: usize = 3;
+// 进度环与不确定进度共用圆头笔迹，接近整圈时每段三次贝塞尔也不超过 90°。
+const ARC_SEGMENTS: usize = 4;
 
 pub(super) struct TextInk {
     brushes: Vec<ID2D1SolidColorBrush>,
@@ -517,17 +517,14 @@ impl Painter {
         Ok(())
     }
 
-    fn spinner(
+    fn round_arc(
         &self,
         orbit: &D2D1_ELLIPSE,
         stroke: f32,
-        phase: f32,
+        start: f32,
+        sweep: f32,
         brush: &ID2D1SolidColorBrush,
     ) -> Result<()> {
-        // 弧心匀速前进，弧长在 18%–74% 间平滑伸缩，两端始终顺时针流动。
-        let angle = phase * TAU;
-        let sweep = TAU * (0.46 + 0.28 * angle.cos());
-        let start = angle + 0.375 * TAU - sweep * 0.5;
         let step = sweep / ARC_SEGMENTS as f32;
         // 沿圆弧端点的切线取控制点；整条弧共用一个圆头笔迹，半透明也没有接缝。
         let tangent = (step * 0.25).tan() * (4. / 3.);
@@ -914,7 +911,11 @@ impl Painter {
                     );
                     let brush = self.ink(color.unwrap_or(c.accent), c.opacity);
                     if radius > 0. {
-                        self.spinner(&ellipse, stroke, c.phase, brush)?;
+                        // 弧心匀速前进，弧长在 18%–74% 间平滑伸缩，两端始终顺时针流动。
+                        let angle = c.phase * TAU;
+                        let sweep = TAU * (0.46 + 0.28 * angle.cos());
+                        let start = angle + 0.375 * TAU - sweep * 0.5;
+                        self.round_arc(&ellipse, stroke, start, sweep, brush)?;
                     }
                 }
                 Paint::Series(s) => self.series(s, c, r),

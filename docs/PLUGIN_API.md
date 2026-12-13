@@ -413,6 +413,7 @@ local load = ui.sparkline({0.16, 0.25, 0.22, 0.55, 0.42}, { key = "cpu", frame =
 | `color` / `width` | 默认用强调色。环宽为正数 DIP，缺省为直径的 `1/11`（限制在 `2–4 DIP`），指定值最多取实际半径。默认 `22 × 22 DIP`，用 `frame` 改尺寸，非正方形取短边并居中 |
 | `start_angle` | 从正上方顺时针量取的度数，允许负数和多圈。缺省 `ring` 取 `0`，`gauge` 顺时针取 `225`、逆时针取 `135` |
 | `direction` | `"clockwise"`（默认）或 `"counterclockwise"`；指定起点后仅改变读数增长方向 |
+| `cap` | `"flat"`（默认平头）或 `"round"`（圆头）。圆头仅限连续轨道，半径为环宽的一半。零值不画前景，进度环满值闭合；仪表两端向内收，保留 `90°` 开口 |
 | `segments` | `1–60` 的整数，默认 `1` 为连续轨道。分段后保留段内连续进度 |
 | `center` | 居中叠放的 View，不撑大环。Compact / Minimal 宜用小符号，Expanded 可放带 `numeric` 的短读数；按内径选内容 |
 
@@ -422,9 +423,22 @@ local remaining = ui.ring(0.75, {
   segments = 8, center = ui.symbol("Timer", { size = 12 }),
 })
 local load = ui.gauge(0.64, {
-  key = "load", frame = { w = 56, h = 56 }, width = 5, color = "#30D158",
+  key = "load", frame = { w = 56, h = 56 }, width = 5, cap = "round", color = "#30D158",
   center = ui.text("64%", { style = "metric", transition = "numeric" }),
 })
+```
+
+同心多环用 `ui.zstack` 居中叠放。每圈保留独立的 `key`，宿主分别续接读数。跨呈现迁移时可省略 `width`，让环宽跟随实时直径。
+
+```lua
+local function ring(key, value, size, color)
+  return ui.ring(value, { key = key, frame = { w = size, h = size }, color = color, cap = "round" })
+end
+local rings = ui.zstack {
+  ring("move", 0.75, 96, "#FF375F"),
+  ring("exercise", 0.60, 80, "#AEF633"),
+  ring("stand", 5 / 12, 64, "#32D9FA"),
+}
 ```
 
 **图像与头像**：`src` 和 `fallback` 接受插件内相对路径、`{ bytes = s }` 或 `{ hicon = ptr }`。插件线程在构造 View 时通过 WIC 解码拷贝，返回后即可释放 `HICON`。源不变时可复用已构造的 View，避免每次更新都读取文件。

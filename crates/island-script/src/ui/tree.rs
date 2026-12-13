@@ -142,6 +142,13 @@ pub(super) fn ring(lua: &Lua, (v, opts): (Finite, Options), gauge: bool) -> Resu
     if segments.fract() != 0. || !(1. ..=f64::from(Ring::MAX_SEGMENTS)).contains(&segments) {
         return Err(Error::runtime("segments must be an integer from 1 to 60"));
     }
+    // 分段缝宽按角度固定，不能让圆头跨缝接上下一段。
+    let round = match opts.get::<String>("cap")?.as_deref() {
+        None | Some("flat") => false,
+        Some("round") if segments == 1. => true,
+        Some("round") => return Err(Error::runtime("round caps require segments = 1")),
+        _ => return Err(Error::runtime("cap must be flat or round")),
+    };
     // 反向读数仍让仪表开口朝下；作者指定起点时则只反转扫过方向。
     let start = match (gauge, clockwise) {
         (false, _) => 0.,
@@ -157,6 +164,7 @@ pub(super) fn ring(lua: &Lua, (v, opts): (Finite, Options), gauge: bool) -> Resu
             width,
             start_angle: number("start_angle", start)?.rem_euclid(360.) as f32,
             clockwise,
+            round,
             segments: segments as u8,
             gauge,
         }),

@@ -213,6 +213,7 @@ fn ring_center_keeps_the_outer_key_inset_and_callback_path() -> Result<()> {
             color: Some(Color::rgba(0xaabbccdd)),
             start_angle: 270.,
             clockwise: false,
+            round: false,
             segments: 8,
             gauge: false,
         }
@@ -241,7 +242,7 @@ fn dial_angle_wraps_before_rounding_to_dip_precision() -> Result<()> {
     let (v, _) = views(
         lua.load(
             r#"
-        local opts = {start_angle=360000000090}
+        local opts = {start_angle=360000000090, cap="round"}
         return {compact={leading=ui.ring(1,opts),trailing=ui.gauge(1,opts)}}
     "#,
         )
@@ -252,6 +253,7 @@ fn dial_angle_wraps_before_rounding_to_dip_precision() -> Result<()> {
             panic!()
         };
         assert_eq!(r.ring.start_angle, 90.);
+        assert!(r.ring.round);
     }
     Ok(())
 }
@@ -1459,7 +1461,8 @@ fn malformed_views_and_canvas_errors_leave_the_next_evaluation_usable() -> Resul
             assert(not pcall(dial, 0/0))
             for _, opts in ipairs({{width=0}, {width=-1}, {width=1/0}, {start_angle=0/0},
                  {direction="left"}, {segments=0}, {segments=1.5}, {segments=60.0000001},
-                 {segments="2"}, {segments=61}, {center="!"}}) do
+                 {segments="2"}, {segments=61}, {center="!"}, {cap="square"},
+                 {cap="round", segments=2}}) do
                 assert(not pcall(dial, .5, opts))
             end
         end

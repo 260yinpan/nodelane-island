@@ -194,6 +194,7 @@
 ---@field width? number # Positive stroke width in DIP. Defaults to diameter / 11, limited to 2–4 DIP.
 ---@field start_angle? number # Degrees clockwise from 12 o'clock. Ring: 0. Gauge: 225 (135 counterclockwise).
 ---@field direction? "clockwise"|"counterclockwise" # Defaults to clockwise.
+---@field cap? "flat"|"round" # Defaults to flat. Round caps require a continuous track (segments = 1).
 ---@field segments? integer # 1–60 equal divisions. 1 is continuous.
 ---@field center? IslandView # Overlaid at the center without changing the diameter.
 

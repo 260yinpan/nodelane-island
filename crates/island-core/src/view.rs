@@ -526,6 +526,8 @@ pub struct Ring {
     /// 从正上方顺时针量取的度数，与读数增长方向无关。
     pub start_angle: f32,
     pub clockwise: bool,
+    /// 连续轨道的圆头以弧线端点为圆心。
+    pub round: bool,
     pub segments: u8,
     pub gauge: bool,
 }
@@ -840,6 +842,7 @@ impl View {
                 width: None,
                 start_angle: 0.,
                 clockwise: true,
+                round: false,
                 segments: 1,
                 gauge: false,
             },

@@ -48,7 +48,44 @@ impl Painter {
         let (x, y) = r.center();
         let count = p.segments.clamp(1, Ring::MAX_SEGMENTS);
         let n = f32::from(count);
-        let range = if p.gauge { 270. } else { 360. };
+        let range: f32 = if p.gauge { 270. } else { 360. };
+        let value = c.progress.unwrap_or(p.value);
+        let orbit = D2D1_ELLIPSE {
+            point: Vector2::new(x, y),
+            radiusX: radius,
+            radiusY: radius,
+        };
+        let circle = |brush: &ID2D1SolidColorBrush| {
+            // SAFETY: 圆与画刷属于当前绘制上下文，整圈没有端点接缝。
+            unsafe { dc.DrawEllipse(&orbit, brush, stroke, None) }
+        };
+        if p.round && count == 1 && radius > 0. {
+            // 仪表端点向内退到圆头与量程边界相切，粗笔画也保留 90° 开口。
+            let inset = if p.gauge {
+                (stroke * 0.5 / radius).min(1.).asin()
+            } else {
+                0.
+            };
+            let direction = if p.clockwise { 1. } else { -1. };
+            let start = (p.start_angle - 90.).to_radians() + direction * inset;
+            let sweep = direction * (range.to_radians() - 2. * inset);
+            for (t, color) in [
+                (1., Color::SURFACE_SUBTLE),
+                (value, p.color.unwrap_or(c.accent)),
+            ] {
+                // 零值不留圆点，满环与平头共用无接缝的整圆。
+                if t <= 0. {
+                    continue;
+                }
+                let brush = self.ink(color, c.opacity);
+                if !p.gauge && t >= 1. {
+                    circle(brush);
+                } else {
+                    self.round_arc(&orbit, stroke, start, sweep * t, brush)?;
+                }
+            }
+            return Ok(());
+        }
         // 整圈首尾也留缝；仪表只留内部缝，两端精确落在量程边界。
         let gap = if count == 1 {
             0.
@@ -81,20 +118,10 @@ impl Painter {
                     dc.DrawGeometry(path, brush, width, None);
                     dc.SetTransform(&Matrix3x2::identity());
                 } else {
-                    dc.DrawEllipse(
-                        &D2D1_ELLIPSE {
-                            point: Vector2::new(x, y),
-                            radiusX: radius,
-                            radiusY: radius,
-                        },
-                        brush,
-                        stroke,
-                        None,
-                    );
+                    circle(brush);
                 }
             };
             draw(self.ink(Color::SURFACE_SUBTLE, c.opacity));
-            let value = c.progress.unwrap_or(p.value);
             if value <= 0. || (radius <= 0. && value < 1.) {
                 return Ok(());
             }
