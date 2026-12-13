@@ -353,15 +353,36 @@ island.activity {
 
 ## 可选呈现模块
 
-`local p = require "island.presentation"` 在当前 VM 首次使用时加载。可只取 `p.color`、`p.gap`、`p.size`，也可组合 `p.badge`、`p.titles`、`p.dial`、`p.actions` 与 `p.timeline`。`p.activity` 和 `p.alert` 返回普通 `IslandViews` 表，任何 Slot 都能替换：
+`local p = require "island.presentation"` 在当前 VM 首次使用时加载。可只取 `p.color`、`p.gap`、`p.size`，也可组合 `p.badge`、`p.titles`、`p.dial`、`p.actions`、`p.timeline` 和以下只读行。
+
+| 构造器 | 内容与适用 Slot |
+|---|---|
+| `p.status { key, icon, label, color? }` | 符号和短文案，`color` 用于符号。适合 Compact 任一侧、Expanded 的 `center` 或 `trailing`。 |
+| `p.metric { key, value, unit, style?, color? }` | 有限数值和单位，`color` 用于数值。可传 `"9.0"` 等数字字符串保留小数位。默认 `style = "metric"`，适合 Compact 或 Expanded 的 `trailing`；大号 `"kpi"` 建议放在 Expanded 的 `center`。 |
+| `p.progress_row { key, value, color? }` | 弹性只读进度条和整数百分比，`color` 用于进度条。`value` 须在 `[0,1]`，四舍五入，只有 `1` 显示 `100%`。适合 Compact 的 `trailing` 或 Expanded 的 `bottom`（M/L）。 |
+
+每行返回普通 `IslandView`，不带按钮或拖动操作。`key`、`icon`、`label`、`unit` 必须是非空白字符串。同一行刷新或跨呈现迁移时复用 `key`，不同行用不同 Key，避开模板占用的 `icon`、`title`、`sub`。数值和百分比用 `numeric`，状态文案和单位用 `blur`。数字字符串不含空白和控制字符，长读数请缩短精度或放入 `center`。进度行固定预留 `36 DIP` 右对齐百分比，进位时轨道不变宽。Minimal 只保留符号、封面或进度环。
+
+`p.activity` 和 `p.alert` 返回普通 `IslandViews` 表，任何 Slot 都能替换。用上文 Header 的 `level` Channel 发布剩余流量：
 
 ```lua
 local p, ui = require "island.presentation", island.ui
-local views = p.activity {
-  size = "m", icon = "Download", color = p.color.accent,
-  title = "离线地图", compact_title = true, status = ui.text("64%"),
+island.activity {
+  channel = "level", state = { left = 12, total = 20 },
+  view = function(s)
+    local left = p.metric { key = "left", value = s.left, unit = "GB" }
+    local views = p.activity {
+      size = "m", icon = "Download", color = p.color.accent,
+      title = "剩余流量", compact_title = true, status = left, trailing = left,
+      bottom = p.progress_row { key = "quota", value = s.left / s.total },
+    }
+    views.expanded.center = ui.vstack { align = "start", spacing = p.gap.title,
+      views.expanded.center,
+      p.status { key = "period", icon = "Calendar", label = "本月有效", color = p.color.secondary },
+    }
+    return views
+  end,
 }
-views.expanded.bottom = ui.progress(0.64, { key = "progress", color = p.color.accent })
 ```
 
 模板中 `status` 放在 Compact 右侧，`trailing`、`bottom` 属于 Expanded。`p.actions` 接收一至三项，每项需要非空 `key`、`label` 或 `icon` 二选一，以及 `on_click`；设 `disabled = true` 时省略回调。签名与完整令牌见[模块源码](../sdk/lua/island/presentation.lua)，样式与交互见[插件呈现](design/plugin-presentation.md)。

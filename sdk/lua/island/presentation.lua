@@ -48,6 +48,61 @@ function p.dial(icon, tint, value, side, glyph)
   }
 end
 
+-- LuaJIT 的 %s 按字节匹配，另外排除 Unicode 空白（含不换行空格和全角空格）。
+local spaces = "\u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}"
+    .. "\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}"
+local function required(text, message)
+  assert(type(text) == "string", message)
+  for ch in text:gmatch("[^%s\128-\191][\128-\191]*") do
+    if not spaces:find(ch, 1, true) then return text end
+  end
+  error(message)
+end
+
+-- 只读行固定子节点顺序，宿主按行 Key 和相对子路径迁移，避免多行共用子 Key。
+---@param spec IslandStatusSpec
+---@return IslandView
+function p.status(spec)
+  return ui.hstack { key = required(spec.key, "status key required"), spacing = gap.inline,
+    ui.symbol(required(spec.icon, "status icon required"), { size = size.icon, color = spec.color }),
+    ui.text(required(spec.label, "status label required"), { color = color.primary, transition = "blur" }),
+  }
+end
+
+---@param spec IslandMetricSpec
+---@return IslandView
+function p.metric(spec)
+  local value = spec.value
+  local n = type(value) == "number" and value
+      or type(value) == "string" and not value:find("[%s%c]") and tonumber(value)
+  assert(n and math.abs(n) < math.huge, "metric requires a finite value")
+  local style = spec.style
+  assert(style == nil or style == "metric" or style == "kpi", "metric style must be metric or kpi")
+  return ui.hstack { key = required(spec.key, "metric key required"), spacing = gap.inline, align = "end",
+    ui.text(tostring(value), { style = style or "metric", color = spec.color, transition = "numeric" }),
+    ui.text(required(spec.unit, "metric unit required"), {
+      style = style == "kpi" and "subtitle" or "caption", color = color.secondary, transition = "blur",
+    }),
+  }
+end
+
+---@param spec IslandProgressRowSpec
+---@return IslandView
+function p.progress_row(spec)
+  local value = spec.value
+  assert(type(value) == "number" and value >= 0 and value <= 1, "progress_row value must be in [0, 1]")
+  -- 在原比例上比较半个百分点，避免 0.145 乘 100 后略小于 14.5；完成前最多显示 99%。
+  local percent = value == 0 and 0 or math.floor(value * 100)
+  if percent < 99 and value >= (percent + 0.5) / 100 then percent = percent + 1 end
+  return ui.hstack { key = required(spec.key, "progress_row key required"), spacing = gap.controls,
+    ui.progress(value, { color = spec.color }),
+    -- 为 100% 预留整列，进位时不能反向挤短轨道。
+    ui.zstack { align = "end", frame = { w = 36 },
+      ui.text(percent .. "%", { style = "metric", color = color.primary, transition = "numeric" }),
+    },
+  }
+end
+
 ---@class IslandAction
 ---@field key string
 ---@field label? string

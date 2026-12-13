@@ -45,6 +45,22 @@
 ---@field minimal? IslandView
 ---@field expanded? { size?: "s"|"m"|"l", leading?: IslandView, trailing?: IslandView, center?: IslandView, bottom?: IslandView }
 
+---@class IslandReadoutSpec
+---@field key string # 同一行跨呈现复用，不同行使用不同 Key。
+---@field color? IslandColor # 分别用于状态符号、数值或进度条。
+
+---@class IslandStatusSpec: IslandReadoutSpec
+---@field icon IslandSymbolName
+---@field label string
+
+---@class IslandMetricSpec: IslandReadoutSpec
+---@field value number|string # 有限数值；传数字字符串可保留小数位。
+---@field unit string
+---@field style? "metric"|"kpi" # 默认 metric；大号 kpi 用于 Expanded。
+
+---@class IslandProgressRowSpec: IslandReadoutSpec
+---@field value number # 0..1，自动显示整数百分比。
+
 ---@class IslandViewOptions
 ---@field key? string # Explicit migration identity. Use distinct keys for different targets or actions.
 ---@field padding? number|{ x?: number, y?: number, [1]?: number, [2]?: number, left?: number, top?: number, right?: number, bottom?: number }

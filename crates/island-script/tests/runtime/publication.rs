@@ -440,6 +440,93 @@ fn each_alert_reports_its_end_reason_once_to_the_latest_callback() {
 }
 
 #[test]
+fn presentation_readouts_migrate_without_leaving_controls_or_duplicate_text() {
+    use island_core::{
+        layout::{CompactKind, NodeId, Paint},
+        view::ContentTransition::{Blur, Numeric},
+    };
+
+    let f = Fixture::new();
+    f.plugin(
+        "readouts",
+        r#"
+        local p = require "island.presentation"
+        assert(not pcall(p.status, {key = "", icon = "Wifi", label = "在线"}))
+        for _, blank in ipairs({" ", "\u{3000}", "\u{a0} \t"}) do
+          assert(not pcall(p.status, {key = "net", icon = "Wifi", label = blank}))
+        end
+        for _, value in ipairs({1/0, "\n42", "4\t2", require("ffi").new("float", 1.2)}) do
+          assert(not pcall(p.metric, {key = "rate", value = value, unit = "MB/s"}))
+        end
+        assert(not pcall(p.metric, {key = "rate", value = 1, unit = ""}))
+        assert(not pcall(p.metric, {key = "rate", value = 1, unit = "MB/s", style = "title"}))
+        for _, value in ipairs({-0.1, 1.1, 0/0}) do
+          assert(not pcall(p.progress_row, {key = "sync", value = value}))
+        end
+        island.activity { view = function()
+          local net = p.status {key = "net", icon = "Wifi", label = "在线"}
+          local rate = p.metric {key = "rate", value = "9.0", unit = "MB"}
+          return {
+            compact = {leading = net, trailing = rate},
+            expanded = {center = net, trailing = rate, bottom = p.progress_row {key = "sync", value = 0.999}},
+          }
+        end }
+    "#,
+    );
+    let views = activity(&f.start()).views;
+    let expanded = layout::expanded(&views, views.expanded.size.into(), 1280., &Monospace);
+    let compact = |anchor| layout::compact(&views, 320., CompactKind::Single, anchor, &Monospace);
+    assert!(compact(None).has_elements());
+    assert!(!compact(Some(&expanded)).has_elements());
+    let items = expanded.primitives.as_slice();
+    assert!(items.iter().all(|p| matches!(p.id, NodeId::Stable(_))));
+    let [icon, status, value, unit, bar, percent] = items else {
+        panic!("incomplete readouts: {items:?}");
+    };
+    assert!(matches!(icon.paint, Paint::Symbol(_)));
+    assert!(matches!(bar.paint, Paint::Progress(p) if p.value == 0.999));
+    for (item, label, transition) in [
+        (status, "在线", Blur),
+        (value, "9.0", Numeric),
+        (unit, "MB", Blur),
+        (percent, "99%", Numeric),
+    ] {
+        let Paint::Text(run) = &item.paint else {
+            panic!("missing {label}");
+        };
+        assert_eq!(&*run.text.content, label);
+        assert_eq!(run.text.transition, Some(transition));
+    }
+}
+
+#[test]
+fn progress_rows_round_half_up_without_shortening_the_track_on_completion() {
+    let f = Fixture::new();
+    f.plugin(
+        "percent",
+        r#"
+        local p = require "island.presentation"
+        for i, v in ipairs {-0.0, 0.14499, 0.145, 0.285, 0.565, 0.575, 0.999, 1} do
+          island.activity {id = tostring(i), view = function()
+            return {expanded = {bottom = p.progress_row {key = "sync", value = v}}}
+          end}
+        end
+        "#,
+    );
+    let host = f.start();
+    let mut track = None;
+    for expected in ["0%", "14%", "15%", "29%", "57%", "58%", "99%", "100%"] {
+        let a = activity(&host);
+        let l = layout::expanded(&a.views, a.views.expanded.size.into(), 1280., &Monospace);
+        let [bar, label] = l.primitives.as_slice() else {
+            panic!("expected a progress bar and percentage");
+        };
+        assert_eq!(*track.get_or_insert(bar.rect), bar.rect);
+        assert!(matches!(&label.paint, layout::Paint::Text(t) if &*t.text.content == expected));
+    }
+}
+
+#[test]
 fn slider_recovers_after_an_error_and_rejects_stale_generation_and_button_events() {
     let f = Fixture::new();
     f.plugin(
