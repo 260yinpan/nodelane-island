@@ -15,6 +15,13 @@ impl<M: TextMeasurer> Stage<M> {
 
     pub(super) fn reset_page_input(&mut self) {
         // 起拖前的按压和半格滚轮也属于旧页面，不能留给重排后的内容。
+        if self
+            .button_press
+            .as_ref()
+            .is_some_and(|p| matches!(p.hit.blob, BlobId::Expanded(_)))
+        {
+            self.cancel_button();
+        }
         self.pressed
             .take_if(|p| matches!(p.hit.blob, BlobId::Expanded(_)));
         if self
@@ -45,6 +52,7 @@ impl<M: TextMeasurer> Stage<M> {
         }
         page.index = next;
         page.position.target = f32::from(next);
+        self.cancel_button();
         self.reconcile_interaction();
     }
 

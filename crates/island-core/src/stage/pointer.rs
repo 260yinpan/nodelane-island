@@ -27,11 +27,13 @@ impl<M: TextMeasurer> Stage<M> {
                 button: None,
                 toggle: None,
                 slider: None,
+                blocked: false,
             });
         }
         let mut button = None;
         let mut toggle = None;
         let mut slider = None;
+        let mut blocked = false;
         let mut owner = b.owner.clone();
         if matches!(b.id, BlobId::Anchor(_))
             && let Some(body) = self.body(&b.id)
@@ -61,21 +63,18 @@ impl<M: TextMeasurer> Stage<M> {
             && let Some(body) = self.body(&b.id)
         {
             self.content.visit(body, self.reduced, true, |cmd| {
-                if cmd.interactive && cmd.paint.interactive() {
-                    let (rect, radius) = cmd.paint.control_bounds(cmd.rect, cmd.radius);
-                    if rect.contains(p.x, p.y)
-                        && (matches!(cmd.paint, Paint::Slider(_))
-                            || crate::geometry::Contour::new(rect, radius, 2.).sdf(p) <= 0.)
-                    {
-                        owner = Some(cmd.owner.clone());
-                        toggle = cmd.paint.toggle_request();
-                        let action = Some((cmd.node.clone(), cmd.path.clone()));
-                        (button, slider) = if matches!(cmd.paint, Paint::Slider(_)) {
-                            (None, action)
-                        } else {
-                            (action, None)
-                        };
-                    }
+                if (cmd.blocks_input || cmd.interactive && cmd.paint.interactive())
+                    && cmd.paint.control_contains(cmd.rect, cmd.radius, p)
+                {
+                    owner = Some(cmd.owner.clone());
+                    toggle = cmd.paint.toggle_request();
+                    blocked = cmd.blocks_input;
+                    let action = (!blocked).then(|| (cmd.node.clone(), cmd.path.clone()));
+                    (button, slider) = if matches!(cmd.paint, Paint::Slider(_)) {
+                        (None, action)
+                    } else {
+                        (action, None)
+                    };
                 }
             });
         }
@@ -85,10 +84,16 @@ impl<M: TextMeasurer> Stage<M> {
             button,
             toggle,
             slider,
+            blocked,
         })
     }
 
     pub(super) fn feedback(&mut self) {
+        // 离开、越过起拖阈值或被抢占即撤销计时，回到原位也不能续按。
+        if self.holding_pointer() && self.pressed.as_ref().is_none_or(|p| !p.clickable) {
+            self.button_press = None;
+            self.pressed = None;
+        }
         let hovered = self.hover.as_ref().filter(|h| {
             self.hover_at.is_none()
                 && self.drag.is_none()
@@ -100,6 +105,12 @@ impl<M: TextMeasurer> Stage<M> {
             .filter(|p| p.clickable && p.gesture != Gesture::Right)
             .map(|p| &p.hit)
             .filter(|h| h.slider.is_none() && self.hover.as_ref() == Some(*h))
+            .or_else(|| {
+                self.button_press
+                    .as_ref()
+                    .filter(|p| p.key.is_some())
+                    .map(|p| &p.hit)
+            })
             .or_else(|| self.slider.as_ref().filter(|s| s.dragging).map(|s| &s.hit));
         fn button(hit: &Hit) -> Option<(&BlobId, &Owner, &NodeId)> {
             Some((&hit.blob, hit.owner.as_ref()?, &hit.control()?.0))
@@ -565,7 +576,7 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn activate_hit(&mut self, hit: Hit, click_point: Option<Point>) {
-        if !self.allows_input(hit.blob) {
+        if hit.blocked || !self.allows_input(hit.blob) {
             return;
         }
         if let (Some(owner), Some((node, path))) = (&hit.owner, hit.button) {

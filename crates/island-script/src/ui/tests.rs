@@ -743,6 +743,55 @@ fn late_path_clicks_respect_layouts_duplicate_keys_and_keyed_replacements() -> R
 }
 
 #[test]
+fn button_options_are_strict_and_an_inert_parent_revokes_nested_actions() -> Result<()> {
+    let lua = vm()?;
+    let make: Function = lua
+        .load(
+            r#"
+        local child, click = ui.text("调节"), function() return "click" end
+        for _, opts in ipairs {
+            {loading=1}, {selected="no"}, {disabled=0}, {on_long_press=true},
+            {accessible_name=42}, {accessible_name="　 "}, {accessible_name="a\0b"},
+            {repeat_ms=49}, {repeat_ms=60001}, {repeat_ms=100.5}, {repeat_ms="100"},
+            {repeat_ms=0/0}, {repeat_ms=math.huge},
+        } do assert(not pcall(ui.button, child, click, opts)) end
+        assert(not pcall(ui.button, child, nil, {selected=true}))
+        assert(ui.button(child, nil, {disabled=true}))
+        assert(ui.button(child, nil, {loading=true}))
+        return function(opts)
+            local inner = ui.button(child, click, {key="in", repeat_ms=50})
+            return {expanded={bottom=ui.button(inner, click, opts)}}
+        end
+    "#,
+        )
+        .eval()?;
+    let (v, actions) = views(make.call(())?)?;
+    let l = layout::expanded(&v, ExpandedTier::M, 500., &Monospace);
+    let inner = l.buttons().nth(1).unwrap();
+    let layout::Paint::Button(b) = &inner.paint else {
+        unreachable!()
+    };
+    let hold = Action::Hold(b.hold.unwrap());
+    let repeat = actions.get(&inner.id, &inner.path, hold, false).unwrap();
+    assert_eq!(repeat.call::<String>(())?, "click");
+    for opts in [
+        "{disabled=true}",
+        "{loading=true}",
+        "{opacity=0}",
+        "{frame={w=0}}",
+    ] {
+        let (_, actions) = views(make.call(lua.load(opts).eval::<Table>()?)?)?;
+        assert!(actions.get(&inner.id, &inner.path, hold, false).is_none());
+        assert!(
+            actions
+                .get(&inner.id, &inner.path, Action::Button, false)
+                .is_none()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn list_rejects_invalid_rows_and_slots_before_publication() -> Result<()> {
     let lua = vm()?;
     lua.load(

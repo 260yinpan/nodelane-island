@@ -442,6 +442,19 @@ impl Pump<'_> {
                     .publications
                     .action(&owner, &node, &path, ui::Action::Button, ()),
             }),
+            PluginEvent::ButtonHold {
+                owner,
+                node,
+                path,
+                hold,
+                repeat,
+            } => self.worker.call(|| {
+                if repeat.is_some_and(|r| !r.active()) {
+                    return Ok(());
+                }
+                self.publications
+                    .action(&owner, &node, &path, ui::Action::Hold(hold), ())
+            }),
             PluginEvent::SliderCommit {
                 owner,
                 node,

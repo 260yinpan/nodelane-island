@@ -333,6 +333,10 @@ impl Inbox {
             });
         }
         let previous = match &event {
+            // 每次按压只保留一条待处理连发，不合并首次长按，也不借用上次按压的投递位置。
+            PluginEvent::ButtonHold { repeat: Some(token), .. } => queue.iter().position(|(_, e)| {
+                matches!(e, PluginEvent::ButtonHold { repeat: Some(other), .. } if other == token)
+            }),
             PluginEvent::Presentation(id, _) => queue
                 .iter()
                 .position(|(_, e)| matches!(e, PluginEvent::Presentation(other, _) if other == id)),

@@ -8,12 +8,12 @@ use island_core::{
     activity::{ActivityViews, ExpandedSize, ExpandedViews, Presentation},
     layout::{Identity, NodeId, Slot, ViewPath, segmented_cell},
     view::{
-        Align, Color, Common, Key, MAX_PAGES, Rect, Ring, RingView, SegmentedOption, Size, Stack,
-        View, ViewKind,
+        Align, Button, ButtonHold, Common, Key, MAX_PAGES, Rect, Ring, RingView, SegmentedOption,
+        Size, Stack, View, ViewKind,
     },
 };
 use mlua::{AnyUserData, Error, FromLua, Function, Lua, Result, Table, Value};
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashSet, num::NonZeroU16, sync::Arc};
 
 // Children and callbacks live in Lua user values so that the VM can collect cycles,
 // e.g. a Button whose on_click closure captures its own View.
@@ -36,7 +36,7 @@ enum Kind {
     },
     Pager(u64),
     Ring(Ring),
-    Button(Option<Color>, u64),
+    Button(Button, u64),
 }
 
 pub(super) fn leaf(lua: &Lua, opts: &Options, kind: ViewKind) -> Result<AnyUserData> {
@@ -170,16 +170,65 @@ pub(super) fn ring(lua: &Lua, (v, opts): (Finite, Options), gauge: bool) -> Resu
 
 pub(super) fn button(
     lua: &Lua,
-    (child, click, opts): (AnyUserData, Function, Options),
+    (child, click, opts): (AnyUserData, Option<Function>, Options),
     generation: u64,
 ) -> Result<AnyUserData> {
+    // mlua 的 bool 接受任意真值；字符串 "false" 不能意外禁用按钮。
+    let flag = |key| match opts.get::<Value>(key)? {
+        None => Ok(false),
+        Some(Value::Boolean(value)) => Ok(value),
+        _ => Err(Error::runtime(format!("button {key} must be a boolean"))),
+    };
+    let accessible_name = match opts.get::<Value>("accessible_name")? {
+        None => None,
+        Some(Value::String(name))
+            if !name.to_str()?.trim().is_empty() && !name.as_bytes().contains(&0) =>
+        {
+            Some(name.to_str()?.trim().into())
+        }
+        _ => {
+            return Err(Error::runtime(
+                "button accessible_name must be nonempty text without NUL",
+            ));
+        }
+    };
+    let repeat_ms = match opts.get::<Value>("repeat_ms")? {
+        None => None,
+        Some(Value::Integer(ms @ 50..=60000)) => NonZeroU16::new(ms as u16),
+        _ => {
+            return Err(Error::runtime(
+                "button repeat_ms must be an integer from 50 to 60000",
+            ));
+        }
+    };
+    let long = opts.get::<Function>("on_long_press")?;
+    let options = Button {
+        accent: opts.color("accent")?,
+        disabled: flag("disabled")?,
+        loading: flag("loading")?,
+        selected: flag("selected")?,
+        accessible_name,
+        hold: (long.is_some() || repeat_ms.is_some()).then_some(ButtonHold {
+            long_press: long.is_some(),
+            repeat_ms,
+        }),
+    };
+    let enabled = options.enabled();
+    if enabled && click.is_none() {
+        return Err(Error::runtime("enabled button requires on_click"));
+    }
     let element = lua.create_any_userdata(Element {
         common: opts.common()?,
-        kind: Kind::Button(opts.color("accent")?, generation),
+        kind: Kind::Button(options, generation),
         placed: view_arg(&child)?.placed,
     })?;
     element.set_user_value(child)?;
-    element.set_nth_user_value(2, click)?;
+    if enabled {
+        element.set_nth_user_value(2, click)?;
+        if let Some(long) = long {
+            element.set_nth_user_value(3, long)?;
+        }
+    }
     Ok(element)
 }
 
@@ -252,11 +301,13 @@ pub(super) fn segmented(
 pub(crate) enum Action {
     Button,
     Choice,
+    Hold(ButtonHold),
     /// 当前快照允许请求的目标值。
     Toggle(bool),
     Slider,
 }
 
+#[derive(Clone)]
 struct Callback {
     identity: Option<Identity>,
     path: ViewPath,
@@ -278,26 +329,24 @@ impl Actions {
         action: Action,
         prominent: bool,
     ) -> Option<Function> {
-        let callback = match node {
-            NodeId::Path(_) => self
-                .callbacks
-                .iter()
-                .find(|c| c.identity.is_none() && &c.path == path),
-            NodeId::Stable(id) => self
-                .callbacks
-                .iter()
-                .find(|c| c.identity.as_ref() == Some(id) && c.path.same_scope(path)),
-        }?;
+        let callback = self.callbacks.iter().find(|c| {
+            c.action == action
+                && match node {
+                    NodeId::Path(_) => c.identity.is_none() && &c.path == path,
+                    NodeId::Stable(id) => {
+                        c.identity.as_ref() == Some(id) && c.path.same_scope(path)
+                    }
+                }
+        })?;
         // 同 Key 可换 Slot，以新快照为准。强提醒实际按 XL 排版，即使声明 S 也有 bottom。
-        if action != Action::Button
+        if !matches!(action, Action::Button | Action::Hold(_))
             && callback.path.slot == Slot::Bottom
             && self.expanded_size == ExpandedSize::S
             && !prominent
         {
             return None;
         }
-        // 同一个 Key 换成另一种动作时，迟到的点击或提交一律丢弃。
-        (callback.action == action).then(|| callback.function.clone())
+        Some(callback.function.clone())
     }
 }
 
@@ -354,18 +403,41 @@ impl Snapshot {
             children: self.path.as_slice().into(),
             generation,
         };
-        let action = match &element.kind {
-            Kind::Button(_, generation) | Kind::Built(ViewKind::Button { generation, .. })
-                if visible =>
-            {
-                Some((*generation, Action::Button))
+        let mut register = |generation, action, index| -> Result<()> {
+            self.actions.callbacks.push(Callback {
+                identity: match &element.common.key {
+                    Some(_) => key.cloned().map(Identity::Key),
+                    None => parent
+                        .map(|(k, depth)| Identity::Child(k.clone(), self.path[depth..].into())),
+                },
+                path: path(generation),
+                action,
+                function: value.nth_user_value(index)?,
+            });
+            Ok(())
+        };
+        match &element.kind {
+            Kind::Button(b, generation)
+            | Kind::Built(ViewKind::Button {
+                options: b,
+                generation,
+                ..
+            }) if visible && b.enabled() => {
+                register(*generation, Action::Button, 2)?;
+                if let Some(hold) = b.hold {
+                    register(
+                        *generation,
+                        Action::Hold(hold),
+                        if hold.long_press { 3 } else { 2 },
+                    )?;
+                }
             }
             Kind::Built(ViewKind::Slider { generation, .. }) if room.is_some() => {
-                Some((*generation, Action::Slider))
+                register(*generation, Action::Slider, 2)?;
             }
             Kind::Built(ViewKind::Toggle {
                 value, generation, ..
-            }) if room.is_some() => Some((*generation, Action::Toggle(!value))),
+            }) if room.is_some() => register(*generation, Action::Toggle(!value), 2)?,
             // 外框可见不代表选项可见；按布局的同一内缩规则检查等宽选项。
             Kind::Built(ViewKind::Segmented {
                 value: current,
@@ -391,21 +463,8 @@ impl Snapshot {
                         function: change.clone(),
                     });
                 }
-                None
             }
-            _ => None,
-        };
-        if let Some((generation, action)) = action {
-            self.actions.callbacks.push(Callback {
-                identity: match &element.common.key {
-                    Some(_) => key.cloned().map(Identity::Key),
-                    None => parent
-                        .map(|(k, depth)| Identity::Child(k.clone(), self.path[depth..].into())),
-                },
-                path: path(generation),
-                action,
-                function: value.nth_user_value(2)?,
-            });
+            _ => {}
         }
         if matches!(element.kind, Kind::Pager(_)) {
             if self.pager.is_some()
@@ -505,13 +564,19 @@ impl Snapshot {
                     center,
                 })
             }
-            Kind::Button(accent, generation) => {
+            Kind::Button(options, generation) => {
+                // 禁用和加载保留布局，但整棵子树的迟到动作都要失效。
+                let available = if options.enabled() {
+                    available
+                } else {
+                    Size::default()
+                };
                 self.path.push(0);
                 let child = self.node(value.user_value()?, slot, child_parent, available, false)?;
                 self.path.pop();
                 ViewKind::Button {
                     child: Box::new(child),
-                    accent: *accent,
+                    options: options.clone(),
                     generation: *generation,
                 }
             }

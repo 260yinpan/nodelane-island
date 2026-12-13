@@ -124,7 +124,7 @@ pub(in crate::ui) fn list(lua: &Lua, args: Table, generation: u64) -> Result<Any
         let kind = if click.is_some() {
             ViewKind::Button {
                 child: Box::new(child),
-                accent: None,
+                options: Default::default(),
                 generation,
             }
         } else {

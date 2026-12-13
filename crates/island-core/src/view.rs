@@ -4,7 +4,7 @@
 //! [`ActivitySnapshot`](crate::activity::ActivitySnapshot) or
 //! [`AlertSnapshot`](crate::activity::AlertSnapshot). Images arrive already decoded.
 
-use std::sync::Arc;
+use std::{num::NonZeroU16, sync::Arc};
 
 /// Stable identity of a View node. Nodes with equal Keys in two consecutive trees—or across
 /// Compact and Expanded within the same Activity—are the same thing and transition or migrate
@@ -314,10 +314,33 @@ pub enum ViewKind {
     /// Clickable area. The host keeps only the newest callback for the node identity.
     Button {
         child: Box<View>,
-        accent: Option<Color>,
+        options: Button,
         /// 回调所属代次，宿主按钮为 0。与视觉迁移的 Key 无关。
         generation: u64,
     },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Button {
+    pub accent: Option<Color>,
+    pub disabled: bool,
+    pub loading: bool,
+    pub selected: bool,
+    pub accessible_name: Option<Arc<str>>,
+    pub hold: Option<ButtonHold>,
+}
+
+impl Button {
+    pub fn enabled(&self) -> bool {
+        !self.disabled && !self.loading
+    }
+}
+
+/// 只把手势约定送到宿主，回调留在当前代次的插件线程。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ButtonHold {
+    pub long_press: bool,
+    pub repeat_ms: Option<NonZeroU16>,
 }
 
 /// Cross-axis alignment of stack children.
@@ -839,7 +862,7 @@ impl View {
     pub fn button(child: View) -> Self {
         Self::new(ViewKind::Button {
             child: Box::new(child),
-            accent: None,
+            options: Button::default(),
             generation: 0,
         })
     }
@@ -847,7 +870,10 @@ impl View {
     pub fn accent_button(child: View, accent: Color) -> Self {
         Self::new(ViewKind::Button {
             child: Box::new(child),
-            accent: Some(accent),
+            options: Button {
+                accent: Some(accent),
+                ..Button::default()
+            },
             generation: 0,
         })
     }

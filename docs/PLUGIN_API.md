@@ -313,7 +313,7 @@ local ui = island.ui
 | `ui.stepper(value, on_change, opts)` | 受控步进器。必填 `key`、`min`、`max`、`step`，可选 `color` 为读数着色。Expanded 左减右加，Compact、Minimal 或按钮内只显示读数 |
 | `ui.segmented(value, on_change, opts)` | 受控的分段单选。`opts` 包含组 `key`、可选 `color`（缺省用强调色）及连续排列的 2–4 个等宽选项。仅在 Expanded 内独立交互，在 Compact、Minimal 或按钮内显示当前标签 |
 | `ui.canvas(w, h, draw, opts?)` | 插件线程调用 `draw(g)`，记录本地 DIP [画布指令](#画布指令)：线段、矩形、路径、圆弧、贝塞尔曲线、渐变和裁剪 |
-| `ui.button(child, on_click, opts?)` | 可选 `accent` 用于浅底。点击只在同一插件代次、同一呈现的最新 View 中按 Key 或树路径查找回调。用不同 Key 区分对象和操作，回调内通过 `act.state` 核对当前状态 |
+| `ui.button(child, on_click, opts?)` | 可选 `accent` 用于浅底；支持 `disabled`、`loading`、`selected`、`accessible_name`、`on_long_press` 和 `repeat_ms`。仅在禁用或加载时可传 `nil` 代替 `on_click` |
 
 通用选项为 `key`、`padding`、`frame = { w=, h=, min_w=, max_w=, min_h=, max_h= }`、`layout_priority`、`shrink`、`opacity`（`ui.list` 固定排版，只接受 `key` 和列表项）。长度以 DIP 计。`frame.w = "fill"` 在水平栈中与其他弹性项平分扣除固定内容和间距后的剩余宽度。`frame.w = "fit"` 按内容实测宽度收拢容器，弹性子项只在其内部伸展。例如在 `ui.zstack` 中，底层轨道可以匹配上层图文宽度。View、快照和预览的颜色接受 `#RRGGBB` / `#RRGGBBAA`，原色保留；按钮浅底与强提醒描边透明度叠乘指定的 alpha。Settings 的 `color` 只接受六位 RGB。
 
@@ -476,6 +476,37 @@ local file = ui.text({
 
 单行超宽时，`truncate` 指定省略位置：`"tail"`（默认）保留开头，`"head"` 保留末尾，`"middle"` 尽量保留两端。省略号使用整段颜色，不带高亮；宽度不足以显示省略号时留空。`lines` 是最大行数（整数 1–255，默认 1），受 Slot 和 `frame.h` 限制；Compact 和 Minimal 始终单行。多行或含显式换行符时使用尾部省略。
 
+**按钮状态和手势**：
+
+- `disabled`、`loading`、`selected` 均为布尔值，缺省 `false`。禁用保留空间并使用禁用色；加载按原内容测量，居中显示加载标记。两者均暂停整棵子树的回调，键盘移焦时跳过。`selected` 由插件声明，宿主不自动翻转。
+- `accessible_name` 为非空白且不含 NUL 的字符串，键盘聚焦时向 Windows 辅助功能报告。缺省取首个非空文本。图标按钮请显式提供动作名称，如「播放下一首」。
+- 默认鼠标松手、键盘 `Enter` / `Space` 按下时调用 `on_click()`。设置 `on_long_press` 或 `repeat_ms` 后，左键或激活键短按改为松手点击；按住 `500 ms` 调用一次 `on_long_press()`，没有此回调则调用 `on_click()`，松手不再点击。`repeat_ms` 为 `50–60000` 的整数毫秒，指定后按此间隔重复刚才的动作。Alert 仍在首次动作时结束。
+- 宿主计时，插件不需要定时器。移出按钮、起拖、`Esc`、失焦、失去捕获、翻页、隐藏、换代或目标失效都取消手势。慢插件的待处理连发只保留最新一次，松手后丢弃。回调仅在同一代次、同一呈现的最新 View 中按 Key 或树路径查找；不同对象或操作请换 Key，回调内通过 `act.state` 核对状态。
+
+```lua
+local ui, act = island.ui
+local function add() act:set { n = math.min(60, act.state.n + 1) } end
+act = island.activity {
+  state = { n = 0, pinned = false },
+  view = function(s)
+    return {
+      compact = { leading = ui.text("计数"), trailing = ui.text(tostring(s.n)) },
+      expanded = { center = ui.text("计数 " .. s.n), bottom = ui.hstack { spacing = 10,
+        ui.button(ui.symbol("Add"), add, {
+          key = "add", accessible_name = "增加一次", disabled = s.n >= 60, repeat_ms = 120,
+        }),
+        ui.button(ui.text("置顶 · 长按清零"), function()
+          act:set { pinned = not act.state.pinned }
+        end, {
+          key = "pin", selected = s.pinned,
+          on_long_press = function() act:set { n = 0 } end,
+        }),
+      } },
+    }
+  end,
+}
+```
+
 **滑块提交**：常态与只读进度条相同，仅拖动时显示定位点。按下定位，拖动预览由宿主绘制，松手调用一次 `on_commit(value)`。键盘导航时用 `Tab` 移焦，`←` / `↓` 减少、`→` / `↑` 增加，每步 `0.01`，值改变即提交。`Esc`、失去捕获、换代或目标消失取消拖动。与按钮一样按最新快照解析回调，换对象时要换 `key`。拖动中同一目标可继续发布读数，松手后用下一份快照确认结果；拒绝时回传原值。
 
 ```lua
@@ -523,7 +554,7 @@ island.activity {
 
 Expanded 中，扣除显式尺寸限制、内边距和父栈间距后，步进器还需要两处各 `10 DIP` 的列间距。可用宽度不超过 `20 DIP` 时只保留读数，两侧均不接收迟到的点击。
 
-推荐放在 Activity 的 `expanded.bottom`。单击一次或键盘导航下用 `Tab` / `Shift+Tab` 移焦、`Enter` / `Space` 激活一次，调用一次 `on_change(新值)`。到边界时对应一侧变暗，不可点击或聚焦。回调通过 `act:set` 确认新值，不更新则保留原值。`key` 要非空且在同一呈现中唯一；同一对象用稳定 Key，连续点击按最新快照步进，切换对象时换 Key。Alert 中激活按钮会结束 Alert。
+推荐放在 Activity 的 `expanded.bottom`。用 `Tab` / `Shift+Tab` 移焦，短按鼠标左键或 `Enter` / `Space` 在松开时调用一次 `on_change(新值)`。按住 `500 ms` 开始步进，此后每 `100 ms` 一步；松开、移出或抵达边界即停止。到边界时对应一侧变暗，不可点击或聚焦。回调通过 `act:set` 确认新值，不更新则保留原值。`key` 要非空且在同一呈现中唯一；同一对象用稳定 Key，连续调节按最新快照步进，切换对象时换 Key。Alert 中激活按钮会结束 Alert。
 
 ```lua
 local ui, act = island.ui
@@ -627,7 +658,22 @@ island.activity {
 }
 ```
 
-模板中 `status` 放在 Compact 右侧，`trailing`、`bottom` 属于 Expanded。`p.actions` 接收一至三项，每项需要非空 `key`、`label` 或 `icon` 二选一，以及 `on_click`；设 `disabled = true` 时省略回调。签名与完整令牌见[模块源码](../sdk/lua/island/presentation.lua)，样式与交互见[插件呈现](design/plugin-presentation.md)。
+模板中 `status` 放在 Compact 右侧，`trailing`、`bottom` 属于 Expanded。`p.actions` 接收一至三项，每项需要非空 `key` 和 `label`、`icon` 中至少一项。两者同时提供时图标在前，整列是一个按钮。可选 `size`（图标字号）、`accent`、`selected`、`loading` 和 `accessible_name`（默认 `label` 或图标名）。可用动作须传 `on_click`，`loading = true` 时可省略，`disabled = true` 时必须省略。签名与完整令牌见[模块源码](../sdk/lua/island/presentation.lua)，样式与交互见[插件呈现](design/plugin-presentation.md)。
+
+```lua
+-- 在 view(s) 中返回给 Expanded 的 bottom，act 为当前 Activity。
+local p = require "island.presentation"
+local actions = p.actions {
+  { key = "pin", icon = "Pin", label = "置顶", selected = s.pinned,
+    on_click = function() act:set { pinned = not act.state.pinned } end },
+  { key = "sync", icon = "Sync", label = "同步", loading = s.busy,
+    on_click = function()
+      act:set { busy = true }
+      island.after(1000, function() act:set { busy = false } end)
+    end },
+  { key = "share", icon = "Share", accessible_name = "分享清单", disabled = true },
+}
+```
 
 ### 时间轴
 

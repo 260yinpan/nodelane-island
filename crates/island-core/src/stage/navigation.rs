@@ -23,7 +23,7 @@ pub enum NavigationKey {
 }
 
 pub(super) struct Navigation {
-    focus: Hit,
+    pub(super) focus: Hit,
     opacity: Spring,
 }
 
@@ -75,7 +75,11 @@ impl<M: TextMeasurer> Stage<M> {
         })
     }
 
-    fn focus_contour(&self, hit: &Hit, allow_pending: bool) -> Option<(Contour, Option<BlobId>)> {
+    pub(super) fn focus_contour(
+        &self,
+        hit: &Hit,
+        allow_pending: bool,
+    ) -> Option<(Contour, Option<BlobId>)> {
         let body = self.body(&hit.blob)?;
         if let Some((node, path)) = hit.control() {
             let mut visible = None;
@@ -98,6 +102,10 @@ impl<M: TextMeasurer> Stage<M> {
                 }
             });
             if let Some(contour) = visible {
+                // 激活、调值和长按到期均复核本帧的最上层命中，不能穿过刚换入的遮挡。
+                if !allow_pending && self.hit_test(contour.center).as_ref() != Some(hit) {
+                    return None;
+                }
                 return Some((contour, None));
             }
             // 目标布局只能预定位焦点环；开关可能正在换 Key，须等待当前墨迹可交互。
@@ -169,19 +177,28 @@ impl<M: TextMeasurer> Stage<M> {
                 button: None,
                 toggle: None,
                 slider: None,
+                blocked: false,
             };
+            let items = &slot.layout.primitives;
             targets.extend(
-                slot.layout
-                    .primitives
+                items
                     .iter()
-                    .filter(|p| {
+                    .enumerate()
+                    .filter(|(i, p)| {
                         p.paint.interactive()
                             && self.content.current_page(p)
                             && p.opacity > 0.
                             && p.rect.width > 0.
                             && p.rect.height > 0.
+                            // 移焦和激活都取中心处最上层的控件，加载结束后焦点应落在恢复的按钮上。
+                            && !items[i + 1..].iter().any(|front| {
+                                (front.paint.interactive() || front.paint.blocks_input())
+                                    && front.opacity > 0.
+                                    && self.content.current_page(front)
+                                    && front.paint.control_contains(front.rect, front.radius, p.rect.midpoint())
+                            })
                     })
-                    .map(|p| Hit {
+                    .map(|(_, p)| Hit {
                         button: (p.paint.button() || p.paint.toggle_request().is_some())
                             .then(|| (p.id.clone(), p.path.clone())),
                         toggle: p.paint.toggle_request(),
@@ -223,6 +240,7 @@ impl<M: TextMeasurer> Stage<M> {
                     button: None,
                     toggle: None,
                     slider: None,
+                    blocked: false,
                 });
             }
             targets.extend(
@@ -236,6 +254,7 @@ impl<M: TextMeasurer> Stage<M> {
                         button: None,
                         toggle: None,
                         slider: None,
+                        blocked: false,
                     }),
             );
         }
@@ -333,6 +352,7 @@ impl<M: TextMeasurer> Stage<M> {
                 self.exit_interaction();
             }
         }
+        self.reconcile_button();
         if self.menu_open() || self.navigating() {
             self.hold_reading();
         }
@@ -362,7 +382,7 @@ impl<M: TextMeasurer> Stage<M> {
         }
     }
 
-    pub(super) fn navigation_key(&mut self, key: NavigationKey) {
+    pub(super) fn navigation_key(&mut self, key: NavigationKey, at: Duration) {
         let Some(nav) = &self.navigation else { return };
         // 按下到松手或失去捕获期间，菜单不能截走手势的结束事件；Esc 仍可退出导航。
         if key != NavigationKey::Escape && (self.pressed.is_some() || self.capturing()) {
@@ -395,20 +415,15 @@ impl<M: TextMeasurer> Stage<M> {
                 }
             }
             NavigationKey::Enter | NavigationKey::Space => {
-                // 以本帧命中复核遮挡、Key、代次和请求值，不让旧画面激活新开关。
-                if nav.focus.toggle.is_some() {
-                    if self
-                        .focus_contour(&nav.focus, false)
-                        .and_then(|(c, _)| self.hit_test(c.center))
-                        .as_ref()
-                        != Some(&nav.focus)
-                    {
-                        return;
-                    }
-                } else if !ready() {
+                if !ready() {
                     return;
                 }
-                self.activate_hit(nav.focus.clone(), None)
+                let hit = nav.focus.clone();
+                if self.begin_button_press(&hit, Some(key), at) {
+                    self.feedback();
+                } else {
+                    self.activate_hit(hit, None);
+                }
             }
             NavigationKey::Left
             | NavigationKey::Right

@@ -1073,6 +1073,201 @@ fn stack_limits_recover_from_invalid_bounds_and_drop_actions_in_zero_area_subtre
 }
 
 #[test]
+fn button_hold_recovers_and_rejects_old_gestures_and_inert_clicks() {
+    let f = Fixture::new();
+    f.plugin(
+        "buttons",
+        r#"
+        local ui, act = island.ui
+        local fail = true
+        act = island.activity {
+            state = {n = 0},
+            view = function(s)
+                local function hold(...)
+                    assert(select('#', ...) == 0)
+                    if fail then fail = false; error("hold failed") end
+                    act:set {n=s.n+1}
+                end
+                local b = ui.button(ui.symbol("Add"), function() act:set {n=99} end, {
+                    key="add", accessible_name="增加", repeat_ms=100, loading=s.n==2,
+                    on_long_press=hold,
+                })
+                if s.n==1 then b = ui.hstack {b} end
+                return {expanded={center=ui.text(tostring(s.n)),bottom=b,
+                    trailing=ui.button(ui.text("结束"),function() act:finish() end)}}
+            end,
+        }
+    "#,
+    );
+    let host = f.start();
+    let a = activity(&host);
+    let owner = Owner::Activity(a.id.clone());
+    let click = button(owner.clone(), &a.views, 1);
+    let hold = |long_press: bool| {
+        let StageEvent::Click {
+            owner, node, path, ..
+        } = click.clone()
+        else {
+            unreachable!()
+        };
+        StageEvent::ButtonHold {
+            owner,
+            node,
+            path,
+            hold: island_core::view::ButtonHold {
+                long_press,
+                repeat_ms: std::num::NonZeroU16::new(100),
+            },
+            repeat: None,
+        }
+    };
+    let mut stale = hold(true);
+    if let StageEvent::ButtonHold { path, .. } = &mut stale {
+        path.generation += 1;
+    }
+    assert!(host.route(stale));
+    assert!(host.route(hold(false)));
+    assert!(host.route(hold(true)));
+    assert!(text(&alert(&host).views.expanded.center).contains("hold failed"));
+    for n in ["1", "2"] {
+        assert!(host.route(hold(true)));
+        assert_eq!(text(&activity(&host).views.expanded.center), n);
+    }
+    assert!(host.route(hold(true)));
+    assert!(host.route(click));
+    assert!(host.route(button(owner, &a.views, 0)));
+    assert_eq!(next(&host), HostCommand::End(a.id));
+}
+
+#[test]
+fn a_stalled_vm_keeps_first_holds_but_only_the_latest_live_repeat() {
+    use island_core::stage::Gesture;
+
+    let f = Fixture::new();
+    let resume = Gate::new();
+    f.plugin(
+        "repeat",
+        &r#"
+        local ui, ffi = island.ui, require "ffi"
+        ffi.cdef [[unsigned long WaitForSingleObject(void*, unsigned long);]]
+        local count = 0
+        island.activity {view=function()
+            return {compact={leading=ui.button(ui.text("+"), function() count=count+1 end,
+                {key="add", repeat_ms=50})}}
+        end}
+        island.on("probe", function() island.activity {id=tostring(count)} end)
+        assert(ffi.C.WaitForSingleObject(ffi.cast("void*", GATE), 5000) == 0)
+        "#
+        .replace("GATE", &resume.raw().to_string()),
+    );
+    let host = f.start();
+    let mut stage = hidden_stage();
+    let mut now = Duration::ZERO;
+    stage.handle(Input::Command(next(&host)), now);
+    stage.handle(Input::Hidden(false), now);
+    for _ in 0..144 {
+        now += Duration::from_secs_f32(1. / 144.);
+        stage.advance(1. / 144., now);
+    }
+    let mut center = None;
+    stage.draw_commands(|c| {
+        if c.interactive && matches!(c.paint, layout::Paint::Button(_)) {
+            center = Some(c.rect.midpoint());
+        }
+    });
+    let p = center.unwrap();
+    // 两次按压均已越过阈值，VM 恢复前只松开第一次。
+    for release in [true, false] {
+        stage.handle(Input::Down(p, Gesture::Left), now);
+        for ms in [500, 50, 50, 50] {
+            now += Duration::from_millis(ms);
+            stage.expire(now);
+            for event in stage.drain_events() {
+                assert!(host.route(event));
+            }
+        }
+        if release {
+            stage.handle(Input::Up(p), now);
+        }
+    }
+    assert!(host.send(
+        "repeat",
+        PluginEvent::Custom {
+            name: "probe".into(),
+            payload: None
+        }
+    ));
+    resume.open();
+    assert_eq!(&*activity(&host).id.id, "3");
+}
+
+#[test]
+fn actions_keep_three_equal_columns_and_one_target_per_icon_label_pair() {
+    use island_core::layout::Paint;
+    let f = Fixture::new();
+    f.plugin(
+        "actions",
+        r#"
+        local p = require "island.presentation"
+        local act
+        for _, invalid in ipairs {{key="a"}, {key=" ", icon="Play"}, {key="a", label="　"},
+            {key="a", icon="Add", disabled=true, on_click=function() end}}
+        do assert(not pcall(p.actions, {invalid})) end
+        act = island.activity {view=function(s)
+            return {expanded={bottom=p.actions {
+                {key="pin", icon="Pin", label="置顶", selected=not s.working, loading=s.working,
+                    accessible_name="置顶当前项目", on_click=function() act:set {working=true} end},
+                {key="save", icon="Save", label="保存", disabled=true},
+                {key="sync", label="同步", loading=true},
+            }}}
+        end}
+    "#,
+    );
+    let host = f.start();
+    let first = activity(&host);
+    let row = |a: &ActivitySnapshot| {
+        layout::expanded(&a.views, a.views.expanded.size.into(), 1280., &Monospace)
+    };
+    let l = row(&first);
+    assert_eq!(l.buttons().count(), 1);
+    let button = l.buttons().next().unwrap();
+    assert!(
+        matches!(&button.paint, Paint::Button(b) if b.selected && b.accessible_name.as_deref()==Some("置顶当前项目"))
+    );
+    let children = l
+        .primitives
+        .iter()
+        .filter(|p| p.parent_button.as_ref() == Some(&button.id))
+        .collect::<Vec<_>>();
+    assert!(matches!(children[0].paint, Paint::Symbol(_)));
+    assert!(matches!(children[1].paint, Paint::Text(_)));
+    assert_eq!(children[1].rect.x - children[0].rect.right(), 6.);
+    assert!(l.primitives.iter().any(
+        |p| matches!(&p.paint, Paint::Text(run) if run.text.color==Some(Color::TEXT_DISABLED))
+    ));
+    assert!(host.route(StageEvent::Click {
+        owner: Owner::Activity(first.id),
+        node: button.id.clone(),
+        path: button.path.clone(),
+        toggle: None,
+    }));
+    let loading = row(&activity(&host));
+    assert_eq!(loading.buttons().count(), 0);
+    for layout in [&l, &loading] {
+        let columns = layout
+            .primitives
+            .iter()
+            .filter(|p| matches!(p.paint, Paint::Button(_)))
+            .collect::<Vec<_>>();
+        assert_eq!(columns.len(), 3);
+        for p in columns {
+            assert!((p.rect.width - 320. / 3.).abs() < 0.001);
+            assert_eq!(p.rect.height, 38.);
+        }
+    }
+}
+
+#[test]
 fn slider_recovers_after_an_error_and_rejects_stale_generation_and_button_events() {
     let f = Fixture::new();
     f.plugin(
@@ -1326,6 +1521,7 @@ fn stepper_keys_skip_disabled_sides_and_late_clicks_use_the_latest_value() {
         }
         stage.handle(Input::Key(Tab), *now);
         stage.handle(Input::Key(Space), *now);
+        stage.handle(Input::KeyUp(Space), *now);
         let mut events = stage.drain_events();
         let click = events.next().unwrap();
         assert!(events.next().is_none());
@@ -1354,6 +1550,25 @@ fn stepper_keys_skip_disabled_sides_and_late_clicks_use_the_latest_value() {
         let click = activate(&mut stage, &mut now);
         apply(&mut stage, click, expected, now);
     }
+    assert_eq!(
+        stage.focused_button().unwrap().accessible_name.as_deref(),
+        Some("增加")
+    );
+    stage.handle(Input::Key(Space), now);
+    for (ms, expected) in [(500, "0.2"), (100, "0.3")] {
+        now += Duration::from_millis(ms);
+        stage.expire(now);
+        let hold = stage.drain_events().next().unwrap();
+        assert!(matches!(hold, StageEvent::ButtonHold { .. }));
+        apply(&mut stage, hold, expected, now);
+    }
+    stage.expire(now + Duration::from_secs(1));
+    stage.handle(Input::KeyUp(Space), now + Duration::from_secs(1));
+    assert!(stage.drain_events().next().is_none());
+    assert_eq!(
+        stage.focused_button().unwrap().accessible_name.as_deref(),
+        Some("减少")
+    );
 }
 
 #[test]

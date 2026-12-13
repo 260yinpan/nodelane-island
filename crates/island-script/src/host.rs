@@ -13,7 +13,8 @@ use island_core::{
     arbiter::Owner,
     layout::{Identity, NodeId, ViewPath},
     prefs::{PrefsActionEvent, PreviewRequest},
-    stage::{Input, StageEvent},
+    stage::{ButtonRepeat, Input, StageEvent},
+    view::ButtonHold,
 };
 use std::{
     collections::HashMap,
@@ -55,6 +56,13 @@ pub enum PluginEvent {
         node: NodeId,
         path: ViewPath,
         toggle: Option<bool>,
+    },
+    ButtonHold {
+        owner: Owner,
+        node: NodeId,
+        path: ViewPath,
+        hold: ButtonHold,
+        repeat: Option<ButtonRepeat>,
     },
     SliderCommit {
         owner: Owner,
@@ -568,6 +576,28 @@ impl PluginRouter {
                         node,
                         path,
                         toggle,
+                    },
+                )
+            }
+            StageEvent::ButtonHold {
+                owner,
+                node,
+                path,
+                hold,
+                repeat,
+            } => {
+                let plugin = match &owner {
+                    Owner::Activity(id) | Owner::Alert(id) => id.plugin.clone(),
+                    Owner::Overflow(_) => return false,
+                };
+                self.send(
+                    &plugin,
+                    PluginEvent::ButtonHold {
+                        owner,
+                        node,
+                        path,
+                        hold,
+                        repeat,
                     },
                 )
             }

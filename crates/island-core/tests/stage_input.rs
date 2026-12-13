@@ -14,6 +14,8 @@ use island_core::{
 };
 use std::time::{Duration, Instant};
 
+#[path = "stage_input/button.rs"]
+mod button;
 #[path = "stage_input/menu_navigation.rs"]
 mod menu_navigation;
 #[path = "stage_input/pager.rs"]

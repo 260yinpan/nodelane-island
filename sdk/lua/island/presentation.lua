@@ -159,6 +159,9 @@ end
 ---@field size? number
 ---@field accent? IslandColor
 ---@field disabled? boolean
+---@field loading? boolean
+---@field selected? boolean
+---@field accessible_name? string
 ---@field on_click? fun()
 
 ---@param actions IslandAction[]
@@ -167,21 +170,22 @@ function p.actions(actions)
   assert(#actions >= 1 and #actions <= 3, "actions requires 1–3 columns")
   local row = { spacing = gap.columns }
   for i, a in ipairs(actions) do
-    assert(type(a.key) == "string" and a.key ~= "", "action key required")
-    assert((a.icon ~= nil) ~= (a.label ~= nil), "supply either icon or label")
-    local child
-    if a.icon then
-      child = ui.symbol(a.icon, { size = a.size or size.icon, color = a.disabled and color.icon_disabled or color.primary })
-    else
-      child = ui.text(a.label, { color = a.disabled and color.disabled or color.primary, transition = "blur" })
-    end
-    local frame = { w = "fill", h = size.action }
+    required(a.key, "action key required")
+    assert(a.icon ~= nil or a.label ~= nil, "action icon or label required")
     if a.disabled then
       assert(a.on_click == nil, "disabled action cannot have a callback")
-      row[i] = ui.zstack { key = a.key, frame = frame, child }
-    else
-      row[i] = ui.button(child, a.on_click, { key = a.key, frame = frame, accent = a.accent })
     end
+    local icon = a.icon ~= nil and ui.symbol(required(a.icon, "action icon required"),
+      { size = a.size or size.icon, color = color.primary })
+    local label = a.label ~= nil and ui.text(required(a.label, "action label required"),
+      { color = color.primary, transition = "blur" })
+    -- 单图标和单文本保留原子路径，组合时整组居中且只提供一个焦点。
+    local child = icon and label and ui.hstack { spacing = gap.inline, icon, label } or icon or label
+    row[i] = ui.button(child, a.on_click, {
+      key = a.key, frame = { w = "fill", h = size.action }, accent = a.accent,
+      disabled = a.disabled, loading = a.loading, selected = a.selected,
+      accessible_name = a.accessible_name == nil and (a.label or a.icon) or a.accessible_name,
+    })
   end
   return ui.hstack(row)
 end

@@ -1,6 +1,7 @@
 //! Slot-constrained View layout. All rectangles are local to the Blob's top-left.
 use crate::{
     activity::{ActivityViews, ExpandedTier, Presentation},
+    geometry::{Contour, Point},
     view::*,
 };
 use std::{collections::HashSet, sync::Arc};
@@ -156,7 +157,7 @@ pub enum Paint {
     Spinner(Option<Color>),
     Series(Series),
     Canvas(Canvas),
-    Button(Option<Color>),
+    Button(Button),
 }
 
 impl PartialEq for Paint {
@@ -176,7 +177,8 @@ impl PartialEq for Paint {
             (Self::Choice(a), Self::Choice(b)) => a == b,
             (Self::Series(a), Self::Series(b)) => a == b,
             (Self::Canvas(a), Self::Canvas(b)) => a == b,
-            (Self::Button(a), Self::Button(b)) | (Self::Spinner(a), Self::Spinner(b)) => a == b,
+            (Self::Button(a), Self::Button(b)) => a == b,
+            (Self::Spinner(a), Self::Spinner(b)) => a == b,
             (
                 Self::PageIndicator { index: a, count: n },
                 Self::PageIndicator { index: b, count: m },
@@ -188,11 +190,23 @@ impl PartialEq for Paint {
 
 impl Paint {
     pub(crate) fn button(&self) -> bool {
-        matches!(self, Self::Button(_)) || matches!(self, Self::Choice(o) if !o.disabled)
+        matches!(self, Self::Button(b) if b.enabled())
+            || matches!(self, Self::Choice(o) if !o.disabled)
     }
 
     pub(crate) fn interactive(&self) -> bool {
         self.button() || matches!(self, Self::Slider(_)) || self.toggle_request().is_some()
+    }
+
+    pub(crate) fn blocks_input(&self) -> bool {
+        matches!(self, Self::Button(b) if !b.enabled())
+            || matches!(self, Self::Choice(o) if o.disabled)
+    }
+
+    pub(crate) fn control_contains(&self, rect: Rect, radius: f32, p: Point) -> bool {
+        let (rect, radius) = self.control_bounds(rect, radius);
+        rect.contains(p.x, p.y)
+            && (matches!(self, Self::Slider(_)) || Contour::new(rect, radius, 2.).sdf(p) <= 0.)
     }
 
     // 取本次命中的快照值，不能用弹簧的中间位置或事件送达时的状态推断方向。
@@ -421,6 +435,18 @@ impl StackSpace {
 }
 
 impl Node<'_> {
+    fn first_label(&self) -> Option<Arc<str>> {
+        if self.view.common.opacity <= 0. {
+            return None;
+        }
+        match &self.view.kind {
+            ViewKind::Text(t) if !t.content.trim().is_empty() && !t.content.contains('\0') => {
+                Some(t.content.clone())
+            }
+            _ => self.children.iter().find_map(Node::first_label),
+        }
+    }
+
     fn flex(&self, axis: Axis) -> bool {
         axis.main(self.max) > axis.main(self.size)
     }
@@ -1086,9 +1112,13 @@ impl<'a> Measure<'a> {
                 radius = rect.width.min(rect.height) * 0.5;
                 Paint::Spinner(*color)
             }
-            ViewKind::Button { accent, .. } => {
+            ViewKind::Button { options, .. } => {
                 radius = rect.height * 0.5;
-                Paint::Button(*accent)
+                let mut button = options.clone();
+                if button.accessible_name.is_none() {
+                    button.accessible_name = n.first_label();
+                }
+                Paint::Button(button)
             }
         };
         out.primitives.push(Primitive {
@@ -1102,20 +1132,40 @@ impl<'a> Measure<'a> {
             page: None,
         });
         if let Some(child) = n.children.first() {
-            let (bounds, parent) = match &n.view.kind {
-                ViewKind::Button { .. } => (rect, Some(&n.id)),
+            let (bounds, parent, disabled) = match &n.view.kind {
+                ViewKind::Button { options, .. } => {
+                    if options.loading {
+                        // 仍按原内容测量，加载标记只替换墨迹，不抢占子树的 Key。
+                        let side = 16_f32.min(rect.width).min(rect.height);
+                        out.primitives.push(Primitive {
+                            id: NodeId::Path(child.path.clone()),
+                            path: child.path.clone(),
+                            rect: Rect::around(rect.midpoint(), square(side)),
+                            radius: 0.,
+                            opacity,
+                            paint: Paint::Spinner(Some(Color::TEXT_PRIMARY)),
+                            parent_button: Some(n.id.clone()),
+                            page: None,
+                        });
+                        return;
+                    }
+
+                    (rect, Some(&n.id), options.disabled)
+                }
                 ViewKind::Ring(r) => {
                     let inner = (radius - r.ring.stroke(2. * radius)).max(0.);
                     let (x, y) = rect.center();
                     (
                         Rect::new(x - inner, y - inner, 2. * inner, 2. * inner),
                         button,
+                        false,
                     )
                 }
                 // 分页器已经绘制各页，此处只追加页码，不能再次绘制第一页。
                 ViewKind::Pager { .. } => return,
                 _ => unreachable!("栈已绘制完子树，其他叶节点没有子节点"),
             };
+            let start = out.primitives.len();
             self.draw(
                 child,
                 aligned(child, bounds, Align::Center, Align::Center),
@@ -1123,6 +1173,24 @@ impl<'a> Measure<'a> {
                 parent,
                 out,
             );
+            if disabled {
+                // 禁用整棵子树，作者指定的高亮色和嵌套动作也不能越过外层按钮。
+                for p in &mut out.primitives[start..] {
+                    match &mut p.paint {
+                        Paint::Text(run) => {
+                            run.text.color = Some(Color::TEXT_DISABLED);
+                            // 局部画刷优先于整段颜色；禁用时也要去掉局部着色和高亮。
+                            run.text.spans = Arc::default();
+                        }
+                        Paint::Symbol(s) => {
+                            s.color = Some(Color::ICON_DISABLED);
+                            s.badge = None;
+                        }
+                        Paint::Button(b) => b.disabled = true,
+                        _ => p.opacity *= f32::from(Color::ICON_DISABLED.a) / 255.,
+                    }
+                }
+            }
         }
     }
 

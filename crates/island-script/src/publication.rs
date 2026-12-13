@@ -302,7 +302,7 @@ impl Publications {
             Owner::Alert(id) => self.alerts.live.borrow().get(id).and_then(|a| {
                 let alert = a.borrow();
                 // 渠道覆盖可热更而不重发 View；调整请求送达时再解析当前 Alert 的生效等级。
-                let prominent = if action == Action::Button {
+                let prominent = if matches!(action, Action::Button | Action::Hold(_)) {
                     false
                 } else {
                     let spec = self.alerts.out.state.diagnostics.plugin_spec(&id.plugin)?;

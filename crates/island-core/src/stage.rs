@@ -1,5 +1,6 @@
 //! UI-thread entry point. Commands, pointer input and deadlines use one monotonic
 //! clock. After handling input, call advance; present only when it returns true.
+mod button;
 mod composition;
 mod menu;
 mod navigation;
@@ -12,6 +13,8 @@ mod segments;
 mod selector;
 mod slider;
 
+use button::ButtonPress;
+pub use button::ButtonRepeat;
 use menu::Menu;
 pub use menu::MenuAction;
 use navigation::Navigation;
@@ -32,7 +35,7 @@ use crate::{
         self, Anchor, BlobId, Body, BridgeMotion, Cluster, Frame, GroupId, Presence, Segment,
         SegmentKind, SegmentMotion,
     },
-    view::{Color, Rect, Size},
+    view::{ButtonHold, Color, Rect, Size},
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -109,7 +112,7 @@ pub enum Input {
     /// 宿主无法继续接收输入时只撤销菜单与导航，不代替用户关闭展开体。
     CancelInteraction,
     Key(NavigationKey),
-    /// Release of a menu activation key (Enter or Space).
+    /// Release of a menu or button activation key (Enter or Space).
     KeyUp(NavigationKey),
     Move(Point),
     /// The pointer left the input window (WM_MOUSELEAVE).
@@ -134,6 +137,13 @@ pub enum StageEvent {
         path: ViewPath,
         /// 普通按钮无参数，开关请求切换到指定状态。
         toggle: Option<bool>,
+    },
+    ButtonHold {
+        owner: Owner,
+        node: NodeId,
+        path: ViewPath,
+        hold: ButtonHold,
+        repeat: Option<ButtonRepeat>,
     },
     SliderCommit {
         owner: Owner,
@@ -187,6 +197,8 @@ pub struct Hit {
     pub button: Option<(NodeId, ViewPath)>,
     pub toggle: Option<bool>,
     pub slider: Option<(NodeId, ViewPath)>,
+    /// 不可用按钮挡住其下的单击，仍允许宿主的拖动和右键手势。
+    pub blocked: bool,
 }
 impl Hit {
     fn control(&self) -> Option<&(NodeId, ViewPath)> {
@@ -195,6 +207,7 @@ impl Hit {
     fn same_target(&self, other: &Self) -> bool {
         self.blob == other.blob
             && self.owner == other.owner
+            && self.blocked == other.blocked
             && self.slider.is_some() == other.slider.is_some()
             && self.toggle.is_some() == other.toggle.is_some()
             && match (self.control(), other.control()) {
@@ -281,6 +294,7 @@ pub struct Stage<M> {
     hover: Option<Hit>,
     hover_at: Option<Duration>,
     pressed: Option<Press>,
+    button_press: Option<ButtonPress>,
     slider: Option<SliderCapture>,
     drag: Option<Drag>,
     menu: Option<Menu>,
@@ -332,6 +346,7 @@ impl<M: TextMeasurer> Stage<M> {
             hover: None,
             hover_at: None,
             pressed: None,
+            button_press: None,
             slider: None,
             drag: None,
             menu: None,
@@ -391,7 +406,10 @@ impl<M: TextMeasurer> Stage<M> {
     }
     /// 鼠标操作不激活输入窗，只向前台借用 Esc 取消当前交互。
     pub fn needs_escape(&self) -> bool {
-        self.selector_open() || self.slider.is_some() || self.turning_page()
+        self.selector_open()
+            || self.slider.is_some()
+            || self.turning_page()
+            || self.holding_pointer()
     }
     /// Win32 按下即捕获；抢占可能在达到起拖阈值前就取消手势。
     pub fn pointer_captured(&self) -> bool {
@@ -421,10 +439,11 @@ impl<M: TextMeasurer> Stage<M> {
         self.bodies.iter_mut().find(|b| &b.id == id)
     }
 
-    pub fn handle(&mut self, input: Input, now: Duration) {
-        self.expire(now);
+    pub fn handle(&mut self, input: Input, at: Duration) {
+        // 同一批次中先应用松手、抢占和换代，再由宿主的 expire 处理仍有效的长按。
+        self.expire_scene(at);
         let now = self.now;
-        if self.slider_input(&input) || self.page_input(&input) {
+        if self.button_input(&input, at) || self.slider_input(&input) || self.page_input(&input) {
             self.collect_notices();
             return;
         }
@@ -549,7 +568,7 @@ impl<M: TextMeasurer> Stage<M> {
                 }
             }
             Input::CancelInteraction => self.exit_interaction(),
-            Input::Key(key) => self.navigation_key(key),
+            Input::Key(key) => self.navigation_key(key, at),
             Input::KeyUp(_) => {}
             Input::Move(p) => self.pointer_move(p),
             Input::Leave => self.leave(),
@@ -570,9 +589,13 @@ impl<M: TextMeasurer> Stage<M> {
                         self.feedback();
                         return;
                     }
+                    let hit = hit.clone();
+                    if gesture == Gesture::Left {
+                        self.begin_button_press(&hit, None, at);
+                    }
                     self.pressed = Some(Press {
-                        hit: hit.clone(),
-                        clickable: true,
+                        clickable: !hit.blocked || gesture == Gesture::Right,
+                        hit,
                         origin: p,
                         gesture,
                     });
@@ -581,7 +604,11 @@ impl<M: TextMeasurer> Stage<M> {
             }
             Input::Up(p) => {
                 self.pointer_move(p);
-                self.release(true);
+                if self.holding_pointer() {
+                    self.release_button(at);
+                } else {
+                    self.release(true);
+                }
             }
             Input::CaptureLost => self.release(false),
             Input::OutsideDown => {
@@ -666,6 +693,7 @@ impl<M: TextMeasurer> Stage<M> {
         }
         self.last_targets.clear();
         if visibility != Visibility::Visible {
+            self.button_press = None;
             self.exit_interaction();
             self.release(false);
             self.stationary_click = None;
@@ -678,6 +706,7 @@ impl<M: TextMeasurer> Stage<M> {
         self.sync(None);
     }
     fn close(&mut self) {
+        self.button_press = None;
         self.pressed = None;
         self.stationary_click = None;
         self.collapse_at = None;
@@ -703,6 +732,7 @@ impl<M: TextMeasurer> Stage<M> {
     pub fn next_deadline(&self) -> Option<Duration> {
         [
             self.arbiter.next_deadline(),
+            self.button_press.as_ref().and_then(|p| p.next),
             self.animation_start().filter(|at| *at > self.now),
             // An empty Expanded surface has no hover paint. Remember its entry time for
             // the next Button without waking the UI solely to clear the debounce.
@@ -748,6 +778,11 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub fn expire(&mut self, now: Duration) {
+        self.expire_scene(now);
+        self.expire_button(None);
+    }
+
+    fn expire_scene(&mut self, now: Duration) {
         self.now = self.now.max(now);
         let now = self.now;
         if self.arbiter.next_deadline().is_some_and(|at| at <= now) {

@@ -29,7 +29,10 @@ use windows::{
             Dxgi::*,
             Gdi::{ClientToScreen, HMONITOR},
         },
-        System::Threading::{GetCurrentThreadId, INFINITE},
+        System::{
+            SystemInformation::GetTickCount64,
+            Threading::{GetCurrentThreadId, INFINITE},
+        },
         UI::{
             Controls::WM_MOUSELEAVE,
             Input::{Ime::ImmDisableIME, KeyboardAndMouse::*},
@@ -41,6 +44,28 @@ use windows::{
 
 pub(crate) const CANCEL_PRESS: u32 = WM_APP + 4;
 const WINDOW_BATCH: usize = 64;
+
+fn input_time(msg: &MSG, start: Instant) -> Duration {
+    if !matches!(
+        msg.message,
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP
+    ) {
+        return start.elapsed();
+    }
+    // 按下和松手都可能积压。MSG.time 只保留开机毫秒数低 32 位，按回绕差扣除排队时间。
+    // 两个时钟要在同一系统刻度采样，避免线程在两次读取之间被抢占而多扣排队时间。
+    // SAFETY: GetTickCount64 只读取系统运行时间，无参数和线程限制。
+    let tick = || unsafe { GetTickCount64() as u32 };
+    let mut before = tick();
+    loop {
+        let now = start.elapsed();
+        let after = tick();
+        if before == after {
+            return now.saturating_sub(Duration::from_millis(after.wrapping_sub(msg.time).into()));
+        }
+        before = after;
+    }
+}
 
 fn cursor_position() -> Option<POINT> {
     #[cfg(test)]
@@ -342,14 +367,22 @@ impl App {
             }
             // 满批只再取 WM_QUIT，避免持续投递拖住退出；余下消息由 MWMO_INPUTAVAILABLE 唤醒。
             let filter = if i == WINDOW_BATCH { WM_QUIT } else { 0 };
+            // 查空后线程可能被抢占，期间入队的松手必须先于下一次长按判定。
+            let checked_at = start.elapsed();
             // SAFETY: 只移除本线程即将处理的消息，MSG 在分发期间有效。
             if !unsafe { PeekMessageW(&mut msg, None, filter, filter, PM_REMOVE) }.as_bool() {
+                // 满批仅查询了 WM_QUIT，下一批可能还有更早的松手。
+                self.stage.set_button_input_through(if i == WINDOW_BATCH {
+                    Duration::ZERO
+                } else {
+                    checked_at
+                });
                 break;
             }
             if msg.message == WM_QUIT {
                 return Ok(false);
             }
-            let now = start.elapsed();
+            let now = input_time(&msg, start);
             self.check_cursor_deadline(now)?;
             if let Some(full) = self
                 .fullscreen
@@ -509,8 +542,8 @@ impl App {
         if escape_only && key != VK_ESCAPE {
             return Ok(false);
         }
-        // A modifier pressed between Enter/Space down and up must not strand a pressed row.
-        let modifiers = if up && matches!(key, VK_RETURN | VK_SPACE) && self.stage.menu_open() {
+        // 抬起前按下修饰键不能让菜单或长按按钮卡在按下态。
+        let modifiers = if up && matches!(key, VK_RETURN | VK_SPACE) {
             HOT_KEY_MODIFIERS(0)
         } else {
             modifiers
@@ -570,6 +603,9 @@ impl App {
         }
         let menu = self.stage.menu_open();
         let navigating = self.stage.navigating();
+        if let Some(focus) = &mut self.keyboard_focus {
+            focus.describe_button(self.stage.focused_button());
+        }
         if !navigating && let Some(focus) = self.keyboard_focus.take() {
             if self.captured.is_some() {
                 self.release_capture()?;
@@ -856,6 +892,10 @@ impl App {
                 // Ignore the acknowledgment of our own ReleaseCapture, or an old
                 // loss already followed by a new capture on this HWND.
                 if self.captured.is_none() {
+                    if msg.wParam.0 == WM_CANCELMODE as usize && self.stage.navigating() {
+                        self.stage.handle(Input::CaptureLost, now);
+                        self.sync_hook(now)?;
+                    }
                     return Ok(());
                 }
                 // SAFETY: GetCapture queries this UI thread's capture owner.

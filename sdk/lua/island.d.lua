@@ -199,6 +199,12 @@
 
 ---@class IslandButtonOptions: IslandViewOptions
 ---@field accent? IslandColor
+---@field disabled? boolean # 禁用整棵子树，保留占位。
+---@field loading? boolean # 显示加载标记并暂停交互。
+---@field selected? boolean # 选中态由插件的快照决定。
+---@field accessible_name? string # 非空读屏名称；缺省取子树首个非空文本。
+---@field on_long_press? fun() # 按住 500 ms 后触发，松手不再点击。
+---@field repeat_ms? integer # 50–60000；长按后按此间隔重复 on_long_press 或 on_click。
 
 ---@class IslandListItem
 ---@field key string # Stable within the list; identify the object and action, not its position.
@@ -245,7 +251,7 @@
 ---@field progress fun(v: number, opts?: IslandProgressOptions): IslandView # Read-only linear progress. v is clamped to [0, 1].
 ---@field slider fun(v: number, on_commit: fun(value: number), opts?: IslandColorOptions): IslandView # Expanded: 0..1. Commit on release or arrow key; publish the accepted value.
 ---@field toggle fun(value: boolean, on_change: fun(enabled: boolean), opts?: IslandColorOptions): IslandView # Expanded: request the opposite state on click, Enter or Space. Publish the accepted value.
----@field stepper fun(value: number, on_change: fun(value: number), opts: IslandStepperOptions): IslandView # Expanded: one step per button activation. Publish the accepted tick or max. Color applies to the readout.
+---@field stepper fun(value: number, on_change: fun(value: number), opts: IslandStepperOptions): IslandView # Expanded: short press steps once; hold for 500 ms to repeat every 100 ms until the limit.
 ---@field segmented fun(value: string, on_change: fun(key: string), opts: IslandSegmentedOptions): IslandView # Expanded: publish the accepted option key to move the shared highlight.
 ---@field ring fun(v: number, opts?: IslandRingOptions): IslandView # 0..1, full circle.
 ---@field gauge fun(v: number, opts?: IslandRingOptions): IslandView # 0..1, 270-degree arc open at the bottom by default.
@@ -254,7 +260,7 @@
 ---@field equalizer fun(levels: number[], opts?: IslandColorOptions): IslandView # 2–128 个归一化频带读数。
 ---@field sparkline fun(values: number[], opts?: IslandColorOptions): IslandView # 2–128 个归一化读数，最右为最新值。
 ---@field canvas fun(w: number, h: number, draw: fun(g: IslandGraphics), opts?: IslandViewOptions): IslandView # 宽高非负，任一为零时仍录制但不绘制。
----@field button fun(child: IslandView, on_click: fun(), opts?: IslandButtonOptions): IslandView
+---@field button fun(child: IslandView, on_click: (fun())|nil, opts?: IslandButtonOptions): IslandView # 仅 disabled 或 loading 时允许 nil。
 
 ---@class IslandTimelineSpec
 ---@field key string # 轨道 Key，切换对象时更换；时标另占 key .. ":pos" 和 key .. ":dur"。

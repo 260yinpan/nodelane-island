@@ -44,7 +44,11 @@ pub struct DrawCommand<'a> {
     pub button_feedback: f32,
     /// 仅自身的按压缩放，不含入场和父级变换。
     pub button_scale: f32,
+    /// 按钮底从禁用（-1）经常态（0）到选中（1），与悬停和按下独立。
+    pub button_state: f32,
     pub interactive: bool,
+    /// 不可用按钮和分段选项仍遮挡下层动作，尤其不能把点击交给锚点。
+    pub blocks_input: bool,
     /// This element is being handed between its anchor and attached expansion.
     pub migrating: bool,
     /// A numeric glyph substitutes for the full run. The vertical mask fades over
@@ -126,6 +130,13 @@ struct Track {
 }
 fn value(p: &Paint) -> f32 {
     match p {
+        Paint::Button(b) => {
+            if b.disabled {
+                -1.
+            } else {
+                f32::from(b.selected)
+            }
+        }
         Paint::Progress(p) | Paint::Slider(p) | Paint::Segmented(p, _) => p.value.clamp(0., 1.),
         Paint::Choice(option) => f32::from(option.selected),
         Paint::PageIndicator {
@@ -905,8 +916,12 @@ impl Content {
                             || matches!(blob, BlobId::Expanded(_)));
                     let minimal_switch = !migration
                         && (t.item.path.slot == Slot::Minimal) != (p.path.slot == Slot::Minimal);
+                    // 可访问名称、手势和状态更新复用原按钮，按压和选中弹簧都从当前速度续接。
+                    let same_button = matches!((&t.item.paint, &p.paint),
+                        (Paint::Button(a), Paint::Button(b)) if a.accent == b.accent);
                     let replacement =
-                        changed && !rolling && !progress && !series && !moved || minimal_switch;
+                        changed && !rolling && !progress && !series && !same_button && !moved
+                            || minimal_switch;
                     if replacement {
                         fx = if minimal_switch {
                             Effect::Fade
@@ -1242,12 +1257,17 @@ impl Content {
         // 开关迁回只读的锚点后也要释放原来的悬停和按压。
         for t in self.tracks.iter_mut().filter(|t| {
             t.item.paint.interactive()
-                || matches!(t.item.paint, Paint::Toggle(_) | Paint::Choice(_))
+                || matches!(
+                    t.item.paint,
+                    Paint::Button(_) | Paint::Toggle(_) | Paint::Choice(_)
+                )
         }) {
             let id = Some((&t.blob, &t.owner, &t.item.id));
-            t.feedback.target = if t.live && id == press {
+            t.feedback.target = if !t.live || !t.item.paint.interactive() {
+                0.
+            } else if id == press {
                 2.
-            } else if t.live && id == hover {
+            } else if id == hover {
                 1.
             } else {
                 0.
@@ -1411,6 +1431,16 @@ impl Content {
             local.width * sx,
             local.height * sy,
         );
+        if hit_test && (matches!(t.item.paint, Paint::Button(_)) || t.item.paint.blocks_input()) {
+            // 沿用实时布局，但按钮和所在单元的按压收缩不能把静止指针挤出热区。
+            // 不可用按钮自换入起就遮挡整块热区，不随入场墨迹缩小。
+            let scale = if t.item.paint.blocks_input() {
+                1.
+            } else {
+                t.scale.value
+            };
+            return (scaled(rect, rect.midpoint(), scale), scale * sy);
+        }
         let mut ancestor = t.item.parent_button.as_ref();
         let mut inherited_scale = 1.;
         while let Some(parent) = ancestor
@@ -1461,7 +1491,9 @@ impl Content {
                 continue;
             };
             let mut alpha = page.opacity;
-            if alpha <= 0. {
+            let blocked = t.item.paint.blocks_input();
+            // 新轨道的首帧透明度为零，只有命中遍历需要按原 Z 序保留遮挡。
+            if alpha <= 0. && !(hit_test && blocked && t.live && t.item.opacity > 0.) {
                 continue;
             }
             let mut thumb_radius = 0.;
@@ -1512,6 +1544,12 @@ impl Content {
                 Paint::Symbol(_) => (Some(frozen.unwrap_or(t.font.value).max(0.)), 1., scale),
                 _ => (None, 1., scale),
             };
+            let visible = page.interactive
+                && has_area
+                && t.live
+                && t.handoff.is_none()
+                && body.presence == Presence::Live
+                && body.hidden.target > 0.;
             let cmd = DrawCommand {
                 blob: &body.id,
                 owner: &t.owner,
@@ -1566,15 +1604,17 @@ impl Content {
                 } else {
                     t.feedback.value.clamp(0., 2.)
                 },
-                interactive: page.interactive
-                    && has_area
-                    && t.live
-                    && t.handoff.is_none()
+                button_state: if matches!(t.item.paint, Paint::Button(_)) {
+                    t.progress.value.clamp(-1., 1.)
+                } else {
+                    0.
+                },
+                blocks_input: visible && blocked && t.item.opacity > 0.,
+                interactive: visible
+                    && !blocked
                     // 新动作至少淡入到自身目标的一半后才接管鼠标与键盘，不把旧画面的输入交给它。
                     && (!t.item.paint.interactive()
-                        || t.item.opacity > 0. && alpha >= t.item.opacity * 0.5)
-                    && body.presence == Presence::Live
-                    && body.hidden.target > 0.,
+                        || t.item.opacity > 0. && alpha >= t.item.opacity * 0.5),
                 migrating: t.migrating,
                 glyph: None,
                 digit_window: None,

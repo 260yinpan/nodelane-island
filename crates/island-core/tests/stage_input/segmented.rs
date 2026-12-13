@@ -76,6 +76,7 @@ fn only_new_enabled_values_request_changes_and_the_snapshot_owns_selection() {
         }
         let [first, locked, work, rest] = cells.map(Rect::midpoint);
         h.click(first);
+        assert!(h.stage.hit_test(locked).unwrap().blocked);
         h.click(locked);
         h.input(left_down(rest));
         h.input(Input::Up(work));

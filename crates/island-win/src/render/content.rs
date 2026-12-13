@@ -391,7 +391,10 @@ impl Painter {
             (hover, pressed, t - 1.)
         };
         let alpha = (f32::from(from.a) + (f32::from(to.a) - f32::from(from.a)) * f) / 255.;
-        self.ink(from.with_alpha(1.), alpha * c.opacity)
+        self.ink(
+            from.with_alpha(1.),
+            alpha * c.opacity * (1. + c.button_state.min(0.)),
+        )
     }
 
     fn prepare_image(&mut self, src: &Arc<DecodedImage>) -> Result<()> {
@@ -714,8 +717,18 @@ impl Painter {
                     }
                     self.image.SetBitmap(None);
                 }
-                Paint::Button(accent) => {
-                    dc.FillRoundedRectangle(&rounded(r, c.radius), self.surface(*accent, c));
+                Paint::Button(button) => {
+                    dc.FillRoundedRectangle(&rounded(r, c.radius), self.surface(button.accent, c));
+                    // 选中描边内切，始终与外偏的键盘焦点环分开。
+                    if c.button_state > 0. {
+                        let width = (1.5 * c.scale).min(c.radius);
+                        dc.DrawRoundedRectangle(
+                            &rounded(r.outset(-width * 0.5), c.radius - width * 0.5),
+                            self.ink(Color::TEXT_PRIMARY, c.opacity * c.button_state * 0.8),
+                            width,
+                            None,
+                        );
+                    }
                 }
                 Paint::PageIndicator { count, .. } => {
                     // 伸长量在相邻两点间交接，整列始终居中，点间净距不跳动。

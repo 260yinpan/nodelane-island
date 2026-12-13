@@ -1,12 +1,22 @@
 use crate::monitor::visible_window;
-use island_core::{Hotkey, HotkeyConfig, stage::NavigationKey};
+use island_core::{Hotkey, HotkeyConfig, stage::NavigationKey, view::Button};
 use windows::{
     Win32::{
         Foundation::*,
-        System::Threading::GetCurrentProcessId,
-        UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+        System::{
+            Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+            Threading::GetCurrentProcessId,
+        },
+        UI::{
+            Accessibility::{
+                CLSID_AccPropServices, IAccPropServices, NotifyWinEvent, PROPID_ACC_DESCRIPTION,
+                PROPID_ACC_NAME,
+            },
+            Input::KeyboardAndMouse::*,
+            WindowsAndMessaging::*,
+        },
     },
-    core::Result,
+    core::{HSTRING, Result},
 };
 
 /// The actual binding can differ from the requested one after a registration conflict.
@@ -116,6 +126,8 @@ fn focusable(hwnd: HWND, enabled: bool) -> Result<()> {
 pub(super) struct KeyboardFocus {
     input: HWND,
     previous: Option<(HWND, u32)>,
+    properties: Option<IAccPropServices>,
+    button: Option<Button>,
 }
 
 pub(super) fn foreground_window() -> HWND {
@@ -154,6 +166,8 @@ impl KeyboardFocus {
         let mut focus = Self {
             input,
             previous: None,
+            properties: None,
+            button: None,
         };
         // SAFETY: Called on the input HWND's owning thread in response to the hotkey.
         // SetFocus can return NULL on success when there was no previous focus.
@@ -162,11 +176,64 @@ impl KeyboardFocus {
                 focus.previous = previous;
                 let _ = SetFocus(Some(input));
                 if GetFocus() == input {
+                    // SAFETY: 输入线程已初始化 STA，系统 MSAA 服务只在本次导航期间使用。
+                    focus.properties =
+                        CoCreateInstance(&CLSID_AccPropServices, None, CLSCTX_INPROC_SERVER).ok();
                     return Ok(Some(focus));
                 }
             }
         }
         Ok(None)
+    }
+
+    pub fn describe_button(&mut self, button: Option<&Button>) {
+        let Some(props) = &self.properties else {
+            return;
+        };
+        if self.button.as_ref() == button {
+            return;
+        }
+        // 只在焦点语义变化时更新 MSAA，不改输入窗标题，也不为每个 View 创建 HWND。
+        self.button = button.cloned();
+        let client = OBJID_CLIENT.0 as u32;
+        // SAFETY: 本线程持有输入窗和 COM 接口；服务在调用内复制字符串，导航退出前清除标注。
+        unsafe {
+            let _ = props.ClearHwndProps(
+                self.input,
+                client,
+                CHILDID_SELF,
+                &[PROPID_ACC_NAME, PROPID_ACC_DESCRIPTION],
+            );
+            if let Some(button) = button {
+                let name = HSTRING::from(button.accessible_name.as_deref().unwrap_or("按钮"));
+                let mut description = String::from("按钮");
+                if button.selected {
+                    description.push_str("，已选中");
+                }
+                if let Some(hold) = button.hold {
+                    description.push_str(if hold.repeat_ms.is_some() {
+                        "，按住重复触发"
+                    } else {
+                        "，可长按"
+                    });
+                }
+                let _ =
+                    props.SetHwndPropStr(self.input, client, CHILDID_SELF, PROPID_ACC_NAME, &name);
+                let _ = props.SetHwndPropStr(
+                    self.input,
+                    client,
+                    CHILDID_SELF,
+                    PROPID_ACC_DESCRIPTION,
+                    &HSTRING::from(description),
+                );
+                NotifyWinEvent(
+                    EVENT_OBJECT_FOCUS,
+                    self.input,
+                    OBJID_CLIENT.0,
+                    CHILDID_SELF as i32,
+                );
+            }
+        }
     }
 
     pub fn allow_preferences(&self) {
@@ -188,6 +255,7 @@ impl KeyboardFocus {
 
 impl Drop for KeyboardFocus {
     fn drop(&mut self) {
+        self.describe_button(None);
         let _ = focusable(self.input, false);
         // SAFETY: 输入窗归本线程所有；先前 HWND 随时可能失效或被复用，归还前复核可见性及 PID。
         unsafe {

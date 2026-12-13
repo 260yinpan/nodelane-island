@@ -1,9 +1,12 @@
-use super::{Callback, Element, Kind, Options, Snapshot};
+use super::{Action, Callback, Element, Kind, Options, Snapshot};
 use island_core::{
     layout::{Identity, Slot, ViewPath},
-    view::{Align, Color, ContentTransition, Key, TextStyle, View, ViewKind, Width},
+    view::{
+        Align, Button, ButtonHold, Color, ContentTransition, Key, TextStyle, View, ViewKind, Width,
+    },
 };
 use mlua::{AnyUserData, Error, Function, Lua, Result, Table, Value};
+use std::num::NonZeroU16;
 
 // 隔离同 Key、同子路径的普通按钮，防止迟到点击互投。
 // shortcut: VM 句柄只使用低 53 位，扩宽到最高位时须独立存放动作类型。
@@ -177,21 +180,35 @@ impl Snapshot {
                 target.is_none().then_some(Color::ICON_DISABLED),
             );
             let mut cell = if let Some(target) = target {
+                // 连发与短按都按最新快照取相邻刻度；到边界后该方向不再有动作。
+                let hold = ButtonHold {
+                    long_press: false,
+                    repeat_ms: NonZeroU16::new(100),
+                };
                 self.path.push(index);
-                self.actions.callbacks.push(Callback {
+                let callback = Callback {
                     identity: Some(Identity::Child(key.clone(), [index].into())),
                     path: ViewPath {
                         slot,
                         children: self.path.as_slice().into(),
                         generation: s.generation,
                     },
-                    action: super::Action::Button,
+                    action: Action::Button,
                     function: change.bind(target)?,
-                });
+                };
                 self.path.pop();
+                self.actions.callbacks.push(Callback {
+                    action: Action::Hold(hold),
+                    ..callback.clone()
+                });
+                self.actions.callbacks.push(callback);
                 View::new(ViewKind::Button {
                     child: Box::new(icon),
-                    accent: None,
+                    options: Button {
+                        hold: Some(hold),
+                        accessible_name: Some(if index == 0 { "减少" } else { "增加" }.into()),
+                        ..Default::default()
+                    },
                     generation: s.generation,
                 })
             } else {

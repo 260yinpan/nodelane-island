@@ -40,6 +40,42 @@ fn slot(layout: &Layout, slot: Slot) -> &Primitive {
 }
 
 #[test]
+fn disabled_button_overrides_styled_ink_and_loading_keeps_the_slot() {
+    let mut label = View::text("正在同步", TextStyle::Label);
+    let ViewKind::Text(t) = &mut label.kind else {
+        unreachable!()
+    };
+    t.spans = Arc::from([island_core::view::TextSpan {
+        range: 0..2,
+        color: Some(Color::SEMANTIC_POSITIVE),
+        highlight: true,
+    }]);
+    let row = |disabled, loading| {
+        let mut button = View::button(label.clone());
+        let ViewKind::Button { options, .. } = &mut button.kind else {
+            unreachable!()
+        };
+        options.disabled = disabled;
+        options.loading = loading;
+        let mut views = ActivityViews::default();
+        views.expanded.bottom = Some(button);
+        expanded(&views, ExpandedTier::M, 1920., &Monospace)
+    };
+    let enabled = row(false, false);
+    let disabled = row(true, false);
+    let busy = row(false, true);
+    assert!(matches!(&enabled.primitives[1].paint, Paint::Text(r) if !r.text.spans.is_empty()));
+    assert!(
+        matches!(&disabled.primitives[1].paint, Paint::Text(r) if r.text.spans.is_empty() && r.text.color == Some(Color::TEXT_DISABLED))
+    );
+    assert!(matches!(busy.primitives[1].paint, Paint::Spinner(_)));
+    for layout in [&disabled, &busy] {
+        assert_eq!(layout.buttons().count(), 0);
+        assert_eq!(layout.primitives[0].rect, enabled.primitives[0].rect);
+    }
+}
+
+#[test]
 fn slider_preserves_progress_layout_and_leaves_parent_gestures_alone() {
     let bar = View::slider(0.5, None);
     let mut views = ActivityViews {

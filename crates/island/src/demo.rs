@@ -867,7 +867,7 @@ mod tests {
                 .primitives
                 .iter()
                 .filter_map(|p| match p.paint {
-                    Paint::Button(accent) if p.path.slot == Slot::Bottom => Some((p, accent)),
+                    Paint::Button(ref b) if p.path.slot == Slot::Bottom => Some((p, b.accent)),
                     _ => None,
                 })
                 .collect();
@@ -918,7 +918,10 @@ mod tests {
             Slot::Bottom,
             |p| matches!(p, Paint::Text(run) if run.text.style == TextStyle::Caption),
         );
-        let action = find(Slot::Bottom, |p| matches!(p, Paint::Button(None)));
+        let action = find(
+            Slot::Bottom,
+            |p| matches!(p, Paint::Button(b) if b.accent.is_none()),
+        );
         assert_eq!(progress.rect, Rect::new(24., 100., 432., 6.));
         assert!(caption.rect.y >= progress.rect.bottom() && caption.rect.bottom() <= action.rect.y);
         assert_eq!(action.rect, Rect::new(24., 202., 432., 38.));
