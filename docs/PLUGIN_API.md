@@ -439,6 +439,24 @@ act = island.activity {
 }
 ```
 
+### 操作反馈
+
+`p.feedback { kind, title, subtitle?, action? }` 生成普通 `IslandViews`。`kind` 为 `info`（提示）、`success`（成功）、`warning`（注意）或 `error`（失败）。Compact 显示符号和短标题，Expanded-S 可补充一句说明；有后续操作时用 Expanded-M，`action` 接收单个 `p.actions` 动作。模板本身不发布 Alert，也不计时。`peek` 只显示 Compact，必要操作还需保留在 Activity 或来源应用中。
+
+标题、说明和文字动作须为非空白单行文本。动作 Key 不得与模板的 `icon`、`title`、`sub` 重复。开始和完成时按同一 ID 发布，前一条提醒已过期也能显示结果：
+
+```lua
+local p = require "island.presentation"
+local function exporting()
+  island.alert { id = "export", view = p.feedback { kind = "info", title = "正在导出" } }
+end
+local function exported()
+  island.alert { id = "export", view = p.feedback {
+    kind = "success", title = "已导出", subtitle = "文件已保存到下载目录",
+  } }
+end
+```
+
 ## 内核 API
 
 宿主是微内核（[ADR-0015](adr/0015-self-contained-plugins.md)）。`island` 全局表只包含内核 API，随 Header 的 `@api` 版本化：

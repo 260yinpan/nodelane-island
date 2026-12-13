@@ -387,6 +387,55 @@ fn delayed_end_from_a_retired_vm_keeps_the_successors_published_alert() {
 }
 
 #[test]
+fn feedback_alert_only_keeps_the_action_for_the_current_result() {
+    let f = Fixture::new();
+    f.plugin(
+        "feedback",
+        r#"
+        local p = require "island.presentation"
+        assert(not pcall(p.feedback, {kind = "ok", title = "导出"}))
+        local action = {key = "save", label = "保存", on_click = function() end}
+        for _, text in ipairs {"", " ", "\u{a0}", "\u{3000}", "\0", "a\nb", "a\u{2028}b"} do
+          assert(not pcall(p.feedback, {kind = "success", title = text}))
+          action.label = text
+          assert(not pcall(p.feedback, {kind = "info", title = "导出", action = action}))
+        end
+        action.label = "保存"
+        for _, key in ipairs {"icon", "title", "sub"} do
+          action.key = key
+          assert(not pcall(p.feedback, {kind = "info", title = "导出", action = action}))
+        end
+        local a
+        local retry = {key = "retry", label = "重试", on_click = function()
+          a:update {view = p.feedback {kind = "success", title = "已导出"}}
+        end}
+        a = island.alert {view = p.feedback {
+          kind = "error", title = "导出失败", subtitle = "空间不足", action = retry,
+        }}
+        island.on("presentation", function() island.activity {id = "ack"} end)
+        "#,
+    );
+    let host = f.start();
+    let failed = alert(&host);
+    let retry = button(Owner::Alert(failed.id.clone()), &failed.views, 0);
+    assert!(host.route(retry.clone()));
+    let saved = alert(&host);
+    assert_eq!(saved.id, failed.id);
+    assert_eq!(text(&saved.views.expanded.center), "已导出");
+    assert!(saved.views.expanded.bottom.is_none());
+    for (view, color) in [
+        (&failed.views, Color::SEMANTIC_DESTRUCTIVE),
+        (&saved.views, Color::SEMANTIC_POSITIVE),
+    ] {
+        let icon = view.expanded.leading.as_ref().unwrap();
+        assert!(matches!(&icon.kind, ViewKind::Symbol(s) if s.color == Some(color)));
+    }
+    host.route(retry);
+    assert!(host.send("feedback", PluginEvent::Presentation("ready".into(), None)));
+    assert_eq!(activity(&host).id, ActivityId::new("feedback", "ack"));
+}
+
+#[test]
 fn each_alert_reports_its_end_reason_once_to_the_latest_callback() {
     let f = Fixture::new();
     f.plugin(

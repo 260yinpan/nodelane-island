@@ -193,6 +193,12 @@
 ---@field view? IslandViews|fun(): IslandViews # Replaces the complete view; supply both compact and expanded.
 ---@field on_end? fun(reason: AlertEndReason) # Dismiss and unload do not invoke this callback.
 
+---@class IslandFeedbackSpec
+---@field kind "info"|"success"|"warning"|"error"
+---@field title string # 非空白单行标题。
+---@field subtitle? string # 非空白单行说明。
+---@field action? IslandAction # 一个可选的后续动作，Key 不得为 icon、title 或 sub。
+
 ---@class IslandAlertSpec: IslandAlertPatch
 ---@field id? string # Equal ids update the same Alert.
 ---@field view IslandViews|fun(): IslandViews # Supply both compact and expanded content.

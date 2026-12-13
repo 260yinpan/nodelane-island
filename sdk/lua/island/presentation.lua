@@ -213,4 +213,36 @@ function p.activity(spec)
   return views
 end
 
+-- 反馈只决定内容与档位，打扰等级和停留时间仍由 Alert 的 Channel 决定。
+local feedback = {
+  info = { "Info", color.accent }, success = { "Check", color.positive },
+  warning = { "Warning", color.warning }, error = { "Error", color.destructive },
+}
+
+local function single_line(text)
+  required(text, "non-blank feedback text required")
+  assert(not (text:find("%c") or text:find("\u{85}") or text:find("\u{2028}") or text:find("\u{2029}")),
+    "single-line feedback text required")
+end
+
+---@param spec IslandFeedbackSpec
+---@return IslandViews
+function p.feedback(spec)
+  local style = assert(feedback[spec.kind], "unknown feedback kind")
+  single_line(spec.title)
+  if spec.subtitle ~= nil then single_line(spec.subtitle) end
+  local action = spec.action
+  assert(action == nil or type(action) == "table", "invalid feedback action")
+  if action then
+    -- 与顶行重复的 Key 会退化为路径身份，导致旧点击触发替换后的动作。
+    assert(action.key ~= "icon" and action.key ~= "title" and action.key ~= "sub", "reserved feedback key")
+    if action.label ~= nil then single_line(action.label) end
+  end
+  return p.alert {
+    icon = style[1], color = style[2], title = spec.title, subtitle = spec.subtitle,
+    compact_title = true, size = action and "m" or "s",
+    bottom = action and p.actions { action },
+  }
+end
+
 return p
