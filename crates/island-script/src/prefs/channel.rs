@@ -35,6 +35,8 @@ pub struct PrefsCapabilities {
 struct PageState {
     latest: Option<PrefsUpdate>,
     error: Option<PrefsUpdate>,
+    pending_actions: usize,
+    wake_on_idle: bool,
     closed: bool,
 }
 
@@ -70,9 +72,25 @@ impl PageSlot {
         self.generation.upgrade().filter(|g| g.is_active())
     }
 
-    pub fn accepts_action(&self) -> bool {
-        let state = self.state.lock().expect("preference session lock");
-        !state.closed && !matches!(state.error, Some(PrefsUpdate::InputFailed(_)))
+    pub fn begin_action(&self) -> bool {
+        let mut state = self.state.lock().expect("preference session lock");
+        if state.closed || matches!(state.error, Some(PrefsUpdate::InputFailed(_))) {
+            return false;
+        }
+        state.pending_actions += 1;
+        true
+    }
+
+    pub fn finish_actions(&self, count: usize) {
+        let mut state = self.state.lock().expect("preference session lock");
+        if state.closed {
+            return;
+        }
+        state.pending_actions -= count;
+        // 仅主动订阅的窗口需要无重绘回执，其他调用方仍可假定唤醒必有页面更新。
+        if state.pending_actions == 0 && std::mem::take(&mut state.wake_on_idle) {
+            signal(&self.ready);
+        }
     }
 
     pub fn publish(&self, update: PrefsUpdate) {
@@ -91,6 +109,11 @@ impl PageSlot {
             }
             update => {
                 state.closed = matches!(update, PrefsUpdate::Closed);
+                if state.closed {
+                    // 换代可能放弃仍在执行的回调，关闭本身就是最终回执。
+                    state.pending_actions = 0;
+                    state.wake_on_idle = false;
+                }
                 if state.closed || !rejected {
                     state.error = None;
                 }
@@ -157,13 +180,23 @@ impl PrefsSession {
     /// A newer page supersedes ordinary errors. Closing the selection discards both.
     pub fn try_take(&self) -> Option<PrefsUpdate> {
         let mut state = self.slot.state.lock().expect("preference session lock");
-        let update = state.latest.take().or_else(|| state.error.take())?;
+        let update = state.latest.take().or_else(|| state.error.take());
+        // 最后一个动作可能没有发布页面，空回执也要在同一把锁下复位。
         if state.error.is_none() {
             // SAFETY: All producers signal under the same lock. This session owns the event.
             unsafe { ResetEvent(HANDLE(self.slot.ready.as_raw_handle())) }
                 .expect("owned preference event");
         }
-        Some(update)
+        update
+    }
+
+    /// 排空 `try_take` 后调用。若动作仍在排队或执行，订阅最后一个动作结束时的唤醒，
+    /// 即使没有新页面也会唤醒一次。收到唤醒后再次排空并检查。
+    /// 排空后并发到达的页面或错误也须先读完，才能离开当前会话。
+    pub fn pending_actions(&self) -> bool {
+        let mut state = self.slot.state.lock().expect("preference session lock");
+        state.wake_on_idle = state.pending_actions != 0;
+        state.wake_on_idle || state.latest.is_some() || state.error.is_some()
     }
 
     pub fn action(&self, id: ActionId, payload: ActionPayload) -> bool {

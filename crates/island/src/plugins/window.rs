@@ -170,13 +170,17 @@ impl Window {
         match command {
             Command::Store(action) => runtime.store.send(action)?,
             Command::Resume => self.controls.set_paused(false)?,
-            Command::ReloadAll => runtime.supervisor.reload_all(),
             Command::Reload(id) => runtime.supervisor.reload_plugin(id),
             Command::Retry(id) => ensure!(
                 runtime.supervisor.clear_safe_mode_and_reload(&id),
                 "插件已不在 Safe Mode 隔离中"
             ),
-            Command::Enable(id, enabled) => runtime.enable(&id, enabled)?,
+            Command::Enable(id, enabled) => {
+                runtime.enable(&id, enabled)?;
+                if !enabled {
+                    self.trial.take_if(|trial| trial.channel.plugin == id);
+                }
+            }
             Command::Priorities(changes) => runtime.priorities(changes)?,
             Command::Return(members) => {
                 // 点击后到执行前可能停用或卸载成员；Stage 另行防止归位刚合并的新组。
@@ -203,7 +207,11 @@ impl Window {
                     self.controls.ui.send(Input::PruneMembers(members))?;
                 }
             }
-            Command::Channel(id, edit) => runtime.channel(&id, edit)?,
+            Command::Channel(id, edit) => {
+                runtime.channel(&id, edit)?;
+                // 配置落盘和路由更新之间有间隔；已受理的策略变更立即撤销该渠道旧试发。
+                self.trial.take_if(|trial| trial.channel == id);
+            }
             Command::Select(plugin) => self.select(plugin),
             Command::Action { session, event } => {
                 runtime.writable()?;

@@ -56,13 +56,6 @@ enum Request {
     Stop,
 }
 
-fn quiet(action: &Action) -> bool {
-    matches!(
-        action,
-        Action::Visible(_) | Action::Screenshot(_) | Action::CloseDetail
-    )
-}
-
 #[derive(Default)]
 struct Published {
     catalog: Arc<Catalog>,
@@ -124,7 +117,7 @@ impl Service {
                                 Action::Install(t) => Some(t.clone()),
                                 _ => None,
                             };
-                            if !quiet(&action) {
+                            if !action.quiet() {
                                 state
                                     .shared
                                     .published
@@ -132,14 +125,18 @@ impl Service {
                                     .expect("store snapshot")
                                     .queued -= 1;
                                 state.error = None;
+                                if let Some(ticket) = &install {
+                                    state.install_errors.remove(ticket);
+                                }
                                 state.publish(true, install.as_deref());
                             }
                             let result = state.handle(action);
                             if let Some(ticket) = install {
-                                state.install_errors.remove(&ticket);
-                                if let Err(e) = result {
-                                    state.install_errors.insert(ticket, format!("{e:#}"));
+                                let result = result.map_err(|e| format!("{e:#}"));
+                                if let Err(error) = &result {
+                                    state.install_errors.insert(ticket.clone(), error.clone());
                                 }
+                                state.last_install = Some((ticket, result));
                                 state.publish(false, None);
                             } else {
                                 state.finish(result);
@@ -166,7 +163,7 @@ impl Service {
 
     pub fn send(&self, action: Action) -> Result<()> {
         let mut published = self.shared.published.lock().expect("store snapshot");
-        let busy = !quiet(&action);
+        let busy = !action.quiet();
         self.tx
             .try_send(Request::Action(action))
             .map_err(|_| anyhow::anyhow!("商店正忙，请稍后重试"))?;
@@ -219,6 +216,7 @@ struct State {
     icons: BTreeMap<String, Option<Arc<DecodedImage>>>,
     error: Option<String>,
     install_errors: BTreeMap<String, String>,
+    last_install: Option<(String, Result<(), String>)>,
 }
 
 impl State {
@@ -244,6 +242,7 @@ impl State {
             icons: BTreeMap::new(),
             error: None,
             install_errors: BTreeMap::new(),
+            last_install: None,
         })
     }
 
@@ -364,6 +363,7 @@ impl State {
             updates,
             managed,
             detail: self.detail.as_ref().map(|d| decorate(d.item.clone())),
+            last_install: self.last_install.clone(),
             more: self.query.is_some() && self.filtered().any(|o| o.more),
             busy,
             error: self.error.clone(),

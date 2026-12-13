@@ -1,27 +1,32 @@
 //! GPUI 只在窗口打开期间运行。宿主入口只投递目标，后台服务合并快照。
+mod channel_card;
 mod channels;
 mod environment;
-mod fields;
+mod form;
+mod installed;
+mod market;
+mod navigation;
 mod overview;
-mod plugins;
+mod panel;
+mod preview;
 mod service;
-mod shell;
+mod sources;
+mod store_detail;
 #[cfg(test)]
 mod tests;
-mod theme;
+mod ui;
 
 use crate::{Error, named_objects::Event, native, notification_icon};
 use gpui::{prelude::*, *};
 use island_core::prefs::window::{Command, Snapshot, Target};
+use panel::Panel;
 use service::Service;
-use shell::Panel;
 use std::{
     os::windows::{ffi::OsStringExt, io::BorrowedHandle},
     rc::Rc,
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
 };
-use theme::{Colors, button, caption, card, column, heading, key, row, title};
 use windows::{
     Win32::{
         Foundation::POINT,
@@ -225,17 +230,14 @@ fn initial_bounds(
     if let Some(bounds) = previous.filter(|b| b.is_contained_within(&work)) {
         return Ok(bounds);
     }
-    let width = px(880.).min(work.size.width).max(px(680.));
-    let top = if work.size.height < px(740.) {
-        px(64.)
-    } else {
-        px(96.)
-    };
-    let height = px(620.).min(work.size.height - top).max(px(480.));
+    let width = px(1100.).min(work.size.width).max(px(680.));
+    // 留出顶部停靠区；小屏优先保证标题栏和窗口底部可达。
+    let height = px(740.).min(work.size.height - px(56.)).max(px(480.));
+    let spare = (work.size.height - height).max(px(0.));
     Ok(Bounds::new(
         point(
             work.left() + (work.size.width - width) * 0.5,
-            work.top() + top.min((work.size.height - height).max(px(0.))),
+            work.top() + (spare * 0.5).max(px(56.)).min(spare),
         ),
         size(width, height),
     ))
@@ -281,8 +283,8 @@ fn run(
                     window.on_window_should_close(cx, move |window, cx| {
                         state.lock().expect("preferences lifecycle").bounds =
                             Some(window.window_bounds().get_bounds());
-                        let _ = weak.update(cx, |panel, cx| panel.commit_fields(window, cx));
-                        true
+                        weak.update(cx, |panel, cx| panel.should_close(window, cx))
+                            .unwrap_or(true)
                     });
                     cx.spawn_in(window, async move |this, cx| {
                         while rx.recv().await.is_ok() {
@@ -291,7 +293,9 @@ fn run(
                                     let mut state = shared.lock().expect("preferences lifecycle");
                                     if state.stopped {
                                         drop(state);
-                                        panel.commit_fields(window, cx);
+                                        if panel.draft().is_none() {
+                                            panel.commit_fields(window, cx);
+                                        }
                                         window.remove_window();
                                         return;
                                     }

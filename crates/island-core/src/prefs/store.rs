@@ -70,6 +70,8 @@ pub struct Catalog {
     pub updates: Vec<Item>,
     pub managed: BTreeSet<String>,
     pub detail: Option<Item>,
+    /// 更新成功后候选会离开列表，仍须能用提交时的票据确认结果。
+    pub last_install: Option<(String, Result<(), String>)>,
     pub more: bool,
     pub busy: bool,
     pub error: Option<String>,
@@ -98,4 +100,14 @@ pub enum Action {
     Import(PathBuf),
     Install(String),
     Uninstall(String),
+}
+
+impl Action {
+    /// 视口、截图和释放详情不占用商店的交互请求槽。
+    pub fn quiet(&self) -> bool {
+        matches!(
+            self,
+            Self::Visible(_) | Self::Screenshot(_) | Self::CloseDetail
+        )
+    }
 }

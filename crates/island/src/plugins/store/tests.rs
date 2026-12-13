@@ -103,7 +103,9 @@ fn versions_across_sources_use_one_candidate_and_only_its_download_count() -> Re
     let a = make("a", "1.2.0", 1, 8)?;
     let mirror = make("b", "1.2.0", 1, 45)?;
     let newer = make("c", "1.10.0", 2, 12)?;
-    let conflict = make("d", "1.10.0", 3, 200)?;
+    let mut conflict = make("d", "1.10.0", 3, 200)?;
+    // 两个来源可以同名，选择必须依据 URL 并绑定到对应票据。
+    conflict.source.name.clone_from(&newer.source.name);
     let choose = |list: Vec<&Candidate>, url| select(list.into_iter(), None, url).unwrap().1;
     let same = choose(vec![&a, &mirror], None);
     assert_eq!(
@@ -117,9 +119,10 @@ fn versions_across_sources_use_one_candidate_and_only_its_download_count() -> Re
     );
     let chosen = choose(vec![&newer, &conflict], Some("d"));
     assert_eq!(chosen.selected_url.as_deref(), Some("d"));
+    assert_eq!(chosen.ticket, conflict.ticket);
     assert_eq!(
         (chosen.source.as_str(), chosen.status, chosen.downloads),
-        ("d", Status::Install, Some(200))
+        ("c", Status::Install, Some(200))
     );
     assert_ne!(a.ticket, mirror.ticket);
     let old = package_at(&dir, "sample", "1.2.0", 1, "")?;
@@ -331,11 +334,10 @@ fn changed_signer_update_waits_for_click_hot_reloads_and_survives_source_removal
     assert_eq!(view.updates[0].status, Status::Update);
     assert_eq!(requests.try_iter().count(), 3);
     assert_eq!(routes.generation("probe").unwrap().handle, old);
-    assert!(
-        send(&store, Action::Install(view.updates[0].ticket.clone()))?
-            .updates
-            .is_empty()
-    );
+    let ticket = view.updates[0].ticket.clone();
+    let updated = send(&store, Action::Install(ticket.clone()))?;
+    assert!(updated.updates.is_empty());
+    assert_eq!(updated.last_install, Some((ticket, Ok(()))));
     assert_eq!(activity()?, 80);
     let current = routes.generation("probe").unwrap().handle;
     assert_ne!(current, old);
@@ -419,6 +421,10 @@ fn a_failed_download_reports_the_selected_source_without_retrying_a_mirror() -> 
     assert!(item.sources.len() == 2 && item.source == "A" && item.version == "9.0.0");
     let failed = send(&rt.store, Action::Install(item.ticket.clone()))?;
     let error = failed.updates[0].error.as_deref().unwrap();
+    assert_eq!(
+        failed.last_install,
+        Some((item.ticket.clone(), Err(error.into())))
+    );
     assert!(error.contains("「A」") && error.contains("502"), "{error}");
     assert!(failed.error.is_none());
     while !matches!(rx.recv_timeout(Duration::from_secs(5))?,

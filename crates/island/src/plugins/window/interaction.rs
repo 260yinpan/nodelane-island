@@ -77,7 +77,7 @@ impl Preview {
         Some(match reply {
             // Lua 错误可能含有凭据草稿，不复制进窗口。
             Err(PreviewUnavailable::Failed(_)) => Err(PreviewUnavailable::Failed(
-                "插件预览失败，请查看运行与诊断".into(),
+                "无法获取插件预览，请查看诊断".into(),
             )),
             Err(error) => Err(error),
             Ok(response) => {
@@ -110,6 +110,7 @@ impl Window {
         // 只有选中插件才挂载动态页；卡牌不持有会话。
         self.session = None;
         self.state.session = None;
+        self.state.actions_pending = false;
         self.generation = None;
     }
 
@@ -173,6 +174,7 @@ impl Window {
                     }
                 }
             }
+            self.state.actions_pending = active.pending_actions();
         }
     }
 
@@ -234,6 +236,20 @@ impl Window {
             }
             let channel = job.channel;
             let sent = reply.and_then(|response| {
+                // 紧凑菜单也可能在预览途中关闭渠道。仅显式试发在后台核对未落盘事务。
+                let current = self.runtime.writers.config.overrides().is_ok_and(|file| {
+                    routes
+                        .plugin_spec(&channel.plugin)
+                        .is_some_and(|spec| spec.allows_trial(&channel.channel, job.policy, &file))
+                        && routes.generation(&channel.plugin).is_some_and(|g| {
+                            g.is_active()
+                                && g.handle == job.generation
+                                && g.settings_revision() == job.settings_revision
+                        })
+                });
+                if !current {
+                    return Err(PreviewUnavailable::Failed("渠道策略已更改，请重试".into()));
+                }
                 let command = preview_alert(&channel.plugin, &channel.channel, response);
                 self.controls
                     .ui

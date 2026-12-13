@@ -50,7 +50,7 @@
 
 - 托盘菜单、开机自启、单实例（二次启动前置 `Island 插件与偏好`）、事件驱动全屏隐藏、降低动态效果（三态策略：默认跟随系统 / 始终降低动态 / 始终完整动效，复用快响应临界阻尼弹簧）。
 - 延后交互与可访问性：多显示器策略（主屏 / 跟随光标 / 跟随前台窗口）、自绘右键紧凑菜单、全局快捷键（默认 `Win+Alt+I`，支持可选改绑与冲突检测）与键盘焦点环导航。
-- `Island 插件与偏好`（[两层契约](adr/0011-plugin-preferences-two-tier-contract.md)、[GPUI 窗口](adr/0013-gpui-preferences-window.md)、[交互规范](design/preferences-and-plugins.md)）：按需打开独立窗口，四页共用主题与控件。可见 Channel 卡内展示真实 Island，支持策略调整、复原与手动试发。总览支持 Dock 顺位、Detached Blob 归位和全屏穿透名单；插件页提供离线配置、运行诊断和 Safe Mode 恢复。宿主管理凭据、差分写回和撤销；文内示例和 LuaLS 共用同一契约。
+- [Island 插件与偏好](design/preferences.md)：按需打开 [GPUI 窗口](adr/0013-gpui-preferences-window.md)，四页共用 WinUI 3 风格组件。支持停靠与渠道管理、真实预览和手动试发；商店详情保留列表上下文，已安装插件可离线配置、诊断和解除 Safe Mode 隔离。凭据、差分写回与撤销遵循[两层契约](adr/0011-plugin-preferences-two-tier-contract.md)。
 
 退出条件：[qa-checklist.md](qa-checklist.md) 全部通过；通过 `Island 插件与偏好` 与直接编辑 `config.toml` 均能热生效且保持一致；关窗后 Island 空闲仍满足 0 帧与内存预算。
 

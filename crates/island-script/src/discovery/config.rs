@@ -186,6 +186,36 @@ impl Config {
 }
 
 impl PluginSpec {
+    /// 试发前用发现阶段的同一解析规则核对已受理、尚未同步给运行代次的渠道策略。
+    pub fn allows_trial(&self, name: &str, requested: ChannelPolicy, file: &Table) -> bool {
+        let Some((base, current)) = self.policy.channel_config(name) else {
+            return false;
+        };
+        // 预览返回后路由也可能已经切到新策略；两端一致仍需核对发起时的等级与开关。
+        if !self.policy.enabled
+            || !matches!(requested, ChannelPolicy::Alert { enabled: true, .. })
+            || current.apply(base) != requested
+        {
+            return false;
+        }
+        let plugin = file.get("plugins").and_then(|v| v.get(&self.id));
+        if plugin
+            .and_then(|p| p.get("enabled"))
+            .is_some_and(|v| v.as_bool() != Some(true))
+        {
+            return false;
+        }
+        let next = match plugin.and_then(|p| p.get("channels")?.get(name)) {
+            Some(value) => match value.clone().try_into::<UserChannel>() {
+                Ok(channel) => ChannelOverride::from(channel),
+                Err(_) => return false,
+            },
+            None => ChannelOverride::default(),
+        };
+        next.apply(base) == requested
+            && next.break_fullscreen.unwrap_or(false) == current.break_fullscreen.unwrap_or(false)
+    }
+
     /// 按 Header 声明合并并校验覆盖值，返回完整的生效 Settings。
     pub fn validate_settings(&self, overrides: &Table) -> Result<Table, ValidationError> {
         validate_edits(&self.schema, overrides, [])

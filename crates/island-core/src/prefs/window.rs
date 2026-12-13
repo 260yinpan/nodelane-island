@@ -20,7 +20,7 @@ use std::{
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub enum Target {
-    /// 已有窗口只前置，首次打开落在总览。
+    /// 已有窗口只前置，首次打开显示起始页。
     #[default]
     Home,
     Channel(ChannelId),
@@ -150,6 +150,8 @@ pub struct Snapshot {
     pub error: Option<Arc<str>>,
     pub environment: Environment,
     pub session: Option<Session>,
+    /// 已交给当前偏好会话但尚未处理完的动作；离开前由窗口异步排空。
+    pub actions_pending: bool,
     /// 仅保留可见卡牌的真实视图；桌面试发单独返回失败。
     pub previews: BTreeMap<ChannelId, Result<Arc<PreviewResponse>, PreviewUnavailable>>,
     pub trial_error: Option<(ChannelId, PreviewUnavailable)>,
@@ -210,7 +212,6 @@ pub struct SecretSlot {
 pub enum Command {
     Store(super::store::Action),
     Resume,
-    ReloadAll,
     Reload(Arc<str>),
     Retry(Arc<str>),
     Enable(Arc<str>, bool),

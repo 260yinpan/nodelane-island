@@ -1,4 +1,4 @@
-use super::{Command, Error, Factory, Signals, Snapshot, channels::Tile};
+use super::{Command, Error, Factory, Signals, Snapshot, preview::Tile};
 use crate::native::Apartment;
 use gpui::{RenderImage, Window};
 use island_core::{prefs::store::Action, view::DecodedImage};
@@ -64,6 +64,7 @@ impl Images {
 struct Exchange {
     commands: Vec<Command>,
     sent: u64,
+    last_action: u64,
     raster: Option<Vec<Weak<Tile>>>,
     latest: Option<(u64, Snapshot, Images)>,
     closed: bool,
@@ -121,6 +122,10 @@ impl Service {
         self.wakes.service.signal()
     }
 
+    pub fn action_after(&self, through: u64) -> bool {
+        self.data.lock().expect("preferences exchange").last_action > through
+    }
+
     pub fn send(&self, command: Command) -> Result<u64, Error> {
         let mut queue = self.data.lock().expect("preferences exchange");
         if queue.closed {
@@ -154,9 +159,12 @@ impl Service {
         if queue.commands.len() == 64 {
             return Err(Error::Check("偏好服务繁忙，操作未提交，请重试"));
         }
-        queue.commands.push(command);
         queue.sent += 1;
         let serial = queue.sent;
+        if matches!(command, Command::Action { .. }) {
+            queue.last_action = serial;
+        }
+        queue.commands.push(command);
         drop(queue);
         self.wakes.service.signal()?;
         Ok(serial)
@@ -183,6 +191,7 @@ fn serve(
     let mut backend = factory();
     let _ = start.send(backend.monitor_point());
     let mut failure = None;
+    let mut store_failure = None;
     let mut renderer = None;
     let mut images = Images::default();
     let mut visible = Vec::new();
@@ -207,6 +216,7 @@ fn serve(
             failure = None;
         }
         for command in commands {
+            let store = matches!(&command, Command::Store(action) if !action.quiet());
             if let Command::Store(Action::Visible(ids)) = &command {
                 visible.clone_from(ids);
             }
@@ -217,7 +227,10 @@ fn serve(
                 }
                 other => backend.command(other),
             };
-            if let Err(error) = result {
+            // 转交失败不能被同批或后到的无关错误覆盖，也不能误认上一次安装回执。
+            if store {
+                store_failure = result.err();
+            } else if let Err(error) = result {
                 failure = Some(Arc::from(error));
             }
         }
@@ -236,15 +249,29 @@ fn serve(
             }
         }
         let mut snapshot = backend.snapshot();
+        if let Some(error) = &store_failure {
+            Arc::make_mut(&mut snapshot.store).error = Some(error.clone());
+        }
         if failure.is_some() {
             snapshot.error.clone_from(&failure);
         }
         images = images.prepare(&snapshot, &visible);
-        let previous = data.lock().expect("preferences exchange").latest.replace((
-            through,
-            snapshot,
-            Images(images.0.clone()),
-        ));
+        let next_images = Images(images.0.clone());
+        let mut slot = data.lock().expect("preferences exchange");
+        // 合并未读快照时保留失败回执；紧跟错误的重建不能让窗口误判操作成功。
+        if let Some((_, unread, _)) = &slot.latest {
+            if snapshot.error.is_none() {
+                snapshot.error.clone_from(&unread.error);
+            }
+            if let (Some(new), Some(old)) = (&mut snapshot.session, &unread.session)
+                && new.id == old.id
+                && new.error.is_none()
+            {
+                new.error.clone_from(&old.error);
+            }
+        }
+        let previous = slot.latest.replace((through, snapshot, next_images));
+        drop(slot);
         drop(previous);
         wakes.notify();
 

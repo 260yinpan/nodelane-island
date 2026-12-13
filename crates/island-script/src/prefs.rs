@@ -219,6 +219,15 @@ impl Preferences {
     }
 
     pub fn action(&self, lua: &Lua, id: PrefsSessionId, event: PrefsActionEvent) -> Result<()> {
+        // 未挂载、回调失效和 Lua 报错也要结算；先发布动作产生的页面和错误，再回执。
+        let result = self.run_action(lua, id, event);
+        if let Some(slot) = self.generation.inbox.selected(id) {
+            slot.finish_actions(1);
+        }
+        result
+    }
+
+    fn run_action(&self, lua: &Lua, id: PrefsSessionId, event: PrefsActionEvent) -> Result<()> {
         let live = self.mounted.borrow().clone();
         let Some(live) = live.filter(|m| m.slot.id == id && m.slot.is_open()) else {
             return Ok(());
@@ -322,7 +331,7 @@ impl Preferences {
                 };
                 native::write_log(&self.generation, 2, summary);
                 job.complete(Err(PreviewUnavailable::Failed(
-                    "插件预览失败，请查看运行与诊断".into(),
+                    "无法获取插件预览，请查看诊断".into(),
                 )));
             }
         }

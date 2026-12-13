@@ -6,7 +6,7 @@ use crate::plugins::{
 };
 use island_core::{
     MonitorPolicy, ReducedMotionPolicy,
-    activity::{ActivityId, ChannelId, InterruptionLevel, Residency},
+    activity::{ActivityId, ChannelId, ChannelPolicy, InterruptionLevel, Residency},
     prefs::{
         ActionId, PluginHealth, PrefsActionEvent, PrefsNode, PreviewUnavailable, SettingValue,
         window::{ChannelEdit, SecretSlot},
@@ -547,6 +547,10 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     );
     assert!(cards.trial_error.is_none() && window.trial.is_none());
     window.dispatch(Command::TestAlert(notice.clone()))?;
+    assert!(window.trial.is_some());
+    window.dispatch(Command::Channel(notice.clone(), ChannelEdit::Enabled(true)))?;
+    assert!(window.trial.is_none());
+    window.dispatch(Command::TestAlert(notice.clone()))?;
     finish_trial(&mut window);
     assert_eq!(accent(&window.snapshot()), Some(Color::rgb(0xabcdef)));
     let unavailable = ChannelId::new("probe", "unavailable");
@@ -574,10 +578,25 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     assert!(refreshed.trial_error.is_none());
     window.dispatch(setting(7))?;
     until(&mut window, |s| accent(s) == Some(Color::rgb(0xabcdef)));
+    let old_policy = window.runtime.routes.plugin_spec("probe").unwrap();
+    let requested = ChannelPolicy::Alert {
+        enabled: true,
+        level: InterruptionLevel::Prominent,
+    };
+    assert!(old_policy.allows_trial(
+        "notice",
+        requested,
+        &window.runtime.writers.config.overrides()?
+    ));
     services.dispatch(Request::Menu(MenuAction::DisableAlerts(notice.clone())))?;
+    // 即使 Supervisor 尚未换掉旧路由，显式试发也必须服从刚受理的关闭。
+    let disabled = window.runtime.writers.config.overrides()?;
+    assert!(!old_policy.allows_trial("notice", requested, &disabled));
     until(&mut window, |s| {
         s.plugins[0].policy.overrides["notice"].enabled == Some(false)
     });
+    let new_policy = window.runtime.routes.plugin_spec("probe").unwrap();
+    assert!(!new_policy.allows_trial("notice", requested, &disabled));
     window.dispatch(Command::TestAlert(notice.clone()))?;
     assert!(
         matches!(window.snapshot().trial_error, Some((id, PreviewUnavailable::Failed(_))) if id == notice)

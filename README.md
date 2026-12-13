@@ -22,9 +22,9 @@ cargo build --release --locked -p island --bin island
 
 正式模式只按安装记录加载受管插件。发行包默认不带插件；发行方可通过 [`-Plugins`](docs/distribution.md#构建输入) 随附本地签名包，仅首次导入，卸载后不会自动装回。
 
-在「Island 插件与偏好 → 插件」中，从「发现」安装，或在「已安装」导入本地 `.island`。宿主自动检查所有已安装插件的更新，在「可更新」逐项点击「更新」。可在「管理源」编辑缺省的[官方源](docs/design/updates-and-store.md#插件商店)。
+在「[Island 插件与偏好](docs/design/preferences.md) → 插件」管理[插件源](docs/design/updates-and-store.md#插件商店)，从「发现」安装，或在「已安装」导入本地 `.island`。宿主自动检查所有已安装插件，在「可更新」逐项更新。
 
-安装记录原子替换后，新版立即生效并热重载，已停用或被 Safe Mode 隔离的插件保持原状态。替换前出错会显示原因，旧版继续运行；新版初始化失败则保留新版，可在插件详情查看诊断并重载。
+安装记录原子替换后，新版立即生效并热重载，停用或 Safe Mode 状态保留。替换前出错会显示原因，旧版继续运行；新版初始化失败则保留新版，可在「已安装」的插件详情查看诊断并重载。
 
 ## 本地开发与 CI
 
@@ -45,7 +45,7 @@ cargo tree --locked --workspace -e normal --depth 1 --no-dedupe
 
 仅 Debug 或 `dev-tools` 构建支持 `island --dev-plugins DIR`。显式指定的[开发源码目录](docs/PLUGIN_API.md#目录与发现)支持保存热重载；同 ID 的受管插件优先。使用 LuaLS 时手动将 `sdk/lua` 加入 `workspace.library`。打包和发布使用独立的 [island-cli.exe](docs/design/plugin-publishing.md#打包与发布)。
 
-默认测试在 Windows 桌面会话中直接启动 `island.exe`：`desktop` 检查真实绘制、Placement 恢复与静止零帧，`plugins` 用隔离的 AppData 检查插件加载、Presentation 回调、热重载和卸载。两项都无需另加 feature。
+默认测试在 Windows 桌面会话中直接启动 `island.exe`：`desktop` 检查真实绘制、Placement 恢复与静止零帧，`plugins` 用隔离的 AppData 检查插件加载、Presentation 回调、热重载和卸载。两项都无需另加 feature。另见 [GPUI 偏好窗口测试与截图](docs/qa-checklist.md#island-插件与偏好)。
 
 ## Release 自检与测量
 

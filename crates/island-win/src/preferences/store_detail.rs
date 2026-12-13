@@ -1,0 +1,285 @@
+use super::{
+    Command, Panel,
+    ui::{self, Colors, caption, column, heading, row},
+};
+use gpui::{Div, FontWeight, ObjectFit, Role, SharedString, div, img, prelude::*, px};
+use gpui_component::{Disableable, live_region::LiveRegion};
+use island_core::prefs::{
+    PluginIcon,
+    store::{Action, Item, Status},
+};
+
+fn present(value: &str) -> Option<&str> {
+    (!value.trim().is_empty()).then_some(value)
+}
+
+impl Panel {
+    pub(super) fn store_drawer(&self, item: &Item, cx: &Context<Self>) -> ui::Drawer {
+        let c = self.colors;
+        let mut body = column()
+            .w_full()
+            .flex_shrink_0()
+            .child(self.store_summary(item))
+            .children(self.store_gallery(item, cx))
+            .when_some(item.readme.as_deref().and_then(present), |el, text| {
+                el.child(ui::section("介绍", introduction(c, text)))
+            });
+        let fields = [
+            ("插件 ID", present(&item.id)),
+            ("开源协议", item.license.as_deref().and_then(present)),
+            ("仓库地址", item.repository.as_deref().and_then(present)),
+        ];
+        if fields.iter().any(|(_, value)| value.is_some()) {
+            let rows = fields.into_iter().filter_map(|(label, value)| {
+                let text = div().flex_1().min_w_0().child(value?.to_owned());
+                let name = div().w(px(78.)).flex_shrink_0().text_color(c.secondary);
+                Some(row().items_start().child(name.child(label)).child(text))
+            });
+            body = body.child(ui::divider(c)).child(column().children(rows));
+        }
+
+        // 同名源也可能提供不同的包；只有快照确认的 URL 可以解除选源限制。
+        let choosing = item.status == Status::Conflict || item.selected_url.is_some();
+        let selected = item
+            .sources
+            .iter()
+            .position(|s| Some(&s.url) == item.selected_url.as_ref());
+        let unresolved = choosing && selected.is_none();
+        if choosing && !item.sources.is_empty() {
+            body = body.child(self.store_source_picker(item, selected, cx));
+        }
+        let source = if unresolved {
+            Some("请选择来源")
+        } else {
+            present(&item.source)
+        };
+        let from = column().flex_1().gap_0().when_some(source, |el, name| {
+            el.child(caption(c, "下载来源"))
+                .child(div().truncate().child(name.to_owned()))
+        });
+        let install = self.install_button(item, cx).when(unresolved, |b| {
+            let label = if item.installed.is_some() {
+                "更新"
+            } else {
+                "安装"
+            };
+            b.label(label).disabled(true)
+        });
+        let footer = column()
+            .when_some(
+                item.error
+                    .as_deref()
+                    .or(self.snapshot.store.error.as_deref())
+                    .and_then(present),
+                |el, error| el.child(ui::info_bar(c, ui::Severity::Error, error.to_owned())),
+            )
+            .child(row().child(from).child(install));
+        ui::Drawer {
+            title: "插件详情",
+            body,
+            footer: Some(footer),
+        }
+    }
+
+    fn store_summary(&self, item: &Item) -> Div {
+        let c = self.colors;
+        let icon = item.icon.as_deref().and_then(PluginIcon::parse);
+        let image = item.image.as_deref().and_then(|im| self.images.get(im));
+        let tile = ui::tile_icon(c, &item.id, icon.as_ref(), image, 56.)
+            .id("detail-icon")
+            .role(Role::Image)
+            .aria_label(item.name.clone());
+        let title = heading(item.name.clone())
+            .text_size(px(21.))
+            .line_height(px(28.));
+        let info = column()
+            .flex_1()
+            .gap(px(2.))
+            .child(title)
+            .when_some(item.author.as_deref().and_then(present), |el, author| {
+                el.child(caption(c, author.to_owned()))
+            });
+        let identity = row()
+            .gap(px(14.))
+            .child(tile)
+            .child(info)
+            .when_some(present(&item.version), |el, v| {
+                el.child(ui::version(c, item.installed.as_deref(), v).flex_shrink_0())
+            });
+        let mut tags = item
+            .tags
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("island"))
+            .peekable();
+        column()
+            .gap(px(12.))
+            .child(identity)
+            .when_some(item.description.as_deref().and_then(present), |el, desc| {
+                el.child(desc.to_owned())
+            })
+            .when(tags.peek().is_some(), |el| {
+                el.child(row().flex_wrap().gap(px(6.)).children(tags.map(|tag| {
+                    caption(c, tag.to_owned())
+                        .max_w_full()
+                        .px(px(9.))
+                        .py(px(2.))
+                        .rounded(px(4.))
+                        .bg(c.hover)
+                })))
+            })
+    }
+
+    fn store_source_picker(&self, item: &Item, selected: Option<usize>, cx: &Context<Self>) -> Div {
+        let (labels, urls): (Vec<SharedString>, Vec<_>) = item
+            .sources
+            .iter()
+            .map(|s| (super::market::source_name(s, &item.sources), s.url.clone()))
+            .unzip();
+        let id = item.id.clone();
+        let choose = cx.processor(move |p, index: usize, _, cx| {
+            if let Some(url) = urls.get(index) {
+                let action = Action::Choose {
+                    id: id.clone(),
+                    url: url.clone(),
+                };
+                p.send(Command::Store(action), cx);
+            }
+        });
+        let sources = ui::combo(
+            ui::key(("detail-source", &item.id)),
+            "选择来源",
+            labels,
+            selected.unwrap_or(item.sources.len()),
+            self.store_busy(),
+            choose,
+        );
+        ui::group(self.colors).child(ui::setting(
+            self.colors,
+            "选择来源",
+            Some("不同来源提供的同版本插件有差异。"),
+            sources,
+        ))
+    }
+
+    fn store_gallery(&self, item: &Item, cx: &Context<Self>) -> Option<Div> {
+        let count = item.screenshots.len();
+        let index = self.market.shot.min(count.checked_sub(1)?);
+        let shot = &item.screenshots[index];
+        let c = self.colors;
+        let stage = row()
+            .w_full()
+            .aspect_ratio(16. / 9.)
+            .justify_center()
+            .rounded(px(8.))
+            .overflow_hidden()
+            .border_1()
+            .border_color(c.line)
+            .bg(c.stage);
+        let image = shot.image.as_deref().and_then(|im| self.images.get(im));
+        let status = if shot.failed {
+            "截图暂不可用"
+        } else {
+            "正在加载截图…"
+        };
+        let stage = stage
+            .id("detail-shot")
+            .role(Role::Image)
+            .aria_label(present(&shot.alt).unwrap_or("插件截图").to_owned())
+            .when_some(image, |el, im| {
+                el.child(img(im.clone()).size_full().object_fit(ObjectFit::Contain))
+            })
+            .when(image.is_none(), |el| el.child(caption(c, status)));
+
+        let counter = LiveRegion::new("shot-count", format!("{} / {count}", index + 1))
+            .flex_shrink_0()
+            .text_size(px(12.))
+            .line_height(px(18.))
+            .text_color(c.secondary);
+        let bar = row().child(caption(c, shot.alt.clone()).flex_1());
+        let bar = if count > 1 {
+            let previous = (index + count - 1) % count;
+            let next = (index + 1) % count;
+            let arrow = |id: &'static str, glyph: &'static str, label: &'static str, target| {
+                ui::icon_button(id, glyph, label)
+                    .on_click(cx.listener(move |p, _, _, cx| p.set_shot(target, cx)))
+            };
+            bar.child(arrow("shot-prev", "\u{e76b}", "上一张截图", previous))
+                .child(counter)
+                .child(arrow("shot-next", "\u{e76c}", "下一张截图", next))
+        } else {
+            bar.child(counter)
+        };
+        // 只按图片区域的裁剪结果请求，图注进入视口不算图片可见。
+        let panel = cx.weak_entity();
+        Some(ui::visible_items(
+            column().gap(px(4.)).flex_shrink_0().child(stage).child(bar),
+            vec![Some(index), None],
+            move |visible, cx| {
+                if let [index] = visible.as_slice() {
+                    let _ = panel.update(cx, |p, cx| p.set_shot(*index, cx));
+                }
+            },
+        ))
+    }
+}
+
+// 只解释商店静态正文的行首标记；连续代码和引用共用一个块，保留内部缩进。
+fn blocks(text: &str) -> impl Iterator<Item = (&'static str, String)> + '_ {
+    let mut lines = text.lines().peekable();
+    std::iter::from_fn(move || {
+        let line = lines.next()?;
+        let prefix = ["# ", "### ", "│ ", "    "]
+            .into_iter()
+            .find(|p| line.starts_with(*p))
+            .unwrap_or("");
+        let mut block = line[prefix.len()..].to_owned();
+        if matches!(prefix, "│ " | "    ") {
+            while let Some(next) = lines.next_if(|s| s.starts_with(prefix)) {
+                block.push('\n');
+                block.push_str(&next[prefix.len()..]);
+            }
+        }
+        Some((prefix, block))
+    })
+}
+
+fn introduction(c: Colors, text: &str) -> Div {
+    column()
+        .gap(px(6.))
+        .children(blocks(text).map(|(prefix, text)| {
+            match prefix {
+                "# " => heading(text),
+                "### " => div().font_weight(FontWeight::BOLD).child(text),
+                "│ " => div()
+                    .border_l_2()
+                    .border_color(c.line)
+                    .pl(px(10.))
+                    .text_color(c.secondary)
+                    .child(text),
+                "    " => div()
+                    .font_family("Cascadia Mono")
+                    .text_size(px(13.))
+                    .rounded(px(4.))
+                    .p(px(10.))
+                    .bg(c.hover)
+                    .child(text),
+                _ => div().child(text),
+            }
+        }))
+}
+
+#[test]
+fn static_blocks_preserve_indentation_and_list_text() {
+    let mut parts = blocks("# 标题\n### 用法\n│ 甲\n│ 乙\n    x\n      y\n• 列表");
+    for (mark, text) in [
+        ("# ", "标题"),
+        ("### ", "用法"),
+        ("│ ", "甲\n乙"),
+        ("    ", "x\n  y"),
+        ("", "• 列表"),
+    ] {
+        assert_eq!(parts.next(), Some((mark, text.to_owned())));
+    }
+    assert!(parts.next().is_none());
+}

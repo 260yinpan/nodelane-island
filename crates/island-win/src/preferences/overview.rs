@@ -1,756 +1,519 @@
-use super::{Colors, Panel, button, caption, card, column, heading, key, row, shell::Page, title};
+use super::{Command, Panel, Snapshot, ui::*};
 use gpui::{prelude::*, *};
-use gpui_component::{Disableable, ElementExt, button::ButtonVariants, tooltip::Tooltip};
+use gpui_component::{Disableable, button::Button};
 use island_core::{
-    activity::{ActivityId, ChannelPolicy, DetachedGroup},
-    prefs::{
-        PluginHealth, PriorityError, PriorityItem, reorder_priorities,
-        window::{Command, Plugin, Snapshot},
-    },
+    activity::{ActivityId, ChannelId, ChannelPolicy, Residency},
+    prefs::{PluginHealth, PriorityItem, reorder_priorities, window::Plugin},
 };
-use std::{cmp::Reverse, sync::Arc};
+use std::{cell::Cell, cmp::Reverse, collections::BTreeMap, sync::Arc};
 
-fn priorities(snapshot: &Snapshot) -> Vec<&Plugin> {
-    // 与渠道页共用隐含 default 的判定；纯 Alert 插件不参与顺位和复原。
-    let mut order: Vec<_> = snapshot
-        .plugins
-        .iter()
-        .filter(|p| {
-            p.health.running()
-                && p.channels(None)
-                    .any(|c| matches!(c.policy, ChannelPolicy::Activity { .. }))
-        })
-        .collect();
-    order.sort_by_key(|p| Reverse(p.policy.priority.or(p.reported_priority).unwrap_or(50)));
-    order
-}
-
-enum Destination<'a> {
-    Previous,
-    Next,
-    Onto(&'a str),
-}
-
-fn reorder(
-    snapshot: &Snapshot,
-    id: &str,
-    target: Destination<'_>,
-) -> Result<Option<Command>, PriorityError> {
-    // 拖动期间插件可能停用或重载。松手只按身份在最新可见列表中重新定位。
-    let order = priorities(snapshot);
-    let position = |id: &str| order.iter().position(|p| &*p.id == id);
-    let Some(from) = position(id) else {
-        return Ok(None);
-    };
-    let to = match target {
-        Destination::Previous => from.checked_sub(1),
-        Destination::Next => (from + 1 < order.len()).then_some(from + 1),
-        Destination::Onto(id) => position(id),
-    };
-    let Some(to) = to.filter(|&i| i != from && snapshot.config_error.is_none()) else {
-        return Ok(None);
-    };
-    let items: Vec<_> = order
-        .iter()
-        .map(|p| PriorityItem {
-            id: p.id.clone(),
-            default: p.reported_priority.unwrap_or(50),
-            override_priority: p.policy.priority,
-        })
-        .collect();
-    let changes = reorder_priorities(&items, from, to)?;
-    let patch = changes
-        .into_iter()
-        .map(|(id, value)| {
-            // 未观测的 50 只是排布参考，只有插件确实自报该值才删除覆盖。
-            let default = order
-                .iter()
-                .any(|p| p.id == id && p.reported_priority == Some(value));
-            (id, (!default).then_some(value))
-        })
-        .collect();
-    Ok(Some(Command::Priorities(patch)))
+fn dock(s: &Snapshot) -> Vec<(&Plugin, PriorityItem)> {
+    // 和写入端一样按渠道类型判断；活动暂未发布或渠道关闭，仍保留顺位。
+    let mut items = Vec::new();
+    for p in s.plugins.iter().filter(|p| p.health.running()) {
+        if p.channels(None)
+            .any(|ch| matches!(ch.policy, ChannelPolicy::Activity { .. }))
+        {
+            let item = PriorityItem {
+                id: p.id.clone(),
+                default: p.reported_priority.unwrap_or(50),
+                override_priority: p.policy.priority,
+            };
+            items.push((p, item));
+        }
+    }
+    items.sort_by_key(|(_, item)| Reverse(item.effective()));
+    items
 }
 
 struct Parked<'a> {
-    group: &'a DetachedGroup,
-    label: String,
+    plugin: &'a Plugin,
+    id: ActivityId,
     active: bool,
 }
 
-// 归位会删除整组 Placement，总览与诊断均不能替不可见成员决定。
-fn can_return(snapshot: &Snapshot, group: &DetachedGroup) -> bool {
-    group.members.iter().all(|m| {
-        snapshot
-            .plugins
-            .iter()
-            .any(|p| p.id == m.plugin && p.health.running())
-    })
+#[derive(Default)]
+struct Parking<'a> {
+    groups: Vec<Vec<Parked<'a>>>,
+    expired: Vec<ActivityId>,
 }
 
-fn parking(snapshot: &Snapshot) -> (Vec<Parked<'_>>, Vec<ActivityId>) {
-    let mut visible = Vec::new();
-    let mut missing = Vec::new();
-    for group in snapshot.placements.iter() {
-        let mut labels = Vec::new();
-        let mut active = false;
-        for member in &group.members {
-            // 先查完整清单再判断运行态；已停用、隔离和致命停用都不是卸载。
-            let Some(p) = snapshot.plugins.iter().find(|p| p.id == member.plugin) else {
-                if !snapshot.scanning
-                    && snapshot.config_error.is_none()
-                    && snapshot.rejected.is_empty()
-                {
-                    missing.push(member.clone());
-                }
-                continue;
-            };
-            if !p.health.running() {
-                continue;
+fn parking(s: &Snapshot) -> Parking<'_> {
+    let plugins: BTreeMap<_, _> = s.plugins.iter().map(|p| (&*p.id, p)).collect();
+    let mut active = BTreeMap::new();
+    for p in s.plugins.iter().filter(|p| p.health.running()) {
+        for a in &p.activities {
+            if a.detached && p.policy.activity_channel(&a.channel).1 != Residency::Off {
+                active.insert(
+                    ActivityId {
+                        plugin: p.id.clone(),
+                        id: a.id.clone(),
+                    },
+                    p,
+                );
             }
-            labels.push(format!("{} / {}", p.name, member.id));
-            // 快照已从 detached 排除关闭的渠道；折叠时可能没有 Presentation。
-            active |= p.activities.iter().any(|a| a.id == member.id && a.detached);
-        }
-        if !labels.is_empty() {
-            visible.push(Parked {
-                group,
-                label: labels.join(" → "),
-                active,
-            });
         }
     }
-    (visible, missing)
+    // 安装与加载可能分批到达。只有两份清单完整且都找不到插件，才能认定位置过期。
+    let complete = !s.scanning
+        && s.rejected.is_empty()
+        && !s.store.busy
+        && s.store.error.is_none()
+        && !s
+            .plugins
+            .iter()
+            .any(|p| matches!(p.health, PluginHealth::Unloaded { .. }))
+        && s.store
+            .managed
+            .iter()
+            .all(|id| plugins.contains_key(id.as_str()));
+    let mut result = Parking::default();
+    for saved in s.placements.iter() {
+        let mut group = Vec::new();
+        for id in &saved.members {
+            match plugins.get(&*id.plugin) {
+                Some(p) if p.health.running() => group.push(Parked {
+                    plugin: p,
+                    id: id.clone(),
+                    active: active.remove(id).is_some(),
+                }),
+                None if complete => result.expired.push(id.clone()),
+                // 混合组只归位可见成员；离线成员的位置留给下次启动。
+                _ => {}
+            }
+        }
+        if !group.is_empty() {
+            result.groups.push(group);
+        }
+    }
+    // 刚拖出的活动可能比保存位置先到。
+    for (id, plugin) in active {
+        result.groups.push(vec![Parked {
+            plugin,
+            id,
+            active: true,
+        }]);
+    }
+    result
 }
 
-// 镜面与空闲态示意共用物理 1 px 内描边和双层阴影。
-pub(super) fn capsule(window: &Window, compact: bool) -> Div {
-    let base = row()
-        .gap_0()
-        .rounded_full()
-        .flex_shrink_0()
-        .when(compact, |d| d.h(px(34.)))
-        .when(!compact, |d| d.w(px(96.)).h(px(24.)));
-    let shadow =
-        |y, blur, alpha| BoxShadow::new(px(0.), px(y), black().alpha(alpha)).blur_radius(px(blur));
-    base.text_color(white())
-        .shadow(if compact {
-            vec![shadow(4., 14., 0.28), shadow(1., 3., 0.20)]
-        } else {
-            vec![shadow(2., 8., 0.22), shadow(1., 2., 0.16)]
-        })
-        .bg(linear_gradient(
-            180.,
-            linear_color_stop(rgb(0x2e2e2e), 0.),
-            linear_color_stop(rgb(0x141414), 1.),
-        ))
-        .child(
-            div()
-                .absolute()
-                .inset(px(1. / window.scale_factor()))
-                .rounded_full()
-                .bg(black()),
-        )
-}
-
-struct DragPriority {
+#[derive(Clone)]
+struct Grip {
     id: Arc<str>,
-    index: usize,
-}
-
-struct DragLabel {
-    cursor: Point<Pixels>,
-    name: SharedString,
+    name: String,
     colors: Colors,
 }
 
-impl Render for DragLabel {
+impl Render for Grip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let c = self.colors;
-        // GPUI 以整条拖动手柄的左上角为原点；缩小成标签后仍须贴着抓取点。
-        div().child(
-            row()
-                .left(self.cursor.x - px(12.))
-                .top(self.cursor.y - px(17.))
-                .px(px(12.))
-                .h(px(34.))
-                .rounded_full()
-                .bg(c.elevated)
-                .border_1()
-                .border_color(c.accent)
-                .text_color(c.text)
-                .child(div().max_w(px(168.)).truncate().child(self.name.clone())),
-        )
+        group(self.colors)
+            .w_auto()
+            .max_w(px(240.))
+            .p(px(10.))
+            .shadow_sm()
+            .bg(self.colors.elevated)
+            .text_color(self.colors.text)
+            .child(div().truncate().child(self.name.clone()))
     }
 }
 
 impl Panel {
-    pub(super) fn overview(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let c = self.colors;
-        let mut warnings = self
-            .snapshot
-            .plugins
-            .iter()
-            .filter(|p| matches!(p.health, PluginHealth::Warning { .. }));
-        let mut page = column().gap(px(20.)).child(title("总览与停靠"));
-        if let Some(p) = warnings.next() {
-            let id = p.id.clone();
-            let count = warnings.count() + 1;
-            let running = self
-                .snapshot
-                .plugins
-                .iter()
-                .filter(|p| p.health.running())
-                .count();
-            page = page.child(
-                card(c)
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .border_color(c.warning)
-                    .child(
-                        heading(format!("{running} 运行中 · {count} 告警")).text_color(c.warning),
-                    )
-                    .child(button("inspect-warning", "查看与处理").on_click(
-                        cx.listener(move |panel, _, _, cx| panel.inspect(id.clone(), cx)),
-                    )),
-            );
-        }
-        let mut count = 0;
-        let allow = card(c)
-            .children(self.fullscreen_channels().map(|(p, name)| {
-                count += 1;
-                caption(c, format!("{} · {name}", p.name)).text_color(c.text)
-            }))
-            .child(
-                button(
-                    "manage-fullscreen",
-                    format!("管理全屏穿透白名单（当前 {count} 项）→"),
-                )
-                .ghost()
-                .on_click(cx.listener(|panel, _, _, cx| panel.show_fullscreen(cx))),
-            );
-        page.child(self.dock_order(window, cx))
-            .child(self.placements(cx))
-            .child(column().child(heading("全屏穿透白名单")).child(allow))
+    pub(super) fn overview(&self, width: gpui::Pixels, cx: &Context<Self>) -> Div {
+        column()
+            .gap(px(20.))
+            .child(title("总览与停靠"))
+            .child(self.dock_order(width, cx))
+            .child(self.parking_section(cx))
+            .child(self.fullscreen_channels(cx))
     }
 
-    fn dock_order(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let c = self.colors;
-        let order = priorities(&self.snapshot);
-        let defaults: Vec<_> = order
-            .iter()
-            .filter(|p| p.policy.priority.is_some())
-            .map(|p| (p.id.clone(), None))
+    fn move_plugin(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
+        if from == to || self.snapshot.config_error.is_some() {
+            return;
+        }
+        // 拖动期间可能有插件启停，按两端 ID 在最新顺位中重新定位。
+        let items: Vec<_> = dock(&self.snapshot)
+            .into_iter()
+            .map(|(_, item)| item)
             .collect();
-        let disabled = defaults.is_empty() || self.snapshot.config_error.is_some();
-        let restore = self
-            .action(
-                "restore-order",
-                "恢复全部默认顺位",
-                Command::Priorities(defaults),
+        let index = |id: &str| items.iter().position(|item| &*item.id == id);
+        let (Some(from), Some(to)) = (index(from), index(to)) else {
+            return;
+        };
+        match reorder_priorities(&items, from, to) {
+            // 50 只是未自报时的参考值，是否等于真实默认值由写入端判断。
+            Ok(changes) => self.send(
+                Command::Priorities(changes.into_iter().map(|(id, v)| (id, Some(v))).collect()),
                 cx,
-            )
-            .ghost()
-            .disabled(disabled);
-        let mut section = column().child(
-            row()
-                .justify_between()
-                .child(heading("Dock 单元顺位"))
-                .child(restore),
-        );
-        let stage = row()
-            .justify_center()
-            .h(px(72.))
-            .px(px(16.))
-            .rounded(px(8.))
-            .bg(c.stage);
-        if order.is_empty() {
-            return section.child(stage.child(capsule(window, false))).child(
-                row()
-                    .flex_wrap()
-                    .justify_between()
-                    .child(caption(c, "尚无运行中的插件提供 Activity 渠道。"))
-                    .child(
-                        button("open-plugins", "管理插件 →")
-                            .ghost()
-                            .on_click(cx.listener(|panel, _, window, cx| {
-                                panel.navigate(Page::Plugins, window, cx)
-                            })),
-                    ),
-            );
-        }
-
-        let movement = window.use_state(cx, |_, _| (0usize, 0usize));
-        // 用实际可用宽度决定镜面是否只留图标，所有顺位始终可在下方列表操作。
-        let width = window.use_state(cx, |_, _| px(680.));
-        let available = f32::from(*width.read(cx)) - 8.;
-        let slots = order.len().min((available / 30.).floor().max(1.) as usize);
-        let names = available / slots as f32 >= 64.;
-        let shown = slots - usize::from(slots < order.len());
-        let mirror = capsule(window, true)
-            .w(px((order.len() as f32 * 112.).max(168.)))
-            .max_w_full()
-            .overflow_hidden()
-            .px(px(4.))
-            .on_prepaint(move |bounds, window, cx| {
-                if bounds.size.width != *width.read(cx) {
-                    window.defer(cx, move |_, cx| width.write(cx, bounds.size.width));
-                }
-            })
-            .children(
-                order
-                    .iter()
-                    .take(shown)
-                    .enumerate()
-                    .map(|(i, p)| self.priority_slot(p, i, true, names, &movement, cx)),
-            )
-            .when(shown < order.len(), |d| {
-                d.child(
-                    row()
-                        .id("more-priorities")
-                        .flex_1()
-                        .justify_center()
-                        .text_size(px(12.))
-                        .child(format!("+{}", order.len() - shown))
-                        .tooltip(|window, cx| {
-                            Tooltip::new("下方列表显示全部单元").build(window, cx)
-                        }),
-                )
-            });
-        section = section.child(stage.child(mirror)).child(caption(
-            c,
-            "拖动或按方向键调整顺位。越靠左越优先保留完整 Compact；超宽时从右侧收窄为 Minimal。",
-        ));
-        section
-            .font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)])))
-            .children(
-                order
-                    .iter()
-                    .enumerate()
-                    .map(|(i, p)| self.priority_slot(p, i, false, true, &movement, cx)),
-            )
-    }
-
-    fn priority_slot(
-        &self,
-        p: &Plugin,
-        i: usize,
-        mirror: bool,
-        names: bool,
-        movement: &Entity<(usize, usize)>,
-        cx: &Context<Self>,
-    ) -> Div {
-        let c = self.colors;
-        let locked = self.snapshot.config_error.is_some();
-        let id = key((mirror, &p.id));
-        let name: SharedString = p.name.clone().into();
-        let (from, to) = *movement.read(cx);
-        let dragging = cx.has_active_drag();
-        let mut handle = super::shell::focus_target(row())
-            .id(("priority", id))
-            .flex_1()
-            .h_full()
-            .role(Role::ListItem)
-            .aria_position_in_set(i + 1)
-            .aria_label(name.clone())
-            .aria_description(if locked {
-                "配置有误，顺位只读"
-            } else {
-                "拖动或按方向键调整顺位"
-            })
-            .when(mirror, |d| {
-                d.rounded_full()
-                    .justify_center()
-                    .gap(px(4.))
-                    .h(px(26.))
-                    .px(px(if names { 8. } else { 2. }))
-                    .text_size(px(12.))
-            })
-            .when(!mirror, |d| {
-                d.rounded(px(6.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(div().font_family("Segoe Fluent Icons").child("\u{e700}"))
-            })
-            .child(self.plugin_icon(p))
-            .when(names, |d| {
-                d.child(div().min_w_0().truncate().child(name.clone()))
-            });
-        if !mirror {
-            let source = match (p.policy.priority, p.reported_priority) {
-                (Some(n), _) => format!("自定义 {n}"),
-                (_, Some(n)) => format!("默认 {n}"),
-                _ => "待运行读取（参考 50）".into(),
-            };
-            handle = handle.child(div().flex_1()).child(
-                div()
-                    .text_size(px(12.))
-                    .line_height(px(16.))
-                    .child(source)
-                    .text_color(c.secondary)
-                    .flex_shrink_0()
-                    .font_weight(FontWeight::NORMAL)
-                    .mr(px(16.)),
-            );
-        }
-        if !locked {
-            let plugin = p.id.clone();
-            let drag = DragPriority {
-                id: plugin.clone(),
-                index: i,
-            };
-            let label = name.clone();
-            let start = movement.clone();
-            let hover = if mirror { white().alpha(0.16) } else { c.hover };
-            let pressed = if mirror {
-                white().alpha(0.22)
-            } else {
-                c.pressed
-            };
-            let ink = if mirror { white() } else { c.text };
-            handle = handle
-                .tab_index(0)
-                .cursor_grab()
-                .when(dragging && from == i, |d| d.bg(pressed).text_color(ink))
-                .hover(|s| s.bg(hover).text_color(ink))
-                .active(|s| s.bg(pressed).text_color(ink))
-                .focus_visible(|s| {
-                    s.shadow(vec![
-                        BoxShadow::new(px(0.), px(0.), c.accent)
-                            .spread_radius(px(2.))
-                            .inset(),
-                    ])
-                })
-                .on_drag(drag, move |_, cursor, _, cx| {
-                    start.write(cx, (i, i));
-                    cx.new(|_| DragLabel {
-                        cursor,
-                        name: label.clone(),
-                        colors: c,
-                    })
-                })
-                .on_key_down(cx.listener(move |panel, e: &KeyDownEvent, window, cx| {
-                    let target = match e.keystroke.key.as_str() {
-                        "escape" if cx.stop_active_drag(window) => {
-                            cx.stop_propagation();
-                            return;
-                        }
-                        "left" | "up" => Destination::Previous,
-                        "right" | "down" => Destination::Next,
-                        _ => return,
-                    };
-                    cx.stop_propagation();
-                    if !cx.has_active_drag() {
-                        panel.move_priority(&plugin, target, cx);
-                    }
-                }));
-        }
-        let handle = handle.tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx));
-        let item = if mirror {
-            row().w_full().h(px(26.)).child(handle)
-        } else {
-            let reset = self
-                .action(
-                    ("reset-priority", id),
-                    "↺",
-                    Command::Priorities(vec![(p.id.clone(), None)]),
-                    cx,
-                )
-                .ghost()
-                .w(px(32.))
-                .p_0()
-                .tooltip("恢复默认顺位")
-                .accessibility_label(format!("恢复{}的默认顺位", p.name))
-                .disabled(locked || p.policy.priority.is_none());
-            card(c)
-                .flex_row()
-                .items_center()
-                .h(px(48.))
-                .py_0()
-                .child(handle)
-                .child(reset)
-        };
-
-        // 命中槽固定，只移动其内容；镜面和列表共享同一落点，松手前不写配置。
-        let slot = if !dragging {
-            i
-        } else if i == from {
-            to
-        } else if from < i && i <= to {
-            i - 1
-        } else if to <= i && i < from {
-            i + 1
-        } else {
-            i
-        };
-        let omega = std::f32::consts::TAU / 0.16;
-        let spring = SpringAnimation::new(SpringConfig::new(omega * omega, 2. * omega, 1.))
-            .to(slot as f32)
-            .playback(if self.reduced {
-                SpringPlayback::Completed
-            } else {
-                SpringPlayback::Running
-            });
-        let item = item.with_spring(("slot", id), spring, move |d, position| {
-            let delta = position - i as f32;
-            if mirror {
-                d.left(relative(delta))
-            } else {
-                d.top(px(delta * 56.))
-            }
-        });
-        let plugin = p.id.clone();
-        let movement = movement.clone();
-        div()
-            .min_w_0()
-            .when(mirror, |d| d.flex_1())
-            .child(item)
-            .when(!locked, |d| {
-                d.on_drag_move::<DragPriority>(move |event, _, cx| {
-                    if event.bounds.contains(&event.event.position) {
-                        let next = (event.drag(cx).index, i);
-                        if *movement.read(cx) != next {
-                            movement.write(cx, next);
-                        }
-                    }
-                })
-                .on_drop(cx.listener(move |panel, drag: &DragPriority, _, cx| {
-                    panel.move_priority(&drag.id, Destination::Onto(&plugin), cx);
-                }))
-            })
-    }
-
-    fn move_priority(&mut self, id: &str, target: Destination<'_>, cx: &mut Context<Self>) {
-        match reorder(&self.snapshot, id, target) {
-            Ok(Some(command)) => self.send(command, cx),
-            Ok(None) => {}
+            ),
             Err(_) => {
-                self.error = Some("Priority 在 0–100 之间已无可用间隔，请先恢复默认顺位。".into());
+                self.error = Some("当前顺位无法调整，请先复原部分插件的优先级。".into());
                 cx.notify();
             }
         }
     }
 
-    pub(super) fn return_button(
-        &self,
-        id: u64,
-        group: &DetachedGroup,
-        cx: &Context<Self>,
-    ) -> gpui_component::button::Button {
-        if can_return(&self.snapshot, group) {
-            self.action(
-                ("return", id),
-                "归位到 Dock",
-                Command::Return(group.members.clone()),
-                cx,
-            )
-        } else {
-            button(("return", id), "归位到 Dock")
-                .disabled(true)
-                .tooltip("仅支持整组归位，请先恢复组内所有成员。")
-        }
+    fn overview_label(&self, p: &Plugin, name: String, detail: String) -> Div {
+        let c = self.colors;
+        let image = p.image.as_deref().and_then(|i| self.images.get(i));
+        let text = column()
+            .flex_1()
+            .gap_0()
+            .child(div().truncate().child(name))
+            .child(caption(c, detail).truncate());
+        row()
+            .flex_1()
+            .gap(px(12.))
+            .child(tile_icon(c, &p.id, p.icon.as_ref(), image, 36.))
+            .child(text)
     }
 
-    fn placements(&self, cx: &Context<Self>) -> Div {
+    fn dock_order(&self, width: Pixels, cx: &Context<Self>) -> Div {
         let c = self.colors;
-        let (groups, missing) = parking(&self.snapshot);
-        let all: Vec<_> = groups
+        let items = dock(&self.snapshot);
+        if items.is_empty() {
+            return section(
+                "停靠顺位",
+                card(c).child(caption(c, "暂无参与停靠的插件。")),
+            );
+        }
+        let locked = self.snapshot.config_error.is_some();
+        let movable = !locked && items.len() > 1;
+        let reset: Vec<_> = items
             .iter()
-            .filter(|g| can_return(&self.snapshot, g.group))
-            .flat_map(|g| g.group.members.iter().cloned())
+            .filter(|(_, i)| i.override_priority.is_some())
+            .map(|(_, i)| (i.id.clone(), None))
             .collect();
-        let disabled = all.is_empty();
-        let restore = self
-            .action("return-all", "全部归位到 Dock", Command::Return(all), cx)
-            .ghost()
-            .disabled(disabled);
-        column()
-            .child(
-                row()
-                    .justify_between()
-                    .child(heading("Detached Blob 停放位置"))
-                    .child(restore),
-            )
-            .when(groups.is_empty(), |d| {
-                d.child(caption(c, "暂无已记忆的停放位置。"))
-            })
-            .children(groups.into_iter().map(|parked| {
-                let p = parked.group.placement;
-                let map = div()
-                    .relative()
-                    .flex_shrink_0()
-                    .w(px(56.))
-                    .h(px(36.))
-                    .rounded(px(4.))
-                    .bg(c.stage)
-                    .border_1()
-                    .border_color(c.line)
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(p.fx * 48.))
-                            .top(px(p.fy * 28.))
-                            .size(px(8.))
-                            .rounded_full()
-                            .bg(c.accent),
-                    );
-                let details = column().flex_1().gap_0().child(parked.label).child(caption(
-                    c,
-                    if parked.active {
-                        "已脱离"
-                    } else {
-                        "已记忆"
-                    },
-                ));
-                let restore = self.return_button(key(&parked.group.members), parked.group, cx);
-                card(c)
-                    .flex_row()
-                    .items_center()
-                    .gap(px(16.))
-                    .child(map)
-                    .child(details)
-                    .child(restore)
-            }))
-            .when(!missing.is_empty(), |d| {
-                d.child(
-                    self.action(
-                        "prune",
-                        "清理已卸载插件的停放位置",
-                        Command::Prune(missing),
-                        cx,
+        let all = button("reset-order", "全部复原")
+            .disabled(locked || reset.is_empty())
+            .on_click(cx.listener(move |p, _, w, cx| {
+                p.confirm(
+                    "复原全部停靠顺位？".into(),
+                    format!(
+                        "将移除 {} 个插件的自定义优先级，改用插件默认值。",
+                        reset.len()
+                    ),
+                    "全部复原",
+                    Command::Priorities(reset.clone()),
+                    w,
+                    cx,
+                );
+            }));
+        let order = key(items.iter().map(|(_, i)| &i.id).collect::<Vec<_>>());
+        let mut list = group(c).on_children_prepainted(move |_, w, cx| {
+            // 后台回执重新排版后，再把键盘焦点所在的插件滚入视口。
+            let previous = w.use_state(cx, |_, _| Cell::new(order));
+            if previous.read(cx).replace(order) != order && w.last_input_was_keyboard() {
+                w.on_next_frame(|w, cx| w.dispatch_action(Box::<Reveal>::default(), cx));
+            }
+        });
+        for (i, (p, item)) in items.iter().enumerate() {
+            let id = &p.id;
+            let count = p
+                .activities
+                .iter()
+                .filter(|a| p.policy.activity_channel(&a.channel).1 != Residency::Off)
+                .count();
+            let source = if item.override_priority.is_some() {
+                "自定义"
+            } else if p.reported_priority.is_some() {
+                "默认"
+            } else {
+                "参考"
+            };
+            let status = format!("{count} 项活动  ·  {source}优先级 {}", item.effective());
+            let grip = row()
+                .id(key(("grip", id)))
+                .role(Role::Image)
+                .aria_label(format!("{}的顺位拖动手柄", p.name))
+                .size(px(32.))
+                .justify_center()
+                .text_color(if movable { c.secondary } else { c.disabled })
+                .child(icon("\u{e76f}"))
+                .when(movable, |el| {
+                    el.cursor_grab().on_drag(
+                        Grip {
+                            id: id.clone(),
+                            name: p.name.clone(),
+                            colors: c,
+                        },
+                        |grip, _, _, cx| cx.new(|_| grip.clone()),
                     )
-                    .ghost(),
+                });
+            let from = id.clone();
+            let up = i.checked_sub(1).map(|n| items[n].1.id.clone());
+            let down = items.get(i + 1).map(|(_, item)| item.id.clone());
+            let change = |label, glyph, to: Option<Arc<str>>| {
+                let from = id.clone();
+                icon_button(key((label, id)), glyph, format!("{label}{}", p.name))
+                    .disabled(locked || to.is_none())
+                    .on_click(cx.listener(move |p, _, _, cx| {
+                        if let Some(to) = &to {
+                            p.move_plugin(&from, to, cx);
+                        }
+                    }))
+            };
+            let arrows = row()
+                .gap_0()
+                .child(change("上移", "\u{e70e}", up.clone()))
+                .child(change("下移", "\u{e70d}", down.clone()));
+            let link = self
+                .plugin_link(
+                    id,
+                    format!("第 {} 位，{}，{status}，查看插件", i + 1, p.name),
+                    cx,
                 )
+                .flex_1()
+                .min_w_0()
+                .flex_row()
+                .items_center()
+                .p(px(4.))
+                .child(self.overview_label(p, p.name.clone(), status))
+                .when(movable, |el| {
+                    el.aria_description("按上、下方向键调整顺位")
+                        .on_key_down(cx.listener(move |p, e: &KeyDownEvent, w, cx| {
+                            if e.keystroke.modifiers.modified() || e.is_held {
+                                return;
+                            }
+                            let to = match e.keystroke.key.as_str() {
+                                "up" => &up,
+                                "down" => &down,
+                                _ => return,
+                            };
+                            w.prevent_default();
+                            cx.stop_propagation();
+                            if let Some(to) = to {
+                                p.move_plugin(&from, to, cx);
+                            }
+                        }))
+                });
+            let reset = self
+                .action(
+                    key(("reset", id)),
+                    "复原",
+                    Command::Priorities(vec![(id.clone(), None)]),
+                    cx,
+                )
+                .accessibility_label(format!("复原{}的优先级", p.name))
+                .disabled(locked || item.override_priority.is_none());
+            let to = id.clone();
+            let entry = row()
+                .pl(px(8.))
+                .pr(px(16.))
+                .py(px(6.))
+                .when(width < px(640.), |r| r.gap(px(4.)))
+                .child(grip)
+                .child(link)
+                .child(arrows)
+                .child(reset)
+                .when(movable, |r| {
+                    r.drag_over::<Grip>(move |style, _, _, _| style.bg(c.accent.opacity(0.1)))
+                        .on_drop(cx.listener(move |p, grip: &Grip, _, cx| {
+                            p.move_plugin(&grip.id, &to, cx)
+                        }))
+                });
+            list = list.when(i != 0, |l| l.child(divider(c))).child(entry);
+        }
+        let header = row()
+            .justify_between()
+            .child(heading("停靠顺位"))
+            .child(all);
+        column()
+            .flex_shrink_0()
+            .child(header)
+            .when(movable, |el| {
+                el.child(caption(
+                    c,
+                    "拖动手柄，或选中插件后按 ↑ ↓ 调整顺位。空间不足时，靠前的活动优先完整显示。",
+                ))
             })
+            .child(list)
+    }
+
+    fn position_button(
+        &self,
+        label: &'static str,
+        ids: Vec<ActivityId>,
+        prune: bool,
+        cx: &Context<Self>,
+    ) -> Button {
+        let locked = self.snapshot.config_error.is_some() || (prune && self.store_busy());
+        button(key((label, &ids)), label)
+            .disabled(ids.is_empty() || locked)
+            .on_click(cx.listener(move |p, _, w, cx| {
+                let Some(first) = ids.first() else { return };
+                let panel = cx.weak_entity();
+                let count = ids.len();
+                let (title, message) = if prune {
+                    (
+                        "清理过期位置？".into(),
+                        format!(
+                            "将删除已移除插件的 {count} 条停放记录。重新安装后无法恢复这些位置。"
+                        ),
+                    )
+                } else {
+                    let name = p
+                        .snapshot
+                        .plugins
+                        .iter()
+                        .find(|p| p.id == first.plugin)
+                        .map_or(&*first.plugin, |p| p.name.as_str());
+                    let title = if count == 1 {
+                        format!("将「{name} · {}」归位？", first.id)
+                    } else {
+                        format!("将 {count} 项活动归位？")
+                    };
+                    (
+                        title,
+                        "将清除停放位置。暂未显示的活动下次会回到停靠区。".into(),
+                    )
+                };
+                let ids = ids.clone();
+                let submit = move |_: &mut Window, cx: &mut App| {
+                    let _ = panel.update(cx, |p, cx| {
+                        if p.snapshot.config_error.is_some() {
+                            return;
+                        }
+                        // 确认期间可能重装、停用或重新扫描，不能对失效的成员清单执行删除。
+                        let current = parking(&p.snapshot);
+                        let parked =
+                            |id: &ActivityId| current.groups.iter().flatten().any(|a| a.id == *id);
+                        if prune && !p.store_busy() && current.expired == ids {
+                            p.send(Command::Prune(ids.clone()), cx);
+                        } else if !prune && ids.iter().all(parked) {
+                            p.send(Command::Return(ids.clone()), cx);
+                        } else {
+                            p.error = Some("停放列表已变化，请重新确认。".into());
+                            cx.notify();
+                        }
+                    });
+                };
+                confirm(title, message, label, submit, w, cx);
+            }))
+    }
+
+    fn parking_section(&self, cx: &Context<Self>) -> Div {
+        let c = self.colors;
+        let Parking { groups, expired } = parking(&self.snapshot);
+        let all = groups.iter().flatten().map(|a| a.id.clone()).collect();
+        let mut content = column().flex_shrink_0().child(
+            row()
+                .justify_between()
+                .child(heading("停放位置"))
+                .child(self.position_button("全部归位", all, false, cx)),
+        );
+        if groups.is_empty() && expired.is_empty() {
+            return content.child(card(c).child(caption(c, "暂无停放的活动。")));
+        }
+        for members in groups {
+            let mut block = group(c);
+            let combined = members.len() > 1;
+            if combined {
+                let ids = members.iter().map(|a| a.id.clone()).collect();
+                block = block.child(setting(
+                    c,
+                    format!("停放组 · {} 项活动", members.len()),
+                    None,
+                    self.position_button("整组归位", ids, false, cx),
+                ));
+            }
+            for a in members {
+                let status = if a.active {
+                    "停放中"
+                } else {
+                    "已记住位置"
+                };
+                let detail = format!("{status} · {}", a.id.id);
+                let back = self
+                    .position_button("归位", vec![a.id], false, cx)
+                    .accessibility_label(format!("将{}归位，{detail}", a.plugin.name));
+                block = block.when(combined, |b| b.child(divider(c))).child(
+                    row()
+                        .px(px(16.))
+                        .py(px(10.))
+                        .child(self.overview_label(a.plugin, a.plugin.name.clone(), detail))
+                        .child(back),
+                );
+            }
+            content = content.child(block);
+        }
+        if !expired.is_empty() {
+            content = content.child(group(c).child(setting(
+                c,
+                format!("{} 条过期位置", expired.len()),
+                Some("这些活动所属的插件已移除。"),
+                self.position_button("清理", expired, true, cx),
+            )));
+        }
+        content
+    }
+
+    fn fullscreen_channels(&self, cx: &Context<Self>) -> Div {
+        let c = self.colors;
+        let mut list = group(c);
+        let mut first = true;
+        for p in self.snapshot.plugins.iter().filter(|p| p.health.running()) {
+            // 关闭提醒仍保留穿透偏好，但不具备实际穿透资格。
+            for ch in p.channels(None).filter(|ch| {
+                ch.fullscreen && matches!(ch.policy, ChannelPolicy::Alert { enabled: true, .. })
+            }) {
+                let id = ChannelId::new(&p.id, ch.name);
+                let label = p
+                    .policy
+                    .channel_meta
+                    .get(ch.name)
+                    .and_then(|m| m.label.as_deref())
+                    .unwrap_or(ch.name);
+                let link = tile_link(
+                    c,
+                    key(("fullscreen", &id)),
+                    format!("查看{}的{label}渠道", p.name),
+                )
+                .flex_row()
+                .items_center()
+                .py(px(10.))
+                .child(self.overview_label(p, label.to_owned(), p.name.clone()))
+                .child(icon("\u{e76c}").text_color(c.secondary))
+                .on_click(cx.listener(move |p, _, w, cx| p.go_channel(id.clone(), w, cx)));
+                list = list.when(!first, |l| l.child(divider(c))).child(link);
+                first = false;
+            }
+        }
+        section(
+            "全屏穿透名单",
+            list.when(first, |l| {
+                l.p(px(16.))
+                    .child(caption(c, "暂无允许在全屏时显示的强提醒。"))
+            }),
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ActivityId, Arc, ChannelPolicy, Command, Destination, DetachedGroup, Plugin, PluginHealth,
-        Snapshot, parking, priorities, reorder,
-    };
-    use island_core::{activity::Placement, prefs::window::Activity};
+    use super::{Snapshot, parking};
+    use island_core::activity::{ActivityId, DetachedGroup, Placement};
+    use std::sync::Arc;
 
     #[test]
-    fn hidden_plugins_are_neither_reordered_nor_pruned_as_uninstalled() {
-        let plugin = |id: &str, health, priority| Plugin {
-            id: id.into(),
-            origin: "fixture".into(),
-            name: id.into(),
-            health,
-            reported_priority: Some(priority),
-            policy: Default::default(),
-            schema: Default::default(),
-            settings: Default::default(),
-            secrets: Default::default(),
-            version: String::new(),
-            author: None,
-            description: None,
-            source: Default::default(),
-            directory_plugin: false,
-            icon: None,
-            image: None,
-            activities: vec![],
-            generation: None,
-            listens_to_settings: false,
-            dynamic_preferences: false,
-            preview: false,
-            settings_revision: 0,
-            log: String::new(),
-        };
-        let mut disabled = plugin("off", PluginHealth::Disabled, 45);
-        disabled.policy.priority = Some(70);
-        let mut warning = plugin(
-            "warning",
-            PluginHealth::Warning {
-                recent_errors: 1,
-                watchdog_hits: 0,
-                abandoned_generations: 0,
-            },
-            20,
-        );
-        let mut alert = plugin("alert", PluginHealth::Running, 99);
-        alert
-            .policy
-            .channels
-            .insert("only".into(), ChannelPolicy::DEFAULT_ALERT);
-        // 仅声明了 Alert，但运行时已用隐含 Activity；折叠后的停放成员仍活跃。
-        warning.policy.channels.clone_from(&alert.policy.channels);
-        warning.activities.push(Activity {
-            id: "a".into(),
-            channel: "default".into(),
-            detached: true,
-            presentation: None,
-        });
-        let group = |ids: &[&str]| DetachedGroup {
-            members: ids.iter().map(|id| ActivityId::new(id, "a")).collect(),
-            placement: Placement::clamped(0.5, 0.5),
-        };
-        let mut snapshot = Snapshot {
-            plugins: vec![
-                disabled,
-                alert,
-                plugin("top", PluginHealth::Running, 80),
-                warning,
-                plugin("middle", PluginHealth::Running, 60),
-                plugin(
-                    "isolated",
-                    PluginHealth::SafeMode {
-                        reason: "error".into(),
-                        module_path: None,
-                    },
-                    75,
-                ),
-                plugin(
-                    "fatal",
-                    PluginHealth::Fatal {
-                        error: "error".into(),
-                    },
-                    65,
-                ),
-            ]
+    fn incomplete_inventory_never_expires_saved_positions() {
+        let id = ActivityId::new("timer", "focus");
+        let mut s = Snapshot {
+            placements: vec![DetachedGroup {
+                members: vec![id.clone()],
+                placement: Placement::clamped(0.2, 0.5),
+            }]
             .into(),
-            placements: [
-                group(&["off", "fatal", "isolated"]),
-                group(&["off", "top"]),
-                group(&["warning"]),
-                group(&["gone"]),
-            ]
-            .into(),
-            ..Default::default()
+            scanning: true,
+            ..Snapshot::default()
         };
-        assert_eq!(
-            priorities(&snapshot)
-                .iter()
-                .map(|p| &*p.id)
-                .collect::<Vec<_>>(),
-            ["top", "middle", "warning"]
-        );
-        for target in [Destination::Previous, Destination::Onto("middle")] {
-            assert!(matches!(reorder(&snapshot, "warning", target),
-                Ok(Some(Command::Priorities(changes))) if changes == vec![(Arc::from("warning"), Some(70))]));
-        }
-        assert!(matches!(
-            reorder(&snapshot, "off", Destination::Next),
-            Ok(None)
-        ));
-        let (groups, missing) = parking(&snapshot);
-        assert_eq!(groups.len(), 2);
-        assert_eq!(groups[0].label, "top / a");
-        assert!(!super::can_return(&snapshot, groups[0].group));
-        assert!(super::can_return(&snapshot, groups[1].group));
-        assert!(!groups[0].active && groups[1].active);
-        assert_eq!(missing, [ActivityId::new("gone", "a")]);
-        snapshot.scanning = true;
-        assert!(parking(&snapshot).1.is_empty());
-        snapshot.scanning = false;
-        snapshot.config_error = Some("无效配置".into());
-        assert!(matches!(
-            reorder(&snapshot, "warning", Destination::Previous),
-            Ok(None)
-        ));
-        assert!(parking(&snapshot).1.is_empty());
+        assert!(parking(&s).expired.is_empty());
+        s.scanning = false;
+        Arc::make_mut(&mut s.store).error = Some("无法读取安装记录".into());
+        assert!(parking(&s).expired.is_empty());
+        Arc::make_mut(&mut s.store).error = None;
+        assert_eq!(parking(&s).expired, [id]);
+        Arc::make_mut(&mut s.store).managed.insert("timer".into());
+        assert!(parking(&s).expired.is_empty());
     }
 }

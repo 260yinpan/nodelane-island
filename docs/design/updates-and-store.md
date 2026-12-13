@@ -4,17 +4,17 @@
 
 ## 插件商店
 
-在「Island 插件与偏好 → 插件」中，「已安装」管理本机插件并可导入 `.island`；「发现」搜索和安装插件；「可更新」查看更新。三个列表和「打扰与渠道」均随可用宽度动态排成 N 列，详情为单列。见[交互规范](preferences-and-plugins.md)。
+「[Island 插件与偏好 → 插件](preferences.md#插件与详情)」分为「已安装」「发现」「可更新」。已安装插件的设置、渠道与诊断在独立详情中管理。
 
-在「管理源」维护插件源，或编辑 `%APPDATA%\Island\config.toml`。`plugin_sources` 是**顶层键**，写在第一个表头之前。省略时预填可编辑的官方源；显式 `plugin_sources = []` 表示不使用任何在线源。
+从插件页管理插件源，或编辑 `%APPDATA%\Island\config.toml`。`plugin_sources` 是**顶层键**，写在第一个表头之前。省略时预填可编辑的默认源；显式 `plugin_sources = []` 表示不使用任何在线源。
 
 ```toml
 plugin_sources = [{name="官方源", url="https://island.nodelane.net/v3/index.json", enabled=true}]
 ```
 
 - **来源**：[添加即信任](../adr/0003-trusted-in-process-plugins.md)。默认聚合全部启用源，选定单源后只展示和下载该源的版本。主站、实验室等[命名源各自管理 ID 归属](plugin-publishing.md#插件源与归属)。所有源均可改名、改地址、启停或移除，改地址视为替换源。停用或移除源只影响后续发现和下载，已安装插件保留。
-- **商店卡片**：按 ID 合并，显示图标、名称、作者、版本、描述、标签（不计检索标签 `island`，最多三枚，其余显示 `+N`）与下载量。下载量标明当前所选下载源，取该源该插件**全版本累计**的 `totalDownloads`，不跨源相加。
-- **商店详情**：另列截图、详细介绍、开源协议和仓库地址。介绍在线取所选源 NuShelf `/api/packages/{id}/{version}/assets` 的 `readmeHtml`，本地导入取包内 `store/README.md`，均转为静态文本。卡片和详情均省略缺失项。
+- **商店卡片**：按 ID 合并。底部下载量标明所选源，取该源该插件**全版本累计**的 `totalDownloads`，不跨源相加。
+- **商店详情**：标签仅在右侧浮层展示，排除检索标签 `island`。元数据含开源协议和仓库地址。介绍在线取所选源 NuShelf `/api/packages/{id}/{version}/assets` 的 `readmeHtml`，本地取包内 `store/README.md`，均转为静态文本。缺失项省略。
 - **浏览**：按需加载可见的[图标与截图](#展示图片)，不执行插件。搜索、筛选、管理源、切换截图和安装支持键盘操作，返回保留查询、滚动和焦点。
 
 ## 客户端插件检查

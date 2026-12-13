@@ -1,74 +1,52 @@
-pub(super) mod store;
+//! 在独占桌面驱动真实 GPUI 窗口，不读取本机配置、凭据或插件。
+mod data;
 
-use super::{
-    Backend, Command, Error, Panel, Preferences, Snapshot, Target, plugins::Tab, shell::Page,
-    theme::Colors,
-};
+use super::{Backend, Command, Error, Panel, Preferences, Snapshot, Target, ui::*};
 use gpui::{
-    Context, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput,
-    Window, point, px, size,
+    Context, Div, Entity, EntityInputHandler, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent,
+    MouseUpEvent, PlatformInput, Window, div, point, prelude::*, px,
 };
-use island_core::{
-    activity::{
-        ActivityViews, ChannelId, ChannelPolicy, ExpandedViews, InterruptionLevel, Presentation,
-    },
-    arbiter::PluginPolicy,
-    prefs::{
-        ChannelMeta, Number, NumericConstraints, PluginHealth, PluginIcon, PreviewResponse,
-        SettingSpec, SettingType, SettingValue, SettingsSchema,
-        window::{Activity, Plugin},
-    },
-    view::{Color, TextStyle, View},
+use gpui_component::{Disableable, WindowExt, button::ButtonVariants, input::InputState};
+use island_core::prefs::{
+    ActionId, PrefsActionEvent, SettingValue, store::Action, window::ChannelEdit,
 };
 use std::{
     os::windows::io::BorrowedHandle,
     path::PathBuf,
-    sync::{Arc, mpsc},
+    sync::{Arc, Mutex, mpsc},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use windows::{
     Win32::{
         Foundation::GENERIC_ALL,
-        System::{ProcessStatus::*, StationsAndDesktops::*, Threading::*},
-        UI::{
-            Input::Ime::ImmDisableIME,
-            WindowsAndMessaging::{FindWindowW, PostMessageW, WM_CLOSE},
-        },
+        System::{StationsAndDesktops::*, Threading::GetCurrentThreadId},
+        UI::Input::Ime::ImmDisableIME,
     },
-    core::{HSTRING, Owned, w},
+    core::{HSTRING, Owned},
 };
 
-pub(super) type Observer = Box<dyn FnOnce(&mut Panel, &mut Window, &mut Context<Panel>) + Send>;
-
-#[test]
-fn render_image_converts_premultiplied_bgra_to_straight_bgra() {
-    let edge = super::render_image(1, 1, vec![0, 32, 64, 128]).unwrap();
-    assert_eq!(edge.as_bytes(0).unwrap(), [0, 64, 128, 128]);
-    assert!(super::render_image(1, 1, vec![0; 3]).is_none());
-}
-
 pub(super) struct Desktop {
-    original: HDESK,
-    _owned: Owned<HDESK>,
+    initial: HDESK,
+    _desktop: Owned<HDESK>,
 }
 
 impl Drop for Desktop {
     fn drop(&mut self) {
-        // SAFETY: 窗口与 COM 均已销毁，先脱离桌面再关闭句柄。
+        // SAFETY: 窗口与 COM 已释放，恢复原桌面后才能关闭测试桌面。
         unsafe {
-            let _ = SetThreadDesktop(self.original);
+            let _ = SetThreadDesktop(self.initial);
         }
     }
 }
 
 pub(super) fn private_desktop() -> Result<Desktop, Error> {
-    // SAFETY: 仅测试线程使用独立桌面，不切换用户桌面；私有桌面不提供 IME。
+    // SAFETY: 只切换测试线程，独占桌面没有系统输入法服务。
     unsafe {
-        let id = GetCurrentThreadId();
-        let original = GetThreadDesktop(id)?;
-        let name = HSTRING::from(format!("Island-preferences-{}-{id}", std::process::id()));
-        let owned = Owned::new(CreateDesktopW(
+        let tid = GetCurrentThreadId();
+        let name = HSTRING::from(format!("Island-UI-{}-{tid}", std::process::id()));
+        let initial = GetThreadDesktop(tid)?;
+        let desktop = Owned::new(CreateDesktopW(
             &name,
             None,
             None,
@@ -76,543 +54,843 @@ pub(super) fn private_desktop() -> Result<Desktop, Error> {
             GENERIC_ALL.0,
             None,
         )?);
-        SetThreadDesktop(*owned)?;
-        let _ = ImmDisableIME(id);
+        SetThreadDesktop(*desktop)?;
+        let _ = ImmDisableIME(tid);
         Ok(Desktop {
-            original,
-            _owned: owned,
+            initial,
+            _desktop: desktop,
         })
     }
 }
 
-pub(super) struct Fixture(pub Snapshot);
+pub(super) type Observer = Box<dyn FnOnce(&mut Panel, &mut Window, &mut Context<Panel>) + Send>;
 
-impl Fixture {
-    pub fn new() -> Self {
-        let mut snapshot = Snapshot::default();
-        snapshot.environment.idle_visible = true;
-        snapshot.environment.fullscreen_hide = true;
-        snapshot.plugins = [
-            ("timer", "专注计时", "Timer", 80),
-            ("music", "正在播放", "Play", 70),
-            ("battery", "电池状态", "Battery", 50),
-            ("display", "外接显示器", "\u{e7f4}", 40),
-            ("offline", "已停用插件", "Play", 10),
-        ]
-        .into_iter()
-        .map(|(id, name, glyph, priority)| Plugin {
-            id: id.into(),
-            origin: "fixture".into(),
-            name: name.into(),
-            version: "1.2.0".into(),
-            author: Some("Island".into()),
-            description: None,
-            source: format!(r"C:\Island Test\plugins\{id}.lua").into(),
-            directory_plugin: false,
-            icon: PluginIcon::parse(glyph),
-            image: None,
-            policy: PluginPolicy {
-                enabled: id != "offline",
-                channels: [
-                    ("live".into(), ChannelPolicy::DEFAULT_ACTIVITY),
-                    (
-                        "reminder".into(),
-                        ChannelPolicy::Alert {
-                            level: if id == "music" {
-                                InterruptionLevel::Prominent
-                            } else {
-                                InterruptionLevel::Banner
-                            },
-                            enabled: true,
-                        },
-                    ),
-                ]
-                .into(),
-                channel_meta: [
-                    (
-                        "live".into(),
-                        ChannelMeta {
-                            label: Some("实时状态".into()),
-                            description: None,
-                        },
-                    ),
-                    (
-                        "reminder".into(),
-                        ChannelMeta {
-                            label: Some("状态提醒".into()),
-                            description: None,
-                        },
-                    ),
-                ]
-                .into(),
-                ..Default::default()
-            },
-            schema: Default::default(),
-            settings: Default::default(),
-            secrets: Default::default(),
-            reported_priority: Some(priority),
-            activities: vec![Activity {
-                id: "current".into(),
-                channel: "live".into(),
-                presentation: Some(Presentation::Compact),
-                detached: false,
-            }],
-            health: if id == "offline" {
-                PluginHealth::Disabled
-            } else {
-                PluginHealth::Running
-            },
-            generation: Some(3),
-            listens_to_settings: true,
-            dynamic_preferences: false,
-            preview: id != "offline",
-            settings_revision: 0,
-            log: String::new(),
-        })
-        .collect();
-        Self(snapshot)
-    }
+fn drive<T: Send + 'static>(
+    prefs: &Preferences,
+    action: impl FnOnce(&mut Panel, &mut Window, &mut Context<Panel>) -> T + Send + 'static,
+) -> T {
+    let (send, recv) = mpsc::channel();
+    let mut lifecycle = prefs.state.lock().unwrap();
+    lifecycle.observer = Some(Box::new(move |p, w, cx| {
+        let _ = send.send(action(p, w, cx));
+    }));
+    lifecycle.signals.as_ref().unwrap().notify();
+    drop(lifecycle);
+    recv.recv_timeout(Duration::from_secs(10))
+        .expect("GPUI 无响应")
+}
 
-    // 仅复现 Header 的显示数据；告警与停用使用测试状态，不读取本机插件或配置。
-    pub fn installed() -> Self {
-        let mut fixture = Self::new();
-        let plugins = Arc::make_mut(&mut fixture.0.plugins);
-        for (p, (id, name, symbol, description)) in plugins.iter_mut().zip([
-            (
-                "battery",
-                "电池",
-                "Battery",
-                "电量按需指示与充电、低电量、电量告急分级提醒",
-            ),
-            (
-                "devices",
-                "设备连接",
-                "Headphones",
-                "蓝牙与音频外设连接、断开提示",
-            ),
-            ("media", "正在播放", "Music", "系统媒体会话曲目状态与播控"),
-            (
-                "privacy",
-                "隐私指示",
-                "Mic",
-                "麦克风与摄像头实时占用隐私指示",
-            ),
-            (
-                "timer",
-                "计时器",
-                "Timer",
-                "常驻倒计时、预设切换、快捷加时与到期提醒",
-            ),
-        ]) {
-            p.id = id.into();
-            p.name = name.into();
-            p.version = "0.1.0".into();
-            p.icon = PluginIcon::parse(symbol);
-            p.description = Some(description.into());
-            p.source = format!(r"C:\Island Test\plugins\{id}.lua").into();
-            p.health = match id {
-                "devices" => PluginHealth::Warning {
-                    recent_errors: 1,
-                    watchdog_hits: 0,
-                    abandoned_generations: 0,
+fn keypress(prefs: &Preferences, key: &'static str) {
+    drive(prefs, move |_, w, cx| {
+        w.defer(cx, move |w, cx| {
+            let keystroke = Keystroke::parse(key).unwrap();
+            w.dispatch_keystroke(keystroke.clone(), cx);
+            w.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+        });
+    });
+    settle(prefs);
+}
+
+fn type_input(prefs: &Preferences, text: &'static str) {
+    let typed = drive(prefs, move |_, w, cx| {
+        let input = w.focused_input(cx)?.as_input()?.clone();
+        input.update(cx, |s, cx| s.replace_text_in_range(None, text, w, cx));
+        Some(())
+    });
+    assert!(typed.is_some(), "当前焦点不是输入框");
+    settle(prefs);
+}
+
+fn action(prefs: &Preferences, name: &'static str) {
+    drive(prefs, move |p, _, cx| {
+        p.send(
+            Command::Action {
+                session: p.snapshot.session.as_ref().unwrap().id,
+                event: PrefsActionEvent {
+                    id: ActionId::Named(name.into()),
+                    payload: None,
                 },
-                "privacy" => PluginHealth::Disabled,
-                _ => PluginHealth::Running,
-            };
-            p.policy.enabled = p.health.running();
-            p.preview = p.health.running();
-        }
-        let battery = &mut plugins[0];
-        battery.policy.channels = [
-            ("level".into(), ChannelPolicy::DEFAULT_ACTIVITY),
-            ("charging".into(), ChannelPolicy::DEFAULT_ALERT),
-            ("low".into(), ChannelPolicy::DEFAULT_ALERT),
-            ("critical".into(), ChannelPolicy::DEFAULT_ALERT),
-        ]
-        .into();
-        battery.schema = SettingsSchema::new(
-            [
-                ("low", "低电量预警阈值", 20, 5, 60),
-                ("critical", "电量告急阈值", 10, 3, 40),
-            ]
-            .into_iter()
-            .map(|(key, label, value, min, max)| {
-                (
-                    key.into(),
-                    SettingSpec {
-                        label: label.into(),
-                        description: None,
-                        group: None,
-                        default: SettingValue::Integer(value),
-                        kind: SettingType::Slider(NumericConstraints {
-                            min: Number::Integer(min),
-                            max: Number::Integer(max),
-                            step: Some(Number::Integer(1)),
-                            unit: Some("%".into()),
-                            gte: (key == "low").then(|| "critical".into()),
-                            lte: (key == "critical").then(|| "low".into()),
-                        }),
-                    },
-                )
-            })
-            .collect(),
-        )
-        .unwrap();
-        Arc::get_mut(&mut fixture.0.store).unwrap().managed =
-            plugins.iter().map(|p| p.id.to_string()).collect();
-        fixture
+            },
+            cx,
+        );
+    });
+    settle(prefs);
+}
+
+fn down(x: f32, y: f32) -> PlatformInput {
+    PlatformInput::MouseDown(MouseDownEvent {
+        position: point(px(x), px(y)),
+        button: MouseButton::Left,
+        click_count: 1,
+        ..Default::default()
+    })
+}
+
+fn up(x: f32, y: f32) -> PlatformInput {
+    PlatformInput::MouseUp(MouseUpEvent {
+        position: point(px(x), px(y)),
+        button: MouseButton::Left,
+        click_count: 1,
+        ..Default::default()
+    })
+}
+
+fn mouse<const N: usize>(prefs: &Preferences, events: [PlatformInput; N]) {
+    drive(prefs, move |_, w, cx| {
+        w.defer(cx, move |w, cx| {
+            for event in events {
+                w.dispatch_event(event, cx);
+            }
+        })
+    });
+    settle(prefs);
+}
+
+fn click(prefs: &Preferences, x: f32, y: f32) {
+    mouse(prefs, [down(x, y), up(x, y)]);
+}
+
+fn settle(prefs: &Preferences) {
+    let (tx, rx) = mpsc::channel();
+    drive(prefs, move |_, w, _| {
+        w.on_next_frame(move |w, _| w.on_next_frame(move |_, _| tx.send(()).unwrap()));
+    });
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+}
+
+fn shot(prefs: &Preferences, name: &str) {
+    settle(prefs);
+    let image = drive(prefs, |_, w, _| w.render_to_image().unwrap());
+    assert!(image.pixels().any(|p| p != image.get_pixel(0, 0)));
+    if let Some(dir) = std::env::var_os("ISLAND_PREFS_SHOTS").map(PathBuf::from) {
+        std::fs::create_dir_all(&dir).unwrap();
+        image.save(dir.join(format!("{name}.png"))).unwrap();
     }
 }
+
+fn idle(prefs: &Preferences) {
+    use gpui::profiler::journal::ForegroundJournalEntry;
+    // 等输入和弹簧收敛，采样期间不驱动窗口；VSync 请求与实际绘制单独计数。
+    thread::sleep(Duration::from_millis(800));
+    let draws = |_: &mut Panel, w: &mut Window, _: &mut Context<Panel>| {
+        w.frame_duration_snapshot().draw_duration_histogram.len()
+    };
+    let mut journal = drive(prefs, |_, _, cx| cx.foreground_journal().collector());
+    let start = drive(prefs, draws);
+    let cpu = crate::probe::process_cpu().unwrap();
+    thread::sleep(Duration::from_secs(1));
+    let used = crate::probe::process_cpu().unwrap() - cpu;
+    let delta = drive(prefs, draws) - start;
+    let events = journal.collect_unseen();
+    let signals = events
+        .entries
+        .iter()
+        .filter(|e| matches!(e, ForegroundJournalEntry::PlatformSignal(_)))
+        .count();
+    println!("静止 1 s：平台请求 {signals}，新增绘制 {delta}，进程 CPU {used:?}");
+    assert_eq!(events.lost, 0);
+    assert_eq!(delta, 0);
+}
+
+struct Fixture(Snapshot, mpsc::Sender<Command>, Arc<Mutex<()>>);
 
 impl Backend for Fixture {
     fn snapshot(&mut self) -> Snapshot {
         self.0.clone()
     }
-
     fn command(&mut self, command: Command) -> Result<(), String> {
-        match command {
-            Command::VisibleChannels(ids) => {
-                self.0.previews = ids
-                    .into_iter()
-                    .map(|id| {
-                        let text = match id.plugin.as_ref() {
-                            "timer" => "专注计时",
-                            "music" => "正在播放",
-                            _ => "当前状态",
-                        };
-                        let response = PreviewResponse {
-                            views: ActivityViews {
-                                compact_leading: Some(View::text(text, TextStyle::Title)),
-                                compact_trailing: Some(View::text("18:26", TextStyle::Metric)),
-                                minimal: Some(View::ring(0.7, None)),
-                                expanded: ExpandedViews {
-                                    center: Some(View::text(text, TextStyle::Title)),
-                                    bottom: Some(View::text("18:26", TextStyle::Metric)),
-                                    ..Default::default()
-                                },
-                            },
-                            accent: Some(Color::rgb(0x5adaba)),
-                        };
-                        (id, Ok(Arc::new(response)))
-                    })
-                    .collect();
-            }
-            Command::Select(id) => {
-                for p in Arc::make_mut(&mut self.0.plugins) {
-                    if Some(&p.id) == id.as_ref() {
-                        p.settings = p.schema.defaults();
-                        p.log = "已载入偏好设置\r\n已启动".into();
-                    } else {
-                        p.settings.clear();
-                        p.log.clear();
-                    }
-                }
-                self.0.detail = id;
-            }
-            _ => panic!("浏览卡牌不得发布试发或写配置"),
-        }
+        data::apply(&mut self.0, &command);
+        self.1.send(command).unwrap();
+        // 测试可暂缓服务回执，稳定复现队列满和打开浮层途中收到失败。
+        drop(self.2.lock().unwrap());
         Ok(())
     }
-
     fn handles(&self) -> Vec<BorrowedHandle<'_>> {
-        Vec::new()
+        vec![]
     }
 }
 
-pub(super) fn probe<T: Send + 'static>(
-    prefs: &Preferences,
-    f: impl FnOnce(&mut Panel, &mut Window, &mut Context<Panel>) -> T + Send + 'static,
-) -> T {
+fn window(target: Target) -> (Preferences, mpsc::Receiver<Command>) {
+    gated_window(target, Arc::default())
+}
+
+fn gated_window(target: Target, gate: Arc<Mutex<()>>) -> (Preferences, mpsc::Receiver<Command>) {
     let (tx, rx) = mpsc::channel();
-    let mut state = prefs.state.lock().unwrap();
-    state.observer = Some(Box::new(move |panel, window, cx| {
-        let _ = tx.send(f(panel, window, cx));
-    }));
-    state.signals.as_ref().unwrap().notify();
-    drop(state);
-    rx.recv_timeout(Duration::from_secs(10))
-        .expect("GPUI 未响应")
-}
-
-pub(super) fn close(prefs: &Preferences) {
-    // 走标题栏关闭路径，覆盖关窗提交和下一次打开时的窗口边界记忆。
-    let worker = prefs.state.lock().unwrap().worker.take().unwrap();
-    probe(prefs, |_, _, _| {
-        // SAFETY: 当前测试线程绑定独占桌面，此桌面只有一个同名 GPUI 窗口。
-        unsafe {
-            let hwnd = FindWindowW(None, w!("Island 插件与偏好")).unwrap();
-            PostMessageW(Some(hwnd), WM_CLOSE, Default::default(), Default::default()).unwrap();
-        }
+    let prefs =
+        Preferences::new(move || Box::new(Fixture(data::catalog(), tx.clone(), gate.clone())));
+    prefs.open(target).unwrap();
+    drive(&prefs, |p, w, cx| {
+        w.resize(gpui::size(px(1100.), px(740.)));
+        p.colors = Colors::new(false, None);
+        p.colors.apply(cx);
+        cx.notify();
     });
-    worker.join().unwrap();
-    assert!(prefs.state.lock().unwrap().bounds.is_some());
-}
-
-// 等真实排版和焦点事件；不靠固定的显卡初始化或转场耗时猜测输入时机。
-pub(super) fn frame(prefs: &Preferences) {
-    let (tx, rx) = mpsc::channel();
-    probe(prefs, move |_, w, _| {
-        w.on_next_frame(move |w, _| {
-            w.on_next_frame(move |_, _| tx.send(()).unwrap());
-        })
-    });
-    rx.recv_timeout(Duration::from_secs(5)).unwrap();
-}
-
-pub(super) fn press(prefs: &Preferences, key: &'static str) {
-    probe(prefs, move |_, w, cx| {
-        w.defer(cx, move |w, cx| {
-            let keystroke = Keystroke::parse(key).unwrap();
-            w.dispatch_keystroke(keystroke.clone(), cx);
-            w.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
-        })
-    });
-    frame(prefs);
-}
-
-pub(super) fn click(prefs: &Preferences, x: f32, y: f32) {
-    probe(prefs, move |_, w, cx| {
-        w.defer(cx, move |w, cx| {
-            let position = point(px(x), px(y));
-            w.dispatch_event(
-                PlatformInput::MouseDown(MouseDownEvent {
-                    position,
-                    button: MouseButton::Left,
-                    click_count: 1,
-                    ..Default::default()
-                }),
-                cx,
-            );
-            w.dispatch_event(
-                PlatformInput::MouseUp(MouseUpEvent {
-                    position,
-                    button: MouseButton::Left,
-                    click_count: 1,
-                    ..Default::default()
-                }),
-                cx,
-            );
-        })
-    });
-    frame(prefs);
-}
-
-fn usage() -> (u32, usize) {
-    // SAFETY: 只查询当前进程，输出缓冲区长度与类型一致。
-    unsafe {
-        let process = GetCurrentProcess();
-        let mut handles = 0;
-        GetProcessHandleCount(process, &mut handles).unwrap();
-        let mut mem = PROCESS_MEMORY_COUNTERS_EX::default();
-        GetProcessMemoryInfo(process, (&raw mut mem).cast(), size_of_val(&mem) as u32).unwrap();
-        (handles, mem.PrivateUsage / 1024)
-    }
+    settle(&prefs);
+    (prefs, rx)
 }
 
 #[test]
-#[ignore = "在私有桌面导出已安装插件与详情的深浅色实景"]
-fn gpui_installed_plugins() {
-    let output = std::env::var_os("ISLAND_PREFS_SHOTS").map(PathBuf::from);
-    if let Some(dir) = &output {
-        std::fs::create_dir_all(dir).unwrap();
-    }
-    let prefs = Preferences::new(|| Box::new(Fixture::installed()));
-    prefs.open(Target::Home).unwrap();
-    for (name, width, dark, id, tab) in [
-        ("installed-dark", 880., true, None, Tab::First),
-        ("installed-light", 880., false, None, Tab::First),
-        ("installed-524", 784., false, None, Tab::First),
-        ("installed-narrow", 760., false, None, Tab::First),
-        ("battery-dark", 880., true, Some("battery"), Tab::First),
-        ("battery-light", 880., false, Some("battery"), Tab::First),
-        ("warning", 880., true, Some("devices"), Tab::Diagnostics),
-        ("no-settings", 880., true, Some("media"), Tab::First),
-    ] {
-        probe(&prefs, move |p, w, cx| {
-            w.resize(size(px(width), px(620.)));
-            p.colors = Colors::new(dark, Color::rgb(if dark { 0x60cdff } else { 0x0067c0 }));
-            p.colors.apply(dark, cx);
-            if id.is_some() {
-                p.select_plugin(id.map(Arc::from), tab, cx);
-            } else {
-                p.navigate(Page::Plugins, w, cx);
-            }
-        });
-        thread::sleep(Duration::from_millis(850));
-        let image = probe(&prefs, move |p, w, _| {
-            assert_eq!(p.plugins.selected.as_deref(), id);
-            assert_eq!(p.snapshot.detail.as_deref(), id);
-            assert_eq!(p.snapshot.previews.is_empty(), id != Some("media"));
-            if id == Some("battery") {
-                assert_eq!(p.scroll.max_offset().y, px(0.), "两个阈值都应在首屏内");
-            }
-            w.render_to_image().unwrap()
-        });
-        if let Some(path) = &output {
-            image.save(path.join(format!("{name}.png"))).unwrap();
-        }
-    }
-    close(&prefs);
-}
-
-#[test]
-#[ignore = "独立测量 GPUI 帧统计、显存读回和进程资源"]
-fn gpui_pages_and_lifetime() {
-    let output = std::env::var_os("ISLAND_PREFS_SHOTS").map(PathBuf::from);
-    if let Some(dir) = &output {
-        std::fs::create_dir_all(dir).unwrap();
-    }
-    eprintln!("baseline handles/KiB={:?}", usage());
-    let prefs = Preferences::new(|| Box::new(Fixture::new()));
-    let mut warm = None;
-    for round in 0..6 {
-        let started = Instant::now();
-        prefs.open(Target::Home).unwrap();
-        probe(&prefs, |_, _, _| ());
-        eprintln!(
-            "open {round} {:?} handles/KiB={:?}",
-            started.elapsed(),
-            usage()
-        );
-        for (name, page, width, dark) in [
-            ("overview", Page::Overview, 880., false),
-            ("channels", Page::Channels, 880., false),
-            ("channels-narrow", Page::Channels, 760., false),
-            ("channels-dark", Page::Channels, 680., true),
-            ("plugins", Page::Plugins, 880., true),
-            ("diagnostics", Page::Plugins, 880., true),
-            ("environment", Page::Environment, 880., false),
-        ] {
-            if round > 0 && name != "channels" {
-                continue;
-            }
-            probe(&prefs, move |this, w, cx| {
-                if w.viewport_size().width != px(width) {
-                    w.resize(size(px(width), px(620.)));
-                }
-                this.colors = Colors::new(dark, Color::rgb(if dark { 0x60cdff } else { 0x0067c0 }));
-                this.colors.apply(dark, cx);
-                this.page = page;
-                if page == Page::Plugins {
-                    this.select_plugin(
-                        Some("timer".into()),
-                        if name == "diagnostics" {
-                            Tab::Diagnostics
-                        } else {
-                            Tab::Channels
-                        },
-                        cx,
-                    );
-                }
-                this.reset_scroll();
-                cx.notify();
-            });
-            // 测试侧等待转场与首轮着色器编译；正式窗口不设轮询或定时刷新。
-            thread::sleep(Duration::from_millis(850));
-            let (render, drawn, previews, image) = probe(&prefs, |this, w, _| {
-                let stats = w.frame_duration_snapshot();
-                let drawn = stats.draw_duration_histogram.len();
-                for f in &stats.by_refresh_interval {
-                    eprintln!(
-                        "refresh={:?} on_time={} late={} missed={} unmeasured={}",
-                        f.refresh_interval,
-                        f.frames_on_time,
-                        f.frames_late,
-                        f.missed_refreshes,
-                        f.frames_unmeasured
-                    );
-                }
-                (
-                    this.renders,
-                    drawn,
-                    this.snapshot.previews.keys().cloned().collect::<Vec<_>>(),
-                    w.render_to_image().unwrap(),
-                )
-            });
-            if let Some(path) = &output
-                && round == 0
-            {
-                image.save(path.join(format!("{name}.png"))).unwrap();
-            }
-            if name == "channels" && round == 0 {
-                // 平台请求帧和 GPUI 实际提交是两个指标，单看绘制次数会漏掉空闲唤醒。
-                let mut journal = probe(&prefs, |_, _, cx| cx.foreground_journal().collector());
-                let cpu = crate::probe::process_cpu().unwrap();
-                let start = Instant::now();
-                thread::sleep(Duration::from_secs(3));
-                let elapsed = start.elapsed();
-                let cost = crate::probe::process_cpu().unwrap() - cpu;
-                let batch = journal.collect_unseen();
-                let requests = batch
-                    .entries
-                    .iter()
-                    .filter(|e| {
-                        matches!(e, gpui::journal::ForegroundJournalEntry::PlatformSignal(_))
-                    })
-                    .count();
-                eprintln!(
-                    "idle={elapsed:?} platform_frames={requests} lost={} cpu={cost:?} core={:.3}%",
-                    batch.lost,
-                    100. * cost.div_duration_f64(elapsed)
-                );
-            } else {
-                thread::sleep(Duration::from_millis(200));
-            }
-            let idle = probe(&prefs, |this, w, _| {
-                (
-                    this.renders,
-                    w.frame_duration_snapshot().draw_duration_histogram.len(),
-                )
-            });
-            eprintln!(
-                "page={name} {:?} renders={render} draws={drawn} idle={idle:?} cards={previews:?}",
-                image.dimensions()
-            );
-            assert_eq!(idle, (render, drawn));
-            assert!(image.pixels().any(|p| p != image.get_pixel(0, 0)));
-            if page == Page::Channels {
-                assert!(previews.contains(&ChannelId::new("timer", "live")));
-                assert!(previews.len() < 8 && previews.iter().all(|id| &*id.plugin != "offline"));
-            }
-        }
-        if round == 1 {
-            probe(&prefs, |_, w, _| w.minimize_window());
-            thread::sleep(Duration::from_millis(250));
-            assert!(probe(&prefs, |p, w, _| !w.is_visible()
-                && p.snapshot.previews.is_empty()));
+#[ignore = "真实 GPUI 窗口关闭、资源释放与重开"]
+fn reopen() {
+    let (prefs, rx) = window(Target::Home);
+    for i in 0..6 {
+        if i != 0 {
             prefs.open(Target::Home).unwrap();
-            thread::sleep(Duration::from_millis(500));
-            assert!(probe(&prefs, |p, w, _| w.is_visible()
-                && !p.snapshot.previews.is_empty()));
+            settle(&prefs);
         }
-        let mut journal =
-            (round == 5).then(|| probe(&prefs, |_, _, cx| cx.foreground_journal().collector()));
-        close(&prefs);
-        thread::sleep(Duration::from_secs(1));
-        let (handles, kib) = usage();
-        eprintln!("closed {round} handles/KiB=({handles}, {kib})");
-        if let Some(journal) = &mut journal {
-            // 排除 WM_CLOSE 与最后一次垂直同步，测关窗后同一进程的空闲成本。
-            journal.collect_unseen();
-            let cpu = crate::probe::process_cpu().unwrap();
-            let start = Instant::now();
-            thread::sleep(Duration::from_secs(3));
-            let elapsed = start.elapsed();
-            let cost = crate::probe::process_cpu().unwrap() - cpu;
-            let batch = journal.collect_unseen();
-            eprintln!(
-                "closed_idle={elapsed:?} gpui_events={} lost={} cpu={cost:?} core={:.3}%",
-                batch.entries.len(),
-                batch.lost,
-                100. * cost.div_duration_f64(elapsed)
-            );
-            assert!(batch.entries.is_empty() && batch.lost == 0);
-        }
-        if round >= 2 {
-            let (base, memory) = *warm.get_or_insert((handles, kib));
-            assert!(handles <= base + 16, "关窗后句柄持续累积");
-            assert!(kib <= memory + 8192, "预热后关窗私有内存持续累积");
-        }
+        let worker = prefs.state.lock().unwrap().worker.take().unwrap();
+        drive(&prefs, |p, w, cx| {
+            assert!(p.should_close(w, cx));
+            w.remove_window();
+        });
+        worker.join().unwrap();
+        assert!(prefs.state.lock().unwrap().signals.is_none());
     }
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+#[ignore = "私有桌面实测页面、键盘与后台操作"]
+fn pages() {
+    let (prefs, rx) = window(Target::Home);
+    shot(&prefs, "overview");
+    drive(&prefs, |_, w, _| w.resize(gpui::size(px(680.), px(480.))));
+    shot(&prefs, "overview-compact");
+    drive(&prefs, |p, w, cx| {
+        p.scroll.set_offset(Default::default());
+        w.resize(gpui::size(px(1100.), px(740.)));
+        cx.notify();
+    });
+    settle(&prefs);
+    click(&prefs, 973., 182.);
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_secs(2)),
+        Ok(Command::Priorities(_))
+    ));
+    click(&prefs, 86., 80.);
+    thread::sleep(Duration::from_millis(450));
+    shot(&prefs, "channels");
+    assert!(
+        matches!(rx.recv_timeout(Duration::from_secs(2)), Ok(Command::VisibleChannels(ids)) if !ids.is_empty() && ids.len() < 10)
+    );
+    drive(&prefs, |p, _, cx| {
+        p.scroll.set_offset(point(px(0.), px(-10000.)));
+        cx.notify();
+    });
+    settle(&prefs);
+    assert!(rx.try_iter().any(|c| matches!(c, Command::VisibleChannels(ids) if ids.iter().any(|id| &*id.plugin=="calendar"))));
+    let channel = island_core::activity::ChannelId::new("timer", "end");
+    prefs.open(Target::Channel(channel.clone())).unwrap();
+    settle(&prefs);
+    assert_eq!(
+        drive(&prefs, |p, _, _| p.channel_target.clone()),
+        Some(channel.clone())
+    );
+    idle(&prefs);
+    shot(&prefs, "channel-target");
+    click(&prefs, 604., 433.);
+    keypress(&prefs, "up");
+    keypress(&prefs, "enter");
+    let mut changed = false;
+    for command in rx.try_iter() {
+        assert!(!matches!(command, Command::TestAlert(_)));
+        changed |= matches!(command, Command::Channel(id, ChannelEdit::Level(_)) if id == channel);
+    }
+    assert!(changed);
+    click(&prefs, 589., 473.);
+    assert!(
+        matches!(rx.recv_timeout(Duration::from_secs(2)), Ok(Command::TestAlert(id)) if id == channel)
+    );
+    keypress(&prefs, "escape");
+    assert!(drive(&prefs, |p, _, _| p.channel_target.is_none()));
     prefs.shutdown().unwrap();
+    assert!(!rx.try_iter().any(|c| matches!(c, Command::TestAlert(_))));
+}
+
+#[test]
+#[ignore = "私有桌面检查插件列表、详情和侧栏"]
+fn plugins() {
+    let gate = Arc::<Mutex<()>>::default();
+    let (prefs, rx) = gated_window(Target::Home, gate.clone());
+    click(&prefs, 86., 124.);
+    shot(&prefs, "installed");
+    click(&prefs, 650., 193.);
+    thread::sleep(Duration::from_millis(350));
+    shot(&prefs, "plugin-settings");
+    assert!(
+        matches!(rx.recv_timeout(Duration::from_secs(2)), Ok(Command::Select(Some(id))) if &*id == "clock")
+    );
+    click(&prefs, 952., 610.);
+    keypress(&prefs, "up");
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_secs(2)),
+        Ok(Command::Setting {
+            value: Some(SettingValue::Integer(30)),
+            ..
+        })
+    ));
+    click(&prefs, 243., 55.);
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_secs(2)),
+        Ok(Command::Select(None))
+    ));
+    assert!(
+        drive(&prefs, |p, w, cx| w
+            .focused(cx)
+            .is_some_and(|f| f.is_rendered(w) && f != p.focus)),
+        "返回后应聚焦原插件卡片"
+    );
+    prefs.open(Target::Diagnostic("timer".into())).unwrap();
+    settle(&prefs);
+    thread::sleep(Duration::from_millis(350));
+    shot(&prefs, "diagnostics");
+    assert!(drive(&prefs, |p, _, _| p
+        .detail
+        .as_ref()
+        .is_some_and(|d| d.diagnostics)));
+    keypress(&prefs, "escape");
+    click(&prefs, 400., 102.);
+    shot(&prefs, "discover");
+    assert!(
+        rx.try_iter()
+            .any(|c| matches!(c, Command::Store(Action::Discover(q)) if q.is_empty()))
+    );
+    click(&prefs, 320., 188.);
+    shot(&prefs, "store-detail");
+    assert!(drive(&prefs, |p, _, _| p.market.open()));
+    click(&prefs, 1062., 537.);
+    assert_eq!(drive(&prefs, |p, _, _| p.market.shot), 1);
+    keypress(&prefs, "left");
+    assert_eq!(drive(&prefs, |p, _, _| p.market.shot), 0);
+    drive(&prefs, |p, w, cx| {
+        w.resize(gpui::size(px(680.), px(480.)));
+        p.colors = Colors::new(true, None);
+        p.colors.apply(cx);
+        cx.notify();
+    });
+    shot(&prefs, "store-compact");
+    keypress(&prefs, "escape");
+    assert!(!drive(&prefs, |p, _, _| p.market.open()));
+    assert!(drive(&prefs, |p, w, cx| w
+        .focused(cx)
+        .is_some_and(|f| f.is_rendered(w) && f != p.focus)));
+    shot(&prefs, "discover-compact");
+    drive(&prefs, |p, w, cx| {
+        w.resize(gpui::size(px(1100.), px(740.)));
+        p.colors = Colors::new(false, None);
+        p.colors.apply(cx);
+        cx.notify();
+    });
+    settle(&prefs);
+    click(&prefs, 909., 47.);
+    shot(&prefs, "sources");
+    assert!(drive(&prefs, |p, _, _| p.market.open()));
+    click(&prefs, 1035., 188.);
+    assert!(drive(&prefs, |_, w, cx| w.has_active_dialog(cx)));
+    keypress(&prefs, "escape");
+    assert!(drive(&prefs, |p, w, cx| !w.has_active_dialog(cx)
+        && p.market.open()));
+    click(&prefs, 961., 706.);
+    shot(&prefs, "source-form");
+    type_input(&prefs, "主站");
+    keypress(&prefs, "enter");
+    type_input(&prefs, "https://offline.example.org");
+    keypress(&prefs, "enter");
+    shot(&prefs, "source-offline");
+    assert!(drive(&prefs, |p, _, _| p.snapshot.store.error.is_some()));
+    click(&prefs, 711., 306.);
+    keypress(&prefs, "ctrl-a");
+    type_input(&prefs, "https://mirror.example.org");
+    keypress(&prefs, "enter");
+    assert!(drive(&prefs, |p, _, _| p
+        .snapshot
+        .store
+        .sources
+        .iter()
+        .any(
+            |s| s.name == "主站" && s.url == "https://mirror.example.org"
+        )));
+    shot(&prefs, "source-saved");
+    keypress(&prefs, "escape");
+    assert!(!drive(&prefs, |p, _, _| p.market.open()));
+    assert!(!rx.try_iter().any(|c| matches!(
+        c,
+        Command::TestAlert(_) | Command::Store(Action::Install(_) | Action::RemoveSource(_))
+    )));
+    click(&prefs, 946., 99.);
+    // 私有桌面不启动系统输入法，直接走 GPUI 的预编辑与确定接口。
+    drive(&prefs, |_, w, cx| {
+        let input = w.focused_input(cx).unwrap().as_input().unwrap().clone();
+        input.update(cx, |s, cx| {
+            s.replace_and_mark_text_in_range(None, "zhuan", None, w, cx);
+            cx.emit(gpui_component::input::InputEvent::PressEnter {
+                shift: false,
+                secondary: false,
+            });
+        });
+    });
+    settle(&prefs);
+    assert!(
+        !rx.try_iter()
+            .any(|c| matches!(c, Command::Store(Action::Discover(_))))
+    );
+    type_input(&prefs, "专注");
+    keypress(&prefs, "enter");
+    assert!(
+        rx.try_iter()
+            .any(|c| matches!(c, Command::Store(Action::Discover(q)) if q == "专注"))
+    );
+    click(&prefs, 510., 100.);
+    shot(&prefs, "updates");
+    let hold = gate.lock().unwrap();
+    click(&prefs, 739., 300.);
+    click(&prefs, 909., 47.);
+    let opened = drive(&prefs, |p, _, _| p.store_busy() && p.market.open());
+    drop(hold);
+    assert!(opened);
+    shot(&prefs, "source-install-failed");
+    assert!(drive(&prefs, |p, _, cx| p.install_error_bar(cx).is_some()));
+    keypress(&prefs, "escape");
+    shot(&prefs, "update-failed");
+    assert!(drive(&prefs, |p, _, _| p
+        .install_error
+        .as_ref()
+        .is_some_and(|(t, _)| t == "clock:1.2.0")
+        && p.snapshot.store.updates[1].installed.as_deref()
+            == Some("0.1.0")));
+    // 另一票据成功后再重试原票据，不能遗漏原错误或误删其他服务的错误。
+    click(&prefs, 452., 372.);
+    assert!(
+        rx.try_iter().any(
+            |c| matches!(c, Command::Store(Action::Install(ticket)) if ticket == "timer:1.2.0")
+        )
+    );
+    shot(&prefs, "updated");
+    assert!(drive(&prefs, |p, _, _| p.snapshot.store.updates.len() == 1
+        && p.snapshot.store.items.iter().all(|i| i.id != "timer")
+        && p.install_error.is_none()
+        && p.snapshot.store.updates[0].error.is_some()));
+    click(&prefs, 452., 300.);
+    assert!(drive(&prefs, |p, _, _| p.install_error.is_none()
+        && p.snapshot.store.updates.is_empty()));
+    prefs.shutdown().unwrap();
+}
+
+#[test]
+#[ignore = "私有桌面检查放弃确认是否泄露输入"]
+fn draft() {
+    let (prefs, rx) = window(Target::Diagnostic("clock".into()));
+    action(&prefs, "new");
+    click(&prefs, 1035., 108.);
+    shot(&prefs, "draft");
+    click(&prefs, 400., 155.);
+    type_input(&prefs, "draft");
+    click(&prefs, 50., 37.);
+    assert!(drive(&prefs, |_, w, cx| w.has_active_dialog(cx)));
+    keypress(&prefs, "escape");
+    assert!(drive(&prefs, |p, _, _| p
+        .snapshot
+        .session
+        .as_ref()
+        .unwrap()
+        .page
+        .as_ref()
+        .unwrap()
+        .subview
+        .is_some()));
+    assert!(
+        !rx.try_iter()
+            .any(|cmd| matches!(cmd, Command::Action { event, .. } if event.payload.is_some()))
+    );
+    click(&prefs, 50., 37.);
+    keypress(&prefs, "tab");
+    keypress(&prefs, "enter");
+    assert!(
+        matches!(rx.recv_timeout(Duration::from_secs(2)), Ok(Command::Action { event, .. }) if event.id == ActionId::Named("cancel".into()))
+    );
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_secs(2)),
+        Ok(Command::Select(None))
+    ));
+    prefs.open(Target::Diagnostic("clock".into())).unwrap();
+    settle(&prefs);
+    action(&prefs, "broken");
+    click(&prefs, 50., 37.);
+    keypress(&prefs, "tab");
+    keypress(&prefs, "enter");
+    assert!(drive(&prefs, |p, _, _| p.draft().is_some()
+        && p.snapshot.session.as_ref().unwrap().error.is_some()));
+    action(&prefs, "redraw");
+    rx.try_iter().for_each(drop);
+    click(&prefs, 50., 37.);
+    keypress(&prefs, "tab");
+    keypress(&prefs, "enter");
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_secs(2)),
+        Ok(Command::Select(None))
+    ));
+    prefs.open(Target::Diagnostic("clock".into())).unwrap();
+    settle(&prefs);
+    action(&prefs, "new");
+    action(&prefs, "lock");
+    shot(&prefs, "draft-locked");
+    rx.try_iter().for_each(drop);
+    click(&prefs, 50., 37.);
+    keypress(&prefs, "tab");
+    keypress(&prefs, "enter");
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_secs(2)),
+        Ok(Command::Select(None))
+    ));
+    prefs.shutdown().unwrap();
+}
+
+#[test]
+#[ignore = "私有桌面检查等待时的返回、关窗和外部直达"]
+fn slow_plugin() {
+    let gate = Arc::<Mutex<()>>::default();
+    let (prefs, rx) = gated_window(Target::Diagnostic("clock".into()), gate.clone());
+    action(&prefs, "pending");
+    action(&prefs, "pending");
+    assert_eq!(
+        rx.try_iter()
+            .filter(|c| matches!(c, Command::Action { .. }))
+            .count(),
+        1
+    );
+    prefs
+        .open(Target::Channel(island_core::activity::ChannelId::new(
+            "timer", "end",
+        )))
+        .unwrap();
+    settle(&prefs);
+    shot(&prefs, "waiting");
+    assert!(drive(&prefs, |p, _, _| p.leaving.is_some() && p.target.is_some()));
+    action(&prefs, "reject");
+    assert!(drive(&prefs, |p, _, _| p.detail.is_some()
+        && p.leaving.is_none()
+        && p.target.is_none()));
+    thread::sleep(Duration::from_millis(350));
+    shot(&prefs, "action-rejected");
+    action(&prefs, "delete");
+    shot(&prefs, "undo");
+    click(&prefs, 717., 697.);
+    assert!(rx.try_iter().any(|c| matches!(c, Command::Undo(7))));
+    action(&prefs, "pending");
+    assert!(!drive(&prefs, |p, w, cx| p.should_close(w, cx)));
+    settle(&prefs);
+    keypress(&prefs, "escape");
+    assert!(drive(&prefs, |p, _, _| p.leaving.is_none() && p.detail.is_some()));
+    click(&prefs, 70., 39.);
+    click(&prefs, 1004., 55.);
+    assert!(drive(&prefs, |_, w, cx| w.has_active_dialog(cx)));
+    keypress(&prefs, "tab");
+    keypress(&prefs, "enter");
+    assert!(drive(&prefs, |p, _, _| p.detail.is_none()
+        && p.page == super::panel::Page::Overview));
+    assert!(rx.try_iter().any(|c| matches!(c, Command::Select(None))));
+    click(&prefs, 82., 126.);
+    click(&prefs, 650., 193.);
+    let next = || rx.recv_timeout(Duration::from_secs(2));
+    let fill = || {
+        rx.try_iter().for_each(drop);
+        let hold = gate.lock().unwrap();
+        drive(&prefs, |p, _, cx| p.send(Command::Resume, cx));
+        assert!(matches!(next(), Ok(Command::Resume)));
+        drive(&prefs, |p, _, cx| {
+            for _ in 0..64 {
+                p.send(Command::Resume, cx);
+            }
+        });
+        hold
+    };
+    let drain = |hold| {
+        drop(hold);
+        for _ in 0..64 {
+            assert!(matches!(next(), Ok(Command::Resume)));
+        }
+        settle(&prefs);
+    };
+    // 队列满时按住滑条关窗，终值须保留到松手并只提交一次。
+    let hold = fill();
+    mouse(&prefs, [down(844., 608.)]);
+    let refused = drive(&prefs, |p, w, cx| !p.should_close(w, cx));
+    drain(hold);
+    assert!(refused);
+    mouse(&prefs, [up(844., 608.)]);
+    assert!(
+        matches!(next(), Ok(Command::Setting { value: Some(SettingValue::Integer(v)), .. }) if v > 25)
+    );
+    assert!(rx.try_recv().is_err());
+    // 已受理的值即使中间经历队列满和回执，拖回原位松手也不能再写一次。
+    let drag = |x| {
+        PlatformInput::MouseMove(gpui::MouseMoveEvent {
+            position: point(px(x), px(608.)),
+            pressed_button: Some(MouseButton::Left),
+            ..Default::default()
+        })
+    };
+    mouse(&prefs, [down(780., 608.)]);
+    assert!(
+        matches!(next(), Ok(Command::Setting { value: Some(SettingValue::Integer(v)), .. }) if v < 25)
+    );
+    let hold = fill();
+    mouse(&prefs, [drag(810.), drag(844.)]);
+    let refused = drive(&prefs, |p, w, cx| !p.should_close(w, cx));
+    mouse(&prefs, [drag(780.)]);
+    drain(hold);
+    assert!(refused);
+    mouse(&prefs, [up(780., 608.)]);
+    drive(&prefs, |p, _, cx| p.send(Command::Resume, cx));
+    assert!(matches!(next(), Ok(Command::Resume)));
+    // 编辑框未失焦时点停用，最后一个输入必须先由插件消费。
+    click(&prefs, 1036., 501.);
+    shot(&prefs, "plugin-edit");
+    click(&prefs, 416., 546.);
+    type_input(&prefs, "计划");
+    let hold = fill();
+    let retained = drive(&prefs, |p, w, cx| {
+        p.navigate(super::panel::Page::Overview, w, cx);
+        p.detail.is_some() && !p.should_close(w, cx) && p.leaving.is_none()
+    });
+    drain(hold);
+    assert!(retained);
+    assert!(drive(&prefs, |_, w, cx| w
+        .focused_input(cx)
+        .and_then(|s| s.as_input().cloned())
+        .is_some_and(|input| input
+            .read(cx)
+            .text()
+            .to_string()
+            .contains("计划"))));
+    click(&prefs, 975., 54.);
+    assert!(drive(&prefs, |p, _, _| p.pending_actions()
+        && matches!(p.leaving, Some(super::navigation::Leave::Disable))));
+    assert!(matches!(next(), Ok(Command::Action { event, .. })
+        if event.id == ActionId::Named("name".into())
+        && matches!(event.payload.as_ref(), Some(SettingValue::String(text)) if text.contains("计划"))));
+    // 以服务收到的顺序为准，绘制完成不代表服务已经处理了停用请求。
+    action(&prefs, "done");
+    assert!(
+        matches!(next(), Ok(Command::Action { event, .. }) if event.id == ActionId::Named("done".into()))
+    );
+    assert!(matches!(next(), Ok(Command::Enable(id, false)) if &*id == "clock"));
+    prefs.shutdown().unwrap();
+}
+
+#[test]
+#[ignore = "私有桌面检查环境配置及快捷键录制"]
+fn environment() {
+    let (prefs, rx) = window(Target::Home);
+    click(&prefs, 80., 167.);
+    shot(&prefs, "environment");
+    click(&prefs, 1030., 203.);
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_secs(2)),
+        Ok(Command::IdleVisible(false))
+    ));
+    click(&prefs, 937., 562.);
+    keypress(&prefs, "ctrl-f12");
+    assert!(rx.try_recv().is_err());
+    thread::sleep(Duration::from_millis(350));
+    shot(&prefs, "recording");
+    keypress(&prefs, "escape");
+    keypress(&prefs, "ctrl-alt-k");
+    assert!(rx.try_recv().is_err());
+    click(&prefs, 937., 562.);
+    keypress(&prefs, "ctrl-alt-k");
+    assert!(
+        matches!(rx.recv_timeout(Duration::from_secs(2)), Ok(Command::Hotkey(config)) if config.binding == "Ctrl+Alt+K".parse().unwrap())
+    );
+    drive(&prefs, |p, w, cx| {
+        w.resize(gpui::size(px(680.), px(480.)));
+        p.scroll.set_offset(point(px(0.), px(-10000.)));
+        cx.notify();
+    });
+    shot(&prefs, "environment-compact");
+    prefs.shutdown().unwrap();
+}
+
+pub(super) struct Sample {
+    input: Entity<InputState>,
+    selected: usize,
+    enabled: bool,
+    policy: usize,
+    pub form: bool,
+}
+
+impl Sample {
+    pub fn render(&self, panel: &Panel, cx: &Context<Panel>) -> Div {
+        let c = panel.colors;
+        let weak = cx.weak_entity();
+        let select = selector(
+            key("tabs"),
+            vec!["已安装 5".into(), "发现".into(), "可更新 2".into()],
+            self.selected,
+            move |index, _, cx| {
+                weak.update(cx, |p, cx| {
+                    p.sample.as_mut().unwrap().selected = index;
+                    cx.notify();
+                })
+                .unwrap();
+            },
+        );
+        let policy = combo(
+            key("policy"),
+            "目标显示器",
+            vec!["主显示器".into(), "跟随指针".into(), "跟随前台窗口".into()],
+            self.policy,
+            false,
+            {
+                let weak = cx.weak_entity();
+                move |i, _, cx| {
+                    weak.update(cx, |p, cx| {
+                        p.sample.as_mut().unwrap().policy = i;
+                        cx.notify();
+                    })
+                    .unwrap();
+                }
+            },
+        );
+        let switch = toggle(
+            "enabled",
+            "空闲时显示停靠区",
+            self.enabled,
+            false,
+            cx.listener(|panel, &enabled, _, cx| {
+                panel.sample.as_mut().unwrap().enabled = enabled;
+                cx.notify();
+            }),
+        );
+        let symbol = island_core::prefs::PluginIcon::parse("Timer");
+        column()
+            .gap(px(22.))
+            .child(title("组件"))
+            .child(
+                row()
+                    .justify_between()
+                    .child(div().w(px(350.)).child(select))
+                    .child(search_box(&self.input, "搜索插件")),
+            )
+            .child(section(
+                "显示",
+                group(c)
+                    .child(setting(c, "目标显示器", None, policy))
+                    .child(divider(c))
+                    .child(setting(
+                        c,
+                        "空闲时显示停靠区",
+                        Some("没有活动时仍然显示停靠区。"),
+                        switch,
+                    ))
+                    .child(divider(c))
+                    .child(setting(
+                        c,
+                        "登录时启动",
+                        None,
+                        toggle("startup", "登录时启动", false, true, |_, _, _| {}),
+                    )),
+            ))
+            .child(
+                row()
+                    .child(button("accept", "安装").primary())
+                    .child(button("remove", "卸载").danger().outline())
+                    .child(button("disabled", "检查更新").disabled(true))
+                    .child(icon_button("refresh", "\u{e72c}", "刷新列表")),
+            )
+            .child(
+                info_bar(c, Severity::Warning, "测试源暂时无法连接，其他源仍可使用。")
+                    .child(button("retry", "重试")),
+            )
+            .child(
+                info_bar(c, Severity::Error, "配置文件有语法错误。")
+                    .child(button("repair", "修复配置")),
+            )
+            .child(
+                row()
+                    .child(tile_icon(c, "timer", symbol.as_ref(), None, 48.))
+                    .child(
+                        column()
+                            .gap_0()
+                            .flex_1()
+                            .child(heading("计时器"))
+                            .child(version(c, Some("0.1.0"), "1.2.0")),
+                    )
+                    .child(notice(c, "已移除测试源")),
+            )
+    }
+}
+
+#[test]
+#[ignore = "私有桌面检查真实控件、焦点与对话框"]
+fn controls() {
+    let (tx, rx) = mpsc::channel();
+    let prefs = Preferences::new(move || {
+        let mut snapshot = data::catalog();
+        snapshot.detail = Some("timer".into());
+        Box::new(Fixture(snapshot, tx.clone(), Arc::default()))
+    });
+    prefs.open(Target::Home).unwrap();
+    drive(&prefs, |p, w, cx| {
+        w.resize(gpui::size(px(1100.), px(740.)));
+        p.sample = Some(Sample {
+            input: cx.new(|cx| InputState::new(w, cx).placeholder("搜索插件")),
+            selected: 1,
+            enabled: true,
+            policy: 0,
+            form: false,
+        });
+    });
+    for (name, dark) in [("controls-dark", true), ("controls-light", false)] {
+        drive(&prefs, move |p, _, cx| {
+            p.colors = Colors::new(dark, None);
+            p.colors.apply(cx);
+            cx.notify();
+        });
+        shot(&prefs, name);
+    }
+    click(&prefs, 284., 104.);
+    assert_eq!(
+        drive(&prefs, |p, _, _| p.sample.as_ref().unwrap().selected),
+        0
+    );
+    keypress(&prefs, "right");
+    assert_eq!(
+        drive(&prefs, |p, _, _| p.sample.as_ref().unwrap().selected),
+        1
+    );
+    click(&prefs, 1032., 266.);
+    assert!(!drive(&prefs, |p, _, _| p.sample.as_ref().unwrap().enabled));
+    click(&prefs, 950., 204.);
+    keypress(&prefs, "down");
+    keypress(&prefs, "enter");
+    assert_eq!(
+        drive(&prefs, |p, _, _| p.sample.as_ref().unwrap().policy),
+        1
+    );
+    drive(&prefs, |p, w, cx| {
+        p.confirm(
+            "移除测试源？".into(),
+            "已安装的插件会保留。".into(),
+            "移除",
+            Command::Resume,
+            w,
+            cx,
+        )
+    });
+    settle(&prefs);
+    assert!(drive(&prefs, |_, w, cx| w.has_active_dialog(cx)));
+    thread::sleep(Duration::from_millis(300));
+    shot(&prefs, "confirm");
+    keypress(&prefs, "escape");
+    assert!(!drive(&prefs, |_, w, cx| w.has_active_dialog(cx)));
+    drive(&prefs, |p, _, cx| {
+        p.sample.as_mut().unwrap().form = true;
+        cx.notify();
+    });
+    thread::sleep(Duration::from_millis(350));
+    shot(&prefs, "controls-form");
+    idle(&prefs);
+    prefs.shutdown().unwrap();
+    assert!(rx.try_recv().is_err(), "取消不能发出命令");
 }

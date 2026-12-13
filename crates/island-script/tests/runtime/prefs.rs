@@ -61,7 +61,7 @@ fn wait(handle: BorrowedHandle<'_>) {
 }
 
 fn signaled(handle: BorrowedHandle<'_>) -> bool {
-    // SAFETY: The caller owns this manual-reset timer throughout the zero-time wait.
+    // SAFETY: 调用方持有手动复位的事件或计时器，零时等待不消费信号。
     unsafe { WaitForSingleObject(HANDLE(handle.as_raw_handle()), 0) == WAIT_OBJECT_0 }
 }
 
@@ -283,6 +283,78 @@ fn curated_page_preserves_all_controls_real_views_and_the_latest_actions() {
         host.drain().is_empty(),
         "preference views never publish to the Stage"
     );
+}
+
+#[test]
+fn pending_actions_recovers_from_rejected_input_and_wakes_after_silent_cancel() {
+    let f = Fixture::new();
+    let (entered, release) = (Gate::new(), Gate::new());
+    plugin(
+        &f,
+        &r#"
+        local function slow() signal(ENTERED); wait(RELEASE) end
+        island.on("barrier", function() signal(ENTERED) end)
+        island.preferences { mount = function()
+            return { actions = {
+                edit = function(value, session)
+                    slow()
+                    if value == "bad" then error("bad input") end
+                    session:set { title = value }
+                end,
+                cancel = slow,
+            }, view = function(s) return tab(s.title or "ready", {
+                p.text {value="", on_change="edit"},
+                p.action {label="cancel", on_click="cancel"}
+            }) end }
+        end }
+    "#
+        .replace("ENTERED", &entered.raw().to_string())
+        .replace("RELEASE", &release.raw().to_string()),
+    );
+    let mut host = f.start();
+    let s = open(&host);
+    page(&s);
+    let edit = |value: &str| s.action(named("edit"), Some(SettingValue::String(value.into())));
+    let cancel = || s.action(named("cancel"), None);
+
+    // 让错误恰好落在排空和订阅之间；撤销和拒绝的动作都不能残留在计数中。
+    assert!(edit("bad"));
+    entered.wait();
+    assert!(cancel());
+    assert!(cancel());
+    custom(&host, "barrier", None);
+    assert!(s.try_take().is_none());
+    release.open();
+    entered.wait();
+    assert!(s.pending_actions());
+    assert!(!cancel());
+    assert!(matches!(update(&s), PrefsUpdate::InputFailed(e) if e.contains("bad input")));
+    assert!(!s.pending_actions());
+
+    // 重试产生的页面不能当作最后一个取消动作的回执。
+    assert!(edit("fixed"));
+    entered.wait();
+    assert!(cancel());
+    assert!(s.pending_actions());
+    release.open();
+    entered.wait();
+    assert_eq!(page(&s).tabs[0].title, "fixed");
+    assert!(s.try_take().is_none());
+    assert!(s.pending_actions());
+    assert!(!signaled(s.wake_handle()));
+    release.open();
+    wait(s.wake_handle());
+    assert!(s.try_take().is_none());
+    assert!(!s.pending_actions());
+    assert!(!signaled(s.wake_handle()));
+
+    // 订阅只生效一次；失效的命名回调也要结算，但不能产生空唤醒。
+    assert!(s.action(named("gone"), None));
+    custom(&host, "barrier", None);
+    entered.wait();
+    assert!(!signaled(s.wake_handle()));
+    assert!(!s.pending_actions());
+    host.unload(PLUGIN);
 }
 
 #[test]
@@ -651,7 +723,7 @@ fn preview_returns_real_activity_and_alert_slots_without_mounting_a_page_or_publ
     );
     assert!(host.try_recv().is_none());
     let unavailable = Err(PreviewUnavailable::Failed(
-        "插件预览失败，请查看运行与诊断".into(),
+        "无法获取插件预览，请查看诊断".into(),
     ));
     for channel in ["bad", "empty", "invalid"] {
         assert_eq!(preview(activity(channel)), unavailable);
@@ -969,11 +1041,13 @@ fn reload_abandons_blocked_work_and_only_the_successor_can_publish_or_write() {
     assert_eq!(page(&old).tabs[0].title, "old");
     old.action(named("run"), None);
     entered.wait();
+    assert!(old.pending_actions());
     assert_eq!(
         host.unload_with_timeout(PLUGIN, Duration::ZERO),
         island_script::UnloadResult::Abandoned
     );
     assert_eq!(old.try_take(), Some(PrefsUpdate::Closed));
+    assert!(!old.pending_actions());
     plugin(
         &f,
         r#"island.preferences { mount = function() return { view = function() return tab("new") end } end }"#,
@@ -987,6 +1061,7 @@ fn reload_abandons_blocked_work_and_only_the_successor_can_publish_or_write() {
     assert!(!host.send(PLUGIN, PluginEvent::PrefsClose(old.id())));
     release.open();
     exited.wait();
+    assert!(!signaled(old.wake_handle()));
     assert!(new.try_take().is_none());
     host.unload(PLUGIN);
 }
@@ -1156,9 +1231,12 @@ fn preferences_cannot_save_past_evicted_input_or_overflow() {
     assert_eq!(page(&s).tabs[0].title, "new");
     custom(&host, "block", None);
     entered.wait();
+    assert!(edit());
+    assert!(s.pending_actions());
     assert!((0..=256).any(|_| !edit()));
     assert!(!s.action(named("save"), None));
     assert_eq!(update(&s), PrefsUpdate::Closed);
+    assert!(!s.pending_actions());
     release.open();
     host.unload(PLUGIN);
 }
@@ -1323,6 +1401,7 @@ fn an_unread_valid_page_precedes_its_inline_error_and_a_success_supersedes_both(
     marker(&host);
     custom(&host, "refresh", None);
     assert_eq!(marker(&host), "refreshed");
+    assert!(s.pending_actions());
     assert_eq!(page(&s).tabs[0].title, "fresh");
     assert!(
         s.try_take().is_none(),

@@ -1,0 +1,681 @@
+use super::{Command, Panel, panel::Page, sources::Sources, ui::*};
+use gpui::{prelude::*, *};
+use gpui_component::{
+    Disableable,
+    button::{Button, ButtonVariants},
+    input::{InputEvent, InputState},
+};
+use island_core::prefs::{
+    PluginHealth, PluginIcon,
+    store::{Action, Item, Source, Status},
+    window::Plugin,
+};
+
+const INSTALLED: usize = 0;
+const DISCOVER: usize = 1;
+const UPDATES: usize = 2;
+
+// 来源名称允许重复，筛选与冲突选择都必须能区分实际下载地址。
+pub(super) fn source_name(source: &Source, all: &[Source]) -> SharedString {
+    if all
+        .iter()
+        .any(|s| s.name == source.name && s.url != source.url)
+    {
+        format!("{} · {}", source.name, source.url).into()
+    } else {
+        source.name.clone().into()
+    }
+}
+
+enum Layer {
+    Sources,
+    Store,
+}
+
+pub(super) struct Market {
+    pub tab: usize,
+    search: [Entity<InputState>; 3],
+    pub query: Option<String>,
+    queued: Option<String>,
+    layer: Option<(Layer, DrawerState)>,
+    picking: bool,
+    pub sources: Sources,
+    pub shot: usize,
+    requested: Option<(String, usize)>,
+}
+
+impl Market {
+    pub fn new(w: &mut Window, cx: &mut Context<Panel>) -> Self {
+        let search = std::array::from_fn(|tab| {
+            let hint = if tab == DISCOVER {
+                "搜索插件，按 Enter 查找"
+            } else {
+                "搜索插件"
+            };
+            let state = cx.new(|cx| InputState::new(w, cx).placeholder(hint));
+            cx.subscribe_in(&state, w, move |p, input, event, _, cx| {
+                if p.market.tab != tab || input.read(cx).is_composing() {
+                    return;
+                }
+                let query = input.read(cx).text().to_string();
+                match event {
+                    InputEvent::Change => {
+                        p.scroll.set_offset(Default::default());
+                        if tab == DISCOVER && query.is_empty() {
+                            p.discover(query, cx);
+                        }
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } if tab == DISCOVER => p.discover(query, cx),
+                    _ => {}
+                }
+            })
+            .detach();
+            state
+        });
+        Self {
+            tab: INSTALLED,
+            search,
+            query: None,
+            queued: None,
+            layer: None,
+            picking: false,
+            sources: Sources::default(),
+            shot: 0,
+            requested: None,
+        }
+    }
+
+    pub fn open(&self) -> bool {
+        self.layer.is_some()
+    }
+
+    pub fn reset_gallery(&mut self) {
+        self.shot = 0;
+        self.requested = None;
+    }
+}
+
+impl Panel {
+    fn discover(&mut self, query: String, cx: &mut Context<Self>) {
+        // 启动检查或上一轮查询未结束时，只保留最后一次明确提交的搜索。
+        if self.store_busy() {
+            self.market.queued = Some(query);
+        } else {
+            self.market.queued = None;
+            self.scroll.set_offset(Default::default());
+            self.send(Command::Store(Action::Discover(query)), cx);
+        }
+    }
+
+    pub fn run_search(&mut self, cx: &mut Context<Self>) {
+        if !self.store_busy()
+            && self.page == Page::Plugins
+            && self.market.tab == DISCOVER
+            && let Some(query) = self.market.queued.take()
+        {
+            self.discover(query, cx);
+        }
+    }
+
+    fn browse(&mut self, tab: usize, cx: &mut Context<Self>) {
+        self.market.tab = tab;
+        self.scroll.set_offset(Default::default());
+        if tab == DISCOVER {
+            let query = self.market.search[tab].read(cx).text().to_string();
+            if self.market.query.as_ref() != Some(&query) {
+                self.discover(query, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn show_store(&mut self, action: Action, w: &mut Window, cx: &mut Context<Self>) {
+        if self.post(Command::Store(action), cx).is_some() {
+            self.market.layer = Some((Layer::Store, DrawerState::open(w, cx)));
+            self.market.reset_gallery();
+        }
+    }
+
+    pub fn close_drawer(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some((layer, state)) = self.market.layer.take() {
+            match layer {
+                Layer::Store => self.send(Command::Store(Action::CloseDetail), cx),
+                Layer::Sources => self.market.sources = Sources::default(),
+            }
+            state.restore(&self.focus, w, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn set_shot(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(item) = &self.snapshot.store.detail else {
+            return;
+        };
+        let Some(shot) = item.screenshots.get(index) else {
+            return;
+        };
+        if self.market.shot != index {
+            self.market.shot = index;
+            cx.notify();
+        }
+        // 同一帧可能被反复排版；失败后保留替代文字，避免形成请求循环。
+        if shot.image.is_none()
+            && !shot.failed
+            && !self.store_busy()
+            && !self
+                .market
+                .requested
+                .as_ref()
+                .is_some_and(|(t, i)| t == &item.ticket && *i == index)
+        {
+            let ticket = item.ticket.clone();
+            if self
+                .post(Command::Store(Action::Screenshot(index)), cx)
+                .is_some()
+            {
+                self.market.requested = Some((ticket, index));
+            }
+        }
+    }
+
+    // 鼠标按下图片按钮不会转移 GPUI 的键盘焦点，方向键由整层详情接收。
+    pub fn gallery_key(&mut self, key: &Keystroke, cx: &mut Context<Self>) {
+        if !matches!(self.market.layer, Some((Layer::Store, _)))
+            || key.modifiers.modified()
+            || key.is_ime_in_progress()
+        {
+            return;
+        }
+        let Some(item) = &self.snapshot.store.detail else {
+            return;
+        };
+        let count = item.screenshots.len();
+        if count < 2 {
+            return;
+        }
+        let delta = match key.key.as_str() {
+            "left" => count - 1,
+            "right" => 1,
+            _ => return,
+        };
+        cx.stop_propagation();
+        self.set_shot((self.market.shot + delta) % count, cx);
+    }
+
+    pub fn install_error_bar(&self, cx: &Context<Self>) -> Option<Div> {
+        let (ticket, reason) = self.install_error.as_ref()?;
+        // 匹配的详情已有就地错误。在源管理等其他浮层中仍须让失败提示可见、可关闭。
+        if matches!(self.market.layer, Some((Layer::Store, _)))
+            && self
+                .snapshot
+                .store
+                .detail
+                .as_ref()
+                .is_some_and(|item| item.ticket == *ticket && item.error.is_some())
+        {
+            return None;
+        }
+        Some(
+            info_bar(self.colors, Severity::Error, reason.clone()).child(
+                icon_button("dismiss-install", "\u{e711}", "关闭安装提示").on_click(cx.listener(
+                    |p, _, _, cx| {
+                        p.install_error = None;
+                        cx.notify();
+                    },
+                )),
+            ),
+        )
+    }
+
+    pub fn drawer(
+        &self,
+        w: &Window,
+        notification: &mut Option<Div>,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_base::Sheet> {
+        let (layer, state) = self.market.layer.as_ref()?;
+        let c = self.colors;
+        let loading = matches!(
+            self.store_request,
+            Some((_, Action::Detail(_) | Action::Import(_)))
+        );
+        let mut drawer = match layer {
+            Layer::Sources => self.source_drawer(cx),
+            Layer::Store => match &self.snapshot.store.detail {
+                Some(item) if !loading => self.store_drawer(item, cx),
+                _ => {
+                    let error = self.snapshot.store.error.as_ref().or(self.error.as_ref());
+                    let status = if loading {
+                        caption(c, "正在读取插件信息…")
+                    } else {
+                        info_bar(
+                            c,
+                            Severity::Error,
+                            error.map_or("插件详情已不可用", String::as_str).to_owned(),
+                        )
+                    };
+                    Drawer {
+                        title: "插件详情",
+                        body: column().child(status),
+                        footer: None,
+                    }
+                }
+            },
+        };
+        // 完成和撤销按钮必须位于当前焦点层内。
+        let error = self.install_error_bar(cx);
+        if error.is_some() || notification.is_some() {
+            drawer.footer = Some(
+                column()
+                    .children(error)
+                    .children(notification.take())
+                    .children(drawer.footer),
+            );
+        }
+        let weak = cx.weak_entity();
+        let width = match layer {
+            Layer::Sources => px(560.),
+            Layer::Store => (w.viewport_size().width * 0.52).clamp(px(520.), px(620.)),
+        };
+        Some(drawer.render(
+            c,
+            state,
+            width,
+            move |_, w, cx| {
+                let _ = weak.update(cx, |p, cx| p.close_drawer(w, cx));
+            },
+            cx,
+        ))
+    }
+
+    fn import_package(&mut self, w: &Window, cx: &mut Context<Self>) {
+        if self.market.picking || self.store_busy() {
+            return;
+        }
+        self.market.picking = true;
+        cx.notify();
+        cx.spawn_in(w, async |weak, cx| {
+            let path = pick_package().await;
+            let _ = weak.update_in(cx, |p, w, cx| {
+                p.market.picking = false;
+                match path {
+                    Ok(Some(path)) if p.page == Page::Plugins && p.detail.is_none() => {
+                        p.show_store(Action::Import(path), w, cx)
+                    }
+                    Err(error) => p.error = Some(error),
+                    _ => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn check_sources(&self, all: bool) -> Command {
+        // 已安装页和源管理没有筛选器，取消隐藏筛选的同时重新检查全部启用源。
+        Command::Store(if all && self.snapshot.store.filter.is_some() {
+            Action::Filter(None)
+        } else {
+            Action::Refresh
+        })
+    }
+
+    pub fn plugins(&mut self, width: Pixels, cx: &Context<Self>) -> Div {
+        let c = self.colors;
+        let tab = self.market.tab;
+        let snapshot = self.snapshot.clone();
+        let catalog = &snapshot.store;
+        let busy = self.store_busy();
+        let header = row()
+            .child(title("插件").flex_1())
+            .child(
+                button("sources", "插件源").on_click(cx.listener(|p, _, w, cx| {
+                    p.market.layer = Some((Layer::Sources, DrawerState::open(w, cx)));
+                    cx.notify();
+                })),
+            )
+            .when(tab == INSTALLED, |r| {
+                r.child(
+                    button("import", "导入插件包")
+                        .disabled(busy || self.market.picking)
+                        .on_click(cx.listener(|p, _, w, cx| p.import_package(w, cx))),
+                )
+            })
+            .child(
+                self.action(
+                    "refresh-store",
+                    if busy { "处理中…" } else { "检查更新" },
+                    self.check_sources(tab == INSTALLED),
+                    cx,
+                )
+                .disabled(busy),
+            );
+        let weak = cx.weak_entity();
+        let tabs = selector(
+            key("plugin-tabs"),
+            vec![
+                format!("已安装 {}", snapshot.plugins.len()).into(),
+                "发现".into(),
+                format!("可更新 {}", catalog.updates.len()).into(),
+            ],
+            tab,
+            move |index, _, cx| {
+                let _ = weak.update(cx, |p, cx| p.browse(index, cx));
+            },
+        );
+        let mut filters = row()
+            .justify_between()
+            .child(div().w(px(346.)).flex_shrink_0().child(tabs));
+        let search = search_box(&self.market.search[tab], "搜索插件");
+        if tab != INSTALLED {
+            let list: Vec<_> = catalog.sources.iter().filter(|s| s.enabled).collect();
+            let index = list
+                .iter()
+                .position(|s| catalog.filter.as_ref() == Some(&s.url))
+                .map_or(0, |i| i + 1);
+            let urls: Vec<_> = list.iter().map(|s| s.url.clone()).collect();
+            let weak = cx.weak_entity();
+            let source = combo(
+                key("filter-store"),
+                "筛选插件源",
+                std::iter::once("全部来源".into())
+                    .chain(list.into_iter().map(|s| source_name(s, &catalog.sources)))
+                    .collect(),
+                index,
+                busy,
+                move |i, _, cx| {
+                    let _ = weak.update(cx, |p, cx| {
+                        p.scroll.set_offset(Default::default());
+                        p.send(
+                            Command::Store(Action::Filter(
+                                i.checked_sub(1).map(|i| urls[i].clone()),
+                            )),
+                            cx,
+                        );
+                    });
+                },
+            );
+            if width < px(780.) {
+                filters = filters
+                    .flex_wrap()
+                    .child(row().w_full().justify_between().child(source).child(search));
+            } else {
+                filters = filters.child(row().child(source).child(search));
+            }
+        } else {
+            filters = filters.child(search);
+        }
+        let mut body = column().gap(px(20.)).child(header).child(filters);
+        if !self.market.open()
+            && let Some(e) = &catalog.error
+        {
+            body = body.child(info_bar(c, Severity::Error, e.clone()));
+        }
+        for source in catalog
+            .sources
+            .iter()
+            .filter(|s| tab == INSTALLED || catalog.filter.as_ref().is_none_or(|u| u == &s.url))
+        {
+            if let Some(e) = catalog.offline.get(&source.url) {
+                body = body.child(div().id(key(&source.url)).child(info_bar(
+                    c,
+                    Severity::Warning,
+                    format!("{} 暂时离线：{e}", source.name),
+                )));
+            }
+        }
+        for (i, e) in catalog.check_errors.iter().enumerate() {
+            body = body.child(div().id(("check-error", i)).child(info_bar(
+                c,
+                Severity::Warning,
+                e.clone(),
+            )));
+        }
+        let query = self.market.search[tab]
+            .read(cx)
+            .text()
+            .to_string()
+            .trim()
+            .to_lowercase();
+        let matches = |id: &str, name: &str, author: Option<&str>, description: Option<&str>| {
+            query.is_empty()
+                || [
+                    id,
+                    name,
+                    author.unwrap_or_default(),
+                    description.unwrap_or_default(),
+                ]
+                .iter()
+                .any(|text| text.to_lowercase().contains(&query))
+        };
+        let mut cards = grid(width, 258.);
+        let mut ids = Vec::new();
+        if tab == INSTALLED {
+            for p in snapshot.plugins.iter().filter(|p| {
+                matches(
+                    &p.id,
+                    &p.name,
+                    p.author.as_deref(),
+                    p.description.as_deref(),
+                )
+            }) {
+                cards = cards.child(self.installed_card(p, cx));
+                ids.push(None);
+            }
+        } else {
+            let items = if tab == UPDATES {
+                &catalog.updates
+            } else {
+                &catalog.items
+            };
+            for item in items {
+                if (tab == UPDATES || self.market.query.as_deref() != Some(query.as_str()))
+                    && !matches(
+                        &item.id,
+                        &item.name,
+                        item.author.as_deref(),
+                        item.description.as_deref(),
+                    )
+                {
+                    continue;
+                }
+                cards = cards.child(self.store_card(item, cx));
+                ids.push(Some((item.id.clone(), item.ticket.clone())));
+            }
+        }
+        if ids.is_empty() {
+            let message = match tab {
+                _ if busy => "正在检查插件…",
+                _ if !query.is_empty() => "没有匹配的插件",
+                INSTALLED => "还没有安装插件",
+                _ if !catalog.sources.iter().any(|s| s.enabled) => "请先在插件源中添加或启用来源",
+                UPDATES => "暂无可用更新",
+                _ => "暂无可用插件",
+            };
+            let placeholder =
+                empty(c, "\u{eca5}", message).when(tab == INSTALLED && query.is_empty(), |d| {
+                    d.child(
+                        button("discover", "发现插件")
+                            .primary()
+                            .on_click(cx.listener(|p, _, _, cx| p.browse(DISCOVER, cx))),
+                    )
+                });
+            body = body.child(placeholder);
+        } else if tab == INSTALLED {
+            body = body.child(cards);
+        } else {
+            body = body.child(self.icon_grid(cards, ids, cx));
+        }
+        if tab == DISCOVER && catalog.more {
+            body = body.child(
+                row().justify_center().child(
+                    self.action("more", "加载更多", Command::Store(Action::More), cx)
+                        .disabled(busy),
+                ),
+            );
+        }
+        body
+    }
+
+    fn installed_card(&self, p: &Plugin, cx: &Context<Self>) -> Stateful<Div> {
+        let c = self.colors;
+        let id = p.id.clone();
+        let enabled = p.policy.enabled;
+        let link = self
+            .plugin_link(&id, format!("打开 {} 的设置", p.name), cx)
+            .child(identity(
+                c,
+                tile_icon(
+                    c,
+                    &id,
+                    p.icon.as_ref(),
+                    p.image.as_deref().and_then(|i| self.images.get(i)),
+                    48.,
+                ),
+                &p.name,
+                p.author.as_deref(),
+                version(c, None, &p.version),
+            ))
+            .when_some(p.description.clone(), |d, text| {
+                d.child(description(c, text))
+            });
+        let (status, ink) = match p.health {
+            PluginHealth::Disabled => ("已停用", c.secondary),
+            PluginHealth::Running => ("运行中", c.positive),
+            PluginHealth::Warning { .. } => ("运行有警告", c.warning),
+            PluginHealth::SafeMode { .. } => ("已隔离", c.warning),
+            _ => ("加载失败", c.danger),
+        };
+        let id = p.id.clone();
+        let toggle = toggle(
+            "enable",
+            format!("启用 {}", p.name),
+            enabled,
+            self.snapshot.config_error.is_some(),
+            cx.listener(move |p, checked, _, cx| p.send(Command::Enable(id.clone(), *checked), cx)),
+        );
+        group(c)
+            .min_h(px(190.))
+            .child(link)
+            .child(
+                footer()
+                    .child(caption(c, status).text_color(ink))
+                    .child(toggle),
+            )
+            .id(key(("installed", &p.id)))
+    }
+
+    fn store_card(&self, item: &Item, cx: &Context<Self>) -> Stateful<Div> {
+        let c = self.colors;
+        let symbol = item.icon.as_deref().and_then(PluginIcon::parse);
+        let id = item.id.clone();
+        let link = tile_link(c, "details", format!("查看 {} 的详情", item.name))
+            .disabled(self.store_busy())
+            .child(identity(
+                c,
+                tile_icon(
+                    c,
+                    &id,
+                    symbol.as_ref(),
+                    item.image.as_deref().and_then(|i| self.images.get(i)),
+                    48.,
+                ),
+                &item.name,
+                item.author.as_deref(),
+                version(c, item.installed.as_deref(), &item.version),
+            ))
+            .when_some(item.description.clone(), |d, text| {
+                d.child(description(c, text))
+            })
+            .on_click(
+                cx.listener(move |p, _, w, cx| p.show_store(Action::Detail(id.clone()), w, cx)),
+            );
+        let count = row()
+            .flex_1()
+            .gap(px(4.))
+            .text_color(c.secondary)
+            .when_some(item.downloads, |r, n| {
+                r.child(icon("\u{e896}").text_size(px(13.)))
+                    .child(caption(c, n.to_string()))
+            })
+            .child(caption(c, item.source.clone()).truncate());
+        group(c)
+            .min_h(px(192.))
+            .child(link)
+            .when_some(
+                item.error.clone().filter(|_| {
+                    !self
+                        .install_error
+                        .as_ref()
+                        .is_some_and(|(ticket, _)| *ticket == item.ticket)
+                }),
+                |d, e| d.child(caption(c, e).px(px(16.)).text_color(c.danger)),
+            )
+            .child(footer().child(count).child(self.install_button(item, cx)))
+            .id(key(("store", &item.id)))
+    }
+
+    pub fn install_button(&self, item: &Item, cx: &Context<Self>) -> Button {
+        let busy = self.store_busy();
+        let install = |label| {
+            self.action(
+                "install",
+                label,
+                Command::Store(Action::Install(item.ticket.clone())),
+                cx,
+            )
+            .primary()
+            .disabled(busy || item.ticket.is_empty() || self.snapshot.config_error.is_some())
+        };
+        match item.status {
+            Status::Install => install("安装"),
+            Status::Update => install("更新"),
+            Status::Conflict => {
+                let id = item.id.clone();
+                button("choose-source", "选择来源")
+                    .disabled(busy || self.market.open())
+                    .on_click(cx.listener(move |p, _, w, cx| {
+                        p.show_store(Action::Detail(id.clone()), w, cx)
+                    }))
+            }
+            Status::Busy => button("installing", "处理中…").disabled(true),
+            Status::Incompatible => button("incompatible", "不兼容").disabled(true),
+            Status::Installed => button("installed", "已安装").disabled(true),
+        }
+    }
+}
+
+fn identity(c: Colors, icon: Div, name: &str, author: Option<&str>, version: Div) -> Div {
+    row().w_full().gap(px(12.)).child(icon).child(
+        column()
+            .flex_1()
+            .gap_0()
+            .child(heading(name.to_owned()).truncate())
+            .children(author.map(|s| caption(c, s.to_owned()).truncate()))
+            .child(
+                version
+                    .text_size(px(12.))
+                    .line_height(px(18.))
+                    .overflow_hidden(),
+            ),
+    )
+}
+
+fn description(c: Colors, text: String) -> Div {
+    div()
+        .w_full()
+        .whitespace_normal()
+        .line_clamp(2)
+        .text_color(c.secondary)
+        .child(text)
+}
+
+fn footer() -> Div {
+    row()
+        .w_full()
+        .px(px(16.))
+        .pb(px(14.))
+        .min_h(px(46.))
+        .justify_between()
+}
