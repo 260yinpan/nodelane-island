@@ -302,6 +302,7 @@ local ui = island.ui
 | `ui.progress(v, { color= })` / `ui.ring(v, { color= })` | 线性 / 环形进度，`v ∈ [0,1]` |
 | `ui.slider(v, on_commit, opts?)` | 可拖动滑块，数值限制在 `[0,1]`，可选 `color`，缺省用强调色。仅在 Expanded 内独立交互，在 Compact、Minimal 或按钮内显示为只读进度 |
 | `ui.toggle(value, on_change, opts?)` | 状态开关，`value` 必须是布尔值。可选 `color` 指定开启色，缺省用强调色。仅在 Expanded 内独立交互，在 Compact、Minimal 或按钮内只读 |
+| `ui.stepper(value, on_change, opts)` | 受控步进器。必填 `key`、`min`、`max`、`step`，可选 `color` 为读数着色。Expanded 左减右加，Compact、Minimal 或按钮内只显示读数 |
 | `ui.canvas(w, h, draw, opts?)` | 插件线程调用 `draw(g)` 记录本地 DIP 绘制指令。使用 `g:line(x1, y1, x2, y2, opts?)` 画线、`g:rect(x, y, w, h, opts?)` 填充圆角矩形、`g:path(points, opts?)` 描边、`g:fill(points, opts?)` 填充。点列中的每个点可写成 `{x=8, y=4}` 或 `{8, 4}`。指令可指定 `color`，描边可指定 `width`，矩形可指定 `corner`，路径可指定 `closed` |
 | `ui.button(child, on_click, opts?)` | 可选 `accent` 用于浅底。点击只在同一插件代次、同一呈现的最新 View 中按 Key 或树路径查找回调。用不同 Key 区分对象和操作，回调内通过 `act.state` 核对当前状态 |
 
@@ -371,6 +372,28 @@ island.activity {
 ```
 
 宿主预排所有页，只让当前页的动作参与交互。翻页不调用 Lua，也不改变 Presentation。给每页根 View 独立的 `key`，重排后跟随当前 Key；缺省按位置，删除当前页后选原位置或末页。更换分页器 Key、重载插件或收起后重新展开从第一页开始。跨 Compact 与 Expanded 迁移的元素放在固定 Slot，分页内容不参与迁移。
+
+**步进器**：四个数都须有限，`min < max`，`0 < step ≤ max - min`。`value` 须为范围内从 `min` 起的整步刻度或 `max`。最后不足一步时到达 `max`，减一次回到上一整格。读数保留上下限和步长所需的小数位，变化时使用 `numeric`。相邻刻度（包括不足一步的上限）无法区分或统一小数位后的整数超出 `i128` 范围时，构造即报错。
+
+Expanded 中，扣除显式尺寸限制、内边距和父栈间距后，步进器还需要两处各 `10 DIP` 的列间距。可用宽度不超过 `20 DIP` 时只保留读数，两侧均不接收迟到的点击。
+
+推荐放在 Activity 的 `expanded.bottom`。单击一次或键盘导航下用 `Tab` / `Shift+Tab` 移焦、`Enter` / `Space` 激活一次，调用一次 `on_change(新值)`。到边界时对应一侧变暗，不可点击或聚焦。回调通过 `act:set` 确认新值，不更新则保留原值。`key` 要非空且在同一呈现中唯一；同一对象用稳定 Key，连续点击按最新快照步进，切换对象时换 Key。Alert 中激活按钮会结束 Alert。
+
+```lua
+local ui, act = island.ui
+act = island.activity {
+  id = "speed", state = { rate = 1 },
+  view = function(s)
+    local rate = ui.stepper(s.rate, function(value)
+      act:set { rate = value }
+    end, { key = "speed", min = 0.5, max = 2, step = 0.1, color = "#30D158" })
+    return {
+      compact = { leading = ui.text("播放倍速"), trailing = rate },
+      expanded = { size = "m", center = ui.text("播放倍速"), bottom = rate },
+    }
+  end,
+}
+```
 
 ## 可选呈现模块
 

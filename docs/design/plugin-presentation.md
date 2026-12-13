@@ -25,6 +25,8 @@
 
 持续生效的布尔状态使用 `ui.toggle`。推荐在 Expanded 的 `center` 说明对象，`trailing` 放开关。开和关共用一个 Key；收到切换请求后发布实际状态。Compact、Minimal 和按钮内的开关只显示状态，单击与拖动仍由外层处理。
 
+按固定刻度调节时，在 Expanded 的 `bottom` 放 `ui.stepper`。沿用三列动作行，左减右加，中间为 `kpi` 数字滚动；到边界时对应一侧保留禁用符号，跳过键盘焦点。两处列间距共 `20 DIP`，扣除后无剩余宽度时改为只读读数。Compact、Minimal 和按钮内只呈现 `metric` 读数。
+
 动作 Key 标识**对象和操作**，例如 `map:pause` 与 `map:resume`。异步操作先显示「正在暂停」，禁用冲突动作，收到结果再显示「已暂停」。回调核对当前对象与请求轮次。失败说明原因，有可行的下一步才提供动作。移除数据等有损操作先说明后果；关闭提醒或收起展开体不代替业务确认。
 
 持续状态用 Activity，发生变化用 Alert。同一事实用稳定 ID 更新，失效时撤回。Alert 按[所属等级](../adr/0008-display-model-channels-attached-expansion.md)停留，重要的后续操作留在 Activity 或来源应用。预览与发布共用构建函数，只替换数据。

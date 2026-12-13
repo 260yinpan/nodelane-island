@@ -412,6 +412,217 @@ fn pager_limits_and_scope_are_checked_before_publication() -> Result<()> {
 }
 
 #[test]
+fn stepper_keeps_its_readout_but_never_hands_a_click_to_another_action() -> Result<()> {
+    let lua = vm()?;
+    let page: Function = lua
+        .load(
+            r##"
+        return function(mode)
+            local step = ui.stepper(.1 + .2, function(n) return n end,
+                {key="gain", min=-.3, max=.35, step=.1, color="#FFA200"})
+            local row = step
+            if mode == "button" then
+                row = ui.hstack{key="gain", ui.button(ui.text("other"), function() end)}
+            elseif mode == "duplicate" then row = ui.vstack{ui.text("first", {key="gain"}), step}
+            elseif mode == "nested" then row = ui.button(step, function() end)
+            elseif mode == "hidden" then row = ui.vstack{opacity=0, step}
+            elseif mode == "moved" then row = ui.vstack{step} end
+            return {compact={trailing=step}, minimal=step, expanded={bottom=row}}
+        end
+    "##,
+        )
+        .eval()?;
+    let (v, actions) = views(page.call("visible")?)?;
+    let expanded = layout::expanded(&v, ExpandedTier::M, 500., &Monospace);
+    let readout = expanded
+        .primitives
+        .iter()
+        .find(|p| matches!(p.paint, layout::Paint::Text(_)))
+        .unwrap();
+    assert!(matches!(&readout.paint, layout::Paint::Text(run)
+        if run.text.content.as_ref() == "0.30" && run.text.color == Some(Color::rgb(0xFFA200))
+            && !run.cells.is_empty()));
+    for collapsed in [
+        layout::compact(&v, 500., CompactKind::Single, None, &Monospace),
+        layout::minimal(&v, None, &Monospace),
+    ] {
+        assert_eq!(collapsed.primitives.len(), 1);
+        assert_eq!(collapsed.primitives[0].id, readout.id);
+        assert!(collapsed.buttons().next().is_none());
+    }
+    let mut buttons = expanded.buttons();
+    let minus = buttons.next().unwrap();
+    let plus = buttons.next().unwrap();
+    let (_, moved) = views(page.call("moved")?)?;
+    for (p, expected) in [(minus, 0.2), (plus, 0.35)] {
+        assert_eq!(
+            moved
+                .get(&p.id, &p.path, Action::Button, false)
+                .unwrap()
+                .call::<f64>(())?,
+            expected
+        );
+        assert!(actions.get(&p.id, &p.path, Action::Slider, false).is_none());
+        let mut stale = p.path.clone();
+        stale.generation += 1;
+        assert!(actions.get(&p.id, &stale, Action::Button, false).is_none());
+    }
+    for mode in ["hidden", "nested", "button", "duplicate"] {
+        let (v, replaced) = views(page.call(mode)?)?;
+        assert!(
+            replaced
+                .get(&minus.id, &minus.path, Action::Button, false)
+                .is_none()
+        );
+        let other = layout::expanded(&v, ExpandedTier::M, 500., &Monospace);
+        for p in other.buttons() {
+            assert!(actions.get(&p.id, &p.path, Action::Button, false).is_none());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn stepper_buttons_reach_every_tick_and_the_real_endpoint_in_both_directions() -> Result<()> {
+    let lua = vm()?;
+    let page: Function = lua
+        .load(
+            r#"
+        return function(value, min, max, step)
+            local row = ui.stepper(value, function(n) return n end,
+                {key="gain", min=min, max=max, step=step})
+            return {expanded={bottom=row}}
+        end
+    "#,
+        )
+        .eval()?;
+    let large = 2_f64.powi(52);
+    let grid = |min: f64| std::array::from_fn::<_, 9, _>(|i| min + i as f64 / 64.);
+    for (step, ticks, label) in [
+        (5e13, &[-1e14, -5e13, 0., 0.1][..], "0.1"),
+        (5e13, &[-1e14, -5e13, -0.1], "-0.1"),
+        (5e13, &[-1e14, -5e13, 0., 0.001], "0.001"),
+        (1. / 64., &grid(1e14), "100000000000000.125000"),
+        (1. / 64., &grid(-1e14 - 0.125), "-100000000000000.000000"),
+        (0.125, &[1e14, 1e14 + 0.125], "100000000000000.125"),
+        (
+            0.02,
+            &[
+                1e14,
+                1e14 + 0.02,
+                1e14 + 0.04,
+                1e14 + 0.06,
+                1e14 + 0.08,
+                1e14 + 0.1,
+                1e14 + 0.12,
+                1e14 + 0.14,
+            ],
+            "100000000000000.14",
+        ),
+        (0.2, &[0.1, 0.3], "0.3"),
+        (0.1, &[0.2, 0.3], "0.3"),
+        (0.3 - 0.1, &[0.1, 0.3], "0.3"),
+        (0.1, &[0.1, 0.2, 0.3], "0.3"),
+        (1., &[large, large + 1.], "4503599627370497"),
+    ] {
+        let max = *ticks.last().unwrap();
+        for (i, &value) in ticks.iter().enumerate() {
+            let (v, actions) = views(page.call((value, ticks[0], max, step))?)?;
+            let row = layout::expanded(&v, ExpandedTier::M, 500., &Monospace);
+            let mut buttons = row.buttons();
+            for (side, target) in [(0, i.checked_sub(1)), (2, Some(i + 1))] {
+                let Some(&expected) = target.and_then(|j| ticks.get(j)) else {
+                    continue;
+                };
+                let p = buttons.next().unwrap();
+                assert_eq!(p.path.children.as_ref(), [side]);
+                assert!(p.opacity > 0. && p.rect.width > 0. && p.rect.height > 0.);
+                let change = actions.get(&p.id, &p.path, Action::Button, false).unwrap();
+                assert_eq!(
+                    change.call::<f64>(())?,
+                    expected,
+                    "value={value}, max={max}"
+                );
+            }
+            assert!(buttons.next().is_none());
+            let text = row
+                .primitives
+                .iter()
+                .find_map(|p| match &p.paint {
+                    layout::Paint::Text(run) => Some(run.text.content.as_ref()),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(text.parse::<f64>().unwrap().to_bits(), value.to_bits());
+            if value == max {
+                assert_eq!(text, label);
+            }
+        }
+    }
+    // Lua 算术得到的上限向下差一个浮点间隔，对齐后只剩减号且能回到下限。
+    let (v, actions) = views(page.call((0.3 - 0.1, 0.1, 0.2, 0.1))?)?;
+    let row = layout::expanded(&v, ExpandedTier::M, 500., &Monospace);
+    let mut buttons = row.buttons();
+    let minus = buttons.next().unwrap();
+    assert_eq!(minus.path.children.as_ref(), [0]);
+    assert_eq!(
+        actions
+            .get(&minus.id, &minus.path, Action::Button, false)
+            .unwrap()
+            .call::<f64>(())?,
+        0.1
+    );
+    assert!(buttons.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn stepper_drops_both_actions_when_its_gaps_consume_the_available_width() -> Result<()> {
+    let lua = vm()?;
+    let page: Function = lua.load(r#"
+        return function(mode)
+            local row = ui.stepper(1, function(n) return n end,
+                {key="gain", min=0, max=2, step=1, frame={w=mode == "narrow" and 20 or 200}})
+            if mode == "padding" then row = ui.vstack{frame={w=28}, padding={x=4}, row} end
+            if mode == "hgap" then row = ui.hstack{frame={w=28}, spacing=8, ui.spacer(), row} end
+            if mode == "vgap" then row = ui.vstack{frame={h=8}, spacing=8, ui.spacer(), row} end
+            if mode == "zero" then row = ui.zstack{frame={h=0}, row} end
+            if mode == "empty" then row = ui.hstack{frame={w=21}, spacing=8, ui.vstack{ui.spacer()}, row} end
+            if mode == "overlay" then row = ui.zstack{frame={w=21}, spacing=8, ui.symbol("Bell"), row} end
+            if mode == "room" then row = ui.hstack{frame={w=29}, spacing=8, ui.spacer(), row} end
+            return {expanded={size=mode == "small" and "s" or "m", bottom=row}}
+        end
+    "#).eval()?;
+    let (v, _) = views(page.call("wide")?)?;
+    let wide = layout::expanded(&v, ExpandedTier::M, 500., &Monospace);
+    assert_eq!(wide.buttons().count(), 2);
+    for mode in [
+        "narrow", "padding", "hgap", "vgap", "zero", "small", "empty", "overlay", "room", "wide",
+    ] {
+        let (v, actions) = views(page.call(mode)?)?;
+        let row = layout::expanded(&v, v.expanded.size.into(), 500., &Monospace);
+        let enabled = matches!(mode, "empty" | "overlay" | "room" | "wide");
+        assert_eq!(row.buttons().count(), if enabled { 2 } else { 0 }, "{mode}");
+        if matches!(mode, "narrow" | "padding" | "hgap") {
+            assert!(
+                row.primitives
+                    .iter()
+                    .any(|p| matches!(p.paint, layout::Paint::Text(_))),
+                "{mode}"
+            );
+        }
+        for p in wide.buttons() {
+            assert_eq!(
+                actions.get(&p.id, &p.path, Action::Button, false).is_some(),
+                enabled,
+                "{mode}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn malformed_views_and_canvas_errors_leave_the_next_evaluation_usable() -> Result<()> {
     let lua = vm()?;
     lua.load(
@@ -430,6 +641,33 @@ fn malformed_views_and_canvas_errors_leave_the_next_evaluation_usable() -> Resul
         assert(not pcall(ui.toggle, nil, function() end))
         assert(not pcall(ui.toggle, false, nil))
         assert(not pcall(ui.toggle, true, function() end, {color="red"}))
+        local function check(n, key, min, max, step)
+            assert(not pcall(ui.stepper, n, function() end, {key=key,min=min,max=max,step=step}))
+        end
+        for _, n in ipairs({0/0, 1/0, -1/0, "1", false}) do
+            check(n, "x", 0, 2, 1)
+            check(1, "x", n, 2, 1)
+            check(1, "x", 0, n, 1)
+            check(1, "x", 0, 2, n)
+        end
+        for _, key in ipairs({"", " ", 1}) do check(1, key, 0, 2, 1) end
+        check(1, nil, 0, 2, 1)
+        check(1, "x", 1, 1, 1)
+        check(1, "x", 2, 1, 1)
+        check(3, "x", 0, 2, 1)
+        check(.5, "x", 0, 2, 1)
+        check(1, "x", 0, 2, 0)
+        check(1, "x", 0, 2, -1)
+        check(0, "x", 0, 2, 3)
+        check(1, "x", 0, 2, 1e-30)
+        check(1e14, "x", 1e14, 1e14+1, .01)
+        check(1e14, "x", 1e14, 1e14+.05, .02)
+        check(1e14, "x", 1e14, 1e14+1/8, .13)
+        check(-1e14, "x", -1e14-1/8, -1e14, .13)
+        check(1e14, "x", 1e14, 1e14+1/64, .02)
+        check(2^52, "x", 2^52, 2^52+1, 1.25)
+        assert(not pcall(ui.stepper, 1, nil, {key="x",min=0,max=2,step=1}))
+        assert(ui.stepper(1e9+.1, function() end, {key="x",min=1e9,max=1e9+.2,step=.1}))
         assert(not pcall(ui.hstack, {42}))
         assert(not pcall(ui.canvas, 1, 1, function(g) g:fill({{x=1}}) end))
         assert(not pcall(ui.canvas, 1, 1, function() error("draw failed") end))

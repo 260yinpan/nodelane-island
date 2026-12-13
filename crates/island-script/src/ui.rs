@@ -139,6 +139,10 @@ pub(crate) fn install(lua: &Lua, source_dir: &Path, generation: u64) -> Result<T
         )?,
     )?;
     ui.set(
+        "stepper",
+        lua.create_function(move |lua, args| tree::stepper(lua, args, generation))?,
+    )?;
+    ui.set(
         "slider",
         lua.create_function(
             move |lua, (v, commit, opts): (Finite, mlua::Function, Options)| {

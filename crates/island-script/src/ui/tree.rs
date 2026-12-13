@@ -1,3 +1,6 @@
+mod stepper;
+pub(super) use stepper::stepper;
+
 use super::options::Options;
 use island_core::{
     activity::{ActivityViews, ExpandedSize, ExpandedViews, Presentation},
@@ -26,6 +29,7 @@ enum Kind {
     },
     Pager(u64),
     Button(Option<Color>, u64),
+    Stepper(stepper::Stepper),
 }
 
 pub(super) fn leaf(lua: &Lua, opts: &Options, kind: ViewKind) -> Result<AnyUserData> {
@@ -308,6 +312,13 @@ impl Snapshot {
                     accent: *accent,
                     generation: *generation,
                 }
+            }
+            Kind::Stepper(s) => {
+                let visible = slot != Slot::Bottom || self.actions.expanded_size != ExpandedSize::S;
+                // 三列还要扣掉自身两处共 20 DIP 间距；无余量时只排读数，不绑定左右按钮。
+                let key =
+                    key.filter(|_| visible && room.is_some_and(|r| r.width > 2. * stepper::GAP));
+                self.stepper(s, key, slot, &value)?
             }
         };
         Ok(View {

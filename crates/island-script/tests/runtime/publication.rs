@@ -1002,6 +1002,73 @@ fn timeline_hours_do_not_overflow_luajit_integers() {
 }
 
 #[test]
+fn stepper_keys_skip_disabled_sides_and_late_clicks_use_the_latest_value() {
+    use island_core::stage::NavigationKey::{Enter, Space, Tab};
+
+    let f = Fixture::new();
+    f.plugin("gain", r#"
+        local ui, act = island.ui
+        local first = true
+        act = island.activity {
+            state = {n = 0},
+            view = function(s)
+                local step = ui.stepper(s.n, function(n)
+                    if first then first = false; error("rejected step") end
+                    assert(n ~= s.n and n == tonumber(string.format("%.1f", n)))
+                    act:set {n = n}
+                end, {key="gain", min=0, max=.3, step=.1})
+                return {compact={trailing=step}, expanded={center=ui.text(tostring(s.n)), bottom=step}}
+            end,
+        }
+    "#);
+    let host = f.start();
+    let mut stage = hidden_stage();
+    let now = Duration::ZERO;
+    stage.handle(Input::Hidden(false), now);
+    stage.handle(Input::Command(next(&host)), now);
+    stage.handle(Input::BeginNavigation, now);
+    stage.handle(Input::Key(Enter), now);
+    assert!(stage.drain_events().next().is_none());
+    let mut now = now;
+    let activate = |stage: &mut Stage<Monospace>, now: &mut Duration| {
+        // 先让新按钮淡入，旧轮廓和未到位的控件不能接受键盘激活。
+        for _ in 0..40 {
+            *now += Duration::from_millis(20);
+            stage.advance(0.02, *now);
+        }
+        stage.handle(Input::Key(Tab), *now);
+        stage.handle(Input::Key(Space), *now);
+        let mut events = stage.drain_events();
+        let click = events.next().unwrap();
+        assert!(events.next().is_none());
+        click
+    };
+    let plus = activate(&mut stage, &mut now);
+    assert!(host.route(plus.clone()));
+    assert!(text(&alert(&host).views.expanded.center).contains("rejected step"));
+    let apply = |stage: &mut Stage<Monospace>, click, expected: &str, now| {
+        assert!(host.route(click));
+        let a = activity(&host);
+        assert_eq!(text(&a.views.expanded.center), expected);
+        stage.handle(Input::Command(HostCommand::Upsert(Box::new(a))), now);
+    };
+    for expected in ["0.1", "0.2", "0.3"] {
+        apply(&mut stage, plus.clone(), expected, now);
+    }
+    // 两端均丢弃刚禁用的方向；Tab 只能激活反向按钮，离开边界后两侧重新可达。
+    assert!(host.route(plus));
+    let minus = activate(&mut stage, &mut now);
+    for expected in ["0.2", "0.1", "0"] {
+        apply(&mut stage, minus.clone(), expected, now);
+    }
+    assert!(host.route(minus));
+    for expected in ["0.1", "0", "0.1"] {
+        let click = activate(&mut stage, &mut now);
+        apply(&mut stage, click, expected, now);
+    }
+}
+
+#[test]
 fn a_failed_view_reports_one_host_alert_and_the_next_click_can_publish() {
     let f = Fixture::new();
     f.plugin(
