@@ -86,6 +86,8 @@
 
 只读采样图在 Compact / Minimal 默认高 `18 DIP`，Expanded 高 `32 DIP`。波形与趋势线默认宽 `80 DIP`，频谱按每柱 `5 DIP` 计宽，上限 `132 DIP`。波形围绕中线、频谱贴底，柱宽为节距的 `62%`（上限 `10 DIP`），静音保留短标记；未播放波形用原色的 `28%` 透明度。趋势线宽 `2 DIP`，最右端圆点直径 `4 DIP`。同图同点数以 `spring.drag` 逐点跟随，降低动态效果或更改点数时淡换。
 
+**Slot 内的栈**：默认保留间距，空间紧张时各项按理想长度等比收缩。短读数可用较高的 `layout_priority`，图标或固定动作可用 `shrink = false`，让可截断的文案先收缩。水平栈先分宽度，再按最终宽度换行，垂直栈据此分高度。`frame` 的宽高上下限包括内边距；按内容定尺寸的嵌套栈传递子项的限制，弹性项到顶后让出余量。下限总和放不下时先收紧间距，再等比收缩下限。Slot 的尺寸与边界优先，零面积内容不参与命中或键盘导航。
+
 ### 1.4 字号阶梯（Segoe UI Variable / DirectWrite）
 
 主字体 `Segoe UI Variable`，中文回退 `Microsoft YaHei UI`（同字重映射），图标字体 `Segoe Fluent Icons`。数字型角色强制开启 OpenType `tnum`（`DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES`）消除倒计时水平抖动；DirectWrite 渲染模式统一 `D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE`（禁用 ClearType，避免透明预乘层彩边）。

@@ -101,10 +101,20 @@
 ---@class IslandProgressRowSpec: IslandReadoutSpec
 ---@field value number # 0..1，自动显示整数百分比。
 
+---@class IslandFrame
+---@field w? number|"fill"|"fit" # "fill" shares remaining width. "fit" stops flexible children from stretching the container.
+---@field h? number
+---@field min_w? number # 含 padding 的外框下限，非负 DIP；空间不足时以 Slot 为准。
+---@field max_w? number # 非负 DIP，不得小于 min_w。
+---@field min_h? number # 含 padding 的外框下限，非负 DIP。
+---@field max_h? number # 非负 DIP，不得小于 min_h。
+
 ---@class IslandViewOptions
 ---@field key? string # Explicit migration identity. Use distinct keys for different targets or actions. The prefix \0list\0 is reserved.
 ---@field padding? number|{ x?: number, y?: number, [1]?: number, [2]?: number, left?: number, top?: number, right?: number, bottom?: number }
----@field frame? { w?: number|"fill"|"fit", h?: number } # "fill" shares the remaining width. "fit" stops flexible children from stretching the container.
+---@field frame? IslandFrame
+---@field layout_priority? number # 直接父栈主轴空间不足时，值小的先压缩；默认 0。
+---@field shrink? boolean # 默认 true；false 将理想尺寸作为主轴下限。
 ---@field opacity? number
 
 ---@class IslandStack: IslandViewOptions

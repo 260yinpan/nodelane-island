@@ -7,7 +7,7 @@ use island_core::{
     },
     view::{
         Align, CanvasOp, Color, DecodedImage, Insets, Rect, Size, SymbolId, TextStyle, View,
-        ViewKind,
+        ViewKind, Width,
     },
 };
 use std::sync::Arc;
@@ -294,6 +294,153 @@ fn stack_alignment_spacer_frame_padding_opacity_and_button_paths_compose() {
     assert_eq!(second.bottom(), background.bottom());
     assert_eq!(second.right(), background.right());
     assert_eq!(second.y - first.bottom(), 2.);
+}
+
+#[test]
+fn compression_reserves_minima_then_shares_each_priority_band_without_reordering() {
+    let label = |width, min| {
+        let mut v = canvas(width, 12.);
+        v.common.layout_priority = -1.;
+        v.common.frame.min.width = min;
+        v
+    };
+    let mut fixed = canvas(10., 12.);
+    fixed.common.shrink = false;
+    let row = View::hstack(
+        4.,
+        vec![label(90., 20.), label(40., 10.), canvas(30., 12.), fixed],
+    );
+    let views = ActivityViews {
+        compact_leading: Some(row.clone()),
+        minimal: Some(row),
+        ..Default::default()
+    };
+    let row = compact(&views, 320., Single, None, &Monospace);
+    let widths = |l: &Layout| {
+        l.primitives
+            .iter()
+            .map(|p| p.rect.width)
+            .collect::<Vec<_>>()
+    };
+    // 132 扣去间距和保留量后，两个低优先级项各拿回可压缩部分的一半。
+    assert_eq!(widths(&row), [55., 25., 30., 10.]);
+    let tiny = minimal(&views, None, &Monospace);
+    assert_eq!(widths(&tiny), [11., 5.5, 5.5]);
+    assert_eq!(tiny.primitives[2].rect.right(), 24.);
+    assert_eq!(&*tiny.primitives[2].path.children, &[3]);
+}
+
+#[test]
+fn nested_spacing_yields_before_protected_items_shrink() {
+    let mut item = canvas(40., 10.);
+    item.common.shrink = false;
+    let inner = View::hstack(40., vec![item.clone(), item.clone()]);
+    let views = ActivityViews {
+        compact_leading: Some(View::hstack(0., vec![inner, item]).frame(Some(120.), None)),
+        ..Default::default()
+    };
+    let l = compact(&views, 320., Single, None, &Monospace);
+    assert_eq!(l.primitives.len(), 3);
+    for (i, p) in l.primitives.iter().enumerate() {
+        assert_eq!(p.rect, Rect::new(12. + i as f32 * 40., 12., 40., 10.));
+    }
+}
+
+#[test]
+fn a_collapsed_multiline_label_does_not_squeeze_the_next_row() {
+    let mut title = View::text("abcdefghij", TextStyle::Subtitle);
+    if let ViewKind::Text(t) = &mut title.kind {
+        t.lines = 3;
+    }
+    let mut pinned = canvas(340., 10.);
+    pinned.common.layout_priority = 1.;
+    let views = ActivityViews {
+        expanded: ExpandedViews {
+            bottom: Some(View::vstack(
+                0.,
+                vec![View::hstack(0., vec![title, pinned]), canvas(340., 30.)],
+            )),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let l = expanded(&views, ExpandedTier::M, 1280., &Monospace);
+    assert_eq!(l.primitives.len(), 2);
+    assert_eq!(l.primitives[0].rect, Rect::new(20., 86., 340., 10.));
+    assert_eq!(l.primitives[1].rect, Rect::new(20., 96., 340., 30.));
+}
+
+#[test]
+fn nested_flexible_limits_return_space_to_siblings_and_respect_slot_budgets() {
+    let mut bar = View::progress(0.5, None);
+    bar.common.frame.min.width = 20.;
+    bar.common.frame.max.width = 60.;
+    let column = View::vstack(0., vec![bar]).padding(Insets::xy(5., 0.));
+    let mut capped = View::slider(0.5, None);
+    capped.common.frame.max.width = 90.;
+    let mut fill = canvas(200., 12.);
+    fill.common.frame.width = Width::Fill;
+    let views = ActivityViews {
+        compact_trailing: Some(column.clone()),
+        expanded: ExpandedViews {
+            center: Some(canvas(500., 12.)),
+            trailing: Some(column.clone()),
+            bottom: Some(View::hstack(8., vec![column, capped, fill])),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let row = expanded(&views, ExpandedTier::M, 1280., &Monospace);
+    assert_eq!(slot(&row, Slot::Center).rect.width, 190.);
+    assert_eq!(slot(&row, Slot::Trailing).rect.width, 60.);
+    assert_eq!(row.primitives[2].rect, Rect::new(25., 103., 60., 6.));
+    assert_eq!(row.primitives[3].rect.width, 90.);
+    assert_eq!(row.primitives[4].rect, Rect::new(196., 100., 164., 12.));
+    let narrow = expanded(&views, ExpandedTier::M, 108., &Monospace);
+    let only = slot(&narrow, Slot::Bottom);
+    assert_eq!(only.rect.width, 20.);
+    let c = compact(
+        &views,
+        320.,
+        Segment {
+            first: false,
+            last: false,
+        },
+        None,
+        &Monospace,
+    );
+    assert_eq!(c.size.width, 86.);
+}
+
+#[test]
+fn wrapping_uses_the_bounded_column_then_vertical_compression_uses_its_new_height() {
+    let mut label = View::text("abcdefghij", TextStyle::Subtitle);
+    if let ViewKind::Text(t) = &mut label.kind {
+        t.lines = 3;
+    }
+    label.common.frame.max.height = 36.;
+    let mut side = canvas(80., 6.);
+    side.common.shrink = false;
+    let mut row = View::hstack(8., vec![label, side]);
+    row.common.frame.width = Width::Fill;
+    row.common.frame.max.width = 140.;
+    row.common.frame.min.height = 12.;
+    let mut footer = canvas(12., 5.).frame(Some(80.), Some(30.));
+    footer.common.layout_priority = 1.;
+    footer.common.frame.max = Size::new(54., 18.);
+    let views = ActivityViews {
+        expanded: ExpandedViews {
+            bottom: Some(View::vstack(2., vec![row, footer])),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let l = expanded(&views, ExpandedTier::L, 1280., &Monospace);
+    assert_eq!(l.primitives[0].rect.width, 52.);
+    assert_eq!(l.primitives[0].rect.height, 36.);
+    let m = expanded(&views, ExpandedTier::M, 1280., &Monospace);
+    assert_eq!(m.primitives[0].rect, Rect::new(20., 86., 52., 20.));
+    assert_eq!(m.primitives[2].rect, Rect::new(63., 108., 54., 18.));
 }
 
 #[test]

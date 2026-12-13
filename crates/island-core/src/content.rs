@@ -1422,6 +1422,8 @@ impl Content {
                 self.sample(t, body, reduced, hit_test)
             };
             rect.y += offset_y;
+            // 弹簧过冲可能把仍有目标尺寸的控件压至零；按滑块增厚前的实时面积判定。
+            let has_area = rect.width > 0. && rect.height > 0.;
             // 滑块只沿中心线增厚，长度和命中映射不随按压缩放。
             let mut radius = t.geom.radius.value * scale;
             if matches!(t.item.paint, Paint::Slider(_)) {
@@ -1508,6 +1510,7 @@ impl Content {
                     t.feedback.value.clamp(0., 2.)
                 },
                 interactive: on_page
+                    && has_area
                     && t.live
                     && t.handoff.is_none()
                     // 新动作至少淡入到自身目标的一半后才接管鼠标与键盘，不把旧画面的输入交给它。

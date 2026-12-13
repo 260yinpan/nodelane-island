@@ -1006,6 +1006,73 @@ fn list_reorders_with_keyboard_focus_and_recovers_after_a_rejected_update() {
 }
 
 #[test]
+fn stack_limits_recover_from_invalid_bounds_and_drop_actions_in_zero_area_subtrees() {
+    let f = Fixture::new();
+    f.plugin(
+        "limits",
+        r#"
+        local ui, act = island.ui
+        local fail = true
+        act = island.activity { view = function(s)
+            local function hide()
+                assert(not s.hidden, "stale action")
+                if fail then
+                    fail = false
+                    act:set {invalid = true}
+                else
+                    act:set {hidden = true}
+                end
+            end
+            return {expanded = {
+                center = ui.button(ui.text("done"), function() act:finish() end, {key="finish"}),
+                bottom = ui.hstack {spacing=8,
+                    ui.hstack {frame={max_w=s.hidden and 4 or 96}, padding={2, 0},
+                        ui.button(ui.text("hide"), hide, {key="hide", shrink=false,
+                            frame={w=56, min_w=20, max_w=s.invalid and 12 or 88, min_h=38}}),
+                        ui.text("name", {frame={w=60}}),
+                        ui.text("x", {layout_priority=1, frame={w=16}})},
+                    ui.slider(0.5, hide, {key="bar",
+                        frame={w="fill", max_h=s.hidden and 0 or 6}}),
+                }
+            }}
+        end }
+        "#,
+    );
+    let host = f.start();
+    let first = activity(&host);
+    let owner = Owner::Activity(first.id.clone());
+    let click = button(owner.clone(), &first.views, 1);
+    let layout = |a: &ActivitySnapshot| {
+        layout::expanded(&a.views, a.views.expanded.size.into(), 1280., &Monospace)
+    };
+    let before = layout(&first);
+    assert_eq!(before.buttons().nth(1).unwrap().rect.width, 56.);
+    assert_eq!(before.primitives[4].rect.width, 20.);
+    assert_eq!(before.primitives[5].rect.width, 16.);
+    let bar = before.primitives.last().unwrap();
+    assert_eq!(bar.rect.width, 236.);
+    assert!(host.route(click.clone()));
+    assert!(text(&alert(&host).views.expanded.center).contains("min_w"));
+    assert!(host.route(click.clone()));
+    let next_view = activity(&host);
+    assert!(
+        layout(&next_view)
+            .primitives
+            .iter()
+            .all(|p| p.path.slot != layout::Slot::Bottom)
+    );
+    assert!(host.route(click));
+    assert!(host.route(StageEvent::SliderCommit {
+        owner: owner.clone(),
+        node: bar.id.clone(),
+        path: bar.path.clone(),
+        value: 0.75,
+    }));
+    assert!(host.route(button(owner, &next_view.views, 0)));
+    assert_eq!(next(&host), HostCommand::End(first.id));
+}
+
+#[test]
 fn slider_recovers_after_an_error_and_rejects_stale_generation_and_button_events() {
     let f = Fixture::new();
     f.plugin(

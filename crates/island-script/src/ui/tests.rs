@@ -1150,6 +1150,14 @@ fn malformed_views_and_canvas_errors_leave_the_next_evaluation_usable() -> Resul
         assert(not pcall(ui.symbol, "Timre"))
         assert(not pcall(ui.text, "bad", {lines=1.5}))
         assert(not pcall(ui.text, "bad", {style="Label"}))
+        assert(not pcall(ui.text, "bad", {layout_priority=0/0}))
+        assert(not pcall(ui.text, "bad", {shrink=0}))
+        for _, frame in ipairs {
+            {min_w=-1}, {max_h=-1}, {min_w=3,max_w=2}, {min_h=4,max_h=0},
+            {min_h="2"}, {max_w=math.huge}, {max_h=0/0}
+        } do
+            assert(not pcall(ui.text, "bad", {frame=frame}))
+        end
         assert(not pcall(ui.slider, 0/0, function() end))
         assert(not pcall(ui.slider, 0.5, nil))
         assert(not pcall(ui.toggle, 0, function() end))

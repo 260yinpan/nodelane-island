@@ -138,6 +138,7 @@ pub(in crate::ui) fn list(lua: &Lua, args: Table, generation: u64) -> Result<Any
                 frame: Frame {
                     width: Width::Fill,
                     height: Some(38.),
+                    ..Default::default()
                 },
                 ..Default::default()
             },

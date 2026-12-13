@@ -1,4 +1,4 @@
-use island_core::view::{Color, Common, Frame, Insets, Key, Width};
+use island_core::view::{Color, Common, Frame, Insets, Key, Size, Width};
 use mlua::{Error, FromLua, Lua, Result, Table, Value};
 
 pub(super) const LIST_KEY_PREFIX: &str = "\0list\0";
@@ -61,6 +61,17 @@ impl Options {
         self.get::<String>(key)?.as_deref().map(color).transpose()
     }
 
+    fn limits(&self, lower: &str, upper: &str) -> Result<(f32, f32)> {
+        let min = self.number(lower)?.unwrap_or(0.);
+        let max = self.number(upper)?.unwrap_or(f32::MAX);
+        if min < 0. || min > max {
+            return Err(Error::runtime(format!(
+                "frame requires 0 <= {lower} <= {upper}"
+            )));
+        }
+        Ok((min, max))
+    }
+
     pub(super) fn common(&self) -> Result<Common> {
         let padding = match self.get::<Value>("padding")? {
             None => Insets::default(),
@@ -86,9 +97,17 @@ impl Options {
         {
             return Err(Error::runtime("View key prefix reserved for ui.list"));
         }
+        let (min_w, max_w) = frame.limits("min_w", "max_w")?;
+        let (min_h, max_h) = frame.limits("min_h", "max_h")?;
         Ok(Common {
             key: key.map(|s| Key(s.into())),
             padding,
+            layout_priority: self.number("layout_priority")?.unwrap_or(0.),
+            shrink: match self.get("shrink")? {
+                Some(Value::Boolean(shrink)) => shrink,
+                None => true,
+                _ => return Err(Error::runtime("shrink must be a boolean")),
+            },
             frame: Frame {
                 width: match frame.get("w")? {
                     Some(Value::String(s)) if s == "fill" => Width::Fill,
@@ -97,6 +116,8 @@ impl Options {
                     None => Width::Intrinsic,
                 },
                 height: frame.number("h")?,
+                min: Size::new(min_w, min_h),
+                max: Size::new(max_w, max_h),
             },
             opacity: self.number("opacity")?.unwrap_or(1.).clamp(0., 1.),
         })

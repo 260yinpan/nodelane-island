@@ -9,7 +9,7 @@ use island_core::{
     layout::{Identity, NodeId, Slot, ViewPath, segmented_cell},
     view::{
         Align, Color, Common, Key, MAX_PAGES, Rect, Ring, RingView, SegmentedOption, Size, Stack,
-        View, ViewKind, Width,
+        View, ViewKind,
     },
 };
 use mlua::{AnyUserData, Error, FromLua, Function, Lua, Result, Table, Value};
@@ -311,10 +311,16 @@ struct Snapshot {
 
 impl Snapshot {
     fn slot(&mut self, opts: &Options, field: &str, slot: Slot) -> Result<Option<View>> {
-        let room = (slot.presentation() == Presentation::Expanded)
-            .then_some(Size::new(f32::MAX, f32::MAX));
         opts.get(field)?
-            .map(|v| self.node(v, slot, None, room))
+            .map(|v| {
+                self.node(
+                    v,
+                    slot,
+                    None,
+                    Size::new(f32::MAX, f32::MAX),
+                    slot.presentation() == Presentation::Expanded,
+                )
+            })
             .transpose()
     }
 
@@ -323,7 +329,8 @@ impl Snapshot {
         value: AnyUserData,
         slot: Slot,
         parent: Option<(&Key, usize)>,
-        room: Option<Size>,
+        available: Size,
+        controls: bool,
     ) -> Result<View> {
         let element = value.borrow::<Element>()?;
         // Layout grants the first occurrence of a Key in tree order stable identity.
@@ -334,26 +341,23 @@ impl Snapshot {
             .as_ref()
             .filter(|k| self.keys.insert((*k).clone()));
         let child_parent = key.map(|k| (k, self.path.len())).or(parent);
-        // 插件线程只沿父链收紧显式尺寸上限，不猜测宿主的文字度量和弹性分配。
-        let room = room.and_then(|mut size| {
-            let c = &element.common;
-            if let Width::Fixed(w) = c.frame.width {
-                size.width = size.width.min(w);
-            }
-            if let Some(h) = c.frame.height {
-                size.height = size.height.min(h);
-            }
-            size.width -= c.padding.left.max(0.) + c.padding.right.max(0.);
-            size.height -= c.padding.top.max(0.) + c.padding.bottom.max(0.);
-            (c.opacity > 0. && size.width > 0. && size.height > 0.).then_some(size)
-        });
+        // 零面积子树仍须占据原 Key 和路径，但不能接收上一份快照的迟到动作。
+        let available = if element.common.opacity > 0. {
+            element.common.content_limit(available)
+        } else {
+            Size::default()
+        };
+        let visible = available.width > 0. && available.height > 0.;
+        let room = (controls && visible).then_some(available);
         let path = |generation| ViewPath {
             slot,
             children: self.path.as_slice().into(),
             generation,
         };
         let action = match &element.kind {
-            Kind::Button(_, generation) | Kind::Built(ViewKind::Button { generation, .. }) => {
+            Kind::Button(_, generation) | Kind::Built(ViewKind::Button { generation, .. })
+                if visible =>
+            {
                 Some((*generation, Action::Button))
             }
             Kind::Built(ViewKind::Slider { generation, .. }) if room.is_some() => {
@@ -431,12 +435,12 @@ impl Snapshot {
                 ));
             }
         }
-        let mut children = |room| -> Result<Vec<View>> {
+        let mut children = |available| -> Result<Vec<View>> {
             let items: Table = value.user_value()?;
             let mut children = Vec::with_capacity(items.raw_len());
             for (i, child) in items.sequence_values().enumerate() {
                 self.path.push(i);
-                children.push(self.node(child?, slot, child_parent, room)?);
+                children.push(self.node(child?, slot, child_parent, available, controls)?);
                 self.path.pop();
             }
             Ok(children)
@@ -451,7 +455,7 @@ impl Snapshot {
                 kind.clone()
             }
             Kind::Pager(generation) => {
-                let pages = children(room)?;
+                let pages = children(available)?;
                 if !pages.iter().all(content) {
                     return Err(Error::runtime("pager pages require content"));
                 }
@@ -460,7 +464,7 @@ impl Snapshot {
                     generation: *generation,
                 }
             }
-            Kind::List => View::vstack(10., children(room)?).kind,
+            Kind::List => View::vstack(10., children(available)?).kind,
             Kind::Stack {
                 build,
                 spacing,
@@ -479,9 +483,11 @@ impl Snapshot {
                     ViewKind::ZStack(s) => (s, Size::default()),
                     _ => unreachable!(),
                 };
-                let room =
-                    room.map(|s| Size::new(s.width - reserved.width, s.height - reserved.height));
-                stack.children = children(room)?;
+                let available = Size::new(
+                    available.width - reserved.width,
+                    available.height - reserved.height,
+                );
+                stack.children = children(available)?;
                 kind
             }
             Kind::Ring(ring) => {
@@ -489,7 +495,7 @@ impl Snapshot {
                     .user_value::<Option<_>>()?
                     .map(|child| {
                         self.path.push(0);
-                        let view = self.node(child, slot, child_parent, room);
+                        let view = self.node(child, slot, child_parent, available, controls);
                         self.path.pop();
                         view.map(Box::new)
                     })
@@ -501,7 +507,7 @@ impl Snapshot {
             }
             Kind::Button(accent, generation) => {
                 self.path.push(0);
-                let child = self.node(value.user_value()?, slot, child_parent, None)?;
+                let child = self.node(value.user_value()?, slot, child_parent, available, false)?;
                 self.path.pop();
                 ViewKind::Button {
                     child: Box::new(child),

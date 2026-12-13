@@ -174,10 +174,34 @@ pub enum Width {
     Fill,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Frame {
     pub width: Width,
     pub height: Option<f32>,
+    /// 含内边距的外框限制；最小尺寸不能撑开父级或 Slot。
+    pub min: Size,
+    pub max: Size,
+}
+
+impl Default for Frame {
+    fn default() -> Self {
+        Self {
+            width: Width::Intrinsic,
+            height: None,
+            min: Size::default(),
+            max: Size::new(f32::MAX, f32::MAX),
+        }
+    }
+}
+
+impl Frame {
+    pub(crate) fn bounded_width(self, width: f32) -> f32 {
+        width.max(self.min.width).min(self.max.width)
+    }
+
+    pub(crate) fn bounded_height(self, height: f32) -> f32 {
+        height.max(self.min.height).min(self.max.height)
+    }
 }
 
 /// Options accepted by every View constructor.
@@ -186,6 +210,9 @@ pub struct Common {
     pub key: Option<Key>,
     pub padding: Insets,
     pub frame: Frame,
+    /// 仅与同一水平栈或垂直栈内的直接兄弟比较，值小的先压缩。
+    pub layout_priority: f32,
+    pub shrink: bool,
     /// From 0 to 1.
     pub opacity: f32,
 }
@@ -196,8 +223,27 @@ impl Default for Common {
             key: None,
             padding: Insets::default(),
             frame: Frame::default(),
+            layout_priority: 0.,
+            shrink: true,
             opacity: 1.0,
         }
+    }
+}
+
+impl Common {
+    /// 测量和动作快照共用此上界。即使还不知道实际 Slot，也能排除被外框或内边距压尽的子树。
+    pub fn content_limit(&self, offered: Size) -> Size {
+        let f = self.frame;
+        let p = self.padding;
+        let width = match f.width {
+            Width::Fixed(w) => f.bounded_width(w),
+            _ => f.max.width,
+        };
+        let height = f.bounded_height(f.height.unwrap_or(f.max.height));
+        Size::new(
+            (width.min(offered.width) - p.left.max(0.) - p.right.max(0.)).max(0.),
+            (height.min(offered.height) - p.top.max(0.) - p.bottom.max(0.)).max(0.),
+        )
     }
 }
 
@@ -615,6 +661,7 @@ impl View {
         self.common.frame = Frame {
             width: width.map_or(Width::Intrinsic, Width::Fixed),
             height,
+            ..self.common.frame
         };
         self
     }

@@ -130,6 +130,98 @@ fn interruption_drops_capture_and_late_release_never_targets_a_successor() {
 }
 
 #[test]
+fn compression_to_zero_cancels_the_drag_before_the_old_track_fades() {
+    let (mut h, rect) = open(false);
+    let p = rect.midpoint();
+    h.input(left_down(p));
+    assert!(h.stage.capturing());
+    let mut next = music("track", 0.25);
+    let bar = next
+        .views
+        .expanded
+        .bottom
+        .take()
+        .unwrap()
+        .frame(Some(80.), None);
+    let mut label = View::text("expanded", TextStyle::Label).frame(Some(340.), None);
+    label.common.layout_priority = 1.;
+    next.views.expanded.bottom = Some(View::hstack(0., vec![bar, label]));
+    h.upsert(next);
+    assert!(!h.stage.capturing());
+    assert!(h.stage.hit_test(p).unwrap().slider.is_none());
+    h.input(Input::Up(p));
+    assert!(commits(&mut h).is_empty());
+}
+
+#[test]
+fn a_fractional_gap_cannot_leave_a_keyboard_target_in_an_exhausted_row() {
+    let mut h = Host::new(false);
+    let mut a = music("track", 0.5);
+    let bar = a.views.expanded.bottom.take().unwrap();
+    let mut icon = View::symbol("Music").frame(Some(3.1), None);
+    icon.common.shrink = false;
+    a.views.expanded.bottom = Some(View::hstack(10., vec![icon, bar]).frame(Some(12.), None));
+    h.upsert(a);
+    h.ticks(180);
+    h.click(h.center(Anchor::Dock));
+    h.ticks(180);
+    h.input(Input::BeginNavigation);
+    h.input(Input::Key(NavigationKey::Right));
+    assert!(commits(&mut h).is_empty());
+    h.stage
+        .draw_commands(|c| assert!(!matches!(c.paint, Paint::Slider(_))));
+}
+
+#[test]
+fn zero_area_during_reflow_blocks_pointer_and_keyboard_until_the_control_returns() {
+    for (control, key) in [
+        (View::button(View::symbol("Play")), NavigationKey::Enter),
+        (View::slider(0.5, None), NavigationKey::Right),
+    ] {
+        let mut h = Host::new(false);
+        let mut control = control.key("track").frame(Some(340.), None);
+        control.common.layout_priority = 1.;
+        let row = |priority| {
+            let mut a = snapshot("music", 1);
+            let mut label = View::text("title", TextStyle::Title).frame(Some(339.), None);
+            label.common.layout_priority = priority;
+            a.views.expanded.bottom = Some(View::hstack(0., vec![control.clone(), label]));
+            a
+        };
+        h.upsert(row(0.));
+        h.ticks(180);
+        h.click(h.center(Anchor::Dock));
+        h.ticks(180);
+        h.input(Input::BeginNavigation);
+        h.upsert(row(2.));
+        // 340 → 1 DIP 的弹簧过冲会短暂触及零宽；按实际采样找这一帧。
+        let p = (0..90)
+            .find_map(|_| {
+                h.tick();
+                let mut point = None;
+                h.stage.draw_commands(|c| {
+                    if matches!(c.paint, Paint::Button(_) | Paint::Slider(_)) && c.rect.width == 0.
+                    {
+                        point = Some(c.rect.midpoint());
+                    }
+                });
+                point
+            })
+            .expect("zero-width frame");
+        h.input(Input::Key(key));
+        assert!(h.stage.drain_events().next().is_none());
+        let hit = h.stage.hit_test(p).unwrap();
+        assert!(hit.button.is_none() && hit.slider.is_none());
+        h.ticks(180);
+        h.input(Input::Key(key));
+        assert!(matches!(
+            h.stage.drain_events().next(),
+            Some(StageEvent::Click { .. } | StageEvent::SliderCommit { .. })
+        ));
+    }
+}
+
+#[test]
 fn keyed_reflow_keeps_the_preview_under_the_pointer_and_refreshes_the_path() {
     let (mut h, rect) = open(false);
     let p = rect.midpoint();

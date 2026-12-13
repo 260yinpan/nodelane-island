@@ -296,7 +296,7 @@ local ui = island.ui
 | `ui.pager{ key=, ...pages }` | 同一 Activity 的 Expanded 内最多一个，须直接放在 Slot 根部。按顺序提供 1–8 个有内容的 View，自动在展开体右侧显示页码指示器。S 无 `bottom`，Alert 不支持分页 |
 | `ui.page_indicator(page, count, opts?)` | 独立的只读竖排页码指示器，适合插件自行管理页面的场景。两个参数均为整数，`1 ≤ page ≤ count ≤ 8`。单页不占空间 |
 | `ui.list{ key=, ...items }` | `expanded.bottom` 的紧凑短列表，M 一行，L 一至两行。每行可只读或整行点击 |
-| `ui.spacer(min?)` | 弹性空白 |
+| `ui.spacer(min?, opts?)` | 弹性空白，`min` 是参与分配的起始长度 |
 | `ui.text(str, { style=, color=, lines=, transition= })` | `style` 对应视觉规格的字号阶梯：`label` `metric` `title` `subtitle` `kpi` `caption`（`metric` `kpi` `caption` 自带等宽数字）；`transition`：`numeric`（数字滚动）`blur`（模糊替换）`fade`（淡入缩放） |
 | `ui.image(src, { size=, corner=, fit=, placeholder=, fallback= })` | 图像，默认沿用原来的拉伸和加载失败报错行为；可居中裁剪、等比完整显示或指定占位色和备用源 |
 | `ui.avatar_group(items, { size=, limit= })` | 从左到右叠放的圆形头像，按成员 Key 重排和迁移；只读取显示范围内的成员 |
@@ -315,9 +315,25 @@ local ui = island.ui
 | `ui.canvas(w, h, draw, opts?)` | 插件线程调用 `draw(g)` 记录本地 DIP 绘制指令。使用 `g:line(x1, y1, x2, y2, opts?)` 画线、`g:rect(x, y, w, h, opts?)` 填充圆角矩形、`g:path(points, opts?)` 描边、`g:fill(points, opts?)` 填充。点列中的每个点可写成 `{x=8, y=4}` 或 `{8, 4}`。指令可指定 `color`，描边可指定 `width`，矩形可指定 `corner`，路径可指定 `closed` |
 | `ui.button(child, on_click, opts?)` | 可选 `accent` 用于浅底。点击只在同一插件代次、同一呈现的最新 View 中按 Key 或树路径查找回调。用不同 Key 区分对象和操作，回调内通过 `act.state` 核对当前状态 |
 
-通用选项为 `key`、`padding`、`frame = { w=, h= }`、`opacity`（`ui.list` 固定排版，只接受 `key` 和列表项）。长度以 DIP 计。`frame.w = "fill"` 在水平栈中与其他弹性项平分扣除固定内容和间距后的剩余宽度。`frame.w = "fit"` 按内容实测宽度收拢容器，弹性子项只在其内部伸展。例如在 `ui.zstack` 中，底层轨道可以匹配上层图文宽度。View、快照和预览的颜色接受 `#RRGGBB` / `#RRGGBBAA`，原色保留；按钮浅底与强提醒描边透明度叠乘指定的 alpha。Settings 的 `color` 只接受六位 RGB。
+通用选项为 `key`、`padding`、`frame = { w=, h=, min_w=, max_w=, min_h=, max_h= }`、`layout_priority`、`shrink`、`opacity`（`ui.list` 固定排版，只接受 `key` 和列表项）。长度以 DIP 计。`frame.w = "fill"` 在水平栈中与其他弹性项平分扣除固定内容和间距后的剩余宽度。`frame.w = "fit"` 按内容实测宽度收拢容器，弹性子项只在其内部伸展。例如在 `ui.zstack` 中，底层轨道可以匹配上层图文宽度。View、快照和预览的颜色接受 `#RRGGBB` / `#RRGGBBAA`，原色保留；按钮浅底与强提醒描边透明度叠乘指定的 alpha。Settings 的 `color` 只接受六位 RGB。
 
 `padding = 4` 设置四边。`padding = {8, 4}` 和 `padding = {x=8, y=4}` 都将左右设为 8、上下设为 4。表中可用 `left`、`right`、`top`、`bottom` 单独覆盖对应边。
+
+**栈布局**：所有 View 还可指定下列选项。例如在 Compact 的 `leading` 中，名称让出空间，保留图标和读数：
+
+```lua
+local ui = island.ui
+local leading = ui.hstack { spacing = 6,
+  ui.symbol("Download", { shrink = false }),
+  ui.text("华东地区离线地图更新", { frame = { min_w = 24, max_w = 112 } }),
+  ui.text("86%", { style = "metric", layout_priority = 1 }),
+}
+```
+
+- `layout_priority` 是有限数，默认 `0`。`hstack` 按宽、`vstack` 按高比较直接子项，空间不足时值小的先压缩，同级按下限以上的长度等比压缩。只在本栈比较，不改变树序、`zstack` 的叠放顺序或 Activity 的 Priority。
+- `shrink = false` 将理想尺寸作为主轴下限，默认 `true`。`frame.w = "fill"` 的起始宽度是 `0`，要为它预留宽度请用 `min_w`。
+- `frame` 另可指定 `min_w`、`max_w`、`min_h`、`max_h`，均为含 `padding` 的非负有限 DIP，同轴下限不能大于上限。先将内容尺寸或指定的 `w`、`h` 限制在此范围内，再把余量均分给弹性项；达到上限就把余量让给其他弹性项。
+- 父级空间不足以容纳各下限时，先收紧间距，再等比压缩下限，始终以 Slot 为界。内容宽或高为零的子树没有命中区，显式限为零时同 Key 的迟到动作也失效。
 
 图标与 `@icon`、偏好页共用同一组语义名。例如 `ui.symbol(saved and "HeartFill" or "Heart", { color = "#FF453A" })` 表示收藏状态，`ui.symbol("Sync", { size = 16 })` 表示同步。图标本身只显示状态，需要操作时放入按钮。
 

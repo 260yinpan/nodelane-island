@@ -303,59 +303,183 @@ struct Node<'a> {
     path: ViewPath,
     children: Vec<Node<'a>>,
     size: Size,
-    flex_x: bool,
-    flex_y: bool,
+    min: Size,
+    max: Size,
 }
 
 /// Main-axis allocation shared by width-constrained text measurement and placement.
 struct StackSpace {
     axis: Axis,
     gap: f32,
-    room: f32,
-    ideal: f32,
-    flexible: usize,
+    split: Split,
+}
+enum Split {
+    Grow(f32),
+    Scale(f32),
+    Minimum(f32),
+    Priority { level: f32, keep: f32 },
 }
 impl StackSpace {
     fn new(children: &[Node<'_>], axis: Axis, length: f32, spacing: f32) -> Self {
         let gaps = children.len().saturating_sub(1) as f32;
-        let gap = spacing.max(0.).min(length / gaps.max(1.));
-        Self {
-            axis,
-            gap,
-            room: (length - gap * gaps).max(0.),
-            ideal: children.iter().map(|c| axis.main(c.size)).sum(),
-            flexible: children.iter().filter(|c| c.flex(axis)).count(),
-        }
+        let minimum = children.iter().map(|c| c.minimum(axis)).sum::<f32>();
+        // 先让间距给下限腾出空间。连下限也放不下时只能按比例收窄，不能越出 Slot。
+        let gap_limit = (length - minimum).max(0.) / gaps.max(1.);
+        let gap = spacing.max(0.).min(gap_limit);
+        // 间距耗尽余量时直接取下限，避免反算舍入给零宽控件留下可命中的残量。
+        let room = if gaps > 0. && gap == gap_limit {
+            minimum.min(length)
+        } else {
+            (length - gap * gaps).max(0.)
+        };
+        let ideal = children.iter().map(|c| axis.main(c.size)).sum::<f32>();
+        let split = if minimum >= room && minimum > 0. {
+            Split::Minimum(room / minimum)
+        } else if ideal <= room {
+            Split::Grow(Self::extra(children, axis, room - ideal))
+        } else if minimum == 0. && children.iter().all(|c| c.view.common.layout_priority == 0.) {
+            // 无布局提示时保留原有乘除顺序，避免分数 DIP 的舍入差异。
+            Split::Scale(room / ideal)
+        } else {
+            Self::compress(children, axis, room - minimum)
+        };
+        Self { axis, gap, split }
     }
+
+    fn extra(children: &[Node<'_>], axis: Axis, mut room: f32) -> f32 {
+        let mut count = children.iter().filter(|c| c.flex(axis)).count();
+        if count == 0 {
+            return 0.;
+        }
+        // 到顶的弹性项退出均分，余量再分给其余项。无上限的常规栈不分配临时空间。
+        let mut caps: Vec<_> = children
+            .iter()
+            .filter(|c| c.flex(axis))
+            .map(|c| axis.main(c.max) - axis.main(c.size))
+            .filter(|&cap| cap < room)
+            .collect();
+        caps.sort_unstable_by(f32::total_cmp);
+        for cap in caps {
+            if count == 1 || cap >= room / count as f32 {
+                break;
+            }
+            room -= cap;
+            count -= 1;
+        }
+        room / count as f32
+    }
+
+    fn compress(children: &[Node<'_>], axis: Axis, mut room: f32) -> Split {
+        // 只对下限以上的部分按优先级从高到低分配；同级按可压缩量等比保留。
+        let mut levels: Vec<_> = children
+            .iter()
+            .map(|c| {
+                (
+                    c.view.common.layout_priority,
+                    axis.main(c.size) - c.minimum(axis),
+                )
+            })
+            .collect();
+        levels.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+        for group in levels.chunk_by(|a, b| a.0 == b.0) {
+            let wanted = group.iter().map(|&(_, n)| n).sum::<f32>();
+            if wanted > room {
+                return Split::Priority {
+                    level: group[0].0,
+                    keep: room / wanted,
+                };
+            }
+            room -= wanted;
+        }
+        Split::Scale(1.)
+    }
+
     fn length(&self, c: &Node<'_>) -> f32 {
         let ideal = self.axis.main(c.size);
-        if self.ideal > self.room {
-            ideal * (self.room / self.ideal)
-        } else if c.flex(self.axis) {
-            ideal + (self.room - self.ideal) / self.flexible as f32
-        } else {
-            ideal
+        match self.split {
+            Split::Grow(extra) => (ideal + extra).min(self.axis.main(c.max)),
+            Split::Scale(scale) => ideal * scale,
+            Split::Minimum(scale) => c.minimum(self.axis) * scale,
+            Split::Priority { level, keep } => {
+                let min = c.minimum(self.axis);
+                let priority = c.view.common.layout_priority;
+                if priority > level {
+                    ideal
+                } else if priority < level {
+                    min
+                } else {
+                    min + (ideal - min) * keep
+                }
+            }
         }
     }
 }
 
 impl Node<'_> {
     fn flex(&self, axis: Axis) -> bool {
-        if matches!(axis, Axis::Vertical) {
-            self.flex_y
+        axis.main(self.max) > axis.main(self.size)
+    }
+
+    fn minimum(&self, axis: Axis) -> f32 {
+        if self.view.common.shrink {
+            axis.main(self.min)
         } else {
-            self.flex_x
+            axis.main(self.size)
         }
     }
+
+    fn limits(&mut self, axis: Axis, flex: bool) {
+        let frame = self.view.common.frame;
+        let ideal = axis.main(self.size);
+        let mut min = axis.main(frame.min);
+        let mut max = if flex { axis.main(frame.max) } else { ideal };
+        let intrinsic = match axis {
+            Axis::Vertical => frame.height.is_none(),
+            _ => !matches!(frame.width, Width::Fixed(_) | Width::Fill),
+        };
+        // 按内容定尺寸的嵌套栈要把子项的边界传给外层，避免挤破内层下限或空占弹性余量。
+        if intrinsic
+            && let ViewKind::HStack(s) | ViewKind::VStack(s) | ViewKind::ZStack(s) = &self.view.kind
+        {
+            let along = matches!(
+                (&self.view.kind, axis),
+                (ViewKind::HStack(_), Axis::Horizontal) | (ViewKind::VStack(_), Axis::Vertical)
+            );
+            let p = self.view.common.padding;
+            let inset = match axis {
+                Axis::Vertical => p.top.max(0.) + p.bottom.max(0.),
+                _ => p.left.max(0.) + p.right.max(0.),
+            };
+            let (mut low, mut high) = (0f32, 0f32);
+            if along {
+                // 间距可收紧至零，只计入上限。
+                high = s.spacing.max(0.) * self.children.len().saturating_sub(1) as f32;
+                for c in &self.children {
+                    low += c.minimum(axis);
+                    high += axis.main(c.max);
+                }
+            } else {
+                for c in &self.children {
+                    low = low.max(axis.main(c.min));
+                    high = high.max(axis.main(c.max));
+                }
+            }
+            if low > 0. {
+                min = min.max(low + inset).min(ideal);
+            }
+            max = max.min(high + inset).max(ideal);
+        }
+        match axis {
+            Axis::Vertical => (self.min.height, self.max.height) = (min, max),
+            _ => (self.min.width, self.max.width) = (min, max),
+        }
+    }
+
     /// Width is now known after distributing flexible space. Remeasure wrapped text
     /// bottom-up before the parent aligns the final block vertically.
     fn fit_width(&mut self, offered: f32, m: &Measure<'_>) {
         let p = self.view.common.padding;
-        let outer = if self.flex_x {
-            offered
-        } else {
-            offered.min(self.size.width)
-        };
+        let outer = offered.min(self.max.width);
         let width = (outer - p.left.max(0.) - p.right.max(0.)).max(0.);
         let h = match &self.view.kind {
             ViewKind::Text(t) if m.lines(t) > 1 => {
@@ -365,8 +489,17 @@ impl Node<'_> {
             }
             ViewKind::HStack(s) => {
                 let space = StackSpace::new(&self.children, Axis::Horizontal, width, s.spacing);
+                let compressed = matches!(space.split, Split::Minimum(_) | Split::Priority { .. });
                 for c in &mut self.children {
-                    c.fit_width(space.length(c), m);
+                    let cell = space.length(c);
+                    // 被下限或优先级压尽的子树不再换行或占高；原有零宽占位仍可撑高。
+                    if compressed && cell == 0. {
+                        c.size.height = 0.;
+                        c.min.height = 0.;
+                        c.max.height = 0.;
+                    } else {
+                        c.fit_width(cell, m);
+                    }
                 }
                 self.children
                     .iter()
@@ -405,13 +538,11 @@ impl Node<'_> {
             }
             _ => return,
         };
-        self.size.height = self
-            .view
-            .common
-            .frame
-            .height
-            .unwrap_or(h + p.top.max(0.) + p.bottom.max(0.))
-            .max(0.);
+        let flex = self.flex(Axis::Vertical);
+        let frame = self.view.common.frame;
+        self.size.height =
+            frame.bounded_height(frame.height.unwrap_or(h + p.top.max(0.) + p.bottom.max(0.)));
+        self.limits(Axis::Vertical, flex);
     }
 }
 
@@ -489,11 +620,7 @@ impl<'a> Measure<'a> {
         };
         let p = view.common.padding;
         let frame = view.common.frame;
-        let width = match frame.width {
-            Width::Fixed(w) => w.min(width),
-            _ => width,
-        };
-        let width = (width - p.left.max(0.) - p.right.max(0.)).max(0.);
+        let width = view.common.content_limit(Size::new(width, f32::MAX)).width;
         let mut children = Vec::new();
         let mut flex_x = false;
         let mut flex_y = false;
@@ -510,8 +637,8 @@ impl<'a> Measure<'a> {
                     path.pop();
                 }
                 children.first()?;
-                flex_x = children.iter().any(|n| n.flex_x);
-                flex_y = children.len() > 1 || children.iter().any(|n| n.flex_y);
+                flex_x = children.iter().any(|n| n.flex(Axis::Horizontal));
+                flex_y = children.len() > 1 || children.iter().any(|n| n.flex(Axis::Vertical));
                 Size::new(
                     children.iter().map(|n| n.size.width).fold(0., f32::max),
                     children.iter().map(|n| n.size.height).fold(0., f32::max),
@@ -544,8 +671,8 @@ impl<'a> Measure<'a> {
                 {
                     return None;
                 }
-                flex_x = children.iter().any(|n| n.flex_x);
-                flex_y = children.iter().any(|n| n.flex_y);
+                flex_x = children.iter().any(|n| n.flex(Axis::Horizontal));
+                flex_y = children.iter().any(|n| n.flex(Axis::Vertical));
                 let main = if matches!(view.kind, ViewKind::AvatarGroup(_)) {
                     children[0].size.width * avatar_span(children.len())
                 } else if matches!(axis, Axis::Overlay) {
@@ -645,24 +772,28 @@ impl<'a> Measure<'a> {
             Width::Fill => (0., true),
         };
         let size = Size::new(
-            width.max(0.),
-            frame
-                .height
-                .unwrap_or(natural.height + p.top.max(0.) + p.bottom.max(0.))
-                .max(0.),
+            frame.bounded_width(width),
+            frame.bounded_height(
+                frame
+                    .height
+                    .unwrap_or(natural.height + p.top.max(0.) + p.bottom.max(0.)),
+            ),
         );
         let id = stable
             .map(NodeId::Stable)
             .unwrap_or_else(|| NodeId::Path(full_path.clone()));
-        Some(Node {
+        let mut node = Node {
             view,
             id,
             path: full_path,
             children,
             size,
-            flex_x,
-            flex_y: flex_y && frame.height.is_none(),
-        })
+            min: frame.min,
+            max: frame.max,
+        };
+        node.limits(Axis::Horizontal, flex_x);
+        node.limits(Axis::Vertical, flex_y && frame.height.is_none());
+        Some(node)
     }
 
     fn lines(&self, t: &Text) -> u8 {
@@ -1036,16 +1167,8 @@ fn aligned(n: &Node<'_>, r: Rect, horizontal: Align, vertical: Align) -> Rect {
             Align::End => extra,
         }
     }
-    let w = if n.flex_x {
-        r.width
-    } else {
-        n.size.width.min(r.width)
-    };
-    let h = if n.flex_y {
-        r.height
-    } else {
-        n.size.height.min(r.height)
-    };
+    let w = n.max.width.min(r.width);
+    let h = n.max.height.min(r.height);
     Rect::new(
         r.x + offset(horizontal, r.width - w),
         r.y + offset(vertical, r.height - h),
@@ -1110,15 +1233,7 @@ pub fn compact(
     let mut m = Measure::new(text, None, anchor);
     let leading = m.root(views.compact_leading.as_ref(), Slot::CompactLeading, 132.);
     let trailing = m.root(views.compact_trailing.as_ref(), Slot::CompactTrailing, 132.);
-    let slot_width = |n: Option<&Node<'_>>| {
-        n.map_or(0., |n| {
-            if n.flex_x {
-                132.
-            } else {
-                n.size.width.min(132.)
-            }
-        })
-    };
+    let slot_width = |n: Option<&Node<'_>>| n.map_or(0., |n| n.max.width.min(132.));
     let lw = slot_width(leading.as_ref());
     let rw = slot_width(trailing.as_ref());
     let left = leading
@@ -1291,13 +1406,7 @@ pub fn expanded(
     let trailing = m.root(v.trailing.as_ref(), Slot::Trailing, max_trailing);
     let tw = trailing
         .as_ref()
-        .map_or(36., |n| {
-            if n.flex_x {
-                88.
-            } else {
-                n.size.width.clamp(36., 88.)
-            }
-        })
+        .map_or(36., |n| n.max.width.clamp(36., 88.))
         .min(max_trailing);
     let center_rect = Rect::new(x + lw + gap, spec.y, (room - lw - tw).max(0.), spec.row);
     m.slot(
