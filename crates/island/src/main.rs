@@ -28,6 +28,10 @@ fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let mut stats = false;
     #[cfg(any(debug_assertions, feature = "dev-tools"))]
+    let mut development = None;
+    #[cfg(not(any(debug_assertions, feature = "dev-tools")))]
+    let development = None;
+    #[cfg(any(debug_assertions, feature = "dev-tools"))]
     let (mut demo, mut test, mut spike, mut smoke) = (false, false, false, smoke::Smoke::default());
     while let Some(arg) = args.next().as_deref() {
         if arg == "--stats" {
@@ -38,6 +42,17 @@ fn main() -> Result<()> {
         bail!("usage: island [--stats]");
         #[cfg(any(debug_assertions, feature = "dev-tools"))]
         match arg.to_str() {
+            Some("--dev-plugins") => {
+                let path = std::path::PathBuf::from(
+                    args.next()
+                        .ok_or_else(|| anyhow::anyhow!("缺少插件源码目录"))?,
+                );
+                anyhow::ensure!(
+                    path.is_dir() && development.is_none(),
+                    "请指定一个有效的插件源码目录"
+                );
+                development = Some(path.canonicalize()?);
+            }
             Some("--demo") => demo = true,
             Some("--self-test") => test = true,
             Some("--self-test-plugins") => {
@@ -73,7 +88,7 @@ fn main() -> Result<()> {
                 return Ok(island_win::spike_backdrop(owner)?);
             }
             _ => bail!(
-                "usage: island [--stats] [--demo | --self-test] [--dump-frames DIR] [--idle-seconds N] | --hit-test-spike | --cluster-spike"
+                "usage: island [--stats] [--dev-plugins DIR | --demo | --self-test] [--dump-frames DIR] [--idle-seconds N] | --hit-test-spike | --cluster-spike"
             ),
         }
     }
@@ -104,5 +119,5 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
-    plugins::run(stats)
+    plugins::run(stats, development)
 }

@@ -26,14 +26,59 @@ function Assert-Rejected($Reason, $Destination = $target, $Package = $Archive, $
     throw "Expected rejection: $Reason"
 }
 
-function Assert-Active($Package) {
+function Assert-Active($Package, $Installation = $target) {
     # 同版本的不同构建也要按实际清单区分，不能只检查目录改名成功。
     $zip = [IO.Compression.ZipFile]::OpenRead((Get-Item -LiteralPath $Package).FullName)
     try {
         $entry = $zip.GetEntry('manifest.json').Open()
         try { $expected = (Get-FileHash -InputStream $entry).Hash } finally { $entry.Dispose() }
     } finally { $zip.Dispose() }
-    if ((Get-FileHash -LiteralPath "$target\manifest.json").Hash -ne $expected) { throw "Wrong active package: $Package" }
+    if ((Get-FileHash -LiteralPath "$Installation\manifest.json").Hash -ne $expected) { throw "Wrong active package: $Package" }
+    # 按本版清单核对随包插件；切回纯宿主时，不能残留上一版的目录。
+    $manifest = [IO.File]::ReadAllText("$Installation\manifest.json") | ConvertFrom-Json
+    $bundled = @($manifest.sha256.PSObject.Properties.Name -clike 'plugins/*')
+    if (!$bundled.Count) {
+        if (Test-Path -LiteralPath "$Installation\plugins") { throw 'Unexpected plugin directory.' }
+        return
+    }
+    $plugins = @(Get-ChildItem -LiteralPath "$Installation\plugins" -File -Recurse -Force)
+    if ($plugins.Count -ne $bundled.Count) { throw 'Wrong bundled plugin count.' }
+    foreach ($file in $plugins) {
+        $name = $file.FullName.Substring($Installation.Length + 1).Replace('\','/')
+        if ($name -cnotin $bundled -or (Get-FileHash -LiteralPath $file.FullName).Hash -ne $manifest.sha256.$name) {
+            throw "Wrong bundled plugin: $name"
+        }
+    }
+}
+
+function Test-PluginLayout([string[]]$Names = @(), [string]$Reject) {
+    # 仅在未签演练中用占位字节测试目录切换，不启动宿主。同步重算清单，确保拒收原因是路径或 ID。
+    $layout = "$root\layout.zip"
+    [IO.File]::Copy((Get-Item -LiteralPath $Previous).FullName, $layout, $true)
+    $manifest = [IO.File]::ReadAllText("$target\manifest.json") | ConvertFrom-Json
+    $zip = [IO.Compression.ZipFile]::Open($layout, 'Update')
+    try {
+        foreach ($name in @($manifest.sha256.PSObject.Properties.Name -clike 'plugins/*')) {
+            $zip.GetEntry($name).Delete()
+            $manifest.sha256.PSObject.Properties.Remove($name)
+        }
+        $fixture = "$target\old-only.txt"
+        $hash = (Get-FileHash -LiteralPath $fixture).Hash
+        foreach ($name in $Names) {
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $fixture, $name)
+            $manifest.sha256 | Add-Member -NotePropertyName $name -NotePropertyValue $hash
+        }
+        $zip.GetEntry('manifest.json').Delete()
+        $writer = [IO.StreamWriter]::new($zip.CreateEntry('manifest.json').Open())
+        try { $writer.Write(($manifest | ConvertTo-Json -Depth 3)) } finally { $writer.Dispose() }
+    } finally { $zip.Dispose() }
+    $digest = (Get-FileHash -LiteralPath $layout).Hash
+    if ($Reject) {
+        Assert-Rejected $Reject -Package $layout -Sha256 $digest
+        return
+    }
+    $null = & $switch -Unsigned -Destination "$root\layout" -Archive $layout -Sha256 $digest
+    Assert-Active $layout "$root\layout"
 }
 
 $roaming, $local = $env:APPDATA, $env:LOCALAPPDATA
@@ -44,7 +89,9 @@ try {
     $env:LOCALAPPDATA = $parent
     $null = [IO.Directory]::CreateDirectory("$env:APPDATA\Island\plugins")
     $null = [IO.Directory]::CreateDirectory("$parent\Island\state")
-    $dataFiles = "$env:APPDATA\Island\config.toml", "$env:APPDATA\Island\plugins\user.lua", "$parent\Island\state\placement.toml"
+    $null = [IO.Directory]::CreateDirectory("$parent\Island\packages")
+    $dataFiles = "$env:APPDATA\Island\config.toml", "$env:APPDATA\Island\plugins\user.lua",
+        "$parent\Island\state\placement.toml", "$parent\Island\packages\index.toml"
     foreach ($file in $dataFiles) { [IO.File]::WriteAllText($file, 'preserve') }
     foreach ($base in $env:APPDATA, $env:LOCALAPPDATA) {
         foreach ($path in $base, "$base\island", "$base\Island\New") {
@@ -91,9 +138,11 @@ try {
     [IO.File]::WriteAllText("$target\config.toml", 'preserve')
     Assert-Rejected 'Destination contains Island user data.'
     [IO.File]::Delete("$target\config.toml")
-    $null = [IO.Directory]::CreateDirectory("$target\state")
-    Assert-Rejected 'Destination contains Island user data.'
-    [IO.Directory]::Delete("$target\state")
+    foreach ($name in 'state', 'packages', 'store-cache') {
+        $null = [IO.Directory]::CreateDirectory("$target\$name")
+        Assert-Rejected 'Destination contains Island user data.'
+        [IO.Directory]::Delete("$target\$name")
+    }
     Assert-Rejected 'ZIP SHA-256 mismatch.' -Sha256 ('0' * 64)
     # 独占失败必须在移动旧目录之前返回，不能把仍在使用的程序移到备份位置。
     $busy = [IO.File]::OpenRead("$target\island.exe")
@@ -115,6 +164,16 @@ try {
         [IO.File]::Delete("$target\island.exe")
         [IO.File]::Move("$root\original.exe", "$target\island.exe")
 
+        Test-PluginLayout -Names 'plugins/probe-a-1.0.0.island', 'plugins/probe-b-0.2.3.island'
+        Test-PluginLayout
+        Test-PluginLayout -Names 'plugins/probe-a-1.0.0.island', 'plugins/probe-a-2.0.0.island' -Reject 'Duplicate bundled plugin ID: probe-a'
+        foreach ($name in 'plugins/con-1.0.0.island', 'plugins/probe-4294967296.0.0.island') {
+            Test-PluginLayout -Names $name -Reject "Invalid bundled plugin name: $name"
+        }
+        foreach ($name in 'plugins/probe.lua', 'plugins/nested/probe-1.0.0.island', 'plugins/probe-01.0.0.island', 'island-cli.exe', 'extra.dll') {
+            Test-PluginLayout -Names $name -Reject "Unexpected package file: $name"
+        }
+
         # 用真实目录区分缺目录、错名、多条目、独立摘要错误、未签名和建目录后篡改。
         $corrupt = Join-Path $root 'corrupt.zip'
         [IO.File]::Copy((Get-Item -LiteralPath $Archive).FullName, $corrupt)
@@ -130,14 +189,17 @@ try {
         Assert-Rejected 'Invalid ZIP catalog signature: NotSigned' @signed
         $zip = [IO.Compression.ZipFile]::Open($corrupt, 'Update')
         try {
-            $entry = $zip.GetEntry('plugins/timer.lua').Open()
-            try { $entry.WriteByte(0) } finally { $entry.Dispose() }
+            # 优先破坏实际随包插件；纯宿主也必须演练逐文件摘要和缺件拒收。
+            $victim = $zip.Entries | Where-Object FullName -clike 'plugins/*.island' | Select-Object -First 1 -ExpandProperty FullName
+            if (!$victim) { $victim = 'THIRD-PARTY-NOTICES.txt' }
+            $entry = $zip.GetEntry($victim).Open()
+            try { $entry.Position = $entry.Length; $entry.WriteByte(0) } finally { $entry.Dispose() }
         } finally { $zip.Dispose() }
         $changed = (Get-FileHash -LiteralPath $corrupt).Hash
         Assert-Rejected 'ZIP does not match its catalog.' @signed -Sha256 $changed
-        Assert-Rejected 'Package file mismatch: plugins/timer.lua' -Package $corrupt -Sha256 $changed
+        Assert-Rejected "Package file mismatch: $victim" -Package $corrupt -Sha256 $changed
         $zip = [IO.Compression.ZipFile]::Open($corrupt, 'Update')
-        try { $zip.GetEntry('plugins/timer.lua').Delete() } finally { $zip.Dispose() }
+        try { $zip.GetEntry($victim).Delete() } finally { $zip.Dispose() }
         Assert-Rejected 'Package file count mismatch.' -Package $corrupt -Sha256 (Get-FileHash -LiteralPath $corrupt).Hash
     } else {
         Assert-Rejected 'Unsigned packages cannot replace a signed installation.' -Mode @{Unsigned = $true}

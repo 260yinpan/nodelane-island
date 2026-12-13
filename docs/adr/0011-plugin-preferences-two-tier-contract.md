@@ -10,6 +10,6 @@
 
 ## 取舍与后果
 
-- [外部编辑器与热重载](0005-plugins-are-files-no-builtin-tooling.md)负责源码。非敏感覆盖写入 `config.toml`，保留注释和无关项；凭据存入 Windows CredMan，运行状态单独存放。
+- [外部编辑器与开发热重载](0014-managed-plugin-installations.md)负责源码。非敏感覆盖写入 `config.toml`，保留注释和无关项；凭据存入 Windows CredMan，运行状态单独存放。
 - 普通设置即时生效，实体草稿显式提交。文件与凭据库没有共同的崩溃事务，发布失败须回滚已改凭据。删除允许撤销，期满只清理版本未变且没有引用的槽。
 - [独立 GPUI 窗口](0013-gpui-preferences-window.md)承接文本输入与焦点，桌面 Island 不抢焦点。契约签名见[插件 API](../PLUGIN_API.md#生命周期)，交互与时序见[偏好规范](../design/preferences-and-plugins.md)。

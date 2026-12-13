@@ -4,6 +4,7 @@ use std::process::Command;
 #[test]
 fn release_host_rejects_development_commands_even_with_stats() {
     for flag in [
+        "--dev-plugins",
         "--self-test",
         "--self-test-plugins",
         "--dump-frames",

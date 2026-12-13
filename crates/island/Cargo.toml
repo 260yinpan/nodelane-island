@@ -1,11 +1,12 @@
 [package]
 name = "island"
+default-run = "island"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
 [features]
-dev-tools = ["island-win/dev-tools"]
+dev-tools = ["island-win/dev-tools", "island-script/dev-tools"]
 
 [dependencies]
 island-core = { path = "../island-core" }
@@ -16,7 +17,17 @@ tracing = "0.1"
 anyhow = "1"
 island-win = { path = "../island-win" }
 island-script = { path = "../island-script" }
+# 标准库不提供 HTTPS；ureq 在调用线程完成有总时限的传输，无需为每个源常驻异步运行时。
+# 固定自定义 DNS 解析器接口，使用 Windows 自带的 Schannel 和根证书。
+ureq = { version = "=3.6.0", default-features = false, features = ["native-tls-no-default"] }
+url = "2"
+serde_json = "1"
+html5ever = "0.27"
+markup5ever_rcdom = "0.3"
+markdown = "1"
 
 [dev-dependencies]
+# Release 单元测试同样用隔离的开发源码目录，正式宿主的命令行入口仍由自身 feature 控制。
+island-script = { path = "../island-script", features = ["dev-tools"] }
 # 宿主单元测试会借用桌面消息泵，必须能跳过全局快捷键注册。
 island-win = { path = "../island-win", features = ["dev-tools"] }

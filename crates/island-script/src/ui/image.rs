@@ -31,17 +31,24 @@ impl crate::PluginSpec {
         }
         let path = self.source.with_file_name(path.as_ref());
         let bytes = fs::read(path).map_err(|e| e.to_string())?;
-        let _com = match crate::pump::Apartment::new() {
-            Ok(apartment) => Some(apartment),
-            // 文件选择等后台服务可能已初始化 STA；复用其 COM，不配对释放调用者的引用。
-            Err(e) if e.code() == windows::Win32::Foundation::RPC_E_CHANGED_MODE => None,
-            Err(e) => return Err(e.to_string()),
-        };
-        Decoder::new()
-            .and_then(|mut decoder| decoder.encoded(&bytes, Some(Size::new(size_dip, size_dip))))
-            .map(Some)
-            .map_err(|e| e.to_string())
+        decode_image(&bytes, Some(Size::new(size_dip, size_dip))).map(Some)
     }
+}
+
+/// 商店和离线 Header 均在后台复用 ui.image 的 WIC 路径。
+pub fn decode_image(
+    bytes: &[u8],
+    size: Option<Size>,
+) -> std::result::Result<Arc<DecodedImage>, String> {
+    let _com = match crate::pump::Apartment::new() {
+        Ok(apartment) => Some(apartment),
+        // 文件选择等后台服务可能已初始化 STA；复用其 COM，不配对释放调用者的引用。
+        Err(e) if e.code() == windows::Win32::Foundation::RPC_E_CHANGED_MODE => None,
+        Err(e) => return Err(e.to_string()),
+    };
+    Decoder::new()
+        .and_then(|mut decoder| decoder.encoded_with_limit(bytes, size, 16 * 1024 * 1024))
+        .map_err(|e| e.to_string())
 }
 
 fn image_size(opts: &Options) -> Result<Option<Size>> {
@@ -134,6 +141,15 @@ impl Decoder {
     }
 
     fn encoded(&mut self, bytes: &[u8], size: Option<Size>) -> Result<Arc<DecodedImage>> {
+        self.encoded_with_limit(bytes, size, u64::MAX)
+    }
+
+    fn encoded_with_limit(
+        &mut self,
+        bytes: &[u8],
+        size: Option<Size>,
+        limit: u64,
+    ) -> Result<Arc<DecodedImage>> {
         let hash = source_hash(bytes);
         if let Some(image) = self.lookup(hash, size) {
             return Ok(image);
@@ -152,7 +168,11 @@ impl Decoder {
                 .into_lua_err()?;
             decoder.GetFrame(0).into_lua_err()?
         };
-        self.decode(&frame, hash, dimensions(&frame)?, size)
+        let (w, h) = dimensions(&frame)?;
+        if u64::from(w) * u64::from(h) > limit {
+            return Err(Error::runtime("图像像素数超出限制"));
+        }
+        self.decode(&frame, hash, (w, h), size)
     }
 
     fn icon(&mut self, hicon: HICON, size: Option<Size>) -> Result<Arc<DecodedImage>> {

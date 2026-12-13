@@ -2,6 +2,7 @@
 mod health;
 mod page;
 mod priority;
+pub mod store;
 mod validation;
 pub mod window;
 

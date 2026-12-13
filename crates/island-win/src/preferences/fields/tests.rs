@@ -7,16 +7,14 @@ use crate::preferences::{
     channels::Filter,
     plugins::Tab,
     shell::Page,
-    tests::{Fixture, close, probe},
+    tests::{Fixture, click, close, frame, press, probe, store::catalog},
 };
-use gpui::{
-    Focusable, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput,
-    point, px, size,
-};
+use gpui::{Focusable, px, size};
 use island_core::{
     activity::{ActivityViews, ChannelId, Presentation},
     prefs::{
         PluginHealth, PrefsInput, PreviewResponse, SettingSpec, SettingsSchema, Subpage, Subview,
+        store::{Action, Screenshot, Status},
         window::{ChannelEdit, Open},
     },
     view::{TextStyle, View},
@@ -145,55 +143,6 @@ fn form() -> Snapshot {
     snapshot
 }
 
-// 等真实排版和焦点事件；不靠固定的显卡初始化或转场耗时猜测输入时机。
-fn frame(prefs: &Preferences) {
-    let (tx, rx) = mpsc::channel();
-    probe(prefs, move |_, w, _| {
-        w.on_next_frame(move |w, _| {
-            w.on_next_frame(move |_, _| tx.send(()).unwrap());
-        })
-    });
-    rx.recv_timeout(Duration::from_secs(5)).unwrap();
-}
-
-fn press(prefs: &Preferences, key: &'static str) {
-    probe(prefs, move |_, w, cx| {
-        w.defer(cx, move |w, cx| {
-            let keystroke = Keystroke::parse(key).unwrap();
-            w.dispatch_keystroke(keystroke.clone(), cx);
-            w.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
-        })
-    });
-    frame(prefs);
-}
-
-fn click(prefs: &Preferences, x: f32, y: f32) {
-    probe(prefs, move |_, w, cx| {
-        w.defer(cx, move |w, cx| {
-            let position = point(px(x), px(y));
-            w.dispatch_event(
-                PlatformInput::MouseDown(MouseDownEvent {
-                    position,
-                    button: MouseButton::Left,
-                    click_count: 1,
-                    ..Default::default()
-                }),
-                cx,
-            );
-            w.dispatch_event(
-                PlatformInput::MouseUp(MouseUpEvent {
-                    position,
-                    button: MouseButton::Left,
-                    click_count: 1,
-                    ..Default::default()
-                }),
-                cx,
-            );
-        })
-    });
-    frame(prefs);
-}
-
 // refresh 只唤醒后台。等窗口收到本次详情、页面与设置，再等排版，否则 Tab 可能跳过「采用」。
 fn refresh_form(prefs: &Preferences, state: &Mutex<Snapshot>) {
     let page = |s: &Snapshot| s.session.as_ref()?.page.as_ref().map(Arc::as_ptr);
@@ -208,6 +157,7 @@ fn refresh_form(prefs: &Preferences, state: &Mutex<Snapshot>) {
             && seen.scanning == expected.scanning
             && seen.config_error == expected.config_error
             && Arc::ptr_eq(&seen.plugins, &expected.plugins)
+            && Arc::ptr_eq(&seen.store, &expected.store)
             && page(&seen) == page(&expected)
         {
             break;
@@ -247,11 +197,385 @@ fn focus_secret(prefs: &Preferences) {
     });
 }
 
+fn open_library(state: &Arc<Mutex<Snapshot>>) -> (Preferences, mpsc::Receiver<Command>) {
+    let (prefs, rx) = open_probe(state.clone(), Target::Home);
+    refresh_form(&prefs, state);
+    probe(&prefs, |p, w, cx| {
+        w.resize(size(px(880.), px(620.)));
+        p.navigate(Page::Plugins, w, cx);
+    });
+    frame(&prefs);
+    (prefs, rx)
+}
+
+#[test]
+fn gpui_store_visits_only_visible_cards_and_installs_the_displayed_ticket() {
+    let _window = GPUI.lock().unwrap_or_else(PoisonError::into_inner);
+    let state = Arc::new(Mutex::new(Fixture::installed().0));
+    state.lock().unwrap().store = catalog(None);
+    let (prefs, rx) = open_library(&state);
+    let next = || {
+        rx.recv_timeout(Duration::from_secs(3))
+            .expect("未收到商店命令")
+    };
+    let keys = |keys: &[&'static str]| {
+        for key in keys {
+            press(&prefs, key);
+        }
+    };
+    let update = || refresh_form(&prefs, &state);
+    click(&prefs, 545., 91.);
+    assert!(matches!(next(), Command::Store(Action::Discover(q)) if q.is_empty()));
+    assert!(
+        matches!(next(), Command::Store(Action::Visible(ids)) if ids.len() < 9 && ids.iter().any(|id| id == "focus"))
+    );
+    click(&prefs, 362., 146.);
+    press(&prefs, "f");
+    assert!(rx.try_recv().is_err(), "发现页输入时不发起网络查询");
+    press(&prefs, "enter");
+    assert!(matches!(next(), Command::Store(Action::Discover(q)) if q == "f"));
+    // 同一组可见 ID 在刷新后换了发行包，需要按新票据重取图标。
+    let mut changed = catalog(None);
+    Arc::get_mut(&mut changed).unwrap().items[1].ticket = "new-focus".into();
+    state.lock().unwrap().store = changed;
+    update();
+    assert!(
+        matches!(next(), Command::Store(Action::Visible(ids)) if ids.iter().any(|s| s == "focus"))
+    );
+    // 安装按钮与卡体命中互斥；浏览与验签不打开已安装插件会话。
+    click(&prefs, 805., 319.);
+    assert!(matches!(next(), Command::Store(Action::Install(t)) if t == "new-focus"));
+    click(&prefs, 363., 413.);
+    assert!(matches!(next(), Command::Store(Action::Detail(id)) if id == "timer"));
+    assert!(matches!(next(), Command::Store(Action::Visible(ids)) if ids.is_empty()));
+    let mut detail = catalog(Some("timer"));
+    let item = Arc::get_mut(&mut detail).unwrap().detail.as_mut().unwrap();
+    item.screenshots = vec![Screenshot::default(); 3];
+    item.repository = None;
+    item.ticket = "chosen-release".into();
+    state.lock().unwrap().store = detail;
+    update();
+    assert!(matches!(next(), Command::Store(Action::Screenshot(0))));
+    keys(&["tab", "space"]);
+    assert!(matches!(next(), Command::Store(Action::Install(t)) if t == "chosen-release"));
+    keys(&["tab", "enter"]);
+    assert!(matches!(next(), Command::Select(Some(id)) if &*id == "timer"));
+    press(&prefs, "escape");
+    assert!(matches!(next(), Command::Select(None)));
+    // Esc 返回同一商店详情，卸载默认聚焦取消；确认前不投递卸载。
+    keys(&["tab", "tab", "tab", "enter", "enter"]);
+    assert!(rx.try_recv().is_err());
+    keys(&["tab", "tab", "tab", "tab", "end"]);
+    assert!(matches!(next(), Command::Store(Action::Screenshot(2))));
+    press(&prefs, "home");
+    assert!(matches!(next(), Command::Store(Action::Screenshot(0))));
+    press(&prefs, "escape");
+    assert!(matches!(next(), Command::Store(Action::CloseDetail)));
+    assert!(matches!(next(), Command::Store(Action::Visible(ids)) if !ids.is_empty()));
+    press(&prefs, "enter");
+    assert!(matches!(next(), Command::Store(Action::Detail(id)) if id == "timer"));
+    assert!(matches!(next(), Command::Store(Action::Visible(ids)) if ids.is_empty()));
+    state.lock().unwrap().store = catalog(Some("timer"));
+    update();
+    keys(&["tab", "tab", "tab", "enter", "shift-tab", "enter"]);
+    assert!(matches!(next(), Command::Store(Action::Uninstall(id)) if id == "timer"));
+    let mut uninstalled = catalog(None);
+    Arc::get_mut(&mut uninstalled)
+        .unwrap()
+        .managed
+        .remove("timer");
+    state.lock().unwrap().store = uninstalled;
+    update();
+    assert!(
+        probe(&prefs, |p, _, _| p.plugins.is_list()),
+        "卸载后不能停在已清空的详情页"
+    );
+    close(&prefs);
+}
+
+#[test]
+fn gpui_store_returns_to_managed_settings_and_reports_failed_uninstall() {
+    let _window = GPUI.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut installed = Fixture::installed().0;
+    // 即使开发目录覆盖了当前文件，受管包的更多操作也不能出现「打开源码」。
+    installed.dev_root = Some(r"C:\Island Test\plugins".into());
+    installed.store = catalog(None);
+    let state = Arc::new(Mutex::new(installed));
+    let (prefs, rx) = open_library(&state);
+    let next = || rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let settings = || {
+        assert!(matches!(next(), Command::Select(Some(id)) if &*id == "battery"));
+        state.lock().unwrap().detail = Some("battery".into());
+        refresh_form(&prefs, &state);
+    };
+    click(&prefs, 332., 232.);
+    settings();
+    // 从更新条进入商店；更新只提交票据，不额外启用或重载插件。
+    for key in ["tab", "tab", "tab", "enter"] {
+        press(&prefs, key);
+    }
+    assert!(matches!(next(), Command::Select(None)));
+    assert!(matches!(next(), Command::Store(Action::Detail(id)) if id == "battery"));
+    {
+        let mut s = state.lock().unwrap();
+        s.detail = None;
+        s.store = catalog(Some("battery"));
+    }
+    refresh_form(&prefs, &state);
+    press(&prefs, "tab");
+    press(&prefs, "enter");
+    assert!(
+        matches!(next(), Command::Store(Action::Install(ticket)) if ticket == "ticket-battery")
+    );
+    press(&prefs, "escape");
+    settings();
+    assert!(matches!(next(), Command::Store(Action::CloseDetail)));
+    for key in [
+        "tab",
+        "tab",
+        "enter",
+        "down",
+        "down",
+        "down",
+        "enter",
+        "shift-tab",
+        "enter",
+    ] {
+        press(&prefs, key);
+    }
+    assert!(matches!(next(), Command::Store(Action::Uninstall(id)) if id == "battery"));
+    assert!(matches!(next(), Command::Select(None)));
+    let mut failed = catalog(None);
+    Arc::get_mut(&mut failed).unwrap().error = Some("卸载失败".into());
+    state.lock().unwrap().store = failed;
+    refresh_form(&prefs, &state);
+    assert!(probe(&prefs, |p, _, _| p.plugins.is_list()
+        && p.error.as_deref() == Some("卸载失败")));
+    close(&prefs);
+}
+
+#[test]
+fn gpui_store_retries_the_page_and_waits_for_the_chosen_source() {
+    let _window = GPUI.lock().unwrap_or_else(PoisonError::into_inner);
+    let state = Arc::new(Mutex::new(Fixture::installed().0));
+    let page = |error: bool| {
+        let mut data = catalog(None);
+        let store = Arc::get_mut(&mut data).unwrap();
+        store.items.retain(|i| i.id == "tasks");
+        store.more = !error;
+        if error {
+            store.error = Some("加载下一页失败".into());
+            store
+                .offline
+                .insert(store.sources[1].url.clone(), "请求中断".into());
+        }
+        data
+    };
+    state.lock().unwrap().store = page(false);
+    let (prefs, rx) = open_library(&state);
+    let next = || rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    click(&prefs, 545., 91.);
+    assert!(matches!(next(), Command::Store(Action::Discover(_))));
+    assert!(matches!(next(), Command::Store(Action::Visible(ids)) if ids == ["tasks"]));
+    click(&prefs, 742., 144.);
+    for key in ["down", "down", "enter"] {
+        press(&prefs, key);
+    }
+    assert!(
+        matches!(next(), Command::Store(Action::Filter(Some(url))) if url == "https://main.example.org/v3/index.json")
+    );
+    // 末尾重试仍然翻页，不能用 Refresh 把已加载内容清空。
+    for failed in [false, true] {
+        state.lock().unwrap().store = page(failed);
+        refresh_form(&prefs, &state);
+        probe(&prefs, |_, w, cx| {
+            w.blur(cx);
+            w.focus_prev(cx);
+        });
+        press(&prefs, "enter");
+        assert!(matches!(next(), Command::Store(Action::More)));
+    }
+    state.lock().unwrap().store = page(false);
+    refresh_form(&prefs, &state);
+    click(&prefs, 478., 278.);
+    assert!(matches!(next(), Command::Store(Action::Detail(id)) if id == "tasks"));
+    assert!(matches!(next(), Command::Store(Action::Visible(ids)) if ids.is_empty()));
+    // 两个同名源只能靠地址区分，选中后另一项必须仍然可用。
+    let conflict = |selected: Option<usize>| {
+        let mut data = catalog(Some("tasks"));
+        let store = Arc::get_mut(&mut data).unwrap();
+        store.sources[1].name = "主站".into();
+        let item = store.detail.as_mut().unwrap();
+        item.sources.clone_from(&store.sources);
+        if let Some(index) = selected {
+            item.status = Status::Install;
+            item.selected_url = Some(item.sources[index].url.clone());
+            item.ticket = format!("tasks-{index}");
+        }
+        data
+    };
+    state.lock().unwrap().store = conflict(None);
+    refresh_form(&prefs, &state);
+    let back = probe(&prefs, |_, w, cx| w.focused(cx).unwrap());
+    click(&prefs, 822., 102.);
+    assert!(rx.try_recv().is_err(), "未选来源时不能使用默认票据");
+    for key in ["tab", "tab", "tab", "enter"] {
+        press(&prefs, key);
+    }
+    assert!(
+        matches!(next(), Command::Store(Action::Choose { id, url }) if id == "tasks" && url == "https://labs.example.org/v3/index.json")
+    );
+    state.lock().unwrap().store = conflict(Some(1));
+    refresh_form(&prefs, &state);
+    assert!(rx.try_recv().is_err(), "选源不等于确认安装");
+    assert!(probe(&prefs, move |_, w, _| back.is_focused(w)));
+    click(&prefs, 325., 235.);
+    assert!(rx.try_recv().is_err(), "重复点击当前来源无需重新加载详情");
+    // 已选来源仍能切换；新来源回包前，旧票据也不能再提交。
+    click(&prefs, 275., 235.);
+    assert!(
+        matches!(next(), Command::Store(Action::Choose { id, url }) if id == "tasks" && url == "https://main.example.org/v3/index.json")
+    );
+    click(&prefs, 822., 102.);
+    assert!(rx.try_recv().is_err());
+    state.lock().unwrap().store = conflict(Some(0));
+    refresh_form(&prefs, &state);
+    assert!(rx.try_recv().is_err());
+    click(&prefs, 822., 102.);
+    assert!(matches!(next(), Command::Store(Action::Install(ticket)) if ticket == "tasks-0"));
+    close(&prefs);
+}
+
+#[test]
+fn gpui_store_sources_confirm_removal_and_import_only_after_inspection() {
+    let _window = GPUI.lock().unwrap_or_else(PoisonError::into_inner);
+    let state = Arc::new(Mutex::new(Fixture::installed().0));
+    state.lock().unwrap().store = catalog(None);
+    let (prefs, rx) = open_library(&state);
+    let next = || {
+        rx.recv_timeout(Duration::from_secs(3))
+            .expect("未收到来源命令")
+    };
+    let update = || refresh_form(&prefs, &state);
+    click(&prefs, 820., 40.);
+    for key in ["tab", "tab", "space"] {
+        press(&prefs, key);
+    }
+    assert!(
+        matches!(next(), Command::Store(Action::EnableSource(url, false)) if url == "https://main.example.org/v3/index.json")
+    );
+    // 首次确认 Enter 选择取消；再次移除并确认才提交。
+    for key in ["tab", "tab", "enter", "enter"] {
+        press(&prefs, key);
+    }
+    assert!(rx.try_recv().is_err());
+    for key in ["tab", "tab", "tab", "tab", "enter", "shift-tab", "enter"] {
+        press(&prefs, key);
+    }
+    assert!(
+        matches!(next(), Command::Store(Action::RemoveSource(url)) if url == "https://main.example.org/v3/index.json")
+    );
+    for key in [
+        "tab", "tab", "tab", "enter", "ctrl-a", "x", "tab", "tab", "enter",
+    ] {
+        press(&prefs, key);
+    }
+    assert!(
+        matches!(next(), Command::Store(Action::SaveSource { previous: Some(old), source }) if old == "https://main.example.org/v3/index.json" && source.name == "x" && source.url == old && source.enabled)
+    );
+    let mut failed = catalog(None);
+    Arc::get_mut(&mut failed).unwrap().error = Some("连接测试失败".into());
+    state.lock().unwrap().store = failed;
+    update();
+    press(&prefs, "escape");
+    assert!(
+        probe(&prefs, |p, _, _| !p.plugins.is_list()),
+        "测试失败后表单应保留"
+    );
+    // 后端规范化掉末尾斜杠并保存成功，另一源的离线错误不应阻止收起表单。
+    for key in [
+        "tab", "tab", "tab", "enter", "ctrl-a", "x", "tab", "end", "/", "tab", "enter",
+    ] {
+        press(&prefs, key);
+    }
+    assert!(
+        matches!(next(), Command::Store(Action::SaveSource { previous: Some(old), source }) if source.url == format!("{old}/"))
+    );
+    let mut saved = catalog(None);
+    let data = Arc::get_mut(&mut saved).unwrap();
+    data.sources[0].name = "x".into();
+    data.offline
+        .insert(data.sources[1].url.clone(), "无法连接插件源".into());
+    state.lock().unwrap().store = saved;
+    update();
+    press(&prefs, "escape");
+    assert!(probe(&prefs, |p, _, _| p.plugins.is_list()));
+    state.lock().unwrap().store = catalog(Some("timer"));
+    update();
+    // 模拟系统文件选择器交付路径；客户端不能在验签快照前使用旧的详情票据。
+    probe(&prefs, |p, _, cx| {
+        p.import_package("test.island".into(), cx)
+    });
+    assert!(
+        matches!(next(), Command::Store(Action::Import(path)) if path.ends_with("test.island"))
+    );
+    let mut verifying = catalog(Some("timer"));
+    let loading = Arc::get_mut(&mut verifying).unwrap();
+    loading.busy = true;
+    loading
+        .detail
+        .as_mut()
+        .unwrap()
+        .screenshots
+        .push(Screenshot::default());
+    state.lock().unwrap().store = verifying;
+    update();
+    assert!(rx.try_recv().is_err());
+    let mut imported = catalog(Some("timer"));
+    let item = Arc::get_mut(&mut imported)
+        .unwrap()
+        .detail
+        .as_mut()
+        .unwrap();
+    item.source = "test.island".into();
+    item.ticket = "verified-local".into();
+    item.sources.clear();
+    item.downloads = None;
+    item.repository = None;
+    item.screenshots = vec![Screenshot::default(); 2];
+    state.lock().unwrap().store = imported;
+    update();
+    assert!(matches!(next(), Command::Store(Action::Screenshot(0))));
+    assert!(rx.try_recv().is_err());
+    // 已安装同 ID 包时，确认页的「更新为此包」「打开设置」后直接进入画廊，无卸载入口。
+    for key in ["tab", "tab", "tab", "end"] {
+        press(&prefs, key);
+    }
+    assert!(matches!(next(), Command::Store(Action::Screenshot(1))));
+    for key in ["shift-tab", "shift-tab", "enter"] {
+        press(&prefs, key);
+    }
+    assert!(matches!(next(), Command::Store(Action::Install(t)) if t == "verified-local"));
+    press(&prefs, "escape");
+    assert!(matches!(next(), Command::Store(Action::CloseDetail)));
+    assert!(rx.try_recv().is_err());
+    probe(&prefs, |p, _, cx| p.import_package("bad.island".into(), cx));
+    assert!(matches!(next(), Command::Store(Action::Import(_))));
+    let mut failed = catalog(None);
+    Arc::get_mut(&mut failed).unwrap().error = Some("验签失败".into());
+    state.lock().unwrap().store = failed;
+    update();
+    assert!(matches!(next(), Command::Store(Action::CloseDetail)));
+    assert!(probe(&prefs, |p, _, _| p.plugins.is_list()
+        && p.error.as_deref() == Some("验签失败")));
+    close(&prefs);
+}
+
 #[test]
 fn gpui_installed_actions_wait_for_detail_and_restore_the_library() {
     let _window = GPUI.lock().unwrap_or_else(PoisonError::into_inner);
     let state = Arc::new(Mutex::new(Fixture::installed().0));
-    let (prefs, rx) = open_probe(state.clone(), Target::Home);
+    let (prefs, rx) = open_library(&state);
     let next = || {
         rx.recv_timeout(Duration::from_secs(3))
             .expect("未收到偏好命令")
@@ -260,16 +584,11 @@ fn gpui_installed_actions_wait_for_detail_and_restore_the_library() {
         state.lock().unwrap().detail = id.map(Arc::from);
         refresh_form(&prefs, &state);
     };
-    probe(&prefs, |p, w, cx| {
-        w.resize(size(px(880.), px(620.)));
-        p.navigate(Page::Plugins, w, cx);
-    });
-    frame(&prefs);
     // 用真实排版下的开关、告警和卡体命中验证三者互斥。只浏览卡片时没有选择或预览请求。
-    click(&prefs, 502., 153.);
+    click(&prefs, 502., 209.);
     assert!(matches!(next(), Command::Enable(id, false) if &*id == "battery"));
     assert!(probe(&prefs, |p, _, _| p.plugins.selected.is_none()));
-    click(&prefs, 809., 232.);
+    click(&prefs, 809., 288.);
     assert!(matches!(next(), Command::Select(Some(id)) if &*id == "devices"));
     detail(Some("devices"));
     // 从返回入口经总开关到更多操作。告警直达诊断，不应先请求渠道预览。
@@ -279,7 +598,7 @@ fn gpui_installed_actions_wait_for_detail_and_restore_the_library() {
     assert!(matches!(next(), Command::Reload(id) if &*id == "devices"));
     press(&prefs, "escape");
     assert!(matches!(next(), Command::Select(None)));
-    click(&prefs, 332., 176.);
+    click(&prefs, 332., 232.);
     assert!(matches!(next(), Command::Select(Some(id)) if &*id == "battery"));
     // 后台暂时仍回传上一插件的详情，不能展示默认值或允许编辑。
     assert!(probe(&prefs, |p, _, _| p.fields.edits.is_empty()));
@@ -312,8 +631,8 @@ fn gpui_installed_actions_wait_for_detail_and_restore_the_library() {
     // 单列搜索命中四张卡，从底部反向 Tab 到最后一张，返回应保留过滤结果、滚动和卡体焦点。
     probe(&prefs, |_, w, _| w.resize(size(px(760.), px(480.))));
     frame(&prefs);
-    let full = probe(&prefs, |p, _, _| p.plugins.library.max_offset().y);
-    click(&prefs, 330., 88.);
+    let full = probe(&prefs, |p, _, _| p.plugins.library().max_offset().y);
+    click(&prefs, 330., 144.);
     press(&prefs, "e");
     let search = probe(&prefs, |_, w, cx| w.focused(cx).unwrap());
     press(&prefs, "enter");
@@ -329,7 +648,7 @@ fn gpui_installed_actions_wait_for_detail_and_restore_the_library() {
     press(&prefs, "shift-tab");
     let position = || {
         probe(&prefs, |p, w, cx| {
-            let library = &p.plugins.library;
+            let library = p.plugins.library();
             // 分数缩放下复排会产生浮点尾差，按实际绘制的设备像素比较位置。
             (
                 w.pixel_snap(library.offset().y),
@@ -419,12 +738,21 @@ fn gpui_scan_preserves_diagnostics_and_health_reveals_rejected_files() {
         plugin.preview = false;
     }
     scanned.detail = Some("timer".into());
-    scanned.rejected = (0..6)
-        .map(|i| PluginHealth::Unloaded {
-            path: format!("broken-{i}.lua").into(),
-            reason: "Header 缺失".into(),
-        })
-        .collect();
+    scanned.dev_root = Some(r"C:\Island Test\plugins".into());
+    scanned.rejected = [
+        r"C:\Island Test\cache\init.lua",
+        r"C:\Island Test\plugins\config.toml",
+        r"C:\Island Test\plugins\..\cache\init.lua",
+        r"C:\Island Test\plugins\broken-0.lua",
+        r"C:\Island Test\plugins\broken-1.lua",
+        r"C:\Island Test\plugins\broken-2.lua",
+    ]
+    .into_iter()
+    .map(|path| PluginHealth::Unloaded {
+        path: path.into(),
+        reason: "Header 缺失".into(),
+    })
+    .collect();
     *state.lock().unwrap() = scanned;
     probe(&prefs, |_, w, _| w.resize(size(px(760.), px(480.))));
     refresh_form(&prefs, &state);
@@ -445,7 +773,7 @@ fn gpui_scan_preserves_diagnostics_and_health_reveals_rejected_files() {
         if let Some(page) = from {
             probe(&prefs, move |p, w, cx| {
                 p.navigate(page, w, cx);
-                p.plugins.library.set_offset(Default::default());
+                p.plugins.library().set_offset(Default::default());
                 cx.notify();
             });
             frame(&prefs);
@@ -458,11 +786,11 @@ fn gpui_scan_preserves_diagnostics_and_health_reveals_rejected_files() {
         }
         assert!(probe(&prefs, |p, _, _| p.page == Page::Plugins
             && p.plugins.selected.is_none()
-            && p.plugins.library.offset().y < px(0.)));
-        // 屏外按键会被裁剪守卫拦截。折叠、展开后下一项必须是第一份文件。
-        let expanded = probe(&prefs, |p, _, _| p.plugins.library.max_offset().y);
+            && p.plugins.library().offset().y < px(0.)));
+        // 跳过受管缓存、配置文件和越界路径，首个源码入口只能是开发目录里的 Lua 文件。
+        let expanded = probe(&prefs, |p, _, _| p.plugins.library().max_offset().y);
         press(&prefs, "enter");
-        assert!(probe(&prefs, |p, _, _| p.plugins.library.max_offset().y) < expanded);
+        assert!(probe(&prefs, |p, _, _| p.plugins.library().max_offset().y) < expanded);
         for key in ["space", "tab", "enter"] {
             press(&prefs, key);
         }

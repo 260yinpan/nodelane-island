@@ -1,12 +1,12 @@
-use super::{Panel, button, caption, card, column, heading, key, overview::capsule, row, title};
+use super::{Panel, button, caption, card, column, heading, overview::capsule, row, title};
 use gpui::{prelude::*, *};
 use gpui_component::{Disableable, ElementExt, button::ButtonVariants, switch::Switch};
 use island_core::{
     Hotkey, HotkeyConfig, MonitorPolicy, ReducedMotionPolicy,
     hotkey::HotkeyError,
-    prefs::window::{Command, DirectoryEdit, Open},
+    prefs::window::{Command, Open},
 };
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 impl Panel {
     pub(super) fn environment(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -155,7 +155,7 @@ impl Panel {
                     if self.advanced {
                         "收起高级设置"
                     } else {
-                        "高级设置 · 目录与版本"
+                        "高级设置 · 配置与版本"
                     },
                 )
                 .ghost()
@@ -164,7 +164,7 @@ impl Panel {
                     cx.notify();
                 })),
             )
-            .when(self.advanced, |d| d.child(self.directories(cx)))
+            .when(self.advanced, |d| d.child(self.advanced_settings(cx)))
     }
 
     fn switch_row(
@@ -340,73 +340,10 @@ impl Panel {
         }
     }
 
-    fn directories(&self, cx: &Context<Self>) -> Div {
+    fn advanced_settings(&self, cx: &Context<Self>) -> Div {
         let c = self.colors;
         let env = &self.snapshot.environment;
-        let locked = self.snapshot.config_error.is_some();
-        // 目录操作按路径定位。重复行不能区分，避免热改后误操作剩余的同名行。
-        let mut counts = HashMap::<_, usize>::new();
-        for path in &env.plugin_dirs {
-            *counts.entry(path).or_default() += 1;
-        }
-        let paths = std::iter::once(&env.default_dir).chain(&env.plugin_dirs);
         column()
-            .child(heading("插件目录与配置入口"))
-            .child(caption(
-                c,
-                "随包插件优先，其次按下列目录顺序加载。同 ID 冲突见「插件」中的未加载文件。",
-            ))
-            .children(paths.enumerate().map(|(i, path)| {
-                let id = key((i, path));
-                let duplicate = i != 0 && counts[path] > 1;
-                let mut controls = row().child(self.action(
-                    ("open-dir", id),
-                    "打开目录",
-                    Command::Open(Open::Directory(path.clone())),
-                    cx,
-                ));
-                if i == 0 {
-                    controls = controls.child(caption(
-                        c,
-                        if env.luals_synced {
-                            "默认目录 · LuaLS 类型定义已同步"
-                        } else {
-                            "默认目录 · LuaLS 类型定义待同步"
-                        },
-                    ));
-                } else {
-                    controls = controls.child(div().flex_1()).children(
-                        [
-                            ("上移", i > 1, DirectoryEdit::MoveUp(path.clone())),
-                            (
-                                "下移",
-                                i < env.plugin_dirs.len(),
-                                DirectoryEdit::MoveDown(path.clone()),
-                            ),
-                            ("移除", true, DirectoryEdit::Remove(path.clone())),
-                        ]
-                        .into_iter()
-                        .map(|(label, enabled, edit)| {
-                            let remove = matches!(edit, DirectoryEdit::Remove(_));
-                            self.action((label, id), label, Command::PluginDirs(edit), cx)
-                                .when(remove, |b| b.danger().outline())
-                                .disabled(locked || duplicate || !enabled)
-                        }),
-                    );
-                }
-                card(c)
-                    .child(super::theme::mono(div()).child(path.to_string_lossy().into_owned()))
-                    .child(controls)
-                    .when(duplicate, |d| {
-                        d.child(
-                            caption(c, "目录重复，请在 config.toml 中去重。").text_color(c.warning),
-                        )
-                    })
-            }))
-            .child(
-                self.action("add-dir", "添加目录…", Command::AddDirectory, cx)
-                    .disabled(locked),
-            )
             .child(
                 row().children(
                     [

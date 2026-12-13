@@ -43,7 +43,7 @@ static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 fn execution_time() -> (Instant, u64) {
     let epoch = *EPOCH;
     let now = Instant::now();
-    // Reserve zero for a VM that is waiting in its pump or in an official library.
+    // 零值表示 VM 正在消息泵中等待，或原生模块已暂停看门狗计时。
     (now, 1 + (now - epoch).as_millis() as u64)
 }
 
@@ -346,35 +346,17 @@ pub(crate) struct Modules {
 
 struct Module {
     library: Owned<HMODULE>,
-    shadow: Option<(Rc<Assembly>, String)>,
+    context: Rc<Assembly>,
+    alias: String,
 }
 
 impl Modules {
-    fn load(&self, source: &Path, native_root: &Path, lib_dir: &Path) -> mlua::Result<Rc<Module>> {
+    fn load(&self, source: &Path, native_root: &Path) -> mlua::Result<Rc<Module>> {
         // Windows resolves the caller's casing to the same file for require and ffi.load.
         let path = fs::canonicalize(source)?;
         if let Some(module) = self.loaded.borrow().get(&path) {
             return Ok(module.clone());
         }
-        // A shipped DLL can be reached through a junction in lib_dir or a custom cpath.
-        let shipped = std::path::absolute(source)?.starts_with(lib_dir)
-            || lib_dir
-                .canonicalize()
-                .is_ok_and(|lib| path.starts_with(lib));
-        let module = if shipped {
-            Module {
-                library: load_library(&path)?,
-                shadow: None,
-            }
-        } else {
-            self.load_shadow(&path, native_root)?
-        };
-        let module = Rc::new(module);
-        self.loaded.borrow_mut().insert(path, module.clone());
-        Ok(module)
-    }
-
-    fn load_shadow(&self, path: &Path, native_root: &Path) -> mlua::Result<Module> {
         let dir = path
             .parent()
             .ok_or_else(|| io::Error::other("missing Native Module directory"))?;
@@ -400,10 +382,13 @@ impl Modules {
         })?;
         let library = context.with(|| load_library(&binding.path))?;
         let alias = binding.alias.clone();
-        Ok(Module {
+        let module = Rc::new(Module {
             library,
-            shadow: Some((context, alias)),
-        })
+            context,
+            alias,
+        });
+        self.loaded.borrow_mut().insert(path, module.clone());
+        Ok(module)
     }
 }
 
@@ -633,7 +618,7 @@ impl Drop for Assembly {
 }
 
 // 默认模板整体匹配，目录里的分号与 \\?\ 前缀都是字面量。插件在前后添加的模板仍按顺序查找。
-fn module_file(mut paths: &str, defaults: &[String; 2], name: &str) -> Result<PathBuf, String> {
+fn module_file(mut paths: &str, defaults: &[String], name: &str) -> Result<PathBuf, String> {
     let search = name.replace(['.', '/'], r"\");
     let mut missing = String::new();
     while !paths.is_empty() {
@@ -663,7 +648,6 @@ pub(crate) fn install_loaders(
     package: Table,
     source: &Path,
     dir: &Path,
-    lib_dir: &Path,
     modules: &Rc<Modules>,
 ) -> mlua::Result<()> {
     let loaders: Table = package.get("loaders")?;
@@ -692,14 +676,14 @@ pub(crate) fn install_loaders(
             }
         })?,
     )?;
-    let default_cpath = [dir, lib_dir].map(|root| root.join("?.dll").display().to_string());
-    package.set("cpath", default_cpath.join(";"))?;
+    // 原生模块默认只从本代目录加载；插件仍可显式改写 package.cpath。
+    let default_cpath = dir.join("?.dll").display().to_string();
+    package.set("cpath", default_cpath.as_str())?;
     let ffi: Table = package.get::<Table>("loaded")?.get("ffi")?;
     let load: Function = ffi.get("load")?;
     let native_dir = dir.to_owned();
     let canonical_dir = fs::canonicalize(dir).unwrap_or_else(|_| native_dir.clone());
     let ffi_root = canonical_dir.clone();
-    let ffi_lib_dir = lib_dir.to_owned();
     let ffi_modules = modules.clone();
     ffi.set(
         "load",
@@ -712,11 +696,9 @@ pub(crate) fn install_loaders(
                     || path.is_absolute()
                         && fs::canonicalize(path).is_ok_and(|p| p.starts_with(&ffi_root))
                 {
-                    let module = ffi_modules.load(path, &ffi_root, &ffi_lib_dir)?;
-                    if let Some((context, alias)) = &module.shadow {
-                        args[0] = Value::String(lua.create_string(alias)?);
-                        return context.with(|| load.call::<Value>(args));
-                    }
+                    let module = ffi_modules.load(path, &ffi_root)?;
+                    args[0] = Value::String(lua.create_string(&module.alias)?);
+                    return module.context.with(|| load.call::<Value>(args));
                 }
             }
             load.call(args)
@@ -728,8 +710,7 @@ pub(crate) fn install_loaders(
         let package = package.clone();
         let modules = modules.clone();
         let native_root = canonical_dir.clone();
-        let lib_dir = lib_dir.to_owned();
-        let default_cpath = default_cpath.clone();
+        let default_cpath = [default_cpath.clone()];
         loaders.raw_set(
             index,
             lua.create_function(move |lua, name: mlua::LuaString| {
@@ -754,7 +735,7 @@ pub(crate) fn install_loaders(
                     Ok(file) => file,
                     Err(detail) => return lua.create_string(detail).map(Value::String),
                 };
-                let module = modules.load(&path, &native_root, &lib_dir)?;
+                let module = modules.load(&path, &native_root)?;
                 // Lua 5.1 strips the prefix through the first '-' and translates dots to underscores.
                 let suffix = module_name
                     .split_once('-')
@@ -777,10 +758,7 @@ pub(crate) fn install_loaders(
                 let bytecode = CString::new(format!("luaJIT_BC_{suffix}")).into_lua_err()?;
                 // SAFETY: The cached library and the NUL-terminated export name are both live.
                 if unsafe { GetProcAddress(*module.library, PCSTR(bytecode.as_ptr().cast())) }.is_some() {
-                    return match &module.shadow {
-                        Some((context, _)) => context.with(|| original.call(name)),
-                        None => original.call(name),
-                    };
+                    return module.context.with(|| original.call(name));
                 }
                 let path = path.display();
                 if root {

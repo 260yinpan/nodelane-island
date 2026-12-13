@@ -1,11 +1,7 @@
 use super::support::*;
 use island_core::activity::{ActivityId, ChannelPolicy, HostCommand, InterruptionLevel, Residency};
 use island_script::{PluginHost, discover};
-use std::{
-    fs,
-    path::Path,
-    time::{Duration, SystemTime},
-};
+use std::{fs, path::Path};
 
 pub(super) fn entry(id: &str, sections: &str, body: &str) -> String {
     format!(
@@ -19,119 +15,43 @@ fn write_entry(path: &Path, id: &str) {
 }
 
 #[test]
-fn installs_luals_restores_stale_files_and_preserves_identical_files() {
+fn discovers_only_development_entries_and_keeps_the_first_valid_id() {
     let f = Fixture::new();
-    let root = f.dir.join("first launch");
-    let plugins = root.join("plugins");
-    let sdk = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/lua");
-    let files = [
-        "island.d.lua",
-        "island/presentation.lua",
-        "island/http.d.lua",
-        "island/process.d.lua",
-        "island/utf8.d.lua",
-        "island/media.d.lua",
-        "island/power.d.lua",
-        "island/devices.d.lua",
-    ];
-    let found = discover(&root).unwrap();
-    assert!(found.plugins.is_empty());
-    assert_eq!(found.idle_visible, None);
-
-    let luarc = plugins.join(".luarc.json");
-    let config = fs::read_to_string(&luarc).unwrap();
-    let compact: String = config.split_whitespace().collect();
-    assert!(compact.contains(r#""runtime.version":"LuaJIT""#));
-    assert!(compact.contains(r#""workspace.library":[".island"]"#));
-    assert!(compact.contains(r#""workspace.checkThirdParty":false"#));
-    let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
-    let mut paths = vec![luarc.clone()];
-    for name in files {
-        let path = plugins.join(".island").join(name);
-        assert_eq!(fs::read(&path).unwrap(), fs::read(sdk.join(name)).unwrap());
-        paths.push(path);
-    }
-    for path in &paths {
-        fs::File::options()
-            .write(true)
-            .open(path)
-            .unwrap()
-            .set_modified(stamp)
-            .unwrap();
-    }
-    discover(&root).unwrap();
-    for path in &paths {
-        assert_eq!(
-            path.metadata().unwrap().modified().unwrap(),
-            stamp,
-            "{path:?}"
-        );
-    }
-
-    let custom = b"{\r\n  \"diagnostics.globals\": [\"local_api\"]\r\n}\r\n";
-    fs::write(&luarc, custom).unwrap();
-    let http = plugins.join(".island/island/http.d.lua");
-    fs::write(&http, "-- stale").unwrap();
-    assert!(discover(&root).unwrap().luals_synced);
-    assert_eq!(fs::read(luarc).unwrap(), custom);
-    assert_eq!(
-        fs::read(http).unwrap(),
-        fs::read(sdk.join("island/http.d.lua")).unwrap()
-    );
-}
-
-#[test]
-fn scans_only_entries_in_each_root_and_keeps_the_first_valid_id() {
-    let f = Fixture::new();
-    let default = f.dir.join("plugins");
-    let relative = f.dir.join("开发目录");
-    let absolute = f.dir.join("absolute dir");
-    write_entry(&default.join("b.lua"), "dup");
+    let plugins = f.dir.join("plugins");
+    write_entry(&plugins.join("b.lua"), "dup");
     fs::write(
-        default.join("a.lua"),
+        plugins.join("a.lua"),
         entry("dup", "", "").replace(
             "@name Test",
             "@name Test\n@author\n@description -- optional",
         ),
     )
     .unwrap();
-    write_entry(&default.join(".hidden.LUA"), "dot-file");
-    write_entry(&default.join(".hidden/init.lua"), "dot-dir");
-    write_entry(&default.join("helpers/nested.lua"), "nested");
-    write_entry(&default.join("helper.txt"), "non-lua");
-    write_entry(&relative.join("aa.lua"), "dup");
-    write_entry(&relative.join("some dir/init.lua"), "directory");
-    write_entry(&relative.join("some dir/helper.lua"), "non-entry");
-    write_entry(&absolute.join("one.LUA"), "absolute");
-    let absolute_value = toml::Value::String(absolute.to_str().unwrap().into());
-    fs::write(
-        f.dir.join("config.toml"),
-        format!("plugin_dirs = ['missing', '开发目录', {absolute_value}, 'plugins']\n"),
-    )
-    .unwrap();
+    write_entry(&plugins.join(".hidden.LUA"), "dot-file");
+    write_entry(&plugins.join(".hidden/init.lua"), "dot-dir");
+    write_entry(&plugins.join("helpers/nested.lua"), "nested");
+    write_entry(&plugins.join("helper.txt"), "non-lua");
+    write_entry(&plugins.join("开发 目录/init.lua"), "directory");
+    write_entry(&plugins.join("开发 目录/helper.lua"), "non-entry");
+    write_entry(&plugins.join("one.LUA"), "single");
 
     let found = discover(&f.dir).unwrap();
     assert_eq!(found.plugins.len(), 3, "{:?}", found.plugins);
-    assert_eq!(found.rejected.len(), 2);
-    for (diagnostic, rejected) in found
-        .rejected
-        .iter()
-        .zip([default.join("b.lua"), relative.join("aa.lua")])
-    {
-        assert_eq!(diagnostic.path, rejected);
-        assert_eq!(diagnostic.line, Some(3));
-        assert!(diagnostic.reason.contains("@id dup 冲突"));
-        assert!(
-            diagnostic
-                .reason
-                .contains(default.join("a.lua").to_str().unwrap())
-        );
-        assert!(!diagnostic.retains_source(&diagnostic.path));
-    }
+    assert_eq!(found.rejected.len(), 1);
+    let diagnostic = &found.rejected[0];
+    assert_eq!(diagnostic.path, plugins.join("b.lua"));
+    assert_eq!(diagnostic.line, Some(3));
+    assert!(diagnostic.reason.contains("@id dup 冲突"));
+    assert!(
+        diagnostic
+            .reason
+            .contains(plugins.join("a.lua").to_str().unwrap())
+    );
+    assert!(!diagnostic.retains_source(&diagnostic.path));
     for (id, source) in [
-        ("dup", default.join("a.lua")),
-        ("directory", relative.join("some dir/init.lua")),
-        ("absolute", absolute.join("one.LUA")),
+        ("dup", plugins.join("a.lua")),
+        ("directory", plugins.join("开发 目录/init.lua")),
+        ("single", plugins.join("one.LUA")),
     ] {
         let plugin = found.plugins.iter().find(|p| p.id == id).unwrap();
         assert!(plugin.source.is_absolute());
@@ -152,10 +72,6 @@ fn scans_only_entries_in_each_root_and_keeps_the_first_valid_id() {
             plugin.policy.channels["alert"],
             ChannelPolicy::DEFAULT_ALERT
         );
-    }
-    for dir in [relative, absolute] {
-        assert!(!dir.join(".island").exists());
-        assert!(!dir.join(".luarc.json").exists());
     }
 }
 
@@ -306,7 +222,7 @@ unknown = "private"
     assert_eq!(channel.break_fullscreen, Some(true));
 
     fs::write(source, "island.activity { id = 'replaced' }").unwrap();
-    let mut host = PluginHost::new(&f.dir.join("lib")).unwrap();
+    let mut host = PluginHost::new().unwrap();
     // SAFETY: The discovered source only inspects fixture Settings and publishes an Activity.
     unsafe { host.load(plugin, None) }.unwrap();
     match next(&host) {
@@ -349,6 +265,10 @@ fn rejects_bad_headers_without_executing_them_and_continues_with_other_plugins()
         ("no-api", valid.replace("@api 1\n", "")),
         ("old-api", valid.replace("@api 1", "@api 0")),
         ("future-api", valid.replace("@api 1", "@api 2")),
+        (
+            "future-host",
+            valid.replace("@api 1", "@api 1\n@min_host 99.0.0"),
+        ),
         (
             "bad-end",
             valid.replace("==/IslandPlugin==", "==IslandPlugin=="),
@@ -474,7 +394,7 @@ fn malformed_global_configuration_reports_its_path() {
     let f = Fixture::new();
     let path = f.dir.join("config.toml");
     for invalid in [
-        "plugin_dirs = [",
+        "idle_visible = [",
         "monitor_policy = 1",
         "reduced_motion = 'auto'",
         "fullscreen_hide = 'false'",

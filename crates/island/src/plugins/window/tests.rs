@@ -1,4 +1,5 @@
 use super::*;
+use crate::config_writer::update_file;
 use crate::plugins::{
     Request, Services,
     tests::{isolated_installation, start_runtime},
@@ -139,14 +140,14 @@ fn global_trial_across_reload(window: &mut Window, source: &std::path::Path) -> 
     assert_eq!(window.snapshot().trial_error, failed.trial_error);
 
     // 全局页没有选中插件，补齐原本返回 nil 的渠道后也应能再次试发。
-    fs::write(
-        source,
-        PLUGIN.replace(
+    // 发现期间读取句柄禁止原地写入，模拟编辑器用完整新文件原子替换源码和配置。
+    update_file(source, |_| {
+        Ok(Some(PLUGIN.replace(
             r#"if r.channel == "empty" or r.channel == "unavailable" then return nil end"#,
             r#"if r.channel == "empty" then return nil end
                if r.channel == "unavailable" then return alert("已支持") end"#,
-        ),
-    )?;
+        )))
+    })?;
     let loaded = until(window, |s| {
         s.plugins[0].generation != old && s.plugins[0].preview
     });
@@ -208,11 +209,12 @@ fn stale_secret_commands(
         expected_slot.origin = "other".into();
     }
     assert!(window.command(stale).unwrap_err().contains("来源已变更"));
-    let text = fs::read_to_string(config)?;
-    fs::write(
-        config,
-        format!("{text}[plugins.{plugin}.settings]\ntoken = \"other\"\n"),
-    )?;
+    update_file(config, |bytes| {
+        let text = std::str::from_utf8(bytes)?;
+        Ok(Some(format!(
+            "{text}[plugins.{plugin}.settings]\ntoken = \"other\"\n"
+        )))
+    })?;
     reject(window, from_header)?;
     window.dispatch(Command::Select(Some(plugin.into())))?;
     until(window, |s| {
@@ -275,6 +277,7 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
             && s.plugins.iter().any(|p| p.id.as_ref() == credential_plugin)
     });
     assert_eq!(first.plugins[0].health, PluginHealth::Running);
+    assert_eq!(first.dev_root, Some(dir.join("plugins")));
     assert!(first.detail.is_none() && first.session.is_none());
     assert!(
         first
@@ -285,7 +288,6 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     assert!(
         matches!(first.rejected.as_ref(), [PluginHealth::Unloaded{reason, ..}] if reason.contains("行"))
     );
-    assert_eq!(first.environment.default_dir, dir.join("plugins"));
     assert!(first.plugins[0].dynamic_preferences);
     assert_eq!(window.handles().len(), 1);
     // 普通诊断刷新沿用失败事件；相同文案的下一次异步写入失败必须单独通知。
@@ -657,7 +659,7 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
         plugin["channels"]["second"]["resident"].as_str(),
         Some("on_demand")
     );
-    fs::write(&config, "# broken\nbad = ]\n")?;
+    update_file(&config, |_| Ok(Some("# broken\nbad = ]\n".into())))?;
     let locked = until(&mut window, |s| {
         s.config_error
             .as_ref()
@@ -802,69 +804,139 @@ island.activity { id = "implicit" }
 }
 
 #[test]
-fn directory_commands_use_latest_config() -> Result<()> {
-    use island_core::prefs::window::DirectoryEdit;
-    use std::os::windows::fs::OpenOptionsExt;
-
+fn imported_package_hot_reloads_after_install_and_unloads_on_uninstall() -> Result<()> {
+    use island_core::prefs::store::{Action, Status};
     isolated_window(|controls, dir| {
-        let config = dir.join("config.toml");
-        fs::write(&config, "plugin_dirs = ['A', 'B', 'C']")?;
+        // 已卸载插件可能留下停用覆盖；再次主动安装要启用，但仍保留用户的排序。
+        fs::write(
+            dir.join("config.toml"),
+            "plugin_sources=[]\n[plugins.probe]\nenabled=false\npriority=42\n",
+        )?;
+        let input = dir.join("probe.lua");
+        let path = dir.join("probe.island");
+        let pack = |version: &str, script: &str, seed: u8| -> Result<()> {
+            fs::write(
+                &input,
+                format!(
+                    "--[[\n==IslandPlugin==\n@id probe\n@name 计时\n@version {version}\n@api 1\n==/IslandPlugin==\n]]\n{script}"
+                ),
+            )?;
+            fs::write(
+                &path,
+                island_script::package::pack(&input, &[seed; 32], |_| unreachable!())?,
+            )?;
+            Ok(())
+        };
         let runtime = Arc::new(start_runtime(|_| true)?);
         let mut window = Window::connect(controls, runtime.clone())?;
-        let snapshot = until(&mut window, |s| s.environment.plugin_dirs.len() == 3);
-
-        // 按钮绑定同一份旧快照，后台处理前用户又手写了一个目录。
-        let old = &snapshot.environment.plugin_dirs;
-        let remove_a = Command::PluginDirs(DirectoryEdit::Remove(old[0].clone()));
-        let remove_b = Command::PluginDirs(DirectoryEdit::Remove(old[1].clone()));
-        let up_c = Command::PluginDirs(DirectoryEdit::MoveUp(old[2].clone()));
-        fs::write(&config, "plugin_dirs = ['A', '手写', 'B', 'C']")?;
-        // 固定磁盘版本，确保后续命令消费的是待写编辑。
-        let pinned = fs::File::options().read(true).share_mode(1).open(&config)?;
-        let writer = &runtime.writers.config;
-        let dirs = || -> Result<Vec<PathBuf>> {
-            Ok(writer
-                .overrides()?
-                .remove("plugin_dirs")
-                .unwrap()
-                .try_into()?)
-        };
-        window.dispatch(remove_a.clone())?;
-        window.dispatch(remove_b)?;
-        assert_eq!(dirs()?, ["手写", "C"].map(PathBuf::from));
-        assert!(window.dispatch(remove_a.clone()).is_err());
-        window.dispatch(up_c.clone())?;
-        assert!(window.dispatch(up_c.clone()).is_err());
-
-        let extra = dir.join("新增");
-        fs::create_dir(&extra)?;
-        let add = |path| Command::PluginDirs(DirectoryEdit::Add(path));
-        window.dispatch(add(extra.clone()))?;
-        assert!(window.dispatch(add(extra.clone())).is_err());
-        assert!(window.dispatch(add(dir.join("plugins"))).is_err());
-        let expected = ["C".into(), "手写".into(), extra.clone()];
-        assert_eq!(dirs()?, expected);
-        let current = until(&mut window, |s| s.environment.plugin_dirs == expected);
-        window.dispatch(Command::PluginDirs(DirectoryEdit::MoveDown(
-            current.environment.plugin_dirs[0].clone(),
+        pack("1.0.0", "", 1)?;
+        window.dispatch(Command::Store(Action::Import(path.clone())))?;
+        let first = until(&mut window, |s| s.store.detail.is_some());
+        assert!(first.plugins.is_empty());
+        let item = first.store.detail.as_ref().unwrap();
+        assert_eq!(item.status, Status::Install);
+        assert_eq!(item.source, "probe.island");
+        window.dispatch(Command::Store(Action::Install(item.ticket.clone())))?;
+        let installed = until(&mut window, |s| {
+            s.plugins.first().is_some_and(|p| p.health.running())
+                && s.store
+                    .detail
+                    .as_ref()
+                    .is_some_and(|d| d.status == Status::Installed)
+        });
+        let origin = installed.plugins[0].origin.clone();
+        for (v, body) in [("1.1.0", "error('初始化失败')"), ("1.2.0", "")] {
+            pack(v, body, 2)?;
+            window.dispatch(Command::Store(Action::Import(path.clone())))?;
+            let preview = until(&mut window, |s| {
+                s.store.detail.as_ref().is_some_and(|d| d.version == v)
+            });
+            let next = preview.store.detail.as_ref().unwrap();
+            assert_eq!(next.status, Status::Update);
+            window.dispatch(Command::Store(Action::Install(next.ticket.clone())))?;
+            if !body.is_empty() {
+                let failed = until(&mut window, |s| {
+                    s.store.detail.as_ref().is_some_and(|d| d.status == Status::Installed && d.installed.as_deref() == Some(v))
+                        && s.plugins.first().is_some_and(|p| matches!(&p.health, PluginHealth::Fatal { error } if error.contains("初始化失败")))
+                });
+                assert_eq!(failed.plugins[0].version, v);
+                assert_ne!(failed.plugins[0].origin, origin);
+                assert!(failed.store.detail.as_ref().unwrap().error.is_none());
+            }
+        }
+        let updated = until(&mut window, |s| {
+            s.plugins
+                .first()
+                .is_some_and(|p| p.version == "1.2.0" && p.health.running())
+        });
+        assert_ne!(updated.plugins[0].origin, origin);
+        window.dispatch(Command::Enable("probe".into(), false))?;
+        until(&mut window, |s| {
+            s.plugins.first().is_some_and(|p| !p.health.running())
+        });
+        pack("1.3.0", "error('停用时不得运行')", 2)?;
+        window.dispatch(Command::Store(Action::Import(path.clone())))?;
+        let saved = until(&mut window, |s| {
+            s.store
+                .detail
+                .as_ref()
+                .is_some_and(|d| d.version == "1.3.0")
+        });
+        window.dispatch(Command::Store(Action::Install(
+            saved.store.detail.as_ref().unwrap().ticket.clone(),
         )))?;
-        drop(pinned);
-        writer.flush()?;
-        assert_eq!(dirs()?, ["手写".into(), "C".into(), extra]);
-
-        // 旧按钮遇到重复路径不能任选一行；重复行自身也不能绑定可能误投的命令。
-        fs::write(&config, "plugin_dirs = ['A', 'C', 'A', 'C']")?;
-        assert!(window.dispatch(remove_a).is_err());
-        assert!(window.dispatch(up_c).is_err());
-        let repeated = until(&mut window, |s| s.environment.plugin_dirs.len() == 4);
-        assert!(
-            window
-                .dispatch(Command::PluginDirs(DirectoryEdit::Remove(
-                    repeated.environment.plugin_dirs[0].clone()
-                )))
-                .is_err()
+        let stopped = until(&mut window, |s| {
+            s.plugins
+                .first()
+                .is_some_and(|p| p.version == "1.3.0" && p.health == PluginHealth::Disabled)
+        });
+        assert_eq!(stopped.store.detail.as_ref().unwrap().error, None);
+        window.dispatch(Command::Store(Action::Uninstall("probe".into())))?;
+        until(&mut window, |s| {
+            s.store.managed.is_empty() && s.plugins.is_empty()
+        });
+        assert!(input.exists() && path.exists());
+        let config = runtime.writers.config.overrides()?;
+        assert_eq!(
+            config["plugins"]["probe"]["priority"].as_integer(),
+            Some(42)
         );
-        assert!(!writer.flush()?);
+        assert_eq!(config["plugins"]["probe"]["enabled"].as_bool(), Some(false));
+        drop(window);
+        Arc::into_inner(runtime).unwrap().supervisor.shutdown()?;
+        Ok(())
+    })
+}
+
+#[test]
+fn source_commands_preserve_manual_edits_and_an_explicit_empty_list() -> Result<()> {
+    use island_core::prefs::store::Action;
+    isolated_window(|controls, dir| {
+        let config = dir.join("config.toml");
+        fs::write(
+            &config,
+            "plugin_sources = [{ name='开发源', url='http://127.0.0.1:1', enabled=false }]",
+        )?;
+        let runtime = Arc::new(start_runtime(|_| true)?);
+        let mut window = Window::connect(controls, runtime.clone())?;
+        let snapshot = until(&mut window, |s| {
+            !s.store.sources.is_empty() && !s.store.busy
+        });
+        let url = snapshot.store.sources[0].url.clone();
+        assert_eq!(url, "http://127.0.0.1:1/v3/index.json");
+        update_file(&config, |_| {
+            Ok(Some("# 手写字段\nidle_visible = false\nplugin_sources = [{name='重命名', url='http://127.0.0.1:1', enabled=false}]".into()))
+        })?;
+        window.dispatch(Command::Store(Action::RemoveSource(url)))?;
+        until(&mut window, |s| s.store.sources.is_empty() && !s.store.busy);
+        let saved = fs::read_to_string(&config)?;
+        assert!(saved.starts_with("# 手写字段\nidle_visible = false"));
+        assert!(
+            saved.parse::<toml::Table>()?["plugin_sources"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
         drop(window);
         Arc::into_inner(runtime).unwrap().supervisor.shutdown()?;
         Ok(())

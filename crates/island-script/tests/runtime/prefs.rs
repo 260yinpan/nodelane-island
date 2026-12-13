@@ -428,7 +428,7 @@ float = { type="number", label="Float", default=1.5 }
             .map(|effective| effective[key].clone())
             .map_err(|e| e.to_string())
     });
-    let mut host = PluginHost::with_router(&f.dir.join("lib"), router).unwrap();
+    let mut host = PluginHost::with_router(router).unwrap();
     let spec = discover(&f.dir).unwrap().plugins.pop().unwrap();
     // SAFETY: The test owns the discovered source and all modules available to it.
     unsafe { host.load(spec, None) }.unwrap();
@@ -497,7 +497,7 @@ fn subview_opened_by_hot_settings_pins_displayed_values_across_partial_saves() {
         effective.extend(draft.settings);
         Ok(effective)
     });
-    let mut host = PluginHost::with_router(&f.dir.join("lib"), router).unwrap();
+    let mut host = PluginHost::with_router(router).unwrap();
     let spec = discover(&f.dir).unwrap().plugins.pop().unwrap();
     // SAFETY: 测试独占插件目录、脚本及可加载模块。
     unsafe { host.load(spec, None) }.unwrap();
@@ -565,7 +565,7 @@ fn set_and_reset_pause_the_watchdog_only_while_waiting_for_the_writer() {
         release.wait();
         value.ok_or_else(|| "reset refused by test writer".to_owned())
     });
-    let mut host = PluginHost::with_router(&f.dir.join("lib"), router).unwrap();
+    let mut host = PluginHost::with_router(router).unwrap();
     let spec = discover(&f.dir).unwrap().plugins.pop().unwrap();
     // SAFETY: This fixture owns the source and all reachable modules.
     unsafe { host.load(spec, None) }.unwrap();
@@ -961,7 +961,7 @@ fn reload_abandons_blocked_work_and_only_the_successor_can_publish_or_write() {
     "#.replace("ENTERED", &entered.raw().to_string()).replace("RELEASE", &release.raw().to_string()).replace("EXITED", &exited.raw().to_string()));
     let writer =
         PluginRouter::with_config_writer(|_, _, _| panic!("stale generation submitted a write"));
-    let mut host = PluginHost::with_router(&f.dir.join("lib"), writer).unwrap();
+    let mut host = PluginHost::with_router(writer).unwrap();
     let spec = discover(&f.dir).unwrap().plugins.pop().unwrap();
     // SAFETY: Only our test code is loaded from the temporary plugin directory.
     unsafe { host.load(spec, None) }.unwrap();

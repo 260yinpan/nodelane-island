@@ -3,7 +3,8 @@
 param(
     [Parameter(ParameterSetName = 'Signed')][string]$CertificateThumbprint,
     [Parameter(ParameterSetName = 'Signed')][string]$TimestampUrl,
-    [Parameter(ParameterSetName = 'Unsigned')][switch]$Unsigned
+    [Parameter(ParameterSetName = 'Unsigned')][switch]$Unsigned,
+    [string[]]$Plugins = @()
 )
 
 $ErrorActionPreference = 'Stop'
@@ -81,6 +82,15 @@ $stage = Join-Path $work 'payload'
 $notices = Join-Path $PSScriptRoot 'notices.ps1'
 if (!(Test-Path -LiteralPath $notices -PathType Leaf)) { throw "缺少许可生成脚本：$notices" }
 
+# 在切到仓库根之前按调用方目录解析；不展开通配符，也不扫描插件目录。
+$pluginPaths = @(foreach ($path in $Plugins) {
+    $item = Get-Item -LiteralPath $path -Force
+    if ($item -isnot [IO.FileInfo] -or $item.Extension -ne '.island' -or !$item.Length) {
+        throw "请选择非空的 .island 文件：$path"
+    }
+    $item.FullName
+})
+
 Push-Location -LiteralPath $root
 $encoding = [Console]::OutputEncoding
 $linkFlags = $env:_LINK_
@@ -102,11 +112,10 @@ try {
     $signTool = Get-Item (Join-Path $kits 'bin\*\x64\signtool.exe') |
         Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1 -ExpandProperty FullName
 
-    $libraries = 'utf8', 'http', 'process', 'media', 'power', 'devices'
-    $packages = foreach ($name in $libraries) { '-p'; "island-$name" }
     $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
     if ($LASTEXITCODE) { throw '无法读取 workspace 版本。' }
-    $version = ($metadata.packages | Where-Object name -eq 'island').version
+    $product = $metadata.packages | Where-Object name -eq 'island'
+    $version = $product.version
     $scriptId = ($metadata.packages | Where-Object name -eq 'island-script').id
     # 固定最终 rustc 参数，路径含空格也作为单个参数。PDB 仍保留在构建机，PE 只记录文件名。
     $env:ISLAND_PACKAGING = '1'
@@ -115,19 +124,22 @@ try {
         "--remap-path-prefix=$root=/island"
     ) -join [char]31
     $env:_LINK_ = "$linkFlags /PDBALTPATH:%_PDB%"
-    $messages = cargo build --release --locked --message-format=json-render-diagnostics -p island @packages
+    # 选了随包插件才构建校验工具，与宿主共用本次构建的版本和编译参数。
+    $extraTargets = @()
+    if ($pluginPaths.Count) { $extraTargets = '--bin', 'island-cli' }
+    $messages = cargo build --release --locked --message-format=json-render-diagnostics -p island --bin island @extraTargets
     if ($LASTEXITCODE) { throw '生产构建失败。' }
 
-    # 只认本次构建报告（包括 Cargo 判定可复用的产物），不扫描 release、deps 或旧的 lib/island。
+    # 只认本次构建报告（包括 Cargo 判定可复用的产物），不扫描输出目录或 PATH。
     $binaries = @{}
     foreach ($message in ($messages | ConvertFrom-Json)) {
         if ($message.reason -eq 'compiler-artifact') {
             if ($message.features -contains 'dev-tools') { throw "生产构建启用了 dev-tools：$($message.package_id)" }
-            if ($message.target.name -in 'island', 'island_win' -and $message.profile.debug_assertions) {
+            if ($message.target.name -in 'island', 'island-cli', 'island_script', 'island_win' -and $message.profile.debug_assertions) {
                 throw "生产构建启用了调试断言及开发入口：$($message.package_id)"
             }
-            if ($message.target.kind -contains 'bin' -or $message.target.kind -contains 'cdylib') {
-                foreach ($path in $message.filenames) { $binaries[[IO.Path]::GetFileName($path)] = $path }
+            if ($message.package_id -ceq $product.id -and $message.target.kind -contains 'bin') {
+                $binaries["$($message.target.name).exe"] = $message.executable
             }
         } elseif ($message.reason -eq 'build-script-executed' -and $message.package_id -eq $scriptId) {
             # 取 island-script 实际链接的那份 LuaJIT，而非上回运行留在宿主旁的副本。
@@ -136,27 +148,48 @@ try {
             $binaries['lua51.dll'] = Join-Path $link[0].Substring(7) 'lua51.dll'
         }
     }
+    if (!$binaries['island.exe']) { throw 'Cargo 未报告产物：island.exe' }
     $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($binaries['island.exe'])
     if ($info.FileVersion -cne $version -or $info.ProductVersion -cne $version) { throw "宿主版本应为 $version。" }
 
     $files = [Collections.Generic.List[string]]::new()
-    [void][IO.Directory]::CreateDirectory("$stage\lib\island")
-    [void][IO.Directory]::CreateDirectory("$stage\plugins")
+    $verified = @{}
+    [void][IO.Directory]::CreateDirectory($stage)
+    if ($pluginPaths.Count) {
+        $cli = $binaries['island-cli.exe']
+        if (!$cli) { throw 'Cargo 未报告产物：island-cli.exe' }
+        [void][IO.Directory]::CreateDirectory("$stage\plugins")
+        $ids = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        # 验签和兼容性由 CLI 负责；其标准输出只能是一个可直接作路径末段的规范文件名。
+        $number = '(?:0|[1-9][0-9]{0,9})'
+        $pluginName = "\A([a-z0-9]+(?:-[a-z0-9]+)*)-$number\.$number\.$number\.island\z"
+        $pending = "$work\verify.island"
+        foreach ($path in $pluginPaths) {
+            # 只验暂存副本。持有只读句柄到摘要生成，ZIP 回读时再与这份已验字节比对。
+            [IO.File]::Copy($path, $pending)
+            $stream = [IO.File]::OpenRead($pending)
+            try {
+                $result = @(& $cli verify $pending)
+                if ($LASTEXITCODE -ne 0 -or $result.Count -ne 1 -or $result[0] -cnotmatch $pluginName) {
+                    throw "随包插件校验失败或未返回规范文件名：$path"
+                }
+                if (!$ids.Add($Matches[1])) { throw "随包插件 ID 重复：$($Matches[1])" }
+                $name = "plugins/$($result[0])"
+                $verified[$name] = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash
+            } finally { $stream.Dispose() }
+            [IO.File]::Move($pending, (Join-Path $stage $name))
+            $files.Add($name)
+        }
+    }
+
     & $notices -OutputFile "$stage\THIRD-PARTY-NOTICES.txt"
     if (!$? -or !(Get-Item -LiteralPath "$stage\THIRD-PARTY-NOTICES.txt").Length) { throw '第三方许可生成失败或为空。' }
     $files.Add('THIRD-PARTY-NOTICES.txt')
-    foreach ($plugin in 'battery', 'devices', 'media', 'privacy', 'timer') {
-        $name = "plugins/$plugin.lua"
-        [IO.File]::Copy((Join-Path $root $name), (Join-Path $stage $name))
-        $files.Add($name)
-    }
 
-    $pe = [ordered]@{'island.exe' = 'island.exe'; 'lua51.dll' = 'lua51.dll'}
-    foreach ($name in $libraries) { $pe["lib/island/$name.dll"] = "island_$name.dll" }
-    foreach ($name in $pe.Keys) {
+    foreach ($name in 'island.exe', 'lua51.dll') {
         $dest = Join-Path $stage $name
-        if (!$binaries[$pe[$name]]) { throw "Cargo 未报告产物：$($pe[$name])" }
-        [IO.File]::Copy($binaries[$pe[$name]], $dest)
+        if (!$binaries[$name]) { throw "Cargo 未报告产物：$name" }
+        [IO.File]::Copy($binaries[$name], $dest)
         Copy-RequiredCrt $dest
         if (!$Unsigned) { Sign-ReleaseFile $dest }
         $files.Add($name)
@@ -166,7 +199,8 @@ try {
     $hashes = [ordered]@{}
     $files.Sort([StringComparer]::Ordinal)
     foreach ($name in $files) {
-        $hashes[$name] = (Get-FileHash -LiteralPath (Join-Path $stage $name) -Algorithm SHA256).Hash
+        $hashes[$name] = if ($verified.ContainsKey($name)) { $verified[$name] }
+                         else { (Get-FileHash -LiteralPath (Join-Path $stage $name) -Algorithm SHA256).Hash }
     }
     $manifest = [ordered]@{
         version = $version

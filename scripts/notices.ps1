@@ -6,7 +6,6 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $utf8 = [Text.UTF8Encoding]::new($false, $true)
 $target = 'x86_64-pc-windows-msvc'
-$products = 'island', 'island-utf8', 'island-http', 'island-process', 'island-media', 'island-power', 'island-devices'
 
 # Windows PowerShell 按控制台代码页解码管道，会损坏作者、仓库路径中的非 ASCII 字符。
 function Read-Tool($program, $arguments) {
@@ -32,11 +31,13 @@ function Read-Text($path) {
     return $text.TrimEnd()
 }
 
-# metadata 的工作区特性包含测试依赖。仅用它定位源码；发行图以七个根的 normal 边为准。
-$tree = Read-Tool cargo "tree --offline --locked --color never --target $target -e normal --prefix none -p $($products -join ' -p ')"
+# metadata 的工作区特性包含测试依赖。仅用它定位源码；发行图只取宿主的 normal 边。
+$tree = Read-Tool cargo "tree --offline --locked --color never --target $target -e normal --prefix none --format `"{p} [{f}]`" -p island"
 $wanted = @{}
 foreach ($line in $tree -split '\r?\n') {
     if (!$line) { continue }
+    # spdx 的 text 会内嵌许可全文，却不增加依赖；不能只靠包名和版本发现这项变化。
+    if ($line -cmatch '^spdx v\S+ \[.*\b(text|detection)\b') { throw "Review embedded SPDX data: $line" }
     if ($line -notmatch '^([\w-]+ v\S+)(?: .*)?$') { throw "Unexpected cargo tree line: $line" }
     $wanted[$Matches[1]] = $true
 }
@@ -47,7 +48,7 @@ foreach ($p in $metadata.packages) {
     if (!$wanted.ContainsKey($id)) { continue }
     if (!$wanted[$id]) { throw "Ambiguous package: $id" }
     $wanted[$id] = $false
-    if ($metadata.workspace_members -contains $p.id -and $p.name -in ($products + 'island-core' + 'island-script' + 'island-win')) { continue }
+    if ($metadata.workspace_members -contains $p.id -and $p.name -in 'island', 'island-core', 'island-script', 'island-win') { continue }
     if ($p.source -ne 'registry+https://github.com/rust-lang/crates.io-index' -or !$p.license) {
         throw "Review package source and license: $id"
     }
@@ -122,9 +123,9 @@ $sourceCredits = @(
     'accesskit', 'accesskit_consumer', 'accesskit_windows', 'arrayvec', 'enum-iterator', 'enum-iterator-derive',
     'euclid', 'flate2', 'float-cmp', 'html5ever', 'icu_provider', 'idna', 'image', 'kurbo', 'lock_api', 'log',
     'moxcms', 'nohash-hasher', 'num-traits', 'parking_lot', 'parking_lot_core', 'polycool', 'pxfm', 'rand',
-    'rand_chacha', 'rand_core', 'resvg', 'ryu', 'simplecss', 'spin', 'string_cache', 'svgtypes', 'tiny-skia',
+    'rand_chacha', 'rand_core', 'resvg', 'ring', 'ryu', 'simplecss', 'spin', 'string_cache', 'svgtypes', 'tiny-skia',
     'tiny-skia-path', 'toml', 'triomphe', 'unicode-bidi', 'unicode-id', 'unicode-script', 'unicode-segmentation',
-    'unicode-width', 'url', 'usvg', 'xml5ever', 'zerocopy', 'zerocopy-derive'
+    'unicode-width', 'untrusted', 'url', 'usvg', 'xml5ever', 'zerocopy', 'zerocopy-derive'
 )
 
 foreach ($id in $packages.Keys) {
@@ -143,7 +144,7 @@ foreach ($id in $packages.Keys) {
         $file = [IO.Path]::GetFileName($path)
         if ($file -notmatch '^((UN)?LICEN[CS]E|COPYRIGHT|COPYING|NOTICE|AUTHORS|THIRD[-_]PARTY)([-._]|$)') { continue }
         # OR 分支优先随附 MIT、BSD 或 Boost；AND 分支及独立声明须全部保留。
-        if ($file -like 'LICENSE-APACHE*' -and $p.license -ne 'Apache-2.0') {
+        if ($file -like 'LICENSE-APACHE*' -and $p.license -ne 'Apache-2.0' -and $p.name -ne 'native-tls') {
             $audit.Add($file)
             continue
         }
@@ -178,7 +179,9 @@ foreach ($id in $packages.Keys) {
         '^gpui-pre-d3d11$' {
             Add-Notice 'Slug - SlugPixelShader.hlsl adaptation (MIT)' "Copyright (c) 2017 Eric Lengyel`n`n$mit"
         }
+        '^base64ct$'        { Add-Excerpt 'src/lib.rs' 66 71 }
         '^color_quant$'     { Add-Excerpt 'src/lib.rs' 1 51 }
+        '^der$'             { Add-Excerpt 'src/datetime.rs' 4 6 }
         '^futures-channel$' { Add-Excerpt 'src/mpsc/queue.rs' 1 26 }
         '^granit-parser$' {
             foreach ($name in 'ChenYuheng-MIT', 'ChenYuheng-Apache', 'Ethiraric-MIT', 'Ethiraric-Apache') {
@@ -206,6 +209,8 @@ contain material derived from BSD and use the BSD 3-clause license.
             Add-Excerpt 'src/math/exp2f.rs' 3 25
             Add-Excerpt 'src/math/cbrt.rs' 1 5
         }
+        # native-tls 的 README 另提 BSD-like，包内未给出具体条款；保留原声明及其指向的两份许可。
+        '^native-tls$' { Add-Excerpt 'README.md' 103 107 }
         '^option-ext$' {
             # MPL 2.0 §3.2：直接附上可构建的源码，离线收件人也能取得原件。
             $index.Add("  Unmodified source under MPL-2.0 below; archive: https://crates.io/api/v1/crates/option-ext/$($p.version)/download")
@@ -215,17 +220,32 @@ contain material derived from BSD and use the BSD 3-clause license.
         }
         '^read-fonts$'   { Add-Excerpt 'data/glyphlist.txt' 1 38 }
         '^regex-syntax$' { Add-Notice 'Unicode tables' (Read-Text "$dir\src\unicode_tables\LICENSE-UNICODE") }
+        '^ring$' {
+            foreach ($file in 'src/polyfill/once_cell/LICENSE-APACHE', 'src/polyfill/once_cell/LICENSE-MIT', 'third_party/fiat/LICENSE') {
+                Add-Notice $file (Read-Text "$dir\$file")
+            }
+            Add-Excerpt 'src/polyfill/slice.rs' 1 23
+        }
+        '^schannel$'     { Add-Excerpt 'src/link.rs' 1 1 }
         '^schemars$'     { Add-Excerpt 'src/_private/regex_syntax.rs' 3 30 }
         '^serde_json$'   { Add-Excerpt 'src/lexical/mod.rs' 1 9 }
+        '^spdx$'         { Add-Excerpt 'src/identifiers.rs' 2 2 }
         '^tracing-core$' { Add-Notice 'src/spin/LICENSE' (Read-Text "$dir\src\spin\LICENSE") }
+        '^zlib-rs$'      { Add-Excerpt 'src/adler32/avx2.rs' 32 32 }
         '^zune-inflate$' { Add-Excerpt 'src/lib.rs' 1 5 }
     }
     if ($index.Count -eq $before) { throw "No license for $id in $dir" }
 
     if ($p.name -in $sourceCredits) {
         $credits = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
-        foreach ($file in [IO.Directory]::EnumerateFiles("$dir\src", '*.rs', 'AllDirectories')) {
-            foreach ($match in [regex]::Matches((Read-Text $file), '(?m)^[ \t/*!]+(Copyright (?:\(c\) |[12]).+)$')) {
+        $sources = [IO.Directory]::GetFiles("$dir\src", '*.rs', 'AllDirectories')
+        if ($p.name -eq 'ring') {
+            # C 代码及预生成汇编的独立署名还散见于头文件和 Perl 生成器。
+            $sources += [IO.Directory]::GetFiles("$dir\include", '*.h', 'AllDirectories')
+            $sources += [IO.Directory]::GetFiles("$dir\crypto", '*', 'AllDirectories') -cmatch '\.(c|h|inl|S|pl)$'
+        }
+        foreach ($file in $sources) {
+            foreach ($match in [regex]::Matches((Read-Text $file), '(?m)^[ \t/*!#]+((?:Portions )?Copyright (?:\(c\) |[12]).+)$')) {
                 [void]$credits.Add(($match.Groups[1].Value.Trim() -creplace ' See the( COPYRIGHT)?$', ''))
             }
         }
@@ -266,14 +286,14 @@ try {
 } finally {
     $sha.Dispose()
 }
-if ($digest -ne '5D6DC19097004540FDDC4983CEE135BE5D256ABE1BB49C569B1B7FE2D3142BD8') {
+if ($digest -ne 'B95BCCEB05C946834211847DA36E3C1040718822E81F5C13C161B4B68EF7DDB2') {
     throw "Release dependencies or notices changed. Check missing files and review docs/third-party.md. Input SHA256: $digest"
 }
 
 $header = @"
 Island - Third-party notices
 
-$target | $($products -join ', ')
+$target | island
 $($packages.Count) third-party Cargo packages (normal dependencies, including proc macros).
 The index gives upstream license declarations and authors or project links.
 [Tn] refers to the full text below. For alternative licenses, MIT is used

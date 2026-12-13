@@ -264,7 +264,7 @@ impl Panel {
                 .filter(move |ch| filter.includes(*ch))
                 .map(move |ch| (p, ch))
         });
-        page.child(self.channel_grid(channels, width >= px(524.), window, cx))
+        page.child(self.channel_grid(channels, super::theme::grid(width, 252.), window, cx))
     }
 
     pub fn plugin_channels(
@@ -274,22 +274,16 @@ impl Panel {
         cx: &mut Context<Self>,
     ) -> Div {
         let channels = p.channels(self.cards.highlight.as_ref()).map(|ch| (p, ch));
-        self.channel_grid(channels, false, window, cx)
+        self.channel_grid(channels, column().gap(px(20.)).flex_shrink_0(), window, cx)
     }
 
     fn channel_grid<'a>(
         &mut self,
         channels: impl Iterator<Item = (&'a Plugin, Channel<'a>)>,
-        double: bool,
+        mut grid: Div,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut grid = div()
-            .grid()
-            .grid_cols(if double { 2 } else { 1 })
-            .w_full()
-            .gap(px(20.))
-            .flex_shrink_0();
         let mut ids = Vec::new();
         for (plugin, channel) in channels {
             let id = ChannelId {

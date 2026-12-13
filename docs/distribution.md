@@ -2,7 +2,7 @@
 
 ## 构建 Windows 11 x64 ZIP
 
-在 Windows 11 x64（Build 22000+）上使用 64 位 Windows PowerShell 5.1、Git、仓库固定的 Rust MSVC 工具链、Visual Studio x64 C++ 工具（含 Redist）和 Windows SDK（含 `rc.exe`、`signtool.exe`）。从仓库根目录执行：
+在 Windows 11 x64（Build 22000+）上使用 64 位 Windows PowerShell 5.1、Git、仓库固定的 Rust MSVC 工具链、Visual Studio x64 C++ 工具（含 Redist）和 Windows SDK（含 `rc.exe`、`signtool.exe`）。在宿主仓库根目录执行：
 
 ```powershell
 git submodule update --init -- third_party/luajit
@@ -15,20 +15,31 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\package.
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\package.ps1 -Unsigned
 ```
 
-`-ExecutionPolicy` 仅作用于本次 PowerShell 进程。正式包为 `dist/Island-<版本>-windows-x64.zip`，`island.exe` 直接位于 ZIP 根目录。旁置同名 `.zip.sha256` 和 `.zip.cat`。缺少证书、签名、时间戳或验签失败均中止。验收包文件名带 `-UNSIGNED`，清单中 `signer` 为 `UNSIGNED`，没有 `.cat`。仅使用本次成功输出的整套文件。
+`-ExecutionPolicy` 仅作用于本次 PowerShell 进程。正式包为 `dist/Island-<版本>-windows-x64.zip`，`island.exe` 直接位于 ZIP 根目录。旁置同名 `.zip.sha256` 和 `.zip.cat`。缺少证书、签名、时间戳或验签失败均中止。验收包文件名带 `-UNSIGNED`，清单中 `signer` 为 `UNSIGNED`，没有 `.cat`；`-Unsigned` 不免除插件包签名。仅使用本次成功输出的整套文件。
 
 ### 构建输入
 
-- `cargo build --release --locked` 仅选择宿主和六个官方库。打包脚本固定 Rust 编译参数，拒绝环境里的 `RUSTFLAGS` 等覆盖；开发入口（`dev-tools` 或调试断言）会阻断打包。Rust 源码路径重映射用户目录与仓库根目录，自建 PE 只记录 PDB 文件名。
-- 按本次 Cargo 报告取 `island.exe`、`island-script` 实际链接的 `lua51.dll` 和六个 `cdylib`，后者装为 `lib/island/{utf8,http,process,media,power,devices}.dll`。宿主 PE 的 `FileVersion`、`ProductVersion` 来自 workspace，数值版为 `主.次.补丁.0`。
-- 保留 `plugins/{battery,devices,media,privacy,timer}.lua`。[第三方声明](third-party.md)按锁定发行依赖图离线生成，缺件或输入变更即失败。
+默认 ZIP 包含 `island.exe`、`lua51.dll`、所需 VC++ 运行库、`THIRD-PARTY-NOTICES.txt` 和 `manifest.json`。默认不带插件。作者工具 [island-cli.exe](design/plugin-publishing.md#打包与发布) 单独构建和分发。
+
+可选参数 `-Plugins` 接受本地 `.island` 路径数组。用 **64 位 Windows PowerShell 5.1** 直接调用脚本传递数组：
+
+```powershell
+$packages = @('D:\packages\quota.island', 'D:\packages\renamed.island')
+& .\scripts\package.ps1 -CertificateThumbprint $thumbprint -TimestampUrl $timestampUrl -Plugins $packages
+```
+
+任意作者的包均可选用，输入文件可改名。脚本验签并检查内核 API 与最低宿主版本兼容性，按包内签名清单命名为 `plugins/<id>-<version>.island`，保留原包字节。验签失败、不兼容或同批 ID 重复（即使版本不同）均中止。插件自带所需原生模块，发行方只需提供签好的包。装配与向插件源发布是独立操作。
+
+- 脚本固定 Rust 编译参数，拒绝环境里的 `RUSTFLAGS` 等覆盖；开发入口（`dev-tools` 或调试断言）会阻断打包。Rust 源码路径重映射用户目录与仓库根目录，自建 PE 只记录 PDB 文件名。
+- 按本次 Cargo 报告取 `island.exe` 和 `island-script` 实际链接的 `lua51.dll`。宿主 PE 的 `FileVersion`、`ProductVersion` 来自 workspace，数值版为 `主.次.补丁.0`。
+- [第三方声明](third-party.md)按锁定发行依赖图离线生成，缺件或输入变更即失败。
 - `dumpbin` 检查 x64 和导入表，按需从正式版 VS 的 `VC\Redist\MSVC\<默认版本>\x64\Microsoft.VC*.CRT` 随附运行库，保留并验证 Microsoft 签名。仅本地未签验收可回退到预览版工具。发布者须具备对应 VS 版本的再分发许可。UCRT 由 Windows 11 提供。
 
 ### 签名与完整性
 
-先对暂存的宿主、LuaJIT 和六个官方库做 SHA-256 Authenticode 签名，逐一验证信任链、指定指纹和时间戳。再生成清单并从 ZIP 回读核对。最后以 SHA-256 创建并签署整个 ZIP 的 Windows 安全目录文件 `.zip.cat`，使插件、许可和清单也受签名保护。
+先对宿主与 LuaJIT 做 SHA-256 Authenticode 签名，逐一验证信任链、指定指纹和时间戳。再生成清单并从 ZIP 回读核对。最后以 SHA-256 创建并签署整个 ZIP 的 Windows 安全目录文件 `.zip.cat`，使选配插件、许可和清单也受签名保护。
 
-- ZIP 根目录的 `manifest.json` 是 UTF-8 对象：`version` 为 workspace 版本字符串，`target` 为 `x86_64-pc-windows-msvc`，`signer` 为大写证书指纹或 `UNSIGNED`，`sha256` 是从相对路径（如 `lib/island/media.dll`）到 64 位大写十六进制 SHA-256 的映射，覆盖签名后的全部文件，清单自身除外。
+- ZIP 根目录的 `manifest.json` 是 UTF-8 对象：`version` 为 workspace 版本字符串，`target` 为 `x86_64-pc-windows-msvc`，`signer` 为大写证书指纹或 `UNSIGNED`，`sha256` 是从相对路径（如 `lua51.dll`）到 64 位大写十六进制 SHA-256 的映射，覆盖签名后的全部文件，清单自身除外。
 - `.zip.sha256` 只有一行：整个 ZIP 的 64 位大写十六进制 SHA-256、两个空格、ZIP 文件名、LF。
 
 ### 首装、升级与回退
@@ -73,13 +84,12 @@ if ($? -and $LASTEXITCODE -eq 0) { & "$target\island.exe" }
 
 ### 数据归属与移除
 
-- 程序目录 `plugins\` 是随包来源，先于用户目录发现。用户插件放在 `%APPDATA%\Island\plugins\` 或另设的开发目录；重名按[发现顺序](PLUGIN_API.md#目录与发现)处理。非敏感 Settings、渠道与 Placement 按插件 ID 保留；[本机凭据](PLUGIN_API.md#真实业务预览与本机凭据)同时绑定来源，换目录或来源不会转交旧凭据。
+- 初装只导入 `manifest.json` 列出的选配插件包，核对摘要、签名、兼容性、ID 和版本；已有记录（含已卸载）的 ID 跳过。正式模式只按 `%LOCALAPPDATA%\Island\packages\index.toml` 的安装记录加载受管插件。开发调试见 [`--dev-plugins DIR`](PLUGIN_API.md#目录与发现)。
+- 卸载插件后，安装记录只保留 ID 标记、代次和退役清单，升级或回退宿主不会自动复装。非敏感 Settings、Channel 策略与 Placement 按 ID 保存；[本机凭据](PLUGIN_API.md#真实业务预览与本机凭据)另按签名公钥隔离。
 - 保持原路径升级时沿用已启用的自启项。移动前在「岛与环境」关闭开机自启，退出后移动整个目录，再由新副本按需开启。关闭只移除命令完整匹配当前程序的 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 中的 `Island` 值。
-- 移除时先关闭自启并退出，删除专用程序目录与不再需要的备份。默认保留[配置和用户插件、Placement、日志及本机凭据](ARCHITECTURE.md#配置与目录)。如需彻底清除，先备份，再手工删除 `%APPDATA%\Island`、`%LOCALAPPDATA%\Island`，并在 Windows 凭据管理器中核对、删除相应的 `Island-bundled:` 和 `Island-file-…:` 条目。额外开发目录由用户管理。
+- 移除宿主时先关闭自启并退出，删除专用程序目录与不再需要的备份。默认保留[配置、受管插件、Placement、日志及本机凭据](ARCHITECTURE.md#配置与目录)。若另行清空 `%APPDATA%\Island`、`%LOCALAPPDATA%\Island`，先备份旧源码和用户数据；删除安装记录会重置初装状态。清理 Windows 凭据时逐项核对插件凭据，勿误删作者签名身份。
 
-### 后续商店接入条件
-
-「发现」接入前，包身份须由发布者身份和包 ID 共同确定，`@id` 和展示作者不作为发布者凭证。仅允许同一身份在校验签名、版本与完整性后更新其自有目录；异源同 ID 不覆盖、不转移凭据，冲突由用户明确处理。目录浏览仅读元数据，失败保留上一完整版本。当前发行只提供本地插件和整包更新。
+商店、随包初装和本地导入共用[客户端插件检查](design/updates-and-store.md#客户端插件检查)。插件版本独立于宿主版本，以安装记录原子替换为唯一生效点。
 
 ### 可复现范围
 

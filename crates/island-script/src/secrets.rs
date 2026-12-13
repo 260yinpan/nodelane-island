@@ -72,12 +72,21 @@ impl Credentials {
             .encode_wide()
             .flat_map(u16::to_le_bytes)
             .collect();
+        Self::origin("Island-file-", &path)
+    }
+
+    pub(crate) fn managed_origin(key: &str) -> io::Result<Arc<str>> {
+        // 摘要还避免了 CredMan 忽略大小写后两个不同公钥共用凭据。
+        Self::origin(crate::managed::ORIGIN, key.as_bytes())
+    }
+
+    fn origin(prefix: &str, bytes: &[u8]) -> io::Result<Arc<str>> {
         let mut digest = [0; 32];
         // SAFETY: Windows 11 提供 SHA-256 伪句柄，输入和定长输出在同步调用期间均有效。
-        unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, &path, &mut digest) }
+        unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, bytes, &mut digest) }
             .ok()
             .map_err(io::Error::other)?;
-        let mut origin = String::from("Island-file-");
+        let mut origin = String::from(prefix);
         for byte in digest {
             write!(origin, "{byte:02x}").expect("写入 String 不会失败");
         }

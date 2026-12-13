@@ -70,13 +70,12 @@ impl Fixture {
     // 必须让 MSVC 的异常真正越过 luaopen_*；Lua 的 error 会走另一条错误处理路径。
     pub fn install_fault_module(&self) {
         let dir = self.dir.join("plugins");
-        let fault = dir.join("fault.cpp");
         fs::write(
-            &fault,
+            dir.join("fault.cpp"),
             r#"extern "C" __declspec(dllexport) int luaopen_fault(struct lua_State*) { throw 42; }"#,
         )
         .unwrap();
-        build_test_dll(&dir, &fault);
+        build_fault_module(&dir);
     }
 
     pub fn plugin_with_header(&self, id: &str, sections: &str, body: &str) {
@@ -86,8 +85,8 @@ impl Fixture {
     }
 
     pub fn start(&self) -> PluginHost {
-        // SAFETY: The temporary directory contains only the test scripts and trusted SDK modules.
-        unsafe { PluginHost::open(&self.dir, &self.dir.join("lib")) }.unwrap()
+        // SAFETY: 临时目录仅包含本测试写入的插件和原生模块。
+        unsafe { PluginHost::open(&self.dir) }.unwrap()
     }
 }
 
@@ -103,8 +102,7 @@ pub fn next(host: &PluginHost) -> HostCommand {
         .expect("expected plugin output within five seconds")
 }
 
-/// Build a real native fixture against the shipping C ABI with the same x64 CRT as LuaJIT.
-pub fn build_test_dll(dir: &Path, source: &Path) {
+fn build_fault_module(dir: &Path) {
     let programs = std::env::var_os("ProgramFiles(x86)").unwrap();
     let vswhere = Path::new(&programs).join("Microsoft Visual Studio/Installer/vswhere.exe");
     let vs = Command::new(vswhere)
@@ -124,29 +122,18 @@ pub fn build_test_dll(dir: &Path, source: &Path) {
     assert!(vs.status.success());
     let vcvars = Path::new(str::from_utf8(&vs.stdout).unwrap().trim())
         .join("VC/Auxiliary/Build/vcvars64.bat");
-    let sdk = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk");
     fs::write(
         dir.join("build.cmd"),
         concat!(
             "@echo off\r\ncall \"%ISLAND_TEST_VCVARS%\" >nul || exit /b 1\r\n",
-            "cl /nologo /utf-8 /MD /LD /W4 /WX %ISLAND_TEST_EH% /I\"%ISLAND_TEST_INCLUDE%\" ",
-            "\"%ISLAND_TEST_SOURCE%\" /link /out:\"%ISLAND_TEST_MODULE%.dll\"\r\n",
+            "cl /nologo /utf-8 /MD /LD /W4 /WX /EHs fault.cpp /link /out:fault.dll\r\n",
         ),
     )
     .unwrap();
-    let eh = if source.extension().unwrap() == "cpp" {
-        "/EHs"
-    } else {
-        ""
-    };
     let result = Command::new("cmd.exe")
         .current_dir(dir)
         .args(["/d", "/c", r".\build.cmd"])
         .env("ISLAND_TEST_VCVARS", vcvars)
-        .env("ISLAND_TEST_SOURCE", source)
-        .env("ISLAND_TEST_MODULE", source.file_stem().unwrap())
-        .env("ISLAND_TEST_INCLUDE", sdk.join("include"))
-        .env("ISLAND_TEST_EH", eh)
         .output()
         .unwrap();
     assert!(

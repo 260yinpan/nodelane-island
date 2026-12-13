@@ -1,8 +1,13 @@
+pub(super) mod store;
+
 use super::{
     Backend, Command, Error, Panel, Preferences, Snapshot, Target, plugins::Tab, shell::Page,
     theme::Colors,
 };
-use gpui::{Context, Window, px, size};
+use gpui::{
+    Context, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput,
+    Window, point, px, size,
+};
 use island_core::{
     activity::{
         ActivityViews, ChannelId, ChannelPolicy, ExpandedViews, InterruptionLevel, Presentation,
@@ -87,8 +92,6 @@ impl Fixture {
         let mut snapshot = Snapshot::default();
         snapshot.environment.idle_visible = true;
         snapshot.environment.fullscreen_hide = true;
-        snapshot.environment.default_dir = r"C:\Island Test\plugins".into();
-        snapshot.environment.luals_synced = true;
         snapshot.plugins = [
             ("timer", "专注计时", "Timer", 80),
             ("music", "正在播放", "Play", 70),
@@ -170,7 +173,7 @@ impl Fixture {
         Self(snapshot)
     }
 
-    // 仅复现官方 Header 的显示数据；告警与停用使用测试状态，不读取本机插件或配置。
+    // 仅复现 Header 的显示数据；告警与停用使用测试状态，不读取本机插件或配置。
     pub fn installed() -> Self {
         let mut fixture = Self::new();
         let plugins = Arc::make_mut(&mut fixture.0.plugins);
@@ -255,6 +258,8 @@ impl Fixture {
             .collect(),
         )
         .unwrap();
+        Arc::get_mut(&mut fixture.0.store).unwrap().managed =
+            plugins.iter().map(|p| p.id.to_string()).collect();
         fixture
     }
 }
@@ -341,6 +346,55 @@ pub(super) fn close(prefs: &Preferences) {
     });
     worker.join().unwrap();
     assert!(prefs.state.lock().unwrap().bounds.is_some());
+}
+
+// 等真实排版和焦点事件；不靠固定的显卡初始化或转场耗时猜测输入时机。
+pub(super) fn frame(prefs: &Preferences) {
+    let (tx, rx) = mpsc::channel();
+    probe(prefs, move |_, w, _| {
+        w.on_next_frame(move |w, _| {
+            w.on_next_frame(move |_, _| tx.send(()).unwrap());
+        })
+    });
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+}
+
+pub(super) fn press(prefs: &Preferences, key: &'static str) {
+    probe(prefs, move |_, w, cx| {
+        w.defer(cx, move |w, cx| {
+            let keystroke = Keystroke::parse(key).unwrap();
+            w.dispatch_keystroke(keystroke.clone(), cx);
+            w.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+        })
+    });
+    frame(prefs);
+}
+
+pub(super) fn click(prefs: &Preferences, x: f32, y: f32) {
+    probe(prefs, move |_, w, cx| {
+        w.defer(cx, move |w, cx| {
+            let position = point(px(x), px(y));
+            w.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    position,
+                    button: MouseButton::Left,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            w.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    position,
+                    button: MouseButton::Left,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                cx,
+            );
+        })
+    });
+    frame(prefs);
 }
 
 fn usage() -> (u32, usize) {

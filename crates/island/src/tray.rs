@@ -1,8 +1,8 @@
 use anyhow::{Context, Result};
 use island_core::{prefs::window::Target, stage::Input};
 use island_win::{
-    InputSender, NotificationEvent, NotificationIcon, NotificationMenuItem, open_path,
-    open_text_file, preferences::Preferences,
+    InputSender, NotificationEvent, NotificationIcon, NotificationMenuItem, open_text_file,
+    preferences::Preferences,
 };
 use std::{
     fs::{self, File},
@@ -18,7 +18,6 @@ const fn id(value: u16) -> NonZeroU16 {
 const PREFERENCES: NonZeroU16 = id(1);
 const RELOAD: NonZeroU16 = id(2);
 const PAUSE: NonZeroU16 = id(3);
-const PLUGINS: NonZeroU16 = id(5);
 const CONFIG: NonZeroU16 = id(6);
 const QUIT: NonZeroU16 = id(7);
 
@@ -51,11 +50,7 @@ fn menu(paused: bool, mode: Mode) -> Vec<NotificationMenuItem> {
         ),
     ];
     if matches!(mode, Mode::Installed) {
-        rows.extend([
-            Separator,
-            item(PLUGINS, "打开插件目录"),
-            item(CONFIG, "编辑 config.toml"),
-        ]);
+        rows.extend([Separator, item(CONFIG, "编辑 config.toml")]);
     }
     rows.extend([Separator, item(QUIT, "退出 Island")]);
     rows
@@ -70,12 +65,6 @@ enum Action {
 
 pub(crate) fn app_dir() -> Result<PathBuf> {
     Ok(PathBuf::from(std::env::var_os("APPDATA").context("APPDATA missing")?).join("Island"))
-}
-
-fn open_plugins() -> Result<()> {
-    let path = app_dir()?.join("plugins");
-    fs::create_dir_all(&path)?;
-    Ok(open_path(&path)?)
 }
 
 pub(crate) fn edit_config() -> Result<()> {
@@ -157,7 +146,6 @@ impl Tray {
                 self.update_paused(|paused| !paused)?;
                 action(Action::VisibilityChanged)
             }
-            NotificationEvent::Menu(PLUGINS) => open_plugins().context("打开插件目录失败"),
             NotificationEvent::Menu(CONFIG) => edit_config().context("打开 config.toml 失败"),
             NotificationEvent::Menu(QUIT) => Ok(self.ui.quit()?),
             NotificationEvent::Menu(_) => Ok(()),
@@ -240,7 +228,6 @@ mod tests {
                         false
                     )),
                     None,
-                    Some((PLUGINS, "打开插件目录", false, false)),
                     Some((CONFIG, "编辑 config.toml", false, false)),
                     None,
                     Some((QUIT, "退出 Island", false, false)),

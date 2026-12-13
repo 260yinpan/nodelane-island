@@ -185,7 +185,7 @@ fn busy_end_restarts_two_seconds_and_a_second_stall_in_the_same_vm_reports_again
             let f = Fixture::new();
             f.plugin("slow", "island.activity{id='old'}");
             let spec = || discover(&f.dir).unwrap().plugins.pop().unwrap();
-            let mut host = PluginHost::new(&f.dir.join("lib")).unwrap();
+            let mut host = PluginHost::new().unwrap();
             // SAFETY: This generation only publishes the test Activity above.
             unsafe { host.load(spec(), None) }.unwrap();
             assert_eq!(activity(&host), ActivityId::new("slow", "old"));

@@ -143,7 +143,7 @@ fn rebuilding_both_source_dlls_leaves_the_running_shadow_callable() {
     native_fixture::install(source).unwrap();
     let spec = discover(&f.0).unwrap().plugins.remove(0);
     let shadow = prepare(&f.0.join("shadow"), &spec, 1, true).unwrap();
-    let mut host = PluginHost::new(&f.0.join("lib")).unwrap();
+    let mut host = PluginHost::new().unwrap();
     // SAFETY: The VM runs this test's entry and the fixture copied by prepare.
     unsafe { host.load(spec, Some(&shadow)) }.unwrap();
     let expect_activity = |expected: &str| {

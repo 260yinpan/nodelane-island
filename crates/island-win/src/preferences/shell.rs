@@ -16,10 +16,7 @@ use gpui_component::{
 };
 use island_core::{
     Spring, SpringLimits, SpringPreset,
-    prefs::{
-        PluginHealth,
-        window::{DirectoryEdit, Open},
-    },
+    prefs::{PluginHealth, window::Open},
 };
 use std::{cell::Cell, rc::Rc, sync::Arc, time::Instant};
 
@@ -170,8 +167,17 @@ impl Panel {
             if !visibility.is_visible() {
                 panel.cards.begin(w);
                 panel.finish_cards(w, cx);
+                panel.visible_items(Vec::new(), cx);
             }
             cx.notify();
+        })
+        .detach();
+        cx.observe_window_bounds(window, |p, w, cx| {
+            if p.multi_column()
+                && let Some(focus) = w.focused(cx)
+            {
+                RevealFocus::default().after_layout(focus, w);
+            }
         })
         .detach();
         Self {
@@ -202,31 +208,6 @@ impl Panel {
     }
 
     pub fn send(&mut self, command: Command, cx: &mut Context<Self>) {
-        if matches!(command, Command::AddDirectory) {
-            let prompt = cx.prompt_for_paths(PathPromptOptions {
-                files: false,
-                directories: true,
-                multiple: false,
-                prompt: Some("添加插件目录".into()),
-            });
-            cx.spawn(async move |this, cx| {
-                let result = prompt.await;
-                let _ = this.update(cx, |this, cx| match result {
-                    Ok(Ok(Some(mut paths))) => {
-                        if let Some(path) = paths.pop() {
-                            this.send(Command::PluginDirs(DirectoryEdit::Add(path)), cx);
-                        }
-                    }
-                    Ok(Ok(None)) => {}
-                    _ => {
-                        this.error = Some("无法打开目录选择器".into());
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
-            return;
-        }
         if let Err(error) = self.service.send(command) {
             self.error = Some(error.to_string());
             cx.notify();
@@ -312,7 +293,7 @@ impl Panel {
                     .disabled(self.snapshot.config_error.is_some())
                     .children(buttons),
             ),
-            Choices::Filters => row().gap(px(4.)).children(buttons),
+            Choices::Filters => row().max_w(px(680.)).gap(px(4.)).children(buttons),
             Choices::Tabs => {
                 let scroll = self.plugins.tabs.clone();
                 row().child(
@@ -366,7 +347,7 @@ impl Panel {
                 self.target = Some(next);
             }
         }
-        if let Some((through, snapshot)) = self.service.take() {
+        if let Some((through, snapshot, images)) = self.service.take() {
             self.fields.acknowledge(through);
             if self.plugins.pending.is_some_and(|serial| serial <= through) {
                 self.plugins.pending = None;
@@ -400,10 +381,9 @@ impl Panel {
                 self.reset_scroll();
                 self.slide = if subview(&snapshot) { 1. } else { -1. };
             }
-            if changed {
-                self.plugins.sync_icons(&snapshot, window);
-            }
+            self.plugins.images.replace(images, window);
             self.snapshot = Arc::new(snapshot);
+            self.store_refreshed(through, window, cx);
         } else if waiting || self.target.is_none() {
             // 首次打开等首份快照；已有窗口的直达请求立即使用已载入的快照。
             return;
@@ -421,13 +401,13 @@ impl Panel {
             }
             _ => {}
         }
-        // 首轮扫描的中间快照可能还没有直达目标，保留选择等扫描完成。
+        // 首轮载入的中间快照可能还没有直达目标。
         if !self.snapshot.scanning
             && let Some(id) = &self.plugins.selected
             && !self.snapshot.plugins.iter().any(|p| &p.id == id)
         {
             self.select_plugin(None, Tab::First, cx);
-            self.error = Some("找不到该插件，请重新扫描".into());
+            self.error = Some("找不到该插件，请检查安装状态".into());
         }
         cx.notify();
     }
@@ -452,7 +432,7 @@ impl Panel {
 
     pub(super) fn navigate(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         if self.page == page {
-            if page == Page::Plugins && self.plugins.selected.is_some() {
+            if page == Page::Plugins && !self.plugins.is_list() {
                 self.commit_fields(window, cx);
                 self.select_plugin(None, Tab::First, cx);
             }
@@ -463,6 +443,7 @@ impl Panel {
         if !self.set_selection(None, cx) {
             return;
         }
+        self.close_store(cx);
         self.cards.highlight = None;
         self.cards.reveal = false;
         self.focus.focus(window, cx);
@@ -630,19 +611,23 @@ impl Panel {
         banners
     }
 
+    fn multi_column(&self) -> bool {
+        self.page == Page::Channels || self.page == Page::Plugins && self.plugins.is_list()
+    }
+
     fn scroll_body(&self, body: Div, compact: bool) -> Div {
         let pad = px(if compact { 16. } else { 24. });
-        let scroll = if self.page == Page::Plugins && self.plugins.selected.is_none() {
-            &self.plugins.library
+        let scroll = if self.page == Page::Plugins && self.plugins.is_list() {
+            self.plugins.library()
         } else {
             &self.scroll
         };
         scroll_area(
-            column()
-                .id("body")
-                .items_center()
-                .p(pad)
-                .child(body.w_full().max_w(px(680.)).flex_shrink_0()),
+            column().id("body").items_center().p(pad).child(
+                body.w_full()
+                    .when(!self.multi_column(), |b| b.max_w(px(680.)))
+                    .flex_shrink_0(),
+            ),
             scroll,
         )
     }
@@ -744,6 +729,9 @@ impl Render for Panel {
             self.scroll_body(body, compact)
         };
         self.finish_cards(window, cx);
+        if !self.showing_store_grid() {
+            self.visible_items(Vec::new(), cx);
+        }
         column()
             .size_full()
             .gap_0()
@@ -759,7 +747,10 @@ impl Render for Panel {
                 }
             }))
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, w, cx| {
-                if e.keystroke.key == "escape" && this.plugins.selected.is_some() {
+                if e.keystroke.key == "escape"
+                    && this.page == Page::Plugins
+                    && !this.plugins.is_list()
+                {
                     this.back(w, cx);
                     cx.stop_propagation();
                 }

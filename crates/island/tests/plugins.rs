@@ -1,8 +1,6 @@
 // 夹具需绕开桌面单实例，Release 实测请显式开启 dev-tools。
 #![cfg(any(debug_assertions, feature = "dev-tools"))]
 
-#[path = "../../island-script/tests/shadow/official_libs.rs"]
-mod official_libs;
 use std::{
     fs,
     io::{self, BufRead, BufReader},
@@ -23,17 +21,12 @@ fn default_host_delivers_presentations_and_closes_the_plugin_on_its_thread() -> 
         root.join("roaming/Island/config.toml"),
         "fullscreen_hide = false",
     )?;
-    // Start from a fresh Cargo output, so an earlier run cannot supply lib/island.
+    // 隔离可执行文件，避免开发机已有发行清单参与初装。
     let exe = Path::new(env!("CARGO_BIN_EXE_island"));
     let profile = root.join(exe.parent().unwrap().file_name().unwrap());
-    let deps = profile.join("deps");
-    fs::create_dir_all(&deps)?;
-    assert!(!profile.join("lib").try_exists()?);
+    fs::create_dir_all(&profile)?;
     fs::copy(exe, profile.join("island.exe"))?;
     fs::copy(exe.with_file_name("lua51.dll"), profile.join("lua51.dll"))?;
-    for (name, source) in official_libs::artifacts() {
-        fs::copy(source, deps.join(format!("island_{name}.dll")))?;
-    }
     let source = plugins.join("desktop.lua");
     let script = r#"--[[
 ==IslandPlugin==
@@ -43,12 +36,7 @@ fn default_host_delivers_presentations_and_closes_the_plugin_on_its_thread() -> 
 @api 1
 ==/IslandPlugin==
 ]]
-assert(require("island.utf8").len("岛") == 1)
-assert(type(require("island.http").get) == "function")
-assert(type(require("island.process").run) == "function")
-assert(type(require("island.media").current) == "function")
-assert(type(require("island.power").status) == "function")
-assert(type(require("island.devices").list) == "function")
+assert(type(require("island.presentation")) == "table")
 local ffi = require "ffi"
 ffi.cdef [[
     void *FindWindowExA(void*, void*, const char*, const char*);
@@ -131,8 +119,5 @@ island.activity {view=function() return {compact={leading=island.ui.text("Island
         fs::read_dir(root.join("local/Island/shadow/desktop"))?.count(),
         0
     );
-    for (name, _) in official_libs::artifacts() {
-        assert!(profile.join(format!("lib/island/.cargo-{name}")).is_file());
-    }
     fs::remove_dir_all(root)
 }

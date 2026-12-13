@@ -1,6 +1,9 @@
 use super::{Command, Error, Factory, Signals, Snapshot, channels::Tile};
 use crate::native::Apartment;
+use gpui::{RenderImage, Window};
+use island_core::{prefs::store::Action, view::DecodedImage};
 use std::{
+    collections::HashMap,
     os::windows::io::AsRawHandle,
     sync::{Arc, Mutex, Weak, mpsc},
     thread::{self, JoinHandle},
@@ -11,11 +14,58 @@ use windows::Win32::{
 };
 
 #[derive(Default)]
+pub(super) struct Images(HashMap<(u64, u32, u32), Arc<RenderImage>>);
+
+impl Images {
+    pub fn get(&self, image: &DecodedImage) -> Option<&Arc<RenderImage>> {
+        self.0.get(&(image.source_hash, image.width, image.height))
+    }
+
+    pub fn replace(&mut self, next: Self, window: &mut Window) {
+        for (key, image) in std::mem::replace(self, next).0 {
+            if !self.0.get(&key).is_some_and(|new| Arc::ptr_eq(new, &image)) {
+                let _ = window.drop_image(image);
+            }
+        }
+    }
+
+    // 截图可能有数百万像素；在服务线程转直通 BGRA，窗口只接收可绘制的帧。
+    fn prepare(&self, snapshot: &Snapshot, visible: &[String]) -> Self {
+        let store = &snapshot.store;
+        let icons = snapshot.plugins.iter().filter_map(|p| p.image.as_ref());
+        let cards = store
+            .items
+            .iter()
+            .chain(&store.updates)
+            .filter(|item| visible.contains(&item.id))
+            .filter_map(|item| item.image.as_ref());
+        let detail = store.detail.iter().flat_map(|item| {
+            item.image
+                .iter()
+                .chain(item.screenshots.iter().filter_map(|s| s.image.as_ref()))
+        });
+        let mut next = Self::default();
+        for image in icons.chain(cards).chain(detail) {
+            let key = (image.source_hash, image.width, image.height);
+            if let std::collections::hash_map::Entry::Vacant(slot) = next.0.entry(key)
+                && let Some(frame) = self
+                    .get(image)
+                    .cloned()
+                    .or_else(|| super::render_image(image.width, image.height, image.bgra.to_vec()))
+            {
+                slot.insert(frame);
+            }
+        }
+        next
+    }
+}
+
+#[derive(Default)]
 struct Exchange {
     commands: Vec<Command>,
     sent: u64,
     raster: Option<Vec<Weak<Tile>>>,
-    latest: Option<(u64, Snapshot)>,
+    latest: Option<(u64, Snapshot, Images)>,
     closed: bool,
 }
 
@@ -43,7 +93,7 @@ impl Service {
                         error: Some(format!("偏好服务已停止：{error}").into()),
                         ..Default::default()
                     };
-                    slot.latest = Some((slot.sent, snapshot));
+                    slot.latest = Some((slot.sent, snapshot, Images::default()));
                     drop(slot);
                     signals.notify();
                 }
@@ -57,7 +107,7 @@ impl Service {
         })
     }
 
-    pub fn take(&self) -> Option<(u64, Snapshot)> {
+    pub fn take(&self) -> Option<(u64, Snapshot, Images)> {
         self.data
             .lock()
             .expect("preferences exchange")
@@ -82,6 +132,9 @@ impl Service {
             (
                 Some(Command::VisibleChannels(_)),
                 Command::VisibleChannels(_)
+            ) | (
+                Some(Command::Store(Action::Visible(_))),
+                Command::Store(Action::Visible(_))
             )
         ) {
             queue.commands.pop();
@@ -131,6 +184,8 @@ fn serve(
     let _ = start.send(backend.monitor_point());
     let mut failure = None;
     let mut renderer = None;
+    let mut images = Images::default();
+    let mut visible = Vec::new();
     loop {
         // 取走整批命令时固定确认序号；处理期间新入队的编辑只能由下一份快照确认。
         let (commands, through, raster, closed) = {
@@ -142,13 +197,19 @@ fn serve(
                 slot.closed,
             )
         };
-        if commands
-            .iter()
-            .any(|c| !matches!(c, Command::VisibleChannels(_)))
-        {
+        if commands.iter().any(|c| {
+            !matches!(
+                c,
+                Command::VisibleChannels(_)
+                    | Command::Store(Action::Visible(_) | Action::Screenshot(_))
+            )
+        }) {
             failure = None;
         }
         for command in commands {
+            if let Command::Store(Action::Visible(ids)) = &command {
+                visible.clone_from(ids);
+            }
             let result = match command {
                 Command::Accessibility => {
                     crate::open_path("ms-settings:easeofaccess-visualeffects".as_ref())
@@ -178,11 +239,12 @@ fn serve(
         if failure.is_some() {
             snapshot.error.clone_from(&failure);
         }
-        let previous = data
-            .lock()
-            .expect("preferences exchange")
-            .latest
-            .replace((through, snapshot));
+        images = images.prepare(&snapshot, &visible);
+        let previous = data.lock().expect("preferences exchange").latest.replace((
+            through,
+            snapshot,
+            Images(images.0.clone()),
+        ));
         drop(previous);
         wakes.notify();
 

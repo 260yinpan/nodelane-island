@@ -80,7 +80,7 @@ impl Backend for Unavailable {
             Command::Resume => self.controls.set_paused(false),
             Command::Select(_) => Ok(()),
             Command::Open(open) if matches!(self.mode, tray::Mode::Installed) => {
-                open_location(open)
+                open_location(open, None)
             }
             _ => return Err(self.error.to_string()),
         }
@@ -96,7 +96,7 @@ impl Backend for Unavailable {
     }
 }
 
-fn open_location(open: Open) -> Result<()> {
+fn open_location(open: Open, dev_root: Option<&std::path::Path>) -> Result<()> {
     match open {
         Open::Config => tray::edit_config()?,
         Open::Logs | Open::State => {
@@ -110,12 +110,15 @@ fn open_location(open: Open) -> Result<()> {
             std::fs::create_dir_all(&path)?;
             open_path(&path)?;
         }
-        Open::Source(path) => open_text_file(&path)?,
-        // config.toml 中额外的相对目录以配置文件所在目录为基准，原样保留用户拼写。
-        Open::Directory(path) => {
-            let path = tray::app_dir()?.join(path);
-            ensure!(path.is_dir(), "插件目录不存在");
-            open_path(&path)?;
+        Open::Source(path) => {
+            ensure!(
+                dev_root.is_some_and(|root| path.starts_with(root))
+                    && path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("lua")),
+                "仅可打开开发目录中的插件源码"
+            );
+            open_text_file(&path)?;
         }
     }
     Ok(())
@@ -145,10 +148,13 @@ impl Window {
             .subscribe_hotkey(move || routes.notify_diagnostics());
         Ok(Self {
             controls,
+            state: Snapshot {
+                dev_root: runtime.dev_root.clone(),
+                ..Snapshot::default()
+            },
             runtime,
             diagnostics,
             _hotkey: Box::new(hotkey),
-            state: Snapshot::default(),
             selected: None,
             generation: None,
             session: None,
@@ -162,8 +168,8 @@ impl Window {
     fn dispatch(&mut self, command: Command) -> Result<()> {
         let runtime = &self.runtime;
         match command {
+            Command::Store(action) => runtime.store.send(action)?,
             Command::Resume => self.controls.set_paused(false)?,
-            Command::Rescan => runtime.supervisor.refresh_preferences(),
             Command::ReloadAll => runtime.supervisor.reload_all(),
             Command::Reload(id) => runtime.supervisor.reload_plugin(id),
             Command::Retry(id) => ensure!(
@@ -185,12 +191,12 @@ impl Window {
             }
             Command::Prune(mut members) => {
                 let snapshot = runtime.routes.diagnostics();
-                // 解析失败的文件未必能取到 @id；目录未完整可读时，缺席不足以证明已卸载。
+                // 安装记录或入口读取失败时，缺席不足以证明已卸载。
                 ensure!(
                     !snapshot.scanning
                         && snapshot.config_error.is_none()
                         && snapshot.rejected.is_empty(),
-                    "请在插件扫描成功后清理失效的停放位置"
+                    "请在插件加载完成且无错误后清理失效的停放位置"
                 );
                 members.retain(|id| snapshot.plugin(&id.plugin).is_none());
                 if !members.is_empty() {
@@ -239,11 +245,20 @@ impl Window {
                 self.state.environment.autostart = enabled;
             }
             Command::Hotkey(config) => runtime.hotkey(&self.controls.ui, config)?,
-            Command::PluginDirs(edit) => runtime.directory(edit)?,
-            Command::Open(open) => open_location(open)?,
-            Command::Accessibility | Command::AddDirectory => bail!("此操作需要偏好窗口"),
+            Command::Open(open) => open_location(open, runtime.dev_root.as_deref())?,
+            Command::Accessibility => bail!("此操作需要偏好窗口"),
         }
         Ok(())
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        // 商店服务跨窗口保留更新结果；本地导入文件只属于当前详情。
+        let _ = self
+            .runtime
+            .store
+            .send(island_core::prefs::store::Action::CloseDetail);
     }
 }
 
@@ -251,7 +266,9 @@ impl Backend for Window {
     fn snapshot(&mut self) -> Snapshot {
         if let Some(snapshot) = self.diagnostics.try_take(self.selected.as_deref()) {
             self.update(snapshot);
+            self.runtime.store.sync();
         }
+        self.state.store = self.runtime.store.snapshot();
         self.state.hidden = self.controls.paused();
         self.sync_selection();
         self.drain_previews();

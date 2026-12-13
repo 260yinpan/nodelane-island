@@ -93,7 +93,6 @@ impl Worker {
         &self,
         spec: PluginSpec,
         native_dir: &Path,
-        lib_dir: &Path,
         initialized: Option<crate::supervisor::Initialization>,
     ) {
         let _com = match Apartment::new() {
@@ -119,7 +118,7 @@ impl Worker {
         // SAFETY: PluginHost's loader requires trusted plugins and native modules. Only this
         // OS thread enters, owns and closes this generation's VM.
         let lua = unsafe { trusted_vm() };
-        if let Err(e) = self.run_vm(&lua, spec, native_dir, lib_dir, initialized, &modules) {
+        if let Err(e) = self.run_vm(&lua, spec, native_dir, initialized, &modules) {
             self.start_failed(&error_message(&e));
         }
         self.out.retire();
@@ -134,7 +133,6 @@ impl Worker {
         lua: &Lua,
         spec: PluginSpec,
         native_dir: &Path,
-        lib_dir: &Path,
         initialized: Option<crate::supervisor::Initialization>,
         modules: &Rc<native::Modules>,
     ) -> mlua::Result<()> {
@@ -152,7 +150,7 @@ impl Worker {
                     .eval::<Table>()
             })?,
         )?;
-        native::install_loaders(lua, package, source_dir, native_dir, lib_dir, modules)?;
+        native::install_loaders(lua, package, source_dir, native_dir, modules)?;
         let island = lua.create_table()?;
         island.set("settings", settings_table(lua, &spec.settings)?)?;
         install_log(lua, &island, &self.state)?;
