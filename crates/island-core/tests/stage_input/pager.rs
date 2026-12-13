@@ -259,7 +259,6 @@ fn hidden_readings_are_ready_without_animating_and_arrows_still_adjust_a_slider(
         .key("pages"),
     );
     h.upsert(updated);
-    h.tick();
     assert_eq!(h.ticks(144), 0);
     h.input(Input::BeginNavigation);
     h.input(Input::Key(NavigationKey::Down));
@@ -278,6 +277,57 @@ fn hidden_readings_are_ready_without_animating_and_arrows_still_adjust_a_slider(
         }
     });
     assert_eq!(text, Some("updated"));
+}
+
+#[test]
+fn hidden_changes_only_present_if_they_move_visible_ink() {
+    for reduced in [false, true] {
+        let (mut h, _) = open(reduced, &["seek", "info"]);
+        let update = |v, opacity| {
+            let mut a = pages(&["seek", "info"]);
+            a.views.expanded.bottom = Some(
+                View::hstack(0., vec![View::progress(v, None)])
+                    .frame(Some(120.), Some(20.))
+                    .opacity(opacity),
+            );
+            a
+        };
+        h.upsert(update(0., 0.));
+        h.ticks(180);
+        let id = BlobId::Expanded(Anchor::Dock);
+        let revision = h.blob(&id).content_revision;
+        for i in 1..=12 {
+            h.upsert(update(i as f32 / 12., 0.));
+            assert_eq!(h.ticks(12), 0);
+            assert_eq!(h.blob(&id).content_revision, revision);
+        }
+        h.upsert(update(1., 1.));
+        assert!(h.ticks(180) > 0);
+        let mut value = None;
+        h.stage.draw_commands(|cmd| {
+            if matches!(cmd.paint, Paint::Progress(_)) {
+                value = cmd.progress;
+            }
+        });
+        assert_eq!(value, Some(1.));
+
+        // 隐藏项仍参与布局，宽度变化推动可见文字时必须提交新帧。
+        let row = |width| {
+            let mut a = snapshot("music", 1);
+            a.views.expanded.bottom = Some(View::hstack(
+                0.,
+                vec![
+                    View::symbol("Clock").frame(Some(width), None).opacity(0.),
+                    View::text("next", TextStyle::Label),
+                ],
+            ));
+            a
+        };
+        h.upsert(row(10.));
+        h.ticks(180);
+        h.upsert(row(60.));
+        assert!(h.tick());
+    }
 }
 
 #[test]

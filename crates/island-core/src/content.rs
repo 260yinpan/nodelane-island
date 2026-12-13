@@ -150,7 +150,8 @@ impl Track {
         now: Duration,
         reduced: bool,
     ) -> Self {
-        let (scale, blur, _, delay) = effect.values(true, reduced);
+        // 全透明目标不需要入场缩放、模糊或延迟唤醒。
+        let (scale, blur, _, delay) = effect.values(true, reduced || p.opacity == 0.);
         Self {
             blob: plan.blob,
             owner: plan.owner.clone(),
@@ -446,6 +447,20 @@ impl Content {
             .is_none_or(|i| self.pager.as_ref().is_some_and(|s| s.index == i))
     }
 
+    pub fn same_visible_ink(&self, a: &Layout, b: &Layout) -> bool {
+        // 比较排版后的实际墨迹；不可见节点仍会占位，不能直接从 View 树删掉。
+        let visible = |p: &&Primitive| {
+            p.opacity > 0. && self.pager.as_ref().is_none_or(|pager| !pager.hidden(p))
+        };
+        a.size == b.size
+            && a.radius == b.radius
+            && a.pager == b.pager
+            && a.primitives
+                .iter()
+                .filter(visible)
+                .eq(b.primitives.iter().filter(visible))
+    }
+
     pub fn move_to_monitor(&mut self, bodies: &[Body]) {
         self.tracks.retain_mut(|track| {
             let source_survives = bodies.iter().any(|b| b.id == track.blob);
@@ -633,6 +648,12 @@ impl Content {
                 };
                 if let Some(index) = index {
                     let t = &mut self.tracks[index];
+                    // 继承父级透明度后仍无墨迹，直接用新快照落位；正在淡出的旧层仍按原速度退场。
+                    if p.opacity == 0. && t.alpha.value == 0. && t.alpha.velocity() == 0. {
+                        self.tracks.swap_remove(index);
+                        next.push(Track::new(plan, p, local, fx, now, reduced));
+                        continue;
+                    }
                     let moved = t.blob != *blob;
                     let changed = p.paint != t.item.paint;
                     let rolling =
@@ -821,6 +842,9 @@ impl Content {
                 next.push(Track::new(plan, p, local, fx, now, reduced));
             }
         }
+        // 未复用且已完全透明的旧节点无需退场。
+        self.tracks
+            .retain(|t| t.alpha.value != 0. || !t.alpha.is_settled());
         for t in &mut self.tracks {
             if !t.live {
                 continue;

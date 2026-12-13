@@ -588,16 +588,33 @@ impl<M: TextMeasurer> Stage<M> {
             self.collect_notices();
             return;
         }
+        // 只更新隐藏墨迹时沿用原绘制版本；下方仍要同步轨道，翻页或恢复可见时直接显示最新值。
+        if wheel.is_none() && handoff_at.is_none() && self.is_settled() {
+            for (old, new) in self.last_targets.iter_mut().zip(&targets) {
+                if old.id != new.id {
+                    continue;
+                }
+                for (a, b) in old.segments.iter_mut().zip(&new.segments) {
+                    if a.owner == b.owner
+                        && !Arc::ptr_eq(&a.layout, &b.layout)
+                        && self.content.same_visible_ink(&a.layout, &b.layout)
+                    {
+                        a.layout = b.layout.clone();
+                    }
+                }
+            }
+        }
         // Even a prominent Alert breaking fullscreen reveals no Activities.
         self.presentations
             .update(if fullscreen { &[] } else { &targets });
         // Background snapshots stay current through a fullscreen exception,
         // without submitting the two visible Blobs again.
-        let visible_changed = !fullscreen
-            || !targets.iter().filter(|t| t.id.fullscreen_visible()).eq(self
-                .last_targets
+        let visible = |t: &&Target| !fullscreen || t.id.fullscreen_visible();
+        let visible_changed = !fullscreen && (wheel.is_some() || handoff_at.is_some())
+            || !targets
                 .iter()
-                .filter(|t| t.id.fullscreen_visible()));
+                .filter(visible)
+                .eq(self.last_targets.iter().filter(visible));
         let expansion = |targets: &[Target]| {
             targets
                 .iter()
