@@ -2,7 +2,7 @@ use super::options::Options;
 use island_core::{
     activity::{ActivityViews, ExpandedSize, ExpandedViews, Presentation},
     layout::{Identity, NodeId, Slot, ViewPath},
-    view::{Align, Color, Common, Key, MAX_PAGES, Stack, View, ViewKind},
+    view::{Align, Color, Common, Key, MAX_PAGES, Size, Stack, View, ViewKind, Width},
 };
 use mlua::{AnyUserData, Error, FromLua, Function, Lua, Result, Table, Value};
 use std::collections::HashSet;
@@ -12,6 +12,8 @@ use std::collections::HashSet;
 struct Element {
     common: Common,
     kind: Kind,
+    // 空栈及其外层按钮不参与父栈的间距；单独的占位符仍占一项。
+    placed: bool,
 }
 
 enum Kind {
@@ -19,6 +21,7 @@ enum Kind {
     Stack {
         build: fn(Stack) -> ViewKind,
         spacing: f32,
+        gaps: f32,
         align: Align,
     },
     Pager(u64),
@@ -28,23 +31,32 @@ enum Kind {
 pub(super) fn leaf(lua: &Lua, opts: &Options, kind: ViewKind) -> Result<AnyUserData> {
     lua.create_any_userdata(Element {
         common: opts.common()?,
+        placed: !matches!(kind, ViewKind::PageIndicator { count: 1, .. }),
         kind: Kind::Leaf(kind),
     })
 }
 
-fn view_arg(value: AnyUserData) -> Result<AnyUserData> {
+fn view_arg(value: &AnyUserData) -> Result<mlua::UserDataRef<Element>> {
     if value.is::<Element>() {
-        Ok(value)
+        value.borrow()
     } else {
         Err(Error::runtime("expected an island.ui View"))
     }
 }
 
-fn children(lua: &Lua, args: &Table) -> Result<Table> {
+fn children(lua: &Lua, args: &Table) -> Result<(Table, usize, bool)> {
     let mut items = Vec::with_capacity(args.raw_len());
+    let mut count = 0usize;
+    let mut placed = false;
     args.for_each(|key: Value, value: Value| {
         if let Value::Integer(index) = key {
-            items.push((index, view_arg(AnyUserData::from_lua(value, lua)?)?));
+            let child = AnyUserData::from_lua(value, lua)?;
+            let element = view_arg(&child)?;
+            if element.placed {
+                count += 1;
+                placed |= !matches!(element.kind, Kind::Leaf(ViewKind::Spacer { .. }));
+            }
+            items.push((index, child));
         }
         Ok(())
     })?;
@@ -53,30 +65,35 @@ fn children(lua: &Lua, args: &Table) -> Result<Table> {
     for (index, (_, child)) in items.into_iter().enumerate() {
         children.raw_set(index + 1, child)?;
     }
-    Ok(children)
+    Ok((children, count, placed))
 }
 
 pub(super) fn pager(lua: &Lua, args: Table, generation: u64) -> Result<AnyUserData> {
-    let pages = children(lua, &args)?;
+    let (pages, _, placed) = children(lua, &args)?;
     if !(1..=usize::from(MAX_PAGES)).contains(&pages.raw_len()) {
         return Err(Error::runtime("pager requires 1–8 pages"));
     }
     let element = lua.create_any_userdata(Element {
         common: Options(Some(args)).common()?,
         kind: Kind::Pager(generation),
+        placed,
     })?;
     element.set_user_value(pages)?;
     Ok(element)
 }
 
 pub(super) fn stack(lua: &Lua, args: Table, build: fn(Stack) -> ViewKind) -> Result<AnyUserData> {
-    let children = children(lua, &args)?;
+    let (children, count, placed) = children(lua, &args)?;
     let opts = Options(Some(args));
+    let common = opts.common()?;
+    let spacing = opts.number("spacing")?.unwrap_or_default();
     let element = lua.create_any_userdata(Element {
-        common: opts.common()?,
+        common,
+        placed,
         kind: Kind::Stack {
             build,
-            spacing: opts.number("spacing")?.unwrap_or_default(),
+            spacing,
+            gaps: spacing.max(0.) * count.saturating_sub(1) as f32,
             align: match opts.get::<String>("align")?.as_deref() {
                 None | Some("center") => Align::Center,
                 Some("start") => Align::Start,
@@ -97,36 +114,62 @@ pub(super) fn button(
     let element = lua.create_any_userdata(Element {
         common: opts.common()?,
         kind: Kind::Button(opts.color("accent")?, generation),
+        placed: view_arg(&child)?.placed,
     })?;
-    element.set_user_value(view_arg(child)?)?;
+    element.set_user_value(child)?;
     element.set_nth_user_value(2, click)?;
     Ok(element)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Action {
+    Button,
+    /// 当前快照允许请求的目标值。
+    Toggle(bool),
+    Slider,
 }
 
 struct Callback {
     identity: Option<Identity>,
     path: ViewPath,
-    slider: bool,
+    action: Action,
     function: Function,
 }
 
 #[derive(Default)]
-pub(crate) struct Actions(Vec<Callback>);
+pub(crate) struct Actions {
+    callbacks: Vec<Callback>,
+    expanded_size: ExpandedSize,
+}
 
 impl Actions {
-    pub(crate) fn get(&self, node: &NodeId, path: &ViewPath, slider: bool) -> Option<Function> {
+    pub(crate) fn get(
+        &self,
+        node: &NodeId,
+        path: &ViewPath,
+        action: Action,
+        prominent: bool,
+    ) -> Option<Function> {
         let callback = match node {
             NodeId::Path(_) => self
-                .0
+                .callbacks
                 .iter()
                 .find(|c| c.identity.is_none() && &c.path == path),
             NodeId::Stable(id) => self
-                .0
+                .callbacks
                 .iter()
                 .find(|c| c.identity.as_ref() == Some(id) && c.path.same_scope(path)),
         }?;
-        // 同一个 Key 换成另一种动作时，迟到的点击或提交一律丢弃。
-        (callback.slider == slider).then(|| callback.function.clone())
+        // 同 Key 可换 Slot，以新快照为准。强提醒实际按 XL 排版，即使声明 S 也有 bottom。
+        if action != Action::Button
+            && callback.path.slot == Slot::Bottom
+            && self.expanded_size == ExpandedSize::S
+            && !prominent
+        {
+            return None;
+        }
+        // 换动作或已达到请求值时丢弃迟到事件，不能再次取反。
+        (callback.action == action).then(|| callback.function.clone())
     }
 }
 
@@ -140,8 +183,10 @@ struct Snapshot {
 
 impl Snapshot {
     fn slot(&mut self, opts: &Options, field: &str, slot: Slot) -> Result<Option<View>> {
+        let room = (slot.presentation() == Presentation::Expanded)
+            .then_some(Size::new(f32::MAX, f32::MAX));
         opts.get(field)?
-            .map(|v| self.node(v, slot, None, slot.presentation() == Presentation::Expanded))
+            .map(|v| self.node(v, slot, None, room))
             .transpose()
     }
 
@@ -150,7 +195,7 @@ impl Snapshot {
         value: AnyUserData,
         slot: Slot,
         parent: Option<(&Key, usize)>,
-        sliders: bool,
+        room: Option<Size>,
     ) -> Result<View> {
         let element = value.borrow::<Element>()?;
         // Layout grants the first occurrence of a Key in tree order stable identity.
@@ -161,15 +206,31 @@ impl Snapshot {
             .as_ref()
             .filter(|k| self.keys.insert((*k).clone()));
         let child_parent = key.map(|k| (k, self.path.len())).or(parent);
-        // 锚点与按钮内只绘制进度。重排到这些位置后，同 Key 的迟到提交也必须失效。
-        let sliders = sliders && element.common.opacity > 0.;
+        // 插件线程只沿父链收紧显式尺寸上限，不猜测宿主的文字度量和弹性分配。
+        let room = room.and_then(|mut size| {
+            let c = &element.common;
+            if let Width::Fixed(w) = c.frame.width {
+                size.width = size.width.min(w);
+            }
+            if let Some(h) = c.frame.height {
+                size.height = size.height.min(h);
+            }
+            size.width -= c.padding.left.max(0.) + c.padding.right.max(0.);
+            size.height -= c.padding.top.max(0.) + c.padding.bottom.max(0.);
+            (c.opacity > 0. && size.width > 0. && size.height > 0.).then_some(size)
+        });
         let action = match &element.kind {
-            Kind::Button(_, generation) => Some((*generation, false)),
-            Kind::Leaf(ViewKind::Slider { generation, .. }) if sliders => Some((*generation, true)),
+            Kind::Button(_, generation) => Some((*generation, Action::Button)),
+            Kind::Leaf(ViewKind::Slider { generation, .. }) if room.is_some() => {
+                Some((*generation, Action::Slider))
+            }
+            Kind::Leaf(ViewKind::Toggle {
+                value, generation, ..
+            }) if room.is_some() => Some((*generation, Action::Toggle(!value))),
             _ => None,
         };
-        if let Some((generation, slider)) = action {
-            self.actions.0.push(Callback {
+        if let Some((generation, action)) = action {
+            self.actions.callbacks.push(Callback {
                 identity: match &element.common.key {
                     Some(_) => key.cloned().map(Identity::Key),
                     None => parent
@@ -180,7 +241,7 @@ impl Snapshot {
                     children: self.path.as_slice().into(),
                     generation,
                 },
-                slider,
+                action,
                 function: value.nth_user_value(2)?,
             });
         }
@@ -193,12 +254,12 @@ impl Snapshot {
             }
             self.pager = true;
         }
-        let mut children = || -> Result<Vec<View>> {
+        let mut children = |room| -> Result<Vec<View>> {
             let items: Table = value.user_value()?;
             let mut children = Vec::with_capacity(items.raw_len());
             for (i, child) in items.sequence_values().enumerate() {
                 self.path.push(i);
-                children.push(self.node(child?, slot, child_parent, sliders)?);
+                children.push(self.node(child?, slot, child_parent, room)?);
                 self.path.pop();
             }
             Ok(children)
@@ -206,7 +267,7 @@ impl Snapshot {
         let kind = match &element.kind {
             Kind::Leaf(kind) => kind.clone(),
             Kind::Pager(generation) => {
-                let pages = children()?;
+                let pages = children(room)?;
                 if !pages.iter().all(content) {
                     return Err(Error::runtime("pager pages require content"));
                 }
@@ -218,15 +279,29 @@ impl Snapshot {
             Kind::Stack {
                 build,
                 spacing,
+                gaps,
                 align,
-            } => build(Stack {
-                children: children()?,
-                spacing: *spacing,
-                align: *align,
-            }),
+            } => {
+                let mut kind = build(Stack {
+                    children: Vec::new(),
+                    spacing: *spacing,
+                    align: *align,
+                });
+                // 先扣主轴实际间距；层叠不留间距。即使空间耗尽也须保留子树校验和 Key 顺序。
+                let (stack, reserved) = match &mut kind {
+                    ViewKind::HStack(s) => (s, Size::new(*gaps, 0.)),
+                    ViewKind::VStack(s) => (s, Size::new(0., *gaps)),
+                    ViewKind::ZStack(s) => (s, Size::default()),
+                    _ => unreachable!(),
+                };
+                let room =
+                    room.map(|s| Size::new(s.width - reserved.width, s.height - reserved.height));
+                stack.children = children(room)?;
+                kind
+            }
             Kind::Button(accent, generation) => {
                 self.path.push(0);
-                let child = self.node(value.user_value()?, slot, child_parent, false)?;
+                let child = self.node(value.user_value()?, slot, child_parent, None)?;
                 self.path.pop();
                 ViewKind::Button {
                     child: Box::new(child),
@@ -251,13 +326,14 @@ pub(crate) fn views(table: Table) -> Result<(ActivityViews, Actions)> {
     tree.keys.clear();
     let minimal = tree.slot(&Options(Some(table)), "minimal", Slot::Minimal)?;
     tree.keys.clear();
+    tree.actions.expanded_size = match expanded.get::<String>("size")?.as_deref() {
+        None | Some("m") => ExpandedSize::M,
+        Some("s") => ExpandedSize::S,
+        Some("l") => ExpandedSize::L,
+        _ => return Err(Error::runtime("expanded.size must be s, m or l")),
+    };
     let expanded = ExpandedViews {
-        size: match expanded.get::<String>("size")?.as_deref() {
-            None | Some("m") => ExpandedSize::M,
-            Some("s") => ExpandedSize::S,
-            Some("l") => ExpandedSize::L,
-            _ => return Err(Error::runtime("expanded.size must be s, m or l")),
-        },
+        size: tree.actions.expanded_size,
         leading: tree.slot(&expanded, "leading", Slot::Leading)?,
         center: tree.slot(&expanded, "center", Slot::Center)?,
         trailing: tree.slot(&expanded, "trailing", Slot::Trailing)?,

@@ -246,6 +246,15 @@ pub(crate) struct Diagnostics {
 }
 
 impl Diagnostics {
+    pub fn plugin_spec(&self, id: &str) -> Option<Arc<PluginSpec>> {
+        self.catalog
+            .read()
+            .expect("plugin catalog")
+            .entries
+            .get(id)
+            .map(|e| e.spec.clone())
+    }
+
     pub fn scan_complete(&self, complete: bool) {
         self.catalog.write().expect("plugin catalog").scan_complete = complete;
         self.changed();
@@ -419,13 +428,7 @@ impl PluginRouter {
     }
 
     pub fn plugin_spec(&self, id: &str) -> Option<Arc<PluginSpec>> {
-        self.diagnostics
-            .catalog
-            .read()
-            .expect("plugin catalog")
-            .entries
-            .get(id)
-            .map(|e| e.spec.clone())
+        self.diagnostics.plugin_spec(id)
     }
 
     pub fn report_config_error(&self, error: ConfigDiagnostic) {

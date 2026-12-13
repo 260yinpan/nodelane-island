@@ -8,7 +8,7 @@ use island_core::{
     arbiter::Owner,
     geometry::Viewport,
     layout::{self, Monospace},
-    stage::{Input, StageEvent},
+    stage::{Gesture, Input, StageEvent},
     view::{Color, Rect, View, ViewKind},
 };
 use island_script::{PluginEvent, PluginHost, UnloadResult};
@@ -40,6 +40,7 @@ fn button(owner: Owner, views: &ActivityViews, index: usize) -> StageEvent {
     let b = layout.buttons().nth(index).expect("button in Expanded");
     StageEvent::Click {
         owner,
+        toggle: None,
         node: b.id.clone(),
         path: b.path.clone(),
     }
@@ -523,6 +524,214 @@ fn progress_rows_round_half_up_without_shortening_the_track_on_completion() {
         };
         assert_eq!(*track.get_or_insert(bar.rect), bar.rect);
         assert!(matches!(&label.paint, layout::Paint::Text(t) if &*t.text.content == expected));
+    }
+}
+
+#[test]
+fn toggle_requests_use_the_latest_callback_and_drop_stale_or_mismatched_actions() {
+    let f = Fixture::new();
+    f.plugin(
+        "focus",
+        r##"
+        local ui, act, retry = island.ui
+        local opts = { key = "remind", color = "#30D158" }
+        act = island.activity {
+            state = {enabled = false},
+            view = function(s)
+                local action
+                if s.button then
+                    action = ui.button(ui.text("next"), function(...)
+                        assert(select("#", ...) == 0)
+                        act:set {button = false, slider = true}
+                    end, opts)
+                elseif s.slider then
+                    action = ui.slider(0, function(value)
+                        assert(value == 0.5)
+                        act:finish()
+                    end, opts)
+                else
+                    action = ui.toggle(s.enabled, function(next)
+                        assert(s.ready and next == not s.enabled, "wrong toggle request")
+                        if not retry then retry = true; error("toggle failed") end
+                        act:set {enabled = next, button = not next}
+                    end, opts)
+                end
+                if s.mode == "small" then return {expanded = {size = "s", bottom = action}} end
+                if s.mode == "gap" then
+                    action = ui.hstack{frame={w=8}, spacing=8, ui.symbol("Bell"), action}
+                end
+                return {expanded = {trailing = action}}
+            end,
+        }
+        island.on("small", function() act:set {mode = "small"} end)
+        island.on("gap", function() act:set {mode = "gap"} end)
+        island.on("presentation", function() act:set {mode = "visible", ready = true} end)
+    "##,
+    );
+    let mut host = f.start();
+    let target = |a: &ActivitySnapshot| {
+        layout::expanded(&a.views, a.views.expanded.size.into(), 1280., &Monospace)
+            .primitives
+            .remove(0)
+    };
+    let first = activity(&host);
+    let owner = Owner::Activity(first.id.clone());
+    let click = |p: &layout::Primitive, toggle| StageEvent::Click {
+        owner: owner.clone(),
+        node: p.id.clone(),
+        path: p.path.clone(),
+        toggle,
+    };
+    let stale = click(&target(&first), Some(true));
+    let spec = host.plugins()[0].clone();
+    // SAFETY: 重载的仍是同一份受信任的临时插件。
+    assert_eq!(
+        unsafe { host.reload(spec, None) }.unwrap(),
+        UnloadResult::Exited
+    );
+    let initial = target(&activity(&host));
+    let enable = click(&initial, Some(true));
+    let slider = StageEvent::SliderCommit {
+        owner: owner.clone(),
+        node: initial.id.clone(),
+        path: initial.path.clone(),
+        value: 0.5,
+    };
+    assert!(host.route(stale));
+    assert!(host.route(click(&initial, None)));
+    assert!(host.route(slider.clone()));
+    // 重放原先 trailing 的点击。若不可见的同 Key 接管了它，回调会在 ready 前报错。
+    for mode in ["small", "gap"] {
+        assert!(host.send(
+            "focus",
+            PluginEvent::Custom {
+                name: mode.into(),
+                payload: None
+            }
+        ));
+        let current = activity(&host);
+        assert!(
+            layout::expanded(
+                &current.views,
+                current.views.expanded.size.into(),
+                1280.,
+                &Monospace
+            )
+            .primitives
+            .is_empty()
+        );
+        assert!(host.route(enable.clone()));
+    }
+    assert!(host.send(
+        "focus",
+        PluginEvent::Presentation("main".into(), Some(Presentation::Expanded))
+    ));
+    activity(&host);
+    assert!(host.route(enable.clone()));
+    assert!(text(&alert(&host).views.expanded.center).contains("toggle failed"));
+    assert!(host.route(enable.clone()));
+    let enabled = activity(&host);
+    assert!(matches!(
+        &enabled.views.expanded.trailing.as_ref().unwrap().kind,
+        ViewKind::Toggle {
+            value: true,
+            color: Some(Color::SEMANTIC_POSITIVE),
+            ..
+        }
+    ));
+    assert!(host.route(enable.clone()));
+    assert!(host.route(click(&target(&enabled), Some(false))));
+    let changed = activity(&host);
+    assert!(host.route(enable.clone()));
+    assert!(host.route(button(Owner::Activity(changed.id), &changed.views, 0)));
+    let changed = activity(&host);
+    assert!(host.route(enable));
+    assert!(host.route(slider));
+    assert_eq!(next(&host), HostCommand::End(changed.id));
+}
+
+#[test]
+fn alert_bottom_toggle_and_slider_follow_the_effective_channel_on_delivery() {
+    let f = Fixture::new();
+    f.plugin_with_header(
+        "notice",
+        "==Channels==\nurgent={kind='alert',level='prominent'}\nnormal={kind='alert'}\nforced={kind='alert'}\n==/Channels==\n",
+        r#"
+        local ui, toggles, commits = island.ui, 0, 0
+        local title = ui.text("notice")
+        local row = ui.hstack{spacing=8,
+            ui.toggle(false, function(v) assert(v == true); toggles = toggles + 1 end, {key="t"}),
+            ui.slider(0, function(v) assert(v == 0.5); commits = commits + 1 end, {key="s"})}
+        local a = island.alert{channel="urgent", view={compact={leading=title},
+            expanded={size="s", center=title, bottom=row}}}
+        island.on("normal", function() a:update{channel="normal"} end)
+        island.on("forced", function() a:update{channel="forced"} end)
+        island.on("report", function() island.activity{id=toggles..":"..commits} end)
+        "#,
+    );
+    std::fs::write(
+        f.dir.join("config.toml"),
+        "[plugins.notice.channels.forced]\nlevel='prominent'",
+    )
+    .unwrap();
+    let host = f.start();
+    let mut stage = hidden_stage();
+    stage.handle(Input::Hidden(false), Duration::ZERO);
+    stage.handle(
+        Input::Configure("notice".into(), host.plugins()[0].policy.clone()),
+        Duration::ZERO,
+    );
+    stage.handle(Input::Command(next(&host)), Duration::ZERO);
+    let frame = Duration::from_secs_f32(1. / 144.);
+    for i in 1..=144 {
+        stage.advance(frame.as_secs_f32(), frame * i);
+    }
+    let now = frame * 144;
+    let mut points = vec![];
+    stage.draw_commands(|c| {
+        if c.interactive && c.path.slot == layout::Slot::Bottom {
+            points.push(c.rect.midpoint());
+        }
+    });
+    assert_eq!(points.len(), 2);
+    for p in points {
+        stage.handle(Input::Down(p, Gesture::Left), now);
+        stage.handle(Input::Up(p), now);
+    }
+    let events = stage.drain_events().collect::<Vec<_>>();
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                StageEvent::Click {
+                    toggle: Some(true),
+                    ..
+                },
+                StageEvent::SliderCommit { .. }
+            ]
+        ),
+        "{events:?}"
+    );
+    let send = |name: &str| {
+        assert!(host.send(
+            "notice",
+            PluginEvent::Custom {
+                name: name.into(),
+                payload: None
+            }
+        ));
+    };
+    // 同一组 XL 实际输入延迟到普通 S 再送达，只有再次提升为强提醒后才可接管。
+    for (channel, counts) in [("urgent", "1:1"), ("normal", "1:1"), ("forced", "2:2")] {
+        if channel != "urgent" {
+            send(channel);
+            assert_eq!(alert(&host).channel.as_ref(), channel);
+        }
+        for event in &events {
+            assert!(host.route(event.clone()));
+        }
+        send("report");
+        assert_eq!(activity(&host).id.id.as_ref(), counts, "{channel}");
     }
 }
 

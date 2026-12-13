@@ -236,6 +236,12 @@ pub enum ViewKind {
         progress: Progress,
         generation: u64,
     },
+    /// 只显示插件确认的状态；点击请求相反的布尔值。
+    Toggle {
+        value: bool,
+        color: Option<Color>,
+        generation: u64,
+    },
     /// Circular progress, value in `[0, 1]`.
     Ring(Progress),
     /// Immediate-mode vector commands recorded off the UI thread (`ui.canvas`).
@@ -572,6 +578,14 @@ impl View {
     pub fn pager(pages: Vec<View>) -> Self {
         Self::new(ViewKind::Pager {
             pages,
+            generation: 0,
+        })
+    }
+
+    pub fn toggle(value: bool, color: Option<Color>) -> Self {
+        Self::new(ViewKind::Toggle {
+            value,
+            color,
             generation: 0,
         })
     }

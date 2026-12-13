@@ -80,12 +80,19 @@ impl<M: TextMeasurer> Stage<M> {
         if let Some((node, path)) = hit.control() {
             let mut visible = None;
             self.content.draw(body, self.reduced, |cmd| {
-                if cmd.interactive
-                    && cmd.node == node
+                if cmd.node == node
                     && cmd.path == path
                     && Some(cmd.owner) == hit.owner.as_ref()
                     && cmd.paint.interactive()
                 {
+                    // 同一开关原地淡换时沿用旧轮廓，保持焦点环连续；旧墨迹不能接收键盘操作。
+                    let fading = allow_pending
+                        && self.reduced
+                        && visible.is_none()
+                        && matches!((hit.toggle, cmd.paint.toggle_request()), (Some(a), Some(b)) if a != b);
+                    if !cmd.interactive && !fading {
+                        return;
+                    }
                     let (rect, radius) = cmd.paint.control_bounds(cmd.rect, cmd.radius);
                     visible = Some(Contour::new(rect, radius, 2.));
                 }
@@ -93,8 +100,8 @@ impl<M: TextMeasurer> Stage<M> {
             if let Some(contour) = visible {
                 return Some((contour, None));
             }
-            // 刚展开时允许焦点环预定位，但目标布局不能代替可见墨迹接收操作。
-            if !allow_pending {
+            // 目标布局只能预定位焦点环；开关可能正在换 Key，须等待当前墨迹可交互。
+            if !allow_pending || hit.toggle.is_some() {
                 return None;
             }
             let layout = &self
@@ -160,6 +167,7 @@ impl<M: TextMeasurer> Stage<M> {
                 blob: t.id,
                 owner: Some(slot.owner.clone()),
                 button: None,
+                toggle: None,
                 slider: None,
             };
             targets.extend(
@@ -174,8 +182,9 @@ impl<M: TextMeasurer> Stage<M> {
                             && p.rect.height > 0.
                     })
                     .map(|p| Hit {
-                        button: matches!(p.paint, Paint::Button(_))
+                        button: matches!(p.paint, Paint::Button(_) | Paint::Toggle(_))
                             .then(|| (p.id.clone(), p.path.clone())),
+                        toggle: p.paint.toggle_request(),
                         slider: matches!(p.paint, Paint::Slider(_))
                             .then(|| (p.id.clone(), p.path.clone())),
                         ..hit.clone()
@@ -212,6 +221,7 @@ impl<M: TextMeasurer> Stage<M> {
                     blob: target.id,
                     owner: None,
                     button: None,
+                    toggle: None,
                     slider: None,
                 });
             }
@@ -224,6 +234,7 @@ impl<M: TextMeasurer> Stage<M> {
                         blob: target.id,
                         owner: Some(s.owner.clone()),
                         button: None,
+                        toggle: None,
                         slider: None,
                     }),
             );
@@ -297,7 +308,7 @@ impl<M: TextMeasurer> Stage<M> {
             // its siblings reorder or its Detached Blob returns to the Dock.
             let next = targets
                 .iter()
-                .find(|h| **h == nav.focus)
+                .find(|h| h.same_target(&nav.focus))
                 // 分页器换成普通内容时也优先留在原 Slot，不能跳到固定的快捷动作。
                 .or_else(|| {
                     targets.iter().find(|h| {
@@ -384,9 +395,20 @@ impl<M: TextMeasurer> Stage<M> {
                 }
             }
             NavigationKey::Enter | NavigationKey::Space => {
-                if ready() {
-                    self.activate_hit(nav.focus.clone(), None);
+                // 以本帧命中复核遮挡、Key、代次和请求值，不让旧画面激活新开关。
+                if nav.focus.toggle.is_some() {
+                    if self
+                        .focus_contour(&nav.focus, false)
+                        .and_then(|(c, _)| self.hit_test(c.center))
+                        .as_ref()
+                        != Some(&nav.focus)
+                    {
+                        return;
+                    }
+                } else if !ready() {
+                    return;
                 }
+                self.activate_hit(nav.focus.clone(), None)
             }
             NavigationKey::Left
             | NavigationKey::Right

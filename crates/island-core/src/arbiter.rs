@@ -171,7 +171,7 @@ pub struct Arbiter {
 
 enum Publication<'a> {
     Activity(&'a Arc<str>),
-    Alert(&'a AlertSnapshot),
+    Alert(&'a AlertId, &'a Arc<str>),
 }
 
 struct Resolved<'a> {
@@ -214,16 +214,27 @@ impl PluginPolicy {
         };
         (resolved.channel(), resident)
     }
+
+    /// 回调送达时与舞台共用渠道回退和用户覆盖；停用的提醒没有可交互呈现。
+    pub fn alert_level(&self, id: &AlertId, requested: &Arc<str>) -> Option<InterruptionLevel> {
+        match resolve(Some(self), Publication::Alert(id, requested)).policy {
+            ChannelPolicy::Alert {
+                level,
+                enabled: true,
+            } => Some(level),
+            _ => None,
+        }
+    }
 }
 
 fn resolve<'a>(plugin: Option<&PluginPolicy>, source: Publication<'a>) -> Resolved<'a> {
     let (requested, (default, fallback)) = match source {
         Publication::Activity(key) => (key, ChannelPolicy::IMPLICIT_ACTIVITY),
-        Publication::Alert(alert) => (&alert.channel, ChannelPolicy::IMPLICIT_ALERT),
+        Publication::Alert(_, channel) => (channel, ChannelPolicy::IMPLICIT_ALERT),
     };
     let key = requested.as_ref();
     let host = key == HOST_ALERT_CHANNEL
-        && matches!(source, Publication::Alert(a) if a.id.plugin.as_ref() == HOST_ALERT_CHANNEL);
+        && matches!(source, Publication::Alert(id, _) if id.plugin.as_ref() == HOST_ALERT_CHANNEL);
     // 发布只认同类声明；插件引用保留名或未知渠道时，连同用户覆盖一起回退。
     let declared = |name: &str| {
         plugin?
@@ -303,7 +314,7 @@ impl Arbiter {
     pub(crate) fn channel(&self, owner: &Owner) -> Option<(ChannelId, ChannelPolicy)> {
         let (id, source) = match owner {
             Owner::Activity(id) => (id, Publication::Activity(&self.activity(id)?.channel)),
-            Owner::Alert(id) => (id, Publication::Alert(self.alert(id)?.0)),
+            Owner::Alert(id) => (id, Publication::Alert(id, &self.alert(id)?.0.channel)),
             Owner::Overflow(_) => return None,
         };
         let resolved = resolve(self.policies.get(&id.plugin), source);
@@ -441,7 +452,7 @@ impl Arbiter {
 
     fn receive_alert(&mut self, snapshot: Box<AlertSnapshot>, now: Duration) {
         let plugin = self.policies.get(&snapshot.id.plugin);
-        let resolved = resolve(plugin, Publication::Alert(&snapshot));
+        let resolved = resolve(plugin, Publication::Alert(&snapshot.id, &snapshot.channel));
         self.warn_unknown(&snapshot.id, &resolved);
         let ChannelPolicy::Alert { level, enabled } = resolved.policy else {
             unreachable!()
@@ -532,7 +543,10 @@ impl Arbiter {
                 self.alerts.push(a);
                 continue;
             }
-            let resolved = resolve(Some(&policy), Publication::Alert(&a.snapshot));
+            let resolved = resolve(
+                Some(&policy),
+                Publication::Alert(&a.snapshot.id, &a.snapshot.channel),
+            );
             let ChannelPolicy::Alert { level, enabled } = resolved.policy else {
                 unreachable!()
             };

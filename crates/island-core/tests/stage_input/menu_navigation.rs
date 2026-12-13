@@ -538,6 +538,7 @@ fn expanded_navigation_uses_layout_order_and_latest_button_path_through_updates(
         h.stage.drain_events().collect::<Vec<_>>(),
         [StageEvent::Click {
             owner: Owner::Activity(id("reader")),
+            toggle: None,
             node: NodeId::Stable(Identity::Key("next".into())),
             path: ViewPath {
                 generation: 0,

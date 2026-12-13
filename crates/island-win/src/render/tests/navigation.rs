@@ -4,6 +4,7 @@ use std::path::Path;
 
 mod pixel_grid;
 mod selector;
+mod toggle;
 
 type TestResult = std::result::Result<(), crate::Error>;
 

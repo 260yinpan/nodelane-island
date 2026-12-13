@@ -34,8 +34,10 @@ pub struct DrawCommand<'a> {
     pub progress: Option<f32>,
     /// 进度末端的定位点半径，0 表示只绘制轨道。
     pub thumb_radius: f32,
-    /// 按钮、滑块和更多入口的反馈：0 常态，1 悬停，2 按下。
+    /// 按钮、开关、滑块和更多入口的反馈：0 常态，1 悬停，2 按下。
     pub button_feedback: f32,
+    /// 仅自身的按压缩放，不含入场和父级变换。
+    pub button_scale: f32,
     pub interactive: bool,
     /// This element is being handed between its anchor and attached expansion.
     pub migrating: bool,
@@ -121,6 +123,7 @@ fn value(p: &Paint) -> f32 {
             index: Some(i),
             count,
         } => f32::from(*i) / f32::from(count - 1),
+        Paint::Toggle(t) => f32::from(t.value),
         _ => 0.,
     }
 }
@@ -229,6 +232,8 @@ impl Track {
             dt,
             if reduced {
                 Preset::REDUCED_CONTENT
+            } else if matches!(self.item.paint, Paint::Toggle(_)) {
+                Preset::MICRO
             } else if matches!(self.owner, Owner::Overflow(_))
                 || matches!(self.item.paint, Paint::Slider(_))
             {
@@ -505,7 +510,7 @@ impl Content {
                 && t.handoff.is_none()
                 && t.alpha.target > 0.
         })?;
-        let (rect, _) = self.sample(&self.tracks[i], body, reduced);
+        let (rect, _) = self.sample(&self.tracks[i], body, reduced, true);
         let t = &mut self.tracks[i];
         // Key 可以随重排移动，松手事件须携带同代最新路径。
         if *path != t.item.path {
@@ -639,13 +644,15 @@ impl Content {
                         } else {
                             false
                         };
-                    let progress = matches!(
-                        (&t.item.paint, &p.paint),
+                    // 降低动态效果时仅开关变值才淡换两端；换色须沿用当前轨道和按压。
+                    let progress = match (&t.item.paint, &p.paint) {
                         (Paint::Progress(_), Paint::Progress(_))
-                            | (Paint::Ring(_), Paint::Ring(_))
-                            | (Paint::Slider(_), Paint::Slider(_))
-                            | (Paint::PageIndicator { .. }, Paint::PageIndicator { .. })
-                    );
+                        | (Paint::PageIndicator { .. }, Paint::PageIndicator { .. })
+                        | (Paint::Ring(_), Paint::Ring(_))
+                        | (Paint::Slider(_), Paint::Slider(_)) => true,
+                        (Paint::Toggle(a), Paint::Toggle(b)) => !reduced || a.value == b.value,
+                        _ => false,
+                    };
                     let migration = moved
                         && (matches!(t.blob, BlobId::Expanded(_))
                             || matches!(blob, BlobId::Expanded(_)));
@@ -857,7 +864,7 @@ impl Content {
             .filter(|(_, t)| t.migrating && t.live)
             .filter_map(|(i, t)| {
                 let body = bodies.iter().find(|b| b.id == t.blob)?;
-                Some((i, body, self.sample(t, body, false)))
+                Some((i, body, self.sample(t, body, false, false)))
             })
             .collect();
         for (i, body, (rect, scale)) in samples {
@@ -909,6 +916,9 @@ impl Content {
                 t.scale.snap(1.);
                 t.blur.snap(0.);
                 t.button_scale.snap(1.);
+                if matches!(t.item.paint, Paint::Toggle(_)) {
+                    t.progress.snap(t.progress.target);
+                }
                 t.start = None;
                 if t.digits.settled() {
                     t.digits.columns.clear();
@@ -942,10 +952,11 @@ impl Content {
         press: Option<(&BlobId, &Owner, &NodeId)>,
         reduced: bool,
     ) {
+        // 开关迁回只读的锚点后也要释放原来的悬停和按压。
         for t in self
             .tracks
             .iter_mut()
-            .filter(|t| t.item.paint.interactive())
+            .filter(|t| t.item.paint.interactive() || matches!(t.item.paint, Paint::Toggle(_)))
         {
             let id = Some((&t.blob, &t.owner, &t.item.id));
             t.feedback.target = if t.live && id == press {
@@ -957,7 +968,7 @@ impl Content {
             };
             t.button_scale.target = if t.feedback.target == 2.
                 && !reduced
-                && matches!(t.item.paint, Paint::Button(_))
+                && matches!(t.item.paint, Paint::Button(_) | Paint::Toggle(_))
             {
                 0.94
             } else {
@@ -1094,7 +1105,7 @@ impl Content {
     }
 
     /// 屏幕坐标下的墨迹范围和继承按钮、单元变换后的样式缩放。
-    fn sample(&self, t: &Track, body: &Body, reduced: bool) -> (Rect, f32) {
+    fn sample(&self, t: &Track, body: &Body, reduced: bool, hit_test: bool) -> (Rect, f32) {
         let center = t.center(body, reduced);
         let (_, sx, sy) = body.transform(reduced);
         let local = t.geom.rect();
@@ -1127,15 +1138,25 @@ impl Content {
             rect = scaled(rect, pivot, segment.scale.value);
             inherited_scale *= segment.scale.value;
         }
-        let scale = t.scale.value * t.button_scale.value;
+        // 开关命中直接采样按压前的胶囊。逆算缩放会在像素中心恰落边界时丢失精度。
+        let scale = if hit_test && matches!(t.item.paint, Paint::Toggle(_)) {
+            t.scale.value
+        } else {
+            t.scale.value * t.button_scale.value
+        };
         let rect = scaled(rect, rect.midpoint(), scale);
         (rect, scale * sy * inherited_scale)
     }
 
-    pub fn draw<'a>(
+    pub fn draw<'a>(&'a self, body: &'a Body, reduced: bool, draw: impl FnMut(DrawCommand<'a>)) {
+        self.visit(body, reduced, false, draw);
+    }
+
+    pub fn visit<'a>(
         &'a self,
         body: &'a Body,
         reduced: bool,
+        hit_test: bool,
         mut draw: impl FnMut(DrawCommand<'a>),
     ) {
         let (center, sx, sy) = body.transform(reduced);
@@ -1185,7 +1206,7 @@ impl Content {
                 thumb_radius = rect.height;
                 (rect, 1.)
             } else {
-                self.sample(t, body, reduced)
+                self.sample(t, body, reduced, hit_test)
             };
             rect.y += offset_y;
             // 滑块只沿中心线增厚，长度和命中映射不随按压缩放。
@@ -1243,10 +1264,12 @@ impl Content {
                     Paint::Progress(_)
                     | Paint::Slider(_)
                     | Paint::Ring(_)
+                    | Paint::Toggle(_)
                     | Paint::PageIndicator { .. } => Some(t.progress.value.clamp(0., 1.)),
                     _ => None,
                 },
                 thumb_radius,
+                button_scale: t.button_scale.value,
                 button_feedback: if t.item.path.slot == Slot::Overflow {
                     body.segments
                         .iter()

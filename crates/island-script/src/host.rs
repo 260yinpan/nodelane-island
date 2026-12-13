@@ -54,6 +54,7 @@ pub enum PluginEvent {
         owner: Owner,
         node: NodeId,
         path: ViewPath,
+        toggle: Option<bool>,
     },
     SliderCommit {
         owner: Owner,
@@ -550,12 +551,25 @@ impl PluginRouter {
                 open(key.0);
                 true
             }
-            StageEvent::Click { owner, node, path } => {
+            StageEvent::Click {
+                owner,
+                node,
+                path,
+                toggle,
+            } => {
                 let plugin = match &owner {
                     Owner::Activity(id) | Owner::Alert(id) => id.plugin.clone(),
                     Owner::Overflow(_) => return false,
                 };
-                self.send(&plugin, PluginEvent::Click { owner, node, path })
+                self.send(
+                    &plugin,
+                    PluginEvent::Click {
+                        owner,
+                        node,
+                        path,
+                        toggle,
+                    },
+                )
             }
             StageEvent::SliderCommit {
                 owner,

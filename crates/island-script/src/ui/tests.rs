@@ -1,4 +1,4 @@
-use super::{install, views};
+use super::{Action, install, views};
 use island_core::{
     activity::{ActivityViews, ExpandedSize, ExpandedTier},
     layout::{self, CompactKind, Identity, Monospace, NodeId, Slot},
@@ -202,7 +202,7 @@ fn button_paths_and_explicit_keys_resolve_against_only_the_new_tree() -> Result<
     let expanded = layout::expanded(&old, ExpandedTier::M, 500., &Monospace);
     let labels = |p: &layout::Primitive| -> Result<Option<String>> {
         buttons
-            .get(&p.id, &p.path, false)
+            .get(&p.id, &p.path, Action::Button, false)
             .map(|f| f.call(()))
             .transpose()
     };
@@ -264,7 +264,7 @@ fn late_path_clicks_respect_layouts_duplicate_keys_and_keyed_replacements() -> R
     assert!(matches!(button.id, NodeId::Stable(Identity::Key(_))));
     let call = |p: &layout::Primitive| -> Result<Option<String>> {
         callbacks
-            .get(&p.id, &p.path, false)
+            .get(&p.id, &p.path, Action::Button, false)
             .map(|f| f.call(()))
             .transpose()
     };
@@ -282,7 +282,7 @@ fn late_path_clicks_respect_layouts_duplicate_keys_and_keyed_replacements() -> R
     )?;
     assert!(
         without_minimal
-            .get(&button.id, &button.path, false)
+            .get(&button.id, &button.path, Action::Button, false)
             .is_none()
     );
     let duplicate = expanded
@@ -301,32 +301,65 @@ fn late_path_clicks_respect_layouts_duplicate_keys_and_keyed_replacements() -> R
 }
 
 #[test]
-fn slider_action_expires_when_the_same_key_becomes_read_only() -> Result<()> {
+fn slider_and_toggle_actions_expire_when_the_same_key_becomes_read_only() -> Result<()> {
     let lua = vm()?;
     let page: Function = lua
         .load(
             r#"
-        return function(mode)
-            local bar = ui.slider(0.5, function() end, {key="level"})
+        return function(mode, toggle)
+            local opts = {key="level"}
+            if mode == "width" then opts.frame = {w=0} end
+            if mode == "height" then opts.frame = {h=0} end
+            if mode == "padding" then opts.padding = {x=4} end
+            local bar = toggle and ui.toggle(false, function() end, opts)
+                or ui.slider(0.5, function() end, opts)
             if mode == "nested" then bar = ui.button(ui.hstack{bar}, function() end) end
             if mode == "hidden" then bar = ui.vstack{opacity=0, bar} end
-            return {compact={leading=bar}, minimal=bar, expanded={bottom=bar}}
+            if mode == "parent" then bar = ui.vstack{frame={h=0}, ui.hstack{bar}} end
+            if mode == "padding" then bar = ui.hstack{frame={w=8}, bar} end
+            if mode == "hgap" then bar = ui.hstack{frame={w=8}, spacing=8, ui.symbol("Bell"), bar} end
+            if mode == "vgap" then bar = ui.vstack{frame={h=8}, spacing=4, ui.spacer(), bar, ui.text("x")} end
+            if mode == "empty" then bar = ui.hstack{frame={w=8}, spacing=8, ui.vstack{ui.spacer()}, bar} end
+            if mode == "overlay" then bar = ui.zstack{frame={w=8}, spacing=8, ui.symbol("Bell"), bar} end
+            if mode == "room" then bar = ui.hstack{frame={w=25}, spacing=8, ui.symbol("Bell"), bar} end
+            if mode == "moved" then return {expanded={size="s", trailing=bar}} end
+            return {compact={leading=bar}, minimal=bar,
+                expanded={size=mode == "small" and "s" or "m", bottom=bar}}
         end
     "#,
         )
         .eval()?;
-    let (views_before, actions) = views(page.call("visible")?)?;
-    let layout = layout::expanded(&views_before, ExpandedTier::M, 500., &Monospace);
-    let bar = &layout.primitives[0];
-    assert!(actions.get(&bar.id, &bar.path, true).is_some());
-    for slot in [Slot::CompactLeading, Slot::Minimal] {
-        let mut path = bar.path.clone();
-        path.slot = slot;
-        assert!(actions.get(&bar.id, &path, true).is_none());
-    }
-    for mode in ["nested", "hidden"] {
-        let (_, actions) = views(page.call(mode)?)?;
-        assert!(actions.get(&bar.id, &bar.path, true).is_none());
+    for (toggle, action) in [(false, Action::Slider), (true, Action::Toggle(true))] {
+        let (views_before, actions) = views(page.call(("visible", toggle))?)?;
+        let layout = layout::expanded(&views_before, ExpandedTier::M, 500., &Monospace);
+        let bar = &layout.primitives[0];
+        assert!(actions.get(&bar.id, &bar.path, action, false).is_some());
+        for slot in [Slot::CompactLeading, Slot::Minimal] {
+            let mut path = bar.path.clone();
+            path.slot = slot;
+            assert!(actions.get(&bar.id, &path, action, false).is_none());
+        }
+        for mode in [
+            "nested", "hidden", "small", "width", "height", "parent", "padding", "hgap", "vgap",
+            "empty", "overlay", "room", "moved",
+        ] {
+            let (current, actions) = views(page.call((mode, toggle))?)?;
+            let visible = matches!(mode, "empty" | "overlay" | "room" | "moved");
+            let layout = layout::expanded(&current, current.expanded.size.into(), 500., &Monospace);
+            assert_eq!(
+                layout
+                    .primitives
+                    .iter()
+                    .any(|p| p.id == bar.id && p.opacity > 0. && p.parent_button.is_none()),
+                visible,
+                "{mode}, toggle={toggle}"
+            );
+            assert_eq!(
+                actions.get(&bar.id, &bar.path, action, false).is_some(),
+                visible,
+                "{mode}, toggle={toggle}"
+            );
+        }
     }
     Ok(())
 }
@@ -392,6 +425,11 @@ fn malformed_views_and_canvas_errors_leave_the_next_evaluation_usable() -> Resul
         assert(not pcall(ui.text, "bad", {style="Label"}))
         assert(not pcall(ui.slider, 0/0, function() end))
         assert(not pcall(ui.slider, 0.5, nil))
+        assert(not pcall(ui.toggle, 0, function() end))
+        assert(not pcall(ui.toggle, "false", function() end))
+        assert(not pcall(ui.toggle, nil, function() end))
+        assert(not pcall(ui.toggle, false, nil))
+        assert(not pcall(ui.toggle, true, function() end, {color="red"}))
         assert(not pcall(ui.hstack, {42}))
         assert(not pcall(ui.canvas, 1, 1, function(g) g:fill({{x=1}}) end))
         assert(not pcall(ui.canvas, 1, 1, function() error("draw failed") end))

@@ -1,12 +1,13 @@
 //! Activity and Alert state owned by a single plugin thread.
 use crate::{
     mailbox::{Sender, next_alert_revision},
-    ui::{self, Actions},
+    ui::{self, Action, Actions},
 };
 use island_core::{
     activity::{
         ActivityId, ActivitySnapshot, AlertEndReason, AlertId, AlertSnapshot,
         DEFAULT_ACTIVITY_CHANNEL, DEFAULT_ALERT_CHANNEL, DEFAULT_ALERT_TTL, HostCommand,
+        InterruptionLevel,
     },
     arbiter::Owner,
     layout::{NodeId, ViewPath},
@@ -56,21 +57,6 @@ impl<T> Registry<T> {
         self.live.borrow_mut().insert(id, live);
         self.out.send(command);
         handle
-    }
-
-    fn action(
-        &self,
-        id: &ActivityId,
-        node: &NodeId,
-        path: &ViewPath,
-        slider: bool,
-    ) -> Option<Function> {
-        self.live
-            .borrow()
-            .get(id)?
-            .borrow()
-            .actions
-            .get(node, path, slider)
     }
 }
 
@@ -303,19 +289,35 @@ impl Publications {
         owner: &Owner,
         node: &NodeId,
         path: &ViewPath,
-        value: Option<f32>,
+        action: Action,
+        args: impl mlua::IntoLuaMulti,
     ) -> Result<()> {
         let callback = match owner {
-            Owner::Activity(id) => self.activities.action(id, node, path, value.is_some()),
-            Owner::Alert(id) => self.alerts.action(id, node, path, value.is_some()),
+            Owner::Activity(id) => self
+                .activities
+                .live
+                .borrow()
+                .get(id)
+                .and_then(|a| a.borrow().actions.get(node, path, action, false)),
+            Owner::Alert(id) => self.alerts.live.borrow().get(id).and_then(|a| {
+                let alert = a.borrow();
+                // 渠道覆盖可热更而不重发 View；调整请求送达时再解析当前 Alert 的生效等级。
+                let prominent = if action == Action::Button {
+                    false
+                } else {
+                    let spec = self.alerts.out.state.diagnostics.plugin_spec(&id.plugin)?;
+                    match spec.policy.alert_level(id, &alert.spec.channel)? {
+                        InterruptionLevel::Peek => return None,
+                        InterruptionLevel::Banner => false,
+                        InterruptionLevel::Prominent => true,
+                    }
+                };
+                alert.actions.get(node, path, action, prominent)
+            }),
             Owner::Overflow(_) => None,
         };
         if let Some(callback) = callback {
-            if let Some(value) = value {
-                callback.call::<()>(value)?;
-            } else {
-                callback.call::<()>(())?;
-            }
+            callback.call::<()>(args)?;
         }
         Ok(())
     }

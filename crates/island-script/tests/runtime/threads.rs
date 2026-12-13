@@ -169,6 +169,7 @@ fn diagnostics_coalesce_changes_and_route_faults_after_the_generation_exits() {
     assert!(matches!(button.kind, ViewKind::Button { .. }));
     assert!(host.route(StageEvent::Click {
         owner: Owner::Alert(banner.id),
+        toggle: None,
         node: NodeId::Stable(Identity::Key(button.common.key.unwrap())),
         path: ViewPath {
             generation: 0,

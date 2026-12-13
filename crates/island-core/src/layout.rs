@@ -115,6 +115,13 @@ pub struct TextRun {
     pub cells: Arc<[(f32, f32)]>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Toggle {
+    pub value: bool,
+    pub color: Option<Color>,
+    pub interactive: bool,
+}
+
 #[derive(Clone, Debug)]
 pub enum Paint {
     Text(TextRun),
@@ -127,6 +134,7 @@ pub enum Paint {
         index: Option<u8>,
         count: u8,
     },
+    Toggle(Toggle),
     Ring(Progress),
     Canvas(Canvas),
     Button(Option<Color>),
@@ -144,6 +152,7 @@ impl PartialEq for Paint {
             (Self::Progress(a), Self::Progress(b))
             | (Self::Slider(a), Self::Slider(b))
             | (Self::Ring(a), Self::Ring(b)) => a == b,
+            (Self::Toggle(a), Self::Toggle(b)) => a == b,
             (Self::Canvas(a), Self::Canvas(b)) => a == b,
             (Self::Button(a), Self::Button(b)) => a == b,
             (
@@ -157,7 +166,15 @@ impl PartialEq for Paint {
 
 impl Paint {
     pub(crate) fn interactive(&self) -> bool {
-        matches!(self, Self::Button(_) | Self::Slider(_))
+        matches!(self, Self::Button(_) | Self::Slider(_)) || self.toggle_request().is_some()
+    }
+
+    // 取本次命中的快照值，不能用弹簧的中间位置或事件送达时的状态推断方向。
+    pub(crate) fn toggle_request(&self) -> Option<bool> {
+        match self {
+            Self::Toggle(t) if t.interactive => Some(!t.value),
+            _ => None,
+        }
     }
 
     // 滑块与层叠通知使用相同的 20 DIP 命中高度，不撑开原有进度行。
@@ -432,7 +449,8 @@ impl<'a> Measure<'a> {
             generation: match view.kind {
                 ViewKind::Button { generation, .. }
                 | ViewKind::Slider { generation, .. }
-                | ViewKind::Pager { generation, .. } => generation,
+                | ViewKind::Pager { generation, .. }
+                | ViewKind::Toggle { generation, .. } => generation,
                 _ => 0,
             },
         };
@@ -520,6 +538,7 @@ impl<'a> Measure<'a> {
                 square(top.unwrap_or(if slot == Slot::Minimal { 22. } else { 20. }))
             }
             ViewKind::Ring(_) => square(22.0),
+            ViewKind::Toggle { .. } => toggle_size(slot),
             ViewKind::Progress(_) | ViewKind::Slider { .. } => {
                 flex_x = true;
                 Size::new(0., if top.is_some() { 6. } else { 4. })
@@ -721,6 +740,23 @@ impl<'a> Measure<'a> {
                 Paint::Symbol(symbol)
             }
             ViewKind::Canvas(c) => Paint::Canvas(c.clone()),
+            ViewKind::Toggle { value, color, .. } => {
+                // 窄 Slot 等比收小，宽 frame 只留白，避免端盖相交或把开关拉成长条。
+                let size = toggle_size(n.path.slot);
+                let scale = (rect.width / size.width)
+                    .min(rect.height / size.height)
+                    .min(1.);
+                rect = Rect::around(
+                    rect.midpoint(),
+                    Size::new(size.width * scale, size.height * scale),
+                );
+                radius = rect.height * 0.5;
+                Paint::Toggle(Toggle {
+                    value: *value,
+                    color: *color,
+                    interactive: self.tier.is_some() && button.is_none() && opacity > 0.,
+                })
+            }
             ViewKind::Progress(p) | ViewKind::Slider { progress: p, .. } => {
                 radius = rect.height * 0.5;
                 // 锚点保留拖出手势；按钮内的进度也不能截走外层动作。
@@ -786,6 +822,13 @@ fn indicator_size(count: u8) -> Size {
 
 fn square(side: f32) -> Size {
     Size::new(side, side)
+}
+fn toggle_size(slot: Slot) -> Size {
+    match slot.presentation() {
+        Presentation::Expanded => Size::new(44., 26.),
+        Presentation::Compact => Size::new(34., 20.),
+        Presentation::Minimal => Size::new(22., 13.),
+    }
 }
 fn inset(rect: Rect, p: Insets) -> Rect {
     let x = p.left.clamp(0., rect.width);

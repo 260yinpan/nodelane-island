@@ -26,6 +26,8 @@ mod regressions;
 mod selector;
 #[path = "stage_input/slider.rs"]
 mod slider;
+#[path = "stage_input/toggle.rs"]
+mod toggle;
 
 const FRAME: Duration = Duration::from_nanos(1_000_000_000 / 144);
 
@@ -591,6 +593,7 @@ fn alert_and_expanded_anchor_cannot_be_dragged_and_clicking_a_banner_button_ends
         [
             StageEvent::Click {
                 owner: Owner::Alert(id("banner")),
+                toggle: None,
                 node: NodeId::Stable(Identity::Key("next".into())),
                 path: ViewPath {
                     generation: 0,
@@ -734,6 +737,7 @@ fn updates_while_holding_a_keyed_button_route_click_to_the_latest_view_path() {
         events,
         [StageEvent::Click {
             owner: Owner::Activity(id("owner")),
+            toggle: None,
             node: NodeId::Stable(Identity::Key("action".into())),
             path: ViewPath {
                 generation: 0,

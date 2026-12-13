@@ -132,6 +132,8 @@ pub enum StageEvent {
         owner: Owner,
         node: NodeId,
         path: ViewPath,
+        /// 普通按钮无参数，开关请求切换到指定状态。
+        toggle: Option<bool>,
     },
     SliderCommit {
         owner: Owner,
@@ -181,25 +183,31 @@ struct Park {
 pub struct Hit {
     pub blob: BlobId,
     pub owner: Option<Owner>,
-    /// 可交互 View 的稳定身份和最新路径，按钮与滑块不能互相接管按压。
+    /// 开关复用按钮的命中与按压，额外记录请求值。
     pub button: Option<(NodeId, ViewPath)>,
+    pub toggle: Option<bool>,
     pub slider: Option<(NodeId, ViewPath)>,
 }
 impl Hit {
     fn control(&self) -> Option<&(NodeId, ViewPath)> {
         self.button.as_ref().or(self.slider.as_ref())
     }
-}
-impl PartialEq for Hit {
-    fn eq(&self, other: &Self) -> bool {
+    fn same_target(&self, other: &Self) -> bool {
         self.blob == other.blob
             && self.owner == other.owner
             && self.slider.is_some() == other.slider.is_some()
+            && self.toggle.is_some() == other.toggle.is_some()
             && match (self.control(), other.control()) {
                 (Some((a, pa)), Some((b, pb))) => a == b && pa.same_scope(pb),
                 (None, None) => true,
                 _ => false,
             }
+    }
+}
+impl PartialEq for Hit {
+    fn eq(&self, other: &Self) -> bool {
+        // 外部状态改变时保留键盘焦点，但旧按压不能反向切换新状态。
+        self.toggle == other.toggle && self.same_target(other)
     }
 }
 #[derive(Clone, Copy)]

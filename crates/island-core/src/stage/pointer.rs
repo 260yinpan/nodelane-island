@@ -25,10 +25,12 @@ impl<M: TextMeasurer> Stage<M> {
                 blob: b.id,
                 owner: None,
                 button: None,
+                toggle: None,
                 slider: None,
             });
         }
         let mut button = None;
+        let mut toggle = None;
         let mut slider = None;
         let mut owner = b.owner.clone();
         if matches!(b.id, BlobId::Anchor(_))
@@ -58,7 +60,7 @@ impl<M: TextMeasurer> Stage<M> {
         if !matches!(owner, Some(Owner::Overflow(_)))
             && let Some(body) = self.body(&b.id)
         {
-            self.content.draw(body, self.reduced, |cmd| {
+            self.content.visit(body, self.reduced, true, |cmd| {
                 if cmd.interactive && cmd.paint.interactive() {
                     let (rect, radius) = cmd.paint.control_bounds(cmd.rect, cmd.radius);
                     if rect.contains(p.x, p.y)
@@ -66,6 +68,7 @@ impl<M: TextMeasurer> Stage<M> {
                             || crate::geometry::Contour::new(rect, radius, 2.).sdf(p) <= 0.)
                     {
                         owner = Some(cmd.owner.clone());
+                        toggle = cmd.paint.toggle_request();
                         let action = Some((cmd.node.clone(), cmd.path.clone()));
                         (button, slider) = if matches!(cmd.paint, Paint::Slider(_)) {
                             (None, action)
@@ -80,6 +83,7 @@ impl<M: TextMeasurer> Stage<M> {
             blob: b.id,
             owner,
             button,
+            toggle,
             slider,
         })
     }
@@ -569,8 +573,12 @@ impl<M: TextMeasurer> Stage<M> {
                 owner: owner.clone(),
                 node,
                 path,
+                toggle: hit.toggle,
             });
-            if let Owner::Alert(id) = owner {
+            // 开关和滑块都在原位调整，只有普通按钮确认并结束 Alert。
+            if hit.toggle.is_none()
+                && let Owner::Alert(id) = owner
+            {
                 self.arbiter.finish(id, AlertEndReason::User, self.now);
             }
         } else if matches!(hit.blob, BlobId::Anchor(_)) {

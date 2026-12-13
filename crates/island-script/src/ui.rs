@@ -8,7 +8,7 @@ mod tree;
 pub use image::decode_image;
 
 pub(crate) use options::color;
-pub(crate) use tree::{Actions, validate_alert, views};
+pub(crate) use tree::{Action, Actions, validate_alert, views};
 
 use island_core::view::{
     ContentTransition, MAX_PAGES, Progress, Stack, Symbol, SymbolId, Text, TextStyle, ViewKind,
@@ -115,6 +115,28 @@ pub(crate) fn install(lua: &Lua, source_dir: &Path, generation: u64) -> Result<T
     ui.set(
         "button",
         lua.create_function(move |lua, args| tree::button(lua, args, generation))?,
+    )?;
+    ui.set(
+        "toggle",
+        lua.create_function(
+            move |lua, (value, change, opts): (mlua::Value, mlua::Function, Options)| {
+                // mlua 默认把 0 和空字符串也当作真；开关只接受显式布尔值。
+                let mlua::Value::Boolean(value) = value else {
+                    return Err(Error::runtime("toggle value must be a boolean"));
+                };
+                let element = leaf(
+                    lua,
+                    &opts,
+                    ViewKind::Toggle {
+                        value,
+                        color: opts.color("color")?,
+                        generation,
+                    },
+                )?;
+                element.set_nth_user_value(2, change)?;
+                Ok(element)
+            },
+        )?,
     )?;
     ui.set(
         "slider",

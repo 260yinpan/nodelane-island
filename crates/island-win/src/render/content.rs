@@ -276,7 +276,7 @@ impl Painter {
         &self.solid
     }
 
-    // 按钮底和滑块背轨共用三态透明度，切换中途从当前采样续接。
+    // 按钮底、开关和滑块背轨共用三态透明度，切换中途从当前采样续接。
     fn surface(&self, accent: Option<Color>, c: &DrawCommand<'_>) -> &ID2D1SolidColorBrush {
         let (idle, hover, pressed) = accent.map_or(
             (
@@ -520,6 +520,31 @@ impl Painter {
                         );
                         y += height + 5. * unit;
                     }
+                }
+                Paint::Toggle(toggle) => {
+                    let t = c.progress.expect("开关已采样状态弹簧");
+                    let track = rounded(r, c.radius);
+                    dc.FillRoundedRectangle(&track, self.surface(None, c));
+                    let tint = t * (0.8 + 0.1 * c.button_feedback);
+                    dc.FillRoundedRectangle(
+                        &track,
+                        self.ink(toggle.color.unwrap_or(c.accent), c.opacity * tint),
+                    );
+                    // 白色拨钮在两端与轨道同心，行程中段对称拉长，反向时不跳变。
+                    let diameter = r.height.min(r.width) * (20. / 26.);
+                    let travel = (r.width - r.height).max(0.);
+                    let width = diameter + travel * (4. / 3.) * t * (1. - t);
+                    let x = r.center().0 + travel * (t - 0.5);
+                    let knob = Rect::new(
+                        x - width * 0.5,
+                        r.center().1 - diameter * 0.5,
+                        width,
+                        diameter,
+                    );
+                    dc.FillRoundedRectangle(
+                        &rounded(knob, diameter * 0.5),
+                        self.ink(Color::TEXT_PRIMARY, c.opacity),
+                    );
                 }
                 Paint::Progress(p) | Paint::Slider(p) => {
                     let track = if matches!(c.paint, Paint::Slider(_)) {

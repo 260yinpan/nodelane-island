@@ -420,17 +420,29 @@ impl Pump<'_> {
             }
             PluginEvent::PrefsClose(_) => self.worker.call(|| self.prefs.close_revoked()),
             PluginEvent::Preview(job) => self.worker.call(|| self.prefs.preview(self.lua, job)),
-            PluginEvent::Click { owner, node, path } => self
-                .worker
-                .call(|| self.publications.action(&owner, &node, &path, None)),
+            PluginEvent::Click {
+                owner,
+                node,
+                path,
+                toggle,
+            } => self.worker.call(|| match toggle {
+                Some(value) => {
+                    self.publications
+                        .action(&owner, &node, &path, ui::Action::Toggle(value), value)
+                }
+                None => self
+                    .publications
+                    .action(&owner, &node, &path, ui::Action::Button, ()),
+            }),
             PluginEvent::SliderCommit {
                 owner,
                 node,
                 path,
                 value,
-            } => self
-                .worker
-                .call(|| self.publications.action(&owner, &node, &path, Some(value))),
+            } => self.worker.call(|| {
+                self.publications
+                    .action(&owner, &node, &path, ui::Action::Slider, value)
+            }),
             PluginEvent::AlertEnded(id, revision, reason) => self
                 .worker
                 .call(|| self.publications.ended(&id, revision, reason)),
