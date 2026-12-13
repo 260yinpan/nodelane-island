@@ -312,7 +312,7 @@ local ui = island.ui
 | `ui.toggle(value, on_change, opts?)` | 状态开关，`value` 必须是布尔值。可选 `color` 指定开启色，缺省用强调色。仅在 Expanded 内独立交互，在 Compact、Minimal 或按钮内只读 |
 | `ui.stepper(value, on_change, opts)` | 受控步进器。必填 `key`、`min`、`max`、`step`，可选 `color` 为读数着色。Expanded 左减右加，Compact、Minimal 或按钮内只显示读数 |
 | `ui.segmented(value, on_change, opts)` | 受控的分段单选。`opts` 包含组 `key`、可选 `color`（缺省用强调色）及连续排列的 2–4 个等宽选项。仅在 Expanded 内独立交互，在 Compact、Minimal 或按钮内显示当前标签 |
-| `ui.canvas(w, h, draw, opts?)` | 插件线程调用 `draw(g)` 记录本地 DIP 绘制指令。使用 `g:line(x1, y1, x2, y2, opts?)` 画线、`g:rect(x, y, w, h, opts?)` 填充圆角矩形、`g:path(points, opts?)` 描边、`g:fill(points, opts?)` 填充。点列中的每个点可写成 `{x=8, y=4}` 或 `{8, 4}`。指令可指定 `color`，描边可指定 `width`，矩形可指定 `corner`，路径可指定 `closed` |
+| `ui.canvas(w, h, draw, opts?)` | 插件线程调用 `draw(g)`，记录本地 DIP [画布指令](#画布指令)：线段、矩形、路径、圆弧、贝塞尔曲线、渐变和裁剪 |
 | `ui.button(child, on_click, opts?)` | 可选 `accent` 用于浅底。点击只在同一插件代次、同一呈现的最新 View 中按 Key 或树路径查找回调。用不同 Key 区分对象和操作，回调内通过 `act.state` 核对当前状态 |
 
 通用选项为 `key`、`padding`、`frame = { w=, h=, min_w=, max_w=, min_h=, max_h= }`、`layout_priority`、`shrink`、`opacity`（`ui.list` 固定排版，只接受 `key` 和列表项）。长度以 DIP 计。`frame.w = "fill"` 在水平栈中与其他弹性项平分扣除固定内容和间距后的剩余宽度。`frame.w = "fit"` 按内容实测宽度收拢容器，弹性子项只在其内部伸展。例如在 `ui.zstack` 中，底层轨道可以匹配上层图文宽度。View、快照和预览的颜色接受 `#RRGGBB` / `#RRGGBBAA`，原色保留；按钮浅底与强提醒描边透明度叠乘指定的 alpha。Settings 的 `color` 只接受六位 RGB。
@@ -552,6 +552,33 @@ act = island.activity {
     }
   end,
 }
+```
+
+### 画布指令
+
+`ui.canvas(w, h, draw, opts?)` 的宽高均为非负数。原点在画布左上角，向右、向下为正，所有坐标和尺寸为有限 DIP。`draw(g)` 同步执行一次，返回后 `g` 失效。宽或高为零时仍录制指令，但不绘制。宿主将整幅画缩放到 View 的实际尺寸，裁掉画布外的部分；过渡期间不回调 Lua。
+
+| 指令 | 行为 |
+|---|---|
+| `g:line(x1, y1, x2, y2, opts?)` | 线段描边 |
+| `g:rect(x, y, w, h, opts?)` | 填充矩形，`corner` 为非负圆角半径，默认 `0` |
+| `g:path(points, opts?)` / `g:fill(points, opts?)` | 折线描边（`closed=true` 时闭合）/ 闭合填充。点列按顺序给出，每个点可用 `{x=8, y=4}` 或 `{8, 4}` |
+| `g:arc(cx, cy, radius, start, sweep, opts?)` | 圆弧描边。正右方为 `0°`，顺时针为正。`start` 为起始角，`sweep` 为扫角，范围 `[-360, 360]`，`0` 不画，`±360` 为整圆 |
+| `g:bezier(points, opts?)` | 二次或三次贝塞尔曲线描边：按顺序给出起点、一个或两个控制点、终点 |
+| `g:linear_gradient(x1, y1, x2, y2, stops)` | 从起点到终点的线性渐变，端点不能重合 |
+| `g:radial_gradient(cx, cy, radius, stops)` | 从圆心到圆周的径向渐变 |
+| `g:clip(x, y, w, h, draw)` | 仅在矩形内显示 `draw(g)` 的指令，原点不变。最多嵌套 8 层，取交集。回调报错时丢弃本层指令并向外抛错 |
+
+描边的 `width` 默认为 `1`。`line`、`path` 允许零线宽，`fill` 也接受 `width=0`，不影响填充。圆弧和贝塞尔曲线的线宽、圆弧半径和径向渐变半径必须为正；矩形与裁剪的宽高允许为零。描边和填充的 `color` 默认为白色，可指定颜色字符串或复用渐变。渐变构造器只返回画刷；`stops` 是 2–16 个 `{偏移量, 颜色字符串}`，偏移量在 `[0, 1]` 内严格递增。色标间按预乘透明度在 sRGB 中插值，两端以外保持最近色标的颜色。
+
+```lua
+local chart = island.ui.canvas(120, 22, function(g)
+  local tint = g:linear_gradient(24, 0, 120, 0, {{0, "#0A84FF"}, {1, "#30D158"}})
+  g:arc(11, 11, 9, -90, 270, {width=2, color="#0A84FF"})
+  g:clip(24, 0, 96, 22, function(g)
+    g:bezier({{20, 18}, {50, -16}, {84, 38}, {124, 3}}, {width=2, color=tint})
+  end)
+end)
 ```
 
 ## 可选呈现模块

@@ -507,6 +507,33 @@ pub struct ProgressBar {
     pub indeterminate: bool,
 }
 
+/// 色标数量有界，宿主创建画刷时可在栈上转换。
+pub const MAX_GRADIENT_STOPS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GradientKind {
+    Linear { from: (f32, f32), to: (f32, f32) },
+    Radial { center: (f32, f32), radius: f32 },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CanvasGradient {
+    pub kind: GradientKind,
+    pub stops: Box<[(f32, Color)]>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum CanvasBrush {
+    Solid(Color),
+    Gradient(Arc<CanvasGradient>),
+}
+
+impl From<Color> for CanvasBrush {
+    fn from(color: Color) -> Self {
+        Self::Solid(color)
+    }
+}
+
 /// Vector command recorded in [`Canvas`]. Coordinates are local DIP relative to the canvas top-left.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CanvasOp {
@@ -514,20 +541,39 @@ pub enum CanvasOp {
         from: (f32, f32),
         to: (f32, f32),
         width: f32,
-        color: Color,
+        color: CanvasBrush,
     },
     Rect {
         rect: Rect,
         corner: f32,
-        color: Color,
+        color: CanvasBrush,
     },
     Path {
         points: Arc<[(f32, f32)]>,
         width: f32,
         closed: bool,
         fill: bool,
-        color: Color,
+        color: CanvasBrush,
     },
+    /// 角度以正右方为零，顺时针为正，扫角不超过一圈。
+    Arc {
+        center: (f32, f32),
+        radius: f32,
+        start: f32,
+        sweep: f32,
+        width: f32,
+        color: CanvasBrush,
+    },
+    Bezier {
+        from: (f32, f32),
+        control1: (f32, f32),
+        control2: Option<(f32, f32)>,
+        to: (f32, f32),
+        width: f32,
+        color: CanvasBrush,
+    },
+    /// 以子指令限定裁剪范围，不允许跨组修改裁剪状态。
+    Clip { rect: Rect, ops: Arc<[CanvasOp]> },
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -207,14 +207,22 @@
 ---@field [integer] IslandListItem # One row in M, one or two in L, starting at index 1.
 
 ---@alias IslandPoint { x: number, y: number }|{ [1]: number, [2]: number }
----@alias IslandStroke { color?: IslandColor, width?: number }
+---@alias IslandGradientStop { [1]: number, [2]: IslandColor } # 偏移量在 [0,1] 内递增，按顺序提供 2–16 个色标。
+---@class IslandGradient
+---@alias IslandCanvasColor IslandColor|IslandGradient
+---@alias IslandStroke { color?: IslandCanvasColor, width?: number } # 默认白色、1 DIP。线段允许零线宽，圆弧和贝塞尔曲线要求正线宽。
 
 ---Commands record geometry in local DIP during view evaluation.
 ---@class IslandGraphics
 ---@field line fun(self: IslandGraphics, x1: number, y1: number, x2: number, y2: number, opts?: IslandStroke)
----@field rect fun(self: IslandGraphics, x: number, y: number, w: number, h: number, opts?: { color?: IslandColor, corner?: number })
----@field path fun(self: IslandGraphics, points: IslandPoint[], opts?: { color?: IslandColor, width?: number, closed?: boolean })
----@field fill fun(self: IslandGraphics, points: IslandPoint[], opts?: { color?: IslandColor })
+---@field rect fun(self: IslandGraphics, x: number, y: number, w: number, h: number, opts?: { color?: IslandCanvasColor, corner?: number })
+---@field path fun(self: IslandGraphics, points: IslandPoint[], opts?: { color?: IslandCanvasColor, width?: number, closed?: boolean }) # 允许零线宽。
+---@field fill fun(self: IslandGraphics, points: IslandPoint[], opts?: { color?: IslandCanvasColor, width?: number }) # 兼容旧调用，线宽不影响填充。
+---@field arc fun(self: IslandGraphics, cx: number, cy: number, radius: number, start: number, sweep: number, opts?: IslandStroke) # 正右方为 0°，顺时针为正，扫角 -360° 至 360°。
+---@field bezier fun(self: IslandGraphics, points: IslandPoint[], opts?: IslandStroke) # 起点、一个或两个控制点、终点。
+---@field linear_gradient fun(self: IslandGraphics, x1: number, y1: number, x2: number, y2: number, stops: IslandGradientStop[]): IslandGradient
+---@field radial_gradient fun(self: IslandGraphics, cx: number, cy: number, radius: number, stops: IslandGradientStop[]): IslandGradient
+---@field clip fun(self: IslandGraphics, x: number, y: number, w: number, h: number, draw: fun(g: IslandGraphics)) # 仅裁剪回调内的指令，原点不变，最多嵌套 8 层。
 
 ---@class IslandUI
 ---@field hstack fun(children: IslandStack): IslandView
@@ -239,7 +247,7 @@
 ---@field waveform fun(samples: number[], opts?: IslandWaveformOptions): IslandView # 2–128 个归一化振幅。
 ---@field equalizer fun(levels: number[], opts?: IslandColorOptions): IslandView # 2–128 个归一化频带读数。
 ---@field sparkline fun(values: number[], opts?: IslandColorOptions): IslandView # 2–128 个归一化读数，最右为最新值。
----@field canvas fun(w: number, h: number, draw: fun(g: IslandGraphics), opts?: IslandViewOptions): IslandView
+---@field canvas fun(w: number, h: number, draw: fun(g: IslandGraphics), opts?: IslandViewOptions): IslandView # 宽高非负，任一为零时仍录制但不绘制。
 ---@field button fun(child: IslandView, on_click: fun(), opts?: IslandButtonOptions): IslandView
 
 ---@class IslandTimelineSpec

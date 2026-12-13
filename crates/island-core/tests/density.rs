@@ -37,7 +37,7 @@ fn swatch(width: f32) -> View {
         vec![CanvasOp::Rect {
             rect: Rect::new(0., 0., width, 16.),
             corner: 0.,
-            color: Color::TEXT_PRIMARY,
+            color: Color::TEXT_PRIMARY.into(),
         }],
     )
 }

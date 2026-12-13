@@ -314,6 +314,186 @@ fn progress_keeps_plain_pixels_and_separates_buffer_gaps_and_track() -> Result<(
 }
 
 #[test]
+fn canvas_replays_local_curves_and_gradients_and_unwinds_failed_clips() -> Result<()> {
+    use island_core::{
+        DrawCommand,
+        layout::Monospace,
+        stage::preview::settled,
+        view::{Canvas, CanvasBrush, CanvasGradient, GradientKind},
+    };
+    use std::sync::Arc;
+    use windows::Win32::Foundation::E_INVALIDARG;
+    use windows_numerics::Matrix3x2;
+
+    let _apartment = Apartment::init()?;
+    let mut gpu = Pipeline::new(TextLayouts::new()?, 1.)?;
+    let stage = settled(
+        &PreviewResponse {
+            views: ActivityViews {
+                compact_leading: Some(View::canvas(128., 22., [])),
+                ..Default::default()
+            },
+            accent: None,
+        },
+        Compact,
+        None,
+        Monospace,
+    )
+    .unwrap();
+    let mut command = None;
+    stage.draw_commands(|c| command = Some(c));
+    let cmd = command.unwrap();
+    let arc = |x, sweep| CanvasOp::Arc {
+        center: (x, 11.),
+        radius: 8.,
+        start: 0.,
+        sweep,
+        width: 3.,
+        color: Color::TEXT_PRIMARY.into(),
+    };
+    let clip = |rect, op| CanvasOp::Clip {
+        rect,
+        ops: [op].into(),
+    };
+    let axis = GradientKind::Linear {
+        from: (110., 0.),
+        to: (124., 0.),
+    };
+    let gradient = |kind, stops| CanvasBrush::Gradient(Arc::new(CanvasGradient { kind, stops }));
+    let band = |color| {
+        clip(
+            Rect::new(106., 2., 18., 18.),
+            clip(
+                Rect::new(110., 4., 20., 14.),
+                CanvasOp::Rect {
+                    rect: Rect::new(104., 0., 26., 22.),
+                    corner: 0.,
+                    color,
+                },
+            ),
+        )
+    };
+    let canvas = |ops| {
+        Paint::Canvas(Canvas {
+            width: 128.,
+            height: 22.,
+            ops,
+        })
+    };
+    let bad = canvas([band(gradient(axis, Box::new([])))].into());
+    let paint = canvas(
+        [
+            arc(12., 270.),
+            arc(34., -90.),
+            arc(56., -360.),
+            CanvasOp::Rect {
+                rect: Rect::new(51., 6., 10., 10.),
+                corner: 5.,
+                color: gradient(
+                    GradientKind::Radial {
+                        center: (56., 11.),
+                        radius: 5.,
+                    },
+                    Box::new([(0., Color::TEXT_PRIMARY), (1., Color::ISLAND_BG)]),
+                ),
+            },
+            CanvasOp::Bezier {
+                from: (66., 19.),
+                control1: (75., 3.),
+                control2: None,
+                to: (84., 19.),
+                width: 3.,
+                color: Color::TEXT_PRIMARY.into(),
+            },
+            CanvasOp::Bezier {
+                from: (86., 19.),
+                control1: (92., 3.),
+                control2: Some((98., 3.)),
+                to: (104., 19.),
+                width: 3.,
+                color: Color::TEXT_PRIMARY.into(),
+            },
+            band(gradient(
+                axis,
+                Box::new([(0., Color::rgb(0xff0000)), (1., Color::rgba(0x0000ff00))]),
+            )),
+            CanvasOp::Line {
+                from: (126., 3.),
+                to: (126., 19.),
+                width: 2.,
+                color: Color::TEXT_PRIMARY.into(),
+            },
+        ]
+        .into(),
+    );
+    // 同一快照改变 DPI 与不透明度，复用几何和画刷。直接读内容层，保留预乘 alpha。
+    for (scale, opacity) in [(1., 0.5), (2.5, 1.)] {
+        let dc = gpu.painter.dc.clone();
+        let size = ((132. * scale) as u32, (26. * scale) as u32);
+        let layers = Layers::new(&gpu.device, &dc, size, 1, scale)?;
+        let draw = |paint| DrawCommand {
+            paint,
+            rect: Rect::new(2., 2., 128., 22.),
+            opacity,
+            ..cmd.clone()
+        };
+        // SAFETY: 故意让内层裁剪中的资源创建失败，随后在同一次 BeginDraw 内正常重绘。
+        let source = unsafe {
+            dc.SetDpi(96. * scale, 96. * scale);
+            dc.SetTarget(layers.target(0));
+            dc.BeginDraw();
+            dc.Clear(None);
+            let err = gpu
+                .painter
+                .command(draw(&bad), (0., 0.), &layers, 0)
+                .unwrap_err();
+            assert_eq!(err.code(), E_INVALIDARG);
+            // 下一条 command 会主动重置变换，必须在此之前检查失败路径。
+            let mut transform = Matrix3x2::default();
+            dc.GetTransform(&mut transform);
+            assert_eq!(transform, Matrix3x2::identity());
+            gpu.painter.command(draw(&paint), (0., 0.), &layers, 0)?;
+            dc.EndDraw(None, None)?;
+            dc.SetTarget(None);
+            layers.view.GetResource()?.cast()?
+        };
+        let frame = gpu.readback(&source)?;
+        let at =
+            |x: f32, y: f32| pixel(&frame, ((x + 2.) * scale) as i32, ((y + 2.) * scale) as i32);
+        for (x, y) in [
+            (6., 5.),
+            (18., 17.),
+            (40., 5.),
+            (48., 11.),
+            (75., 11.),
+            (95., 7.),
+            (126., 11.),
+        ] {
+            assert!(
+                at(x, y)[3] as f32 > 200. * opacity,
+                "{x} {y}: {:?}",
+                at(x, y)
+            );
+        }
+        for (x, y) in [(18., 5.), (40., 17.), (108., 11.), (115., 3.), (124., 11.)] {
+            assert_eq!(at(x, y), [0; 4]);
+        }
+        assert!(at(56., 11.)[0] > at(59., 11.)[0]);
+        let [b, g, r, a] = at(117., 11.);
+        assert!(
+            b <= 1 && g == 0 && r.abs_diff(a) <= 1,
+            "透明蓝色标不能带蓝边"
+        );
+        assert!((f32::from(a) / opacity - 128.).abs() < 12.);
+        assert_eq!(gpu.painter.cache_counts(), (0, 6));
+    }
+    drop(paint);
+    gpu.painter.prune_caches();
+    assert_eq!(gpu.painter.cache_counts(), (0, 0));
+    Ok(())
+}
+
+#[test]
 fn preview_renders_settled_activity_and_alert_pixels_without_a_window() -> Result<()> {
     let _apartment = Apartment::init()?;
     let mut renderer = PreviewRenderer::new()?;
@@ -325,7 +505,7 @@ fn preview_renders_settled_activity_and_alert_pixels_without_a_window() -> Resul
         [CanvasOp::Rect {
             rect: Rect::new(0., 0., 16., 16.),
             corner: 4.,
-            color: accent,
+            color: accent.into(),
         }],
     );
     let response = PreviewResponse {

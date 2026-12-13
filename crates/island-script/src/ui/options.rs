@@ -3,17 +3,22 @@ use mlua::{Error, FromLua, Lua, Result, Table, Value};
 
 pub(super) const LIST_KEY_PREFIX: &str = "\0list\0";
 
+// 保留 Lua 数值精度供范围校验，也避免将数字字符串隐式转成数值。
+pub(super) fn number(value: Value) -> Result<f64> {
+    match value {
+        Value::Number(n) => Ok(n),
+        Value::Integer(n) => Ok(n as f64),
+        _ => Err(Error::runtime("expected a number")),
+    }
+}
+
 /// Lua numbers also represent infinities and NaN, which have no corresponding DIP coordinate.
 #[derive(Clone, Copy)]
 pub(super) struct Finite(pub f32);
 
 impl Finite {
     pub(super) fn parse(value: Value) -> Result<Self> {
-        let n = match value {
-            Value::Number(n) => n as f32,
-            Value::Integer(n) => n as f32,
-            _ => return Err(Error::runtime("expected a number")),
-        };
+        let n = number(value)? as f32;
         if n.is_finite() {
             Ok(Self(n))
         } else {
@@ -26,6 +31,26 @@ impl FromLua for Finite {
     fn from_lua(value: Value, _: &Lua) -> Result<Self> {
         Self::parse(value)
     }
+}
+
+// Lua 的序列长度可能停在中间的空洞，不能默默丢掉后面的控制点或色标。
+pub(crate) fn read_array<T: FromLua, R>(
+    array: Table,
+    mut read: impl FnMut(T) -> Result<R>,
+) -> Result<Vec<R>> {
+    let len = array.raw_len();
+    let mut count = 0;
+    array.for_each(|k: Value, _: Value| {
+        if !matches!(k, Value::Integer(i) if i > 0 && i as usize <= len) {
+            return Err(Error::runtime("expected a dense array"));
+        }
+        count += 1;
+        Ok(())
+    })?;
+    if count != len {
+        return Err(Error::runtime("expected a dense array"));
+    }
+    (1..=len).map(|i| read(array.raw_get(i)?)).collect()
 }
 
 /// Named axes take precedence over the corresponding positional coordinate.

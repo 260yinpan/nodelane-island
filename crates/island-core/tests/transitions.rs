@@ -865,18 +865,35 @@ fn transparent_parent_snaps_hidden_tracks_but_preserves_the_visible_fade() {
 
 #[test]
 fn spinner_sleeps_only_behind_fully_opaque_canvas_ink() {
-    let fill = |width, color| {
+    let fill = |width, color: Color| {
         View::canvas(
             22.,
             22.,
             [CanvasOp::Rect {
                 rect: Rect::new(0., 0., width, 22.),
                 corner: 0.,
-                color,
+                color: color.into(),
             }],
         )
     };
     let solid = fill(22., Color::TEXT_PRIMARY);
+    let clipped = |width| {
+        let island_core::view::ViewKind::Canvas(canvas) = &solid.kind else {
+            unreachable!()
+        };
+        View::canvas(
+            22.,
+            22.,
+            [CanvasOp::Clip {
+                rect: Rect::new(1., 1., width, 20.),
+                ops: [CanvasOp::Clip {
+                    rect: Rect::new(2., 2., 18., 18.),
+                    ops: canvas.ops.clone(),
+                }]
+                .into(),
+            }],
+        )
+    };
     let spinner = View::spinner(Some(12.), None).key("spin");
     let covered = |layer| busy(View::zstack(Align::Center, vec![spinner.clone(), layer]));
     let mut h = Host::new(false);
@@ -885,7 +902,11 @@ fn spinner_sleeps_only_behind_fully_opaque_canvas_ink() {
     let revision = h.stage.frame().blobs[0].content_revision;
     assert!((0..1440).all(|_| !h.tick(7)));
     assert_eq!(h.stage.frame().blobs[0].content_revision, revision);
+    h.input(covered(clipped(20.)));
+    h.settle();
+    assert!(!h.tick(7));
     for input in [
+        covered(clipped(10.)),
         covered(solid.clone().opacity(0.99)),
         covered(fill(22., Color::TEXT_SECONDARY)),
         covered(fill(15., Color::TEXT_PRIMARY)),
@@ -897,7 +918,7 @@ fn spinner_sleeps_only_behind_fully_opaque_canvas_ink() {
                 width: 1.,
                 closed: true,
                 fill: false,
-                color: Color::TEXT_PRIMARY,
+                color: Color::TEXT_PRIMARY.into(),
             }],
         )),
         busy(View::zstack(Align::Center, vec![solid, spinner])),

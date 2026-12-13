@@ -341,7 +341,15 @@ fn canvas_records_local_geometry_immediately_and_releases_the_recorder() -> Resu
     let (v, _) = views(
         lua.load(
             r##"
-        local points = {{x=-1, y=2}, {3, 4}, {5, 6, x=7}}
+        local points = {{x=-1, y=2}, {3, 4}, {5, 6, x=7}, n=3}
+        local recorded = false
+        ui.canvas(0, 0, function(g)
+            g:line(0, 0, 1, 1, {width=0})
+            g:path(points, {width=0})
+            g:fill(points, {width=0})
+            recorded = true
+        end)
+        assert(recorded)
         local canvas = ui.canvas(20, 10, function(g)
             g:line(-1, 1, 2, 3, {color="#fF008080", width=1.5})
             g:rect(1, 2, 3, 4, {corner=2})
@@ -368,26 +376,26 @@ fn canvas_records_local_geometry_immediately_and_releases_the_recorder() -> Resu
                         from: (-1., 1.),
                         to: (2., 3.),
                         width: 1.5,
-                        color: Color::rgba(0xff008080)
+                        color: Color::rgba(0xff008080).into()
                     },
                     CanvasOp::Rect {
                         rect: Rect::new(1., 2., 3., 4.),
                         corner: 2.,
-                        color: Color::TEXT_PRIMARY
+                        color: Color::TEXT_PRIMARY.into()
                     },
                     CanvasOp::Path {
                         points: points.into(),
                         width: 0.5,
                         closed: true,
                         fill: false,
-                        color: Color::TEXT_PRIMARY
+                        color: Color::TEXT_PRIMARY.into()
                     },
                     CanvasOp::Path {
                         points: points.into(),
                         width: 1.,
                         closed: true,
                         fill: true,
-                        color: Color::rgb(0xabcdef)
+                        color: Color::rgb(0xabcdef).into()
                     },
                 ]
             )
@@ -397,6 +405,150 @@ fn canvas_records_local_geometry_immediately_and_releases_the_recorder() -> Resu
         )
     );
     Ok(())
+}
+
+#[test]
+fn canvas_snapshots_gradients_and_rolls_back_only_the_failed_clip() -> Result<()> {
+    let lua = vm()?;
+    let (views, _) = views(
+        lua.load(
+            r##"
+        local chart = ui.canvas(40, 20, function(g)
+            local stops = {{0, "#123456"}, {1, "#ABCDEF80"}}
+            local tint = g:linear_gradient(0, 0, 40, 0, stops)
+            stops[1][2] = "#FFFFFF"
+            g:arc(10, 10, 8, 0, 0)
+            g:arc(10, 10, 8, -360000000090, -270, {color=tint, width=2})
+            g:clip(1, 2, 30, 10, function(inner)
+                assert(not pcall(function()
+                    inner:clip(0, 0, 2, 2, function()
+                        g:rect(0, 0, 2, 2)
+                        error("discard")
+                    end)
+                end))
+                g:clip(5, 0, 24, 20, function(g)
+                    g:bezier({{1,2}, {x=3,y=4}, {5,6}}, {color=tint})
+                end)
+                inner:bezier({{1,2}, {3,4}, {5,6}, {7,8}})
+            end)
+            g:clip(0, 0, 0, 8, function(g) g:line(1,2,3,4) end)
+            g:rect(32, 0, 8, 8, {color=g:radial_gradient(36, 4, 4, stops)})
+        end)
+        return {minimal=chart}
+    "##,
+        )
+        .eval()?,
+    )?;
+    let ViewKind::Canvas(canvas) = views.minimal.unwrap().kind else {
+        panic!()
+    };
+    let [
+        CanvasOp::Arc {
+            center,
+            radius,
+            start,
+            sweep,
+            width,
+            color: CanvasBrush::Gradient(linear),
+        },
+        CanvasOp::Clip { rect, ops },
+        CanvasOp::Rect {
+            color: CanvasBrush::Gradient(radial),
+            ..
+        },
+    ] = &*canvas.ops
+    else {
+        panic!("{canvas:?}")
+    };
+    assert_eq!(
+        (*center, *radius, *start, *sweep, *width),
+        ((10., 10.), 8., -90., -270., 2.)
+    );
+    assert_eq!(*rect, Rect::new(1., 2., 30., 10.));
+    assert_eq!(
+        linear.kind,
+        GradientKind::Linear {
+            from: (0., 0.),
+            to: (40., 0.)
+        }
+    );
+    assert_eq!(
+        &*linear.stops,
+        &[(0., Color::rgb(0x123456)), (1., Color::rgba(0xabcdef80))]
+    );
+    assert_eq!(
+        radial.kind,
+        GradientKind::Radial {
+            center: (36., 4.),
+            radius: 4.
+        }
+    );
+    assert_eq!(radial.stops[0].1, Color::TEXT_PRIMARY);
+    let [
+        CanvasOp::Clip { ops: clipped, .. },
+        CanvasOp::Bezier {
+            control2: Some((5., 6.)),
+            to: (7., 8.),
+            ..
+        },
+    ] = &**ops
+    else {
+        panic!("{ops:?}")
+    };
+    assert!(matches!(&**clipped, [CanvasOp::Bezier {
+        from: (1., 2.), control1: (3., 4.), control2: None, to: (5., 6.),
+        color: CanvasBrush::Gradient(tint), ..
+    }] if std::sync::Arc::ptr_eq(tint, linear)));
+    Ok(())
+}
+
+#[test]
+fn canvas_rejects_invalid_geometry_and_stops_before_publication() -> Result<()> {
+    vm()?
+        .load(
+            r##"
+        assert(not pcall(ui.canvas, -1, 4, function() end))
+        ui.canvas(8, 8, function(g)
+            local stops = {{0, "#000000"}, {1, "#FFFFFF"}}
+            assert(not pcall(g.line, g, 0,0,8,8, {color=g}))
+            assert(not pcall(g.rect, g, 0,0,8,8, {corner=-1}))
+            assert(not pcall(g.linear_gradient, g, 1, 2, 1, 2, stops))
+            assert(not pcall(g.linear_gradient, g, -2e38, 0, 2e38, 0, stops))
+            assert(not pcall(g.radial_gradient, g, 0, 0, 0, stops))
+            assert(not pcall(g.radial_gradient, g, 2e38, 0, 2e38, stops))
+            local too_many = {}
+            for i = 0, 16 do too_many[i+1] = {i/16, "#FFFFFF"} end
+            for _, bad in ipairs({
+                {}, {stops[1]}, too_many, {stops[1], [3]=stops[2]},
+                {stops[2], stops[1]}, {stops[1], stops[1]},
+                {{-1,"#000000"}, stops[2]}, {stops[1], {1.1,"#FFFFFF"}},
+                {{-1e-50,"#000000"}, stops[2]}, {stops[1], {1.00000001,"#FFFFFF"}},
+                {{0.99999999,"#000000"}, stops[2]},
+                {stops[1], {0/0,"#FFFFFF"}}, {stops[1], {1,"#fff"}}
+            }) do
+                assert(not pcall(g.linear_gradient, g, 0, 0, 8, 0, bad))
+            end
+            assert(not pcall(g.arc, g, 4,4,0,0,90))
+            assert(not pcall(g.arc, g, 4,4,1,0,-361))
+            assert(not pcall(g.arc, g, 4,4,1,0,360.000001))
+            assert(not pcall(g.arc, g, 4,4,1,0,-360.000001))
+            assert(not pcall(g.arc, g, 4,4,1,1/0,90))
+            assert(not pcall(g.arc, g, 4,4,1,0,90,{width=0}))
+            assert(not pcall(g.bezier, g, {{0,0},{1,2}}))
+            assert(not pcall(g.bezier, g, {{0,0},{1,0/0},{2,2}}))
+            assert(not pcall(g.bezier, g, {{0,0},{1,1},{2,2},{3,3},{4,4}}))
+            assert(not pcall(g.clip, g, 0,0,-1,1, function() end))
+            assert(not pcall(g.clip, g, 2e38,0,2e38,1, function() end))
+            local function nested(n)
+                if n == 0 then return g:line(0,0,8,8) end
+                g:clip(0,0,8,8,function() nested(n-1) end)
+            end
+            assert(not pcall(nested, 9))
+            nested(8)
+        end)
+    "##,
+        )
+        .exec()
 }
 
 #[test]

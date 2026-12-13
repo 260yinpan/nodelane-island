@@ -2,6 +2,7 @@
 mod input;
 
 use super::preview_views;
+pub(super) use crate::ui::read_array;
 use input::{bounds, finite, number};
 use island_core::prefs::*;
 use mlua::{AnyUserData, Error, FromLua, Function, Lua, Result, Table, Value};
@@ -66,25 +67,6 @@ fn list<T: FromLua, R>(t: &Table, key: &str, read: impl FnMut(T) -> Result<R>) -
         Some(array) => read_array(array, read),
         None => Ok(Vec::new()),
     }
-}
-
-pub(super) fn read_array<T: FromLua, R>(
-    array: Table,
-    mut read: impl FnMut(T) -> Result<R>,
-) -> Result<Vec<R>> {
-    let len = array.raw_len();
-    let mut count = 0;
-    array.for_each(|k: Value, _: Value| {
-        if !matches!(k, Value::Integer(i) if i > 0 && i as usize <= len) {
-            return Err(Error::runtime("expected a dense array"));
-        }
-        count += 1;
-        Ok(())
-    })?;
-    if count != len {
-        return Err(Error::runtime("expected a dense array"));
-    }
-    (1..=len).map(|i| read(array.raw_get(i)?)).collect()
 }
 
 fn flag(t: &Table, key: &str) -> Result<Option<bool>> {

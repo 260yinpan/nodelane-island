@@ -8,7 +8,7 @@ use crate::{
     motion::{AxisTransform, BoxMotion, scaled, translated},
     scene::{Anchor, BlobId, Body, Presence, SceneBlob},
     spring::{Limits, Spring},
-    view::{CanvasOp, Color, ContentTransition, Rect, Size},
+    view::{CanvasBrush, CanvasOp, Color, ContentTransition, Rect, Size},
 };
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
@@ -363,6 +363,13 @@ pub(crate) struct Pager {
     pub drag_origin: Option<(f32, f32)>,
 }
 
+struct PageSample {
+    offset_y: f32,
+    opacity: f32,
+    clip: Option<Rect>,
+    interactive: bool,
+}
+
 impl Pager {
     pub fn last(&self) -> u8 {
         self.layout.pages.len() as u8 - 1
@@ -509,6 +516,47 @@ impl Content {
                 .eq(b.primitives.iter().filter(visible))
     }
 
+    // 绘制、命中和续帧共用实时页坐标；停在两页之间时，另一页的画布不能遮住本页。
+    fn page_sample(&self, t: &Track, body: &Body, reduced: bool) -> Option<PageSample> {
+        let mut viewport = t.exit_clip;
+        let mut offset_y = 0.;
+        let mut opacity = t.opacity(body);
+        let mut interactive = true;
+        if let Some(index) = t.item.page {
+            let pager = self.pager.as_ref()?;
+            let distance = f32::from(index) - pager.position.value;
+            if distance.abs() >= 1. {
+                return None;
+            }
+            // 翻页中途的两页都不可点击，避免把一次点击交给经过指针的操作。
+            interactive =
+                index == pager.index && pager.drag_origin.is_none() && distance.abs() < 0.02;
+            let (offset, alpha) = pager.sample(distance, reduced);
+            opacity *= alpha;
+            if offset != 0. {
+                offset_y = offset;
+                viewport = Some(pager.layout.viewport);
+            }
+        }
+        let clip = viewport.map(|rect| {
+            let (center, sx, sy) = body.transform(reduced);
+            offset_y *= sy;
+            let v = rect.outset(8.);
+            Rect::new(
+                center.x + v.x * sx,
+                center.y + v.y * sy,
+                v.width * sx,
+                v.height * sy,
+            )
+        });
+        Some(PageSample {
+            offset_y,
+            opacity,
+            clip,
+            interactive,
+        })
+    }
+
     pub fn cycle_visible(&self, body: &Body, above: &[SceneBlob], monitor: Rect) -> bool {
         self.tracks.iter().enumerate().any(|(i, t)| {
             let color = match t.item.paint {
@@ -516,33 +564,51 @@ impl Content {
                 Paint::ProgressBar(b) if b.indeterminate => b.progress.color,
                 _ => return false,
             };
-            if self.pager.as_ref().is_some_and(|p|p.hidden(&t.item)) || t.blob != body.id || t.opacity(body) <= 0. || color.unwrap_or(t.accent).a == 0 {
+            if t.blob != body.id || color.unwrap_or(t.accent).a == 0 {
                 return false;
             }
-            // 圆弧要扣除半个最小线宽（1 DIP）；前景端盖可能包住整圆而没包住外接矩形。
-            let (rect, scale) = self.sample(t, body, false, false);
-            if indeterminate(&t.item.paint) {
-                return rect.width > 0. && rect.height > 0.
-                    && rect.right() > monitor.x && rect.x < monitor.right()
-                    && rect.bottom() > monitor.y && rect.y < monitor.bottom()
-                    && !above.iter().any(|b| b.opacity == 1. && b.contour.ink_distance(rect) <= 0.)
-                    && (t.blur.value > 0. || !self.tracks[i+1..].iter().any(|front| self.canvas_covers(front, body, rect)));
+            let Some(page) = self.page_sample(t, body, false) else {
+                return false;
+            };
+            if page.opacity <= 0. {
+                return false;
             }
-            let center = rect.midpoint();
-            let radius = rect.width.min(rect.height) * 0.5;
-            radius > scale
-                && center.x + radius > monitor.x
-                && center.x - radius < monitor.right()
-                && center.y + radius > monitor.y
-                && center.y - radius < monitor.bottom()
-                && !above
-                    .iter()
-                    .any(|b| b.opacity == 1. && b.contour.sdf(center) <= -radius)
-                // 同一 Blob 内按轨道顺序合成；模糊时墨迹可能超出圆弧。
+            let (mut rect, scale) = self.sample(t, body, false, false);
+            rect.y += page.offset_y;
+            if rect.width <= 0. || rect.height <= 0. {
+                return false;
+            }
+            // 前景端盖可能包住整圆而没包住外接矩形；圆弧还要扣除半个最小线宽。
+            if matches!(t.item.paint, Paint::Spinner(_)) {
+                let center = rect.midpoint();
+                let radius = rect.width.min(rect.height) * 0.5;
+                if radius <= scale
+                    || above
+                        .iter()
+                        .any(|b| b.opacity == 1. && b.contour.sdf(center) <= -radius)
+                {
+                    return false;
+                }
+                rect = Rect::around(center, Size::new(2. * radius, 2. * radius));
+            } else if above
+                .iter()
+                .any(|b| b.opacity == 1. && b.contour.ink_distance(rect) <= 0.)
+            {
+                return false;
+            }
+            // 与绘制入口一致，视口边缘保留三倍模糊半径和 1 DIP 抗锯齿余量。
+            let pad = 18. * t.blur.value.clamp(0., 1.) + 1.;
+            rect.right() > monitor.x
+                && rect.x < monitor.right()
+                && rect.bottom() > monitor.y
+                && rect.y < monitor.bottom()
+                && page
+                    .clip
+                    .is_none_or(|v| rect.bottom() + pad > v.y && rect.y - pad < v.bottom())
                 && (t.blur.value > 0.
                     || !self.tracks[i + 1..]
                         .iter()
-                        .any(|front| self.canvas_covers(front, body, Rect::new(center.x-radius, center.y-radius, 2.*radius, 2.*radius))))
+                        .any(|front| self.canvas_covers(front, body, rect)))
         })
     }
 
@@ -550,10 +616,12 @@ impl Content {
         let Paint::Canvas(canvas) = &t.item.paint else {
             return false;
         };
-        if self.pager.as_ref().is_some_and(|p| p.hidden(&t.item))
-            || t.blob != body.id
-            || t.opacity(body) != 1.
+        // 翻页渐隐区不是实心遮挡；只有无页遮罩、完全不透明的画布能截停下层动画。
+        if t.blob != body.id
             || t.blur.value > 0.
+            || self
+                .page_sample(t, body, false)
+                .is_none_or(|p| p.opacity != 1. || p.clip.is_some())
         {
             return false;
         }
@@ -575,14 +643,28 @@ impl Content {
             r.width * sx,
             r.height * sy,
         );
-        // 只采信能单独包住全部墨迹的实心填充，描边和路径的包围盒不能证明遮挡。
-        canvas.ops.iter().any(|op| {
-            matches!(*op, CanvasOp::Rect { rect, corner, color }
-                if color.a == 255
-                    && corner >= 0.
-                    && 2. * corner <= rect.width.min(rect.height)
-                    && Contour::new(rect, corner, 2.).ink_distance(ink) <= 0.)
-        })
+        // 裁剪不移动原点。每一层都须包含全部墨迹，描边和路径的包围盒不能证明遮挡。
+        fn covers(ops: &[CanvasOp], ink: Rect) -> bool {
+            ops.iter().any(|op| match *op {
+                CanvasOp::Clip { rect, ref ops } => {
+                    rect.contains(ink.x, ink.y)
+                        && rect.contains(ink.right(), ink.bottom())
+                        && covers(ops, ink)
+                }
+                CanvasOp::Rect {
+                    rect,
+                    corner,
+                    color: CanvasBrush::Solid(color),
+                } => {
+                    color.a == 255
+                        && corner >= 0.
+                        && 2. * corner <= rect.width.min(rect.height)
+                        && Contour::new(rect, corner, 2.).ink_distance(ink) <= 0.
+                }
+                _ => false,
+            })
+        }
+        covers(&canvas.ops, ink)
     }
 
     pub fn move_to_monitor(&mut self, bodies: &[Body]) {
@@ -1373,40 +1455,15 @@ impl Content {
         hit_test: bool,
         mut draw: impl FnMut(DrawCommand<'a>),
     ) {
-        let (center, sx, sy) = body.transform(reduced);
+        let sy = body.transform(reduced).2;
         for t in self.tracks.iter().filter(|t| t.blob == body.id) {
-            let mut alpha = t.opacity(body);
+            let Some(page) = self.page_sample(t, body, reduced) else {
+                continue;
+            };
+            let mut alpha = page.opacity;
             if alpha <= 0. {
                 continue;
             }
-            let mut viewport = t.exit_clip;
-            let mut offset_y = 0.;
-            let mut on_page = true;
-            if let Some(index) = t.item.page {
-                let Some(pager) = &self.pager else { continue };
-                let distance = f32::from(index) - pager.position.value;
-                if distance.abs() >= 1. {
-                    continue;
-                }
-                // 翻页中途的两页都不可点击，避免把一次点击交给经过指针的操作。
-                on_page =
-                    index == pager.index && pager.drag_origin.is_none() && distance.abs() < 0.02;
-                let (offset, opacity) = pager.sample(distance, reduced);
-                alpha *= opacity;
-                if offset != 0. {
-                    offset_y = offset * sy;
-                    viewport = Some(pager.layout.viewport);
-                }
-            }
-            let page_clip = viewport.map(|rect| {
-                let v = rect.outset(8.);
-                Rect::new(
-                    center.x + v.x * sx,
-                    center.y + v.y * sy,
-                    v.width * sx,
-                    v.height * sy,
-                )
-            });
             let mut thumb_radius = 0.;
             let (mut rect, scale) = if matches!(t.owner, Owner::Overflow(_))
                 && matches!(t.item.paint, Paint::Progress(_))
@@ -1421,7 +1478,7 @@ impl Content {
             } else {
                 self.sample(t, body, reduced, hit_test)
             };
-            rect.y += offset_y;
+            rect.y += page.offset_y;
             // 弹簧过冲可能把仍有目标尺寸的控件压至零；按滑块增厚前的实时面积判定。
             let has_area = rect.width > 0. && rect.height > 0.;
             // 滑块只沿中心线增厚，长度和命中映射不随按压缩放。
@@ -1509,7 +1566,7 @@ impl Content {
                 } else {
                     t.feedback.value.clamp(0., 2.)
                 },
-                interactive: on_page
+                interactive: page.interactive
                     && has_area
                     && t.live
                     && t.handoff.is_none()
@@ -1521,7 +1578,7 @@ impl Content {
                 migrating: t.migrating,
                 glyph: None,
                 digit_window: None,
-                page_clip,
+                page_clip: page.clip,
             };
             if t.digits.columns.is_empty() {
                 draw(cmd);

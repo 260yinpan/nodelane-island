@@ -26,6 +26,43 @@ fn sample(h: &Host) -> (f32, Option<f32>) {
 }
 
 #[test]
+fn a_held_page_drag_only_cycles_ink_inside_the_moving_page_mask() {
+    use island_core::view::CanvasOp;
+
+    let cover = View::canvas(
+        64.,
+        38.,
+        [CanvasOp::Rect {
+            rect: Rect::new(0., 0., 64., 38.),
+            corner: 0.,
+            color: Color::TEXT_PRIMARY.into(),
+        }],
+    )
+    .key("cover");
+    for ink in [
+        View::spinner(Some(16.), None).key("spin"),
+        bar(0., 0., true).frame(Some(32.), Some(6.)),
+    ] {
+        let mut h = Host::new(false);
+        let mut a = snapshot("sync", 1);
+        a.views.expanded.bottom = Some(View::pager(vec![ink, cover.clone()]).key("pages"));
+        h.upsert(a);
+        h.ticks(180);
+        h.click(h.center(Anchor::Dock));
+        h.ticks(180);
+        let p = h.blob(&BlobId::Expanded(Anchor::Dock)).contour.center;
+        h.input(left_down(p));
+        // 相邻页的画布还没到位；本页完全滑出后休眠，拖回时立即恢复。
+        for (dy, frames) in [(8., 144), (44., 0), (8., 144)] {
+            h.input(Input::Move(Point::new(p.x, p.y - dy)));
+            h.ticks(180);
+            assert!(h.stage.capturing());
+            assert_eq!(h.ticks(144), frames);
+        }
+    }
+}
+
+#[test]
 fn buffered_progress_preserves_both_velocities_across_updates() {
     let mut h = Host::new(false);
     let mut a = snapshot("sync", 1);

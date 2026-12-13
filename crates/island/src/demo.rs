@@ -146,7 +146,7 @@ fn spectrum(playing: bool, track: usize) -> View {
             CanvasOp::Rect {
                 rect: Rect::new(i as f32 * 4., (22. - h) * 0.5, 2., h),
                 corner: 1.,
-                color: Color::SEMANTIC_POSITIVE,
+                color: Color::SEMANTIC_POSITIVE.into(),
             }
         })
         .collect::<Vec<_>>();

@@ -370,7 +370,7 @@ fn attached_expansion_couples_its_anchor_and_reduced_motion_paints_in_z_order() 
         vec![CanvasOp::Rect {
             rect: Rect::new(0., 0., 24., 16.),
             corner: 0.,
-            color: Color::rgb(0xff0000),
+            color: Color::rgb(0xff0000).into(),
         }],
     );
     for reduced in [false, true] {
@@ -715,7 +715,7 @@ fn gaussian_blur_preserves_the_centroid_of_fixed_white_geometry() -> Result<()> 
             vec![CanvasOp::Rect {
                 rect: Rect::new(7., 5., 18., 14.),
                 corner: 0.,
-                color: Color::TEXT_PRIMARY,
+                color: Color::TEXT_PRIMARY.into(),
             }],
         );
         d.activity(

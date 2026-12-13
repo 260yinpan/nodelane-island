@@ -7,7 +7,7 @@ mod tests;
 mod tree;
 pub use image::decode_image;
 
-pub(crate) use options::color;
+pub(crate) use options::{color, read_array};
 pub(crate) use tree::{Action, Actions, validate_alert, views};
 
 use island_core::view::{

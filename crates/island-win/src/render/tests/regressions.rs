@@ -362,7 +362,7 @@ fn migration_draws_one_key_in_the_dock_cluster_and_keeps_other_segments_live() -
             vec![CanvasOp::Rect {
                 rect: Rect::new(0., 0., side, side),
                 corner: 0.,
-                color: Color::rgb(color),
+                color: Color::rgb(color).into(),
             }],
         )
         .key("tile")
@@ -456,7 +456,7 @@ fn reduced_migration_is_visible_at_the_two_fixed_endpoints_in_both_directions() 
             vec![CanvasOp::Rect {
                 rect: Rect::new(0., 0., side, side),
                 corner: 0.,
-                color: Color::rgb(0xff0000),
+                color: Color::rgb(0xff0000).into(),
             }],
         )
         .key("tile")
@@ -594,7 +594,7 @@ fn reduced_capsule_reflow_keeps_the_surviving_segment_ink_inside_its_mask() -> R
         vec![CanvasOp::Rect {
             rect: Rect::new(0., 0., side, side),
             corner: 0.,
-            color: Color::rgb(0xff0000),
+            color: Color::rgb(0xff0000).into(),
         }],
     )
     .key("stay");
@@ -1237,7 +1237,7 @@ fn dead_image_and_path_sources_are_collected_without_uploading_another_asset() -
                     width: 1.,
                     closed: true,
                     fill: true,
-                    color: Color::TEXT_PRIMARY,
+                    color: Color::TEXT_PRIMARY.into(),
                 }]),
             }),
         ];

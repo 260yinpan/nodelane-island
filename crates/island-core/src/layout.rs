@@ -1312,7 +1312,7 @@ pub(crate) fn more(text: &dyn TextMeasurer) -> Layout {
         [7., 13., 19.].map(|x| CanvasOp::Rect {
             rect: Rect::new(x - 1.5, 11.5, 3., 3.),
             corner: 1.5,
-            color: Color::TEXT_SECONDARY,
+            color: Color::TEXT_SECONDARY.into(),
         }),
     );
     let mut m = Measure::new(text, None, None);

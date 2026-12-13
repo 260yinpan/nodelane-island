@@ -1,5 +1,7 @@
 mod ring;
 
+mod canvas;
+
 use super::{
     Stats, created,
     text::{Face, TextLayouts},
@@ -7,11 +9,9 @@ use super::{
 use island_core::{
     DrawCommand,
     geometry::Point,
-    layout::{Paint, Slot, segmented_cell},
+    layout::{Paint, segmented_cell},
     scene::{MAX_CLUSTER_BLOBS, MenuSnapshot},
-    view::{
-        CanvasOp, Color, DecodedImage, ImageFit, Rect, Ring, Series, SeriesKind, Size, TextStyle,
-    },
+    view::{Color, DecodedImage, ImageFit, Rect, Ring, Series, SeriesKind, Size, TextStyle},
 };
 use std::{
     collections::HashMap,
@@ -189,11 +189,6 @@ impl Layers {
     }
 }
 
-struct CachedPath {
-    points: Weak<[(f32, f32)]>,
-    geometry: ID2D1PathGeometry,
-}
-
 struct CachedImage {
     source: Weak<DecodedImage>,
     bitmap: ID2D1Bitmap1,
@@ -207,7 +202,7 @@ pub(super) struct Painter {
     solid: ID2D1SolidColorBrush,
     image: ID2D1BitmapBrush1,
     images: HashMap<(u64, u32, u32), CachedImage>,
-    paths: HashMap<(usize, bool, bool), CachedPath>,
+    canvas_cache: canvas::Cache,
     semicircle: ID2D1Geometry,
     ring_layers: [ID2D1Layer; 2],
     ring_paths: [[Option<ID2D1PathGeometry>; Ring::MAX_SEGMENTS as usize]; 2],
@@ -273,7 +268,7 @@ impl Painter {
                 solid,
                 image,
                 images: HashMap::new(),
-                paths: HashMap::new(),
+                canvas_cache: canvas::Cache::default(),
                 semicircle,
                 ring_layers,
                 ring_paths: [const { [const { None }; Ring::MAX_SEGMENTS as usize] }; 2],
@@ -355,7 +350,7 @@ impl Painter {
 
     pub fn prune_caches(&mut self) {
         self.images.retain(|_, i| i.source.strong_count() > 0);
-        self.paths.retain(|_, p| p.points.strong_count() > 0);
+        self.canvas_cache.prune();
     }
 
     pub fn segment(&self, mut r: Rect, alpha: f32, origin: (f32, f32)) {
@@ -786,12 +781,9 @@ impl Painter {
                         &(Matrix3x2::scale(r.width / canvas.width, r.height / canvas.height)
                             * Matrix3x2::translation(r.x, r.y)),
                     );
-                    dc.PushAxisAlignedClip(
-                        &rect(Rect::new(0., 0., canvas.width, canvas.height)),
-                        D2D1_ANTIALIAS_MODE_ALIASED,
-                    );
-                    let result = self.canvas(&canvas.ops, c);
-                    dc.PopAxisAlignedClip();
+                    let bounds = Rect::new(0., 0., canvas.width, canvas.height);
+                    let result = self.canvas(bounds, &canvas.ops, c);
+                    dc.SetTransform(&Matrix3x2::identity());
                     result?;
                 }
                 Paint::Canvas(_) => {}
@@ -862,99 +854,6 @@ impl Painter {
                     self.ink(color, opacity * c.opacity),
                 );
             }
-        }
-    }
-
-    fn canvas(&mut self, ops: &[CanvasOp], c: &DrawCommand<'_>) -> Result<()> {
-        let dc = &self.dc;
-        let alpha = c.opacity;
-        let ink = |color: Color| {
-            if c.path.slot != Slot::Overflow {
-                return color;
-            }
-            // 更多入口只让三点随交互反馈变亮，不画按钮底。
-            let t = c.button_feedback.min(1.);
-            let mix = |v: u8| (f32::from(v) + f32::from(255 - v) * t).round() as u8;
-            Color {
-                r: mix(color.r),
-                g: mix(color.g),
-                b: mix(color.b),
-                a: mix(color.a),
-            }
-        };
-        let point = |(x, y)| Vector2::new(x, y);
-        // SAFETY: Canvas coordinates are local DIP, with an active clip at the recorded extent.
-        unsafe {
-            for op in ops {
-                match op {
-                    CanvasOp::Line {
-                        from,
-                        to,
-                        width,
-                        color,
-                    } => dc.DrawLine(
-                        point(*from),
-                        point(*to),
-                        self.ink(ink(*color), alpha),
-                        *width,
-                        None,
-                    ),
-                    CanvasOp::Rect {
-                        rect,
-                        corner,
-                        color,
-                    } => dc.FillRoundedRectangle(
-                        &rounded(*rect, *corner),
-                        self.ink(ink(*color), alpha),
-                    ),
-                    CanvasOp::Path {
-                        points,
-                        width,
-                        closed,
-                        fill,
-                        color,
-                    } => {
-                        if let Some((first, tail)) = points.split_first() {
-                            let key = (points.as_ptr() as usize, *closed, *fill);
-                            if let std::collections::hash_map::Entry::Vacant(entry) =
-                                self.paths.entry(key)
-                            {
-                                let geometry = dc.GetFactory()?.CreatePathGeometry()?;
-                                let sink = geometry.Open()?;
-                                sink.BeginFigure(
-                                    point(*first),
-                                    if *fill {
-                                        D2D1_FIGURE_BEGIN_FILLED
-                                    } else {
-                                        D2D1_FIGURE_BEGIN_HOLLOW
-                                    },
-                                );
-                                for &p in tail {
-                                    sink.AddLine(point(p));
-                                }
-                                sink.EndFigure(if *closed {
-                                    D2D1_FIGURE_END_CLOSED
-                                } else {
-                                    D2D1_FIGURE_END_OPEN
-                                });
-                                sink.Close()?;
-                                entry.insert(CachedPath {
-                                    points: Arc::downgrade(points),
-                                    geometry,
-                                });
-                            }
-                            let geometry = &self.paths[&key].geometry;
-                            let brush = self.ink(ink(*color), alpha);
-                            if *fill {
-                                dc.FillGeometry(geometry, brush, None)
-                            } else {
-                                dc.DrawGeometry(geometry, brush, *width, None)
-                            }
-                        }
-                    }
-                }
-            }
-            Ok(())
         }
     }
 
@@ -1124,7 +1023,7 @@ impl Painter {
 #[cfg(test)]
 impl Painter {
     pub(super) fn cache_counts(&self) -> (usize, usize) {
-        (self.images.len(), self.paths.len())
+        (self.images.len(), self.canvas_cache.len())
     }
 
     pub(super) fn has_image_binding(&self) -> bool {

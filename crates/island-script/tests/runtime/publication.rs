@@ -1463,7 +1463,14 @@ fn a_failed_view_reports_one_host_alert_and_the_next_click_can_publish() {
         act = island.activity {
             state = {value = 41},
             view = function(s)
-                if s.fail then error("view failed") end
+                if s.fail then
+                    island.ui.canvas(8, 8, function(g)
+                        g:clip(1, 1, 6, 6, function(g)
+                            g:arc(4, 4, 3, 0, 180)
+                            error("view failed")
+                        end)
+                    end)
+                end
                 return {expanded = {
                     center = island.ui.text(tostring(s.value)),
                     bottom = island.ui.button(island.ui.text("try"), function()
