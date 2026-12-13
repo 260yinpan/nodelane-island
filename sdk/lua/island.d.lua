@@ -155,6 +155,13 @@
 ---@field size? number # Positive glyph size in DIP.
 ---@field badge? IslandColor # Cover-sized background; glyph size follows the presentation unless supplied.
 
+---@class IslandRingOptions: IslandColorOptions
+---@field width? number # Positive stroke width in DIP. Defaults to diameter / 11, limited to 2–4 DIP.
+---@field start_angle? number # Degrees clockwise from 12 o'clock. Ring: 0. Gauge: 225 (135 counterclockwise).
+---@field direction? "clockwise"|"counterclockwise" # Defaults to clockwise.
+---@field segments? integer # 1–60 equal divisions. 1 is continuous.
+---@field center? IslandView # Overlaid at the center without changing the diameter.
+
 ---@class IslandButtonOptions: IslandViewOptions
 ---@field accent? IslandColor
 
@@ -196,7 +203,8 @@
 ---@field toggle fun(value: boolean, on_change: fun(enabled: boolean), opts?: IslandColorOptions): IslandView # Expanded: request the opposite state on click, Enter or Space. Publish the accepted value.
 ---@field stepper fun(value: number, on_change: fun(value: number), opts: IslandStepperOptions): IslandView # Expanded: one step per button activation. Publish the accepted tick or max. Color applies to the readout.
 ---@field segmented fun(value: string, on_change: fun(key: string), opts: IslandSegmentedOptions): IslandView # Expanded: publish the accepted option key to move the shared highlight.
----@field ring fun(v: number, opts?: IslandColorOptions): IslandView
+---@field ring fun(v: number, opts?: IslandRingOptions): IslandView # 0..1, full circle.
+---@field gauge fun(v: number, opts?: IslandRingOptions): IslandView # 0..1, 270-degree arc open at the bottom by default.
 ---@field spinner fun(opts?: IslandSpinnerOptions): IslandView # Host-driven indeterminate progress. Static under reduced motion.
 ---@field waveform fun(samples: number[], opts?: IslandWaveformOptions): IslandView # 2–128 个归一化振幅。
 ---@field equalizer fun(levels: number[], opts?: IslandColorOptions): IslandView # 2–128 个归一化频带读数。

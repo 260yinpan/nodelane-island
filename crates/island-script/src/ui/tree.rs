@@ -3,13 +3,13 @@ mod stepper;
 pub(super) use list::list;
 pub(super) use stepper::stepper;
 
-use super::options::Options;
+use super::options::{Finite, Options};
 use island_core::{
     activity::{ActivityViews, ExpandedSize, ExpandedViews, Presentation},
     layout::{Identity, NodeId, Slot, ViewPath, segmented_cell},
     view::{
-        Align, Color, Common, Key, MAX_PAGES, Rect, SegmentedOption, Size, Stack, View, ViewKind,
-        Width,
+        Align, Color, Common, Key, MAX_PAGES, Rect, Ring, RingView, SegmentedOption, Size, Stack,
+        View, ViewKind, Width,
     },
 };
 use mlua::{AnyUserData, Error, FromLua, Function, Lua, Result, Table, Value};
@@ -35,6 +35,7 @@ enum Kind {
         align: Align,
     },
     Pager(u64),
+    Ring(Ring),
     Button(Option<Color>, u64),
 }
 
@@ -113,6 +114,57 @@ pub(super) fn stack(lua: &Lua, args: Table, build: fn(Stack) -> ViewKind) -> Res
         },
     })?;
     element.set_user_value(children)?;
+    Ok(element)
+}
+
+pub(super) fn ring(lua: &Lua, (v, opts): (Finite, Options), gauge: bool) -> Result<AnyUserData> {
+    let width = opts.number("width")?;
+    if width.is_some_and(|n| n <= 0.) {
+        return Err(Error::runtime("ring width must be positive"));
+    }
+    let clockwise = match opts.get::<String>("direction")?.as_deref() {
+        None | Some("clockwise") => true,
+        Some("counterclockwise") => false,
+        _ => {
+            return Err(Error::runtime(
+                "direction must be clockwise or counterclockwise",
+            ));
+        }
+    };
+    // 用 Lua 原始精度校验整数段数、折回多圈角度，避免先转 f32 丢掉小数或起点。
+    let number = |key, default| match opts.get(key)? {
+        None => Ok(default),
+        Some(Value::Integer(n)) => Ok(n as f64),
+        Some(Value::Number(n)) if n.is_finite() => Ok(n),
+        _ => Err(Error::runtime("expected a finite number")),
+    };
+    let segments = number("segments", 1.)?;
+    if segments.fract() != 0. || !(1. ..=f64::from(Ring::MAX_SEGMENTS)).contains(&segments) {
+        return Err(Error::runtime("segments must be an integer from 1 to 60"));
+    }
+    // 反向读数仍让仪表开口朝下；作者指定起点时则只反转扫过方向。
+    let start = match (gauge, clockwise) {
+        (false, _) => 0.,
+        (true, true) => 225.,
+        (true, false) => 135.,
+    };
+    let element = lua.create_any_userdata(Element {
+        common: opts.common()?,
+        placed: true,
+        kind: Kind::Ring(Ring {
+            value: v.0.clamp(0., 1.),
+            color: opts.color("color")?,
+            width,
+            start_angle: number("start_angle", start)?.rem_euclid(360.) as f32,
+            clockwise,
+            segments: segments as u8,
+            gauge,
+        }),
+    })?;
+    if let Some(center) = opts.get("center")? {
+        view_arg(&center)?;
+        element.set_user_value(center)?;
+    }
     Ok(element)
 }
 
@@ -424,6 +476,21 @@ impl Snapshot {
                     room.map(|s| Size::new(s.width - reserved.width, s.height - reserved.height));
                 stack.children = children(room)?;
                 kind
+            }
+            Kind::Ring(ring) => {
+                let center = value
+                    .user_value::<Option<_>>()?
+                    .map(|child| {
+                        self.path.push(0);
+                        let view = self.node(child, slot, child_parent, room);
+                        self.path.pop();
+                        view.map(Box::new)
+                    })
+                    .transpose()?;
+                ViewKind::Ring(RingView {
+                    ring: *ring,
+                    center,
+                })
             }
             Kind::Button(accent, generation) => {
                 self.path.push(0);

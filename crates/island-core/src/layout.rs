@@ -146,7 +146,7 @@ pub enum Paint {
     Toggle(Toggle),
     Segmented(Progress, usize),
     Choice(Choice),
-    Ring(Progress),
+    Ring(Ring),
     Spinner(Option<Color>),
     Series(Series),
     Canvas(Canvas),
@@ -162,9 +162,8 @@ impl PartialEq for Paint {
             }
             (Self::Text(a), Self::Text(b)) => a == b,
             (Self::Symbol(a), Self::Symbol(b)) => a == b,
-            (Self::Progress(a), Self::Progress(b))
-            | (Self::Slider(a), Self::Slider(b))
-            | (Self::Ring(a), Self::Ring(b)) => a == b,
+            (Self::Progress(a), Self::Progress(b)) | (Self::Slider(a), Self::Slider(b)) => a == b,
+            (Self::Ring(a), Self::Ring(b)) => a == b,
             (Self::Toggle(a), Self::Toggle(b)) => a == b,
             (Self::Segmented(a, n), Self::Segmented(b, m)) => a == b && n == m,
             (Self::Choice(a), Self::Choice(b)) => a == b,
@@ -388,6 +387,13 @@ impl Node<'_> {
                     .map(|c| c.size.height)
                     .fold(0., f32::max)
             }
+            ViewKind::Ring(r) => {
+                if let Some(child) = self.children.first_mut() {
+                    let side = width.min(self.size.height - p.top.max(0.) - p.bottom.max(0.));
+                    child.fit_width((side - 2. * r.ring.stroke(side)).max(0.), m);
+                }
+                return;
+            }
             ViewKind::Button { .. } => {
                 let c = &mut self.children[0];
                 c.fit_width(width, m);
@@ -438,7 +444,11 @@ impl<'a> Measure<'a> {
             ViewKind::HStack(s) | ViewKind::VStack(s) | ViewKind::ZStack(s) => {
                 s.children.as_slice()
             }
-            ViewKind::Button { child, .. } => std::slice::from_ref(child.as_ref()),
+            ViewKind::Button { child, .. }
+            | ViewKind::Ring(RingView {
+                center: Some(child),
+                ..
+            }) => std::slice::from_ref(child.as_ref()),
             ViewKind::Pager { pages, .. } => pages.as_slice(),
             _ => return,
         };
@@ -570,7 +580,23 @@ impl<'a> Measure<'a> {
             ViewKind::Image(_) | ViewKind::Symbol(_) => {
                 square(top.unwrap_or(if slot == Slot::Minimal { 22. } else { 20. }))
             }
-            ViewKind::Ring(_) | ViewKind::Spinner { size: None, .. } => square(22.),
+            ViewKind::Ring(r) => {
+                // 同 ZStack 居中叠放，但中心不能撑大表盘，增删中心也不能改变环的 Key。
+                if let Some(center) = &r.center {
+                    path.push(0);
+                    children.extend(self.node(
+                        center,
+                        slot,
+                        path,
+                        parent_key,
+                        Axis::Overlay,
+                        width,
+                    ));
+                    path.pop();
+                }
+                square(22.)
+            }
+            ViewKind::Spinner { size: None, .. } => square(22.),
             ViewKind::Spinner { size: Some(s), .. } => square(*s),
             ViewKind::Toggle { .. } => toggle_size(slot),
             ViewKind::Progress(_) | ViewKind::Slider { .. } => {
@@ -892,7 +918,7 @@ impl<'a> Measure<'a> {
             }
             ViewKind::Ring(p) => {
                 radius = rect.width.min(rect.height) * 0.5;
-                Paint::Ring(*p)
+                Paint::Ring(p.ring)
             }
             ViewKind::Spinner { color, .. } => {
                 radius = rect.width.min(rect.height) * 0.5;
@@ -913,13 +939,26 @@ impl<'a> Measure<'a> {
             parent_button: button.cloned(),
             page: None,
         });
-        if let ViewKind::Button { .. } = n.view.kind {
-            let child = &n.children[0];
+        if let Some(child) = n.children.first() {
+            let (bounds, parent) = match &n.view.kind {
+                ViewKind::Button { .. } => (rect, Some(&n.id)),
+                ViewKind::Ring(r) => {
+                    let inner = (radius - r.ring.stroke(2. * radius)).max(0.);
+                    let (x, y) = rect.center();
+                    (
+                        Rect::new(x - inner, y - inner, 2. * inner, 2. * inner),
+                        button,
+                    )
+                }
+                // 分页器已经绘制各页，此处只追加页码，不能再次绘制第一页。
+                ViewKind::Pager { .. } => return,
+                _ => unreachable!("栈已绘制完子树，其他叶节点没有子节点"),
+            };
             self.draw(
                 child,
-                aligned(child, rect, Align::Center, Align::Center),
+                aligned(child, bounds, Align::Center, Align::Center),
                 opacity,
-                Some(&n.id),
+                parent,
                 out,
             );
         }

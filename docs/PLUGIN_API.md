@@ -300,7 +300,9 @@ local ui = island.ui
 | `ui.text(str, { style=, color=, lines=, transition= })` | `style` 对应视觉规格的字号阶梯：`label` `metric` `title` `subtitle` `kpi` `caption`（`metric` `kpi` `caption` 自带等宽数字）；`transition`：`numeric`（数字滚动）`blur`（模糊替换）`fade`（淡入缩放） |
 | `ui.image(src, { size=, corner= })` | `src`：插件内相对路径、`{ bytes = s }`、`{ hicon = ptr }`；均在插件线程即时通过 WIC 解码拷贝（`HICON` 调用后插件可立即释放） |
 | `ui.symbol(name, { size=, color=, badge= })` | 传内置语义名（见 [IslandSymbolName](../sdk/lua/island.d.lua#L11)）或单个 `Segoe Fluent Icons` 字形；未知名称报错。`size` 为正数字号。可选 `badge` 指定底色，按实际呈现使用封面尺寸、圆角与默认字号 |
-| `ui.progress(v, { color= })` / `ui.ring(v, { color= })` | 线性 / 环形进度，`v ∈ [0,1]` |
+| `ui.progress(v, { color= })` | 线性进度，`v ∈ [0,1]` |
+| `ui.ring(v, opts?)` | 只读进度环，默认从正上方顺时针走一圈 |
+| `ui.gauge(v, opts?)` | 只读仪表，默认从左下经正上方到右下，满值保留底部开口 |
 | `ui.spinner({ key=, size=, color= })` | 不确定进度。可选 `size` 为正数直径，默认 `22 DIP`；可选 `color` 默认用强调色。通用选项同其他 View |
 | `ui.waveform(samples, opts?)` | 居中波形。`progress` 为已播放比例，默认 `1`，未播放部分变暗 |
 | `ui.equalizer(levels, opts?)` | 底部对齐的圆头频谱柱，每个频带对应一个读数 |
@@ -385,6 +387,27 @@ end
 local bars = ui.equalizer({0.25, 0.78, 1, 0.49, 0.64}, { key = "bands" })
 local wave = ui.waveform({0.1, 0.6, 0.8, 0.2, 0.5, 1, 0.3, 0.1}, { key = "wave", progress = 0.35 })
 local load = ui.sparkline({0.16, 0.25, 0.22, 0.55, 0.42}, { key = "cpu", frame = {w = "fill"} })
+```
+
+**进度环与仪表**：`v` 是有限数，限制在 `[0,1]`。`ring` 的量程为 `360°`，`gauge` 为 `270°`。保留同一 `key` 更新读数，宿主会从当前进度平滑续接。
+
+| 共用选项 | 规则 |
+|---|---|
+| `color` / `width` | 默认用强调色。环宽为正数 DIP，缺省为直径的 `1/11`（限制在 `2–4 DIP`），指定值最多取实际半径。默认 `22 × 22 DIP`，用 `frame` 改尺寸，非正方形取短边并居中 |
+| `start_angle` | 从正上方顺时针量取的度数，允许负数和多圈。缺省 `ring` 取 `0`，`gauge` 顺时针取 `225`、逆时针取 `135` |
+| `direction` | `"clockwise"`（默认）或 `"counterclockwise"`；指定起点后仅改变读数增长方向 |
+| `segments` | `1–60` 的整数，默认 `1` 为连续轨道。分段后保留段内连续进度 |
+| `center` | 居中叠放的 View，不撑大环。Compact / Minimal 宜用小符号，Expanded 可放带 `numeric` 的短读数；按内径选内容 |
+
+```lua
+local remaining = ui.ring(0.75, {
+  key = "remaining", width = 2.5, start_angle = 90, direction = "counterclockwise",
+  segments = 8, center = ui.symbol("Timer", { size = 12 }),
+})
+local load = ui.gauge(0.64, {
+  key = "load", frame = { w = 56, h = 56 }, width = 5, color = "#30D158",
+  center = ui.text("64%", { style = "metric", transition = "numeric" }),
+})
 ```
 
 **滑块提交**：常态与只读进度条相同，仅拖动时显示定位点。按下定位，拖动预览由宿主绘制，松手调用一次 `on_commit(value)`。键盘导航时用 `Tab` 移焦，`←` / `↓` 减少、`→` / `↑` 增加，每步 `0.01`，值改变即提交。`Esc`、失去捕获、换代或目标消失取消拖动。与按钮一样按最新快照解析回调，换对象时要换 `key`。拖动中同一目标可继续发布读数，松手后用下一份快照确认结果；拒绝时回传原值。

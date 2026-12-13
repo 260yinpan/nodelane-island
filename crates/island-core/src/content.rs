@@ -123,9 +123,7 @@ struct Track {
 }
 fn value(p: &Paint) -> f32 {
     match p {
-        Paint::Progress(p) | Paint::Slider(p) | Paint::Ring(p) | Paint::Segmented(p, _) => {
-            p.value.clamp(0., 1.)
-        }
+        Paint::Progress(p) | Paint::Slider(p) | Paint::Segmented(p, _) => p.value.clamp(0., 1.),
         Paint::Choice(option) => f32::from(option.selected),
         Paint::PageIndicator {
             index: Some(i),
@@ -133,6 +131,7 @@ fn value(p: &Paint) -> f32 {
         } => f32::from(*i) / f32::from(count - 1),
         Paint::Toggle(t) => f32::from(t.value),
         Paint::Series(s) => s.progress.clamp(0., 1.),
+        Paint::Ring(ring) => ring.value.clamp(0., 1.),
         _ => 0.,
     }
 }

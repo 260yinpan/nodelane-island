@@ -1,3 +1,5 @@
+mod ring;
+
 use super::{
     Stats, created,
     text::{Face, TextLayouts},
@@ -7,7 +9,7 @@ use island_core::{
     geometry::Point,
     layout::{Paint, Slot, segmented_cell},
     scene::{MAX_CLUSTER_BLOBS, MenuSnapshot},
-    view::{CanvasOp, Color, DecodedImage, Progress, Rect, Series, SeriesKind, Size, TextStyle},
+    view::{CanvasOp, Color, DecodedImage, Rect, Ring, Series, SeriesKind, Size, TextStyle},
 };
 use std::{
     collections::HashMap,
@@ -205,7 +207,8 @@ pub(super) struct Painter {
     images: HashMap<(u64, u32, u32), CachedImage>,
     paths: HashMap<(usize, bool, bool), CachedPath>,
     semicircle: ID2D1Geometry,
-    ring_layer: ID2D1Layer,
+    ring_layers: [ID2D1Layer; 2],
+    ring_paths: [[Option<ID2D1PathGeometry>; Ring::MAX_SEGMENTS as usize]; 2],
     arc: ID2D1Ink,
     blur: ID2D1Effect,
     fade: [ID2D1LinearGradientBrush; 2],
@@ -239,7 +242,7 @@ impl Painter {
                     bottom: 0.,
                 })?
                 .cast()?;
-            let ring_layer = dc.CreateLayer(None)?;
+            let ring_layers = [dc.CreateLayer(None)?, dc.CreateLayer(None)?];
             let arc = dc.CreateInk(&D2D1_INK_POINT::default())?;
             arc.AddSegments(&[D2D1_INK_BEZIER_SEGMENT::default(); ARC_SEGMENTS])?;
             let blur = dc.CreateEffect(&CLSID_D2D1GaussianBlur)?;
@@ -270,7 +273,8 @@ impl Painter {
                 images: HashMap::new(),
                 paths: HashMap::new(),
                 semicircle,
-                ring_layer,
+                ring_layers,
+                ring_paths: [const { [const { None }; Ring::MAX_SEGMENTS as usize] }; 2],
                 arc,
                 blur,
                 fade: [brush()?, brush()?],
@@ -675,7 +679,8 @@ impl Painter {
                         );
                     }
                 }
-                Paint::Ring(Progress { color, .. }) | Paint::Spinner(color) => {
+                Paint::Ring(p) => self.ring(*p, c, r)?,
+                Paint::Spinner(color) => {
                     let side = r.height.min(r.width);
                     let stroke = if c.scale > 1e-4 {
                         (side / c.scale / 11.).clamp(2., 4.) * c.scale
@@ -696,41 +701,8 @@ impl Painter {
                         None,
                     );
                     let brush = self.ink(color.unwrap_or(c.accent), c.opacity);
-                    let Paint::Ring(p) = c.paint else {
-                        if radius > 0. {
-                            self.spinner(&ellipse, stroke, c.phase, brush)?;
-                        }
-                        return Ok(());
-                    };
-                    let value = c.progress.unwrap_or(p.value);
-                    if value >= 1. {
-                        dc.DrawEllipse(&ellipse, brush, stroke, None);
-                    } else if value > 0. && radius > 0. {
-                        // A clockwise sweep is the intersection of two half planes up
-                        // to 180°, then their union. Rotate one reusable geometry mask.
-                        let right = Rect::new(x, r.y, r.width * 0.5, r.height);
-                        let half = if value > 0.5 {
-                            dc.PushAxisAlignedClip(&rect(right), D2D1_ANTIALIAS_MODE_ALIASED);
-                            dc.DrawEllipse(&ellipse, brush, stroke, None);
-                            dc.PopAxisAlignedClip();
-                            Rect { x: r.x, ..right }
-                        } else {
-                            right
-                        };
-                        let mut mask = D2D1_LAYER_PARAMETERS1 {
-                            contentBounds: rect(half),
-                            geometricMask: ManuallyDrop::new(Some(self.semicircle.clone())),
-                            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                            maskTransform: Matrix3x2::scale(side, side)
-                                * Matrix3x2::rotation(value * 360. - 90.)
-                                * Matrix3x2::translation(x, y),
-                            opacity: 1.,
-                            ..Default::default()
-                        };
-                        dc.PushLayer(&mask, &self.ring_layer);
-                        ManuallyDrop::drop(&mut mask.geometricMask);
-                        dc.DrawEllipse(&ellipse, brush, stroke, None);
-                        dc.PopLayer();
+                    if radius > 0. {
+                        self.spinner(&ellipse, stroke, c.phase, brush)?;
                     }
                 }
                 Paint::Series(s) => self.series(s, c, r),

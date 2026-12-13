@@ -2,6 +2,7 @@ use super::*;
 use island_core::{
     activity::{ExpandedSize, ExpandedViews, InterruptionLevel::*, Presentation::*},
     prefs::PreviewResponse,
+    view::{Ring, RingView, ViewKind},
 };
 
 #[test]
@@ -30,6 +31,81 @@ fn spinner_preview_has_a_static_open_arc_in_accent_or_explicit_color() -> Result
                 (0.65..0.9).contains(&(area / ring)),
                 "{scale}: {area}/{ring}"
             );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ring_and_gauge_keep_gaps_and_partial_arcs_at_fractional_dpi() -> Result<()> {
+    let _apartment = Apartment::init()?;
+    let mut renderer = PreviewRenderer::new()?;
+    let dial = |gauge, value, clockwise, start_angle, segments| {
+        View::new(ViewKind::Ring(RingView {
+            ring: Ring {
+                gauge,
+                value,
+                clockwise,
+                start_angle,
+                segments,
+                width: Some(6.),
+                color: None,
+            },
+            center: None,
+        }))
+        .frame(Some(56.), Some(56.))
+    };
+    for scale in [1., 1.25, 2.] {
+        for value in [0., 0.625, 1.] {
+            let response = PreviewResponse {
+                views: ActivityViews {
+                    expanded: ExpandedViews {
+                        size: ExpandedSize::M,
+                        leading: Some(dial(true, value, true, 225., 1)),
+                        trailing: Some(dial(false, value, false, 90., 4)),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                accent: Some(Color::TEXT_PRIMARY),
+            };
+            let image = renderer.pixels(&response, Expanded, Some(Banner), scale, f32::MAX)?;
+            let stride = image.width as usize;
+            let pixels = image.bgra.as_chunks::<4>().0;
+            let top = pixels
+                .chunks_exact(stride)
+                .position(|row| row[stride / 2][3] == 255)
+                .unwrap();
+            // M 顶行的圆心距展开体中心 ±142 DIP，纵向距顶 46 DIP。
+            let sample = |dx: f32, angle: f32, radius: f32| {
+                let (sin, cos) = angle.to_radians().sin_cos();
+                let x = (stride as f32 * 0.5 + (dx + radius * sin) * scale).floor() as usize;
+                let y = top + ((46. - radius * cos) * scale).floor() as usize;
+                pixels[y * stride + x][0]
+            };
+            let ink = if value > 0. {
+                255
+            } else {
+                Color::SURFACE_SUBTLE.a
+            };
+            let rest = if value == 1. {
+                255
+            } else {
+                Color::SURFACE_SUBTLE.a
+            };
+            // 仪表在半量时越过 12 点；同一个像素不能因两层遮罩各抗锯齿一次而变暗。
+            assert_eq!(sample(-142., 0., 25.), ink);
+            assert_eq!(sample(-142., 270., 25.), ink);
+            assert_eq!(sample(-142., 90., 25.), rest);
+            assert_eq!(sample(-142., 180., 25.), 0);
+            assert_eq!(sample(-142., 270., 20.), 0);
+            // 从右侧逆时针，62.5% 时第三段只填一半；即使满值也保留缝隙。
+            assert_eq!(sample(142., 45., 25.), ink);
+            assert_eq!(sample(142., 250., 25.), ink);
+            assert_eq!(sample(142., 205., 25.), rest);
+            if scale == 2. {
+                assert_eq!(sample(142., 3., 25.), 0);
+            }
         }
     }
     Ok(())

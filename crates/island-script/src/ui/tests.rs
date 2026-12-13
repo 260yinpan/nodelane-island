@@ -180,6 +180,113 @@ fn series_copy_dense_normalized_samples_and_reject_invalid_inputs() -> Result<()
 }
 
 #[test]
+fn ring_center_keeps_the_outer_key_inset_and_callback_path() -> Result<()> {
+    let lua = vm()?;
+    let (v, actions) = views(
+        lua.load(
+            r##"
+        local opts = {key="dial", width=3, start_angle=-450, direction="counterclockwise",
+            segments=8, color="#aabbccdd", opacity=.8, center=ui.symbol("Timer", {size=20})}
+        local compact = ui.ring(1.2, opts)
+        opts.frame, opts.center = {w=60,h=56}, ui.button(ui.text("go"), function() return 42 end)
+        return {compact={leading=compact}, expanded={leading=ui.ring(.5, opts)}}
+    "##,
+        )
+        .eval()?,
+    )?;
+    let compact = layout::compact(&v, 500., CompactKind::Single, None, &Monospace);
+    let dial = &compact.primitives[0];
+    let center = &compact.primitives[1];
+    assert_eq!(dial.rect, Rect::new(6., 6., 22., 22.));
+    assert_eq!(center.rect, Rect::new(9., 9., 16., 16.));
+    assert_eq!((dial.opacity, center.opacity), (0.8, 0.8));
+    let layout::Paint::Ring(r) = dial.paint else {
+        panic!()
+    };
+    assert_eq!(
+        r,
+        Ring {
+            value: 1.,
+            width: Some(3.),
+            color: Some(Color::rgba(0xaabbccdd)),
+            start_angle: 270.,
+            clockwise: false,
+            segments: 8,
+            gauge: false,
+        }
+    );
+    let expanded = layout::expanded(&v, ExpandedTier::M, 500., &Monospace);
+    let button = expanded.buttons().next().unwrap();
+    assert_eq!(expanded.primitives[0].id, dial.id);
+    assert_eq!(button.id, center.id);
+    assert_eq!(button.rect.center(), expanded.primitives[0].rect.center());
+    assert_eq!(
+        actions
+            .get(&button.id, &button.path, Action::Button, false)
+            .unwrap()
+            .call::<u8>(())?,
+        42
+    );
+    assert!(
+        !layout::compact(&v, 500., CompactKind::Single, Some(&expanded), &Monospace).has_elements()
+    );
+    Ok(())
+}
+
+#[test]
+fn dial_angle_wraps_before_rounding_to_dip_precision() -> Result<()> {
+    let lua = vm()?;
+    let (v, _) = views(
+        lua.load(
+            r#"
+        local opts = {start_angle=360000000090}
+        return {compact={leading=ui.ring(1,opts),trailing=ui.gauge(1,opts)}}
+    "#,
+        )
+        .eval()?,
+    )?;
+    for dial in [v.compact_leading, v.compact_trailing] {
+        let ViewKind::Ring(r) = dial.unwrap().kind else {
+            panic!()
+        };
+        assert_eq!(r.ring.start_angle, 90.);
+    }
+    Ok(())
+}
+
+#[test]
+fn gauge_reverses_around_the_bottom_opening_and_clamps_to_the_frame() -> Result<()> {
+    let lua = vm()?;
+    let (v, _) = views(
+        lua.load(
+            r#"
+        return {compact={leading=ui.gauge(-1), trailing=ui.gauge(1, {
+            direction="counterclockwise", segments=60, width=1000, center=ui.symbol("Clock")
+        })}}
+    "#,
+        )
+        .eval()?,
+    )?;
+    let layout = layout::compact(&v, 500., CompactKind::Single, None, &Monospace);
+    assert_eq!(layout.primitives.len(), 2);
+    let [layout::Paint::Ring(a), layout::Paint::Ring(b)] =
+        [&layout.primitives[0].paint, &layout.primitives[1].paint]
+    else {
+        panic!()
+    };
+    assert!(a.gauge && b.gauge && a.clockwise && !b.clockwise);
+    assert_eq!(
+        (a.start_angle, a.value, a.stroke(22.), a.segments),
+        (225., 0., 2., 1)
+    );
+    assert_eq!(
+        (b.start_angle, b.value, b.stroke(22.), b.segments),
+        (135., 1., 11., 60)
+    );
+    Ok(())
+}
+
+#[test]
 fn canvas_records_local_geometry_immediately_and_releases_the_recorder() -> Result<()> {
     let lua = vm()?;
     let (v, _) = views(
@@ -1028,6 +1135,14 @@ fn malformed_views_and_canvas_errors_leave_the_next_evaluation_usable() -> Resul
         check(2^52, "x", 2^52, 2^52+1, 1.25)
         assert(not pcall(ui.stepper, 1, nil, {key="x",min=0,max=2,step=1}))
         assert(ui.stepper(1e9+.1, function() end, {key="x",min=1e9,max=1e9+.2,step=.1}))
+        for _, dial in ipairs({ui.ring, ui.gauge}) do
+            assert(not pcall(dial, 0/0))
+            for _, opts in ipairs({{width=0}, {width=-1}, {width=1/0}, {start_angle=0/0},
+                 {direction="left"}, {segments=0}, {segments=1.5}, {segments=60.0000001},
+                 {segments="2"}, {segments=61}, {center="!"}}) do
+                assert(not pcall(dial, .5, opts))
+            end
+        end
         assert(not pcall(ui.hstack, {42}))
         assert(not pcall(ui.canvas, 1, 1, function(g) g:fill({{x=1}}) end))
         assert(not pcall(ui.canvas, 1, 1, function() error("draw failed") end))

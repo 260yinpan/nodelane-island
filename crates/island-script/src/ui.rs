@@ -103,22 +103,23 @@ pub(crate) fn install(lua: &Lua, source_dir: &Path, generation: u64) -> Result<T
             )
         })?,
     )?;
-    for (name, kind) in [
-        ("progress", ViewKind::Progress as fn(Progress) -> ViewKind),
-        ("ring", ViewKind::Ring),
-    ] {
+    ui.set(
+        "progress",
+        lua.create_function(|lua, (v, opts): (Finite, Options)| {
+            leaf(
+                lua,
+                &opts,
+                ViewKind::Progress(Progress {
+                    value: v.0.clamp(0., 1.),
+                    color: opts.color("color")?,
+                }),
+            )
+        })?,
+    )?;
+    for (name, gauge) in [("ring", false), ("gauge", true)] {
         ui.set(
             name,
-            lua.create_function(move |lua, (v, opts): (Finite, Options)| {
-                leaf(
-                    lua,
-                    &opts,
-                    kind(Progress {
-                        value: v.0.clamp(0., 1.),
-                        color: opts.color("color")?,
-                    }),
-                )
-            })?,
+            lua.create_function(move |lua, args| tree::ring(lua, args, gauge))?,
         )?;
     }
     ui.set(

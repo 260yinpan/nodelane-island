@@ -251,8 +251,8 @@ pub enum ViewKind {
         color: Option<Color>,
         generation: u64,
     },
-    /// Circular progress, value in `[0, 1]`.
-    Ring(Progress),
+    /// 整圈进度或开口仪表，中心内容按独立的 View 迁移。
+    Ring(RingView),
     /// 不确定进度，只声明外观；相位由宿主统一采样。
     Spinner {
         size: Option<f32>,
@@ -406,6 +406,34 @@ pub struct Series {
     pub color: Option<Color>,
     /// 波形的已播放比例，其他图形保持 1。
     pub progress: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RingView {
+    pub ring: Ring,
+    pub center: Option<Box<View>>,
+}
+
+/// 绘制只需环形读数，中心子树不随每个 Paint 复制或比较。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ring {
+    pub value: f32,
+    pub color: Option<Color>,
+    pub width: Option<f32>,
+    /// 从正上方顺时针量取的度数，与读数增长方向无关。
+    pub start_angle: f32,
+    pub clockwise: bool,
+    pub segments: u8,
+    pub gauge: bool,
+}
+
+impl Ring {
+    pub const MAX_SEGMENTS: u8 = 60;
+
+    pub fn stroke(self, diameter: f32) -> f32 {
+        self.width
+            .map_or_else(|| (diameter / 11.).clamp(2., 4.), |w| w.min(diameter * 0.5))
+    }
 }
 
 /// Vector command recorded in [`Canvas`]. Coordinates are local DIP relative to the canvas top-left.
@@ -635,7 +663,18 @@ impl View {
     }
 
     pub fn ring(value: f32, color: Option<Color>) -> Self {
-        Self::new(ViewKind::Ring(Progress { value, color }))
+        Self::new(ViewKind::Ring(RingView {
+            ring: Ring {
+                value,
+                color,
+                width: None,
+                start_angle: 0.,
+                clockwise: true,
+                segments: 1,
+                gauge: false,
+            },
+            center: None,
+        }))
     }
 
     pub fn spinner(size: Option<f32>, color: Option<Color>) -> Self {

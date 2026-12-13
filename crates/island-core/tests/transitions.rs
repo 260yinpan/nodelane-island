@@ -152,6 +152,57 @@ fn critical_step(response: f32, seconds: f32) -> f32 {
 }
 
 #[test]
+fn ring_and_gauge_retarget_one_live_reading_and_return_to_idle() {
+    for reduced in [false, true] {
+        let mut h = Host::new(reduced);
+        let publish = |h: &mut Host, value| {
+            let mut gauge = View::ring(value, None).key("gauge");
+            let island_core::view::ViewKind::Ring(r) = &mut gauge.kind else {
+                unreachable!()
+            };
+            r.ring.gauge = true;
+            r.ring.segments = 8;
+            r.center = Some(Box::new(View::symbol("Timer")));
+            h.input(Input::Command(HostCommand::Upsert(Box::new(
+                ActivitySnapshot {
+                    id: ActivityId::new("sample", "meters"),
+                    channel: "default".into(),
+                    priority: 1,
+                    accent: None,
+                    views: ActivityViews {
+                        compact_leading: Some(View::ring(value, None).key("ring")),
+                        compact_trailing: Some(gauge),
+                        ..Default::default()
+                    },
+                },
+            ))));
+        };
+        let check = |h: &Host, expected| {
+            let mut count = 0;
+            h.stage.draw_commands(|c| {
+                if matches!(c.paint, Paint::Ring(_)) {
+                    count += 1;
+                    near(c.progress.unwrap(), expected);
+                    assert_eq!((c.opacity, c.blur), (1., 0.));
+                }
+            });
+            assert_eq!(count, 2);
+        };
+        publish(&mut h, 0.);
+        h.settle();
+        publish(&mut h, 1.);
+        h.tick(4);
+        let sample = critical_step(if reduced { 0.10 } else { 0.28 }, 0.004);
+        check(&h, sample);
+        publish(&mut h, 0.);
+        check(&h, sample);
+        h.settle();
+        check(&h, 0.);
+        assert!(h.stage.next_deadline().is_none() && !h.tick(1000));
+    }
+}
+
+#[test]
 fn reduced_replacements_sample_only_the_content_alpha_spring() {
     for effect in [Transition::Numeric, Transition::Blur, Transition::Fade] {
         let mut h = Host::new(true);
