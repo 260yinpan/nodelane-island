@@ -31,7 +31,7 @@ fn abandoned_vm_cannot_access_its_successors_credentials() {
     let cleanup = Cleanup(vec![store(&f, "fixture")]);
     let gate = Gate::new();
     let done = Gate::new();
-    let mut host = PluginHost::new(&f.dir.join("lib")).unwrap();
+    let mut host = PluginHost::new().unwrap();
     f.plugin(
         "fixture",
         &format!(
@@ -90,7 +90,7 @@ fn a_secret_ref_resolves_offline_and_two_live_vms_only_access_their_own_slots() 
     let _guard = TEST.lock().unwrap();
     let fixture = Fixture::new();
     let cleanup = Cleanup(["first", "second"].map(|id| store(&fixture, id)).to_vec());
-    let mut host = PluginHost::new(&fixture.dir.join("lib")).unwrap();
+    let mut host = PluginHost::new().unwrap();
     for id in ["first", "second"] {
         fs::write(
             fixture.dir.join(format!("plugins/{id}.lua")),

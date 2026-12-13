@@ -6,15 +6,25 @@
 git submodule update --init -- third_party/luajit
 ```
 
-完整 ZIP 的签发、安装、升级、回退和移除见[分发说明](docs/distribution.md)。
+原地更换工具链时，先清理 `target/<profile>/build/island-luajit` 下的旧构建产物。
+
+本仓库包含宿主、通用 SDK、`island.presentation` 和独立的 `island-cli.exe`。插件、原生模块及可运行示例在并列的 `island-plugins` 仓库维护。只需本仓库即可构建、测试和[分发宿主](docs/distribution.md)。
 
 ## 正式宿主
 
 ```powershell
-cargo build --release --locked -p island
+cargo build --release --locked -p island --bin island
 ```
 
-`island.exe` 仅支持无参数启动或 `--stats`（帧统计覆盖层）。运行时需要同目录的 `lua51.dll`；六个官方库由发行包提供，路径为 `lib/island/{utf8,http,process,media,power,devices}.dll`。正式宿主不会搜索 Cargo 产物或复制官方库。
+`island.exe` 仅支持无参数启动或 `--stats`（帧统计覆盖层）。运行时需要同目录的 `lua51.dll`。
+
+## 安装与更新插件
+
+正式模式只按安装记录加载受管插件。发行包默认不带插件；发行方可通过 [`-Plugins`](docs/distribution.md#构建输入) 随附本地签名包，仅首次导入，卸载后不会自动装回。
+
+在「Island 插件与偏好 → 插件」中，从「发现」安装，或在「已安装」导入本地 `.island`。宿主自动检查所有已安装插件的更新，在「可更新」逐项点击「更新」。可在「管理源」编辑缺省的[官方源](docs/design/updates-and-store.md#插件商店)。
+
+安装记录原子替换后，新版立即生效并热重载，已停用或被 Safe Mode 隔离的插件保持原状态。替换前出错会显示原因，旧版继续运行；新版初始化失败则保留新版，可在插件详情查看诊断并重载。
 
 ## 本地开发与 CI
 
@@ -22,12 +32,20 @@ cargo build --release --locked -p island
 cargo build --workspace --locked
 cargo run --locked -p island -- --stats
 cargo run --locked -p island -- --demo
-cargo test --workspace --locked
 ```
 
-默认 Debug（启用 `debug_assertions`）保留开发工具。正常启动时，开发宿主会把同一构建配置下已编译的官方库放入 `lib/island/`，只更新带 `.cargo-*` 标记的副本。只构建 `-p island` 不会编译六个官方库。
+提交前执行以下检查。核对 `island-core` 无依赖，`island-win` 与 `island-script` 互不依赖，宿主不依赖插件仓库。
 
-默认测试在 Windows 桌面会话中直接启动 `island.exe`：`desktop` 检查真实绘制、Placement 恢复与静止零帧，`plugins` 用隔离的 AppData 检查官方库加载、Presentation 回调、热重载和卸载。两项都无需另加 feature。
+```powershell
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --locked
+cargo tree --locked --workspace -e normal --depth 1 --no-dedupe
+```
+
+仅 Debug 或 `dev-tools` 构建支持 `island --dev-plugins DIR`。显式指定的[开发源码目录](docs/PLUGIN_API.md#目录与发现)支持保存热重载；同 ID 的受管插件优先。使用 LuaLS 时手动将 `sdk/lua` 加入 `workspace.library`。打包和发布使用独立的 [island-cli.exe](docs/design/plugin-publishing.md#打包与发布)。
+
+默认测试在 Windows 桌面会话中直接启动 `island.exe`：`desktop` 检查真实绘制、Placement 恢复与静止零帧，`plugins` 用隔离的 AppData 检查插件加载、Presentation 回调、热重载和卸载。两项都无需另加 feature。
 
 ## Release 自检与测量
 

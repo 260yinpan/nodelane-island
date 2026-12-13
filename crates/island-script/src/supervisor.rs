@@ -3,10 +3,10 @@
 use crate::{
     HostError, PluginHost, PluginRouter, PluginSpec,
     crash::CrashState,
-    discovery::{Bundled, discover_watching, same_settings},
+    discovery::{discover_watching, same_settings},
     host::Generation,
     mailbox::Retirement,
-    shadow,
+    managed, shadow,
     watch::{Change, Changes, Notifications, Wake, WatchSet},
 };
 use island_core::{
@@ -26,12 +26,29 @@ use std::{
 
 pub struct RuntimePaths {
     pub config_dir: PathBuf,
-    /// 只读随包插件，与用户配置目录分离；无随包插件的开发运行可缺失。
-    pub bundled_dir: PathBuf,
-    pub lib_dir: PathBuf,
+    /// 仅显式开发入口指定源码目录。
+    pub development: Option<PathBuf>,
     pub state_dir: PathBuf,
     /// A dedicated directory containing only Island's plugin generations.
     pub shadow_root: PathBuf,
+}
+
+pub(crate) fn app_dir(var: &str) -> io::Result<PathBuf> {
+    std::env::var_os(var)
+        .map(|v| PathBuf::from(v).join("Island"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{var} missing")))
+}
+
+impl RuntimePaths {
+    fn installed() -> io::Result<Self> {
+        let local = app_dir("LOCALAPPDATA")?;
+        Ok(Self {
+            config_dir: app_dir("APPDATA")?,
+            development: None,
+            state_dir: local.join("state"),
+            shadow_root: local.join("shadow"),
+        })
+    }
 }
 
 #[derive(Default)]
@@ -155,25 +172,28 @@ pub struct Supervisor {
 }
 
 impl Supervisor {
-    /// Launch the trusted per-user installation described by the Island plugin contract.
+    /// 正式运行只从安装记录发现插件，文件监听仅覆盖 config.toml。
     pub fn installed(
         router: PluginRouter,
         send: impl FnMut(Input) -> bool + Send + 'static,
     ) -> io::Result<Self> {
-        let app_dir = |var| {
-            std::env::var_os(var)
-                .map(|v| PathBuf::from(v).join("Island"))
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{var} missing")))
-        };
-        let local = app_dir("LOCALAPPDATA")?;
-        let exe = std::env::current_exe()?;
-        let paths = RuntimePaths {
-            config_dir: app_dir("APPDATA")?,
-            bundled_dir: exe.with_file_name("plugins"),
-            lib_dir: exe.with_file_name("lib"),
-            state_dir: local.join("state"),
-            shadow_root: local.join("shadow"),
-        };
+        Self::spawn(RuntimePaths::installed()?, router, send)
+    }
+
+    /// 开发构建显式加载并监听指定的可信源码目录。同 ID 的受管安装优先。
+    pub fn development(
+        router: PluginRouter,
+        dir: PathBuf,
+        send: impl FnMut(Input) -> bool + Send + 'static,
+    ) -> io::Result<Self> {
+        if !cfg!(any(debug_assertions, feature = "dev-tools", test)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "仅开发构建支持源码目录",
+            ));
+        }
+        let mut paths = RuntimePaths::installed()?;
+        paths.development = Some(dir);
         Self::spawn(paths, router, send)
     }
 
@@ -227,9 +247,15 @@ impl Supervisor {
         self.notifications.reload_all();
     }
 
-    /// 应用写入器已接受的策略与目录顺序，避免重载未受影响的 VM。
+    /// 应用最新安装记录和策略，避免重载未受影响的 VM。
     pub fn refresh_preferences(&self) {
         self.notifications.refresh_preferences();
+    }
+
+    /// 后台安装任务只持有唤醒通道，不延长 Supervisor 生命周期。
+    pub fn refresher(&self) -> impl Fn() + Send + Sync + 'static + use<> {
+        let notifications = self.notifications.clone();
+        move || notifications.refresh_preferences()
     }
 
     pub fn diagnostics(&self) -> crate::DiagnosticsSnapshot {
@@ -276,7 +302,7 @@ fn supervise(
     armed: mpsc::Sender<()>,
 ) -> Result<(), HostError> {
     let session = Arc::new(Session::open(&paths)?);
-    let mut host = PluginHost::with_router(&paths.lib_dir, router)?;
+    let mut host = PluginHost::with_router(router)?;
     host.session = Some(session.clone());
     let out = host.out.clone();
     let disconnected = changes.clone();
@@ -358,12 +384,12 @@ impl Coordinator {
     fn run(&mut self, armed: mpsc::Sender<()>) -> Result<(), HostError> {
         let config = std::path::absolute(&self.paths.config_dir)?;
         self.paths.config_dir = config.clone();
-        fs::create_dir_all(config.join("plugins"))?;
-        // 配置先布防；插件目录等排除随包别名后、读取用户源码前统一布防。
+        self.paths.state_dir = std::path::absolute(&self.paths.state_dir)?;
+        fs::create_dir_all(&config)?;
+        // 配置先布防；只有开发入口会在发现时再订阅源码目录。
         self.watches
-            .update(&config, &[], &self.deferred, &self.changes)?;
+            .update(&config, None, &self.deferred, &self.changes)?;
         let _ = armed.send(());
-        let bundled = Bundled::read(&self.paths.bundled_dir);
         self.host
             .router
             .diagnostics
@@ -378,7 +404,7 @@ impl Coordinator {
                     &format!("Safe Mode 已停用插件 {id}"),
                 )));
         }
-        self.rescan(&bundled, Scan::Startup);
+        self.rescan(Scan::Startup);
         let mut healthy = (self
             .session
             .initializing
@@ -395,7 +421,7 @@ impl Coordinator {
                     if self.session.crash.suspect() != Some(&id) {
                         continue;
                     }
-                    let Some(spec) = self.rescan(&bundled, Scan::Retry(&id)) else {
+                    let Some(spec) = self.rescan(Scan::Retry(&id)) else {
                         continue;
                     };
                     // 普通发现会为非法覆盖回退默认值；显式解除隔离不能悄悄换掉用户的修复。
@@ -434,13 +460,13 @@ impl Coordinator {
                     self.deferred.merge(changes);
                     self.reload_all |= reload_all;
                     self.reload_plugins.append(&mut reload_plugins);
-                    self.rescan(&bundled, Scan::Changes { preferences });
+                    self.rescan(Scan::Changes { preferences });
                 }
             }
         }
     }
 
-    fn rescan(&mut self, bundled: &Bundled, scan: Scan<'_>) -> Option<PluginSpec> {
+    fn rescan(&mut self, scan: Scan<'_>) -> Option<PluginSpec> {
         let started = Instant::now();
         let retry = match scan {
             Scan::Retry(id) => Some(id),
@@ -457,12 +483,13 @@ impl Coordinator {
             .and_then(|pending| {
                 discover_watching(
                     config,
-                    Some(bundled),
+                    Some(&self.paths.packages_dir()),
+                    self.paths.development.as_deref(),
                     pending,
                     self.host.plugins(),
-                    |dirs| {
+                    |development| {
                         self.watches
-                            .update(config, dirs, &self.deferred, &self.changes)
+                            .update(config, development, &self.deferred, &self.changes)
                     },
                 )
                 .map_err(|error| (&error).into())
@@ -570,6 +597,11 @@ impl Coordinator {
                 }
             }
         });
+        if config_changed
+            && let Err(error) = managed::cleanup(&self.paths.packages_dir(), self.host.plugins())
+        {
+            tracing::warn!(%error, "清理受管插件失败");
+        }
         self.reload_all = false;
         self.reload_plugins.clear();
         self.host.router.diagnostics.scan_complete(true);
@@ -665,12 +697,19 @@ impl Coordinator {
             return Ok(());
         }
 
-        // 首次准备失败也要纳入下轮发现，删除时才能一并撤销诊断。
-        // 已有旧代时等交接再公布新 Header 和凭据来源。
+        // 受管包已完成替换。若新 DLL 准备失败，退役旧代，并将错误归给实际安装的版本。
+        let replacement =
+            (spec.managed() && running.is_some() && old.is_some_and(|p| p.source != spec.source))
+                .then(|| spec.clone());
         if running.is_none() {
             self.host.remember(spec.clone());
         }
-        let launch = self.prepare(spec)?;
+        let launch = self.prepare(spec).inspect_err(|_| {
+            if let Some(spec) = replacement {
+                self.unload(&spec.id, batch);
+                self.host.remember(spec);
+            }
+        })?;
         if running.is_none() {
             return self.start(
                 launch,
@@ -697,10 +736,12 @@ impl Coordinator {
             spec.directory_plugin,
         )
         .inspect_err(|error| {
-            // 随后的 launch_error 会唤醒诊断订阅者，先纠正实际未加载的入口。
+            if spec.managed() {
+                return;
+            }
+            // 开发源码可能连续保存，先纠正实际未加载的入口。
             self.host.router.diagnostics.failed_replacement(&spec);
-            if !spec.bundled()
-                && error.kind() == io::ErrorKind::InvalidData
+            if error.kind() == io::ErrorKind::InvalidData
                 && fs::read_to_string(&spec.source).is_ok_and(|s| s != spec.script.as_ref())
             {
                 // A second save raced discovery. Reparse its Header before touching
@@ -726,6 +767,14 @@ impl Coordinator {
             return Ok(());
         }
         let id = spec.id.clone();
+        // 等待旧代退出期间可能已卸载或再次更新，过期的入口不能进入 Lua。
+        if spec.managed() {
+            let current = managed::is_current(&self.paths.packages_dir(), &spec);
+            if !matches!(current, Ok(true)) {
+                remove_shadow(&dir);
+                return current.map(drop).map_err(Into::into);
+            }
+        }
         let result = (|| {
             let init = match kind {
                 Start::Startup => Some(self.session.begin(&id, false)?),
@@ -778,8 +827,8 @@ impl Coordinator {
 }
 
 fn touched(spec: &PluginSpec, edits: &Changes) -> bool {
-    // 通知溢出只代表被监听的用户目录可能有变化，不能使随包 VM 重新执行顶层代码。
-    if spec.bundled() {
+    // 文件通知只覆盖开发源码；受管插件按安装记录的入口变化换代。
+    if spec.managed() {
         return false;
     }
     let dir = spec

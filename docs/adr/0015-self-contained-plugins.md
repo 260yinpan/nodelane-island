@@ -1,0 +1,20 @@
+# 微内核与独立插件包
+
+宿主与插件需要独立构建、测试和发行。不同插件可能依赖同名模块的不同版本，插件包须完整描述自己的运行内容。
+
+## 决策
+
+- 宿主只提供通用机制：Island 外形、弹簧与液态融合，Placement、View 布局与 Transition，Arbiter、Channel 策略与系统上下文，输入、事件、偏好、安装与插件运行时。内核不依赖业务 WinRT 命名空间，不推断业务意图或改写作者选色。
+- 作者在 Slot 内自由组织 View。[内核 API](../PLUGIN_API.md#内核-api) 按 Header `@api` 版本化；可选的 [island.presentation](../../sdk/lua/island/presentation.lua) 只用公开 `island.ui` 组合普通 View，不参与仲裁。
+- 插件及其原生模块负责事件订阅、数据聚合、状态判断和动作执行。每个插件将所需 DLL 一并打包，保留相对路径。`package.cpath` 只查该插件本代影子目录，`island.native` 返回其中的 DLL 路径。Lua C 模块动态链接[同一份 `lua51.dll`](0002-luajit-dynamic-lua51-dll.md)。
+- 所有插件使用相同的[验签、选版与更新规则](../design/updates-and-store.md#客户端插件检查)。签名校验发行内容，公钥指纹隔离凭据。宿主自动检查，用户逐项更新。[安装记录](0014-managed-plugin-installations.md)决定生效版本。
+
+## 原生模块契约
+
+在 `luaopen_*` 中从 `island.native_api()` / `island.native_handle()` 取得 `IslandApi*` 和带代次的 `IslandPlugin`。自建线程只通过 `IslandApi::post` 投递事件；图片以字节串交由插件线程用 `ui.image` 解码。插件线程阻塞等待时成对调用 `busy_begin` / `busy_end`。
+
+模块可把线程绑定到 userdata，在 `__gc` 中停止并等待线程退出。正常卸载时插件线程中的 `lua_close` 先触发 `__gc`，再卸载 DLL。详见[原生桥接](../PLUGIN_API.md#调用-c--c)。
+
+## 取舍
+
+各插件独立携带依赖可能增加包体积，换来模块版本随插件统一验签、安装和热重载。宿主 workspace 与测试夹具自足，默认发行包只含宿主及其运行文件。发行方可显式[附带已签名的本地插件包](../distribution.md#构建输入)。

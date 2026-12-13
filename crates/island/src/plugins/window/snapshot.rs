@@ -1,4 +1,4 @@
-use super::{Window, autostart, tray};
+use super::{Window, autostart};
 use crate::plugins::edits::active_hotkey;
 use island_core::prefs::window::Plugin;
 use island_script::{
@@ -160,9 +160,6 @@ impl Window {
             environment.version = env!("CARGO_PKG_VERSION").into();
             environment.luajit =
                 island_script::verify_runtime().unwrap_or_else(|_| "无法读取".into());
-            environment.default_dir = tray::app_dir()
-                .map(|dir| dir.join("plugins"))
-                .unwrap_or_default();
             match autostart::enabled() {
                 Ok(enabled) => environment.autostart = enabled,
                 Err(_) => state.error = Some("读取开机自动启动状态失败".into()),
@@ -173,8 +170,6 @@ impl Window {
         environment.idle_visible = globals.idle_visible;
         environment.reduced_motion = globals.reduced_motion;
         environment.fullscreen_hide = globals.fullscreen_hide;
-        environment.plugin_dirs = globals.plugin_dirs;
-        environment.luals_synced = globals.luals_synced;
         environment.log_failed = crate::logging::Log::failed();
         environment.hotkey = globals.hotkey;
         let hotkey = self.controls.ui.hotkey_status();

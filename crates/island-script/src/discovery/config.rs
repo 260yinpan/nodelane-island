@@ -11,20 +11,13 @@ use island_core::{
     stage::ReducedMotionPolicy,
 };
 use serde::Deserialize;
-use std::{
-    collections::BTreeMap,
-    io,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, io, path::Path, sync::Arc};
 use toml::{Spanned, Table, Value};
 use toml_edit::{ImDocument, Item};
 use tracing::warn;
 
 #[derive(Default, Deserialize)]
 pub(super) struct Config {
-    #[serde(default)]
-    pub plugin_dirs: Vec<PathBuf>,
     pub idle_visible: Option<bool>,
     #[serde(default, with = "MonitorSelection")]
     pub monitor_policy: MonitorPolicy,

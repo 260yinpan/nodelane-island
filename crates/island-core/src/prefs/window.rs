@@ -134,6 +134,9 @@ impl PluginPolicy {
 
 #[derive(Clone, Default)]
 pub struct Snapshot {
+    pub store: Arc<super::store::Catalog>,
+    /// 只有显式开发目录中的 Lua 入口才允许从偏好窗口打开源码。
+    pub dev_root: Option<PathBuf>,
     /// 仅诊断更新时重建，页面和预览回包共享同一份插件列表。
     pub plugins: Arc<[Plugin]>,
     /// 仅该插件附带完整的 Settings、凭据状态和日志；切换详情时避免渲染旧值。
@@ -173,9 +176,6 @@ pub struct Environment {
     /// Windows 实际注册的聚焦快捷键；改绑冲突时可能仍是旧键。
     pub active_hotkey: Option<Hotkey>,
     pub hotkey_error: Option<String>,
-    pub default_dir: PathBuf,
-    pub plugin_dirs: Vec<PathBuf>,
-    pub luals_synced: bool,
     pub log_failed: bool,
     pub version: String,
     pub luajit: String,
@@ -191,20 +191,11 @@ pub enum ChannelEdit {
 }
 
 #[derive(Clone)]
-pub enum DirectoryEdit {
-    Add(PathBuf),
-    MoveUp(PathBuf),
-    MoveDown(PathBuf),
-    Remove(PathBuf),
-}
-
-#[derive(Clone)]
 pub enum Open {
     Config,
     Logs,
     State,
     Source(PathBuf),
-    Directory(PathBuf),
 }
 
 /// 来源和槽名一起绑定，防止迟到的编辑投给同 ID 的另一个来源。
@@ -217,8 +208,8 @@ pub struct SecretSlot {
 // 动作可能含一次性凭据；命令及承载它的输入事件都不能派生 Debug。
 #[derive(Clone)]
 pub enum Command {
+    Store(super::store::Action),
     Resume,
-    Rescan,
     ReloadAll,
     Reload(Arc<str>),
     Retry(Arc<str>),
@@ -254,7 +245,5 @@ pub enum Command {
     Autostart(bool),
     Hotkey(HotkeyConfig),
     Accessibility,
-    AddDirectory,
-    PluginDirs(DirectoryEdit),
     Open(Open),
 }

@@ -5,6 +5,7 @@ mod options;
 #[cfg(test)]
 mod tests;
 mod tree;
+pub use image::decode_image;
 
 pub(crate) use options::color;
 pub(crate) use tree::{Buttons, validate_alert, views};

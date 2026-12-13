@@ -7,6 +7,8 @@ mod dll_edits;
 mod fs_retry;
 #[path = "supervisor/grace.rs"]
 mod grace;
+#[path = "supervisor/managed.rs"]
+mod managed;
 #[path = "supervisor/menu.rs"]
 mod menu;
 #[path = "common/native_fixture.rs"]
@@ -110,10 +112,11 @@ impl Runtime {
         routes: PluginRouter,
         mut sink: impl FnMut(Input, &mpsc::Sender<Input>) -> bool + Send + 'static,
     ) -> Self {
+        let development = root.join("config/plugins");
+        fs::create_dir_all(&development).unwrap();
         let paths = RuntimePaths {
             config_dir: root.join("config"),
-            bundled_dir: root.join("plugins"),
-            lib_dir: root.join("lib"),
+            development: Some(development),
             state_dir: root.join("state"),
             shadow_root: root.join("shadow"),
         };
@@ -190,66 +193,6 @@ impl Drop for Runtime {
 
 fn upsert(i: &Input, plugin: &str, priority: u8) -> bool {
     matches!(i, Input::Command(HostCommand::Upsert(a)) if a.id.plugin.as_ref() == plugin && a.priority == priority)
-}
-
-#[test]
-fn bundled_entries_win_without_installing_or_overwriting_user_sources() {
-    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
-    let root = Temp::new();
-    let package = root.0.join("plugins");
-    let user = root.0.join("config/plugins");
-    write_entry(
-        &package,
-        "one.lua",
-        "shared",
-        "island.activity {priority=80}",
-    );
-    write_entry(
-        &user,
-        "other.lua",
-        "shared",
-        "island.activity {priority=20}",
-    );
-    let original = fs::read(user.join("other.lua")).unwrap();
-    let config = root.0.join("config/config.toml");
-    fs::write(&config, "plugin_dirs = ['../PLUGINS']").unwrap();
-    {
-        let rt = Runtime::open(&root.0);
-        rt.until(|i| upsert(i, "shared", 80));
-        let snapshot = rt.routes.diagnostics();
-        assert_eq!(snapshot.plugins.len(), 1);
-        assert_eq!(snapshot.plugins[0].spec.origin.as_ref(), "Island-bundled");
-        assert_eq!(snapshot.rejected.len(), 1);
-        assert_eq!(snapshot.rejected[0].path, user.join("other.lua"));
-        assert!(!user.join("one.lua").exists() && !package.join(".island").exists());
-
-        // 用户保存触发重扫时，即使磁盘中的随包文件被替换也不能顺便热更新。
-        let generation = rt.routes.generation("shared").unwrap().handle;
-        write_entry(
-            &package,
-            "one.lua",
-            "shared",
-            "island.activity {priority=90}",
-        );
-        write_entry(
-            &user,
-            "witness.lua",
-            "witness",
-            "island.activity {priority=50}",
-        );
-        rt.until(|i| upsert(i, "witness", 50));
-        fs::write(&config, "[plugins.shared]\npriority=42").unwrap();
-        rt.until(|i| matches!(i, Input::Configure(id, policy) if &**id == "shared" && policy.priority == Some(42)));
-        assert_eq!(rt.routes.generation("shared").unwrap().handle, generation);
-    }
-    assert_eq!(fs::read(user.join("other.lua")).unwrap(), original);
-    fs::remove_dir_all(&package).unwrap();
-    let rt = Runtime::open(&root.0);
-    rt.until(|i| upsert(i, "shared", 20));
-    assert_ne!(
-        rt.routes.plugin_spec("shared").unwrap().origin.as_ref(),
-        "Island-bundled"
-    );
 }
 
 #[test]
@@ -579,12 +522,13 @@ fn startup_reports_an_unusable_state_directory_to_its_caller() {
     let root = Temp::new();
     let state_dir = root.0.join("state");
     fs::write(&state_dir, []).unwrap();
+    let development = root.0.join("config/plugins");
+    fs::create_dir_all(&development).unwrap();
     let paths = RuntimePaths {
         state_dir,
         config_dir: root.0.join("config"),
-        bundled_dir: root.0.join("plugins"),
+        development: Some(development),
         shadow_root: root.0.join("shadow"),
-        lib_dir: root.0.join("lib"),
     };
     // SAFETY: All paths belong to this empty fixture. Only initialization is exercised.
     assert!(unsafe { Supervisor::start(paths, PluginRouter::default(), |_| true) }.is_err());
@@ -954,7 +898,7 @@ fn explicit_disable_stops_retained_plugins_even_with_a_bad_header_or_channel() {
 }
 
 #[test]
-fn settings_policies_and_extra_directories_follow_configuration_events() {
+fn settings_and_policies_follow_configuration_events() {
     let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     let root = Temp::new();
     let config = root.0.join("config");
@@ -980,7 +924,6 @@ fn settings_policies_and_extra_directories_follow_configuration_events() {
     let file = config.join("config.toml");
     let update = r#"
         idle_visible = false
-        plugin_dirs = ["dev"]
         [plugins.sample]
         priority = 89
         [plugins.sample.channels.default]
@@ -1002,10 +945,8 @@ fn settings_policies_and_extra_directories_follow_configuration_events() {
     assert!(!seen.iter().any(|i| matches!(i, Input::Reload(_))));
     assert_eq!(rt.routes.generation("sample").unwrap().handle, old);
 
-    // The missing configured directory is later created below its watched ancestor.
-    let dev = config.join("dev");
     write_entry(
-        &dev,
+        &plugins,
         "nested/init.lua",
         "extra",
         "island.activity {priority=15}",

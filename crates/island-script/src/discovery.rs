@@ -1,6 +1,7 @@
 //! Discover plugins and read their Header and Settings before starting any VM.
 mod config;
 mod header;
+mod packages;
 mod schema;
 
 use config::Config;
@@ -14,8 +15,8 @@ use island_core::{
 use mlua::{IntoLua, Lua, Table, Value};
 use std::{
     collections::{BTreeMap, btree_map::Entry},
-    fs, io,
-    io::{Read, Write},
+    fs,
+    io::{self, Read},
     os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::Arc,
@@ -23,12 +24,10 @@ use std::{
 use thiserror::Error;
 use tracing::warn;
 
-const BUNDLED: &str = "Island-bundled";
-
 #[derive(Clone, Debug)]
 pub struct PluginSpec {
     pub id: String,
-    /// 来源与 @id 共同标识凭据空间。随包来源跨整包升级保持稳定。
+    /// 来源与 @id 共同标识凭据空间：受管包按签名公钥，开发插件按入口路径。
     pub origin: Arc<str>,
     pub name: String,
     pub version: String,
@@ -36,6 +35,12 @@ pub struct PluginSpec {
     pub author: Option<String>,
     pub description: Option<String>,
     pub icon: Option<PluginIcon>,
+    /// 签名保留语义名，不能从已解析的字形反推原文。
+    pub(crate) icon_text: Option<String>,
+    pub min_host: Option<String>,
+    pub license: Option<String>,
+    pub tags: Vec<String>,
+    pub source_url: Option<String>,
     pub schema: SettingsSchema,
     pub settings_diagnostics: Vec<OverrideDiagnostic>,
     id_line: usize,
@@ -50,34 +55,8 @@ pub struct PluginSpec {
 }
 
 impl PluginSpec {
-    pub(crate) fn bundled(&self) -> bool {
-        &*self.origin == BUNDLED
-    }
-}
-
-// 随包来源只在启动时发现。保留未叠加用户配置的 Header，重扫时仍需重新应用 Settings 和渠道策略。
-pub(crate) struct Bundled {
-    dir: PathBuf,
-    entries: Vec<Result<PluginSpec, RejectedEntry>>,
-}
-
-impl Bundled {
-    pub fn read(dir: &Path) -> Self {
-        let entries = match entries(dir, true) {
-            Ok(entries) => entries.collect(),
-            // 源码构建和零插件测量可以没有随包目录。
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => vec![Err(RejectedEntry::new(dir, error.into()))],
-        };
-        Self {
-            dir: dir.canonicalize().unwrap_or_else(|_| dir.to_owned()),
-            entries,
-        }
-    }
-
-    fn same_dir(&self, dir: &Path) -> bool {
-        // 只用最终路径判重；用户配置显示和凭据来源沿用入口的绝对路径。
-        dir.canonicalize().as_deref().unwrap_or(dir) == self.dir
+    pub(crate) fn managed(&self) -> bool {
+        self.origin.starts_with(crate::managed::ORIGIN)
     }
 }
 
@@ -91,8 +70,6 @@ pub struct Discovery {
     pub fullscreen_hide: bool,
     /// 快捷键单独校验，错误不阻断其他偏好和插件发现。
     pub hotkey: Result<HotkeyConfig, DiscoveryError>,
-    pub plugin_dirs: Vec<PathBuf>,
-    pub luals_synced: bool,
     pub rejected: Vec<RejectedEntry>,
 }
 
@@ -208,64 +185,68 @@ impl DiscoveryError {
     }
 }
 
-/// Scan the default directory first, then additional directories in configuration order.
-/// For duplicate ids, the first valid entry wins. Entries within a directory are sorted by path.
+/// 无头开发夹具只读取 `config_dir/plugins` 下的插件。
 pub fn discover(config_dir: &Path) -> Result<Discovery, DiscoveryError> {
-    discover_watching(config_dir, None, None, &[], |_| Ok(())).map(|(found, _)| found)
+    let dir = config_dir.join("plugins");
+    discover_watching(config_dir, None, Some(&dir), None, &[], |_| Ok(())).map(|(found, _)| found)
+}
+
+/// 包内入口与本地发现共用完整 Header 校验；解析时尚未选定安装来源。
+pub(crate) fn package_header(script: &str) -> Result<PluginSpec, DiscoveryError> {
+    let entry = Path::new("init.lua");
+    header::parse(entry, None, script.into(), true)
+        .map_err(|error| DiscoveryError::at(entry, error))
 }
 
 pub(crate) fn discover_watching(
     config_dir: &Path,
-    bundled: Option<&Bundled>,
+    packages: Option<&Path>,
+    development: Option<&Path>,
     pending: Option<String>,
     previous: &[PluginSpec],
-    mut watch: impl FnMut(&[PathBuf]) -> io::Result<()>,
+    watch: impl FnOnce(Option<&Path>) -> io::Result<()>,
 ) -> Result<(Discovery, Vec<String>), DiscoveryError> {
-    let root = std::path::absolute(config_dir).map_err(|e| DiscoveryError::at(config_dir, e))?;
-    let path = root.join("config.toml");
-    let default_dir = root.join("plugins");
-    fs::create_dir_all(&default_dir).map_err(|e| DiscoveryError::at(&default_dir, e))?;
-    if bundled.is_some_and(|b| b.same_dir(&default_dir)) {
+    let path = std::path::absolute(config_dir)
+        .map_err(|e| DiscoveryError::at(config_dir, e))?
+        .join("config.toml");
+    let config = Config::read(&path, pending).map_err(|e| DiscoveryError::at(&path, e))?;
+    // 受管目录及指向其中入口的链接不能作为开发源码加载。
+    let managed_root = development
+        .and(packages)
+        .and_then(|p| p.canonicalize().ok());
+    let development = development
+        .map(|dir| std::path::absolute(dir).map_err(|e| DiscoveryError::at(dir, e)))
+        .transpose()?;
+    let in_packages = |dir: &Path| {
+        managed_root
+            .as_ref()
+            .is_some_and(|root| dir.canonicalize().is_ok_and(|p| p.starts_with(root)))
+    };
+    if let Some(dir) = &development
+        && in_packages(dir)
+    {
         return Err(DiscoveryError::at(
-            &default_dir,
-            io::Error::other("随包插件与用户插件不能共用目录"),
+            dir,
+            io::Error::other("开发目录不能位于受管插件目录内"),
         ));
     }
-    let config = Config::read(&path, pending).map_err(|e| DiscoveryError::at(&path, e))?;
-    let mut dirs = vec![default_dir.clone()];
-    for extra in &config.plugin_dirs {
-        let dir =
-            std::path::absolute(root.join(extra)).map_err(|e| DiscoveryError::at(extra, e))?;
-        if !dirs.contains(&dir) && !bundled.is_some_and(|b| b.same_dir(&dir)) {
-            dirs.push(dir);
-        }
-    }
-    // Arm the directories before taking a snapshot. A save during the scan stays queued.
-    watch(&dirs).map_err(|e| DiscoveryError::at(config_dir, e))?;
-    let luals_synced = install_luals(&default_dir);
+    // 先布防再读取入口，避免丢失发现期间的保存事件。
+    watch(development.as_deref()).map_err(|e| DiscoveryError::at(config_dir, e))?;
 
     let mut plugins = BTreeMap::new();
     let mut rejected = Vec::new();
-    if let Some(bundled) = bundled {
+    if let Some(dir) = &development {
+        let entries = entries(dir).map_err(|e| DiscoveryError::at(dir, e))?;
         scan(
-            bundled.entries.iter().cloned(),
+            entries.filter(|entry| !entry.as_ref().is_ok_and(|spec| in_packages(&spec.source))),
             &path,
             &config,
             &mut plugins,
             &mut rejected,
         );
     }
-    for dir in &dirs {
-        match entries(dir, false) {
-            Ok(entries) => scan(entries, &path, &config, &mut plugins, &mut rejected),
-            Err(error) if dir == &default_dir => return Err(DiscoveryError::at(dir, error)),
-            Err(error) => {
-                warn!(path = %dir.display(), %error, "skipping plugin directory");
-                if error.kind() != io::ErrorKind::NotFound {
-                    rejected.push(RejectedEntry::new(dir, error.into()));
-                }
-            }
-        }
+    if let Some(root) = packages {
+        packages::scan(root, &path, &config, &mut plugins, &mut rejected)?;
     }
     let mut removed = Vec::new();
     for old in previous {
@@ -294,94 +275,12 @@ pub(crate) fn discover_watching(
         hotkey: config
             .hotkey()
             .map_err(|error| DiscoveryError::at(&path, error)),
-        plugin_dirs: config.plugin_dirs,
-        luals_synced,
         rejected,
     };
     Ok((found, removed))
 }
 
-fn install_luals(dir: &Path) -> bool {
-    const LUARC: &str = r#"{
-  "runtime.version": "LuaJIT",
-  "workspace.library": [".island"],
-  "workspace.checkThirdParty": false
-}
-"#;
-    const FILES: &[(&str, &str)] = &[
-        (
-            ".island/island.d.lua",
-            include_str!("../../../sdk/lua/island.d.lua"),
-        ),
-        (
-            ".island/island/presentation.lua",
-            include_str!("../../../sdk/lua/island/presentation.lua"),
-        ),
-        (
-            ".island/island/http.d.lua",
-            include_str!("../../../sdk/lua/island/http.d.lua"),
-        ),
-        (
-            ".island/island/process.d.lua",
-            include_str!("../../../sdk/lua/island/process.d.lua"),
-        ),
-        (
-            ".island/island/utf8.d.lua",
-            include_str!("../../../sdk/lua/island/utf8.d.lua"),
-        ),
-        (
-            ".island/island/media.d.lua",
-            include_str!("../../../sdk/lua/island/media.d.lua"),
-        ),
-        (
-            ".island/island/power.d.lua",
-            include_str!("../../../sdk/lua/island/power.d.lua"),
-        ),
-        (
-            ".island/island/devices.d.lua",
-            include_str!("../../../sdk/lua/island/devices.d.lua"),
-        ),
-    ];
-    let modules = dir.join(".island/island");
-    let mut synced = true;
-    // 仅初始化编辑器配置，重扫只同步 .island 内的 SDK。原子创建避免与用户保存竞争。
-    let config = dir.join(".luarc.json");
-    let created = match fs::File::create_new(&config) {
-        Ok(mut file) => file.write_all(LUARC.as_bytes()),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && config.is_file() => Ok(()),
-        Err(e) => Err(e),
-    };
-    if let Err(error) = created {
-        synced = false;
-        warn!(path = %config.display(), %error, "creating LuaLS configuration");
-    }
-    if let Err(error) = fs::create_dir_all(&modules) {
-        synced = false;
-        warn!(path = %modules.display(), %error, "creating LuaLS directory");
-    }
-    for &(relative, text) in FILES {
-        let path = dir.join(relative);
-        if let Err(error) = write_changed(&path, text.as_bytes()) {
-            synced = false;
-            warn!(path = %path.display(), %error, "installing LuaLS file");
-        }
-    }
-    synced
-}
-
-fn write_changed(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    match fs::read(path) {
-        Ok(old) if old == bytes => return Ok(()),
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-        _ => {}
-    }
-    fs::write(path, bytes)
-}
-
-fn entries(
-    dir: &Path,
-    bundled: bool,
-) -> io::Result<impl Iterator<Item = Result<PluginSpec, RejectedEntry>>> {
+fn entries(dir: &Path) -> io::Result<impl Iterator<Item = Result<PluginSpec, RejectedEntry>>> {
     let mut paths = Vec::new();
     for entry in fs::read_dir(dir)? {
         match entry {
@@ -395,7 +294,7 @@ fn entries(
     paths.sort_unstable();
     Ok(paths
         .into_iter()
-        .filter_map(move |path| read_plugin(&path, bundled).transpose()))
+        .filter_map(|path| read_plugin(&path).transpose()))
 }
 
 fn scan(
@@ -428,22 +327,22 @@ fn scan(
             Entry::Occupied(entry) => {
                 warn!(plugin = %plugin.id, path = %plugin.source.display(),
                     first = %entry.get().source.display(), "skipping duplicate plugin id");
-                rejected.push(RejectedEntry {
-                    path: plugin.source,
-                    line: Some(plugin.id_line),
-                    reason: format!(
-                        "@id {} 冲突，优先来源：{}",
-                        plugin.id,
-                        entry.get().source.display()
-                    ),
-                    retain: None,
-                });
+                rejected.push(duplicate(plugin, &entry.get().source));
             }
         }
     }
 }
 
-fn read_plugin(path: &Path, bundled: bool) -> Result<Option<PluginSpec>, RejectedEntry> {
+fn duplicate(plugin: PluginSpec, preferred: &Path) -> RejectedEntry {
+    RejectedEntry {
+        path: plugin.source,
+        line: Some(plugin.id_line),
+        reason: format!("@id {} 冲突，优先来源：{}", plugin.id, preferred.display()),
+        retain: None,
+    }
+}
+
+fn read_plugin(path: &Path) -> Result<Option<PluginSpec>, RejectedEntry> {
     let metadata = fs::metadata(path).map_err(|e| RejectedEntry::new(path, e.into()))?;
     let source = if metadata.is_dir() {
         let init = path.join("init.lua");
@@ -463,13 +362,9 @@ fn read_plugin(path: &Path, bundled: bool) -> Result<Option<PluginSpec>, Rejecte
         return Ok(None);
     };
     let script = read_source(&source).map_err(|e| RejectedEntry::new(&source, e.into()))?;
-    let origin = if bundled {
-        BUNDLED.into()
-    } else {
-        crate::Credentials::file_origin(&source)
-            .map_err(|error| RejectedEntry::new(&source, error.into()))?
-    };
-    header::parse(&source, origin, script.into(), metadata.is_dir())
+    let origin = crate::Credentials::file_origin(&source)
+        .map_err(|error| RejectedEntry::new(&source, error.into()))?;
+    header::parse(&source, Some(origin), script.into(), metadata.is_dir())
         .map(Some)
         .map_err(|error| RejectedEntry::new(&source, error))
 }

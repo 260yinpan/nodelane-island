@@ -256,7 +256,7 @@ impl WatchSet {
     pub fn update(
         &mut self,
         config: &Path,
-        dirs: &[PathBuf],
+        development: Option<&Path>,
         edits: &Changes,
         notifications: &Arc<Notifications>,
     ) -> io::Result<()> {
@@ -265,9 +265,9 @@ impl WatchSet {
             .or_default()
             .entries
             .insert("config.toml".into());
-        for dir in dirs {
+        if let Some(dir) = development {
             if dir.is_dir() {
-                plan.entry(dir.clone()).or_default().subtree = true;
+                plan.entry(dir.to_owned()).or_default().subtree = true;
             }
             if let Some(parent) = dir.ancestors().skip(1).find(|p| p.is_dir())
                 && let Some(first) = dir

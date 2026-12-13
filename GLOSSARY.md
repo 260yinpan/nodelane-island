@@ -111,7 +111,7 @@ _Avoid_: 组件、控件、Widget、DOM
 ## 插件
 
 **Plugin（插件）**:
-放在插件目录中的一个 `.lua` 文件或一个含 `init.lua` 的文件夹，被无条件信任，可发布任意数量的 **Activity**。
+以单个 `.lua` 文件或含 `init.lua` 的文件夹开发，通过插件包安装的受信任程序，可发布任意数量的 **Activity**。
 _Avoid_: Mod、扩展、脚本、Widget
 
 **Header（头部）**:
@@ -128,9 +128,8 @@ _Avoid_: 原生插件、C 插件
 宿主中只提供与具体业务无关机制的部分（外形与动画、布局、**Arbiter**、插件运行时、输入路由），对插件暴露内核 API。
 _Avoid_: 核心服务、引擎
 
-**官方库（Official Library）**:
-随宿主分发、只用公开契约（Lua C API 与 `island.h`）实现业务能力的 Lua C 模块，分为标准库（如 `island.http`）与官方原生库（如 `island.media`）。
-_Avoid_: 服务、内置模块、SDK
+**插件源（Plugin Source）**:
+提供插件发行信息和下载的 NuGet V3 源。官方源是可编辑的缺省源，所有源的插件遵循同一套安装和更新规则。
 
 **Safe Mode（安全模式）**:
 宿主在检测到某个 **Plugin** 导致上次异常退出后，自动停用该插件的状态。

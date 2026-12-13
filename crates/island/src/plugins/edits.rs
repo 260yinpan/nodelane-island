@@ -1,18 +1,15 @@
 //! 紧凑菜单与偏好窗口共用的配置入口。所有调用都在后台线程。
-use super::{Runtime, tray};
+use super::Runtime;
 use crate::config_writer::ConfigEdit;
 use anyhow::{Context, Result, bail, ensure};
 use island_core::{
     Hotkey, HotkeyConfig, MonitorPolicy, ReducedMotionPolicy,
     activity::{ChannelId, ChannelPolicy, InterruptionLevel, Residency},
-    prefs::{
-        SettingKind, SettingValue,
-        window::{ChannelEdit, DirectoryEdit},
-    },
+    prefs::{SettingKind, SettingValue, window::ChannelEdit},
 };
 use island_script::{PluginSpec, setting_to_toml};
 use island_win::{HotkeyStatus, InputSender};
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
 use toml::Value;
 
 pub(super) fn active_hotkey(status: HotkeyStatus) -> Option<Hotkey> {
@@ -192,73 +189,5 @@ impl Runtime {
                 binding: previous.unwrap_or_default(),
             });
         })
-    }
-
-    pub(super) fn directory(&self, change: DirectoryEdit) -> Result<()> {
-        // 同一快照可连续发出多条命令，每次都在手写配置叠加待写编辑后重新定位。
-        let original = self.writers.config.overrides()?.remove("plugin_dirs");
-        let mut dirs: Vec<PathBuf> = original
-            .clone()
-            .map(Value::try_into)
-            .transpose()?
-            .unwrap_or_default();
-        let index = |path: &PathBuf| -> Result<usize> {
-            let i = dirs
-                .iter()
-                .position(|dir| dir == path)
-                .context("插件目录已移除")?;
-            ensure!(
-                !dirs[i + 1..].contains(path),
-                "插件目录重复，请先在 config.toml 中修正"
-            );
-            Ok(i)
-        };
-        match change {
-            DirectoryEdit::Add(path) => {
-                let root = tray::app_dir()?;
-                let new = root.join(&path);
-                ensure!(new.is_dir(), "请选择有效的插件目录");
-                let new = new.canonicalize()?;
-                ensure!(
-                    ![
-                        root.join("plugins"),
-                        std::env::current_exe()?.with_file_name("plugins")
-                    ]
-                    .into_iter()
-                    .chain(dirs.iter().map(|d| root.join(d)))
-                    .any(|dir| dir.canonicalize().is_ok_and(|existing| existing == new)),
-                    "已包含此插件目录"
-                );
-                dirs.push(path);
-            }
-            DirectoryEdit::MoveUp(path) => {
-                let i = index(&path)?;
-                ensure!(i > 0, "插件目录已在首位");
-                dirs.swap(i, i - 1);
-            }
-            DirectoryEdit::MoveDown(path) => {
-                let i = index(&path)?;
-                ensure!(i + 1 < dirs.len(), "插件目录已在末位");
-                dirs.swap(i, i + 1);
-            }
-            DirectoryEdit::Remove(path) => {
-                dirs.remove(index(&path)?);
-            }
-        }
-
-        let paths = dirs
-            .iter()
-            .map(|dir| {
-                let path = dir.to_str().context("插件目录路径无法写入 UTF-8")?;
-                ensure!(!path.is_empty() && !path.contains('\0'), "插件目录路径无效");
-                Ok(Value::from(path))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        // 路径解析可能耗时，留在偏好后台线程；让写入器在受理时再核对原值。
-        let change = edit(&["plugin_dirs"], Value::Array(vec![]), Value::Array(paths));
-        self.writable()?;
-        self.writers.config.submit_if_current(change, original)?;
-        self.supervisor.refresh_preferences();
-        Ok(())
     }
 }

@@ -214,6 +214,20 @@ pub(super) fn column() -> Div {
     div().flex().flex_col().gap(px(8.)).min_w_0()
 }
 
+// 滚动条浮在页边距上；按正文净宽计算完整列数，末排不足时仍和上排对齐。
+fn columns(width: Pixels, min: f32) -> u16 {
+    (((width + px(20.)) / px(min + 20.)) as u16).max(1)
+}
+
+pub(super) fn grid(width: Pixels, min: f32) -> Div {
+    div()
+        .grid()
+        .grid_cols(columns(width, min))
+        .w_full()
+        .gap(px(20.))
+        .flex_shrink_0()
+}
+
 pub(super) fn card(c: Colors) -> Div {
     column()
         .w_full()
@@ -254,4 +268,20 @@ pub(super) fn title(text: impl Into<SharedString>) -> Div {
 
 pub(super) fn button(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Button {
     super::shell::focus_target(Button::new(id).label(text).h(px(32.)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{columns, px};
+
+    #[test]
+    fn grids_fit_whole_columns_at_each_breakpoint() {
+        for (min, thresholds) in [(252., [524., 796., 1068.]), (280., [580., 880., 1180.])] {
+            assert_eq!(columns(px(0.), min), 1);
+            for (n, width) in (2..).zip(thresholds) {
+                assert_eq!(columns(px(width - 0.5), min), n - 1);
+                assert_eq!(columns(px(width), min), n);
+            }
+        }
+    }
 }

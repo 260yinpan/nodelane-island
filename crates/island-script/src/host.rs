@@ -92,10 +92,8 @@ pub(crate) struct Generation {
 }
 
 /// Runs explicitly managed generations and exposes their command mailbox.
-/// [`crate::Supervisor`] installs generation-specific DLL directories, watches
-/// the configured sources and owns Safe Mode for a production installation.
+/// [`crate::Supervisor`] 管理代次的影子目录、配置热更与 Safe Mode。
 pub struct PluginHost {
-    lib_dir: PathBuf,
     plugins: Vec<PluginSpec>,
     running: HashMap<String, Generation>,
     pub(crate) out: Arc<Outbox>,
@@ -106,14 +104,12 @@ pub struct PluginHost {
 }
 
 impl PluginHost {
-    /// An empty host. `lib_dir` contains the shipped Lua C modules under `island/`.
-    pub fn new(lib_dir: &Path) -> Result<Self, HostError> {
-        Self::with_router(lib_dir, PluginRouter::default())
+    pub fn new() -> Result<Self, HostError> {
+        Self::with_router(PluginRouter::default())
     }
 
-    pub fn with_router(lib_dir: &Path, router: PluginRouter) -> Result<Self, HostError> {
+    pub fn with_router(router: PluginRouter) -> Result<Self, HostError> {
         Ok(Self {
-            lib_dir: std::path::absolute(lib_dir)?,
             plugins: Vec::new(),
             running: HashMap::new(),
             out: Arc::new(Outbox::new()?),
@@ -124,14 +120,13 @@ impl PluginHost {
         })
     }
 
-    /// Initialize LuaLS, discover plugins under `config_dir/plugins` and the configured
-    /// additional directories, and asynchronously start each enabled plugin.
+    /// 无头开发夹具：只从 `config_dir/plugins` 发现插件，异步启动已启用的 VM。
     ///
     /// # Safety
     /// All discovered scripts and native modules must be trusted and uphold Rust memory safety.
-    pub unsafe fn open(config_dir: &Path, lib_dir: &Path) -> Result<Self, HostError> {
+    pub unsafe fn open(config_dir: &Path) -> Result<Self, HostError> {
         let mut discovery = discover(config_dir)?;
-        let mut host = Self::new(lib_dir)?;
+        let mut host = Self::new()?;
         host.idle_visible = discovery.idle_visible;
         host.router.diagnostics.scanned(&mut discovery);
         for spec in discovery.plugins {
@@ -140,19 +135,6 @@ impl PluginHost {
         }
         host.router.diagnostics.scan_complete(true);
         Ok(host)
-    }
-
-    /// Use %APPDATA%/Island and the lib directory beside the host executable.
-    ///
-    /// # Safety
-    /// As for [Self::open], the plugin directories and everything loaded from them must be trusted.
-    pub unsafe fn open_default() -> Result<Self, HostError> {
-        let app_data = std::env::var_os("APPDATA")
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "APPDATA is unavailable"))?;
-        let exe = std::env::current_exe()?;
-        let lib_dir = exe.with_file_name("lib");
-        // SAFETY: The caller trusts the configured default installation.
-        unsafe { Self::open(&Path::new(&app_data).join("Island"), &lib_dir) }
     }
 
     /// Install a discovered policy and start its VM if enabled. Supply the generation's
@@ -184,7 +166,6 @@ impl PluginHost {
                 io::Error::new(io::ErrorKind::InvalidInput, "missing plugin directory")
             })?;
             let native_dir = std::path::absolute(native_dir.unwrap_or(source_dir))?;
-            let lib_dir = self.lib_dir.clone();
             let diagnostics = &self.router.diagnostics;
             let state = GenerationState::register(
                 &spec.id,
@@ -234,7 +215,7 @@ impl PluginHost {
                             thread,
                         );
                     }
-                    worker.run(spec, &worker_native_dir, &lib_dir, initialized);
+                    worker.run(spec, &worker_native_dir, initialized);
                 })
                 .inspect_err(|_| {
                     self.router.detach(&id, Retirement::Unload);

@@ -15,7 +15,7 @@ const PLUGIN: &str = r#"
 "#;
 
 // The original imported DLL returns 1 on its first call. Build a replacement with
-// the same export outside the watched directories so only copying the DLL is a save.
+// the same export outside the watched directory so only copying the DLL is a save.
 fn rebuild_dependency(root: &Path) -> PathBuf {
     let source = root.join("island_native_dep.rs");
     fs::write(
@@ -111,16 +111,9 @@ fn single_file_plugin_reloads_for_a_sibling_dll_and_ignores_dot_dll() {
     let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     let root = Temp::new();
     let plugins = root.0.join("config/plugins");
-    let dev = plugins.join("dev");
-    native_fixture::install(&dev).unwrap();
-    let dot = dev.join(".dot.dll");
-    write_entry(&dev, "single.lua", "single", PLUGIN);
-    // Both the default directory and its configured child observe the same save.
-    fs::write(
-        root.0.join("config/config.toml"),
-        "plugin_dirs = ['plugins/dev']",
-    )
-    .unwrap();
+    native_fixture::install(&plugins).unwrap();
+    let dot = plugins.join(".dot.dll");
+    write_entry(&plugins, "single.lua", "single", PLUGIN);
     let rt = Runtime::open(&root.0);
     rt.until(|i| upsert(i, "single", 1));
     let rebuilt = rebuild_dependency(&root.0);
@@ -133,7 +126,7 @@ fn single_file_plugin_reloads_for_a_sibling_dll_and_ignores_dot_dll() {
     rt.until(|i| upsert(i, "witness", 15));
     let old = rt.routes.generation("single").unwrap().handle;
 
-    fs::copy(dev.join(DEP), &dot).unwrap();
+    fs::copy(plugins.join(DEP), &dot).unwrap();
     fs::copy(&rebuilt, dot).unwrap();
     // This later edit on the same parent watch acknowledges the scan, even when
     // no Stage input is produced for the single-file plugin.
@@ -151,7 +144,7 @@ fn single_file_plugin_reloads_for_a_sibling_dll_and_ignores_dot_dll() {
     );
     assert_eq!(rt.routes.generation("single").unwrap().handle, old);
 
-    fs::copy(&rebuilt, dev.join(DEP)).unwrap();
+    fs::copy(&rebuilt, plugins.join(DEP)).unwrap();
     let seen = rt.until(|i| upsert(i, "single", 42));
     assert!(
         seen.iter()

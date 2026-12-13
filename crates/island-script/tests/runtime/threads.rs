@@ -102,7 +102,7 @@ fn diagnostics_coalesce_changes_and_route_faults_after_the_generation_exits() {
     f.install_fault_module();
     fs::write(
         f.dir.join("config.toml"),
-        "idle_visible = false\nhotkey = 'Win+L'\nplugin_dirs = ['more']",
+        "idle_visible = false\nhotkey = 'Win+L'",
     )
     .unwrap();
     plugin(
@@ -130,8 +130,7 @@ fn diagnostics_coalesce_changes_and_route_faults_after_the_generation_exits() {
     let first = next_snapshot();
     assert!(!first.scanning && !first.globals.idle_visible);
     assert_eq!(first.globals.hotkey_error.unwrap().line, Some(2));
-    assert_eq!(first.globals.plugin_dirs[0].to_str(), Some("more"));
-    assert!(first.globals.luals_synced && first.plugins[0].capabilities.preview);
+    assert!(first.plugins[0].capabilities.preview);
     assert!(first.plugins[0].listens_to_settings);
     assert!(changes.try_take(None).is_none());
 
@@ -961,16 +960,14 @@ fn lua_modules_and_generation_native_paths_resolve_independently() {
         .pop()
         .unwrap();
     let native = f.dir.join("shadow").join("test").join("42");
-    let lib = f.dir.join("host lib");
-    let mut host = PluginHost::new(&lib).unwrap();
+    let mut host = PluginHost::new().unwrap();
     // SAFETY: The fixture supplied the entire directory plugin and its Lua modules.
     unsafe { host.load(spec, Some(&native)) }.unwrap();
     assert_eq!(
         text(&host),
         format!(
-            "{};{}\n{}\n{}",
+            "{}\n{}\n{}",
             native.join("?.dll").display(),
-            lib.join("?.dll").display(),
             native.join("module.dll").display(),
             native.join("sub").join("child.dll").display()
         )

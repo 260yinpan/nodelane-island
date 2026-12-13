@@ -31,35 +31,36 @@
 
 ## Phase 2 — 插件运行时
 
-- 插件发现（跳过 `.island/` 与无 Header 文件）与 Header / Settings / Channels 解析；每插件 VM + 带 Win32 消息泵线程；Lua 表 → View 转换；有界合并通道；`config.toml` 的 Channel 策略覆盖与热重载。
-- 内核 API：`island.activity`、`island.alert`（`on_end` 结局回传）、事件回传（最新 View 按钮回调、`presentation` 变化）、定时器、`island.wait`、日志。标准库 `island.http`、`island.process`、`island.utf8` 作为 workspace 内 `cdylib` 官方库交付（[ADR-0009](adr/0009-microkernel-host.md)）。
+- 按[安装记录](adr/0014-managed-plugin-installations.md)加载插件，解析 Header / Settings / Channels；每插件 VM + 带 Win32 消息泵线程；Lua 表 → View 转换；有界合并通道；`config.toml` 的 Channel 策略覆盖与热重载。
+- 内核 API：`island.activity`、`island.alert`（`on_end` 结局回传）、事件回传（最新 View 按钮回调、`presentation` 变化）、定时器、`island.wait`、日志。
 - 无闪烁热重载（1 s Activity 宽限期）、Safe Mode、CPU 看门狗与卡死线程放弃策略、无分配模块地址崩溃归因。
-- 整目录 `*.dll` 影子拷贝（同时覆盖 `require` C 模块与 `island.native`）、`island.h`（ABI 2，含 `busy_begin/end`）、FFI 与 Lua C 模块（workspace 内 `cdylib` 测试夹具）各一个示例。
-- `sdk/lib/lua51.lib` 与自动同步的 [LuaLS 文件](PLUGIN_API.md#目录与发现)。
+- 整目录 `*.dll` 影子拷贝（同时覆盖 `require` C 模块与 `island.native`）、`island.h`（ABI 2，含 `busy_begin/end`）；用本仓库测试夹具验证 FFI 与 Lua C 模块。
+- 提供 `sdk/lib/lua51.lib`；开发时[手动为 LuaLS 引入 `sdk/lua`](PLUGIN_API.md#目录与发现)。
 
-退出条件：番茄钟示例原样可跑；故意写死循环 / 抛错 / 原生崩溃的三个夹具插件分别被看门狗、错误恢复、Safe Mode 正确处理（无头集成测试覆盖）；改动插件文件后 ≤ 300 ms 生效。
+退出条件：插件夹具可独立运行；故意写死循环 / 抛错 / 原生崩溃的三个夹具插件分别被看门狗、错误恢复、Safe Mode 正确处理（无头集成测试覆盖）；Debug 或 `dev-tools` 构建显式指定 `--dev-plugins DIR` 后，保存开发源码 ≤ 300 ms 生效。
 
-## Phase 3 — 官方库与官方插件
+## Phase 3 — 插件自带原生模块
 
-- 官方原生库（Rust `cdylib` Lua C 模块，只用公开契约）：`island.media`、`island.power`、`island.devices`。
-- 官方插件：正在播放、充电/电量、计时器、设备连接 Alert、麦克风/摄像头占用（纯 FFI 实现）。可选样式与示例见[插件呈现](design/plugin-presentation.md)。
+- [插件包独立交付](adr/0015-self-contained-plugins.md)：插件携带所需原生模块和依赖，`package.cpath` 只查该插件本代影子目录。
+- 宿主提供通用 SDK 和可选的 [island.presentation](design/plugin-presentation.md)。
 
-退出条件：每个官方库与官方插件只用公开契约实现（不得调用宿主内部接口）；内核 crate 的依赖树中不出现 `Windows.Media.*`、`Windows.Devices.*`、`Windows.System.Power`。
+退出条件：宿主独立构建与测试；两个插件各自加载、热重载同名 DLL 互不影响；内核 crate 的依赖树中不出现 `Windows.Media.*`、`Windows.Devices.*`、`Windows.System.Power`。
 
 ## Phase 4 — 打磨
 
 - 托盘菜单、开机自启、单实例（二次启动前置 `Island 插件与偏好`）、事件驱动全屏隐藏、降低动态效果（三态策略：默认跟随系统 / 始终降低动态 / 始终完整动效，复用快响应临界阻尼弹簧）。
 - 延后交互与可访问性：多显示器策略（主屏 / 跟随光标 / 跟随前台窗口）、自绘右键紧凑菜单、全局快捷键（默认 `Win+Alt+I`，支持可选改绑与冲突检测）与键盘焦点环导航。
-- `Island 插件与偏好`（[两层契约](adr/0011-plugin-preferences-two-tier-contract.md)、[GPUI 窗口](adr/0013-gpui-preferences-window.md)、[交互规范](design/preferences-and-plugins.md)）：按需打开独立窗口，四页共用主题与控件。可见 Channel 卡内展示真实 Island，支持策略调整、复原与手动试发。总览支持 Dock 顺位、Detached Blob 归位和全屏穿透名单；插件页提供离线配置、运行诊断和 Safe Mode 恢复。宿主管理凭据、差分写回和撤销；五个官方插件、示例和 LuaLS 共用同一契约。
+- `Island 插件与偏好`（[两层契约](adr/0011-plugin-preferences-two-tier-contract.md)、[GPUI 窗口](adr/0013-gpui-preferences-window.md)、[交互规范](design/preferences-and-plugins.md)）：按需打开独立窗口，四页共用主题与控件。可见 Channel 卡内展示真实 Island，支持策略调整、复原与手动试发。总览支持 Dock 顺位、Detached Blob 归位和全屏穿透名单；插件页提供离线配置、运行诊断和 Safe Mode 恢复。宿主管理凭据、差分写回和撤销；文内示例和 LuaLS 共用同一契约。
 
 退出条件：[qa-checklist.md](qa-checklist.md) 全部通过；通过 `Island 插件与偏好` 与直接编辑 `config.toml` 均能热生效且保持一致；关窗后 Island 空闲仍满足 0 帧与内存预算。
 
 ## Phase 5 — 分发
 
-- 首发 [Windows 11 x64 ZIP](distribution.md)：带版本及签名的宿主、动态 LuaJIT、六个官方库、五个随包插件、VC++ 运行库、第三方许可和完整性清单。整包升级或回退，用户数据单独保留。
+- 首发 [Windows 11 x64 ZIP](distribution.md)：带版本及签名的宿主、动态 LuaJIT、VC++ 运行库、第三方许可和完整性清单。默认不带插件，可通过 `-Plugins` 附带本地签名包。整包升级或回退，用户数据单独保留。
+- [插件商店](design/updates-and-store.md#插件安装与更新)与[发布 CLI](design/plugin-publishing.md#打包与发布)：所有已安装插件自动检查、逐项手动更新，与本地导入共用安装流程，原子替换安装记录后立即热重载。
 
 退出条件：在干净 Windows 11 环境中通过签名与完整性校验、加载全部随包组件、升级与回退演练，并完成[桌面验收](qa-checklist.md)。
 
 ## 暂不做
 
-安装器、sparse package、插件市场、内置编辑器/编译器、跨平台、Island 内文本输入、插件自定义着色器。
+安装器、sparse package、内置编辑器/编译器、跨平台、Island 内文本输入、插件自定义着色器。

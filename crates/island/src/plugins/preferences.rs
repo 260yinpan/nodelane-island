@@ -282,8 +282,9 @@ mod tests {
             write.send(()).unwrap();
         })?;
         let (tx, rx) = mpsc::channel();
-        let supervisor =
-            Supervisor::installed(router.clone(), move |event| tx.send(event).is_ok())?;
+        let supervisor = Supervisor::development(router.clone(), plugins.clone(), move |event| {
+            tx.send(event).is_ok()
+        })?;
         let wait_all = |marker: &str| {
             let mut seen = std::collections::BTreeSet::new();
             wait_input(&rx, |input| {
@@ -390,17 +391,14 @@ mod tests {
     }
 
     #[test]
-    fn accepted_policy_reaches_stage_and_directory_watches_before_disk_flush() -> Result<()> {
+    fn accepted_policy_reaches_stage_before_disk_flush() -> Result<()> {
         let Some(dir) = isolated_installation()? else {
             return Ok(());
         };
         let path = dir.join("config.toml");
         let source = "# user notes\n[plugins.first]\npriority = 8\n";
-        fs::create_dir(dir.join("extra"))?;
         fs::write(&path, source)?;
-        for (folder, id) in [("plugins", "first"), ("extra", "second")] {
-            fs::write(dir.join(format!("{folder}/{id}.lua")), marker(id, id))?;
-        }
+        fs::write(dir.join("plugins/first.lua"), marker("first", "first"))?;
         let (router, writers, supervisor, rx) = start("first")?;
         // 固定文件使 400 ms 到期也不能替换，证明重扫消费的是内存策略。
         let pinned = fs::File::options().read(true).share_mode(1).open(&path)?;
@@ -409,14 +407,9 @@ mod tests {
             ConfigEdit::new(&["plugins", "first", "enabled"], None, Some(&false.into())),
             ConfigEdit::new(&["plugins", "first", "priority"], None, Some(&42.into())),
             ConfigEdit::new(&["idle_visible"], None, Some(&false.into())),
-            ConfigEdit::new(
-                &["plugin_dirs"],
-                None,
-                Some(&toml::Value::Array(vec!["extra".into()])),
-            ),
         ])?;
         supervisor.refresh_preferences();
-        wait_activity(&rx, "second")?;
+        wait_input(&rx, |input| matches!(input, Input::IdleVisible(false)))?;
         assert_eq!(fs::read_to_string(&path)?, source);
         assert!(router.generation("first").is_none());
         assert!(!supervisor.diagnostics().globals.idle_visible);
@@ -439,21 +432,19 @@ mod tests {
     }
 
     #[test]
-    fn failed_replacement_does_not_retrigger_a_scan_inside_plugin_dirs() -> Result<()> {
+    fn failed_replacement_does_not_retrigger_a_scan_inside_the_development_dir() -> Result<()> {
         let Some(dir) = isolated_installation()? else {
             return Ok(());
         };
         let path = dir.join("config.toml");
-        let source = "plugin_dirs = ['.', '..']\n";
+        let source = "# 手写配置\n";
         fs::write(&path, source)?;
-        // 先安装 LuaLS 声明，避免把初次同步文件当成测试中的配置变化。
-        island_script::discover(&dir)?;
         let (tx, scans) = mpsc::channel();
         let mut router = PluginRouter::default();
         router.set_policy_source(|_| Ok(None), move || tx.send(()).unwrap());
-        let supervisor = Supervisor::installed(router, |_| true)?;
+        let supervisor = Supervisor::development(router, dir.clone(), |_| true)?;
         scans.recv_timeout(Duration::from_secs(5))?;
-        // 配置目录自身及其父目录都可能被递归监听。写盘失败时只有临时文件变化。
+        // 此处开发目录与配置目录重叠。写盘失败时只有临时文件变化。
         let replace = || {
             crate::config_writer::update_file(&path, |_| {
                 Ok(Some(format!("{source}idle_visible = false\n")))
@@ -886,13 +877,57 @@ island.activity {id="ready"}
         const TOKEN: &str = "fixture-only-credential";
         let (plugin, cleanup) = account_store(dir.join("plugins/account.lua"))?;
         let store = &cleanup.store;
-        let script = include_str!("../../../../sdk/examples/account.lua")
-            .replace("example-account", &plugin)
-            + r#"
+        // 固定两个凭据槽，分别模拟编辑、删除与撤销期内新建；仅保留事务测试所需的动作。
+        let script = r#"--[[
+==IslandPlugin==
+@id fixture-id
+@name Draft
+@version 1
+@api 1
+==/IslandPlugin==
+==Settings==
+account = {type="custom", default={}, label="账号"}
+enabled = {type="toggle", default=false, label="启用"}
+==/Settings==
+]]
+local p = island.prefs
+island.preferences {mount=function(ctx)
+  local key, slot
+  local function cancel() key=nil; ctx.session:set{editing=false} end
+  return {
+    actions={
+      edit=function()
+        slot=ctx.settings.account.slot or (ctx.secrets.has("account.1") and "account.2" or "account.1")
+        ctx.session:set{editing=true, name=""}
+      end,
+      cancel=cancel,
+      name=function(v) ctx.session:set{name=v} end,
+      secret=function(v) key=v; ctx.session:set{} end,
+      save=function()
+        ctx.config.commit{settings={account={name=ctx.session.state.name, slot=slot}, enabled=true},
+                          secrets={[slot]=key}}
+        cancel()
+      end,
+    },
+    view=function(s)
+      local a=ctx.settings.account
+      local item=a.name and p.entity_item{id=a.slot, title=a.name, on_edit="edit", on_delete=function()
+        ctx.config.commit{settings={account={},enabled=false}, remove={title=a.name,slots={a.slot}}}
+        ctx.session:set{}
+      end}
+      return p.page{tabs={{id="draft",title="事务",children={p.collection{items={item}},
+        p.action{label="编辑",on_click="edit"}}}},
+        subview=s.editing and p.subview{title="草稿", on_close="cancel", children={
+          p.text{label="名称",value=s.name,on_change="name"},
+          p.secret{label="凭据",has_value=key~=nil,on_change="secret",on_clear="cancel"},
+        },footer_actions={p.action{label="保存",on_click="save"}}} or nil}
+    end,
+  }
+end}
 island.on("settings", function(s) island.activity {id = s.enabled and "active" or "removed"} end)
 island.on("sync", function() island.activity {id="synced"} end)
 island.activity {id = "ready"}
-"#;
+"#.replace("fixture-id", &plugin);
         let file = dir.join("config.toml");
         let original = "# 手写配置\n";
         fs::write(dir.join("plugins/account.lua"), script)?;
@@ -1122,7 +1157,9 @@ ack("ready")
         let (routes, writers) = connect(PluginRouter::default())?;
         drop(locked);
         let (tx, rx) = mpsc::channel();
-        let supervisor = Supervisor::installed(routes.clone(), move |i| tx.send(i).is_ok())?;
+        let supervisor = Supervisor::development(routes.clone(), dir.join("plugins"), move |i| {
+            tx.send(i).is_ok()
+        })?;
         let wait = |id: &str| wait_activity(&rx, id);
         wait("ready")?;
         let stale = routes

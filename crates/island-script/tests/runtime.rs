@@ -11,8 +11,6 @@ mod publication;
 mod schema;
 #[path = "runtime/secrets.rs"]
 mod secrets;
-#[path = "runtime/stdlib.rs"]
-mod stdlib;
 #[path = "runtime/support.rs"]
 mod support;
 #[path = "runtime/threads.rs"]

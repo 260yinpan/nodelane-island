@@ -11,7 +11,7 @@ pub(super) fn decode<T: DeserializeOwned>(item: Item) -> Result<T, toml_edit::de
 
 pub(super) fn parse(
     source: &Path,
-    origin: Arc<str>,
+    origin: Option<Arc<str>>,
     script: Arc<str>,
     directory_plugin: bool,
 ) -> Result<PluginSpec, ReadError> {
@@ -67,14 +67,32 @@ pub(super) fn parse(
         return Err(ReadError::at(id_line, format!("invalid plugin id {id:?}")));
     }
     let (api_line, api) = required("@api")?;
-    if api.parse::<u32>() != Ok(1) {
-        return Err(ReadError::at(
-            api_line,
-            format!("unsupported @api {api:?}, expected 1"),
-        ));
-    }
+    let api = api
+        .parse::<u32>()
+        .ok()
+        .filter(|v| *v > 0)
+        .ok_or_else(|| ReadError::at(api_line, "无效的 @api 主版本"))?;
     let name = required("@name")?.1.to_owned();
     let version = required("@version")?.1.to_owned();
+    for key in ["@min_host", "@license", "@source", "@tags"] {
+        if fields.contains_key(key) {
+            let (line, value) = required(key)?;
+            crate::package::validate_field(key, value)
+                .map_err(|error| ReadError::at(line, error.to_string()))?;
+        }
+    }
+    // 未绑定运行来源时只是读包，仍须能展示不兼容版本的详情。
+    let minimum = fields.get("@min_host");
+    if origin.is_some()
+        && let Some(reason) = crate::package::incompatibility(api, minimum.map(|&(_, s)| s))
+    {
+        let line = if api == 1 {
+            minimum.map_or(api_line, |&(line, _)| line)
+        } else {
+            api_line
+        };
+        return Err(ReadError::at(line, reason));
+    }
     let optional = |key| {
         fields
             .get(key)
@@ -121,7 +139,7 @@ pub(super) fn parse(
     let (channels, channel_meta) = config::channels(channels.as_ref())?;
     Ok(PluginSpec {
         id: id.to_owned(),
-        origin,
+        origin: origin.unwrap_or_default(),
         id_line,
         policy: PluginPolicy {
             name: Some(name.as_str().into()),
@@ -131,10 +149,18 @@ pub(super) fn parse(
         },
         name,
         version,
-        api: 1,
+        api,
         author: optional("@author"),
         description: optional("@description"),
         icon,
+        icon_text: optional("@icon"),
+        min_host: optional("@min_host"),
+        license: optional("@license"),
+        source_url: optional("@source"),
+        tags: fields
+            .get("@tags")
+            .map(|(_, value)| value.split_whitespace().map(str::to_owned).collect())
+            .unwrap_or_default(),
         schema,
         settings_diagnostics: Vec::new(),
         source: source.into(),

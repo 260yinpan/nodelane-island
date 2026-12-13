@@ -56,7 +56,7 @@ if ($replace) {
     $old = Get-Item -LiteralPath $target -Force
     if (!$old.PSIsContainer -or ![IO.File]::Exists("$target\island.exe") -or ![IO.File]::Exists("$target\lua51.dll") -or
         ![IO.File]::Exists("$target\manifest.json")) { throw 'Destination is not a dedicated Island installation.' }
-    foreach ($name in 'config.toml', 'state', 'logs', 'shadow') {
+    foreach ($name in 'config.toml', 'state', 'logs', 'shadow', 'packages', 'store-cache') {
         if (Test-Path -LiteralPath "$target\$name") { throw 'Destination contains Island user data.' }
     }
     if ($Unsigned) {
@@ -108,8 +108,6 @@ try {
         throw 'Package version, architecture or publisher mismatch.'
     }
     $required = @('island.exe', 'lua51.dll', 'vcruntime140.dll', 'THIRD-PARTY-NOTICES.txt')
-    $required += 'utf8','http','process','media','power','devices' | ForEach-Object { "lib/island/$_.dll" }
-    $required += 'battery','devices','media','privacy','timer' | ForEach-Object { "plugins/$_.lua" }
     $listed = @($manifest.sha256.PSObject.Properties.Name)
     foreach ($name in $required) {
         if ($name -cnotin $listed) { throw "Missing package file: $name" }
@@ -117,11 +115,24 @@ try {
     # 只从实际目录枚举路径；清单中的路径不可用来访问暂存目录以外的文件。
     $payload = @(Get-ChildItem -LiteralPath $stage -Recurse -File -Force | Where-Object FullName -ne "$stage\manifest.json")
     if ($listed.Count -ne $payload.Count) { throw 'Package file count mismatch.' }
+    $ids = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $number = '(0|[1-9][0-9]{0,9})'
+    $pluginPath = "\Aplugins/([a-z0-9]+(?:-[a-z0-9]+)*)-$number\.$number\.$number\.island\z"
     foreach ($file in $payload) {
         $name = $file.FullName.Substring($stage.Length + 1).Replace('\','/')
         if ($name -cnotin $listed -or !$file.Length -or
             (Get-FileHash -LiteralPath $file.FullName).Hash -ne $manifest.sha256.$name) {
             throw "Package file mismatch: $name"
+        }
+        # 插件可选，只接受 plugins/ 直属的规范包名；同一 ID 不能随附多个版本。
+        if ($name -cmatch $pluginPath) {
+            $id = $Matches[1]
+            # 安装机无需 SDK。与包格式对齐：版本每段为 u32，ID 不能占用宿主或 Windows 设备名。
+            if ($id.Length -gt 64 -or [uint64]$Matches[2] -gt [uint32]::MaxValue -or
+                [uint64]$Matches[3] -gt [uint32]::MaxValue -or [uint64]$Matches[4] -gt [uint32]::MaxValue -or
+                $id -cmatch '\A(host|con|prn|aux|nul|com[0-9]|lpt[0-9])\z') { throw "Invalid bundled plugin name: $name" }
+            if (!$ids.Add($id)) { throw "Duplicate bundled plugin ID: $id" }
+            continue
         }
         $crt = $name -match '^(vcruntime|msvcp|concrt|vccorlib|vcomp)\d+\w*\.dll$'
         if (!$crt -and $name -cnotin $required) { throw "Unexpected package file: $name" }
@@ -137,7 +148,7 @@ try {
                 }
             } finally { $reader.Dispose() }
             if ($Unsigned) { continue }
-            # 根目录的动态 CRT 保留 Microsoft 签名，宿主和所有自有库使用发布者签名。
+            # 动态 CRT 保留 Microsoft 签名，宿主和 LuaJIT 使用发布者签名。
             $sig = Get-AuthenticodeSignature -LiteralPath $file.FullName
             if ($sig.Status -ne 'Valid' -or ($crt -and $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation,') -or
                 (!$crt -and $sig.SignerCertificate.Thumbprint -ne $signer)) { throw "Invalid Authenticode signature: $name" }

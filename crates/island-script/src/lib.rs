@@ -7,9 +7,12 @@ mod discovery;
 mod fs_retry;
 mod host;
 mod mailbox;
+pub mod managed;
 mod native;
+pub mod package;
 mod prefs;
 mod publication;
+pub mod publisher;
 mod pump;
 mod secrets;
 mod shadow;
@@ -37,6 +40,7 @@ pub use prefs::{
 };
 pub use secrets::{CredentialError, Credentials};
 pub use supervisor::{RuntimePaths, Supervisor};
+pub use ui::decode_image;
 
 use mlua::{Lua, LuaOptions, StdLib};
 

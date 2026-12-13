@@ -79,8 +79,6 @@ pub struct GlobalPreferences {
     pub fullscreen_hide: bool,
     pub hotkey: HotkeyConfig,
     pub hotkey_error: Option<ConfigDiagnostic>,
-    pub plugin_dirs: Vec<PathBuf>,
-    pub luals_synced: bool,
 }
 
 impl Default for GlobalPreferences {
@@ -92,8 +90,6 @@ impl Default for GlobalPreferences {
             fullscreen_hide: true,
             hotkey: HotkeyConfig::default(),
             hotkey_error: None,
-            plugin_dirs: Vec::new(),
-            luals_synced: false,
         }
     }
 }
@@ -340,8 +336,6 @@ impl Diagnostics {
                 .copied()
                 .unwrap_or(catalog.globals.hotkey),
             hotkey_error: found.hotkey.as_ref().err().map(Into::into),
-            plugin_dirs: std::mem::take(&mut found.plugin_dirs),
-            luals_synced: found.luals_synced,
         };
         catalog.rejected = std::mem::take(&mut found.rejected);
         catalog.config_error = None;
