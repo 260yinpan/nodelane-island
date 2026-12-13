@@ -113,6 +113,10 @@ pub(crate) fn install(lua: &Lua, source_dir: &Path, generation: u64) -> Result<T
     ui.set("image", image::constructor(lua, source_dir)?)?;
     ui.set("canvas", lua.create_function(canvas::canvas)?)?;
     ui.set(
+        "list",
+        lua.create_function(move |lua, args| tree::list(lua, args, generation))?,
+    )?;
+    ui.set(
         "button",
         lua.create_function(move |lua, args| tree::button(lua, args, generation))?,
     )?;

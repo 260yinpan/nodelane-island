@@ -295,6 +295,7 @@ local ui = island.ui
 | `ui.vstack{ ... }` / `ui.zstack{ ... }` | 垂直栈 / 层叠 |
 | `ui.pager{ key=, ...pages }` | 同一 Activity 的 Expanded 内最多一个，须直接放在 Slot 根部。按顺序提供 1–8 个有内容的 View，自动在展开体右侧显示页码指示器。S 无 `bottom`，Alert 不支持分页 |
 | `ui.page_indicator(page, count, opts?)` | 独立的只读竖排页码指示器，适合插件自行管理页面的场景。两个参数均为整数，`1 ≤ page ≤ count ≤ 8`。单页不占空间 |
+| `ui.list{ key=, ...items }` | `expanded.bottom` 的紧凑短列表，M 一行，L 一至两行。每行可只读或整行点击 |
 | `ui.spacer(min?)` | 弹性空白 |
 | `ui.text(str, { style=, color=, lines=, transition= })` | `style` 对应视觉规格的字号阶梯：`label` `metric` `title` `subtitle` `kpi` `caption`（`metric` `kpi` `caption` 自带等宽数字）；`transition`：`numeric`（数字滚动）`blur`（模糊替换）`fade`（淡入缩放） |
 | `ui.image(src, { size=, corner= })` | `src`：插件内相对路径、`{ bytes = s }`、`{ hicon = ptr }`；均在插件线程即时通过 WIC 解码拷贝（`HICON` 调用后插件可立即释放） |
@@ -306,7 +307,7 @@ local ui = island.ui
 | `ui.canvas(w, h, draw, opts?)` | 插件线程调用 `draw(g)` 记录本地 DIP 绘制指令。使用 `g:line(x1, y1, x2, y2, opts?)` 画线、`g:rect(x, y, w, h, opts?)` 填充圆角矩形、`g:path(points, opts?)` 描边、`g:fill(points, opts?)` 填充。点列中的每个点可写成 `{x=8, y=4}` 或 `{8, 4}`。指令可指定 `color`，描边可指定 `width`，矩形可指定 `corner`，路径可指定 `closed` |
 | `ui.button(child, on_click, opts?)` | 可选 `accent` 用于浅底。点击只在同一插件代次、同一呈现的最新 View 中按 Key 或树路径查找回调。用不同 Key 区分对象和操作，回调内通过 `act.state` 核对当前状态 |
 
-通用选项为 `key`、`padding`、`frame = { w=, h= }`、`opacity`。长度以 DIP 计。`frame.w = "fill"` 在水平栈中与其他弹性项平分扣除固定内容和间距后的剩余宽度。View、快照和预览的颜色接受 `#RRGGBB` / `#RRGGBBAA`，原色保留；按钮浅底与强提醒描边透明度叠乘指定的 alpha。Settings 的 `color` 只接受六位 RGB。
+通用选项为 `key`、`padding`、`frame = { w=, h= }`、`opacity`（`ui.list` 固定排版，只接受 `key` 和列表项）。长度以 DIP 计。`frame.w = "fill"` 在水平栈中与其他弹性项平分扣除固定内容和间距后的剩余宽度。View、快照和预览的颜色接受 `#RRGGBB` / `#RRGGBBAA`，原色保留；按钮浅底与强提醒描边透明度叠乘指定的 alpha。Settings 的 `color` 只接受六位 RGB。
 
 `padding = 4` 设置四边。`padding = {8, 4}` 和 `padding = {x=8, y=4}` 都将左右设为 8、上下设为 4。表中可用 `left`、`right`、`top`、`bottom` 单独覆盖对应边。
 
@@ -325,6 +326,30 @@ act = island.activity {
         trailing = ui.toggle(s.enabled, function(enabled)
           act:set { enabled = enabled }
         end, { key = "reminder" }) },
+    }
+  end,
+}
+```
+
+**短列表**：将 `ui.list` 放在 `expanded.bottom` 或其中的 `ui.pager` 整页，按插件声明的档位校验。列表项从 `1` 连续排列；空列表、超额、嵌套或放错 Slot 会报错。较长列表可每页传一个短列表；没有数据时改用说明文字。
+
+列表和每项都必须指定 `key`，项 Key 在同一列表内唯一，跨页、重排时跟随对象和操作。普通 View 的 Key 不能以内部前缀 `\0list\0` 开头（`\0` 表示 NUL）。每项必填 `title`，可选 `subtitle`、`icon`（同 `ui.symbol`）、`trailing`（右侧读数或状态）和 `on_click`。字符串须为非空单行。标题和状态用 `blur`，含 `0–9` 的读数用 `numeric`，过长时单行截断，窄屏优先保留标题。省略回调即只读；可点击行沿用 `ui.button` 的反馈和键盘导航（`Tab` 移焦，`Enter` / `Space` 激活）。点击按列表和项的 Key 找最新回调，移除或改为只读后旧点击失效。
+
+```lua
+local focus
+focus = island.activity {
+  id = "focus", state = { minutes = 15 },
+  view = function(s)
+    return {
+      compact = { leading = ui.text("专注记录") },
+      expanded = { size = "l", center = ui.text("今日专注", { style = "title" }),
+        bottom = ui.list { key = "tasks",
+          { key = "read:add", title = "阅读", subtitle = "点按增加 5 分钟", icon = "Clock",
+            trailing = s.minutes .. " 分钟",
+            on_click = function() focus:set { minutes = focus.state.minutes + 5 } end },
+          { key = "music", title = "练琴", icon = "Music", trailing = "已完成" },
+        },
+      },
     }
   end,
 }

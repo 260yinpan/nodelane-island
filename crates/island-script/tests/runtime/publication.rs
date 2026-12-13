@@ -785,6 +785,99 @@ fn alert_bottom_toggle_and_slider_follow_the_effective_channel_on_delivery() {
 }
 
 #[test]
+fn list_reorders_with_keyboard_focus_and_recovers_after_a_rejected_update() {
+    use island_core::{layout::Slot, stage::NavigationKey as Key};
+
+    let f = Fixture::new();
+    f.plugin(
+        "list",
+        r#"
+        local ui, act, tried = island.ui
+        act = island.activity {state={step=0}, view=function(s)
+            local a = {key="finish", title="结束", on_click=function() act:finish() end}
+            local b = {key="read", title=s.step == 0 and "开始阅读" or "继续阅读",
+                       trailing=(20 + s.step) .. "%"}
+            if s.step < 2 then
+                b.on_click = function()
+                    if not tried then
+                        tried = true
+                        act:set {overflow=true}
+                    else
+                        act:set {step=s.step+1}
+                    end
+                end
+            end
+            if s.step > 0 then a, b = b, a end
+            return {compact={leading=ui.text("阅读")}, expanded={
+                size=s.overflow and "m" or "l", center=ui.text(tostring(s.step), {key="read"}),
+                bottom=ui.list {key="tasks", a, b},
+            }}
+        end}
+    "#,
+    );
+    let host = f.start();
+    let initial = activity(&host);
+    let owner = Owner::Activity(initial.id.clone());
+    let read = button(owner.clone(), &initial.views, 1);
+    let screen = Rect::new(0., 0., 1280., 720.);
+    let mut stage = Stage::new(
+        Viewport {
+            monitor: screen,
+            work: screen,
+        },
+        false,
+        Monospace,
+    );
+    stage.handle(
+        Input::Command(HostCommand::Upsert(Box::new(initial))),
+        Duration::ZERO,
+    );
+    stage.handle(Input::BeginNavigation, Duration::ZERO);
+    stage.handle(Input::Key(Key::Enter), Duration::ZERO);
+    stage.handle(Input::Key(Key::Tab), Duration::ZERO);
+    for i in 1..=100 {
+        stage.advance(0.02, Duration::from_millis(i * 20));
+    }
+    let now = Duration::from_secs(2);
+    let y = stage.focus_ring().unwrap().contour.center.y;
+    stage.handle(Input::Key(Key::Space), now);
+    assert_eq!(stage.drain_events().next(), Some(read.clone()));
+    assert!(host.route(read.clone()));
+    assert!(text(&alert(&host).views.expanded.center).contains("ui.list"));
+    assert!(host.route(read.clone()));
+    let reordered = activity(&host);
+    let moved = button(owner, &reordered.views, 0);
+    stage.handle(
+        Input::Command(HostCommand::Upsert(Box::new(reordered))),
+        now,
+    );
+    let now = now + Duration::from_millis(25);
+    stage.advance(0.025, now);
+    let dy = y - stage.focus_ring().unwrap().contour.center.y;
+    assert!(dy > 0. && dy < 48.);
+    let (mut rolling, mut blurring) = (false, false);
+    stage.draw_commands(|c| {
+        if c.path.slot == Slot::Bottom {
+            rolling |= c.digit_window.is_some();
+            blurring |= c.glyph.is_none() && c.blur > 0.;
+        }
+    });
+    assert!(rolling && blurring);
+    stage.handle(Input::Key(Key::Enter), now);
+    assert_eq!(stage.drain_events().next(), Some(moved));
+    // 迟到的旧路径仍应命中最新闭包；变为只读后，再投递同一事件则必须丢弃。
+    assert!(host.route(read.clone()));
+    let done = activity(&host);
+    assert_eq!(text(&done.views.expanded.center), "2");
+    assert!(host.route(read));
+    let id = done.id.clone();
+    stage.handle(Input::Command(HostCommand::Upsert(Box::new(done))), now);
+    stage.handle(Input::Key(Key::Space), now);
+    assert!(host.route(stage.drain_events().next().unwrap()));
+    assert_eq!(next(&host), HostCommand::End(id));
+}
+
+#[test]
 fn slider_recovers_after_an_error_and_rejects_stale_generation_and_button_events() {
     let f = Fixture::new();
     f.plugin(

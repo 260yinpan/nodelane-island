@@ -102,7 +102,7 @@
 ---@field value number # 0..1，自动显示整数百分比。
 
 ---@class IslandViewOptions
----@field key? string # Explicit migration identity. Use distinct keys for different targets or actions.
+---@field key? string # Explicit migration identity. Use distinct keys for different targets or actions. The prefix \0list\0 is reserved.
 ---@field padding? number|{ x?: number, y?: number, [1]?: number, [2]?: number, left?: number, top?: number, right?: number, bottom?: number }
 ---@field frame? { w?: number|"fill", h?: number } # "fill" shares the remaining width.
 ---@field opacity? number
@@ -143,6 +143,18 @@
 ---@class IslandButtonOptions: IslandViewOptions
 ---@field accent? IslandColor
 
+---@class IslandListItem
+---@field key string # Stable within the list; identify the object and action, not its position.
+---@field title string
+---@field subtitle? string
+---@field icon? IslandSymbolName
+---@field trailing? string # Short reading or status. ASCII digits roll automatically.
+---@field on_click? fun() # Omit for a read-only row.
+
+---@class IslandList
+---@field key string
+---@field [integer] IslandListItem # One row in M, one or two in L, starting at index 1.
+
 ---@alias IslandPoint { x: number, y: number }|{ [1]: number, [2]: number }
 ---@alias IslandStroke { color?: IslandColor, width?: number }
 
@@ -159,6 +171,7 @@
 ---@field zstack fun(children: IslandStack): IslandView
 ---@field pager fun(pages: IslandPager): IslandView # Root of one Activity Expanded Slot. Includes the right-side indicator.
 ---@field page_indicator fun(page: integer, count: integer, opts?: IslandViewOptions): IslandView # Read-only, 1 <= page <= count <= 8. Hidden for one page.
+---@field list fun(spec: IslandList): IslandView # Directly in expanded.bottom or as a whole page in its pager.
 ---@field spacer fun(min?: number, opts?: IslandViewOptions): IslandView
 ---@field text fun(str: string, opts?: IslandTextOptions): IslandView
 ---@field image fun(src: IslandImageSource, opts?: IslandImageOptions): IslandView

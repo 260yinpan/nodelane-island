@@ -301,6 +301,174 @@ fn late_path_clicks_respect_layouts_duplicate_keys_and_keyed_replacements() -> R
 }
 
 #[test]
+fn list_rejects_invalid_rows_and_slots_before_publication() -> Result<()> {
+    let lua = vm()?;
+    lua.load(
+        r#"
+        local a, b = {key="a", title="会议"}, {key="b", title="提醒"}
+        for _, bad in ipairs {
+            {}, {a}, {key="", a}, {key="q"}, {key="q", a, a}, {key="q", a, b, a},
+            {key="q", [2]=b}, {key="q", a, [3]=b}, {key="q", a, [0]=b},
+            {key="q", a, frame={h=5}}, {key="q", ui.text("not a row")},
+        } do assert(not pcall(ui.list, bad)) end
+        for _, bad in ipairs {
+            {title="a"}, {key=" ",title="a"}, {key=1,title="a"}, {key="a"},
+            {key="x\0y",title="a"}, {key="a",title="a",trailing=5},
+            {key="a",title="  "}, {key="a",title="x\ny"}, {key="a",title=false},
+            {key="a",title="a",icon="Timre"}, {key="a",title="a",trailing={}},
+            {key="a",title="a",subtitle=false}, {key="a",title="a",on_click=true},
+            {key="a",title="a",on_clik=function() end},
+        } do assert(not pcall(ui.list, {key="q", bad})) end
+        one = ui.list {key="q", a}
+        two = ui.list {key="q", a, b}
+        a.title = "改写原表"
+    "#,
+    )
+    .exec()?;
+    for bad in [
+        "{compact={leading=one}}",
+        "{minimal=one}",
+        "{expanded={center=one}}",
+        "{expanded={size='s',bottom=one}}",
+        "{expanded={bottom=two}}",
+        "{expanded={size='l',bottom=ui.vstack{two}}}",
+        "{expanded={center=ui.pager{one}}}",
+        "{expanded={center=ui.pager{ui.text('x')},bottom=ui.hstack{one}}}",
+        "{expanded={bottom=ui.button(one,function() end)}}",
+    ] {
+        assert!(views(lua.load(bad).eval()?).is_err(), "{bad}");
+    }
+    // 整页列表允许翻页，但其他 Slot 的分页器不能为嵌套列表开例外。
+    views(
+        lua.load("{expanded={size='l',bottom=ui.pager{one,two}}}")
+            .eval()?,
+    )?;
+    let (v, _) = views(lua.load("{expanded={bottom=one}}").eval()?)?;
+    let m = layout::expanded(&v, ExpandedTier::M, 500., &Monospace);
+    assert_eq!(m.primitives.len(), 1);
+    let title = &m.primitives[0];
+    assert!(matches!(&title.paint, layout::Paint::Text(t) if &*t.text.content == "会议"));
+    assert_eq!(title.rect.center().1, 106.);
+    Ok(())
+}
+
+#[test]
+fn list_keys_cannot_be_claimed_by_other_views_or_reused_by_replacement_rows() -> Result<()> {
+    let lua = vm()?;
+    let page: Function = lua
+        .load(
+            r#"
+        local forged = "\0list\0q\0a"
+        assert(not pcall(ui.text, "抢占", {key=forged}))
+        assert(not pcall(ui.button, ui.text("冒用"), function() end, {key=forged}))
+        return function(id)
+            return {expanded={
+                center=ui.text("普通 Key", {key="prefix" .. forged}),
+                bottom=ui.list {key="q", {key=id, title=id, on_click=function() end}},
+            }}
+        end
+    "#,
+        )
+        .eval()?;
+    let (a, _) = views(page.call("a")?)?;
+    let (_, b) = views(page.call("b")?)?;
+    let old = layout::expanded(&a, ExpandedTier::M, 500., &Monospace);
+    let row = old.buttons().next().unwrap();
+    assert!(matches!(row.id, NodeId::Stable(_)));
+    assert!(b.get(&row.id, &row.path, Action::Button, false).is_none());
+    Ok(())
+}
+
+#[test]
+fn narrow_list_shrinks_the_reading_without_losing_the_title() -> Result<()> {
+    let lua = vm()?;
+    let (v, _) = views(
+        lua.load(
+            r#"
+        return {expanded={bottom=ui.list {key="q", {
+            key="a", icon="Bell", title=("Title"):rep(60), subtitle=("Caption"):rep(60),
+            trailing=("0123456789"):rep(5), on_click=function() end,
+        }}}}
+    "#,
+        )
+        .eval()?,
+    )?;
+    for width in [200., 180., 500.] {
+        let m = layout::expanded(&v, ExpandedTier::M, width, &Monospace);
+        let text = |style| {
+            m.primitives
+                .iter()
+                .find(|p| matches!(&p.paint, layout::Paint::Text(t) if t.text.style == style))
+                .unwrap_or_else(|| panic!("missing {style:?} at {width} DIP"))
+                .rect
+        };
+        let title = text(TextStyle::Label);
+        let subtitle = text(TextStyle::Caption);
+        let reading = text(TextStyle::Metric);
+        assert_eq!(title.x, subtitle.x);
+        assert!(title.width >= 25. && subtitle.width >= 22.);
+        assert!(title.right().max(subtitle.right()) + 9.99 <= reading.x);
+        if width == 500. {
+            assert_eq!((title.width, reading.right()), (188., 346.));
+        } else {
+            assert!(title.width > reading.width);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn list_aligns_mixed_rows_and_preserves_text_identity_when_controls_change() -> Result<()> {
+    let lua = vm()?;
+    let page: Function = lua
+        .load(
+            r#"
+        return function(updated)
+            local a = {key="a", title=string.rep("标题", 30), subtitle="副标题", trailing="19%"}
+            local b = {key="b", title="提醒", trailing=string.rep("很长", 20)}
+            if updated then
+                b.icon = "Bell"
+                a.on_click = function() end
+                a, b = b, a
+            end
+            return {expanded={size="l", bottom=ui.list {key="q", a, b}}}
+        end
+    "#,
+        )
+        .eval()?;
+    let layout = |updated| -> Result<_> {
+        let (v, _) = views(page.call(updated)?)?;
+        Ok(layout::expanded(&v, ExpandedTier::L, 500., &Monospace))
+    };
+    let old = layout(false)?;
+    let new = layout(true)?;
+    assert_eq!(old.buttons().count(), 0);
+    assert_eq!(new.buttons().count(), 1);
+    let button = new.buttons().next().unwrap();
+    assert_eq!(button.rect, Rect::new(20., 142., 340., 38.));
+    assert_eq!(button.radius, 19.);
+    for p in &new.primitives {
+        let r = p.rect;
+        assert!(r.x >= 20. && r.right() <= 360. && r.y >= 88. && r.bottom() <= 186.);
+        if let layout::Paint::Text(t) = &p.paint {
+            let prior = old.primitives.iter().find(|q| q.id == p.id).unwrap();
+            assert_eq!(prior.paint, p.paint);
+            assert_eq!((prior.rect.y - r.y).abs(), 48.);
+            if t.text.style == TextStyle::Metric {
+                assert_eq!(r.right(), 346.);
+                assert!(r.width <= 88.);
+                assert_eq!(!t.cells.is_empty(), &*t.text.content == "19%");
+            } else {
+                assert_eq!(r.x, 60.);
+                assert!(r.right() <= 248.);
+                assert_eq!(t.text.transition, Some(ContentTransition::Blur));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn slider_and_toggle_actions_expire_when_the_same_key_becomes_read_only() -> Result<()> {
     let lua = vm()?;
     let page: Function = lua

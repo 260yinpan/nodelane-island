@@ -72,6 +72,8 @@
 
 标准动作行用 `frame.w = "fill"` 将扣除间距后的宽度等分为一至三列，高 `38 DIP`，列距 `10 DIP`。进度与标注间距 `8 DIP`，行内图文间距 `6 DIP`。
 
+`ui.list` 在 `bottom` 内垂直居中，M 一行，L 至多两行。各行全宽、高 `38 DIP`，行距 `10 DIP`，左右内边距 `14 DIP`。有图标时各行统一留出 `16 DIP` 符号与 `10 DIP` 间距。标题 `label`、可选副标题 `caption`（`text.secondary`）靠左，右侧 `metric` 靠右、宽 `88 DIP`，与标题相隔 `10 DIP`。若标题列不足 `120 DIP`，两列按 `120:88` 同比收窄。只读行无底；可操作行沿用底部胶囊按钮与焦点环。按项 Key 重排，标题替换与数字滚动沿用 §2.5。
+
 ### 1.4 字号阶梯（Segoe UI Variable / DirectWrite）
 
 主字体 `Segoe UI Variable`，中文回退 `Microsoft YaHei UI`（同字重映射），图标字体 `Segoe Fluent Icons`。数字型角色强制开启 OpenType `tnum`（`DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES`）消除倒计时水平抖动；DirectWrite 渲染模式统一 `D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE`（禁用 ClearType，避免透明预乘层彩边）。

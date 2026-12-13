@@ -1,4 +1,6 @@
+mod list;
 mod stepper;
+pub(super) use list::list;
 pub(super) use stepper::stepper;
 
 use super::options::Options;
@@ -15,12 +17,14 @@ use std::collections::HashSet;
 struct Element {
     common: Common,
     kind: Kind,
-    // 空栈及其外层按钮不参与父栈的间距；单独的占位符仍占一项。
     placed: bool,
 }
 
 enum Kind {
-    Leaf(ViewKind),
+    // 已构建的子树，只有根节点可带 Lua 回调。
+    Built(ViewKind),
+    List,
+    Stepper(stepper::Stepper),
     Stack {
         build: fn(Stack) -> ViewKind,
         spacing: f32,
@@ -29,14 +33,13 @@ enum Kind {
     },
     Pager(u64),
     Button(Option<Color>, u64),
-    Stepper(stepper::Stepper),
 }
 
 pub(super) fn leaf(lua: &Lua, opts: &Options, kind: ViewKind) -> Result<AnyUserData> {
     lua.create_any_userdata(Element {
         common: opts.common()?,
         placed: !matches!(kind, ViewKind::PageIndicator { count: 1, .. }),
-        kind: Kind::Leaf(kind),
+        kind: Kind::Built(kind),
     })
 }
 
@@ -58,7 +61,7 @@ fn children(lua: &Lua, args: &Table) -> Result<(Table, usize, bool)> {
             let element = view_arg(&child)?;
             if element.placed {
                 count += 1;
-                placed |= !matches!(element.kind, Kind::Leaf(ViewKind::Spacer { .. }));
+                placed |= !matches!(element.kind, Kind::Built(ViewKind::Spacer { .. }));
             }
             items.push((index, child));
         }
@@ -172,7 +175,7 @@ impl Actions {
         {
             return None;
         }
-        // 换动作或已达到请求值时丢弃迟到事件，不能再次取反。
+        // 同一个 Key 换成另一种动作时，迟到的点击或提交一律丢弃。
         (callback.action == action).then(|| callback.function.clone())
     }
 }
@@ -182,7 +185,7 @@ struct Snapshot {
     actions: Actions,
     path: Vec<usize>,
     keys: HashSet<Key>,
-    pager: bool,
+    pager: Option<Slot>,
 }
 
 impl Snapshot {
@@ -223,12 +226,19 @@ impl Snapshot {
             size.height -= c.padding.top.max(0.) + c.padding.bottom.max(0.);
             (c.opacity > 0. && size.width > 0. && size.height > 0.).then_some(size)
         });
+        let path = |generation| ViewPath {
+            slot,
+            children: self.path.as_slice().into(),
+            generation,
+        };
         let action = match &element.kind {
-            Kind::Button(_, generation) => Some((*generation, Action::Button)),
-            Kind::Leaf(ViewKind::Slider { generation, .. }) if room.is_some() => {
+            Kind::Button(_, generation) | Kind::Built(ViewKind::Button { generation, .. }) => {
+                Some((*generation, Action::Button))
+            }
+            Kind::Built(ViewKind::Slider { generation, .. }) if room.is_some() => {
                 Some((*generation, Action::Slider))
             }
-            Kind::Leaf(ViewKind::Toggle {
+            Kind::Built(ViewKind::Toggle {
                 value, generation, ..
             }) if room.is_some() => Some((*generation, Action::Toggle(!value))),
             _ => None,
@@ -240,23 +250,38 @@ impl Snapshot {
                     None => parent
                         .map(|(k, depth)| Identity::Child(k.clone(), self.path[depth..].into())),
                 },
-                path: ViewPath {
-                    slot,
-                    children: self.path.as_slice().into(),
-                    generation,
-                },
+                path: path(generation),
                 action,
                 function: value.nth_user_value(2)?,
             });
         }
         if matches!(element.kind, Kind::Pager(_)) {
-            if self.pager || !self.path.is_empty() || slot.presentation() != Presentation::Expanded
+            if self.pager.is_some()
+                || !self.path.is_empty()
+                || slot.presentation() != Presentation::Expanded
             {
                 return Err(Error::runtime(
                     "pager must be the root of one Expanded Slot",
                 ));
             }
-            self.pager = true;
+            self.pager = Some(slot);
+        }
+        if matches!(element.kind, Kind::List) {
+            // 列表必须占满 bottom 或其中一整页；嵌套到栈内会压扁行高和命中区。
+            let page = self.pager == Some(slot) && self.path.len() == 1;
+            if slot != Slot::Bottom
+                || !(self.path.is_empty() || page)
+                || self.actions.expanded_size == ExpandedSize::S
+            {
+                return Err(Error::runtime("ui.list requires expanded.bottom in M or L"));
+            }
+            if self.actions.expanded_size == ExpandedSize::M
+                && value.user_value::<Table>()?.raw_len() > 1
+            {
+                return Err(Error::runtime(
+                    "two ui.list rows require expanded.size = 'l'",
+                ));
+            }
         }
         let mut children = |room| -> Result<Vec<View>> {
             let items: Table = value.user_value()?;
@@ -269,7 +294,7 @@ impl Snapshot {
             Ok(children)
         };
         let kind = match &element.kind {
-            Kind::Leaf(kind) => kind.clone(),
+            Kind::Built(kind) => kind.clone(),
             Kind::Pager(generation) => {
                 let pages = children(room)?;
                 if !pages.iter().all(content) {
@@ -280,6 +305,7 @@ impl Snapshot {
                     generation: *generation,
                 }
             }
+            Kind::List => View::vstack(10., children(room)?).kind,
             Kind::Stack {
                 build,
                 spacing,

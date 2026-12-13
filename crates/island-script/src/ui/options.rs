@@ -1,6 +1,8 @@
 use island_core::view::{Color, Common, Frame, Insets, Key, Width};
 use mlua::{Error, FromLua, Lua, Result, Table, Value};
 
+pub(super) const LIST_KEY_PREFIX: &str = "\0list\0";
+
 /// Lua numbers also represent infinities and NaN, which have no corresponding DIP coordinate.
 #[derive(Clone, Copy)]
 pub(super) struct Finite(pub f32);
@@ -76,8 +78,16 @@ impl Options {
             Some(v) => Insets::all(Finite::parse(v)?.0),
         };
         let frame = Options(self.get("frame")?);
+        // 普通 View 抢占列表项 Key 会让该项退回按路径路由，换行后旧点击可能误投。
+        let key = self.get::<String>("key")?;
+        if key
+            .as_deref()
+            .is_some_and(|s| s.starts_with(LIST_KEY_PREFIX))
+        {
+            return Err(Error::runtime("View key prefix reserved for ui.list"));
+        }
         Ok(Common {
-            key: self.get::<String>("key")?.map(|s| Key(s.into())),
+            key: key.map(|s| Key(s.into())),
             padding,
             frame: Frame {
                 width: match frame.get("w")? {
