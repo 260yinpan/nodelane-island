@@ -162,8 +162,7 @@ impl ChannelPolicy {
     }
 }
 
-/// Discrete Expanded height tier a plugin may request. Width is fixed by the host; the
-/// Expanded-XL tier is reserved for `prominent` Alerts.
+/// Discrete Expanded tier a plugin may request. The host owns the dimensions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ExpandedSize {
     /// No `bottom` Slot.
@@ -171,28 +170,11 @@ pub enum ExpandedSize {
     #[default]
     M,
     L,
-}
-
-/// Host-resolved Expanded tier, including [`ExpandedTier::Xl`] for `prominent` Alerts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ExpandedTier {
-    S,
-    M,
-    L,
+    /// 用户展开的 Activity 可选 XL；Alert 的 XL 由打扰等级决定。
     Xl,
 }
 
-impl From<ExpandedSize> for ExpandedTier {
-    fn from(size: ExpandedSize) -> Self {
-        match size {
-            ExpandedSize::S => Self::S,
-            ExpandedSize::M => Self::M,
-            ExpandedSize::L => Self::L,
-        }
-    }
-}
-
-impl ExpandedTier {
+impl ExpandedSize {
     /// `(width, height, radius)` in DIP from visual spec §1.1, with narrow-monitor fallback.
     pub fn dimensions(self, monitor_width_dip: f32) -> (f32, f32, f32) {
         let (max_width, height, radius) = match self {

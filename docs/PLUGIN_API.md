@@ -275,7 +275,9 @@ Alert 的 `view` 可以传表或返回表的函数。`a:update` 只替换提供�
 }
 ```
 
-`view` 在插件线程执行，结果作为不可变快照交给 UI。`expanded.size` 取 `"s"`（无 `bottom`）、`"m"`（默认）、`"l"`。强提醒按 XL 展开，即使声明 `"s"`，`bottom` 中的开关与滑块也能交互；改为 `banner` 恢复 S 档后，迟到的调整请求会被丢弃。作者在各 Slot 内自由排版，未提供的 Slot 留空。
+`view` 在插件线程执行，结果作为不可变快照交给 UI。`expanded.size` 取 `"s"`（无 `bottom`）、`"m"`（默认）、`"l"`，Activity 还可选 `"xl"`（480 × 260 DIP，`bottom` 高 140 DIP）。
+
+Alert 不可指定 `"xl"`。强提醒按 XL 展开，即使声明 `"s"`，`bottom` 中的开关与滑块也能交互；改为 `banner` 恢复 S 档后，迟到的调整请求会被丢弃。作者在各 Slot 内自由排版，未提供的 Slot 留空。
 
 - **Activity** 各呈现可选。**Alert 发布、更新后的快照和预览**必须同时有 Compact 与 Expanded 内容：Compact 至少提供一侧，Expanded 至少提供一个可用 Slot。空容器、占位空白、空字符串和无绘制指令的画布不算内容。`peek` 用 Compact，`banner` / `prominent` 用 Expanded。缺项报错，更新失败保留原快照。
 - **迁移**：同一 Activity 的锚点与展开体之间，只按相同的显式 `key` 和带 Key 容器内的相对子路径迁移。需要同时显示两份时不要共用 Key。重复 Key 只有树序第一项获得稳定身份，详见 [ADR-0008](adr/0008-display-model-channels-attached-expansion.md#附着展开与液态迁移)。
@@ -295,9 +297,9 @@ local ui = island.ui
 | `ui.vstack{ ... }` / `ui.zstack{ ... }` | 垂直栈 / 层叠 |
 | `ui.pager{ key=, ...pages }` | 同一 Activity 的 Expanded 内最多一个，须直接放在 Slot 根部。按顺序提供 1–8 个有内容的 View，自动在展开体右侧显示页码指示器。S 无 `bottom`，Alert 不支持分页 |
 | `ui.page_indicator(page, count, opts?)` | 独立的只读竖排页码指示器，适合插件自行管理页面的场景。两个参数均为整数，`1 ≤ page ≤ count ≤ 8`。单页不占空间 |
-| `ui.list{ key=, ...items }` | `expanded.bottom` 的紧凑短列表，M 一行，L 一至两行。每行可只读或整行点击 |
+| `ui.list{ key=, ...items }` | `expanded.bottom` 的紧凑短列表，M 一行，L / XL 一至两行。每行可只读或整行点击 |
 | `ui.spacer(min?, opts?)` | 弹性空白，`min` 是参与分配的起始长度 |
-| `ui.text(content, { style=, color=, lines=, truncate=, transition= })` | 字符串或片段数组。`style` 对应视觉规格的字号阶梯：`label` `metric` `title` `subtitle` `kpi` `caption`（`metric` `kpi` `caption` 自带等宽数字）；`transition`：`numeric`（数字滚动）`blur`（模糊替换）`fade`（淡入缩放） |
+| `ui.text(content, { style=, color=, lines=, truncate=, transition= })` | 字符串或片段数组。`style` 对应视觉规格的字号阶梯：`label` `metric` `title` `subtitle` `kpi` `caption`（`metric` `kpi` `caption` 自带等宽数字）；`transition`：`numeric`（数字滚动）`blur`（模糊替换）`fade`（淡入缩放）。不指定过渡时，保持稳定 `key` 且原文不变的单行纯文本可随重排平滑改变字号 |
 | `ui.image(src, { size=, corner=, fit=, placeholder=, fallback= })` | 图像，默认沿用原来的拉伸和加载失败报错行为；可居中裁剪、等比完整显示或指定占位色和备用源 |
 | `ui.avatar_group(items, { size=, limit= })` | 从左到右叠放的圆形头像，按成员 Key 重排和迁移；只读取显示范围内的成员 |
 | `ui.symbol(name, { size=, color=, badge= })` | 传内置语义名（见 [IslandSymbolName](../sdk/lua/island.d.lua#L11)）或单个 `Segoe Fluent Icons` 字形；未知名称报错。`size` 为正数字号。可选 `badge` 指定底色，按实际呈现使用封面尺寸、圆角与默认字号 |

@@ -1,6 +1,6 @@
 use super::{Action, install, views};
 use island_core::{
-    activity::{ActivityViews, ExpandedSize, ExpandedTier},
+    activity::{ActivityViews, ExpandedSize},
     layout::{self, CompactKind, Identity, Monospace, NodeId, Slot},
     view::*,
 };
@@ -129,7 +129,7 @@ fn spinner_snapshots_use_ring_sizing_and_validate_options() -> Result<()> {
     )?;
     let compact = layout::compact(&v, 500., CompactKind::Single, None, &Monospace);
     assert_eq!(compact.primitives[0].rect, Rect::new(6., 6., 22., 22.));
-    let expanded = layout::expanded(&v, ExpandedTier::M, 500., &Monospace);
+    let expanded = layout::expanded(&v, ExpandedSize::M, 500., &Monospace);
     assert_eq!(compact.primitives[0].id, expanded.primitives[0].id);
     assert_eq!(
         v.expanded.leading,
@@ -218,7 +218,7 @@ fn ring_center_keeps_the_outer_key_inset_and_callback_path() -> Result<()> {
             gauge: false,
         }
     );
-    let expanded = layout::expanded(&v, ExpandedTier::M, 500., &Monospace);
+    let expanded = layout::expanded(&v, ExpandedSize::M, 500., &Monospace);
     let button = expanded.buttons().next().unwrap();
     assert_eq!(expanded.primitives[0].id, dial.id);
     assert_eq!(button.id, center.id);
@@ -643,7 +643,7 @@ fn button_paths_and_explicit_keys_resolve_against_only_the_new_tree() -> Result<
     let (old, _) = views(page.call(false)?)?;
     let (_, buttons) = views(page.call(true)?)?;
     let compact = layout::compact(&old, 500., CompactKind::Single, None, &Monospace);
-    let expanded = layout::expanded(&old, ExpandedTier::M, 500., &Monospace);
+    let expanded = layout::expanded(&old, ExpandedSize::M, 500., &Monospace);
     let labels = |p: &layout::Primitive| -> Result<Option<String>> {
         buttons
             .get(&p.id, &p.path, Action::Button, false)
@@ -703,7 +703,7 @@ fn late_path_clicks_respect_layouts_duplicate_keys_and_keyed_replacements() -> R
     let (old, _) = views(page.call(false)?)?;
     let (_, callbacks) = views(page.call(true)?)?;
     let minimal = layout::minimal(&old, None, &Monospace);
-    let expanded = layout::expanded(&old, ExpandedTier::M, 500., &Monospace);
+    let expanded = layout::expanded(&old, ExpandedSize::M, 500., &Monospace);
     let button = minimal.buttons().next().unwrap();
     assert!(matches!(button.id, NodeId::Stable(Identity::Key(_))));
     let call = |p: &layout::Primitive| -> Result<Option<String>> {
@@ -768,7 +768,7 @@ fn button_options_are_strict_and_an_inert_parent_revokes_nested_actions() -> Res
         )
         .eval()?;
     let (v, actions) = views(make.call(())?)?;
-    let l = layout::expanded(&v, ExpandedTier::M, 500., &Monospace);
+    let l = layout::expanded(&v, ExpandedSize::M, 500., &Monospace);
     let inner = l.buttons().nth(1).unwrap();
     let layout::Paint::Button(b) = &inner.paint else {
         unreachable!()
@@ -837,7 +837,7 @@ fn list_rejects_invalid_rows_and_slots_before_publication() -> Result<()> {
             .eval()?,
     )?;
     let (v, _) = views(lua.load("{expanded={bottom=one}}").eval()?)?;
-    let m = layout::expanded(&v, ExpandedTier::M, 500., &Monospace);
+    let m = layout::expanded(&v, ExpandedSize::M, 500., &Monospace);
     assert_eq!(m.primitives.len(), 1);
     let title = &m.primitives[0];
     assert!(matches!(&title.paint, layout::Paint::Text(t) if &*t.text.content == "会议"));
@@ -865,7 +865,7 @@ fn list_keys_cannot_be_claimed_by_other_views_or_reused_by_replacement_rows() ->
         .eval()?;
     let (a, _) = views(page.call("a")?)?;
     let (_, b) = views(page.call("b")?)?;
-    let old = layout::expanded(&a, ExpandedTier::M, 500., &Monospace);
+    let old = layout::expanded(&a, ExpandedSize::M, 500., &Monospace);
     let row = old.buttons().next().unwrap();
     assert!(matches!(row.id, NodeId::Stable(_)));
     assert!(b.get(&row.id, &row.path, Action::Button, false).is_none());
@@ -887,7 +887,7 @@ fn narrow_list_shrinks_the_reading_without_losing_the_title() -> Result<()> {
         .eval()?,
     )?;
     for width in [200., 180., 500.] {
-        let m = layout::expanded(&v, ExpandedTier::M, width, &Monospace);
+        let m = layout::expanded(&v, ExpandedSize::M, width, &Monospace);
         let text = |style| {
             m.primitives
                 .iter()
@@ -931,7 +931,7 @@ fn list_aligns_mixed_rows_and_preserves_text_identity_when_controls_change() -> 
         .eval()?;
     let layout = |updated| -> Result<_> {
         let (v, _) = views(page.call(updated)?)?;
-        Ok(layout::expanded(&v, ExpandedTier::L, 500., &Monospace))
+        Ok(layout::expanded(&v, ExpandedSize::L, 500., &Monospace))
     };
     let old = layout(false)?;
     let new = layout(true)?;
@@ -992,7 +992,7 @@ fn slider_and_toggle_actions_expire_when_the_same_key_becomes_read_only() -> Res
         .eval()?;
     for (toggle, action) in [(false, Action::Slider), (true, Action::Toggle(true))] {
         let (views_before, actions) = views(page.call(("visible", toggle))?)?;
-        let layout = layout::expanded(&views_before, ExpandedTier::M, 500., &Monospace);
+        let layout = layout::expanded(&views_before, ExpandedSize::M, 500., &Monospace);
         let bar = &layout.primitives[0];
         assert!(actions.get(&bar.id, &bar.path, action, false).is_some());
         for slot in [Slot::CompactLeading, Slot::Minimal] {
@@ -1006,7 +1006,7 @@ fn slider_and_toggle_actions_expire_when_the_same_key_becomes_read_only() -> Res
         ] {
             let (current, actions) = views(page.call((mode, toggle))?)?;
             let visible = matches!(mode, "empty" | "overlay" | "room" | "moved");
-            let layout = layout::expanded(&current, current.expanded.size.into(), 500., &Monospace);
+            let layout = layout::expanded(&current, current.expanded.size, 500., &Monospace);
             assert_eq!(
                 layout
                     .primitives
@@ -1061,7 +1061,7 @@ fn pager_limits_and_scope_are_checked_before_publication() -> Result<()> {
         "{compact={leading=ui.text('top')},expanded={bottom=full,trailing=ui.page_indicator(1,1)}}"
     ).eval()?)?;
     assert!(super::validate_alert(&v).is_err());
-    let layout = layout::expanded(&v, ExpandedTier::M, 500., &Monospace);
+    let layout = layout::expanded(&v, ExpandedSize::M, 500., &Monospace);
     assert_eq!(layout.primitives.len(), 9);
     assert_eq!(layout.primitives[7].page, Some(7));
     let (v, _) = views(
@@ -1094,7 +1094,7 @@ fn stepper_keeps_its_readout_but_never_hands_a_click_to_another_action() -> Resu
         )
         .eval()?;
     let (v, actions) = views(page.call("visible")?)?;
-    let expanded = layout::expanded(&v, ExpandedTier::M, 500., &Monospace);
+    let expanded = layout::expanded(&v, ExpandedSize::M, 500., &Monospace);
     let readout = expanded
         .primitives
         .iter()
@@ -1135,7 +1135,7 @@ fn stepper_keeps_its_readout_but_never_hands_a_click_to_another_action() -> Resu
                 .get(&minus.id, &minus.path, Action::Button, false)
                 .is_none()
         );
-        let other = layout::expanded(&v, ExpandedTier::M, 500., &Monospace);
+        let other = layout::expanded(&v, ExpandedSize::M, 500., &Monospace);
         for p in other.buttons() {
             assert!(actions.get(&p.id, &p.path, Action::Button, false).is_none());
         }
@@ -1189,7 +1189,7 @@ fn stepper_buttons_reach_every_tick_and_the_real_endpoint_in_both_directions() -
         let max = *ticks.last().unwrap();
         for (i, &value) in ticks.iter().enumerate() {
             let (v, actions) = views(page.call((value, ticks[0], max, step))?)?;
-            let row = layout::expanded(&v, ExpandedTier::M, 500., &Monospace);
+            let row = layout::expanded(&v, ExpandedSize::M, 500., &Monospace);
             let mut buttons = row.buttons();
             for (side, target) in [(0, i.checked_sub(1)), (2, Some(i + 1))] {
                 let Some(&expected) = target.and_then(|j| ticks.get(j)) else {
@@ -1222,7 +1222,7 @@ fn stepper_buttons_reach_every_tick_and_the_real_endpoint_in_both_directions() -
     }
     // Lua 算术得到的上限向下差一个浮点间隔，对齐后只剩减号且能回到下限。
     let (v, actions) = views(page.call((0.3 - 0.1, 0.1, 0.2, 0.1))?)?;
-    let row = layout::expanded(&v, ExpandedTier::M, 500., &Monospace);
+    let row = layout::expanded(&v, ExpandedSize::M, 500., &Monospace);
     let mut buttons = row.buttons();
     let minus = buttons.next().unwrap();
     assert_eq!(minus.path.children.as_ref(), [0]);
@@ -1255,13 +1255,13 @@ fn stepper_drops_both_actions_when_its_gaps_consume_the_available_width() -> Res
         end
     "#).eval()?;
     let (v, _) = views(page.call("wide")?)?;
-    let wide = layout::expanded(&v, ExpandedTier::M, 500., &Monospace);
+    let wide = layout::expanded(&v, ExpandedSize::M, 500., &Monospace);
     assert_eq!(wide.buttons().count(), 2);
     for mode in [
         "narrow", "padding", "hgap", "vgap", "zero", "small", "empty", "overlay", "room", "wide",
     ] {
         let (v, actions) = views(page.call(mode)?)?;
-        let row = layout::expanded(&v, v.expanded.size.into(), 500., &Monospace);
+        let row = layout::expanded(&v, v.expanded.size, 500., &Monospace);
         let enabled = matches!(mode, "empty" | "overlay" | "room" | "wide");
         assert_eq!(row.buttons().count(), if enabled { 2 } else { 0 }, "{mode}");
         if matches!(mode, "narrow" | "padding" | "hgap") {
@@ -1316,7 +1316,7 @@ fn segmented_requires_dense_string_options_and_keeps_actions_scoped_to_the_group
         )
         .eval()?;
     let (view, actions) = views(page.call("visible")?)?;
-    let layout = layout::expanded(&view, ExpandedTier::L, 500., &Monospace);
+    let layout = layout::expanded(&view, ExpandedSize::L, 500., &Monospace);
     assert!(
         matches!(&layout.primitives[0].paint, layout::Paint::Segmented(p, 2) if p.color == Some(Color::rgba(0xff9f0a80)))
     );
@@ -1345,7 +1345,7 @@ fn segmented_requires_dense_string_options_and_keeps_actions_scoped_to_the_group
     for mode in ["nested", "hidden"] {
         let (view, actions) = views(page.call(mode)?)?;
         assert!(actions.get(&b.id, &b.path, Action::Choice, false).is_none());
-        let layout = layout::expanded(&view, ExpandedTier::L, 500., &Monospace);
+        let layout = layout::expanded(&view, ExpandedSize::L, 500., &Monospace);
         assert!(!layout.buttons().any(|p| p.id == b.id));
         if mode == "nested" {
             assert_eq!(layout.buttons().count(), 1);
@@ -1384,7 +1384,7 @@ fn segmented_rechecks_the_latest_slot_and_room_before_accepting_a_late_click() -
         )
         .eval()?;
     let (before, _) = views(page.call("visible")?)?;
-    let layout = layout::expanded(&before, ExpandedTier::M, 500., &Monospace);
+    let layout = layout::expanded(&before, ExpandedSize::M, 500., &Monospace);
     let b = layout.buttons().nth(1).unwrap();
     for mode in [
         "width", "height", "parent_w", "parent_h", "padding", "hgap", "vgap", "small", "empty",
@@ -1392,7 +1392,7 @@ fn segmented_rechecks_the_latest_slot_and_room_before_accepting_a_late_click() -
     ] {
         let (current, actions) = views(page.call(mode)?)?;
         let visible = matches!(mode, "empty" | "overlay" | "moved");
-        let layout = layout::expanded(&current, current.expanded.size.into(), 500., &Monospace);
+        let layout = layout::expanded(&current, current.expanded.size, 500., &Monospace);
         assert_eq!(layout.buttons().any(|p| p.id == b.id), visible, "{mode}");
         assert_eq!(
             actions.get(&b.id, &b.path, Action::Choice, false).is_some(),
@@ -1472,7 +1472,7 @@ fn malformed_views_and_canvas_errors_leave_the_next_evaluation_usable() -> Resul
     "##,
     )
     .exec()?;
-    for bad in ["{minimal={}}", "{expanded={size='xl'}}"] {
+    for bad in ["{minimal={}}", "{expanded={size='xxl'}}"] {
         assert!(views(lua.load(bad).eval::<Table>()?).is_err());
     }
     assert_eq!(
@@ -1481,5 +1481,18 @@ fn malformed_views_and_canvas_errors_leave_the_next_evaluation_usable() -> Resul
             .minimal,
         Some(View::text("ready", TextStyle::Label))
     );
+    Ok(())
+}
+
+#[test]
+fn xl_is_an_activity_size_not_an_alert_level_override() -> Result<()> {
+    let lua = vm()?;
+    let (v, _) = views(
+        lua.load("{compact={leading=ui.text('A')}, expanded={size='xl', bottom=ui.text('B')}}")
+            .eval()?,
+    )?;
+    let layout = layout::expanded(&v, v.expanded.size, 1280., &Monospace);
+    assert_eq!(layout.size, Size::new(480., 260.));
+    assert!(super::validate_alert(&v).is_err());
     Ok(())
 }

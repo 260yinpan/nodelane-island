@@ -586,6 +586,13 @@ impl<M: TextMeasurer> Stage<M> {
                 self.feedback();
                 return;
             }
+            // 按钮回调可使展开体换档甚至翻到锚点另一侧。保护原点击点，只抑制移到
+            // 指针下的锚点悬停，不打断仍在原位的按钮反馈。
+            if let (Owner::Activity(_), BlobId::Expanded(anchor), Some(p)) =
+                (owner, hit.blob, click_point)
+            {
+                self.stationary_click = Some((BlobId::Anchor(anchor), p));
+            }
             self.events.push(StageEvent::Click {
                 owner: owner.clone(),
                 node,

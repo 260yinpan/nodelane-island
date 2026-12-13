@@ -885,15 +885,24 @@ impl Content {
                     }
                     let moved = t.blob != *blob;
                     let changed = p.paint != t.item.paint;
-                    let rolling =
-                        if let (Paint::Text(a), Paint::Text(b)) = (&t.item.paint, &p.paint) {
-                            !reduced
-                                && !a.cells.is_empty()
+                    let (rolling, resize_text) = match (&t.item.paint, &p.paint) {
+                        (Paint::Text(a), Paint::Text(b)) if !reduced => {
+                            let rolling = !a.cells.is_empty()
                                 && !b.cells.is_empty()
-                                && a.text.style == b.text.style
-                        } else {
-                            false
-                        };
+                                && a.text.style == b.text.style;
+                            // 同一单行文字换字号时续接位置和字号弹簧，避免两层文字叠印。
+                            // 显式过渡、富文本和仅字重变化仍走原有的替换。
+                            let (a, b) = (&a.text, &b.text);
+                            let resize = matches!(p.id, NodeId::Stable(_))
+                                && a.style.metrics().size != b.style.metrics().size
+                                && a.content == b.content
+                                && [a, b].iter().all(|t| {
+                                    t.lines == 1 && t.transition.is_none() && t.spans.is_empty()
+                                });
+                            (rolling, resize)
+                        }
+                        _ => (false, false),
+                    };
                     // 降低动态效果时仅开关变值才淡换两端；换色须沿用当前轨道和按压。
                     let progress = match (&t.item.paint, &p.paint) {
                         (
@@ -921,9 +930,14 @@ impl Content {
                     // 可访问名称、手势和状态更新复用原按钮，按压和选中弹簧都从当前速度续接。
                     let same_button = matches!((&t.item.paint, &p.paint),
                         (Paint::Button(a), Paint::Button(b)) if a.accent == b.accent);
-                    let replacement =
-                        changed && !rolling && !progress && !series && !same_button && !moved
-                            || minimal_switch;
+                    let replacement = minimal_switch
+                        || changed
+                            && !(rolling
+                                || resize_text
+                                || progress
+                                || series
+                                || same_button
+                                || moved);
                     if replacement {
                         fx = if minimal_switch {
                             Effect::Fade
@@ -1040,13 +1054,6 @@ impl Content {
                             } else {
                                 Preset::MORPH_COLLAPSE
                             };
-                            // 字号独立于徽标外框。直接续接 DIP 速度，极小目标字号不会放大弹簧行程。
-                            let size = font_size(&p.paint).unwrap_or_default();
-                            if reduced || size == 0. || t.font.target == 0. {
-                                t.font.snap(size);
-                            } else {
-                                t.font.target = size;
-                            }
                             t.blob = *blob;
                         } else if let Some(body) = bodies.iter().find(|b| b.id == *blob) {
                             t.morph = if body.segments.len() > 1 {
@@ -1054,6 +1061,15 @@ impl Content {
                             } else {
                                 body.shape
                             };
+                        }
+                        if moved || resize_text {
+                            // 字号独立于徽标外框。直接续接 DIP 速度，极小目标字号不会放大弹簧行程。
+                            let size = font_size(&p.paint).unwrap_or_default();
+                            if reduced || size == 0. || t.font.target == 0. {
+                                t.font.snap(size);
+                            } else {
+                                t.font.target = size;
+                            }
                         }
                         if rolling
                             && changed
@@ -1086,8 +1102,6 @@ impl Content {
                             } else {
                                 t.samples.clear();
                             }
-                        }
-                        if changed {
                             // 首次出现的缓冲从当前进度端点接续，之后独立保留速度。
                             t.buffer = buffer(&p.paint).map(|target| {
                                 let mut s = t.buffer.unwrap_or(t.progress);

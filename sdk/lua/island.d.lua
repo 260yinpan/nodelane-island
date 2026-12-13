@@ -83,7 +83,7 @@
 ---@class IslandViews
 ---@field compact? { leading?: IslandView, trailing?: IslandView }
 ---@field minimal? IslandView
----@field expanded? { size?: "s"|"m"|"l", leading?: IslandView, trailing?: IslandView, center?: IslandView, bottom?: IslandView }
+---@field expanded? { size?: "s"|"m"|"l"|"xl", leading?: IslandView, trailing?: IslandView, center?: IslandView, bottom?: IslandView } # Only activities can request "xl".
 
 ---@class IslandReadoutSpec
 ---@field key string # 同一行跨呈现复用，不同行使用不同 Key。
@@ -217,7 +217,7 @@
 
 ---@class IslandList
 ---@field key string
----@field [integer] IslandListItem # One row in M, one or two in L, starting at index 1.
+---@field [integer] IslandListItem # One row in M, one or two in L/XL, starting at index 1.
 
 ---@alias IslandPoint { x: number, y: number }|{ [1]: number, [2]: number }
 ---@alias IslandGradientStop { [1]: number, [2]: IslandColor } # 偏移量在 [0,1] 内递增，按顺序提供 2–16 个色标。

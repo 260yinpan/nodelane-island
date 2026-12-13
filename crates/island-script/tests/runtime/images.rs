@@ -306,7 +306,7 @@ fn avatar_group_caps_work_before_loading_and_keeps_member_keys_and_round_bounds(
         assert_eq!(p.radius, p.rect.width * 0.5);
         assert!(p.rect.x >= 1.999 && p.rect.right() <= 24.001);
     }
-    let expanded = layout::expanded(&v, v.expanded.size.into(), 1280., &Monospace);
+    let expanded = layout::expanded(&v, v.expanded.size, 1280., &Monospace);
     assert!(
         !layout::compact(&v, 320., CompactKind::Single, Some(&expanded), &Monospace).has_elements()
     );

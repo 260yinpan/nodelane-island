@@ -41,7 +41,7 @@ impl Selector {
     }
 
     fn layout(&mut self, width: f32, text: &dyn TextMeasurer) -> Layout {
-        let room = layout::selector_row(ExpandedTier::S.dimensions(width).0).width;
+        let room = layout::selector_row(ExpandedSize::S.dimensions(width).0).width;
         // 只在候选或可用宽度变化时重排整组文案，扫选时直接取当前项。
         if self.labels.is_empty() || self.room != room {
             self.labels = labels(&self.choices, room, text);

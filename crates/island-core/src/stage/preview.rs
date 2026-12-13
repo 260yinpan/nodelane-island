@@ -10,7 +10,7 @@ pub fn settled<M: TextMeasurer>(
     measurer: M,
 ) -> Option<Stage<M>> {
     // 按能完整容纳 XL 的工作区排版，缩略时不触发窄屏重排或向上展开。
-    let (width, height, _) = ExpandedTier::Xl.dimensions(f32::MAX);
+    let (width, height, _) = ExpandedSize::Xl.dimensions(f32::MAX);
     let width = width + 32.;
     let area = Rect::new(-width * 0.5, 0., width, 2. * TOP_MARGIN + 34. + 6. + height);
     let mut stage = Stage::new(

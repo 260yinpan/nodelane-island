@@ -36,7 +36,7 @@ fn text(view: &Option<View>) -> &str {
 }
 
 fn button(owner: Owner, views: &ActivityViews, index: usize) -> StageEvent {
-    let layout = layout::expanded(views, views.expanded.size.into(), 1280., &Monospace);
+    let layout = layout::expanded(views, views.expanded.size, 1280., &Monospace);
     let b = layout.buttons().nth(index).expect("button in Expanded");
     StageEvent::Click {
         owner,
@@ -209,7 +209,7 @@ fn chip_fits_measured_content_and_keeps_its_label_when_the_icon_appears() {
     let host = f.start();
     let readout = |expected: &str| {
         let v = activity(&host).views;
-        let expanded = layout::expanded(&v, v.expanded.size.into(), 1280., &Monospace);
+        let expanded = layout::expanded(&v, v.expanded.size, 1280., &Monospace);
         let compact =
             |anchor| layout::compact(&v, 1280., layout::CompactKind::Single, anchor, &Monospace);
         assert!(!compact(Some(&expanded)).has_elements());
@@ -652,7 +652,7 @@ fn presentation_readouts_migrate_without_leaving_controls_or_duplicate_text() {
     "#,
     );
     let views = activity(&f.start()).views;
-    let expanded = layout::expanded(&views, views.expanded.size.into(), 1280., &Monospace);
+    let expanded = layout::expanded(&views, views.expanded.size, 1280., &Monospace);
     let compact = |anchor| layout::compact(&views, 320., CompactKind::Single, anchor, &Monospace);
     assert!(compact(None).has_elements());
     assert!(!compact(Some(&expanded)).has_elements());
@@ -695,7 +695,7 @@ fn progress_rows_round_half_up_without_shortening_the_track_on_completion() {
     let mut track = None;
     for expected in ["0%", "14%", "15%", "29%", "57%", "58%", "99%", "100%"] {
         let a = activity(&host);
-        let l = layout::expanded(&a.views, a.views.expanded.size.into(), 1280., &Monospace);
+        let l = layout::expanded(&a.views, a.views.expanded.size, 1280., &Monospace);
         let [bar, label] = l.primitives.as_slice() else {
             panic!("expected a progress bar and percentage");
         };
@@ -747,7 +747,7 @@ fn toggle_requests_use_the_latest_callback_and_drop_stale_or_mismatched_actions(
     );
     let mut host = f.start();
     let target = |a: &ActivitySnapshot| {
-        layout::expanded(&a.views, a.views.expanded.size.into(), 1280., &Monospace)
+        layout::expanded(&a.views, a.views.expanded.size, 1280., &Monospace)
             .primitives
             .remove(0)
     };
@@ -790,7 +790,7 @@ fn toggle_requests_use_the_latest_callback_and_drop_stale_or_mismatched_actions(
         assert!(
             layout::expanded(
                 &current.views,
-                current.views.expanded.size.into(),
+                current.views.expanded.size,
                 1280.,
                 &Monospace
             )
@@ -1042,9 +1042,8 @@ fn stack_limits_recover_from_invalid_bounds_and_drop_actions_in_zero_area_subtre
     let first = activity(&host);
     let owner = Owner::Activity(first.id.clone());
     let click = button(owner.clone(), &first.views, 1);
-    let layout = |a: &ActivitySnapshot| {
-        layout::expanded(&a.views, a.views.expanded.size.into(), 1280., &Monospace)
-    };
+    let layout =
+        |a: &ActivitySnapshot| layout::expanded(&a.views, a.views.expanded.size, 1280., &Monospace);
     let before = layout(&first);
     assert_eq!(before.buttons().nth(1).unwrap().rect.width, 56.);
     assert_eq!(before.primitives[4].rect.width, 20.);
@@ -1225,9 +1224,8 @@ fn actions_keep_three_equal_columns_and_one_target_per_icon_label_pair() {
     );
     let host = f.start();
     let first = activity(&host);
-    let row = |a: &ActivitySnapshot| {
-        layout::expanded(&a.views, a.views.expanded.size.into(), 1280., &Monospace)
-    };
+    let row =
+        |a: &ActivitySnapshot| layout::expanded(&a.views, a.views.expanded.size, 1280., &Monospace);
     let l = row(&first);
     assert_eq!(l.buttons().count(), 1);
     let button = l.buttons().next().unwrap();
@@ -1294,7 +1292,7 @@ fn slider_recovers_after_an_error_and_rejects_stale_generation_and_button_events
     );
     let mut host = f.start();
     let event = |a: &ActivitySnapshot, value| {
-        let l = layout::expanded(&a.views, a.views.expanded.size.into(), 1280., &Monospace);
+        let l = layout::expanded(&a.views, a.views.expanded.size, 1280., &Monospace);
         let bar = l
             .primitives
             .iter()
@@ -1413,7 +1411,7 @@ fn timeline_seeks_in_seconds_and_rejects_commits_for_the_previous_target() {
     );
     let host = f.start();
     let panel = |a: &ActivitySnapshot, pos: &str, dur: &str| {
-        let l = layout::expanded(&a.views, a.views.expanded.size.into(), 1280., &Monospace);
+        let l = layout::expanded(&a.views, a.views.expanded.size, 1280., &Monospace);
         for (i, time, transition) in [
             (1, pos, ContentTransition::Numeric),
             (2, dur, ContentTransition::Blur),
@@ -1477,7 +1475,7 @@ fn timeline_hours_do_not_overflow_luajit_integers() {
     );
     let host = f.start();
     let a = activity(&host);
-    let l = layout::expanded(&a.views, a.views.expanded.size.into(), 1280., &Monospace);
+    let l = layout::expanded(&a.views, a.views.expanded.size, 1280., &Monospace);
     let layout::Paint::Text(run) = &l.primitives[1].paint else {
         panic!("expected a position caption");
     };

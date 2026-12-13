@@ -161,14 +161,14 @@ enum Form {
     Minimal,
     Overflow(usize),
     Selector,
-    Expanded(ExpandedTier),
+    Expanded(ExpandedSize),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct LayoutKey {
     owner: Owner,
     form: Form,
-    omit: Option<ExpandedTier>,
+    omit: Option<ExpandedSize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -313,7 +313,7 @@ pub struct Stage<M> {
     dirty: bool,
     last_targets: Vec<Target>,
     focus: HashMap<Anchor, ActivityId>,
-    /// The clicked Segment can move out from under a stationary pointer.
+    /// 单元收缩或按钮触发展开体换档时，保留锚点和静止指针的原点击位置。
     stationary_click: Option<(BlobId, Point)>,
     departing: Option<Anchor>,
     density_hover: Option<(BlobId, Owner)>,
@@ -479,11 +479,10 @@ impl<M: TextMeasurer> Stage<M> {
                 }
                 if let HostCommand::Upsert(snapshot) = command {
                     self.arbiter.upsert(snapshot);
-                    self.update_parking();
                 } else {
                     self.arbiter.command(command, now);
-                    self.update_parking();
                 }
+                self.update_parking();
                 self.sync(None);
             }
             Input::Configure(plugin, p) => {

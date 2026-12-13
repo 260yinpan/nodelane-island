@@ -1,6 +1,6 @@
 //! Slot-constrained View layout. All rectangles are local to the Blob's top-left.
 use crate::{
-    activity::{ActivityViews, ExpandedTier, Presentation},
+    activity::{ActivityViews, ExpandedSize, Presentation},
     geometry::{Contour, Point},
     view::*,
 };
@@ -575,7 +575,7 @@ impl Node<'_> {
 
 struct Measure<'a> {
     text: &'a dyn TextMeasurer,
-    tier: Option<ExpandedTier>,
+    tier: Option<ExpandedSize>,
     in_button: bool,
     seen: HashSet<Key>,
     omit: Option<&'a HashSet<Key>>,
@@ -583,7 +583,7 @@ struct Measure<'a> {
 impl<'a> Measure<'a> {
     fn new(
         text: &'a dyn TextMeasurer,
-        tier: Option<ExpandedTier>,
+        tier: Option<ExpandedSize>,
         expanded: Option<&'a Layout>,
     ) -> Self {
         Self {
@@ -852,9 +852,9 @@ impl<'a> Measure<'a> {
         }
         let mut radius = 0.;
         let cover_radius = || match self.tier {
-            Some(ExpandedTier::S) => 14.,
-            Some(ExpandedTier::M | ExpandedTier::L) => 16.,
-            Some(ExpandedTier::Xl) => 20.,
+            Some(ExpandedSize::S) => 14.,
+            Some(ExpandedSize::M | ExpandedSize::L) => 16.,
+            Some(ExpandedSize::Xl) => 20.,
             None if n.size == square(22.) => concentric_radius(17., 6.),
             None => 6.,
         };
@@ -997,7 +997,7 @@ impl<'a> Measure<'a> {
                 let glyph = if symbol.badge.is_some() {
                     radius = cover_radius();
                     match self.tier {
-                        Some(ExpandedTier::Xl) => 28.,
+                        Some(ExpandedSize::Xl) => 28.,
                         Some(_) => 24.,
                         None => 16.,
                     }
@@ -1416,7 +1416,7 @@ pub(crate) fn selector_track(card: Rect) -> (Rect, f32) {
 }
 
 pub(crate) fn selector_row(width: f32) -> Rect {
-    let spec = tier_metrics(ExpandedTier::S);
+    let spec = tier_metrics(ExpandedSize::S);
     Rect::new(spec.x, spec.y, (width - 2. * spec.x).max(0.), spec.row)
 }
 
@@ -1427,7 +1427,7 @@ pub(crate) fn selector(
     progress: Option<f32>,
     text: &dyn TextMeasurer,
 ) -> Layout {
-    let tier = ExpandedTier::S;
+    let tier = ExpandedSize::S;
     let (w, h, r) = tier.dimensions(monitor_width);
     let mut m = Measure::new(text, Some(tier), None);
     let mut out = blank(Size::new(w, h), r);
@@ -1455,19 +1455,19 @@ struct TierMetrics {
     row: f32,
     gap: f32,
 }
-fn tier_metrics(tier: ExpandedTier) -> TierMetrics {
+fn tier_metrics(tier: ExpandedSize) -> TierMetrics {
     let (x, y, row, gap) = match tier {
-        ExpandedTier::S => (18., 16., 52., 0.),
-        ExpandedTier::M => (20., 18., 56., 12.),
-        ExpandedTier::L => (20., 18., 56., 14.),
-        ExpandedTier::Xl => (24., 20., 64., 16.),
+        ExpandedSize::S => (18., 16., 52., 0.),
+        ExpandedSize::M => (20., 18., 56., 12.),
+        ExpandedSize::L => (20., 18., 56., 14.),
+        ExpandedSize::Xl => (24., 20., 64., 16.),
     };
     TierMetrics { x, y, row, gap }
 }
 
 pub fn expanded(
     views: &ActivityViews,
-    tier: ExpandedTier,
+    tier: ExpandedSize,
     monitor_width: f32,
     text: &dyn TextMeasurer,
 ) -> Layout {
@@ -1505,7 +1505,7 @@ pub fn expanded(
         Align::End,
         &mut out,
     );
-    if tier != ExpandedTier::S {
+    if tier != ExpandedSize::S {
         let bottom = m.root(v.bottom.as_ref(), Slot::Bottom, width);
         let y = spec.y + spec.row + spec.gap;
         m.slot(

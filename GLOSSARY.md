@@ -47,10 +47,10 @@ _Avoid_: 模式、布局、尺寸
 同一胶囊 **Blob** 内 **Activity** 数量多到总宽超出上限时，低 **Priority** 单元在**同一条黑胶囊内部**自动收窄成的 `22 × 22` 精简呈现（悬停时原地舒展回 Compact），不再拆分为外部独立圆形 Blob。
 
 **Expanded**:
-用户单击某个**单元**（或 banner / prominent 级 **Alert** 到达）时的大尺寸呈现，由附着在**锚点**下方（对准该单元水平中心）的**展开体**承载，内容分为 leading、trailing、center、bottom 四个 **Slot**；档位为 S / M / L，XL 仅用于 prominent Alert。
+用户单击某个**单元**（或 banner / prominent 级 **Alert** 到达）时的大尺寸呈现，由附着在**锚点**下方（对准该单元水平中心）的**展开体**承载，内容分为 leading、trailing、center、bottom 四个 **Slot**。Activity 可选 S / M / L / XL，banner 可选 S / M / L，prominent 固定使用 XL。
 
 **锚点（Anchor）**:
-展开时留在原位、与**展开体**以常驻**液桥**相连的胶囊 **Blob**（被单击单元所在的 Blob，或 Alert 所附着的 Dock）；仅含单单元且元素全部迁走时并入展开体，含多单元时其余单元原位保留、锚点不并入。
+展开时与**展开体**以常驻**液桥**相连的胶囊 **Blob**（被单击单元所在的 Blob，或 Alert 所附着的 Dock）；仅含单单元且元素全部迁走时并入展开体，含多单元时其余单元保留在锚点内、锚点不并入。工作区上下空间均不足时 Detached 锚点可临时下移。
 _Avoid_: 标题栏、头部、把手
 
 **展开体（Expanded Blob）**:

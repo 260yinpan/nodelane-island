@@ -205,6 +205,43 @@ fn ring_and_gauge_retarget_one_live_reading_and_return_to_idle() {
 }
 
 #[test]
+fn keyed_plain_text_reverses_size_in_one_layer_without_remeasuring_frames() {
+    let mut h = Host::new(false);
+    let publish = |h: &mut Host, style| {
+        h.input(Input::Command(HostCommand::Upsert(Box::new(
+            ActivitySnapshot {
+                id: ActivityId::new("sample", "focus"),
+                channel: "default".into(),
+                priority: 0,
+                accent: None,
+                views: ActivityViews {
+                    compact_leading: Some(View::text("A", style).key("line")),
+                    ..Default::default()
+                },
+            },
+        ))));
+    };
+    let size = |h: &Host| {
+        let layers = h.samples("line");
+        assert_eq!(layers.len(), 1);
+        assert_eq!((layers[0].alpha, layers[0].blur), (1., 0.));
+        layers[0].font_size.unwrap()
+    };
+    publish(&mut h, TextStyle::Caption);
+    h.settle();
+    publish(&mut h, TextStyle::Title);
+    h.tick(60);
+    let middle = size(&h);
+    assert!(11. < middle && middle < 15.);
+    publish(&mut h, TextStyle::Caption);
+    near(size(&h), middle);
+    let measured = h.measured.get();
+    h.settle();
+    near(size(&h), 11.);
+    assert_eq!(h.measured.get(), measured);
+}
+
+#[test]
 fn local_color_changes_transition_as_one_run_without_remeasuring_animation_frames() {
     use island_core::view::{TextSpan, Truncate, ViewKind};
     for reduced in [false, true] {

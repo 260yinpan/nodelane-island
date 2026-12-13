@@ -218,7 +218,7 @@ function p.timeline(spec)
 end
 
 ---@class IslandPresentationSpec
----@field size "s"|"m"|"l"
+---@field size "s"|"m"|"l"|"xl" # "xl" is for activities only.
 ---@field icon IslandSymbolName
 ---@field color IslandColor
 ---@field background? IslandColor

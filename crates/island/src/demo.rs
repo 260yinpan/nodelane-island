@@ -845,7 +845,7 @@ mod tests {
         )
     }
 
-    fn panel(input: Input, tier: ExpandedTier) -> Layout {
+    fn panel(input: Input, tier: ExpandedSize) -> Layout {
         let views = match input {
             Input::Command(HostCommand::Upsert(s)) => s.views,
             Input::Command(HostCommand::Alert(s)) => s.views,
@@ -859,8 +859,8 @@ mod tests {
         const COLUMN: f32 = (340. - 2. * 10.) / 3.;
         let demo = Demo::new();
         for (input, tier, rows) in [
-            (demo.timer(), ExpandedTier::M, 1),
-            (demo.battery(), ExpandedTier::L, 2),
+            (demo.timer(), ExpandedSize::M, 1),
+            (demo.battery(), ExpandedSize::L, 2),
         ] {
             let layout = panel(input, tier);
             let buttons: Vec<_> = layout
@@ -879,10 +879,10 @@ mod tests {
                 assert_eq!((p.rect.height, p.radius), (38., 19.));
                 assert_eq!(
                     *accent,
-                    (tier == ExpandedTier::M && i == 0).then_some(Color::SEMANTIC_WARNING)
+                    (tier == ExpandedSize::M && i == 0).then_some(Color::SEMANTIC_WARNING)
                 );
             }
-            if tier == ExpandedTier::M {
+            if tier == ExpandedSize::M {
                 let dial = layout
                     .primitives
                     .iter()
@@ -895,7 +895,7 @@ mod tests {
 
     #[test]
     fn prominent_alert_fills_its_leading_and_bottom_slots() {
-        let layout = panel(Demo::new().alert("critical"), ExpandedTier::Xl);
+        let layout = panel(Demo::new().alert("critical"), ExpandedSize::Xl);
         let find = |slot, test: fn(&Paint) -> bool| {
             layout
                 .primitives

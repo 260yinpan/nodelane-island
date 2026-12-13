@@ -492,13 +492,15 @@ impl Snapshot {
                 || !(self.path.is_empty() || page)
                 || self.actions.expanded_size == ExpandedSize::S
             {
-                return Err(Error::runtime("ui.list requires expanded.bottom in M or L"));
+                return Err(Error::runtime(
+                    "ui.list requires expanded.bottom in M, L or XL",
+                ));
             }
             if self.actions.expanded_size == ExpandedSize::M
                 && value.user_value::<Table>()?.raw_len() > 1
             {
                 return Err(Error::runtime(
-                    "two ui.list rows require expanded.size = 'l'",
+                    "two ui.list rows require expanded.size = 'l' or 'xl'",
                 ));
             }
         }
@@ -616,7 +618,8 @@ pub(crate) fn views(table: Table) -> Result<(ActivityViews, Actions)> {
         None | Some("m") => ExpandedSize::M,
         Some("s") => ExpandedSize::S,
         Some("l") => ExpandedSize::L,
-        _ => return Err(Error::runtime("expanded.size must be s, m or l")),
+        Some("xl") => ExpandedSize::Xl,
+        _ => return Err(Error::runtime("expanded.size must be s, m, l or xl")),
     };
     let expanded = ExpandedViews {
         size: tree.actions.expanded_size,
@@ -661,6 +664,9 @@ fn content(view: &View) -> bool {
 // 用户可随时切换打扰等级；发布和预览都必须有对应内容，不能从另一种呈现拼凑。
 pub(crate) fn validate_alert(views: &ActivityViews) -> Result<()> {
     let expanded = &views.expanded;
+    if expanded.size == ExpandedSize::Xl {
+        return Err(Error::runtime("expanded.size = 'xl' requires an Activity"));
+    }
     if [
         &expanded.leading,
         &expanded.center,

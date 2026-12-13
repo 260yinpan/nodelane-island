@@ -271,6 +271,76 @@ fn near(a: f32, b: f32) {
 }
 
 #[test]
+fn xl_leaves_the_detached_group_accessible_in_a_short_work_area() {
+    use island_core::activity::ExpandedSize;
+
+    let mut h = Host::new(false);
+    let screen = Rect::new(0., 0., 1024., 492.);
+    h.input(Input::Viewport(Viewport {
+        monitor: screen,
+        work: screen,
+    }));
+    let mut a = snapshot("a", 1);
+    a.views.expanded.size = ExpandedSize::Xl;
+    a.views.expanded.trailing = Some(
+        View::button(View::symbol("Play"))
+            .key("fold")
+            .frame(Some(54.), Some(44.)),
+    );
+    h.upsert(a.clone());
+    h.upsert(snapshot("b", 2));
+    h.input(Input::Restore(DetachedGroup {
+        members: vec![id("a"), id("b")],
+        placement: Placement::clamped(0.5, 0.5),
+    }));
+    h.ticks(180);
+    let anchor = h.anchor("a");
+    let parked = h.center(anchor);
+    h.click(h.segment_center("a"));
+    h.ticks(180);
+    let card = h.blob(&BlobId::Expanded(anchor)).contour.rect();
+    near(card.y, 8.);
+    near(card.height, 260.);
+    near(
+        h.blob(&BlobId::Anchor(anchor)).contour.rect().y,
+        card.bottom() + 6.,
+    );
+    assert_eq!(
+        h.stage.hit_test(h.segment_center("b")).unwrap().owner,
+        Some(Owner::Activity(id("b")))
+    );
+    // 点击按钮缩小档位时展开体会翻到锚点下方，未移动的鼠标不应触发移出收起。
+    let mut button = None;
+    h.stage.draw_commands(|cmd| {
+        if cmd.interactive && matches!(cmd.paint, Paint::Button(_)) {
+            button = Some(cmd.rect.midpoint());
+        }
+    });
+    let p = button.unwrap();
+    h.click(p);
+    assert!(
+        h.stage
+            .drain_events()
+            .any(|e| matches!(e, StageEvent::Click { .. }))
+    );
+    a.views.expanded.size = ExpandedSize::M;
+    h.upsert(a);
+    h.ticks(180);
+    assert!(h.blob(&BlobId::Expanded(anchor)).contour.rect().y > parked.y);
+    assert!(h.stage.keeps_user_expansion(p));
+    h.input(Input::Move(Point::new(p.x + 2., p.y)));
+    assert!(h.stage.collapse_deadline().is_some());
+    h.click(h.segment_center("b"));
+    assert_eq!(
+        h.stage.arbiter().decision().expanded,
+        Some(Owner::Activity(id("b")))
+    );
+    h.input(Input::OutsideDown);
+    h.ticks(180);
+    assert_eq!(h.center(anchor), parked);
+}
+
+#[test]
 fn threshold_capture_loss_and_merge_emit_one_placement_per_release() {
     let mut h = Host::new(false);
     h.upsert(snapshot("a", 1));

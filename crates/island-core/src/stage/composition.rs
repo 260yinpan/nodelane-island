@@ -15,7 +15,7 @@ impl<M: TextMeasurer> Stage<M> {
         &mut self,
         owner: &Owner,
         form: Form,
-        omit: Option<ExpandedTier>,
+        omit: Option<ExpandedSize>,
     ) -> Arc<Layout> {
         if matches!(form, Form::Overflow(_) | Form::Selector) {
             return self.more.clone();
@@ -124,18 +124,18 @@ impl<M: TextMeasurer> Stage<M> {
     fn targets(&mut self) -> Vec<Target> {
         let expanded = self.arbiter.decision().expanded.clone().and_then(|owner| {
             let (anchor, tier, stroke) = match &owner {
-                Owner::Overflow(_) => (Anchor::Dock, ExpandedTier::S, None),
+                Owner::Overflow(_) => (Anchor::Dock, ExpandedSize::S, None),
                 Owner::Activity(id) => (
                     self.anchor_for(id)?,
-                    self.arbiter.activity(id)?.views.expanded.size.into(),
+                    self.arbiter.activity(id)?.views.expanded.size,
                     None,
                 ),
                 Owner::Alert(id) => {
                     let (a, level) = self.arbiter.alert(id)?;
                     if level == InterruptionLevel::Prominent {
-                        (Anchor::Dock, ExpandedTier::Xl, Some(self.accent(&owner)))
+                        (Anchor::Dock, ExpandedSize::Xl, Some(self.accent(&owner)))
                     } else {
-                        (Anchor::Dock, a.views.expanded.size.into(), None)
+                        (Anchor::Dock, a.views.expanded.size, None)
                     }
                 }
             };
@@ -176,7 +176,7 @@ impl<M: TextMeasurer> Stage<M> {
                 Point::new(dock.x, self.viewport.work.y + 8. + size.height * 0.5),
                 |p| p.center,
             );
-            let rect = Rect::around(center, size);
+            let mut rect = Rect::around(center, size);
             let absorbed = attachment.is_some()
                 && !self.arbiter.hidden()
                 && match segments.as_slice() {
@@ -228,6 +228,16 @@ impl<M: TextMeasurer> Stage<M> {
                     stroke: *stroke,
                 }
             });
+            // 上下都放不下时，翻到上方的展开体会被工作区顶边推回。临时让锚点下移，
+            // 保留同组其他单元的命中区；不改 Placement，收起后回到停放点。
+            if !absorbed
+                && matches!(a, Anchor::Detached(_))
+                && let Some(card) = &expansion
+                && card.rect.y < rect.y
+            {
+                let limit = self.viewport.work.bottom() - 8. - rect.height;
+                rect.y = rect.y.max((card.rect.bottom() + 6.).min(limit));
+            }
             targets.push(Target {
                 id: BlobId::Anchor(a),
                 stack_depth: 0,

@@ -127,7 +127,7 @@ impl<M: TextMeasurer> Stage<M> {
         &mut self,
         anchor: Anchor,
         mut owners: Vec<Owner>,
-        expanded: Option<(&Owner, ExpandedTier)>,
+        expanded: Option<(&Owner, ExpandedSize)>,
     ) -> (Vec<SegmentPlan>, Size) {
         let budget = match anchor {
             Anchor::Dock => self.viewport.dock_limit(),
@@ -282,7 +282,7 @@ impl<M: TextMeasurer> Stage<M> {
         (plans, Size::new(width, 34.))
     }
 
-    fn omit_migrated(&mut self, p: &mut SegmentPlan, tier: ExpandedTier) {
+    fn omit_migrated(&mut self, p: &mut SegmentPlan, tier: ExpandedSize) {
         p.layout = self.layout(&p.owner, p.form, Some(tier));
         if p.form == Form::Minimal && !p.layout.has_elements() {
             Arc::make_mut(&mut p.layout).size.width = 0.;
