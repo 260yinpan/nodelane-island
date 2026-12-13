@@ -7,7 +7,7 @@ use island_core::{
     geometry::Point,
     layout::{Paint, Slot, segmented_cell},
     scene::{MAX_CLUSTER_BLOBS, MenuSnapshot},
-    view::{CanvasOp, Color, DecodedImage, Progress, Rect, Size, TextStyle},
+    view::{CanvasOp, Color, DecodedImage, Progress, Rect, Series, SeriesKind, Size, TextStyle},
 };
 use std::{
     collections::HashMap,
@@ -733,6 +733,7 @@ impl Painter {
                         dc.PopLayer();
                     }
                 }
+                Paint::Series(s) => self.series(s, c, r),
                 Paint::Canvas(canvas) if canvas.width > 0. && canvas.height > 0. => {
                     dc.SetTransform(
                         &(Matrix3x2::scale(r.width / canvas.width, r.height / canvas.height)
@@ -749,6 +750,71 @@ impl Painter {
                 Paint::Canvas(_) => {}
             }
             Ok(())
+        }
+    }
+
+    fn series(&self, s: &Series, c: &DrawCommand<'_>, r: Rect) {
+        let n = s.samples.len();
+        let color = s.color.unwrap_or(c.accent);
+        let sample = |i: usize| {
+            c.samples
+                .get(i)
+                .map_or(s.samples[i], |p| p.value)
+                .clamp(0., 1.)
+        };
+        let dc = &self.dc;
+        // SAFETY: 复用当前绘制上下文和画刷，坐标在本次 DrawCommand 的局部矩形内。
+        unsafe {
+            if s.kind == SeriesKind::Sparkline {
+                // 端点留出半径，短线和圆头直接拼接，避免每帧为整条折线新建路径。
+                let pad = (2. * c.scale).min(r.width.min(r.height) * 0.5);
+                let point = |i| {
+                    Vector2::new(
+                        r.x + pad + (r.width - 2. * pad) * i as f32 / (n - 1) as f32,
+                        r.bottom() - pad - (r.height - 2. * pad) * sample(i),
+                    )
+                };
+                let brush = self.ink(color, c.opacity);
+                let mut from = point(0);
+                for i in 0..n {
+                    let to = point(i);
+                    if i > 0 {
+                        dc.DrawLine(from, to, brush, pad, None);
+                    }
+                    let radius = if i + 1 == n { pad } else { pad * 0.5 };
+                    dc.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: to,
+                            radiusX: radius,
+                            radiusY: radius,
+                        },
+                        brush,
+                    );
+                    from = to;
+                }
+                return;
+            }
+            let step = r.width / n as f32;
+            let width = (step * 0.62).min(r.height).min(10. * c.scale);
+            let played = c.progress.unwrap_or(1.) * n as f32;
+            for i in 0..n {
+                let height = (r.height * sample(i)).max(width.min(3. * c.scale));
+                let x = r.x + (i as f32 + 0.5) * step - width * 0.5;
+                // 波形围绕中线伸缩，播放位置在一根柱宽内平滑提亮；频谱始终贴底。
+                let (y, opacity) = if s.kind == SeriesKind::Waveform {
+                    (
+                        r.center().1 - height * 0.5,
+                        0.28 + 0.72 * (played - i as f32).clamp(0., 1.),
+                    )
+                } else {
+                    (r.bottom() - height, 1.)
+                };
+                let bar = Rect::new(x, y, width, height);
+                dc.FillRoundedRectangle(
+                    &rounded(bar, width.min(height) * 0.5),
+                    self.ink(color, opacity * c.opacity),
+                );
+            }
         }
     }
 

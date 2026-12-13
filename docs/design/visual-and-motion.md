@@ -75,6 +75,8 @@
 
 `ui.list` 在 `bottom` 内垂直居中，M 一行，L 至多两行。各行全宽、高 `38 DIP`，行距 `10 DIP`，左右内边距 `14 DIP`。有图标时各行统一留出 `16 DIP` 符号与 `10 DIP` 间距。标题 `label`、可选副标题 `caption`（`text.secondary`）靠左，右侧 `metric` 靠右、宽 `88 DIP`，与标题相隔 `10 DIP`。若标题列不足 `120 DIP`，两列按 `120:88` 同比收窄。只读行无底；可操作行沿用底部胶囊按钮与焦点环。按项 Key 重排，标题替换与数字滚动沿用 §2.5。
 
+只读采样图在 Compact / Minimal 默认高 `18 DIP`，Expanded 高 `32 DIP`。波形与趋势线默认宽 `80 DIP`，频谱按每柱 `5 DIP` 计宽，上限 `132 DIP`。波形围绕中线、频谱贴底，柱宽为节距的 `62%`（上限 `10 DIP`），静音保留短标记；未播放波形用原色的 `28%` 透明度。趋势线宽 `2 DIP`，最右端圆点直径 `4 DIP`。同图同点数以 `spring.drag` 逐点跟随，降低动态效果或更改点数时淡换。
+
 ### 1.4 字号阶梯（Segoe UI Variable / DirectWrite）
 
 主字体 `Segoe UI Variable`，中文回退 `Microsoft YaHei UI`（同字重映射），图标字体 `Segoe Fluent Icons`。数字型角色强制开启 OpenType `tnum`（`DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES`）消除倒计时水平抖动；DirectWrite 渲染模式统一 `D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE`（禁用 ClearType，避免透明预乘层彩边）。

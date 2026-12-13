@@ -212,6 +212,63 @@ fn segmented_preview_moves_one_tint_and_keeps_the_disabled_label_dim() -> TestRe
 }
 
 #[test]
+fn series_readback_distinguishes_centered_waves_from_bands_and_tracks_the_latest_point()
+-> TestResult {
+    use island_core::view::{Series, SeriesKind, ViewKind};
+    for scale in SCALES {
+        let mut d = Desktop::new(scale, false)?;
+        let views = |kind| ActivityViews {
+            compact_leading: Some(View::symbol("Music")),
+            expanded: ExpandedViews {
+                center: Some(View::text("录音", TextStyle::Title)),
+                bottom: Some(
+                    View::new(ViewKind::Series(Series {
+                        kind,
+                        samples: [0.5, 0., 0.5, 1.].into(),
+                        color: Some(Color::SEMANTIC_POSITIVE),
+                        progress: 0.5,
+                    }))
+                    .frame(Some(80.), Some(32.)),
+                ),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        d.activity("record", 1, views(SeriesKind::Waveform));
+        d.settle();
+        d.open();
+        d.settle();
+        let mut pos = None;
+        d.stage.draw_commands(|c| {
+            if matches!(c.paint, Paint::Series(_)) {
+                pos = Some(c.rect);
+            }
+        });
+        let r = pos.unwrap();
+        let at = |x, y| Point::new(r.x + x, r.y + y);
+        let wave = d.capture(None)?;
+        assert!(d.pixel(&wave, at(10., 12.))[1] > 175);
+        assert!((45..70).contains(&d.pixel(&wave, at(50., 12.))[1]));
+        assert_eq!(d.pixel(&wave, at(10., 28.))[1], 0);
+        d.activity("record", 1, views(SeriesKind::Equalizer));
+        d.settle();
+        let eq = d.capture(None)?;
+        assert_eq!(d.pixel(&eq, at(10., 12.))[1], 0);
+        assert!(d.pixel(&eq, at(10., 28.))[1] > 175);
+        d.activity("record", 1, views(SeriesKind::Sparkline));
+        d.settle();
+        let line = d.capture(None)?;
+        assert!(d.pixel(&line, at(78., 2.))[1] > 175);
+        assert_idle(&mut d)?;
+        export(
+            scale,
+            vec![("waveform", wave), ("equalizer", eq), ("sparkline", line)],
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
 fn slider_readback_shows_the_thumb_only_during_drag() -> TestResult {
     let color = Color::SEMANTIC_POSITIVE;
     for scale in SCALES {

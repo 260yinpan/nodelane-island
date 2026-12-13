@@ -33,6 +33,117 @@ mod toggle;
 
 const FRAME: Duration = Duration::from_nanos(1_000_000_000 / 144);
 
+#[test]
+fn series_interruptions_keep_sample_velocity_and_come_to_rest_at_any_refresh_rate() {
+    use island_core::view::{Series, SeriesKind, ViewKind};
+    let sample = |h: &Host| {
+        let mut reading = None;
+        h.stage.draw_commands(|c| {
+            if c.interactive && matches!(c.paint, Paint::Series(_)) {
+                reading = c.samples.first().copied();
+            }
+        });
+        reading
+    };
+    for kind in [
+        SeriesKind::Waveform,
+        SeriesKind::Equalizer,
+        SeriesKind::Sparkline,
+    ] {
+        let update = |v: f32| {
+            let mut a = snapshot("meter", 1);
+            a.views.compact_trailing = Some(
+                View::new(ViewKind::Series(Series {
+                    kind,
+                    samples: [v, 1. - v].into(),
+                    color: None,
+                    progress: 1.,
+                }))
+                .key("meter"),
+            );
+            a
+        };
+        let mut reference = None;
+        for hz in [60, 120, 144, 240] {
+            let mut h = Host::new(false);
+            h.upsert(update(0.));
+            h.ticks(180);
+            let dt = Duration::from_secs_f64(1. / f64::from(hz));
+            let run = |h: &mut Host| {
+                for _ in 0..hz / 12 {
+                    h.now += dt;
+                    h.stage.advance(dt.as_secs_f32(), h.now);
+                }
+                sample(h).unwrap()
+            };
+            h.upsert(update(1.));
+            let first = run(&mut h);
+            assert!(first.velocity() > 0. && first.value < 1.);
+            h.upsert(update(0.));
+            let retargeted = sample(&h).unwrap();
+            assert_eq!(
+                (first.value, first.velocity()),
+                (retargeted.value, retargeted.velocity())
+            );
+            let reversed = run(&mut h);
+            assert!(reversed.velocity() < 0.);
+            assert!((reversed.value - *reference.get_or_insert(reversed.value)).abs() < 0.0001);
+            h.ticks(180);
+            assert_eq!(sample(&h).unwrap().value, 0.);
+            assert_eq!(h.ticks(144), 0);
+        }
+    }
+}
+
+#[test]
+fn series_reducing_motion_mid_update_fades_from_the_frozen_wave() {
+    use island_core::view::{Series, SeriesKind, ViewKind};
+    let mut h = Host::new(false);
+    for value in [0., 1.] {
+        let mut a = snapshot("meter", 1);
+        a.views.compact_trailing = Some(
+            View::new(ViewKind::Series(Series {
+                kind: SeriesKind::Waveform,
+                samples: [value, 1.].into(),
+                color: None,
+                progress: value,
+            }))
+            .key("wave"),
+        );
+        h.upsert(a);
+        h.ticks(if value == 0. { 180 } else { 3 });
+    }
+    let waves = |h: &Host| {
+        let mut layers = Vec::new();
+        h.stage.draw_commands(|c| {
+            if let Paint::Series(s) = c.paint {
+                layers.push((
+                    c.samples.first().map_or(s.samples[0], |p| p.value),
+                    c.progress.unwrap(),
+                    c.opacity,
+                ));
+            }
+        });
+        layers
+    };
+    let before = waves(&h);
+    let (height, played, _) = before[0];
+    assert!(height > 0. && height < 1. && played > 0. && played < 1.);
+    h.input(Input::ReducedMotion(true));
+    assert_eq!(waves(&h), before);
+    h.ticks(4);
+    let fading = waves(&h);
+    assert_eq!(fading.len(), 2);
+    assert!(
+        fading
+            .iter()
+            .any(|&(v, p, alpha)| v == height && p == played && alpha < 1.)
+    );
+    h.ticks(180);
+    assert_eq!(waves(&h), [(1., 1., 1.)]);
+    assert_eq!(h.ticks(144), 0);
+}
+
 fn id(name: &str) -> ActivityId {
     ActivityId::new("test", name)
 }

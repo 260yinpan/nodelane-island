@@ -141,6 +141,45 @@ fn spinner_snapshots_use_ring_sizing_and_validate_options() -> Result<()> {
 }
 
 #[test]
+fn series_copy_dense_normalized_samples_and_reject_invalid_inputs() -> Result<()> {
+    let lua = vm()?;
+    let (v, _) = views(
+        lua.load(
+            r#"
+        for _, chart in ipairs {ui.sparkline, ui.equalizer, ui.waveform} do
+            for _, invalid in ipairs {
+                {}, {1}, {0, nil, 1}, {[0]=0, 1, 1}, {0, 1, extra=1},
+                {0, 0/0}, {0, math.huge}, {0, "1"}, {0, -1}, {2, 1},
+                {0, 1+2^-27}, {0, -1e-60},
+            } do assert(not pcall(chart, invalid)) end
+            local full = {}
+            for i = 1, 128 do full[i] = i / 128 end
+            chart(full)
+            full[129] = 1
+            assert(not pcall(chart, full))
+        end
+        local t = {0, .25, 1}
+        assert(not pcall(ui.waveform, t, {progress=2}))
+        assert(not pcall(ui.waveform, t, {progress=1+2^-27}))
+        assert(not pcall(ui.waveform, t, {progress=-1e-60}))
+        assert(not pcall(ui.equalizer, t, {progress=.25}))
+        local wave = ui.waveform(t, {progress=.5})
+        t[2] = 0
+        return {expanded={bottom=wave}}
+    "#,
+        )
+        .eval()?,
+    )?;
+    let ViewKind::Series(s) = v.expanded.bottom.unwrap().kind else {
+        panic!("expected a waveform")
+    };
+    assert_eq!(s.kind, SeriesKind::Waveform);
+    assert_eq!(&*s.samples, &[0., 0.25, 1.]);
+    assert_eq!(s.progress, 0.5);
+    Ok(())
+}
+
+#[test]
 fn canvas_records_local_geometry_immediately_and_releases_the_recorder() -> Result<()> {
     let lua = vm()?;
     let (v, _) = views(

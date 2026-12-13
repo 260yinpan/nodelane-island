@@ -256,6 +256,7 @@ pub enum ViewKind {
         size: Option<f32>,
         color: Option<Color>,
     },
+    Series(Series),
     /// Immediate-mode vector commands recorded off the UI thread (`ui.canvas`).
     Canvas(Canvas),
     /// Clickable area. The host keeps only the newest callback for the node identity.
@@ -386,6 +387,23 @@ pub struct SegmentedOption {
     pub key: Key,
     pub label: Arc<str>,
     pub disabled: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeriesKind {
+    Waveform,
+    Equalizer,
+    Sparkline,
+}
+
+/// 一份有界的归一化采样快照，不依赖音频源或宿主计时器。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Series {
+    pub kind: SeriesKind,
+    pub samples: Arc<[f32]>,
+    pub color: Option<Color>,
+    /// 波形的已播放比例，其他图形保持 1。
+    pub progress: f32,
 }
 
 /// Vector command recorded in [`Canvas`]. Coordinates are local DIP relative to the canvas top-left.

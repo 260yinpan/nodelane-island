@@ -870,6 +870,11 @@ fn check_ink(s: &DemoFrame<'_>, p: &Pixels, kinds: &[&str]) -> Result<(), Error>
                 Paint::Spinner(_) => "spinner",
                 Paint::Button(_) => "button",
                 Paint::Canvas(_) => "canvas",
+                Paint::Series(s) => match s.kind {
+                    island_core::view::SeriesKind::Waveform => "waveform",
+                    island_core::view::SeriesKind::Equalizer => "equalizer",
+                    island_core::view::SeriesKind::Sparkline => "sparkline",
+                },
             };
             if found || name != kind || !c.interactive {
                 return;

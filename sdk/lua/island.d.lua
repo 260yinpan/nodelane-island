@@ -148,6 +148,9 @@
 ---@class IslandSpinnerOptions: IslandColorOptions
 ---@field size? number # Positive diameter in DIP. Defaults to 22.
 
+---@class IslandWaveformOptions: IslandColorOptions
+---@field progress? number # 已播放比例 0..1，默认全部高亮。
+
 ---@class IslandSymbolOptions: IslandColorOptions
 ---@field size? number # Positive glyph size in DIP.
 ---@field badge? IslandColor # Cover-sized background; glyph size follows the presentation unless supplied.
@@ -195,6 +198,9 @@
 ---@field segmented fun(value: string, on_change: fun(key: string), opts: IslandSegmentedOptions): IslandView # Expanded: publish the accepted option key to move the shared highlight.
 ---@field ring fun(v: number, opts?: IslandColorOptions): IslandView
 ---@field spinner fun(opts?: IslandSpinnerOptions): IslandView # Host-driven indeterminate progress. Static under reduced motion.
+---@field waveform fun(samples: number[], opts?: IslandWaveformOptions): IslandView # 2–128 个归一化振幅。
+---@field equalizer fun(levels: number[], opts?: IslandColorOptions): IslandView # 2–128 个归一化频带读数。
+---@field sparkline fun(values: number[], opts?: IslandColorOptions): IslandView # 2–128 个归一化读数，最右为最新值。
 ---@field canvas fun(w: number, h: number, draw: fun(g: IslandGraphics), opts?: IslandViewOptions): IslandView
 ---@field button fun(child: IslandView, on_click: fun(), opts?: IslandButtonOptions): IslandView
 

@@ -148,6 +148,7 @@ pub enum Paint {
     Choice(Choice),
     Ring(Progress),
     Spinner(Option<Color>),
+    Series(Series),
     Canvas(Canvas),
     Button(Option<Color>),
 }
@@ -167,6 +168,7 @@ impl PartialEq for Paint {
             (Self::Toggle(a), Self::Toggle(b)) => a == b,
             (Self::Segmented(a, n), Self::Segmented(b, m)) => a == b && n == m,
             (Self::Choice(a), Self::Choice(b)) => a == b,
+            (Self::Series(a), Self::Series(b)) => a == b,
             (Self::Canvas(a), Self::Canvas(b)) => a == b,
             (Self::Button(a), Self::Button(b)) | (Self::Spinner(a), Self::Spinner(b)) => a == b,
             (
@@ -586,6 +588,16 @@ impl<'a> Measure<'a> {
                         .measure(&selected.label, TextStyle::Label, width, 1)
                 }
             }
+            ViewKind::Series(s) => {
+                if s.samples.len() < 2 {
+                    return None;
+                }
+                let width = match s.kind {
+                    SeriesKind::Equalizer => (s.samples.len() as f32 * 5.).min(132.),
+                    SeriesKind::Waveform | SeriesKind::Sparkline => 80.,
+                };
+                Size::new(width, if top.is_some() { 32. } else { 18. })
+            }
             ViewKind::Canvas(c) => Size::new(c.width, c.height),
             ViewKind::Button { child, .. } => {
                 path.push(0);
@@ -784,6 +796,7 @@ impl<'a> Measure<'a> {
                 symbol.size = Some(s.size.unwrap_or(glyph).min(rect.width).min(rect.height));
                 Paint::Symbol(symbol)
             }
+            ViewKind::Series(s) => Paint::Series(s.clone()),
             ViewKind::Canvas(c) => Paint::Canvas(c.clone()),
             ViewKind::Toggle { value, color, .. } => {
                 // 窄 Slot 等比收小，宽 frame 只留白，避免端盖相交或把开关拉成长条。

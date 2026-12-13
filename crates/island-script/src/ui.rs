@@ -11,7 +11,8 @@ pub(crate) use options::color;
 pub(crate) use tree::{Action, Actions, validate_alert, views};
 
 use island_core::view::{
-    ContentTransition, MAX_PAGES, Progress, Stack, Symbol, SymbolId, Text, TextStyle, ViewKind,
+    ContentTransition, MAX_PAGES, Progress, Series, SeriesKind, Stack, Symbol, SymbolId, Text,
+    TextStyle, ViewKind,
 };
 use mlua::{AnyUserData, Error, Lua, Result, Table, Value};
 use options::{Finite, Options};
@@ -47,6 +48,16 @@ pub(crate) fn install(lua: &Lua, source_dir: &Path, generation: u64) -> Result<T
         })?,
     )?;
     ui.set("text", lua.create_function(text)?)?;
+    for (name, kind) in [
+        ("waveform", SeriesKind::Waveform),
+        ("equalizer", SeriesKind::Equalizer),
+        ("sparkline", SeriesKind::Sparkline),
+    ] {
+        ui.set(
+            name,
+            lua.create_function(move |lua, args| series(lua, args, kind))?,
+        )?;
+    }
     ui.set(
         "pager",
         lua.create_function(move |lua, args| tree::pager(lua, args, generation))?,
@@ -188,6 +199,51 @@ pub(crate) fn install(lua: &Lua, source_dir: &Path, generation: u64) -> Result<T
         )?,
     )?;
     Ok(ui)
+}
+
+fn series(lua: &Lua, (values, opts): (Table, Options), kind: SeriesKind) -> Result<AnyUserData> {
+    // 在 Lua 原始精度下判断范围，先转 f32 会把微小越界值舍入到 0 或 1。
+    fn normalized(v: mlua::Value) -> Result<f32> {
+        match v {
+            mlua::Value::Integer(n @ 0..=1) => Ok(n as f32),
+            mlua::Value::Number(n) if (0. ..=1.).contains(&n) => Ok(n as f32),
+            _ => Err(Error::runtime("expected a number in [0, 1]")),
+        }
+    }
+    // 限制单个 View 的弹簧数量，按原始下标取值，不静默截断带空洞的 Lua 数组。
+    let n = values.raw_len();
+    if !(2..=128).contains(&n) {
+        return Err(Error::runtime("expected 2–128 samples"));
+    }
+    let mut samples = vec![f32::NAN; n];
+    values.for_each(|index: mlua::Value, value| {
+        if let mlua::Value::Integer(i) = index
+            && (1..=n as i64).contains(&i)
+        {
+            samples[i as usize - 1] = normalized(value)?;
+            return Ok(());
+        }
+        Err(Error::runtime(
+            "expected a dense array of samples in [0, 1]",
+        ))
+    })?;
+    if samples.iter().any(|v| v.is_nan()) {
+        return Err(Error::runtime("missing sample"));
+    }
+    let progress = opts.get("progress")?.map(normalized).transpose()?;
+    if progress.is_some() && kind != SeriesKind::Waveform {
+        return Err(Error::runtime("only waveform supports progress"));
+    }
+    leaf(
+        lua,
+        &opts,
+        ViewKind::Series(Series {
+            kind,
+            samples: samples.into(),
+            color: opts.color("color")?,
+            progress: progress.unwrap_or(1.),
+        }),
+    )
 }
 
 fn text(lua: &Lua, (content, opts): (String, Options)) -> Result<AnyUserData> {

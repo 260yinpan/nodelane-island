@@ -34,6 +34,8 @@ pub struct DrawCommand<'a> {
     pub progress: Option<f32>,
     /// 不确定进度共用的周期相位（圈），与有终点的进度弹簧分开。
     pub phase: f32,
+    /// 仅同形采样序列更新时有值，空切片直接使用快照。
+    pub samples: &'a [Spring],
     /// 进度末端的定位点半径，0 表示只绘制轨道。
     pub thumb_radius: f32,
     /// 按钮、开关、滑块和更多入口的反馈：0 常态，1 悬停，2 按下。
@@ -106,6 +108,7 @@ struct Track {
     blur: Spring, // normalized to the 6 DIP maximum
     font: Spring,
     progress: Spring,
+    samples: Vec<Spring>,
     effect: Effect,
     start: Option<Duration>,
     digits: Digits,
@@ -129,6 +132,7 @@ fn value(p: &Paint) -> f32 {
             count,
         } => f32::from(*i) / f32::from(count - 1),
         Paint::Toggle(t) => f32::from(t.value),
+        Paint::Series(s) => s.progress.clamp(0., 1.),
         _ => 0.,
     }
 }
@@ -179,6 +183,7 @@ impl Track {
             blur: Spring::with_velocity(blur / 6., 0., 0.),
             font: Spring::new(font_size(&p.paint).unwrap_or_default()),
             progress: Spring::new(value(&p.paint)),
+            samples: Vec::new(),
             effect,
             start: (delay > 0).then(|| now.saturating_add(Duration::from_millis(delay))),
             digits: digits(&p.paint, reduced),
@@ -244,6 +249,9 @@ impl Track {
         };
         self.geom.advance(dt, morph, morph);
         self.font.advance(dt, morph, Limits::DIP);
+        for sample in &mut self.samples {
+            sample.advance(dt, Preset::DRAG, Limits::NORMALIZED);
+        }
         self.progress.advance(
             dt,
             if reduced {
@@ -293,6 +301,7 @@ impl Track {
             self.font
                 .snap(font_size(&next.item.paint).unwrap_or_default());
             self.progress.snap(value(&next.item.paint));
+            self.samples.clear();
             self.digits.columns.clear();
             self.item = next.item;
             self.blob = next.blob;
@@ -303,6 +312,7 @@ impl Track {
         self.handoff.is_none()
             && self.geom.settled()
             && self.digits.settled()
+            && self.samples.iter().all(Spring::is_settled)
             && [
                 &self.font,
                 &self.progress,
@@ -775,12 +785,18 @@ impl Content {
                         (Paint::Toggle(a), Paint::Toggle(b)) => !reduced || a.value == b.value,
                         _ => false,
                     };
+                    // 数量或图形变化时没有逐点对应关系，沿用内容淡换；降动效也不移动采样点。
+                    let series = !reduced
+                        && matches!((&t.item.paint, &p.paint),
+                        (Paint::Series(a), Paint::Series(b))
+                            if a.kind == b.kind && a.samples.len() == b.samples.len());
                     let migration = moved
                         && (matches!(t.blob, BlobId::Expanded(_))
                             || matches!(blob, BlobId::Expanded(_)));
                     let minimal_switch = !migration
                         && (t.item.path.slot == Slot::Minimal) != (p.path.slot == Slot::Minimal);
-                    let replacement = changed && !rolling && !progress && !moved || minimal_switch;
+                    let replacement =
+                        changed && !rolling && !progress && !series && !moved || minimal_switch;
                     if replacement {
                         fx = if minimal_switch {
                             Effect::Fade
@@ -928,6 +944,22 @@ impl Content {
                         } else if changed || !t.live || !matches!(p.paint, Paint::Slider(_)) {
                             t.progress.target = value(&p.paint);
                         }
+                        if changed {
+                            if series
+                                && let (Paint::Series(a), Paint::Series(b)) =
+                                    (&t.item.paint, &p.paint)
+                            {
+                                // 首次变值才分配。后续快照仅改目标，保留中途打断时各点的速度。
+                                if t.samples.is_empty() && a.samples != b.samples {
+                                    t.samples.extend(a.samples.iter().copied().map(Spring::new));
+                                }
+                                for (point, target) in t.samples.iter_mut().zip(b.samples.iter()) {
+                                    point.target = *target;
+                                }
+                            } else {
+                                t.samples.clear();
+                            }
+                        }
                         t.item = p.clone();
                         t.exit_clip = None;
                         if !t.live {
@@ -1046,6 +1078,15 @@ impl Content {
                 t.button_scale.snap(1.);
                 if matches!(t.item.paint, Paint::Toggle(_)) {
                     t.progress.snap(t.progress.target);
+                }
+                if let Paint::Series(s) = &mut t.item.paint {
+                    // 降动效热切换时冻结屏幕上的形状。随后与目标快照做普通淡换，不能跳到终点。
+                    if !t.samples.iter().all(Spring::is_settled) {
+                        s.samples = t.samples.iter().map(|sample| sample.value).collect();
+                    }
+                    t.samples.clear();
+                    s.progress = t.progress.value;
+                    t.progress.snap(s.progress);
                 }
                 t.start = None;
                 if t.digits.settled() {
@@ -1400,10 +1441,12 @@ impl Content {
                     | Paint::Toggle(_)
                     | Paint::Choice(_)
                     | Paint::Segmented(..)
+                    | Paint::Series(_)
                     | Paint::PageIndicator { .. } => Some(t.progress.value.clamp(0., 1.)),
                     _ => None,
                 },
                 phase: self.phase as f32,
+                samples: &t.samples,
                 thumb_radius,
                 button_scale: t.button_scale.value,
                 button_feedback: if t.item.path.slot == Slot::Overflow {
