@@ -11,7 +11,9 @@ use island_core::{
     geometry::Point,
     layout::{Paint, segmented_cell},
     scene::{MAX_CLUSTER_BLOBS, MenuSnapshot},
-    view::{Color, DecodedImage, ImageFit, Rect, Ring, Series, SeriesKind, Size, TextStyle},
+    view::{
+        Color, DecodedImage, ImageFit, Rect, Ring, Series, SeriesKind, Size, TextSpan, TextStyle,
+    },
 };
 use std::{
     collections::HashMap,
@@ -22,10 +24,11 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::E_INVALIDARG,
+        Foundation::{E_INVALIDARG, ERROR_INSUFFICIENT_BUFFER},
         Graphics::{
             Direct2D::{Common::*, *},
             Direct3D11::*,
+            DirectWrite::{DWRITE_HIT_TEST_METRICS, DWRITE_TEXT_RANGE, IDWriteTextLayout1},
             Dxgi::{Common::*, IDXGIResource1},
         },
     },
@@ -197,6 +200,89 @@ struct CachedImage {
 // 最大弧长不足 3/4 圈，每段三次贝塞尔不超过 90°。
 const ARC_SEGMENTS: usize = 3;
 
+pub(super) struct TextInk {
+    brushes: Vec<ID2D1SolidColorBrush>,
+    highlights: Vec<(Rect, Option<Color>)>,
+}
+
+impl TextInk {
+    fn new(
+        dc: &ID2D1DeviceContext,
+        layout: &IDWriteTextLayout1,
+        size: Size,
+        spans: &[TextSpan],
+    ) -> Result<Self> {
+        let mut brushes = Vec::new();
+        let mut highlights = Vec::new();
+        let mut hits = vec![DWRITE_HIT_TEST_METRICS::default(); 4];
+        // SAFETY: 坐标来自此排版的原始 UTF-16 区间；命中缓冲不足时按系统回传的数量扩容。
+        // 画刷和绘制上下文同属当前设备，只为此组片段的独占排版绑定一次。
+        unsafe {
+            // 若片段分界落在组合字形内部，整个字形簇沿用首字符的样式。
+            let boundary = |offset: u32| -> Result<u32> {
+                if offset == 0 {
+                    return Ok(0);
+                }
+                let mut hit = DWRITE_HIT_TEST_METRICS::default();
+                layout.HitTestTextPosition(offset - 1, false, &mut 0., &mut 0., &mut hit)?;
+                Ok(hit.textPosition + hit.length)
+            };
+            for span in spans {
+                let start = boundary(span.range.start)?;
+                let end = boundary(span.range.end)?;
+                if end <= start {
+                    continue;
+                }
+                let mut count = 0;
+                let test = |hits: &mut [_], count: &mut u32| {
+                    layout.HitTestTextRange(start, end - start, 0., 0., Some(hits), count)
+                };
+                if let Err(e) = test(&mut hits, &mut count) {
+                    if e.code() != ERROR_INSUFFICIENT_BUFFER.to_hresult() {
+                        return Err(e);
+                    }
+                    hits.resize(count as usize, DWRITE_HIT_TEST_METRICS::default());
+                    test(&mut hits, &mut count)?;
+                }
+                let mut brush = None;
+                for h in &hits[..count as usize] {
+                    // 换行和双向文本可能产生多个可见区间；省略号由整段文字着色。
+                    if !h.isText.as_bool() || h.isTrimmed.as_bool() || h.width <= 0. {
+                        continue;
+                    }
+                    if let Some(c) = span.color {
+                        let ink = match &brush {
+                            Some(ink) => ink,
+                            None => brush.insert(dc.CreateSolidColorBrush(&color(c, 1.), None)?),
+                        };
+                        layout.SetDrawingEffect(
+                            ink,
+                            DWRITE_TEXT_RANGE {
+                                startPosition: h.textPosition,
+                                length: h.length,
+                            },
+                        )?;
+                    }
+                    if span.highlight {
+                        // 浅底是独立几何，不享受 DrawTextLayout 的裁剪，须限制在可见行框内。
+                        let (x, y) = (h.left.max(0.), h.top.max(0.));
+                        let w = (h.left + h.width).min(size.width) - x;
+                        let h = (h.top + h.height).min(size.height) - y;
+                        if w > 0. && h > 0. {
+                            highlights.push((Rect::new(x, y, w, h), span.color));
+                        }
+                    }
+                }
+                brushes.extend(brush);
+            }
+        }
+        Ok(Self {
+            brushes,
+            highlights,
+        })
+    }
+}
+
 pub(super) struct Painter {
     pub dc: ID2D1DeviceContext2,
     solid: ID2D1SolidColorBrush,
@@ -214,6 +300,7 @@ pub(super) struct Painter {
 
 impl Painter {
     pub fn new(device: &ID2D1Device, layouts: TextLayouts, scale: f32) -> Result<Self> {
+        layouts.discard_inks();
         // SAFETY: Resources share the UI thread's D2D device context.
         unsafe {
             let dc: ID2D1DeviceContext2 = device
@@ -480,7 +567,7 @@ impl Painter {
                         Some(ch) => (&*ch.encode_utf8(&mut utf8), f32::MAX),
                         None => (run.text.content.as_ref(), c.layout_size.width),
                     };
-                    let (layout, size) = self.layouts.layout(
+                    let mut entry = self.layouts.cached(
                         s,
                         Face::Text(
                             run.text.style,
@@ -488,13 +575,18 @@ impl Painter {
                         ),
                         width,
                         run.text.lines,
+                        run.text.truncate,
+                        &run.text.spans,
                     )?;
+                    if entry.size.width <= 0. {
+                        return Ok(());
+                    }
                     let x = if c.glyph.is_some() {
                         r.x
                     } else {
                         r.center().0 - c.layout_size.width * c.scale * 0.5
                     };
-                    let y = r.center().1 - c.scale * size.height * 0.5;
+                    let y = r.center().1 - c.scale * entry.size.height * 0.5;
                     dc.SetTransform(
                         &(Matrix3x2::scale(c.scale, c.scale) * Matrix3x2::translation(x, y)),
                     );
@@ -503,12 +595,49 @@ impl Painter {
                         TextStyle::Caption => Color::TEXT_TERTIARY,
                         _ => Color::TEXT_PRIMARY,
                     };
+                    let foreground = run.text.color.unwrap_or(default);
+                    if !run.text.spans.is_empty() && entry.ink.is_none() {
+                        entry.ink = Some(Box::new(TextInk::new(
+                            &dc,
+                            &entry.layout,
+                            entry.size,
+                            &run.text.spans,
+                        )?));
+                    }
+                    // 不同高度共用同一排版；仅在绘制时按居中的实际行框裁剪文字和浅底。
+                    let clip = entry.ink.is_some() && entry.size.height > c.layout_size.height;
+                    if clip {
+                        let top = (entry.size.height - c.layout_size.height) * 0.5;
+                        dc.PushAxisAlignedClip(
+                            &rect(Rect::new(
+                                0.,
+                                top,
+                                c.layout_size.width,
+                                c.layout_size.height,
+                            )),
+                            D2D1_ANTIALIAS_MODE_ALIASED,
+                        );
+                    }
+                    if let Some(ink) = &entry.ink {
+                        for &(r, tint) in &ink.highlights {
+                            dc.FillRoundedRectangle(
+                                &rounded(r, 3.0f32.min(r.width.min(r.height) * 0.5)),
+                                self.ink(tint.unwrap_or(foreground), c.opacity * 0.2),
+                            );
+                        }
+                        for brush in &ink.brushes {
+                            brush.SetOpacity(c.opacity);
+                        }
+                    }
                     dc.DrawTextLayout(
                         Vector2::zero(),
-                        &layout,
-                        self.ink(run.text.color.unwrap_or(default), c.opacity),
+                        &entry.layout,
+                        self.ink(foreground, c.opacity),
                         D2D1_DRAW_TEXT_OPTIONS_NO_SNAP | D2D1_DRAW_TEXT_OPTIONS_CLIP,
                     );
+                    if clip {
+                        dc.PopAxisAlignedClip();
+                    }
                 }
                 Paint::Symbol(s) => {
                     let mut utf8 = [0; 4];

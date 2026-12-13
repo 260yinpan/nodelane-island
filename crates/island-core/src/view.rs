@@ -390,9 +390,27 @@ impl TextStyle {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Truncate {
+    Head,
+    Middle,
+    #[default]
+    Tail,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextSpan {
+    /// 在插件线程按拼接后的 UTF-16 计数，排版和绘制共用原文位置。
+    pub range: std::ops::Range<u32>,
+    pub color: Option<Color>,
+    pub highlight: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Text {
     pub content: Arc<str>,
+    pub spans: Arc<[TextSpan]>,
+    pub truncate: Truncate,
     pub style: TextStyle,
     pub color: Option<Color>,
     /// Maximum line count; Compact Slots always render a single line.
@@ -718,13 +736,7 @@ impl View {
     }
 
     pub fn text(content: &str, style: TextStyle) -> Self {
-        Self::new(ViewKind::Text(Text {
-            content: content.into(),
-            style,
-            color: None,
-            lines: 1,
-            transition: None,
-        }))
+        Self::text_with(content, style, None, None)
     }
 
     pub fn text_with(
@@ -735,6 +747,8 @@ impl View {
     ) -> Self {
         Self::new(ViewKind::Text(Text {
             content: content.into(),
+            spans: Arc::default(),
+            truncate: Truncate::Tail,
             style,
             color,
             lines: 1,

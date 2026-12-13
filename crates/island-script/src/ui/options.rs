@@ -12,6 +12,34 @@ pub(super) fn number(value: Value) -> Result<f64> {
     }
 }
 
+// Lua 的长度运算和顺序迭代都可能漏掉空洞后的元素，先校验整张表。
+pub(crate) fn read_array<T: FromLua, R>(
+    array: Table,
+    mut read: impl FnMut(T) -> Result<R>,
+) -> Result<Vec<R>> {
+    let len = array.raw_len();
+    let mut count = 0;
+    array.for_each(|k: Value, _: Value| {
+        if !matches!(k, Value::Integer(i) if i > 0 && i as usize <= len) {
+            return Err(Error::runtime("expected a dense array"));
+        }
+        count += 1;
+        Ok(())
+    })?;
+    if count != len {
+        return Err(Error::runtime("expected a dense array"));
+    }
+    (1..=len).map(|i| read(array.raw_get(i)?)).collect()
+}
+
+pub(crate) fn flag(t: &Table, key: &str) -> Result<Option<bool>> {
+    match t.raw_get::<Value>(key)? {
+        Value::Boolean(b) => Ok(Some(b)),
+        Value::Nil => Ok(None),
+        _ => Err(Error::runtime(format!("{key} must be boolean"))),
+    }
+}
+
 /// Lua numbers also represent infinities and NaN, which have no corresponding DIP coordinate.
 #[derive(Clone, Copy)]
 pub(super) struct Finite(pub f32);
@@ -31,26 +59,6 @@ impl FromLua for Finite {
     fn from_lua(value: Value, _: &Lua) -> Result<Self> {
         Self::parse(value)
     }
-}
-
-// Lua 的序列长度可能停在中间的空洞，不能默默丢掉后面的控制点或色标。
-pub(crate) fn read_array<T: FromLua, R>(
-    array: Table,
-    mut read: impl FnMut(T) -> Result<R>,
-) -> Result<Vec<R>> {
-    let len = array.raw_len();
-    let mut count = 0;
-    array.for_each(|k: Value, _: Value| {
-        if !matches!(k, Value::Integer(i) if i > 0 && i as usize <= len) {
-            return Err(Error::runtime("expected a dense array"));
-        }
-        count += 1;
-        Ok(())
-    })?;
-    if count != len {
-        return Err(Error::runtime("expected a dense array"));
-    }
-    (1..=len).map(|i| read(array.raw_get(i)?)).collect()
 }
 
 /// Named axes take precedence over the corresponding positional coordinate.

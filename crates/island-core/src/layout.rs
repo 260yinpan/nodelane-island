@@ -6,9 +6,14 @@ use crate::{
 use std::{collections::HashSet, sync::Arc};
 
 /// Measures text with the target style and line limit. The renderer uses the same metrics,
-/// wrapping and tail ellipsis inside the resulting layout box.
+/// wrapping and ellipsis inside the resulting layout box.
 pub trait TextMeasurer {
     fn measure(&self, text: &str, style: TextStyle, max_width: f32, lines: u8) -> Size;
+
+    /// 变宽字体保留首尾时，省略后实际占宽可能不同于尾部截断。
+    fn measure_text(&self, text: &Text, max_width: f32, lines: u8) -> Size {
+        self.measure(&text.content, text.style, max_width, lines)
+    }
 
     /// Leading edge and advance for each character of one untrimmed line. A shaping
     /// backend can obtain these from the same text layout it uses to paint the run.
@@ -482,11 +487,7 @@ impl Node<'_> {
         let outer = offered.min(self.max.width);
         let width = (outer - p.left.max(0.) - p.right.max(0.)).max(0.);
         let h = match &self.view.kind {
-            ViewKind::Text(t) if m.lines(t) > 1 => {
-                m.text
-                    .measure(&t.content, t.style, width, m.lines(t))
-                    .height
-            }
+            ViewKind::Text(t) if m.lines(t) > 1 => m.text.measure_text(t, width, m.lines(t)).height,
             ViewKind::HStack(s) => {
                 let space = StackSpace::new(&self.children, Axis::Horizontal, width, s.spacing);
                 let compressed = matches!(space.split, Split::Minimum(_) | Split::Priority { .. });
@@ -694,7 +695,7 @@ impl<'a> Measure<'a> {
                 flex_y = matches!(parent_axis, Axis::Vertical);
                 parent_axis.size(min.max(0.), 0.)
             }
-            ViewKind::Text(t) => self.text.measure(&t.content, t.style, width, self.lines(t)),
+            ViewKind::Text(t) => self.text.measure_text(t, width, self.lines(t)),
             ViewKind::Symbol(s) if s.badge.is_none() => square(s.size.unwrap_or(16.)),
             ViewKind::Image(Image {
                 size: Some(size), ..
@@ -915,18 +916,30 @@ impl<'a> Measure<'a> {
             }
             ViewKind::Spacer { .. } => return,
             ViewKind::Text(t) => {
+                // 至少保留一行供排版；不足一行时由绘制端按实际高度裁剪富文本。
+                let capacity = (rect.height / t.style.metrics().line_height) as u8;
+                let lines = self.lines(t);
                 let text = Text {
-                    lines: self.lines(t),
+                    lines: lines.min(capacity.max(1)),
+                    // 多行即使被压至一行也保留行末省略，不改成数字滚动。
+                    truncate: if lines > 1 {
+                        Truncate::Tail
+                    } else {
+                        t.truncate
+                    },
                     ..t.clone()
                 };
-                let cells =
-                    if text.transition == Some(ContentTransition::Numeric) && text.lines == 1 {
-                        self.text
-                            .measure_cells(&text.content, text.style, rect.width)
-                            .unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
+                // 逐字滚动会拆散局部着色和高亮；与复杂字形一样回退为整段过渡。
+                let cells = if text.transition == Some(ContentTransition::Numeric)
+                    && lines == 1
+                    && text.spans.is_empty()
+                {
+                    self.text
+                        .measure_cells(&text.content, text.style, rect.width)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 Paint::Text(TextRun {
                     text,
                     cells: cells.into(),
@@ -1039,6 +1052,8 @@ impl<'a> Measure<'a> {
                 Paint::Text(TextRun {
                     text: Text {
                         content: options[selected].label.clone(),
+                        spans: Arc::default(),
+                        truncate: Truncate::Tail,
                         style: TextStyle::Label,
                         color: None,
                         lines: 1,

@@ -1463,7 +1463,7 @@ fn a_failed_view_reports_one_host_alert_and_the_next_click_can_publish() {
         act = island.activity {
             state = {value = 41},
             view = function(s)
-                if s.fail then
+                if s.fail == "canvas" then
                     island.ui.canvas(8, 8, function(g)
                         g:clip(1, 1, 6, 6, function(g)
                             g:arc(4, 4, 3, 0, 180)
@@ -1472,11 +1472,12 @@ fn a_failed_view_reports_one_host_alert_and_the_next_click_can_publish() {
                     end)
                 end
                 return {expanded = {
-                    center = island.ui.text(tostring(s.value)),
+                    center = island.ui.text({{text = tostring(s.value), highlight = s.fail and "bad" or true}}),
                     bottom = island.ui.button(island.ui.text("try"), function()
                         attempts = attempts + 1
                         if attempts == 1 then error("boom")
-                        elseif attempts == 2 then act:set {fail = true}
+                        elseif attempts == 2 then act:set {fail = "canvas"}
+                        elseif attempts == 3 then act:set {fail = "text"}
                         else act:set {value = act.state.value + 1} end
                     end),
                 }}
@@ -1494,6 +1495,7 @@ fn a_failed_view_reports_one_host_alert_and_the_next_click_can_publish() {
         (HOST_ALERT_CHANNEL, HOST_ALERT_CHANNEL)
     );
     assert!(text(&error.views.expanded.center).contains("boom"));
+    assert!(host.route(click.clone()));
     assert!(host.route(click.clone()));
     assert!(host.route(click));
     let recovered = activity(&host);

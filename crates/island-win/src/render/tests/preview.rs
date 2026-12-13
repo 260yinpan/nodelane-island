@@ -2,7 +2,10 @@ use super::*;
 use island_core::{
     activity::{ExpandedSize, ExpandedViews, InterruptionLevel::*, Presentation::*},
     prefs::PreviewResponse,
-    view::{DecodedImage, Image, ImageFit, Progress, ProgressBar, Ring, RingView, Size, ViewKind},
+    view::{
+        DecodedImage, Image, ImageFit, Progress, ProgressBar, Ring, RingView, Size, TextSpan,
+        Truncate, ViewKind,
+    },
 };
 use std::sync::Arc;
 
@@ -490,6 +493,185 @@ fn canvas_replays_local_curves_and_gradients_and_unwinds_failed_clips() -> Resul
     drop(paint);
     gpu.painter.prune_caches();
     assert_eq!(gpu.painter.cache_counts(), (0, 0));
+    Ok(())
+}
+
+#[test]
+fn styled_text_only_tints_visible_glyphs_and_does_not_leak_into_plain_layouts() -> Result<()> {
+    let _apartment = Apartment::init()?;
+    let mut renderer = PreviewRenderer::new()?;
+    let file = "星河👩‍💻工作室·冬季作品集·设计定稿.pdf";
+    let end = file.encode_utf16().count() as u32;
+    let mut render = |mode, spans, alpha| {
+        let mut title = View::text(file, TextStyle::Label)
+            .frame(Some(120.), None)
+            .opacity(alpha);
+        let ViewKind::Text(t) = &mut title.kind else {
+            unreachable!()
+        };
+        t.spans = spans;
+        t.truncate = mode;
+        let response = PreviewResponse {
+            views: ActivityViews {
+                compact_leading: Some(title),
+                ..Default::default()
+            },
+            accent: None,
+        };
+        renderer.pixels(&response, Compact, None, 2., f32::MAX)
+    };
+    let parts = || {
+        [
+            TextSpan {
+                range: 0..2,
+                color: Some(Color::SEMANTIC_WARNING),
+                highlight: false,
+            },
+            TextSpan {
+                range: end - 4..end,
+                color: Some(Color::SEMANTIC_POSITIVE),
+                highlight: true,
+            },
+        ]
+        .into()
+    };
+    let plain = render(Truncate::Tail, Default::default(), 1.)?;
+    for mode in [Truncate::Head, Truncate::Middle, Truncate::Tail] {
+        let pixels = render(mode, parts(), 1.)?;
+        let data = pixels.bgra.as_chunks::<4>().0;
+        let orange = data.iter().any(|&[b, _, r, _]| r > 180 && b < 55);
+        let green = data.iter().any(|&[_, g, r, _]| g > 150 && r < 70);
+        let tint = data
+            .iter()
+            .filter(|&&[b, g, r, _]| b < 22 && (40..=43).contains(&g) && r < 13)
+            .count();
+        assert_eq!(orange, mode != Truncate::Head, "{mode:?}");
+        assert_eq!(green, mode != Truncate::Tail, "{mode:?}");
+        assert_eq!(tint > 100, mode != Truncate::Tail, "{mode:?}: {tint}");
+    }
+    // 同一布局以另一透明度复绘；背景和文字一起变淡。
+    let half = render(Truncate::Middle, parts(), 0.5)?;
+    assert!(
+        half.bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|&[_, g, r, _]| g < 145 && r < 145)
+    );
+    assert_eq!(
+        plain.bgra,
+        render(Truncate::Tail, Default::default(), 1.)?.bgra
+    );
+    // 同一片段跨过整段省略区间时，省略号仍应保留白色。
+    for mode in [Truncate::Head, Truncate::Middle, Truncate::Tail] {
+        let span = TextSpan {
+            range: 0..end,
+            color: Some(Color::SEMANTIC_POSITIVE),
+            highlight: true,
+        };
+        let pixels = render(mode, [span].into(), 1.)?;
+        assert!(
+            pixels
+                .bgra
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|&[b, g, r, _]| b > 100 && b == r && r == g),
+            "missing neutral ellipsis: {mode:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn short_highlight_clips_at_the_frame_center_without_changing_the_cached_line() -> Result<()> {
+    let _apartment = Apartment::init()?;
+    let mut renderer = PreviewRenderer::new()?;
+    let mut label = View::text("Text", TextStyle::Label);
+    let ViewKind::Text(t) = &mut label.kind else {
+        unreachable!()
+    };
+    t.spans = [TextSpan {
+        range: 0..4,
+        color: Some(Color::SEMANTIC_POSITIVE),
+        highlight: true,
+    }]
+    .into();
+    // 同一行在 2× 预览中切换框高，浅底和字形都要以同一中心裁剪。
+    let mut center = None;
+    for (height, rows) in [(4., 8), (16., 32), (4., 8)] {
+        let response = PreviewResponse {
+            views: ActivityViews {
+                compact_trailing: Some(label.clone().frame(None, Some(height))),
+                ..Default::default()
+            },
+            accent: None,
+        };
+        let image = renderer.pixels(&response, Compact, None, 2., f32::MAX)?;
+        let mut green = image
+            .bgra
+            .as_chunks::<4>()
+            .0
+            .chunks_exact(image.width as usize)
+            .enumerate()
+            .filter_map(|(y, row)| {
+                row.iter()
+                    .any(|&[_, g, r, _]| g > r.saturating_add(20))
+                    .then_some(y)
+            });
+        let top = green.next().unwrap();
+        let bottom = green.next_back().unwrap();
+        assert_eq!(bottom - top + 1, rows);
+        assert_eq!(*center.get_or_insert(top + bottom), top + bottom);
+    }
+    Ok(())
+}
+
+#[test]
+fn wrapped_highlight_inherits_color_and_stops_at_the_last_visible_line() -> Result<()> {
+    let _apartment = Apartment::init()?;
+    let mut renderer = PreviewRenderer::new()?;
+    let mut label = View::text_with(
+        &"甲乙丙丁戊己庚辛壬癸".repeat(5),
+        TextStyle::Subtitle,
+        Some(Color::SEMANTIC_POSITIVE),
+        None,
+    )
+    .frame(Some(87.), None);
+    let ViewKind::Text(t) = &mut label.kind else {
+        unreachable!()
+    };
+    t.lines = 10;
+    t.spans = [TextSpan {
+        range: 0..50,
+        color: None,
+        highlight: true,
+    }]
+    .into();
+    let response = PreviewResponse {
+        views: ActivityViews {
+            expanded: ExpandedViews {
+                size: ExpandedSize::L,
+                bottom: Some(label),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        accent: None,
+    };
+    let pixels = renderer.pixels(&response, Expanded, None, 2., f32::MAX)?;
+    // L 的底栏只容纳 5 行。每行浅底都应铺满 18 DIP 的行高，允许边缘抗锯齿。
+    let rows = pixels
+        .bgra
+        .as_chunks::<4>()
+        .0
+        .chunks_exact(pixels.width as usize)
+        .filter(|row| {
+            row.iter()
+                .any(|&[b, g, r, _]| b < 22 && (40..=43).contains(&g) && r < 13)
+        })
+        .count();
+    assert!((178..=182).contains(&rows), "{rows}");
     Ok(())
 }
 

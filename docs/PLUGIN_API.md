@@ -297,7 +297,7 @@ local ui = island.ui
 | `ui.page_indicator(page, count, opts?)` | 独立的只读竖排页码指示器，适合插件自行管理页面的场景。两个参数均为整数，`1 ≤ page ≤ count ≤ 8`。单页不占空间 |
 | `ui.list{ key=, ...items }` | `expanded.bottom` 的紧凑短列表，M 一行，L 一至两行。每行可只读或整行点击 |
 | `ui.spacer(min?, opts?)` | 弹性空白，`min` 是参与分配的起始长度 |
-| `ui.text(str, { style=, color=, lines=, transition= })` | `style` 对应视觉规格的字号阶梯：`label` `metric` `title` `subtitle` `kpi` `caption`（`metric` `kpi` `caption` 自带等宽数字）；`transition`：`numeric`（数字滚动）`blur`（模糊替换）`fade`（淡入缩放） |
+| `ui.text(content, { style=, color=, lines=, truncate=, transition= })` | 字符串或片段数组。`style` 对应视觉规格的字号阶梯：`label` `metric` `title` `subtitle` `kpi` `caption`（`metric` `kpi` `caption` 自带等宽数字）；`transition`：`numeric`（数字滚动）`blur`（模糊替换）`fade`（淡入缩放） |
 | `ui.image(src, { size=, corner=, fit=, placeholder=, fallback= })` | 图像，默认沿用原来的拉伸和加载失败报错行为；可居中裁剪、等比完整显示或指定占位色和备用源 |
 | `ui.avatar_group(items, { size=, limit= })` | 从左到右叠放的圆形头像，按成员 Key 重排和迁移；只读取显示范围内的成员 |
 | `ui.symbol(name, { size=, color=, badge= })` | 传内置语义名（见 [IslandSymbolName](../sdk/lua/island.d.lua#L11)）或单个 `Segoe Fluent Icons` 字形；未知名称报错。`size` 为正数字号。可选 `badge` 指定底色，按实际呈现使用封面尺寸、圆角与默认字号 |
@@ -463,6 +463,18 @@ local function download(ready)
   })
 end
 ```
+
+**文字片段与省略**：`ui.text` 的第一个参数可传连续数组（1–64 项）。每项是字符串或 `{ text = 字符串, color = 颜色, highlight = 布尔值 }`，后两项可选。片段按原样拼接，空格由作者提供。`color` 只覆盖本片段，缺省继承整段颜色；`highlight = true` 在可见文字后铺同色浅底。整段共用一个字号、Key 和 Transition；有局部样式时 `numeric` 回退为整段 `blur`。将完整的 emoji、组合字符放在同一片段。
+
+```lua
+local ui = island.ui
+local status = ui.text({ "还剩 ", { text = "3 分钟", color = "#FF9F0A", highlight = true } })
+local file = ui.text({
+  "设计稿 / 冬季作品集 / 最终交付 / 海报", { text = ".pdf", color = "#30D158" },
+}, { key = "file", style = "title", frame = { w = 168 }, truncate = "middle" })
+```
+
+单行超宽时，`truncate` 指定省略位置：`"tail"`（默认）保留开头，`"head"` 保留末尾，`"middle"` 尽量保留两端。省略号使用整段颜色，不带高亮；宽度不足以显示省略号时留空。`lines` 是最大行数（整数 1–255，默认 1），受 Slot 和 `frame.h` 限制；Compact 和 Minimal 始终单行。多行或含显式换行符时使用尾部省略。
 
 **滑块提交**：常态与只读进度条相同，仅拖动时显示定位点。按下定位，拖动预览由宿主绘制，松手调用一次 `on_commit(value)`。键盘导航时用 `Tab` 移焦，`←` / `↓` 减少、`→` / `↑` 增加，每步 `0.01`，值改变即提交。`Esc`、失去捕获、换代或目标消失取消拖动。与按钮一样按最新快照解析回调，换对象时要换 `key`。拖动中同一目标可继续发布读数，松手后用下一份快照确认结果；拒绝时回传原值。
 

@@ -252,6 +252,34 @@ fn multiline_text_wraps_at_its_final_center_slot_width() {
 }
 
 #[test]
+fn compressed_text_only_exposes_whole_lines_to_the_renderer() {
+    use island_core::view::Truncate;
+    // 200 个等宽字需要 8 行，L 的 bottom 只有 98 DIP，放得下 5 行副标题。
+    let mut text = View::text(&"文件".repeat(100), TextStyle::Subtitle);
+    let ViewKind::Text(t) = &mut text.kind else {
+        unreachable!()
+    };
+    t.lines = 255;
+    t.truncate = Truncate::Head;
+    let views = ActivityViews {
+        expanded: ExpandedViews {
+            center: Some(text.clone().frame(None, Some(35.))),
+            bottom: Some(text),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let l = expanded(&views, ExpandedTier::L, 1920., &Monospace);
+    for (s, lines) in [(Slot::Center, 1), (Slot::Bottom, 5)] {
+        let Paint::Text(run) = &slot(&l, s).paint else {
+            unreachable!()
+        };
+        assert_eq!(run.text.lines, lines);
+        assert_eq!(run.text.truncate, Truncate::Tail);
+    }
+}
+
+#[test]
 fn stack_alignment_spacer_frame_padding_opacity_and_button_paths_compose() {
     let left = View::symbol("Play").key("first");
     let right = View::button(View::symbol("Next"))

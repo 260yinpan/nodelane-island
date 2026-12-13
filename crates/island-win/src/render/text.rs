@@ -1,12 +1,13 @@
 use island_core::{
     TextMeasurer,
-    view::{Size, TextStyle},
+    view::{Size, Text, TextSpan, TextStyle, Truncate},
 };
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, RefCell, RefMut},
     collections::HashMap,
     rc::Rc,
 };
+use unicode_segmentation::UnicodeSegmentation;
 use windows::{
     Win32::Graphics::DirectWrite::*,
     core::{Interface, PCWSTR, Result, w},
@@ -31,12 +32,133 @@ impl Face {
 
 const WIDTH_TOLERANCE: f32 = 1e-3;
 
-struct Entry {
+fn grapheme_ends(text: &str) -> impl Iterator<Item = u32> {
+    text.graphemes(true).scan(0, |end, g| {
+        *end += g.encode_utf16().count() as u32;
+        Some(*end)
+    })
+}
+
+// DirectWrite 可能拆开旗帜和带肤色的组合 emoji，也可能把多个字素连成一个字形。
+// 只在两者共同的边界截断，记录 UTF-16 位置和到前一边界的实际字宽。
+fn cuts(layout: &IDWriteTextLayout1, text: &str, length: u32) -> Result<Vec<(u32, f32)>> {
+    let mut clusters = vec![DWRITE_CLUSTER_METRICS::default(); length as usize];
+    let mut count = 0;
+    // SAFETY: 每个字形簇至少占一个 UTF-16 单元，缓冲覆盖整段。
+    unsafe { layout.GetClusterMetrics(Some(&mut clusters), &mut count)? };
+    let mut cuts = Vec::with_capacity(count as usize + 1);
+    cuts.push((0, 0.));
+    let mut ends = grapheme_ends(text);
+    let (mut end, mut offset, mut advance) = (0, 0, 0.);
+    for c in &clusters[..count as usize] {
+        offset += u32::from(c.length);
+        advance += c.width;
+        while end < offset {
+            end = ends.next().expect("字形簇和字素来自同一段原文");
+        }
+        if end == offset {
+            cuts.push((offset, advance));
+            advance = 0.;
+        }
+    }
+    Ok(cuts)
+}
+
+// 用同一字体的原生省略号替换原文区间，不拼接字符串，片段仍可按原始位置命中。
+fn elide(
+    layout: &IDWriteTextLayout1,
+    text: &str,
+    length: u32,
+    width: f32,
+    mode: Truncate,
+) -> Result<()> {
+    let limit = width + WIDTH_TOLERANCE;
+    // SAFETY: 排版尚未进入缓存，省略号来自自身格式，替换区间仅在原文字形边界间移动。
+    unsafe {
+        // 原生尾省略可能强留首字母，ASCII 也必须检查省略号右边界。
+        if mode == Truncate::Tail {
+            let mut hit = DWRITE_HIT_TEST_METRICS::default();
+            layout.HitTestTextPosition(length - 1, false, &mut 0., &mut 0., &mut hit)?;
+            if !hit.isTrimmed.as_bool()
+                || (hit.left + hit.width <= limit
+                    && (text.is_ascii()
+                        || hit.textPosition == 0
+                        || grapheme_ends(text).any(|p| p == hit.textPosition)))
+            {
+                return Ok(());
+            }
+        }
+        let mut sign = None;
+        layout.GetTrimming(&mut DWRITE_TRIMMING::default(), &mut sign)?;
+        let sign = sign.expect("文字格式已配置省略号");
+        layout.SetTrimming(&DWRITE_TRIMMING::default(), None)?;
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        layout.GetMetrics(&mut metrics)?;
+        if metrics.widthIncludingTrailingWhitespace <= limit {
+            return Ok(());
+        }
+        let room = limit - sign.GetMetrics()?.width;
+        if room < 0. {
+            // 连省略号都容不下，不能只露出半个字形。
+            return layout.SetMaxWidth(0.);
+        }
+        let cuts = cuts(layout, text, length)?;
+        let (mut start, mut end) = (0, cuts.len() - 1);
+        let (mut left, mut right) = (0., 0.);
+        // 按实际字宽平衡两端；同宽时先保留后缀，空间不足时仍可辨认文件扩展名。
+        while start + 1 < end {
+            let free = room - left - right;
+            let (first, last) = (cuts[start + 1].1, cuts[end].1);
+            if first <= free
+                && (mode == Truncate::Tail
+                    || mode == Truncate::Middle && (left < right || last > free))
+            {
+                start += 1;
+                left += first;
+            } else if mode != Truncate::Tail && last <= free {
+                end -= 1;
+                right += last;
+            } else {
+                break;
+            }
+        }
+        // 断开连写或移动制表符会改变字宽；若重排仍超宽，从较长一侧再收一个完整字形。
+        loop {
+            layout.SetInlineObject(
+                &sign,
+                DWRITE_TEXT_RANGE {
+                    startPosition: cuts[start].0,
+                    length: cuts[end].0 - cuts[start].0,
+                },
+            )?;
+            layout.GetMetrics(&mut metrics)?;
+            if metrics.width <= limit {
+                return Ok(());
+            }
+            if start == 0 && end + 1 == cuts.len() {
+                // 正字距也会加在内联省略号上，临界宽度下仍可能放不下。
+                return layout.SetMaxWidth(0.);
+            }
+            if start > 0 && (left >= right || end + 1 == cuts.len()) {
+                left -= cuts[start].1;
+                start -= 1;
+            } else {
+                end += 1;
+                right -= cuts[end].1;
+            }
+        }
+    }
+}
+
+pub(super) struct Entry {
     face: Face,
     width: f32,
     lines: u8,
-    layout: IDWriteTextLayout1,
-    size: Size,
+    truncate: Truncate,
+    spans: Box<[TextSpan]>,
+    pub(super) layout: IDWriteTextLayout1,
+    pub(super) size: Size,
+    pub(super) ink: Option<Box<super::content::TextInk>>,
     used: u64,
 }
 
@@ -102,6 +224,14 @@ impl TextLayouts {
 
     pub fn check(&self) -> Result<()> {
         self.0.error.take().map_or(Ok(()), Err)
+    }
+
+    pub(super) fn discard_inks(&self) {
+        // SetDrawingEffect 让排版持有设备画刷，重建设备时连同绑定中途失败的排版一并丢弃。
+        self.0.runs.borrow_mut().retain(|_, entries| {
+            entries.retain(|e| e.spans.is_empty());
+            !entries.is_empty()
+        });
     }
 
     // Retain layouts used by active animations. A clock tick alone never wakes the UI.
@@ -210,23 +340,40 @@ impl TextLayouts {
         width: f32,
         lines: u8,
     ) -> Result<(IDWriteTextLayout1, Size)> {
+        let entry = self.cached(text, face, width, lines, Truncate::Tail, &[])?;
+        Ok((entry.layout.clone(), entry.size))
+    }
+
+    pub(super) fn cached(
+        &self,
+        text: &str,
+        face: Face,
+        width: f32,
+        lines: u8,
+        truncate: Truncate,
+        spans: &[TextSpan],
+    ) -> Result<RefMut<'_, Entry>> {
         // DirectWrite imposes a finite layout extent. An unconstrained natural-width
         // query need only cover the UTF-16 run at its largest nominal advance.
         let size = face.size();
         let width = width.clamp(0., (text.len().max(1) as f32 + 1.) * size * 4.);
         let lines = lines.max(1);
         let used = self.0.generation.get();
-        let mut cache = self.0.runs.borrow_mut();
-        if let Some(e) = cache.get_mut(text).and_then(|es| {
-            es.iter_mut().find(|e| {
-                e.face == face
-                    && e.lines == lines
-                    && (e.width == width
-                        || (e.width >= width && e.size.width <= width + WIDTH_TOLERANCE))
-            })
+        // 命中时只散列一次，只有新内容才复制缓存键。
+        let mut entries = match RefMut::filter_map(self.0.runs.borrow_mut(), |c| c.get_mut(text)) {
+            Ok(entries) => entries,
+            Err(cache) => RefMut::map(cache, |c| c.entry(text.into()).or_default()),
+        };
+        if let Some(i) = entries.iter().position(|e| {
+            e.face == face
+                && e.lines == lines
+                && e.truncate == truncate
+                && (e.width == width
+                    || (e.width >= width && e.size.width <= width + WIDTH_TOLERANCE))
+                && &*e.spans == spans
         }) {
-            e.used = used;
-            return Ok((e.layout.clone(), e.size));
+            entries[i].used = used;
+            return Ok(RefMut::map(entries, |es| &mut es[i]));
         }
         let utf16: Vec<_> = text.encode_utf16().collect();
         let range = DWRITE_TEXT_RANGE {
@@ -258,27 +405,39 @@ impl TextLayouts {
                 }
                 let spacing = size * tracking * 0.5;
                 layout.SetCharacterSpacing(spacing, spacing, 0., range)?;
+                // 多行和显式换行保留系统原生的换行及行末省略。
+                if lines == 1
+                    && matches!(face, Face::Text(..))
+                    && !text.contains([
+                        '\r', '\n', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
+                    ])
+                {
+                    elide(&layout, text, range.length, width, truncate)?;
+                }
             }
             let mut metrics = DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&mut metrics)?;
             let measured = Size::new(
-                metrics.widthIncludingTrailingWhitespace.min(width),
+                metrics
+                    .widthIncludingTrailingWhitespace
+                    .min(width)
+                    .min(metrics.layoutWidth),
                 metrics.height.min(height * f32::from(lines)),
             );
-            let entry = Entry {
+            entries.push(Entry {
                 face,
                 width,
                 lines,
-                layout: layout.clone(),
+                truncate,
+                spans: spans.into(),
+                layout,
                 size: measured,
+                ink: None,
                 used,
-            };
-            if let Some(entries) = cache.get_mut(text) {
-                entries.push(entry);
-            } else {
-                cache.insert(text.into(), vec![entry]);
-            }
-            Ok((layout, measured))
+            });
+            Ok(RefMut::map(entries, |es| {
+                es.last_mut().expect("刚插入的排版")
+            }))
         }
     }
 
@@ -296,7 +455,8 @@ impl TextLayouts {
                 layout.HitTestTextPosition(pos, false, &mut x, &mut y, &mut hit)?;
             }
             // Complex clusters must be painted as a shaped run, never split a ligature.
-            if hit.isTrimmed.as_bool()
+            if !hit.isText.as_bool()
+                || hit.isTrimmed.as_bool()
                 || hit.length != ch.len_utf16() as u32
                 || hit.bidiLevel != 0
                 || x + hit.width > width + WIDTH_TOLERANCE
@@ -311,6 +471,22 @@ impl TextLayouts {
 }
 
 impl TextMeasurer for TextLayouts {
+    fn measure_text(&self, text: &Text, max_width: f32, lines: u8) -> Size {
+        self.cached(
+            &text.content,
+            Face::text(text.style),
+            max_width,
+            lines,
+            text.truncate,
+            &text.spans,
+        )
+        .map(|e| e.size)
+        .unwrap_or_else(|e| {
+            self.0.error.replace(Some(e));
+            Size::default()
+        })
+    }
+
     fn measure(&self, text: &str, style: TextStyle, max_width: f32, lines: u8) -> Size {
         self.layout(text, Face::text(style), max_width, lines)
             .map(|(_, s)| s)
@@ -336,6 +512,126 @@ impl TextMeasurer for TextLayouts {
 mod tests {
     use super::*;
     use crate::native::Apartment;
+
+    #[test]
+    fn single_line_elision_keeps_whole_clusters_and_the_original_utf16_positions() -> Result<()> {
+        let _apartment = Apartment::init()?;
+        let layouts = TextLayouts::new()?;
+        let face = Face::text(TextStyle::Label);
+        let sample = "甲👩‍💻e\u{301}🇨🇳🫱🏽‍🫲🏿文件文件文件文件文件文件文件文件🫱🏽‍🫲🏿🇨🇳e\u{301}🧑‍💻乙";
+        let len = sample.encode_utf16().count() as u32;
+        for mode in [Truncate::Head, Truncate::Middle, Truncate::Tail] {
+            for width in (18..130).step_by(3) {
+                let entry = layouts.cached(sample, face, width as f32, 1, mode, &[])?;
+                let mut hit = DWRITE_HIT_TEST_METRICS::default();
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                // SAFETY: 中央汉字始终位于省略区间，读取同一排版的原文位置与实际占宽。
+                unsafe {
+                    entry
+                        .layout
+                        .HitTestTextPosition(len / 2, false, &mut 0., &mut 0., &mut hit)?;
+                    entry.layout.GetMetrics(&mut metrics)?;
+                }
+                assert!(
+                    hit.isTrimmed.as_bool() || !hit.isText.as_bool(),
+                    "{mode:?} {width}: {hit:?}"
+                );
+                assert!(
+                    metrics.width <= width as f32 + WIDTH_TOLERANCE,
+                    "{mode:?} {width}: {metrics:?}"
+                );
+                let left = hit.textPosition;
+                let right = len - left - hit.length;
+                for kept in [left, right] {
+                    assert!(
+                        matches!(kept, 0 | 1 | 6 | 8 | 12 | 21..),
+                        "{mode:?} {width}: {left}/{right}"
+                    );
+                }
+                if width >= 52 {
+                    assert_eq!(right > 0, mode != Truncate::Tail);
+                    assert_eq!(left > 0, mode != Truncate::Head);
+                }
+            }
+            let narrow = layouts.cached(sample, face, 1., 1, mode, &[])?;
+            assert_eq!(narrow.size.width, 0.);
+        }
+        let plain = layouts.layout(sample, face, 84., 1)?.0;
+        let middle = layouts
+            .cached(sample, face, 84., 1, Truncate::Middle, &[])?
+            .layout
+            .clone();
+        assert_ne!(plain, middle);
+        assert_eq!(
+            layouts
+                .cached(sample, face, 84., 1, Truncate::Middle, &[])?
+                .layout,
+            middle
+        );
+        for (s, lines) in [(sample, 2), ("一\n二", 1)] {
+            let entry = layouts.cached(s, face, 72., lines, Truncate::Head, &[])?;
+            let mut sign = None;
+            // SAFETY: 两个样本都包含首字符。
+            unsafe { entry.layout.GetInlineObject(0, &mut sign, None)? };
+            assert!(sign.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn narrow_ascii_tail_reserves_the_whole_ellipsis() -> Result<()> {
+        let _apartment = Apartment::init()?;
+        let layouts = TextLayouts::new()?;
+        for width in [12.5, 15.] {
+            let (layout, size) = layouts.layout(
+                "WiiiiiWWWWWWWWxxxxx",
+                Face::text(TextStyle::Label),
+                width,
+                1,
+            )?;
+            let mut hit = DWRITE_HIT_TEST_METRICS::default();
+            // SAFETY: 首个 W 与省略号不能同时放下，首字符应被完整的省略号替换。
+            unsafe { layout.HitTestTextPosition(0, false, &mut 0., &mut 0., &mut hit)? };
+            assert!(
+                hit.isTrimmed.as_bool() || !hit.isText.as_bool(),
+                "{width}: {hit:?}"
+            );
+            assert!(hit.width > 0. && hit.left + hit.width <= size.width + WIDTH_TOLERANCE);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn elision_rechecks_advances_after_reshaping() -> Result<()> {
+        let _apartment = Apartment::init()?;
+        let layouts = TextLayouts::new()?;
+        for text in [
+            "TiAVffiFontDisplay.doc",
+            "تجربة لقياس الخط 2025",
+            "中文\t文件目录覆盖\t扩展名",
+        ] {
+            for mode in [Truncate::Head, Truncate::Middle] {
+                for w in (24..144).step_by(3) {
+                    let entry = layouts.cached(
+                        text,
+                        Face::text(TextStyle::Title),
+                        w as f32,
+                        1,
+                        mode,
+                        &[],
+                    )?;
+                    let mut metrics = DWRITE_TEXT_METRICS::default();
+                    // SAFETY: 直接复核排版宽度，不用宿主已钳制的测量值。
+                    unsafe { entry.layout.GetMetrics(&mut metrics)? };
+                    assert!(
+                        metrics.width <= w as f32 + WIDTH_TOLERANCE,
+                        "{text}: {mode:?}, {w}: {metrics:?}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn formats_are_shared_across_content_and_width_but_preserve_wrapping() -> Result<()> {

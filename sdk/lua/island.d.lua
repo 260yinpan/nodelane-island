@@ -125,11 +125,17 @@
 ---@class IslandPager: IslandViewOptions
 ---@field [integer] IslandView # 1–8 pages. Give each page a stable key when reordering.
 
+---@class IslandTextSpan
+---@field text string
+---@field color? IslandColor # 仅覆盖本片段的文字颜色。
+---@field highlight? boolean # 在文字后铺同色浅底，默认关闭。
+
 ---@class IslandTextOptions: IslandViewOptions
 ---@field style? IslandTextStyle
----@field transition? IslandTransition
+---@field transition? IslandTransition # 带局部样式时 numeric 回退为整段 blur。
 ---@field color? IslandColor
----@field lines? integer
+---@field lines? integer # 1–255，默认 1；Compact 和 Minimal 始终单行。
+---@field truncate? "head"|"middle"|"tail" # 单行省略位置，默认 tail；多行或含换行符按 tail 处理。
 
 ---@alias IslandImageSource string|{ bytes: string }|{ hicon: IslandHandle }
 
@@ -232,7 +238,7 @@
 ---@field page_indicator fun(page: integer, count: integer, opts?: IslandViewOptions): IslandView # Read-only, 1 <= page <= count <= 8. Hidden for one page.
 ---@field list fun(spec: IslandList): IslandView # Directly in expanded.bottom or as a whole page in its pager.
 ---@field spacer fun(min?: number, opts?: IslandViewOptions): IslandView
----@field text fun(str: string, opts?: IslandTextOptions): IslandView
+---@field text fun(content: string|(string|IslandTextSpan)[], opts?: IslandTextOptions): IslandView # 1–64 个连续片段，按原样拼接为一个 View。
 ---@field image fun(src: IslandImageSource|nil, opts?: IslandImageOptions): IslandView # nil requires a placeholder.
 ---@field avatar_group fun(items: IslandAvatar[], opts?: IslandAvatarGroupOptions): IslandView
 ---@field symbol fun(name: IslandSymbolName, opts?: IslandSymbolOptions): IslandView

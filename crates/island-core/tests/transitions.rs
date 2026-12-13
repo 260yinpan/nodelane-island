@@ -203,6 +203,57 @@ fn ring_and_gauge_retarget_one_live_reading_and_return_to_idle() {
 }
 
 #[test]
+fn local_color_changes_transition_as_one_run_without_remeasuring_animation_frames() {
+    use island_core::view::{TextSpan, Truncate, ViewKind};
+    for reduced in [false, true] {
+        let mut h = Host::new(reduced);
+        for color in [Color::SEMANTIC_WARNING, Color::SEMANTIC_POSITIVE] {
+            let mut value =
+                View::text_with("90%", TextStyle::Metric, None, Some(Transition::Numeric));
+            let ViewKind::Text(t) = &mut value.kind else {
+                unreachable!()
+            };
+            t.truncate = Truncate::Middle;
+            t.spans = [TextSpan {
+                range: 0..2,
+                color: Some(color),
+                highlight: true,
+            }]
+            .into();
+            h.input(Input::Command(HostCommand::Upsert(Box::new(
+                ActivitySnapshot {
+                    id: ActivityId::new("sample", "rich"),
+                    channel: "default".into(),
+                    priority: 0,
+                    accent: None,
+                    views: ActivityViews {
+                        compact_leading: Some(value.key("value")),
+                        ..Default::default()
+                    },
+                },
+            ))));
+            let measured = h.measured.get();
+            if color == Color::SEMANTIC_POSITIVE {
+                h.tick(if reduced { 5 } else { 50 });
+                let layers = h.samples("value");
+                assert_eq!(layers.len(), 2);
+                for s in layers {
+                    assert_eq!((s.glyph, s.window), (None, None));
+                    assert_eq!(s.blur == 0., reduced);
+                    if reduced {
+                        near(s.scale, 1.);
+                    }
+                }
+            }
+            h.settle();
+            assert_eq!(h.samples("value").len(), 1);
+            assert_eq!(h.measured.get(), measured);
+            assert!(!h.tick(1000));
+        }
+    }
+}
+
+#[test]
 fn reduced_replacements_sample_only_the_content_alpha_spring() {
     for effect in [Transition::Numeric, Transition::Blur, Transition::Fade] {
         let mut h = Host::new(true);

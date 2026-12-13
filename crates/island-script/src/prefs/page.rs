@@ -2,7 +2,7 @@
 mod input;
 
 use super::preview_views;
-pub(super) use crate::ui::read_array;
+pub(super) use crate::ui::{flag, read_array};
 use input::{bounds, finite, number};
 use island_core::prefs::*;
 use mlua::{AnyUserData, Error, FromLua, Function, Lua, Result, Table, Value};
@@ -66,14 +66,6 @@ fn list<T: FromLua, R>(t: &Table, key: &str, read: impl FnMut(T) -> Result<R>) -
     match t.raw_get::<Option<Table>>(key)? {
         Some(array) => read_array(array, read),
         None => Ok(Vec::new()),
-    }
-}
-
-fn flag(t: &Table, key: &str) -> Result<Option<bool>> {
-    match t.raw_get::<Value>(key)? {
-        Value::Boolean(b) => Ok(Some(b)),
-        Value::Nil => Ok(None),
-        _ => Err(Error::runtime(format!("{key} must be boolean"))),
     }
 }
 

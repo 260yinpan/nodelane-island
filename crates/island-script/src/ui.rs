@@ -7,14 +7,14 @@ mod tests;
 mod tree;
 pub use image::decode_image;
 
-pub(crate) use options::{color, read_array};
+pub(crate) use options::{color, flag, read_array};
 pub(crate) use tree::{Action, Actions, validate_alert, views};
 
 use island_core::view::{
     Color, ContentTransition, MAX_PAGES, Progress, ProgressBar, Series, SeriesKind, Stack, Symbol,
-    SymbolId, Text, TextStyle, ViewKind,
+    SymbolId, Text, TextSpan, TextStyle, Truncate, ViewKind,
 };
-use mlua::{AnyUserData, Error, Lua, Result, Table, Value};
+use mlua::{AnyUserData, Error, FromLua, Lua, Result, Table, Value};
 use options::{Finite, Options};
 use std::path::Path;
 use tree::leaf;
@@ -271,7 +271,18 @@ fn progress(lua: &Lua, (v, opts): (Finite, Options)) -> Result<AnyUserData> {
     )
 }
 
-fn text(lua: &Lua, (content, opts): (String, Options)) -> Result<AnyUserData> {
+fn text(lua: &Lua, (content, opts): (Value, Options)) -> Result<AnyUserData> {
+    let (content, spans) = match content {
+        Value::Table(parts) => text_parts(parts)?,
+        // 保留原来 mlua 对单个字符串（含数字转换）的语义。
+        value => (String::from_lua(value, lua)?, Vec::new()),
+    };
+    let truncate = match opts.get::<String>("truncate")?.as_deref() {
+        None | Some("tail") => Truncate::Tail,
+        Some("head") => Truncate::Head,
+        Some("middle") => Truncate::Middle,
+        _ => return Err(Error::runtime("truncate must be head, middle or tail")),
+    };
     let style = match opts.get::<String>("style")?.as_deref() {
         None | Some("label") => TextStyle::Label,
         Some("metric") => TextStyle::Metric,
@@ -297,10 +308,47 @@ fn text(lua: &Lua, (content, opts): (String, Options)) -> Result<AnyUserData> {
         &opts,
         ViewKind::Text(Text {
             content: content.into(),
+            spans: spans.into(),
+            truncate,
             style,
             color: opts.color("color")?,
             lines: lines as u8,
             transition,
         }),
     )
+}
+
+fn text_parts(parts: Table) -> Result<(String, Vec<TextSpan>)> {
+    // 每段都可能需要独立的画刷和跨行命中测试，限制单个 View 的开销。
+    if !(1..=64).contains(&parts.raw_len()) {
+        return Err(Error::runtime("text requires 1–64 parts"));
+    }
+    let mut content = String::new();
+    let mut offset = 0;
+    let mut spans = read_array(parts, |part| {
+        let (value, color, highlight) = match part {
+            Value::String(s) => (s, None, false),
+            Value::Table(t) => {
+                let Value::String(s) = t.raw_get("text")? else {
+                    return Err(Error::runtime("text part requires a text string"));
+                };
+                let highlight = flag(&t, "highlight")?.unwrap_or(false);
+                (s, Options(Some(t)).color("color")?, highlight)
+            }
+            _ => return Err(Error::runtime("expected a string or a text part")),
+        };
+        let s = value.to_str()?;
+        let start = offset;
+        offset += s.encode_utf16().count();
+        let end = u32::try_from(offset).map_err(|_| Error::runtime("text is too long"))?;
+        content.push_str(&s);
+        Ok(TextSpan {
+            range: start as u32..end,
+            color,
+            highlight,
+        })
+    })?;
+    // 无修饰的片段拼接后与普通字符串共享缓存和数字过渡。
+    spans.retain(|s| !s.range.is_empty() && (s.color.is_some() || s.highlight));
+    Ok((content, spans))
 }

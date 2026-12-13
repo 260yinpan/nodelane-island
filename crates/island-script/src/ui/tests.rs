@@ -60,6 +60,8 @@ fn all_slots_and_view_options_survive_snapshotting() -> Result<()> {
     );
     let text = View::new(ViewKind::Text(Text {
         content: "123".into(),
+        spans: Default::default(),
+        truncate: Truncate::Tail,
         style: TextStyle::Kpi,
         color: Some(Color::rgb(0xffe100)),
         lines: 3,
@@ -332,6 +334,66 @@ fn progress_validates_options_and_keeps_defaults_on_the_plain_path() -> Result<(
     );
     assert_eq!(b.progress.color, Some(Color::rgb(0xabcdef)));
     assert_eq!(b.track, Color::rgba(0x12345678));
+    Ok(())
+}
+
+#[test]
+fn text_parts_snapshot_unicode_ranges_and_reject_malformed_input() -> Result<()> {
+    let lua = vm()?;
+    let (views, _) = views(
+        lua.load(
+            r##"
+        local span = {text = "é", color = "#30D15880", highlight = true}
+        local label = ui.text({"👩‍💻", span, " • ", {text = "文件", highlight = true}},
+            {key = "file", truncate = "middle", color = "#FFFFFF"})
+        span.text, span.color, span.highlight = "changed", "#000000", false
+        for _, bad in ipairs({
+            {}, {[1] = "a", [3] = "b"}, {text = "not an array"}, {{}}, {false},
+            {{text = 1}}, {{text = "\255"}}, {{text = "a", color = "red"}},
+            {{text = "b", highlight = 1}},
+        }) do assert(not pcall(ui.text, bad)) end
+        assert(not pcall(ui.text, "abc", {truncate = "start"}))
+        local parts = {}
+        for i = 1, 64 do parts[i] = "" end
+        assert(pcall(ui.text, parts))
+        parts[65] = ""
+        assert(not pcall(ui.text, parts))
+        return {compact = {leading = label, trailing = ui.text(123)},
+                minimal = ui.text({"1", {text = "2"}, {text = "", highlight = true}}),
+                expanded = {center = ui.text("文件", {truncate = "head"})}}
+    "##,
+        )
+        .eval()?,
+    )?;
+    assert_eq!(
+        views.compact_trailing,
+        Some(View::text("123", TextStyle::Label))
+    );
+    assert_eq!(views.minimal, Some(View::text("12", TextStyle::Label)));
+    let ViewKind::Text(label) = views.compact_leading.unwrap().kind else {
+        panic!("expected one text node");
+    };
+    assert_eq!(label.content.as_ref(), "👩‍💻e\u{301} • 文件");
+    assert_eq!(label.color, Some(Color::TEXT_PRIMARY));
+    assert_eq!(label.truncate, Truncate::Middle);
+    assert_eq!(
+        label.spans.as_ref(),
+        [
+            TextSpan {
+                range: 5..7,
+                color: Some(Color::rgba(0x30d15880)),
+                highlight: true
+            },
+            TextSpan {
+                range: 10..12,
+                color: None,
+                highlight: true
+            },
+        ]
+    );
+    assert!(
+        matches!(views.expanded.center.unwrap().kind, ViewKind::Text(t) if t.truncate == Truncate::Head)
+    );
     Ok(())
 }
 
