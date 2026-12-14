@@ -21,7 +21,7 @@ impl Overlay<'_> {
             && let Some(blob) = frame
                 .clusters
                 .iter()
-                .filter(|c| c.settled)
+                .filter(|c| c.raster_stable)
                 .flat_map(|c| c.blobs())
                 .map(|&i| &frame.blobs[i])
                 .find(|b| b.id == id)

@@ -109,6 +109,8 @@ impl<M: TextMeasurer> Stage<M> {
                     .take()
                     .filter(|b| s.same_publication(b) && s.item.id == b.node);
                 self.bookmark = previous.filter(|b| s.same_publication(b));
+                // 视口可以复用，但精排新文档时不能拿上一篇的行号校正偏移。
+                s.scroll_y = 0.;
                 s.progress.snap(0.);
                 mark
             }

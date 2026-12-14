@@ -898,6 +898,7 @@ impl<M: TextMeasurer> Stage<M> {
         self.content.cycling = false;
         for c in &mut self.frame.clusters {
             let mut settled = true;
+            let mut raster_stable = true;
             let mut dirty = false;
             let mut origin_stable = false;
             // 同簇共用液桥遮罩，只检查合成在整簇上方的不透明 Blob。
@@ -913,6 +914,9 @@ impl<M: TextMeasurer> Stage<M> {
                 let center_stable = b.geom.y.is_settled() && b.hidden.is_settled();
                 let reference = i == c.blobs()[0];
                 let height_stable = b.geom.height.is_settled() && b.scale.is_settled();
+                // 只看决定光栅原点的轴，正文滚动或按钮悬停不能让整个簇切回亚像素。
+                raster_stable &=
+                    center_stable && height_stable && b.geom.x.is_settled() && b.nudge.is_settled();
                 if reference {
                     origin_stable = center_stable && height_stable;
                 }
@@ -943,6 +947,7 @@ impl<M: TextMeasurer> Stage<M> {
                 dirty |= b.dirty;
             }
             c.settled = settled;
+            c.raster_stable = raster_stable;
             c.dirty = dirty || !settled;
         }
     }

@@ -118,6 +118,34 @@ fn two_documents_keep_their_own_reading_position_until_close() {
 }
 
 #[test]
+fn switching_documents_replaces_one_visible_viewport_even_mid_scroll() {
+    for reduced in [false, true] {
+        let text = "第一篇\n".repeat(24);
+        let mut h = open(reduced, &text);
+        let point = body(&h).0.midpoint();
+        h.input(Input::Wheel { point, delta: -120 });
+        h.ticks(5);
+        for (key, content, offset) in [("two", "第二篇", 0.), ("one", text.as_str(), 48.)] {
+            h.upsert(article(key, content));
+            let mut count = 0;
+            h.stage.draw_commands(|c| {
+                if let Paint::ScrollText(run) = c.paint {
+                    count += 1;
+                    assert_eq!(&*run.content, content);
+                    assert!(c.interactive);
+                    near(c.opacity, 1.);
+                    near(c.scale, 1.);
+                    near(c.scroll_y, offset);
+                }
+            });
+            assert_eq!(count, 1);
+            h.tick();
+        }
+        assert_eq!(h.ticks(12), 0);
+    }
+}
+
+#[test]
 fn navigation_scroll_and_drag_are_interruptible_and_reduced_motion_snaps() {
     let mut h = open(false, &"正文\n".repeat(24));
     let point = body(&h).0.midpoint();

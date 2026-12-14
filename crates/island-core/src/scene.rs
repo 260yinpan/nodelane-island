@@ -687,6 +687,8 @@ pub struct Cluster {
     pub bounds: Rect,
     /// Geometry and offscreen content have no active springs in this cluster.
     pub settled: bool,
+    /// 簇内各 Blob 的中心 X 与顶边 Y 已落位，可吸附物理像素。
+    pub raster_stable: bool,
     /// Submit this cluster on this frame, including the final settled sample.
     pub dirty: bool,
     indices: [usize; MAX_CLUSTER_BLOBS],
@@ -790,6 +792,7 @@ impl Cluster {
             anchor,
             bounds: Rect::default(),
             settled: true,
+            raster_stable: true,
             dirty: false,
             indices: [0; MAX_CLUSTER_BLOBS],
             count: 0,

@@ -121,7 +121,7 @@ impl Constants {
                 result.stack_step = [12. * unit, 6. * unit];
             }
             let half = [shape.width * scale * 0.5, shape.height * scale * 0.5];
-            let (x, top) = raster_anchor(contour, scale, c.settled);
+            let (x, top) = raster_anchor(contour, scale, c.raster_stable);
             let center = [x - offset.0, top - offset.1 + half[1]];
             let shadow =
                 |s: island_core::scene::Shadow| [s.offset_y * scale, s.sigma * scale, s.opacity];

@@ -43,6 +43,75 @@ fn body(d: &Desktop) -> (Rect, f32, usize, usize) {
 }
 
 #[test]
+fn scroll_text_transient_keeps_static_pixels_during_hover_and_wheel() -> TestResult {
+    let mut d = Desktop::new(1.25, false)?;
+    let area = Rect::new(0., 0., 952., 512.);
+    let mut host = Stage::new(
+        Viewport {
+            monitor: area,
+            work: area,
+        },
+        false,
+        d.gpu.layouts.clone(),
+    );
+    let mut views = reader(&"沿海岸线前行\n".repeat(24), "article");
+    views.expanded.trailing = Some(View::button(View::symbol("Copy")));
+    let article = ActivitySnapshot {
+        id: ActivityId::new("test", "reading"),
+        channel: "default".into(),
+        priority: 1,
+        accent: None,
+        views,
+    };
+    host.handle(
+        Input::Command(HostCommand::Transient(Box::new(article))),
+        d.now,
+    );
+    // 临时岛锚定到鼠标所在物理像素中心，能暴露取整与亚像素采样之间的跳变。
+    let origin = Point::new(600.5 / d.scale, 160.5 / d.scale);
+    assert!(host.sync_transient(&mut d.stage, origin, d.now));
+    d.settle();
+    d.open();
+    d.settle();
+    let mut button = None;
+    let mut title = None;
+    d.stage.draw_commands(|c| match c.paint {
+        Paint::Button(_) => button = Some(c.rect.midpoint()),
+        Paint::Text(_) => title = Some(c.rect),
+        _ => {}
+    });
+    let rect = body(&d).0;
+    let before = d.capture(None)?;
+    let commits = d.gpu.draw_commits;
+    for (input, fixed) in [
+        (Input::Move(button.unwrap()), rect),
+        (
+            Input::Wheel {
+                point: rect.midpoint(),
+                delta: -120,
+            },
+            title.unwrap(),
+        ),
+    ] {
+        d.input(input);
+        assert!(d.advance(Duration::from_millis(90)));
+        assert!(!d.stage.is_settled());
+        let moving = d.capture(None)?;
+        for y in (fixed.y * d.scale).ceil() as i32..(fixed.bottom() * d.scale).floor() as i32 {
+            for x in (fixed.x * d.scale).ceil() as i32..(fixed.right() * d.scale).floor() as i32 {
+                assert_eq!(pixel(&moving, x, y), pixel(&before, x, y), "({x}, {y})");
+            }
+        }
+        assert_eq!(d.gpu.draw_commits, commits);
+        d.settle();
+        d.gpu.draw(&d.stage, None)?;
+    }
+    assert!(body(&d).1 > 0.);
+    assert_idle(&mut d)?;
+    Ok(())
+}
+
+#[test]
 fn scroll_text_narrow_paragraph_restores_its_byte_after_switch_and_rebuild() -> TestResult {
     let mut d = Desktop::new(1.5, false)?;
     let area = Rect::new(0., 0., 320., 512.);

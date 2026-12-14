@@ -455,7 +455,7 @@ impl Renderer {
                     c.bounds,
                     frame.blobs[c.blobs()[0]].contour.rect(),
                     self.scale,
-                    c.settled,
+                    c.raster_stable,
                 );
                 if s.offset != Some(origin) {
                     #[cfg(any(test, debug_assertions, feature = "dev-tools"))]

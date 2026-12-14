@@ -916,12 +916,14 @@ impl Content {
                 }
                 // 路径包含 Slot，只能在同一 Presentation 内续接；跨呈现须有显式 Key。
                 let into_page = p.page.is_some() && self.current_page(p);
+                let scroll = matches!(p.paint, Paint::ScrollText(_));
                 let same = |t: &Track| {
                     !t.seen
                         && t.owner == *owner
-                        && t.item.id == p.id
-                        && matches!(t.item.paint, Paint::ScrollText(_))
-                            == matches!(p.paint, Paint::ScrollText(_))
+                        && matches!(t.item.paint, Paint::ScrollText(_)) == scroll
+                        // 正文 Key 区分阅读位置；同代同一 bottom 视口换文档时不能叠画或重播入场。
+                        && (t.item.id == p.id
+                            || scroll && t.live && t.blob == *blob && t.item.path == p.path)
                         && (t.item.page == p.page
                             || into_page && t.item.page.is_none() && t.blob == *blob)
                         && (t.blob == *blob || matches!(owner, Owner::Activity(_)))
