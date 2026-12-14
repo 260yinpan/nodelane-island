@@ -44,6 +44,70 @@ mod transient;
 const FRAME: Duration = Duration::from_nanos(1_000_000_000 / 144);
 
 #[test]
+fn instant_charts_interrupt_fades_and_samples_once_then_sleep() {
+    use island_core::view::{Canvas, CanvasOp, Color, Series, SeriesKind, ViewKind};
+
+    let bar = |v| CanvasOp::Rect {
+        rect: Rect::new(0., 0., 4., v * 16.),
+        corner: 1.,
+        color: Color::TEXT_PRIMARY.into(),
+    };
+    for kind in [SeriesKind::Sparkline, SeriesKind::Waveform] {
+        let progress = |v| if kind == SeriesKind::Waveform { v } else { 1. };
+        let update = |v, instant| {
+            let mut a = snapshot("meter", 1);
+            a.views.compact_leading = Some(View::new(ViewKind::Canvas(Canvas {
+                width: 16.,
+                height: 16.,
+                ops: [bar(v)].into(),
+                scroll: None,
+                instant,
+            })));
+            a.views.compact_trailing = Some(View::new(ViewKind::Series(Series {
+                kind,
+                samples: [v, 1. - v].into(),
+                color: None,
+                progress: progress(v),
+                instant,
+            })));
+            a
+        };
+        for reduced in [false, true] {
+            let mut h = Host::new(reduced);
+            h.upsert(update(0., false));
+            h.ticks(180);
+            h.upsert(update(0., false));
+            assert_eq!(h.ticks(144), 0);
+            h.upsert(update(1., false));
+            assert_eq!(h.ticks(3), 3);
+            // 打断默认过渡后，极小的柱高变化也只能重绘一次，不能整图闪动。
+            for v in [0.5, 0.50001] {
+                h.upsert(update(v, true));
+                assert_eq!(h.ticks(144), 1);
+                let mut layers = 0;
+                h.stage.draw_commands(|c| {
+                    assert_eq!((c.opacity, c.scale, c.blur), (1., 1., 0.));
+                    match c.paint {
+                        Paint::Canvas(s) => assert_eq!(&*s.ops, &[bar(v)]),
+                        Paint::Series(s) => {
+                            assert!(c.samples.is_empty());
+                            assert_eq!(&*s.samples, &[v, 1. - v]);
+                            assert_eq!(c.progress, Some(progress(v)));
+                        }
+                        _ => unreachable!(),
+                    }
+                    layers += 1;
+                });
+                assert_eq!(layers, 2);
+                h.upsert(update(v, true));
+                assert_eq!(h.ticks(144), 0);
+                assert_eq!(h.stage.next_deadline(), None);
+            }
+        }
+    }
+}
+
+#[test]
 fn series_interruptions_keep_sample_velocity_and_come_to_rest_at_any_refresh_rate() {
     use island_core::view::{Series, SeriesKind, ViewKind};
     let sample = |h: &Host| {
@@ -68,6 +132,7 @@ fn series_interruptions_keep_sample_velocity_and_come_to_rest_at_any_refresh_rat
                     samples: [v, 1. - v].into(),
                     color: None,
                     progress: 1.,
+                    instant: false,
                 }))
                 .key("meter"),
             );
@@ -117,6 +182,7 @@ fn series_reducing_motion_mid_update_fades_from_the_frozen_wave() {
                 samples: [value, 1.].into(),
                 color: None,
                 progress: value,
+                instant: false,
             }))
             .key("wave"),
         );

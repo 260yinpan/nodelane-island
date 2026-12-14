@@ -51,6 +51,12 @@ local load = ui.gauge(0.64, {
 | `ui.equalizer(levels, opts?)` | 底部对齐的圆头频谱柱，每个频带一个读数 |
 | `ui.sparkline(values, opts?)` | 左到右的趋势线，右侧圆点标出最新读数 |
 
-数组从 1 开始、连续 2–128 项。各项与 `progress` 都要先归一化为 `[0, 1]` 内的有限数。Key、类型和点数一致时平滑过渡，数据不再变化时停帧。
+数组从 1 开始、连续 2–128 项。各项与 `progress` 都要先归一化为 `[0, 1]` 内的有限数。Key、类型和点数一致时默认逐点平滑过渡，降低动态效果或更改点数时淡换。重复提交相同读数不会重启过渡。
+
+实时趋势线每次向左移一格，同一下标代表的时刻也随之改变。声明 `@min_host 0.4.0` 后，上述三种采样图都可指定 `transition = "none"`。保留 Key 和图形类型，宿主直接显示最新采样和波形进度，不做形变或淡换，展开和翻页照常。
+
+```lua
+local trend = island.ui.sparkline({ 0.2, 0.8, 0.3 }, { key = "rate", transition = "none" })
+```
 
 [桌面 View](index.md) · [画布指令](canvas.md)

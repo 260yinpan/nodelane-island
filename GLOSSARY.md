@@ -121,7 +121,7 @@ _Avoid_: 组件、控件、Widget、DOM
 作者指定的 **View** 节点稳定身份，用于差分、跨 **Presentation** 迁移和动作路由。
 
 **Transition（过渡）**:
-宿主在两棵 **View** 之间、或两种 **Presentation** 之间自动执行的动画；标准种类为 `numeric`（数字滚动）、`blur`（模糊替换）、`fade`（淡入缩放）。文字可用 `none` 直接替换。插件不能逐帧驱动。
+宿主在两棵 **View** 之间、或两种 **Presentation** 之间自动执行的动画；标准种类为 `numeric`（数字滚动）、`blur`（模糊替换）、`fade`（淡入缩放）。文字、采样图和画布可用 `none` 直接替换内容。插件不能逐帧驱动。
 
 ## 插件
 

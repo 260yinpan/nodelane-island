@@ -520,6 +520,8 @@ pub struct Series {
     pub color: Option<Color>,
     /// 波形的已播放比例，其他图形保持 1。
     pub progress: f32,
+    /// 滚动窗口中的同一下标不再对应同一采样点，直接显示新快照。
+    pub instant: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -642,6 +644,8 @@ pub struct Canvas {
     pub height: f32,
     pub ops: Arc<[CanvasOp]>,
     pub scroll: Option<CanvasScroll>,
+    /// 只直切绘制指令，循环滚动仍由宿主驱动。
+    pub instant: bool,
 }
 
 impl Canvas {
@@ -914,6 +918,7 @@ impl View {
             height,
             ops: ops.into(),
             scroll: None,
+            instant: false,
         }))
     }
 

@@ -39,6 +39,7 @@ pub(super) fn scrolling(vertical: bool, ms: u16) -> View {
             vertical,
             period_ms: ms.try_into().unwrap(),
         }),
+        instant: false,
     }))
 }
 

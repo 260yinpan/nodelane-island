@@ -666,7 +666,7 @@ record!(Symbol, id, size, color, badge);
 record!(Progress, value, color);
 record!(SegmentedOption, key, label, disabled);
 variants!(SeriesKind, Waveform, Equalizer, Sparkline);
-record!(Series, kind, samples, color, progress);
+record!(Series, kind, samples, color, progress, instant);
 record!(RingView, ring, center);
 record!(
     Ring,
@@ -729,7 +729,7 @@ variants!(
     Clip { rect, ops }
 );
 record!(CanvasScroll, vertical, period_ms);
-record!(Canvas, width, height, ops, scroll);
+record!(Canvas, width, height, ops, scroll, instant);
 
 impl Wire for Key {
     fn put(&self, out: &mut Output) {

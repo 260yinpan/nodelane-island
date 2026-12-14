@@ -18,7 +18,7 @@ local file = ui.text("设计稿 / 冬季作品集 / 海报.pdf", {
 - `lines`：最大行数 1–255，默认 1，受 Slot 和 `frame.h` 限制。Compact 和 Minimal 始终单行。
 - `truncate`：单行省略位置 `tail`（默认）、`head` 或 `middle`。多行或含换行符时只在尾部省略。省略号沿用整段颜色、不高亮，放不下则留空。
 
-每秒变化的读数可用 `ui.text(rate .. " MB/s", { key = "rate", style = "metric", transition = "none" })`。保留 Key；换 Key 是移除和新增。`none` 只控制文字更新，不关闭展开、迁移、翻页或图表动效。
+每秒变化的读数可用 `ui.text(rate .. " MB/s", { key = "rate", style = "metric", transition = "none" })`。保留 Key；换 Key 是移除和新增。`none` 只控制当前节点的内容更新，不关闭展开、迁移或翻页。[采样图](progress.md#采样图)和[画布](canvas.md)可分别设置直切。
 
 ## 滚动正文
 

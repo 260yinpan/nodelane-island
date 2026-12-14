@@ -31,6 +31,7 @@ fn animated() -> View {
             vertical: false,
             period_ms: 2000_u16.try_into().unwrap(),
         }),
+        instant: false,
     }));
     let shade = View::canvas(1., 1., [fill(Rect::new(0., 0., 1., 0.5), SHADE)]);
     View::zstack(Align::Center, vec![solid(1.), light, shade])

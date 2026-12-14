@@ -124,8 +124,8 @@ pub(crate) struct Track {
     samples: Vec<Spring>,
     buffer: Option<Spring>,
     effect: Effect,
-    // 入场也会使用 Blur 或 Fade，直切只能中断换字造成的过渡。
-    replacing_text: bool,
+    // 入场也会使用 Blur 或 Fade，直切只能中断同一节点的内容替换。
+    replacing: bool,
     start: Option<Duration>,
     digits: Digits,
     feedback: Spring,
@@ -220,7 +220,7 @@ impl Track {
             samples: Vec::new(),
             buffer: buffer(&p.paint).map(Spring::new),
             effect,
-            replacing_text: false,
+            replacing: false,
             start: (delay > 0).then(|| now.saturating_add(Duration::from_millis(delay))),
             digits: digits(&p.paint, reduced),
             feedback: Spring::new(0.),
@@ -239,7 +239,7 @@ impl Track {
         self.scale.target = scale;
         self.blur.target = blur / 6.;
         self.effect = effect;
-        self.replacing_text = false;
+        self.replacing = false;
         if reduced {
             self.geom = BoxMotion::new(self.geom.rect(), self.geom.radius.value);
         }
@@ -248,7 +248,7 @@ impl Track {
         self.handoff = None;
     }
     fn snap_appearance(&mut self) {
-        self.replacing_text = false;
+        self.replacing = false;
         self.start = None;
         self.alpha.snap(self.item.opacity);
         self.scale.snap(1.);
@@ -345,7 +345,7 @@ impl Track {
         if let Some(next) = self.handoff.take() {
             self.geom = BoxMotion::new(next.local, next.item.radius);
             self.alpha.target = next.item.opacity;
-            self.replacing_text = false;
+            self.replacing = false;
             self.font
                 .snap(font_size(&next.item.paint).unwrap_or_default());
             self.progress.snap(value(&next.item.paint));
@@ -956,18 +956,19 @@ impl Content {
                     }
                     let moved = t.blob != *blob;
                     let changed = p.paint != t.item.paint;
-                    let texts = match (&t.item.paint, &p.paint) {
-                        (Paint::Text(a), Paint::Text(b)) => Some((a, b)),
+                    // 仅同类内容可由新快照指定直切；None 表示不参与，即使同 Key 也保留原过渡。
+                    let direct = |old: &Paint| match (old, &p.paint) {
+                        (Paint::Text(_), Paint::Text(b)) => {
+                            Some(b.text.transition == Some(ContentTransition::Instant))
+                        }
+                        (Paint::ScrollText(_), Paint::ScrollText(_)) => Some(true),
+                        (Paint::Canvas(_), Paint::Canvas(b)) => Some(b.instant),
+                        (Paint::Series(a), Paint::Series(b)) if a.kind == b.kind => Some(b.instant),
                         _ => None,
                     };
-                    // 只按新文本决定是否直接换字；降低动态效果时也不退回透明度过渡。
-                    let instant = changed
-                        && (matches!(p.paint, Paint::ScrollText(_))
-                            || texts.is_some_and(|(_, b)| {
-                                b.text.transition == Some(ContentTransition::Instant)
-                            }));
-                    let (rolling, resize_text) = match texts {
-                        Some((a, b)) if !reduced => {
+                    let instant = changed && direct(&t.item.paint) == Some(true);
+                    let (rolling, resize_text) = match (&t.item.paint, &p.paint) {
+                        (Paint::Text(a), Paint::Text(b)) if !reduced => {
                             let rolling = !a.cells.is_empty()
                                 && !b.cells.is_empty()
                                 && a.text.style == b.text.style;
@@ -998,8 +999,9 @@ impl Content {
                         (Paint::Toggle(a), Paint::Toggle(b)) => !reduced || a.value == b.value,
                         _ => false,
                     };
-                    // 数量或图形变化时没有逐点对应关系，沿用内容淡换；降动效也不移动采样点。
-                    let series = !reduced
+                    // 默认只对同类、等长序列逐点跟随。直切和降动效都不移动采样点。
+                    let series = !instant
+                        && !reduced
                         && matches!((&t.item.paint, &p.paint),
                         (Paint::Series(a), Paint::Series(b))
                             if a.kind == b.kind && a.samples.len() == b.samples.len());
@@ -1082,7 +1084,7 @@ impl Content {
                         }
                     }
                     if replacement {
-                        let replacing_text = !minimal_switch && texts.is_some();
+                        let replacing = !minimal_switch && direct(&t.item.paint).is_some();
                         t.exit(fx, reduced);
                         t.fixed_center = None;
                         t.seen = true;
@@ -1106,7 +1108,7 @@ impl Content {
                         } else {
                             Track::new(plan, p, local, fx, now, reduced)
                         };
-                        incoming.replacing_text = replacing_text;
+                        incoming.replacing = replacing;
                         next.push(incoming);
                         continue;
                     } else {
@@ -1159,12 +1161,10 @@ impl Content {
                         }
                         if instant {
                             t.digits.columns.clear();
-                            // 中断旧的换字过渡时，同时撤掉退场层和新字的等待时间。
-                            if t.replacing_text {
+                            // 中断替换时一并撤掉旧层和入场等待，避免新旧墨迹叠印。
+                            if t.replacing {
                                 self.tracks.retain(|old| {
-                                    old.live
-                                        || !same(old)
-                                        || !matches!(old.item.paint, Paint::Text(_))
+                                    old.live || !same(old) || direct(&old.item.paint).is_none()
                                 });
                                 t.snap_appearance();
                             }
@@ -1178,8 +1178,10 @@ impl Content {
                         }
                         t.geom.target(local, p.radius);
                         // 其他 Activity 的重排不能让已提交、等待插件回传的滑块跳回旧值。
-                        if matches!(p.paint, Paint::Segmented(..)) && (reduced || !progress) {
-                            // 降低动态效果或首次从锚点迁入时，强调底直接落位。
+                        if instant && matches!(p.paint, Paint::Series(_))
+                            || matches!(p.paint, Paint::Segmented(..)) && (reduced || !progress)
+                        {
+                            // 波形进度与采样点同步直切；分段强调底在降动效或首次迁入时直接落位。
                             t.progress.snap(value(&p.paint));
                         } else if changed || !t.live || !matches!(p.paint, Paint::Slider(_)) {
                             t.progress.target = value(&p.paint);
@@ -1212,9 +1214,9 @@ impl Content {
                             t.effect = fx;
                             t.start = None;
                         }
-                        // 换字结束后，单独改透明度不再属于可中断的换字动效。
-                        if t.replacing_text && t.start.is_none() && t.appearance_settled() {
-                            t.replacing_text = false;
+                        // 替换结束后，单独改透明度不再属于可中断的内容过渡。
+                        if t.replacing && t.start.is_none() && t.appearance_settled() {
+                            t.replacing = false;
                         }
                         t.alpha.target = p.opacity;
                         t.scale.target = 1.;

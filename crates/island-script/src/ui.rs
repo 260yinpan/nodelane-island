@@ -235,6 +235,7 @@ fn series(lua: &Lua, (values, opts): (Table, Options), kind: SeriesKind) -> Resu
             samples: samples.into(),
             color: opts.color("color")?,
             progress: progress.unwrap_or(1.),
+            instant: opts.instant_chart()?,
         }),
     )
 }

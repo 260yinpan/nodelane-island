@@ -183,9 +183,13 @@
 ---@field size? number # Positive diameter in DIP. Defaults to 22.
 
 ---@class IslandCanvasOptions: IslandViewOptions
+---@field transition? "none" # 宿主 0.4.0 起。同一画布直接换图，不中断循环滚动。
 ---@field scroll? { axis: "x"|"y", period_ms: integer } # 宿主 0.2.0 起。每 500–60000 ms 向右或向下滚过一幅。预览和降低动态效果时静止。
 
----@class IslandWaveformOptions: IslandColorOptions
+---@class IslandSeriesOptions: IslandColorOptions
+---@field transition? "none" # 宿主 0.4.0 起。同类采样图直接更新读数和波形进度，不逐点形变或淡换。
+
+---@class IslandWaveformOptions: IslandSeriesOptions
 ---@field progress? number # 已播放比例 0..1，默认全部高亮。
 
 ---@class IslandProgressOptions: IslandColorOptions
@@ -267,8 +271,8 @@
 ---@field gauge fun(v: number, opts?: IslandRingOptions): IslandView # 0..1, 270-degree arc open at the bottom by default.
 ---@field spinner fun(opts?: IslandSpinnerOptions): IslandView # Host-driven indeterminate progress. Static under reduced motion.
 ---@field waveform fun(samples: number[], opts?: IslandWaveformOptions): IslandView # 2–128 个归一化振幅。
----@field equalizer fun(levels: number[], opts?: IslandColorOptions): IslandView # 2–128 个归一化频带读数。
----@field sparkline fun(values: number[], opts?: IslandColorOptions): IslandView # 2–128 个归一化读数，最右为最新值。
+---@field equalizer fun(levels: number[], opts?: IslandSeriesOptions): IslandView # 2–128 个归一化频带读数。
+---@field sparkline fun(values: number[], opts?: IslandSeriesOptions): IslandView # 2–128 个归一化读数，最右为最新值。
 ---@field canvas fun(w: number, h: number, draw: fun(g: IslandGraphics), opts?: IslandCanvasOptions): IslandView # 宽高非负，任一为零时仍录制但不绘制。
 ---@field button fun(child: IslandView, on_click: (fun())|nil, opts?: IslandButtonOptions): IslandView # 仅 disabled 或 loading 时允许 nil。
 

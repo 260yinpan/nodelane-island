@@ -264,6 +264,7 @@ pub(super) fn canvas(
         return Err(Error::runtime("canvas dimensions must be nonnegative"));
     }
     let scroll = opts.get("scroll")?.map(scroll).transpose()?;
+    let instant = opts.instant_chart()?;
     let mut g = Graphics::default();
     lua.scope(|scope| draw.call::<()>(scope.create_userdata_ref_mut(&mut g)?))?;
     leaf(
@@ -274,6 +275,7 @@ pub(super) fn canvas(
             height: h.0,
             ops: g.ops.into(),
             scroll,
+            instant,
         }),
     )
 }

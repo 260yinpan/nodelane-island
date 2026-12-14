@@ -157,6 +157,8 @@ fn series_copy_dense_normalized_samples_and_reject_invalid_inputs() -> Result<()
             local full = {}
             for i = 1, 128 do full[i] = i / 128 end
             chart(full)
+            assert(not pcall(chart, full, {transition="numeric"}))
+            assert(not pcall(chart, full, {transition=false}))
             full[129] = 1
             assert(not pcall(chart, full))
         end
@@ -165,7 +167,7 @@ fn series_copy_dense_normalized_samples_and_reject_invalid_inputs() -> Result<()
         assert(not pcall(ui.waveform, t, {progress=1+2^-27}))
         assert(not pcall(ui.waveform, t, {progress=-1e-60}))
         assert(not pcall(ui.equalizer, t, {progress=.25}))
-        local wave = ui.waveform(t, {progress=.5})
+        local wave = ui.waveform(t, {progress=.5, transition="none"})
         t[2] = 0
         return {expanded={bottom=wave}}
     "#,
@@ -178,6 +180,7 @@ fn series_copy_dense_normalized_samples_and_reject_invalid_inputs() -> Result<()
     assert_eq!(s.kind, SeriesKind::Waveform);
     assert_eq!(&*s.samples, &[0., 0.25, 1.]);
     assert_eq!(s.progress, 0.5);
+    assert!(s.instant);
     Ok(())
 }
 
@@ -489,8 +492,9 @@ fn canvas_scroll_validates_before_recording_and_snapshots_once() -> Result<()> {
             for _, ms in ipairs({499, 60001, 600.5, "1000", 1/0, 0/0, false}) do
                 assert(not pcall(ui.canvas, 8, 8, draw, {scroll={axis="y",period_ms=ms}}))
             end
+            assert(not pcall(ui.canvas, 8, 8, draw, {transition="blur"}))
             local scroll = {axis="x",period_ms=500}
-            local x = ui.canvas(8, 8, draw, {scroll=scroll})
+            local x = ui.canvas(8, 8, draw, {scroll=scroll, transition="none"})
             scroll.axis, scroll.period_ms = "y", 60000
             local y = ui.canvas(8, 8, draw, {scroll=scroll})
             assert(calls == 2)
@@ -499,14 +503,15 @@ fn canvas_scroll_validates_before_recording_and_snapshots_once() -> Result<()> {
             )
             .eval()?,
     )?;
-    for (view, vertical, ms) in [
-        (views.minimal, false, 500),
-        (views.compact_leading, true, 60000),
+    for (view, vertical, ms, instant) in [
+        (views.minimal, false, 500, true),
+        (views.compact_leading, true, 60000, false),
     ] {
         let ViewKind::Canvas(c) = view.unwrap().kind else {
             panic!()
         };
         let scroll = c.scroll.unwrap();
+        assert_eq!(c.instant, instant);
         assert_eq!((scroll.vertical, scroll.period_ms.get()), (vertical, ms));
     }
     Ok(())

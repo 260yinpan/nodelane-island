@@ -457,6 +457,7 @@ fn canvas_replays_local_curves_and_gradients_and_unwinds_failed_clips() -> Resul
             height: 22.,
             ops,
             scroll,
+            instant: false,
         })
     };
     let bad = canvas(

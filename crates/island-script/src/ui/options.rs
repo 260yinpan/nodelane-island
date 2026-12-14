@@ -94,6 +94,14 @@ impl Options {
         self.get::<String>(key)?.as_deref().map(color).transpose()
     }
 
+    pub(super) fn instant_chart(&self) -> Result<bool> {
+        match self.get("transition")? {
+            None => Ok(false),
+            Some(Value::String(s)) if s == "none" => Ok(true),
+            _ => Err(Error::runtime("chart transition must be none")),
+        }
+    }
+
     fn limits(&self, lower: &str, upper: &str) -> Result<(f32, f32)> {
         let min = self.number(lower)?.unwrap_or(0.);
         let max = self.number(upper)?.unwrap_or(f32::MAX);
