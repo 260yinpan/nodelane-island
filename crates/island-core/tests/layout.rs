@@ -625,7 +625,8 @@ fn a_destination_clipped_to_zero_width_keeps_its_element_on_the_anchor() {
     let views = ActivityViews {
         compact_leading: Some(View::symbol("Timer").key("timer")),
         expanded: ExpandedViews {
-            trailing: Some(View::symbol("Timer").key("timer")),
+            // 窄屏已为右栏保留操作空间，直接约束目标宽度以验证裁切后的迁移。
+            trailing: Some(View::symbol("Timer").key("timer").frame(Some(0.), None)),
             ..ExpandedViews::default()
         },
         ..ActivityViews::default()
@@ -743,7 +744,11 @@ fn a_nested_image_can_migrate_by_its_own_key_when_the_destination_container_is_c
         compact_leading: Some(View::hstack(2., vec![image(42, 20, 6.).key("cover")]).key("group")),
         expanded: ExpandedViews {
             center: Some(image(42, 32, 6.).key("cover")),
-            trailing: Some(View::hstack(2., vec![View::symbol("Play")]).key("group")),
+            trailing: Some(
+                View::hstack(2., vec![View::symbol("Play")])
+                    .key("group")
+                    .frame(Some(0.), None),
+            ),
             ..Default::default()
         },
         ..Default::default()

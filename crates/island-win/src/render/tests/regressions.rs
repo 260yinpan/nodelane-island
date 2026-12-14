@@ -862,7 +862,8 @@ fn coincident_top_edges_in_a_short_work_area_show_only_the_upper_accent_stroke()
     let mut d = Desktop::new(2., true)?;
     d.input(Input::Viewport(Viewport {
         monitor: Rect::new(0., 0., 952., 512.),
-        work: Rect::new(0., 0., 952., 276.),
+        // 仅容得下最小展开高度和上下留白，强制两条描边重合。
+        work: Rect::new(0., 0., 952., 116.),
     }));
     let mut policy = PluginPolicy::default();
     policy.channels.insert(
