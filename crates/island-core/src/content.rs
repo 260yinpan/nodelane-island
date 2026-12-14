@@ -1547,6 +1547,28 @@ impl Content {
         let expanding =
             (!reduced && matches!(body.id, BlobId::Expanded(_)) && !body.geom.settled())
                 .then(|| body.contour(reduced));
+        // 按 Slot 预留迁移墨迹到目的地的路径；同一 Slot 的叠放仍由视图决定。
+        let mut routes = [
+            (Slot::Leading, None::<Rect>),
+            (Slot::Center, None),
+            (Slot::Trailing, None),
+            (Slot::Bottom, None),
+        ];
+        if expanding.is_some() {
+            for t in self
+                .tracks
+                .iter()
+                .filter(|t| t.blob == body.id && t.migrating && t.live && t.alpha.value > 0.)
+            {
+                if let Some((_, route)) = routes
+                    .iter_mut()
+                    .find(|(slot, _)| *slot == t.item.path.slot)
+                {
+                    let area = t.geom.rect().union(t.geom.target_rect());
+                    *route = Some(route.map_or(area, |r| r.union(area)));
+                }
+            }
+        }
         for t in self.tracks.iter().filter(|t| t.blob == body.id) {
             let Some(page) = self.page_sample(t, body, reduced) else {
                 continue;
@@ -1578,7 +1600,19 @@ impl Content {
                 && !t.migrating
                 && page.clip.is_none()
             {
-                let coverage = crate::geometry::smoothstep(0., -8., contour.ink_distance(rect));
+                let mut coverage = crate::geometry::smoothstep(0., -8., contour.ink_distance(rect));
+                for (slot, route) in &routes {
+                    if let Some(r) = route
+                        && *slot != t.item.path.slot
+                    {
+                        let local = t.geom.rect();
+                        let gap = (local.x - r.right())
+                            .max(r.x - local.right())
+                            .max(local.y - r.bottom())
+                            .max(r.y - local.bottom());
+                        coverage = coverage.min(crate::geometry::smoothstep(4., 12., gap));
+                    }
+                }
                 if matches!(t.item.paint, Paint::Text(_) | Paint::Symbol(_)) {
                     alpha *= coverage;
                     if alpha <= 0. {

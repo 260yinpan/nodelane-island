@@ -497,6 +497,40 @@ fn reduced_button_press_uses_the_micro_spring_without_scaling_its_child() {
 }
 
 #[test]
+fn the_new_title_waits_for_the_migrating_mark_to_clear_its_slot() {
+    for (compact, leading) in [
+        (
+            View::text("T", TextStyle::Title),
+            View::text("T", TextStyle::Kpi),
+        ),
+        (View::canvas(22., 22., []), View::canvas(58., 58., [])),
+    ] {
+        let mut h = Host::new(false);
+        let views = ActivityViews {
+            compact_leading: Some(compact.key("mark")),
+            expanded: ExpandedViews {
+                size: ExpandedSize::S,
+                leading: Some(leading.key("mark")),
+                center: Some(View::text("Translating…", TextStyle::Title).key("title")),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        h.input(snapshot("a", 0, None, views));
+        h.settle();
+        h.open();
+        for _ in 0..50 {
+            h.tick(8);
+            let mark = h.samples("mark")[0].rect;
+            if let Some(title) = h.samples("title").first() {
+                assert!(title.rect.x >= mark.right() + 4., "t={}", h.now);
+            }
+        }
+        assert!(h.samples("title")[0].alpha > 0.99);
+    }
+}
+
+#[test]
 fn expanded_labels_fit_the_moving_contour_before_becoming_visible_or_clickable() {
     let mut h = Host::new(false);
     let label = View::text("Show all messages in this conversation", TextStyle::Label).key("label");
