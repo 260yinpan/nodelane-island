@@ -44,7 +44,9 @@
 
 ## Island 插件与偏好
 
-在 Windows 桌面将 `ISLAND_PREFS_SHOTS` 设为输出目录，运行 `cargo test --locked -p island-win preferences::tests:: -- --ignored --nocapture --test-threads=1`。仅用测试数据导出当前 GPUI 窗口截图，按[设计规范](design/preferences.md)验收。凭据与私人内容不得入镜。
+在 Windows 桌面将 `ISLAND_PREFS_SHOTS` 设为输出目录，运行 `cargo test --locked -p island-preferences preferences::tests:: -- --ignored --nocapture --test-threads=1`。仅用测试数据导出当前 GPUI 窗口截图，按[设计规范](design/preferences.md)验收。凭据与私人内容不得入镜。
+
+- [ ] 冷启动无偏好进程；重复打开复用同一窗口，两个文件选择器均属于偏好进程。关窗前即时设置落盘，进程退出。强制结束偏好进程后可重开，退出宿主时无残留。
 
 - [ ] 托盘、紧凑菜单、诊断 Alert「查看与处理」、`Ctrl+,` / 应用键及二次启动前置同一窗口；直达对应插件、Channel 或诊断，手动隐藏时可恢复显示
 - [ ] 默认 `1100 × 740`、最小 `680 × 480`、最大化、跨屏 `100%–250%` DPI：四入口选中短线清晰，底部留白；`859/860` DIP 分别为图标轨、图标加标签。插件和渠道网格自适应，长标题不挤压操作
@@ -103,7 +105,7 @@
 
 ## 发行 ZIP
 
-- [ ] 在无开发环境和预装 VC++ 运行库的干净 Windows 11 x64 验证默认 ZIP 的签名、版本、`island.exe`、`lua51.dll`、所需运行库、第三方声明和清单；无插件也能启动并进入商店
+- [ ] 在无开发环境和预装 VC++ 运行库的干净 Windows 11 x64 验证默认 ZIP 的签名、版本、`island.exe`、`island-preferences.exe`、`lua51.dll`、所需运行库、第三方声明和清单；无插件也能启动并进入商店
 - [ ] `-Plugins` 传入不同作者的本地签名包，改名后仍按包内 ID 和版本装配。重复 ID、验签失败或不兼容时打包失败。初装忽略清单外的包；卸载后重启或整包升级均不自动复装
 - [ ] 日志目录不可写仍可打开窗口、查看内存诊断
 - [ ] 升级与回退均整包切换，损坏包不能替换现用版本。保留用户插件、Settings、Placement 和凭据；关自启只清当前副本

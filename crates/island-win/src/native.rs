@@ -23,7 +23,7 @@ const CLASS: PCWSTR = w!("Island.Blob");
 const BASE: WINDOW_EX_STYLE =
     WINDOW_EX_STYLE(WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0);
 
-pub(crate) struct Apartment(PhantomData<*const ()>);
+pub struct Apartment(PhantomData<*const ()>);
 
 impl Apartment {
     pub fn init() -> Result<Self> {
@@ -35,7 +35,7 @@ impl Apartment {
     }
 }
 
-pub(crate) fn init_desktop() -> Result<Apartment> {
+pub fn init_desktop() -> Result<Apartment> {
     // SAFETY: Windows allows setting the process default once, including via a manifest.
     unsafe {
         let pmv2 = DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2;
@@ -234,7 +234,7 @@ impl Drop for Window {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub(crate) struct Display {
+pub struct Display {
     pub rect: RECT,
     pub work: RECT,
     pub scale: f32,
@@ -331,7 +331,7 @@ pub(crate) fn monitor_attached(monitor: HMONITOR) -> bool {
     unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool()
 }
 
-pub(crate) fn reduced_motion() -> Result<bool> {
+pub fn reduced_motion() -> Result<bool> {
     let mut animations = windows::core::BOOL::default();
     // SAFETY: SPI_GETCLIENTAREAANIMATION writes a BOOL to the provided pointer.
     unsafe {

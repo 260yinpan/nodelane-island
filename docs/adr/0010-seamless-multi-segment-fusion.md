@@ -23,6 +23,7 @@
 - **渲染窗口与按簇交换链**：渲染窗口覆盖目标显示器整个 `rcMonitor`（`WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT`），输入窗口覆盖工作区 `rcWork`（延续对 [ADR-0006](0006-split-render-and-input-windows.md) 尺寸的修订）。每个**簇**对应一个 DirectComposition visual 与一条按 `64` 物理像素分桶的三缓冲预乘 BGRA 交换链：
   - 静止态下，无论一条胶囊内无缝融合了多少个单元，在几何上都只是 **1 个胶囊 SDF Blob**（内部多单元仅是同一张 D2D 离屏纹理上的水平排版），因此多插件无缝融合**不消耗额外 SDF 槽位**。
   - 展开体与其锚点同簇；与目标 Blob（Dock 或任意 Detached Blob）保持液桥连接的拖动/飞行 Blob 临时并入目标簇（每簇最多 8 个 SDF Blob）。静止的簇不提交，空闲仍为零帧。
+  - 每条绘制管线只在创建线程使用单线程 D3D11 设备，偏好预览另建设备。模糊临时纹理按需创建，簇静止即释放。运动期间最多保留 4 条闲置交换链，停止且松手后只留 1 条不超过 262144 像素的小链用于再次拖出；无活跃簇时清空。回收随最后一帧完成，不另设定时器。
 - **着色器**：耦合对在深重叠（`g ≤ -24 DIP`）使用零宽并集边 `min(d1, d2)`，跨过 `-24 DIP` 平滑过渡到二次 `smooth-min`，描边与透明度沿同一插值权重连续混合；无连接边的重叠 Blob 按 Z 序分层绘制。
 - **输入**：输入窗 `HRGN` 为全部活跃 Blob 区域的并集；拖动期间持有 `SetCapture`（兼容左键与右键拖动），`WM_CAPTURECHANGED` 视为在当前位置松手。
 - **持久化**：`%LOCALAPPDATA%\Island\state\placement.toml` 按 Detached Blob 记录归一化中心 `(fx, fy)` 与其内部**有序 `ActivityId` 列表**。后台持久化线程原子保存分组。启动时若文件内容无效，线程将文件原子替换为空表。

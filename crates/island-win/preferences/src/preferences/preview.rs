@@ -1,5 +1,5 @@
 use super::{Panel, Service, ui::*};
-use crate::render::PreviewRenderer;
+use crate::native::PreviewRenderer;
 use gpui::{
     Context, Div, InteractiveElement, KeyDownEvent, ObjectFit, ParentElement, Pixels, RenderImage,
     Role, StatefulInteractiveElement, Styled, StyledImage, Window, img, px,

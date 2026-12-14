@@ -510,12 +510,18 @@ impl State {
         let Some(detail) = self.detail.as_mut() else {
             return;
         };
-        let Some(shot) = detail.item.screenshots.get_mut(index) else {
+        let shots = &mut detail.item.screenshots;
+        let Some(shot) = shots.get(index) else {
             return;
         };
         if shot.image.is_some() {
             return;
         }
+        // 画廊只显示一张图。翻页复用已验签的磁盘缓存，不让多张 64 MiB 原图在两进程常驻。
+        for shot in shots.iter_mut() {
+            shot.image = None;
+        }
+        let shot = &mut shots[index];
         shot.image = assets::image(&self.cache, &detail.selected, None, None, Some(index)).ok();
         shot.failed = shot.image.is_none();
     }

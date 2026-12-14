@@ -14,20 +14,20 @@ use windows::{
     core::{Interface, Result},
 };
 
-pub(crate) struct PreviewRenderer {
+pub struct PreviewRenderer {
     layouts: TextLayouts,
     pipeline: Option<Pipeline>,
 }
 
 impl PreviewRenderer {
-    pub(crate) fn new() -> Result<Self> {
+    pub fn new() -> Result<Self> {
         Ok(Self {
             layouts: TextLayouts::new()?,
             pipeline: None,
         })
     }
 
-    pub(crate) fn pixels(
+    pub fn pixels(
         &mut self,
         response: &PreviewResponse,
         presentation: Presentation,
@@ -98,7 +98,10 @@ impl PreviewRenderer {
         // SAFETY: 内容层已结束绘制，复用不再作为模糊输入的临时位图作为合成目标。
         // 读回前解绑，避免立即上下文继续持有本次预览的纹理。
         let texture: ID3D11Texture2D = unsafe {
-            let texture = layers.scratch.GetSurface()?.cast::<ID3D11Texture2D>()?;
+            let texture = layers
+                .scratch(&gpu.painter.dc)?
+                .GetSurface()?
+                .cast::<ID3D11Texture2D>()?;
             let output =
                 created(|out| gpu.device.CreateRenderTargetView(&texture, None, Some(out)))?;
             gpu.composite(size, &output, Some(&layers), &constants);

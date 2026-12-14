@@ -1,5 +1,4 @@
-use super::{Command, Error, Factory, Signals, Snapshot, preview::Tile};
-use crate::native::Apartment;
+use super::{Command, Down, Error, Inbox, Signals, Snapshot, State, Up, preview::Tile};
 use gpui::{RenderImage, Window};
 use island_core::{
     prefs::{PrefsNode as Node, store::Action},
@@ -7,14 +6,75 @@ use island_core::{
 };
 use std::{
     collections::HashMap,
-    os::windows::io::AsRawHandle,
-    sync::{Arc, Mutex, Weak, mpsc},
+    io,
+    sync::{Arc, Mutex, Weak},
     thread::{self, JoinHandle},
 };
 use windows::Win32::{
-    Foundation::{HANDLE, WAIT_FAILED},
-    System::Threading::{INFINITE, WaitForMultipleObjects},
+    Foundation::WAIT_FAILED,
+    System::Threading::{INFINITE, WaitForSingleObject},
 };
+
+type Pending = Arc<Mutex<Option<Box<(u64, Snapshot)>>>>;
+pub(super) enum Source {
+    Host(Pending),
+    #[cfg(test)]
+    Fixture(Box<dyn super::Backend>),
+}
+
+fn preserve_errors(next: &mut Snapshot, unread: &Snapshot) {
+    // 合并未读快照时保留失败回执；紧跟错误的重建不能让窗口误判操作成功。
+    if next.error.is_none() {
+        next.error.clone_from(&unread.error);
+    }
+    if let (Some(new), Some(old)) = (&mut next.session, &unread.session)
+        && new.id == old.id
+        && new.error.is_none()
+    {
+        new.error.clone_from(&old.error);
+    }
+}
+
+pub(super) fn connect(
+    shared: Arc<Mutex<State>>,
+    wakes: Arc<Signals>,
+) -> Result<(Source, JoinHandle<()>), Error> {
+    let latest = Pending::default();
+    let source = Source::Host(latest.clone());
+    let reader = thread::Builder::new()
+        .name("Island snapshot input".into())
+        .spawn(move || {
+            let mut inbox = Inbox::default();
+            let mut pipe = io::stdin().lock();
+            loop {
+                match inbox.down(&mut pipe) {
+                    Ok(Down::Data(mut data)) => {
+                        let mut slot = latest.lock().expect("pending snapshot");
+                        if let Some(old) = &*slot {
+                            preserve_errors(&mut data.1, &old.1);
+                        }
+                        *slot = Some(data);
+                        drop(slot);
+                        let _ = wakes.service.signal();
+                    }
+                    Ok(Down::Activate(id, target)) => {
+                        let mut state = shared.lock().expect("preferences lifecycle");
+                        state.request = Some(target);
+                        state.activation = id;
+                        wakes.notify();
+                    }
+                    Ok(Down::Stop) => {
+                        shared.lock().expect("preferences lifecycle").stopped = true;
+                        wakes.notify();
+                    }
+                    Ok(Down::Bye) => return,
+                    // 宿主异常退出时管道断开；即使模态文件选择器仍打开也不遗留进程。
+                    _ => std::process::exit(1),
+                }
+            }
+        })?;
+    Ok((source, reader))
+}
 
 #[derive(Default)]
 pub(super) struct Images(HashMap<(u64, u32, u32), Arc<RenderImage>>);
@@ -98,8 +158,11 @@ impl Images {
 struct Exchange {
     commands: Vec<Command>,
     sent: u64,
+    confirmed: u64,
     last_action: u64,
+    activated: Option<u64>,
     raster: Option<Vec<Weak<Tile>>>,
+    raster_ready: bool,
     latest: Option<(u64, Snapshot, Images)>,
     closed: bool,
 }
@@ -108,38 +171,42 @@ pub(super) struct Service {
     data: Arc<Mutex<Exchange>>,
     wakes: Arc<Signals>,
     worker: Option<JoinHandle<()>>,
-    pub monitor: Option<(i32, i32)>,
 }
 
 impl Service {
-    pub fn start(factory: Arc<Factory>, wakes: Arc<Signals>) -> Result<Self, Error> {
+    pub fn start(source: Source, wakes: Arc<Signals>) -> Result<Self, Error> {
         let data = Arc::<Mutex<Exchange>>::default();
         let shared = data.clone();
         let signals = wakes.clone();
-        let (start, ready) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("Island preferences service".into())
             .spawn(move || {
-                if let Err(error) = serve(factory, &shared, &signals, start) {
+                if let Err(error) = serve(source, &shared, &signals) {
                     let mut slot = shared.lock().expect("preferences exchange");
                     slot.closed = true;
                     slot.commands.clear();
-                    let snapshot = Snapshot {
-                        error: Some(format!("偏好服务已停止：{error}").into()),
+                    let message = format!("偏好服务已停止：{error}");
+                    let mut snapshot = Snapshot {
+                        error: Some(message.clone().into()),
                         ..Default::default()
                     };
-                    slot.latest = Some((slot.sent, snapshot, Images::default()));
+                    // 宿主确认转交不等于商店已完成，断管不能伪造成功的空闲快照。
+                    Arc::make_mut(&mut snapshot.store).error = Some(message);
+                    slot.latest = Some((slot.confirmed, snapshot, Images::default()));
                     drop(slot);
                     signals.notify();
                 }
             })?;
-        // 初始显示器在首份快照前交出，使窗口设备初始化与诊断、图像解码并行。
         Ok(Self {
             data,
             wakes,
             worker: Some(worker),
-            monitor: ready.recv().unwrap_or_default(),
         })
+    }
+
+    pub fn activated(&self, id: u64) {
+        self.data.lock().expect("preferences exchange").activated = Some(id);
+        let _ = self.wakes.service.signal();
     }
 
     pub fn take(&self) -> Option<(u64, Snapshot, Images)> {
@@ -156,8 +223,18 @@ impl Service {
         self.wakes.service.signal()
     }
 
+    pub fn raster_ready(&self) -> bool {
+        std::mem::take(&mut self.data.lock().expect("preferences exchange").raster_ready)
+    }
+
     pub fn action_after(&self, through: u64) -> bool {
-        self.data.lock().expect("preferences exchange").last_action > through
+        let slot = self.data.lock().expect("preferences exchange");
+        !slot.closed && slot.last_action > through
+    }
+
+    pub fn unconfirmed(&self, through: u64) -> bool {
+        let slot = self.data.lock().expect("preferences exchange");
+        !slot.closed && slot.sent > through
     }
 
     pub fn send(&self, command: Command) -> Result<u64, Error> {
@@ -215,57 +292,57 @@ impl Drop for Service {
     }
 }
 
-fn serve(
-    factory: Arc<Factory>,
-    data: &Mutex<Exchange>,
-    wakes: &Signals,
-    start: mpsc::SyncSender<Option<(i32, i32)>>,
-) -> Result<(), Error> {
-    let _apartment = Apartment::init()?;
-    let mut backend = factory();
-    let _ = start.send(backend.monitor_point());
-    let mut failure = None;
-    let mut store_failure = None;
+fn serve(mut source: Source, data: &Mutex<Exchange>, wakes: &Signals) -> Result<(), Error> {
+    let _apartment = crate::native::Apartment::init()?;
     let mut renderer = None;
     let mut images = Images::default();
     let mut visible = Vec::new();
+    let mut pending = 0;
     loop {
-        // 取走整批命令时固定确认序号；处理期间新入队的编辑只能由下一份快照确认。
-        let (commands, through, raster, closed) = {
+        let mut update = match &source {
+            Source::Host(latest) => latest.lock().expect("pending snapshot").take().map(|v| *v),
+            #[cfg(test)]
+            Source::Fixture(_) => None,
+        };
+        // 仅一批在途，等待回执期间继续合并视口和同字段编辑。关窗时最后一批紧跟前一批。
+        let (commands, through, raster, activated, closed) = {
             let mut slot = data.lock().expect("preferences exchange");
+            if let Some((serial, _)) = &update {
+                slot.confirmed = *serial;
+            }
             (
-                std::mem::take(&mut slot.commands),
+                if pending == slot.confirmed || slot.closed {
+                    std::mem::take(&mut slot.commands)
+                } else {
+                    Vec::new()
+                },
                 slot.sent,
                 slot.raster.take(),
+                slot.activated.take(),
                 slot.closed,
             )
         };
-        if commands.iter().any(|c| {
-            !matches!(
-                c,
-                Command::VisibleChannels(_)
-                    | Command::Store(Action::Visible(_) | Action::Screenshot(_))
-            )
-        }) {
-            failure = None;
+        if let Some(id) = activated {
+            Up::Activated(id).send()?;
         }
-        for command in commands {
-            let store = matches!(&command, Command::Store(action) if !action.quiet());
-            if let Command::Store(Action::Visible(ids)) = &command {
+        for command in &commands {
+            if let Command::Store(Action::Visible(ids)) = command {
                 visible.clone_from(ids);
             }
-            let result = match command {
-                Command::Accessibility => {
-                    crate::open_path("ms-settings:easeofaccess-visualeffects".as_ref())
-                        .map_err(|err| err.to_string())
+        }
+        match &mut source {
+            Source::Host(_) => {
+                if !commands.is_empty() {
+                    Up::Batch(through, commands).send()?;
+                    pending = through;
                 }
-                other => backend.command(other),
-            };
-            // 转交失败不能被同批或后到的无关错误覆盖，也不能误认上一次安装回执。
-            if store {
-                store_failure = result.err();
-            } else if let Err(error) = result {
-                failure = Some(Arc::from(error));
+            }
+            #[cfg(test)]
+            Source::Fixture(backend) => {
+                for command in commands {
+                    backend.command(command).unwrap();
+                }
+                update = Some((through, backend.snapshot()));
             }
         }
         // 关窗前的最后一次失焦仍须提交，服务析构随后释放选择及订阅。
@@ -281,39 +358,23 @@ fn serve(
                     tile.draw(&mut renderer);
                 }
             }
+            data.lock().expect("preferences exchange").raster_ready = true;
+            wakes.notify();
         }
-        let mut snapshot = backend.snapshot();
-        if let Some(error) = &store_failure {
-            Arc::make_mut(&mut snapshot.store).error = Some(error.clone());
-        }
-        if failure.is_some() {
-            snapshot.error.clone_from(&failure);
-        }
-        images = images.prepare(&snapshot, &visible);
-        let next_images = Images(images.0.clone());
-        let mut slot = data.lock().expect("preferences exchange");
-        // 合并未读快照时保留失败回执；紧跟错误的重建不能让窗口误判操作成功。
-        if let Some((_, unread, _)) = &slot.latest {
-            if snapshot.error.is_none() {
-                snapshot.error.clone_from(&unread.error);
+        if let Some((serial, mut snapshot)) = update.take() {
+            images = images.prepare(&snapshot, &visible);
+            let next_images = Images(images.0.clone());
+            let mut slot = data.lock().expect("preferences exchange");
+            if let Some((_, unread, _)) = &slot.latest {
+                preserve_errors(&mut snapshot, unread);
             }
-            if let (Some(new), Some(old)) = (&mut snapshot.session, &unread.session)
-                && new.id == old.id
-                && new.error.is_none()
-            {
-                new.error.clone_from(&old.error);
-            }
+            let previous = slot.latest.replace((serial, snapshot, next_images));
+            drop(slot);
+            drop(previous);
+            wakes.notify();
         }
-        let previous = slot.latest.replace((through, snapshot, next_images));
-        drop(slot);
-        drop(previous);
-        wakes.notify();
-
-        let borrowed = backend.handles();
-        let mut handles = vec![wakes.service.handle()];
-        handles.extend(borrowed.iter().map(|h| HANDLE(h.as_raw_handle())));
-        // SAFETY: 后端在等待期间被不可变借用；预览超时和撤销到期也由事件通知。
-        if unsafe { WaitForMultipleObjects(&handles, false, INFINITE) } == WAIT_FAILED {
+        // SAFETY: UI 和管道读取线程共享此事件，Service 退出后才释放。
+        if unsafe { WaitForSingleObject(wakes.service.handle(), INFINITE) } == WAIT_FAILED {
             return Err(windows::core::Error::from_thread().into());
         }
     }

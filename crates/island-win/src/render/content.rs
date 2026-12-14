@@ -16,6 +16,7 @@ use island_core::{
     },
 };
 use std::{
+    cell::OnceCell,
     collections::HashMap,
     f32::consts::TAU,
     io::{Cursor, Write},
@@ -117,10 +118,30 @@ pub(super) struct Layers {
     pub groups: u32,
     // 每个连通分量至少占一个 Blob，换桶时只重建 GPU 资源，不再为目标列表分配堆内存。
     pub(super) targets: [Option<ID2D1Bitmap1>; MAX_CLUSTER_BLOBS],
-    pub(super) scratch: ID2D1Bitmap1,
+    pub(super) scratch: OnceCell<ID2D1Bitmap1>,
 }
 
 impl Layers {
+    pub(super) fn scratch(&self, dc: &ID2D1DeviceContext) -> Result<&ID2D1Bitmap1> {
+        // 普通文字与图形直接画到内容层。只有模糊过渡和离屏预览合成需要第二张整桶位图。
+        if let Some(bitmap) = self.scratch.get() {
+            return Ok(bitmap);
+        }
+        // SAFETY: 当前内容层与临时位图共用同一设备、像素尺寸和 DPI，均仅在绘制线程访问。
+        let bitmap = unsafe {
+            let target = self.target(0);
+            let (mut x, mut y) = (0., 0.);
+            target.GetDpi(&mut x, &mut y);
+            dc.CreateBitmap(
+                target.GetPixelSize(),
+                None,
+                0,
+                &props(x / 96., D2D1_BITMAP_OPTIONS_TARGET),
+            )?
+        };
+        Ok(self.scratch.get_or_init(|| bitmap))
+    }
+
     pub fn target(&self, group: usize) -> &ID2D1Bitmap1 {
         self.targets[group]
             .as_ref()
@@ -185,17 +206,11 @@ impl Layers {
                     )),
                 )?);
             }
-            let scratch = dc.CreateBitmap(
-                D2D_SIZE_U { width, height },
-                None,
-                0,
-                &props(scale, D2D1_BITMAP_OPTIONS_TARGET),
-            )?;
             Ok(Self {
                 view,
                 groups: count,
                 targets,
-                scratch,
+                scratch: OnceCell::new(),
             })
         }
     }
@@ -1048,7 +1063,8 @@ impl Painter {
         // content target. Blur is applied before the fixed screen-space digit mask.
         unsafe {
             let effect = if c.blur > 0. {
-                self.dc.SetTarget(&layers.scratch);
+                let scratch = layers.scratch(&self.dc)?;
+                self.dc.SetTarget(scratch);
                 self.dc.Clear(None);
                 let draw = self.primitive(&c, r);
                 let flush = self.dc.Flush(None, None);
@@ -1059,7 +1075,7 @@ impl Painter {
                     D2D1_PROPERTY_TYPE_FLOAT,
                     &c.blur.to_ne_bytes(),
                 )?;
-                Some(self.blur.GetOutput()?)
+                Some((self.blur.GetOutput()?, scratch))
             } else {
                 None
             };
@@ -1102,8 +1118,8 @@ impl Painter {
                     pushed += 1;
                 }
             }
-            let result = if let Some(output) = &effect {
-                self.blur.SetInput(0, &layers.scratch, true);
+            let result = if let Some((output, scratch)) = &effect {
+                self.blur.SetInput(0, *scratch, true);
                 self.dc.PushAxisAlignedClip(
                     &rect(r.outset(3. * c.blur + 1.)),
                     D2D1_ANTIALIAS_MODE_ALIASED,

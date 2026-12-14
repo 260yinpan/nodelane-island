@@ -11,8 +11,8 @@ BEGIN
         BEGIN
             VALUE "FileDescription", "Island"
             VALUE "FileVersion", "@VERSION@"
-            VALUE "InternalName", "island"
-            VALUE "OriginalFilename", "island.exe"
+            VALUE "InternalName", "@BINARY@"
+            VALUE "OriginalFilename", "@BINARY@.exe"
             VALUE "ProductName", "Island"
             VALUE "ProductVersion", "@VERSION@"
         END

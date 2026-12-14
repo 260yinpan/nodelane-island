@@ -145,13 +145,16 @@ try {
     }
     Assert-Rejected 'ZIP SHA-256 mismatch.' -Sha256 ('0' * 64)
     # 独占失败必须在移动旧目录之前返回，不能把仍在使用的程序移到备份位置。
-    $busy = [IO.File]::OpenRead("$target\island.exe")
-    try {
-        & $switch @trust -Destination $target -Archive $Archive -Sha256 $new
-        throw 'Replaced a busy installation.'
-    } catch {
-        if (($_.Exception.GetBaseException().HResult -band 0xffff) -ne 32) { throw }
-    } finally { $busy.Dispose() }
+    foreach ($exe in 'island.exe', 'island-preferences.exe') {
+        if (![IO.File]::Exists("$target\$exe")) { continue }
+        $busy = [IO.File]::OpenRead("$target\$exe")
+        try {
+            & $switch @trust -Destination $target -Archive $Archive -Sha256 $new
+            throw 'Replaced a busy installation.'
+        } catch {
+            if (($_.Exception.GetBaseException().HResult -band 0xffff) -ne 32) { throw }
+        } finally { $busy.Dispose() }
+    }
     if ($Unsigned) {
         # 分别模拟已签清单和清单失真的已签映像；后者复用随包的 Microsoft 签名 CRT。
         $manifest = [IO.File]::ReadAllText("$target\manifest.json")
@@ -201,6 +204,19 @@ try {
         $zip = [IO.Compression.ZipFile]::Open($corrupt, 'Update')
         try { $zip.GetEntry($victim).Delete() } finally { $zip.Dispose() }
         Assert-Rejected 'Package file count mismatch.' -Package $corrupt -Sha256 (Get-FileHash -LiteralPath $corrupt).Hash
+        # 即使删掉文件并同步改写摘要表，双进程布局仍然必须带偏好程序。
+        [IO.File]::Copy((Get-Item -LiteralPath $Archive).FullName, $corrupt, $true)
+        $zip = [IO.Compression.ZipFile]::Open($corrupt, 'Update')
+        try {
+            $zip.GetEntry('island-preferences.exe').Delete()
+            $reader = [IO.StreamReader]::new($zip.GetEntry('manifest.json').Open())
+            try { $manifest = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
+            $manifest.sha256.PSObject.Properties.Remove('island-preferences.exe')
+            $zip.GetEntry('manifest.json').Delete()
+            $writer = [IO.StreamWriter]::new($zip.CreateEntry('manifest.json').Open())
+            try { $writer.Write(($manifest | ConvertTo-Json -Depth 3)) } finally { $writer.Dispose() }
+        } finally { $zip.Dispose() }
+        Assert-Rejected 'Missing package file: island-preferences.exe' -Package $corrupt -Sha256 (Get-FileHash -LiteralPath $corrupt).Hash
     } else {
         Assert-Rejected 'Unsigned packages cannot replace a signed installation.' -Mode @{Unsigned = $true}
         Assert-Rejected 'ZIP catalog publisher mismatch.' -Mode @{CertificateThumbprint = '0' * 40}

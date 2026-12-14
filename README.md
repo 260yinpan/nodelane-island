@@ -15,10 +15,10 @@ git submodule update --init -- third_party/luajit
 ## 正式宿主
 
 ```powershell
-cargo build --release --locked -p island --bin island
+cargo build --release --locked -p island -p island-preferences --bin island --bin island-preferences
 ```
 
-`island.exe` 仅支持无参数启动或 `--stats`（帧统计覆盖层）。运行时需要同目录的 `lua51.dll`。
+`island.exe` 仅支持无参数启动或 `--stats`（帧统计覆盖层）。同目录放置 `lua51.dll` 和同一构建的 `island-preferences.exe`。后者仅在打开偏好时启动，关窗退出。
 
 ## 安装与更新插件
 
@@ -51,7 +51,7 @@ cargo tree --locked --workspace -e normal --depth 1 --no-dedupe
 
 ## Release 自检与测量
 
-在 `--` 前加 `--features dev-tools`。开发版与正式版默认写入同一个 `target/release/island.exe`，制作发行包前应重新运行正式构建命令。
+在 `--` 前加 `--features dev-tools`。测试偏好前先按正式构建命令生成配套进程。开发版与正式版默认写入同一个 `target/release/island.exe`，制作发行包前应重新运行正式构建命令。
 
 ```powershell
 cargo run --release --locked -p island --features dev-tools -- --demo

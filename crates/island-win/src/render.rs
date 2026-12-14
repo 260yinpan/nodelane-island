@@ -13,7 +13,7 @@ use island_core::{
     scene::{Anchor, BlobId, Cluster, Frame, MAX_CLUSTER_BLOBS},
 };
 use navigation::{MenuCache, Overlay};
-pub(crate) use preview::PreviewRenderer;
+pub use preview::PreviewRenderer;
 use std::slice;
 #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
 use std::time::{Duration, Instant};
@@ -37,7 +37,7 @@ use windows::{
 };
 
 // 将 D2D/WIC 的预乘 BGRA 转为直通透明度，保持通道顺序。
-pub(crate) fn unpremultiply(bgra: &mut [u8]) {
+pub fn unpremultiply(bgra: &mut [u8]) {
     for pixel in bgra.as_chunks_mut::<4>().0 {
         let a = u16::from(pixel[3]);
         if (1..255).contains(&a) {
@@ -122,7 +122,7 @@ impl Pipeline {
                     None,
                     D3D_DRIVER_TYPE_HARDWARE,
                     Default::default(),
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED,
                     Some(&[D3D_FEATURE_LEVEL_11_0]),
                     D3D11_SDK_VERSION,
                     Some(out),
@@ -395,6 +395,12 @@ impl Renderer {
             for (ci, c) in frame.clusters.iter().enumerate() {
                 let i = self.next[ci];
                 let s = &mut self.pool[i];
+                // 末帧即便复用上一帧的光栅，也要释放本轮动效的临时位图。
+                if c.settled
+                    && let Some(layers) = s.buffers.as_mut().and_then(|b| b.layers.as_mut())
+                {
+                    layers.scratch.take();
+                }
                 let same = s
                     .members
                     .iter()
@@ -485,10 +491,35 @@ impl Renderer {
         }
         self.stats_chain = submitted;
         std::mem::swap(&mut self.next, &mut self.order);
-        while self.pool.len() > self.order.len() + 4 {
+        // 运动中保留分裂/融合所需的热池。静止只留一条小链，三张 BGRA 后备缓冲合计至多 3 MiB。
+        let settled = stage.is_settled() && !stage.capturing();
+        let spare = if settled {
+            usize::from(!self.order.is_empty())
+        } else {
+            4
+        };
+        while self.pool.len() > self.order.len() {
             let idle = (0..self.pool.len())
-                .rfind(|i| !self.order.contains(i))
+                .filter(|i| !self.order.contains(i))
+                .max_by_key(|&i| {
+                    let (w, h) = self.pool[i].size;
+                    u64::from(w) * u64::from(h)
+                })
                 .expect("pool contains more surfaces than active clusters");
+            let (w, h) = self.pool[idle].size;
+            if self.pool.len() <= self.order.len() + spare
+                && (!settled || u64::from(w) * u64::from(h) <= 256 * 1024)
+            {
+                if settled
+                    && let Some(layers) = self.pool[idle]
+                        .buffers
+                        .as_mut()
+                        .and_then(|b| b.layers.as_mut())
+                {
+                    layers.scratch.take();
+                }
+                break;
+            }
             self.pool.swap_remove(idle);
             // swap_remove moved the previous last surface into the vacant slot.
             if let Some(i) = self.order.iter_mut().find(|i| **i == self.pool.len()) {

@@ -211,6 +211,42 @@ fn install_probe(dir: &Path, root: &Path) -> Result<Vec<u8>> {
 }
 
 #[test]
+fn gallery_reloads_from_cache_without_retaining_previous_pixels() -> Result<()> {
+    let Some(dir) = isolated_installation()? else {
+        return Ok(());
+    };
+    let (routes, writers) = crate::plugins::preferences::connect(PluginRouter::default())?;
+    let mut state = State::new(&routes, &writers.config, || {})?;
+    // 两页共用一张 1×1 GIF 的签名摘要。翻回时仍能从缓存解码，但不应保留旧页的像素。
+    let gif =
+        b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
+    fs::create_dir_all(&state.cache)?;
+    fs::write(state.cache.join(package::sha256(gif)), gif)?;
+    fs::create_dir(dir.join("probe.store"))?;
+    fs::write(
+        dir.join("probe.store/screenshots.json"),
+        r#"[{"url":"https://example.org/a.gif","alt":"a"},{"url":"https://example.org/b.gif","alt":"b"}]"#,
+    )?;
+    let entry = dir.join("probe.lua");
+    fs::write(
+        &entry,
+        "--[[\n==IslandPlugin==\n@id probe\n@name Probe\n@version 1.0.0\n@api 1\n==/IslandPlugin==\n]]",
+    )?;
+    let candidate = Candidate::local(
+        &package::pack(&entry, &[7; 32], |_| Ok(gif.to_vec()))?,
+        "QA",
+    )?;
+    let item = candidate.item(None);
+    state.open(candidate, item, None);
+    for i in [0, 1, 0] {
+        state.screenshot(i);
+        let shots = &state.detail.as_ref().unwrap().item.screenshots;
+        assert!(shots[i].image.is_some() && shots[1 - i].image.is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn failed_lookups_keep_their_cache_and_do_not_block_other_updates() -> Result<()> {
     use test_server::{index, reply, server};
     let Some(dir) = isolated_installation()? else {

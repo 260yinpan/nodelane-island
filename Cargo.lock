@@ -2605,6 +2605,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "island-preferences"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "gpui-base",
+ "gpui-component",
+ "gpui-kit-assets",
+ "gpui-pre",
+ "gpui-pre-windows",
+ "image",
+ "island-core",
+ "island-win",
+ "tracing",
+ "windows 0.62.2",
+]
+
+[[package]]
 name = "island-script"
 version = "0.1.0"
 dependencies = [
@@ -2632,14 +2650,8 @@ dependencies = [
 name = "island-win"
 version = "0.1.0"
 dependencies = [
- "async-channel",
- "gpui-base",
- "gpui-component",
- "gpui-kit-assets",
- "gpui-pre",
- "gpui-pre-windows",
- "image",
  "island-core",
+ "regex",
  "thiserror 2.0.21",
  "tracing",
  "unicode-segmentation",

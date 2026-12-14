@@ -115,6 +115,7 @@ try {
     $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
     if ($LASTEXITCODE) { throw '无法读取 workspace 版本。' }
     $product = $metadata.packages | Where-Object name -eq 'island'
+    $preferences = $metadata.packages | Where-Object name -eq 'island-preferences'
     $version = $product.version
     $scriptId = ($metadata.packages | Where-Object name -eq 'island-script').id
     # 固定最终 rustc 参数，路径含空格也作为单个参数。PDB 仍保留在构建机，PE 只记录文件名。
@@ -127,7 +128,7 @@ try {
     # 选了随包插件才构建校验工具，与宿主共用本次构建的版本和编译参数。
     $extraTargets = @()
     if ($pluginPaths.Count) { $extraTargets = '--bin', 'island-cli' }
-    $messages = cargo build --release --locked --message-format=json-render-diagnostics -p island --bin island @extraTargets
+    $messages = cargo build --release --locked --message-format=json-render-diagnostics -p island -p island-preferences --bin island --bin island-preferences @extraTargets
     if ($LASTEXITCODE) { throw '生产构建失败。' }
 
     # 只认本次构建报告（包括 Cargo 判定可复用的产物），不扫描输出目录或 PATH。
@@ -135,10 +136,10 @@ try {
     foreach ($message in ($messages | ConvertFrom-Json)) {
         if ($message.reason -eq 'compiler-artifact') {
             if ($message.features -contains 'dev-tools') { throw "生产构建启用了 dev-tools：$($message.package_id)" }
-            if ($message.target.name -in 'island', 'island-cli', 'island_script', 'island_win' -and $message.profile.debug_assertions) {
+            if ($message.target.name -in 'island', 'island-preferences', 'island-cli', 'island_script', 'island_win' -and $message.profile.debug_assertions) {
                 throw "生产构建启用了调试断言及开发入口：$($message.package_id)"
             }
-            if ($message.package_id -ceq $product.id -and $message.target.kind -contains 'bin') {
+            if ($message.package_id -cin @($product.id, $preferences.id) -and $message.target.kind -contains 'bin') {
                 $binaries["$($message.target.name).exe"] = $message.executable
             }
         } elseif ($message.reason -eq 'build-script-executed' -and $message.package_id -eq $scriptId) {
@@ -148,9 +149,11 @@ try {
             $binaries['lua51.dll'] = Join-Path $link[0].Substring(7) 'lua51.dll'
         }
     }
-    if (!$binaries['island.exe']) { throw 'Cargo 未报告产物：island.exe' }
-    $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($binaries['island.exe'])
-    if ($info.FileVersion -cne $version -or $info.ProductVersion -cne $version) { throw "宿主版本应为 $version。" }
+    foreach ($name in 'island.exe', 'island-preferences.exe') {
+        if (!$binaries[$name]) { throw "Cargo 未报告产物：$name" }
+        $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($binaries[$name])
+        if ($info.FileVersion -cne $version -or $info.ProductVersion -cne $version) { throw "$name 版本应为 $version。" }
+    }
 
     $files = [Collections.Generic.List[string]]::new()
     $verified = @{}
@@ -186,7 +189,7 @@ try {
     if (!$? -or !(Get-Item -LiteralPath "$stage\THIRD-PARTY-NOTICES.txt").Length) { throw '第三方许可生成失败或为空。' }
     $files.Add('THIRD-PARTY-NOTICES.txt')
 
-    foreach ($name in 'island.exe', 'lua51.dll') {
+    foreach ($name in 'island.exe', 'island-preferences.exe', 'lua51.dll') {
         $dest = Join-Path $stage $name
         if (!$binaries[$name]) { throw "Cargo 未报告产物：$name" }
         [IO.File]::Copy($binaries[$name], $dest)
@@ -203,6 +206,7 @@ try {
                          else { (Get-FileHash -LiteralPath (Join-Path $stage $name) -Algorithm SHA256).Hash }
     }
     $manifest = [ordered]@{
+        layout = 2
         version = $version
         target = 'x86_64-pc-windows-msvc'
         signer = if ($Unsigned) { 'UNSIGNED' } else { $CertificateThumbprint.ToUpperInvariant() }

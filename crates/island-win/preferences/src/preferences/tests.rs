@@ -1,12 +1,13 @@
 //! 在独占桌面驱动真实 GPUI 窗口，不读取本机配置、凭据或插件。
 mod data;
 
-use super::{Backend, Command, Error, Panel, Preferences, Snapshot, Target, ui::*};
+use super::{Backend, Error, Panel, Preferences, Target, ui::*};
 use gpui::{
     Context, Div, Entity, EntityInputHandler, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent,
     MouseUpEvent, PlatformInput, Window, div, point, prelude::*, px,
 };
 use gpui_component::{Disableable, WindowExt, button::ButtonVariants, input::InputState};
+use island_core::prefs::window::{Command, Snapshot};
 use island_core::prefs::{
     ActionId, PrefsActionEvent, SettingValue, store::Action, window::ChannelEdit,
 };
@@ -192,9 +193,9 @@ fn idle(prefs: &Preferences) {
     };
     let mut journal = drive(prefs, |_, _, cx| cx.foreground_journal().collector());
     let start = drive(prefs, draws);
-    let cpu = crate::probe::process_cpu().unwrap();
+    let cpu = island_win::process_cpu().unwrap();
     thread::sleep(Duration::from_secs(1));
-    let used = crate::probe::process_cpu().unwrap() - cpu;
+    let used = island_win::process_cpu().unwrap() - cpu;
     let delta = drive(prefs, draws) - start;
     let events = journal.collect_unseen();
     let signals = events
@@ -582,6 +583,28 @@ fn discard_uses_the_current_close_action_only_for_the_confirmed_draft() {
                 Ok(Command::Action { event, .. }) if event.id == ActionId::Inline(2)));
         }
     }
+}
+
+#[test]
+#[ignore = "私有桌面检查关窗等待中的二次唤起"]
+fn activation_during_close_waits_for_the_edit_and_opens_the_target() {
+    let (prefs, rx) = window(Target::Diagnostic("clock".into()));
+    action(&prefs, "pending");
+    assert!(!drive(&prefs, |p, w, cx| p.should_close(w, cx)));
+    prefs.open(Target::Diagnostic("timer".into())).unwrap();
+    settle(&prefs);
+    assert!(drive(&prefs, |p, _, _| p.pending_actions()
+        && p.detail.as_ref().is_some_and(|d| &*d.id == "clock")));
+    rx.try_iter().for_each(drop);
+    action(&prefs, "done");
+    assert!(
+        rx.try_iter()
+            .any(|c| matches!(c, Command::Select(Some(id)) if &*id == "timer"))
+    );
+    assert!(drive(&prefs, |p, _, _| p
+        .detail
+        .as_ref()
+        .is_some_and(|d| d.diagnostics && &*d.id == "timer")));
 }
 
 #[test]

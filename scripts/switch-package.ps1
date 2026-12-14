@@ -103,14 +103,21 @@ try {
         $zip.Dispose()
     }
     $manifest = [IO.File]::ReadAllText("$stage\manifest.json") | ConvertFrom-Json
-    if ($manifest.target -ne 'x86_64-pc-windows-msvc' -or $manifest.signer -ne $signer -or
-        !$manifest.version -or $manifest.version -cne [Diagnostics.FileVersionInfo]::GetVersionInfo("$stage\island.exe").ProductVersion) {
+    # 拆分前的签名清单没有 layout，允许按原布局回退。新布局必须成对安装两个同版 EXE。
+    $required = @('island.exe', 'lua51.dll', 'vcruntime140.dll', 'THIRD-PARTY-NOTICES.txt')
+    if ($manifest.PSObject.Properties['layout']) {
+        if ($manifest.layout -ne 2) { throw 'Unsupported package layout.' }
+        $required += 'island-preferences.exe'
+    }
+    if ($manifest.target -ne 'x86_64-pc-windows-msvc' -or $manifest.signer -ne $signer -or !$manifest.version) {
         throw 'Package version, architecture or publisher mismatch.'
     }
-    $required = @('island.exe', 'lua51.dll', 'vcruntime140.dll', 'THIRD-PARTY-NOTICES.txt')
     $listed = @($manifest.sha256.PSObject.Properties.Name)
     foreach ($name in $required) {
         if ($name -cnotin $listed) { throw "Missing package file: $name" }
+        if ($name -like '*.exe' -and $manifest.version -cne [Diagnostics.FileVersionInfo]::GetVersionInfo("$stage\$name").ProductVersion) {
+            throw 'Package version, architecture or publisher mismatch.'
+        }
     }
     # 只从实际目录枚举路径；清单中的路径不可用来访问暂存目录以外的文件。
     $payload = @(Get-ChildItem -LiteralPath $stage -Recurse -File -Force | Where-Object FullName -ne "$stage\manifest.json")
@@ -157,6 +164,9 @@ try {
     if ($replace) {
         # 已运行的映像不允许独占打开；绝不替用户结束进程或混合两版 DLL。
         [IO.File]::Open("$target\island.exe", 'Open', 'ReadWrite', 'None').Dispose()
+        if ([IO.File]::Exists("$target\island-preferences.exe")) {
+            [IO.File]::Open("$target\island-preferences.exe", 'Open', 'ReadWrite', 'None').Dispose()
+        }
         [IO.Directory]::Move($target, $backup)
     }
     try {

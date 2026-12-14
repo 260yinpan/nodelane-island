@@ -31,8 +31,8 @@ function Read-Text($path) {
     return $text.TrimEnd()
 }
 
-# metadata 的工作区特性包含测试依赖。仅用它定位源码；发行图只取宿主的 normal 边。
-$tree = Read-Tool cargo "tree --offline --locked --color never --target $target -e normal --prefix none --format `"{p} [{f}]`" -p island"
+# metadata 的工作区特性包含测试依赖。仅用它定位源码；发行图取两个 EXE 的 normal 边。
+$tree = Read-Tool cargo "tree --offline --locked --color never --target $target -e normal --prefix none --format `"{p} [{f}]`" -p island -p island-preferences"
 $wanted = @{}
 foreach ($line in $tree -split '\r?\n') {
     if (!$line) { continue }
@@ -48,7 +48,7 @@ foreach ($p in $metadata.packages) {
     if (!$wanted.ContainsKey($id)) { continue }
     if (!$wanted[$id]) { throw "Ambiguous package: $id" }
     $wanted[$id] = $false
-    if ($metadata.workspace_members -contains $p.id -and $p.name -in 'island', 'island-core', 'island-script', 'island-win') { continue }
+    if ($metadata.workspace_members -contains $p.id -and $p.name -in 'island', 'island-core', 'island-script', 'island-win', 'island-preferences') { continue }
     if ($p.source -ne 'registry+https://github.com/rust-lang/crates.io-index' -or !$p.license) {
         throw "Review package source and license: $id"
     }

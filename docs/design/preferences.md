@@ -4,7 +4,7 @@
 
 ## 设计令牌
 
-宿主页、Header 设置与 `island.prefs` 业务页共用[基础组件](../../crates/island-win/src/preferences/ui.rs)与[表单控件](../../crates/island-win/src/preferences/form/controls.rs)。固定值在 [ui/tokens.rs](../../crates/island-win/src/preferences/ui/tokens.rs) 定义，颜色、状态和投影由 [ui/appearance.rs](../../crates/island-win/src/preferences/ui/appearance.rs) 随系统主题更新。尺寸均为 DIP。
+宿主页、Header 设置与 `island.prefs` 业务页共用[基础组件](../../crates/island-win/preferences/src/preferences/ui.rs)与[表单控件](../../crates/island-win/preferences/src/preferences/form/controls.rs)。固定值在 [ui/tokens.rs](../../crates/island-win/preferences/src/preferences/ui/tokens.rs) 定义，颜色、状态和投影由 [ui/appearance.rs](../../crates/island-win/preferences/src/preferences/ui/appearance.rs) 随系统主题更新。尺寸均为 DIP。
 
 | 令牌 | 用途与基准 |
 | --- | --- |

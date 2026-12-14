@@ -1,37 +1,23 @@
-//! GPUI 只在窗口打开期间运行。宿主入口只投递目标，后台服务合并快照。
-mod channel_card;
-mod channels;
-mod environment;
-mod form;
-mod installed;
-mod market;
-mod navigation;
-mod overview;
-mod panel;
-mod preview;
-mod service;
-mod sources;
-mod store_detail;
-#[cfg(test)]
-mod tests;
-mod ui;
+//! 宿主只在开窗期间持有一个子进程和一个 Backend；UI 入口永远不读写管道。
+mod wire;
 
-use crate::{Error, named_objects::Event, native, notification_icon};
-use gpui::{prelude::*, *};
-use island_core::prefs::window::{Command, Snapshot, Target};
-use panel::Panel;
-use service::Service;
+use crate::{Error, named_objects::Event, notification_icon};
+use island_core::prefs::{
+    store::Action,
+    window::{Command, Snapshot, Target},
+};
 use std::{
-    os::windows::{ffi::OsStringExt, io::BorrowedHandle},
-    rc::Rc,
-    sync::{Arc, Mutex},
+    os::windows::{
+        ffi::OsStringExt,
+        io::{AsRawHandle, BorrowedHandle},
+    },
+    process::{Child, Stdio},
+    sync::{Arc, Mutex, mpsc},
     thread::{self, JoinHandle},
 };
-use ui::layout;
 use windows::{
     Win32::{
-        Foundation::POINT,
-        Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint},
+        Foundation::{HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT},
         System::Threading::*,
         UI::WindowsAndMessaging::{
             AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId,
@@ -40,14 +26,12 @@ use windows::{
     core::{Owned, PWSTR},
 };
 
-// 预览和插件图标都是预乘 BGRA。GPUI 自行预乘，虽借用 RgbaImage 存储，仍按 BGRA 读取。
-fn render_image(width: u32, height: u32, mut bgra: Vec<u8>) -> Option<Arc<RenderImage>> {
-    crate::render::unpremultiply(&mut bgra);
-    let buffer = image::RgbaImage::from_raw(width, height, bgra)?;
-    Some(Arc::new(RenderImage::new([image::Frame::new(buffer)])))
-}
+pub use crate::{
+    native::{Apartment, Display, init_desktop, reduced_motion},
+    render::{PreviewRenderer, unpremultiply},
+};
+pub use wire::Inbox;
 
-/// 每次开窗在后台线程新建一个连接。snapshot 排空已就绪的通知并交出最新值。
 pub trait Backend: Send {
     fn snapshot(&mut self) -> Snapshot;
     fn command(&mut self, command: Command) -> Result<(), String>;
@@ -58,117 +42,135 @@ pub trait Backend: Send {
 }
 
 type Factory = dyn Fn() -> Box<dyn Backend> + Send + Sync;
+type Bounds = ((f32, f32), (f32, f32));
+
+pub enum Down {
+    Start(String, Target, Option<(i32, i32)>, Option<Bounds>),
+    Data(Box<(u64, Snapshot)>),
+    Activate(u64, Target),
+    Stop,
+    Bye,
+}
+
+pub enum Up {
+    Batch(u64, Vec<Command>),
+    Activated(u64),
+    Closed(Option<Bounds>),
+}
 
 #[derive(Default)]
 struct State {
     stopped: bool,
     worker: Option<JoinHandle<()>>,
-    signals: Option<Arc<Signals>>,
+    wake: Option<Arc<Event>>,
+    child: Option<Child>,
+    serial: u64,
     request: Option<Target>,
-    bounds: Option<Bounds<Pixels>>,
-    #[cfg(test)]
-    observer: Option<tests::Observer>,
+    bounds: Option<Bounds>,
 }
 
-struct Signals {
-    ui: async_channel::Sender<()>,
-    service: Event,
-}
+#[derive(Default)]
+struct Shared(Mutex<State>);
 
-impl Signals {
-    fn notify(&self) {
-        // 容量一的通道只表示“有更新”，目标与快照各自保留最新值。
-        let _ = self.ui.try_send(());
+impl Shared {
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.0.lock().expect("preferences lifecycle")
     }
 }
 
 pub struct Preferences {
     factory: Arc<Factory>,
-    state: Arc<Mutex<State>>,
+    shared: Arc<Shared>,
 }
 
 impl Preferences {
     pub fn new(factory: impl Fn() -> Box<dyn Backend> + Send + Sync + 'static) -> Self {
         Self {
             factory: Arc::new(factory),
-            state: Arc::default(),
+            shared: Arc::default(),
         }
     }
 
     pub fn open(&self, target: Target) -> Result<(), Error> {
-        let mut state = self.state.lock().expect("preferences lifecycle");
+        let mut state = self.shared.lock();
         if state.stopped {
-            return Err(Error::Check("preferences are shutting down"));
+            return Err(Error::Check("偏好窗口正在关闭"));
         }
-        if let Some(signals) = state.signals.clone() {
+        if state.wake.is_some() {
             if state.request.is_none() || target != Target::Home {
                 state.request = Some(target);
             }
-            signals.notify();
-            return Ok(());
+            state.serial += 1;
+            return state.wake.as_ref().expect("active worker").signal();
         }
-        let (ui, rx) = async_channel::bounded(1);
-        let signals = Arc::new(Signals {
-            ui,
-            service: Event::auto_reset(None)?,
-        });
-        let shared = self.state.clone();
-        let wakes = signals.clone();
+        let wake = Arc::new(Event::auto_reset(None)?);
+        let shared = self.shared.clone();
         let factory = self.factory.clone();
+        let event = wake.clone();
         state.worker = Some(
             thread::Builder::new()
                 .name("Island preferences".into())
                 .spawn(move || {
-                    #[cfg(test)]
-                    let _desktop = tests::private_desktop().expect("isolated preferences desktop");
                     let mut target = target;
                     loop {
-                        if let Err(error) = run(
-                            shared.clone(),
-                            wakes.clone(),
-                            rx.clone(),
-                            factory.clone(),
-                            target,
-                        ) {
-                            tracing::error!(%error, "偏好窗口已关闭");
+                        if let Err(error) = serve(&shared, &event, &*factory, target) {
+                            tracing::error!(%error, "偏好进程已停止");
                         }
-                        // 关窗途中收到直达请求时，先释放旧会话和设备，再重开。
-                        let mut state = shared.lock().expect("preferences lifecycle");
+                        // 只有 GPUI 已经消费的直达请求才会清除；关窗途中收到的请求交给下一代。
+                        let mut state = shared.lock();
                         if !state.stopped
                             && let Some(next) = state.request.take()
                         {
                             target = next;
                             continue;
                         }
-                        state.signals = None;
+                        state.wake = None;
                         state.worker = None;
                         break;
                     }
                 })?,
         );
-        state.signals = Some(signals);
+        state.wake = Some(wake);
         Ok(())
     }
 
     pub fn refresh(&self) {
-        if let Some(signals) = &self.state.lock().expect("preferences lifecycle").signals {
-            let _ = signals.service.signal();
+        if let Some(wake) = &self.shared.lock().wake {
+            let _ = wake.signal();
         }
     }
 
     pub fn shutdown(&self) -> Result<(), Error> {
         let worker = {
-            let mut state = self.state.lock().expect("preferences lifecycle");
+            let mut state = self.shared.lock();
             state.stopped = true;
-            if let Some(signals) = &state.signals {
-                signals.notify();
+            if let Some(wake) = &state.wake {
+                wake.signal()?;
             }
             state.worker.take()
         };
         if let Some(worker) = worker {
+            // 仅退出时给有效编辑留出排空时间。若系统对话框或图形驱动卡住，仅结束无 VM 的偏好进程。
+            let wait = |ms| {
+                // SAFETY: JoinHandle 在等待期间持有线程句柄；此时没有持有生命周期锁。
+                unsafe { WaitForSingleObject(HANDLE(worker.as_raw_handle()), ms) }
+            };
+            match wait(5000) {
+                WAIT_OBJECT_0 => {}
+                WAIT_TIMEOUT => {
+                    if let Some(child) = &mut self.shared.lock().child {
+                        child.kill()?;
+                    }
+                    // 断管后只给服务线程一次清理机会；不可在阻塞的后端上无限 join。
+                    if wait(1000) != WAIT_OBJECT_0 {
+                        return Err(Error::Check("偏好服务未能按时退出"));
+                    }
+                }
+                _ => return Err(windows::core::Error::from_thread().into()),
+            }
             worker
                 .join()
-                .map_err(|_| Error::Check("偏好窗口线程异常退出"))?;
+                .map_err(|_| Error::Check("偏好服务异常退出"))?;
         }
         Ok(())
     }
@@ -178,6 +180,158 @@ impl Drop for Preferences {
     fn drop(&mut self) {
         let _ = self.shutdown();
     }
+}
+
+fn serve(
+    shared: &Shared,
+    wake: &Arc<Event>,
+    factory: &Factory,
+    target: Target,
+) -> Result<(), Error> {
+    let _apartment = Apartment::init()?;
+    let mut backend = factory();
+    let path = std::env::current_exe()?.with_file_name("island-preferences.exe");
+    let mut child = std::process::Command::new(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let pid = child.id();
+    let mut pipe = child.stdin.take().expect("piped stdin");
+    let mut replies = child.stdout.take().expect("piped stdout");
+    let process = HANDLE(child.as_raw_handle());
+    {
+        let mut state = shared.lock();
+        if state.stopped {
+            child.kill()?;
+            return Ok(());
+        }
+        state.child = Some(child);
+    }
+    let result = (|| {
+        // 独立读端使大图下发与最后一批编辑同时到达时不会互等。容量一限制读端预取。
+        let (send, receive) = mpsc::sync_channel(1);
+        let ready = wake.clone();
+        thread::Builder::new()
+            .name("Island preferences input".into())
+            .spawn(move || {
+                loop {
+                    let message = Up::read(&mut replies);
+                    let end = matches!(message, Err(_) | Ok(Up::Closed(_)));
+                    if send.send(message).is_err() || ready.signal().is_err() || end {
+                        break;
+                    }
+                }
+            })?;
+        let mut out = wire::Output::default();
+        let start = Down::Start(
+            env!("CARGO_PKG_VERSION").into(),
+            target,
+            backend.monitor_point(),
+            shared.lock().bounds,
+        );
+        // SAFETY: 只给本次创建、持有进程句柄的子进程前台权。
+        unsafe {
+            let _ = AllowSetForegroundWindow(pid);
+        }
+        out.down(&mut pipe, &start)?;
+        let mut activated = 0;
+        let mut stopping = false;
+        let mut through = 0;
+        let mut failure = None;
+        let mut store_failure = None;
+        loop {
+            while let Ok(message) = receive.try_recv() {
+                match message? {
+                    Up::Activated(id) => {
+                        let mut state = shared.lock();
+                        if state.serial == id {
+                            state.request = None;
+                        }
+                    }
+                    Up::Closed(bounds) => {
+                        shared.lock().bounds = bounds;
+                        return out.down(&mut pipe, &Down::Bye).map_err(Error::from);
+                    }
+                    Up::Batch(serial, commands) => {
+                        if serial <= through || commands.is_empty() || commands.len() > 64 {
+                            return Err(Error::Check("无效的偏好命令批次"));
+                        }
+                        through = serial;
+                        if commands.iter().any(|c| {
+                            !matches!(
+                                c,
+                                Command::VisibleChannels(_)
+                                    | Command::Store(Action::Visible(_) | Action::Screenshot(_))
+                            )
+                        }) {
+                            failure = None;
+                        }
+                        for command in commands {
+                            let store =
+                                matches!(&command, Command::Store(action) if !action.quiet());
+                            let result = match command {
+                                Command::Accessibility => crate::open_path(
+                                    "ms-settings:easeofaccess-visualeffects".as_ref(),
+                                )
+                                .map_err(|err| err.to_string()),
+                                other => backend.command(other),
+                            };
+                            // 安装转交失败不能被同批无关命令覆盖，也不能误认上次安装回执。
+                            if store {
+                                store_failure = result.err();
+                            } else if let Err(error) = result {
+                                failure = Some(Arc::from(error));
+                            }
+                        }
+                    }
+                }
+            }
+            let (stop, serial, request) = {
+                let state = shared.lock();
+                (state.stopped, state.serial, state.request.clone())
+            };
+            if stop && !stopping {
+                stopping = true;
+                out.down(&mut pipe, &Down::Stop)?;
+            } else if !stop
+                && activated != serial
+                && let Some(request) = request
+            {
+                activated = serial;
+                // SAFETY: 二次启动者已把前台权转交托盘，子进程仍由当前服务持有。
+                unsafe {
+                    let _ = AllowSetForegroundWindow(pid);
+                }
+                out.down(&mut pipe, &Down::Activate(serial, request))?;
+            }
+            let mut snapshot = backend.snapshot();
+            if let Some(error) = &store_failure {
+                Arc::make_mut(&mut snapshot.store).error = Some(error.clone());
+            }
+            if failure.is_some() {
+                snapshot.error.clone_from(&failure);
+            }
+            out.down(&mut pipe, &Down::Data(Box::new((through, snapshot))))?;
+            let borrowed = backend.handles();
+            let mut handles = vec![wake.handle()];
+            handles.extend(borrowed.iter().map(|h| HANDLE(h.as_raw_handle())));
+            // SAFETY: 等待期间后端和唤醒事件保持存活，借用句柄不可被替换。
+            if unsafe { WaitForMultipleObjects(&handles, false, INFINITE) } == WAIT_FAILED {
+                return Err(windows::core::Error::from_thread().into());
+            }
+        }
+    })();
+    drop(pipe);
+    // 等待时 Child 留在共享槽，宿主退出仍可终止卡在 GPUI 析构中的进程。
+    // SAFETY: 只有本线程取走 Child；shutdown 只调用 kill，不会关闭进程句柄。
+    if result.is_ok() && unsafe { WaitForSingleObject(process, 5000) } == WAIT_OBJECT_0 {
+        shared.lock().child.take();
+        return Ok(());
+    }
+    if let Some(mut child) = shared.lock().child.take() {
+        child.kill()?;
+    }
+    result.and(Err(Error::Check("偏好进程未能按时退出")))
 }
 
 /// 二次启动者持有前台权；将它交给同一可执行文件的托盘所属进程。
@@ -210,131 +364,4 @@ pub fn allow_activation() {
             let _ = AllowSetForegroundWindow(pid);
         }
     }
-}
-
-fn initial_bounds(
-    monitor: Option<(i32, i32)>,
-    previous: Option<Bounds<Pixels>>,
-) -> Result<Bounds<Pixels>, Error> {
-    let display = if let Some((x, y)) = monitor {
-        // SAFETY: POINT 按值传递，只查询当前显示器。
-        native::Display::on(unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) })?
-    } else {
-        native::Display::primary()?
-    };
-    let r = display.work;
-    let dip = |v: i32| px(v as f32 / display.scale);
-    let work = Bounds::new(
-        point(dip(r.left), dip(r.top)),
-        size(dip(r.right - r.left), dip(r.bottom - r.top)),
-    );
-    if let Some(bounds) = previous.filter(|b| b.is_contained_within(&work)) {
-        return Ok(bounds);
-    }
-    let width = layout::DEFAULT
-        .width
-        .min(work.size.width)
-        .max(layout::MIN.width);
-    // 留出顶部停靠区；小屏优先保证标题栏和窗口底部可达。
-    let height = layout::DEFAULT
-        .height
-        .min(work.size.height - layout::TOP_CLEARANCE)
-        .max(layout::MIN.height);
-    let spare = (work.size.height - height).max(Pixels::ZERO);
-    Ok(Bounds::new(
-        point(
-            work.left() + (work.size.width - width) * 0.5,
-            work.top() + (spare * 0.5).max(layout::TOP_CLEARANCE).min(spare),
-        ),
-        size(width, height),
-    ))
-}
-
-fn run(
-    shared: Arc<Mutex<State>>,
-    signals: Arc<Signals>,
-    rx: async_channel::Receiver<()>,
-    factory: Arc<Factory>,
-    target: Target,
-) -> Result<(), Error> {
-    let _apartment = native::init_desktop()?;
-    let service = Service::start(factory, signals)?;
-    let bounds = initial_bounds(
-        service.monitor,
-        shared.lock().expect("preferences lifecycle").bounds,
-    )?;
-    let platform = gpui_windows::WindowsPlatform::new(false).map_err(|error| {
-        tracing::error!(%error, "无法初始化 GPUI");
-        Error::Check("GPUI 平台初始化失败")
-    })?;
-    Application::with_platform(Rc::new(platform))
-        .with_assets(gpui_kit_assets::Assets)
-        .run(move |cx| {
-            gpui_component::init(cx);
-            gpui_component::set_locale("zh-CN");
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(layout::MIN),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Island 插件与偏好".into()),
-                    ..Default::default()
-                }),
-                window_background: WindowBackgroundAppearance::MicaBackdrop,
-                ..Default::default()
-            };
-            let open = cx.open_window(options, move |window, cx| {
-                let panel = cx.new(|cx| {
-                    let panel = Panel::new(service, target, window, cx);
-                    let weak = cx.weak_entity();
-                    let state = shared.clone();
-                    window.on_window_should_close(cx, move |window, cx| {
-                        state.lock().expect("preferences lifecycle").bounds =
-                            Some(window.window_bounds().get_bounds());
-                        weak.update(cx, |panel, cx| panel.should_close(window, cx))
-                            .unwrap_or(true)
-                    });
-                    cx.spawn_in(window, async move |this, cx| {
-                        while rx.recv().await.is_ok() {
-                            if this
-                                .update_in(cx, |panel, window, cx| {
-                                    let mut state = shared.lock().expect("preferences lifecycle");
-                                    if state.stopped {
-                                        drop(state);
-                                        if panel.draft().is_none() {
-                                            panel.commit_fields(window, cx);
-                                        }
-                                        window.remove_window();
-                                        return;
-                                    }
-                                    let request = state.request.take();
-                                    drop(state);
-                                    panel.refresh(request, window, cx);
-                                    #[cfg(test)]
-                                    {
-                                        let observe = shared.lock().unwrap().observer.take();
-                                        if let Some(observe) = observe {
-                                            observe(panel, window, cx);
-                                        }
-                                    }
-                                })
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                    })
-                    .detach();
-                    panel
-                });
-                cx.new(|cx| gpui_component::Root::new(panel, window, cx))
-            });
-            cx.spawn(async move |cx| {
-                if let Err(error) = open.await {
-                    tracing::error!(%error, "无法打开偏好窗口");
-                    cx.update(|cx| cx.quit());
-                }
-            })
-            .detach();
-        });
-    Ok(())
 }

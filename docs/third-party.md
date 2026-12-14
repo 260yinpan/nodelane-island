@@ -2,7 +2,7 @@
 
 在仓库根执行 `powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File scripts/notices.ps1 -OutputFile .\dist\THIRD-PARTY-NOTICES.txt`，将文件放进 ZIP 根。离线前备齐 `rust-toolchain.toml` 指定的工具链，执行 `git submodule update --init -- third_party/luajit` 和 `cargo fetch --locked --target x86_64-pc-windows-msvc`。生成时不编译、不下载。
 
-`cargo tree` 只取 `island` 的 Windows x64 `normal` 边（含过程宏及其依赖，按包名和版本去重）；`metadata` 只提供路径和元数据。清单没填作者时列项目，版权以原文为准。`OR`（含旧式 `/`）优先取 MIT，否则取 BSD、Boost 或 CC0；`AND` 及独立声明都保留。`option-ext` 的 MPL-2.0 原文、源码、构建清单与获取地址一并交付。
+`cargo tree` 取 `island` 和 `island-preferences` 的 Windows x64 `normal` 边（含过程宏及其依赖，按包名和版本去重）；`metadata` 只提供路径和元数据。清单没填作者时列项目，版权以原文为准。`OR`（含旧式 `/`）优先取 MIT，否则取 BSD、Boost 或 CC0；`AND` 及独立声明都保留。`option-ext` 的 MPL-2.0 原文、源码、构建清单与获取地址一并交付。
 
 通过 `-Plugins` 附带的插件包各自携带依赖。核对其第三方声明时，以包内实际交付的文件为准。
 

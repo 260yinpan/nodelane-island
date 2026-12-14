@@ -296,6 +296,13 @@ impl Panel {
     pub fn refresh(&mut self, request: Option<Target>, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(target) = request {
             w.activate_window();
+            // 窗口仍在等插件回执时，新唤起取代待执行的关窗；直达仍经 route_target 等待提交。
+            if matches!(self.leaving, Some(Leave::Close))
+                || target != Target::Home && matches!(self.leaving, Some(Leave::Page(_)))
+            {
+                self.leaving = None;
+                cx.notify();
+            }
             if target != Target::Home {
                 self.target = Some(target);
             }

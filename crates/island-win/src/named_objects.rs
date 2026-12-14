@@ -37,7 +37,7 @@ pub fn create_named_mutex(name: &str) -> Result<Option<OwnedHandle>, Error> {
 pub struct Event(OwnedHandle);
 
 impl Event {
-    pub(crate) fn handle(&self) -> HANDLE {
+    pub fn handle(&self) -> HANDLE {
         HANDLE(self.0.as_raw_handle())
     }
 

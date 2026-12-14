@@ -19,7 +19,7 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\package.
 
 ### 构建输入
 
-默认 ZIP 包含 `island.exe`、`lua51.dll`、所需 VC++ 运行库、`THIRD-PARTY-NOTICES.txt` 和 `manifest.json`。默认不带插件。作者工具 [island-cli.exe](design/plugin-publishing.md#打包与发布) 单独构建和分发。
+默认 ZIP 包含 `island.exe`、`island-preferences.exe`、`lua51.dll`、所需 VC++ 运行库、`THIRD-PARTY-NOTICES.txt` 和 `manifest.json`。默认不带插件。作者工具 [island-cli.exe](design/plugin-publishing.md#打包与发布) 单独构建和分发。
 
 可选参数 `-Plugins` 接受本地 `.island` 路径数组。用 **64 位 Windows PowerShell 5.1** 直接调用脚本传递数组：
 
@@ -31,15 +31,15 @@ $packages = @('D:\packages\quota.island', 'D:\packages\renamed.island')
 任意作者的包均可选用，输入文件可改名。脚本验签并检查内核 API 与最低宿主版本兼容性，按包内签名清单命名为 `plugins/<id>-<version>.island`，保留原包字节。验签失败、不兼容或同批 ID 重复（即使版本不同）均中止。插件自带所需原生模块，发行方只需提供签好的包。装配与向插件源发布是独立操作。
 
 - 脚本固定 Rust 编译参数，拒绝环境里的 `RUSTFLAGS` 等覆盖；开发入口（`dev-tools` 或调试断言）会阻断打包。Rust 源码路径重映射用户目录与仓库根目录，自建 PE 只记录 PDB 文件名。
-- 按本次 Cargo 报告取 `island.exe` 和 `island-script` 实际链接的 `lua51.dll`。宿主 PE 的 `FileVersion`、`ProductVersion` 来自 workspace，数值版为 `主.次.补丁.0`。
+- 按本次 Cargo 报告取 `island.exe`、`island-preferences.exe` 和 `island-script` 实际链接的 `lua51.dll`。两个 EXE 的 `FileVersion`、`ProductVersion` 来自 workspace，数值版为 `主.次.补丁.0`。
 - [第三方声明](third-party.md)按锁定发行依赖图离线生成，缺件或输入变更即失败。
 - `dumpbin` 检查 x64 和导入表，按需从正式版 VS 的 `VC\Redist\MSVC\<默认版本>\x64\Microsoft.VC*.CRT` 随附运行库，保留并验证 Microsoft 签名。仅本地未签验收可回退到预览版工具。发布者须具备对应 VS 版本的再分发许可。UCRT 由 Windows 11 提供。
 
 ### 签名与完整性
 
-先对宿主与 LuaJIT 做 SHA-256 Authenticode 签名，逐一验证信任链、指定指纹和时间戳。再生成清单并从 ZIP 回读核对。最后以 SHA-256 创建并签署整个 ZIP 的 Windows 安全目录文件 `.zip.cat`，使选配插件、许可和清单也受签名保护。
+先对宿主、偏好程序与 LuaJIT 做 SHA-256 Authenticode 签名，逐一验证信任链、指定指纹和时间戳。再生成清单并从 ZIP 回读核对。最后以 SHA-256 创建并签署整个 ZIP 的 Windows 安全目录文件 `.zip.cat`，使选配插件、许可和清单也受签名保护。
 
-- ZIP 根目录的 `manifest.json` 是 UTF-8 对象：`version` 为 workspace 版本字符串，`target` 为 `x86_64-pc-windows-msvc`，`signer` 为大写证书指纹或 `UNSIGNED`，`sha256` 是从相对路径（如 `lua51.dll`）到 64 位大写十六进制 SHA-256 的映射，覆盖签名后的全部文件，清单自身除外。
+- ZIP 根目录的 `manifest.json` 是 UTF-8 对象：`layout: 2` 要求两个同版 EXE，回退时没有 `layout` 字段的旧清单沿用单 EXE 布局。`version` 为 workspace 版本字符串，`target` 为 `x86_64-pc-windows-msvc`，`signer` 为大写证书指纹或 `UNSIGNED`，`sha256` 是从相对路径（如 `lua51.dll`）到 64 位大写十六进制 SHA-256 的映射，覆盖签名后的全部文件，清单自身除外。
 - `.zip.sha256` 只有一行：整个 ZIP 的 64 位大写十六进制 SHA-256、两个空格、ZIP 文件名、LF。
 
 ### 首装、升级与回退

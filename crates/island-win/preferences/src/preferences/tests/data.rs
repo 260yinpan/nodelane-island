@@ -569,7 +569,7 @@ pub fn catalog() -> Snapshot {
         .map(String::from)
         .to_vec();
     timer.readme = Some("在停靠区查看剩余时间。展开后可以暂停、继续或追加时间。".into());
-    let pixels = crate::render::PreviewRenderer::new()
+    let pixels = crate::native::PreviewRenderer::new()
         .unwrap()
         .pixels(&sample(), Presentation::Expanded, None, 2., 172.)
         .unwrap();

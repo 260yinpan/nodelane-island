@@ -1031,7 +1031,22 @@ fn settled_clusters_release_excess_idle_surfaces() -> Result<()> {
     d.settle();
     d.capture(None)?;
     assert_eq!(d.gpu.order.len(), 1);
-    assert!(d.gpu.pool.len() - d.gpu.order.len() <= 4);
+    assert!(d.gpu.pool.len() - d.gpu.order.len() <= 1);
+    for (index, surface) in d.gpu.pool.iter().enumerate() {
+        if !d.gpu.order.contains(&index) {
+            assert!(surface.size.0 * surface.size.1 <= 256 * 1024);
+        }
+        assert!(
+            surface
+                .buffers
+                .as_ref()
+                .unwrap()
+                .content_layers()
+                .scratch
+                .get()
+                .is_none()
+        );
+    }
     Ok(())
 }
 
