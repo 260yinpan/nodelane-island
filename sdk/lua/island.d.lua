@@ -6,7 +6,7 @@
 ---@alias AlertEndReason "timeout"|"user"|"preempted"|"suppressed"|"expired"
 ---@alias IslandHandle lightuserdata|ffi.cdata*|integer
 ---@alias IslandTextStyle "label"|"metric"|"title"|"subtitle"|"kpi"|"caption"
----@alias IslandTransition "numeric"|"blur"|"fade"|"none"
+---@alias IslandTransition "numeric"|"fade"|"none"
 ---A semantic symbol or a single UTF-8 glyph from Segoe Fluent Icons.
 ---@alias IslandSymbolName string
 ---| "Timer"
@@ -133,7 +133,7 @@
 
 ---@class IslandTextOptions: IslandViewOptions
 ---@field style? IslandTextStyle
----@field transition? IslandTransition # blur（兼容名称）和 fade 均为单层淡入，none 直接换字；numeric 遇局部样式时整段淡入。
+---@field transition? IslandTransition # 默认 fade 单层淡入，none 直接换字；numeric 遇局部样式时整段淡入。
 ---@field color? IslandColor
 ---@field lines? integer # 1–255，默认 1；Compact 和 Minimal 始终单行。
 ---@field truncate? "head"|"middle"|"tail" # 单行省略位置，默认 tail；多行或含换行符按 tail 处理。

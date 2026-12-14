@@ -8,9 +8,9 @@
 
 - **Compact** 让人一眼认出对象和当前状态。左侧符号、封面或短名称，右侧一个读数或阶段。**Minimal** 保留最有辨识度的符号、封面或进度环。
 - **Expanded** 交代原因和下一步。左侧身份，中间标题和补充说明，右侧读数或快捷动作。只有顶行选 S，加一行摘要、进度或动作选 M，进度加动作选 L。多行读数或多组控件的 Activity 和 Transient 可选 XL。按内容选档，数值变化时保持稳定。强提醒由宿主使用 XL。
-- **文字与度量**：区分对象的词放前面，数字带单位，未知值省略或写明阶段。文本替换用 `blur`，数值变化用 `numeric`，高频读数可在 `ui.text` 上用 `none` 直接换字。同一元素跨呈现迁移时，显式给相同 Key。
+- **文字与度量**：区分对象的词放前面，数字带单位，未知值省略或写明阶段。文本替换用 `fade`，数值变化用 `numeric`，高频读数可在 `ui.text` 上用 `none` 直接换字。同一元素跨呈现迁移时，显式给相同 Key。
 - **倒计时**：`p.countdown` 用等宽数字呈现插件发布的剩余秒数，正数向上取整，到期停在 `0:00`。Compact 用 `metric`，Expanded 的 `kpi` 放在 `center`，为小时位留宽。
-- **状态标签**：`p.chip` 用 `caption` 和可选符号标明阶段，浅底随实测图文宽度收拢。用「已同步」等状态词，不用操作指令。标签整体迁移，增删符号不打断文字的 `blur` 过渡。
+- **状态标签**：`p.chip` 用 `caption` 和可选符号标明阶段，浅底随实测图文宽度收拢。用「已同步」等状态词，不用操作指令。标签整体迁移，增删符号不打断文字的 `fade` 过渡。
 - **颜色**以黑底为基础。强调色标识对象或主动作，绿色勾表示成功，关闭用 `Dismiss`。用文字或符号说明状态，单靠颜色难以区分。
 - **自绘图形**使用[画布指令](../plugin-api/views/canvas.md)。圆弧外缘和贝塞尔曲线转折处给描边留出半个线宽。局部裁剪不改变画布原点。
 - **全幅背景**使用 [`expanded.background`](../plugin-api/views/canvas.md#全幅背景)。由下至上放置静态底图、可循环滚动的图层和局部压暗层。文字和操作留在原 Slot，动效过程中和静止时都应清晰可辨。
@@ -28,7 +28,7 @@
 
 同一对象的多页详情用 `ui.pager` 放在一个 Expanded Slot 中，封面和标题等身份信息留在固定 Slot。第一页放最常用的操作，后续页放补充信息。可用 [`open_from`](../plugin-api/views/navigation.md#从-compact-直达某一页) 让 Compact 的不同读数直达对应页。右侧自动显示页码，单页隐藏。插件自行切换整页时才单独用 `ui.page_indicator`。
 
-已知时长可用[时间轴](../plugin-api/views/presentation.md#时间轴) `p.timeline`。轨道下方左侧为当前位置（`numeric`），右侧为总时长（`blur`），均用 `caption` 和 `p.color.tertiary`。轨道、时标与底部动作行之间用 `p.gap.controls`，多余高度留在时标与动作行之间。
+已知时长可用[时间轴](../plugin-api/views/presentation.md#时间轴) `p.timeline`。轨道下方左侧为当前位置（`numeric`），右侧为总时长（`fade`），均用 `caption` 和 `p.color.tertiary`。轨道、时标与底部动作行之间用 `p.gap.controls`，多余高度留在时标与动作行之间。
 
 持续生效的布尔状态使用 `ui.toggle`。推荐在 Expanded 的 `center` 说明对象，`trailing` 放开关。开和关共用一个 Key；收到切换请求后发布实际状态。Compact、Minimal 和按钮内的开关只显示状态，单击与拖动仍由外层处理。
 

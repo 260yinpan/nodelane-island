@@ -613,7 +613,7 @@ record!(
 record!(ButtonHold, long_press, repeat_ms);
 variants!(Align, Start, Center, End);
 record!(Stack, spacing, align, children);
-variants!(ContentTransition, Numeric, Blur, Fade, Instant);
+variants!(ContentTransition, Numeric, Fade, Instant);
 variants!(TextStyle, Label, Metric, Title, Subtitle, Kpi, Caption);
 variants!(Truncate, Head, Middle, Tail);
 record!(std::ops::Range<u32>, start, end);

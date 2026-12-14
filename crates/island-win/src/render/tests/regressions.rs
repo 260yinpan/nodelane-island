@@ -530,14 +530,8 @@ fn reduced_migration_is_visible_at_the_two_fixed_endpoints_in_both_directions() 
 
 #[test]
 fn text_replacement_matches_the_new_glyph_mask_at_every_pixel() -> Result<()> {
-    use island_core::view::ContentTransition::{Blur, Fade, Numeric};
-    for (effect, reduced) in [
-        (Numeric, true),
-        (Blur, true),
-        (Fade, true),
-        (Blur, false),
-        (Fade, false),
-    ] {
+    use island_core::view::ContentTransition::{Fade, Numeric};
+    for (effect, reduced) in [(Numeric, true), (Fade, true), (Fade, false)] {
         let mut d = Desktop::new(1.5, reduced)?;
         let views = |s, color| ActivityViews {
             compact_leading: Some(

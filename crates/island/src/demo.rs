@@ -62,7 +62,7 @@ fn titles(title: &str, subtitle: &str) -> View {
         spacing: 2.,
         align: Align::Start,
         children: vec![
-            View::text_with(title, TextStyle::Title, None, Some(ContentTransition::Blur))
+            View::text_with(title, TextStyle::Title, None, Some(ContentTransition::Fade))
                 .key("title"),
             View::text(subtitle, TextStyle::Subtitle).key("subtitle"),
         ],
@@ -262,7 +262,7 @@ impl Demo {
                             title,
                             TextStyle::Label,
                             None,
-                            Some(ContentTransition::Blur),
+                            Some(ContentTransition::Fade),
                         )
                         .key("title"),
                     ],

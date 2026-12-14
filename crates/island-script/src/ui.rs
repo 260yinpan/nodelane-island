@@ -337,7 +337,6 @@ fn text(lua: &Lua, (content, opts): (Value, Options)) -> Result<AnyUserData> {
     let transition = match opts.get::<String>("transition")?.as_deref() {
         None => None,
         Some("numeric") => Some(ContentTransition::Numeric),
-        Some("blur") => Some(ContentTransition::Blur),
         Some("fade") => Some(ContentTransition::Fade),
         Some("none") => Some(ContentTransition::Instant),
         _ => return Err(Error::runtime("unknown text transition")),

@@ -231,7 +231,7 @@ fn chip_fits_measured_content_and_keeps_its_label_when_the_icon_appears() {
             panic!("missing label")
         };
         assert_eq!(&*run.text.content, expected);
-        assert_eq!(run.text.transition, Some(ContentTransition::Blur));
+        assert_eq!(run.text.transition, Some(ContentTransition::Fade));
         assert_eq!(run.text.color, Some(Color::SEMANTIC_POSITIVE));
         assert_eq!(compact(None).primitives[1].id, label.id);
         if let [icon] = icons {
@@ -877,7 +877,7 @@ fn each_alert_reports_its_end_reason_once_to_the_latest_callback() {
 fn presentation_readouts_migrate_without_leaving_controls_or_duplicate_text() {
     use island_core::{
         layout::{CompactKind, NodeId, Paint},
-        view::ContentTransition::{Blur, Numeric},
+        view::ContentTransition::{Fade, Numeric},
     };
 
     let f = Fixture::new();
@@ -920,9 +920,9 @@ fn presentation_readouts_migrate_without_leaving_controls_or_duplicate_text() {
     assert!(matches!(icon.paint, Paint::Symbol(_)));
     assert!(matches!(bar.paint, Paint::Progress(p) if p.value == 0.999));
     for (item, label, transition) in [
-        (status, "在线", Blur),
+        (status, "在线", Fade),
         (value, "9.0", Numeric),
-        (unit, "MB", Blur),
+        (unit, "MB", Fade),
         (percent, "99%", Numeric),
     ] {
         let Paint::Text(run) = &item.paint else {
@@ -1674,7 +1674,7 @@ fn timeline_seeks_in_seconds_and_rejects_commits_for_the_previous_target() {
         let l = layout::expanded(&a.views, a.views.expanded.size, 1280., &Monospace);
         for (i, time, transition) in [
             (1, pos, ContentTransition::Numeric),
-            (2, dur, ContentTransition::Blur),
+            (2, dur, ContentTransition::Fade),
         ] {
             let Paint::Text(run) = &l.primitives[i].paint else {
                 panic!("expected timeline caption");

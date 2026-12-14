@@ -1033,7 +1033,7 @@ impl Content {
                     // 可访问名称、手势和状态更新复用原按钮，按压和选中弹簧都从当前速度续接。
                     let same_button = matches!((&t.item.paint, &p.paint),
                         (Paint::Button(a), Paint::Button(b)) if a.accent == b.accent);
-                    // 文字复用原轨道和字号弹簧，包括显式 blur、fade、富文本和 Minimal 切换。
+                    // 文字复用原轨道和字号弹簧，包括淡入、富文本和 Minimal 切换。
                     let replacement = texts.is_none()
                         && (minimal_switch
                             || changed && !(instant || progress || series || same_button || moved));

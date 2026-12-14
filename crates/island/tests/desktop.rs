@@ -61,7 +61,7 @@ fn production_stage_draws_demo_views_restores_detached_activity_and_reaches_zero
         "Migration",
         "Expanded-M",
         "Reduced-Motion",
-        "Blur",
+        "Fade",
         "Pager-Playback",
         "Pager-Lyrics",
         "Pager-Queue",

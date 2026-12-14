@@ -372,7 +372,6 @@ pub struct Stack {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ContentTransition {
     Numeric,
-    Blur,
     Fade,
     /// `transition = "none"`：同一文本节点直接换字，省略参数仍使用宿主默认过渡。
     Instant,

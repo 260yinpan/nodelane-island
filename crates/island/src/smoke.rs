@@ -108,7 +108,7 @@ enum Step {
     Expanded,
     Reduced,
     ResumeMotion,
-    Blur,
+    Fade,
     Track,
     Playback,
     Lyrics,
@@ -324,10 +324,10 @@ impl DesktopProbe for Probe {
                         .any(|c| !c.couplings().is_empty()) =>
             {
                 s.button("next")?;
-                Blur
+                Fade
             }
-            Blur => {
-                // 保留旧插件的 blur 声明和采样名；换曲时封面交叉淡化，标题只能有一层清晰墨迹。
+            Fade => {
+                // 换曲时封面交叉淡化，标题只能有一层清晰墨迹。
                 let mut titles = 0;
                 let mut changing = false;
                 s.stage().draw_commands(|c| {
@@ -339,7 +339,7 @@ impl DesktopProbe for Probe {
                 if titles != 1 || !changing {
                     return Ok(false);
                 }
-                let p = self.save("Blur", &s)?;
+                let p = self.save("Fade", &s)?;
                 let mut covers = [None; 2];
                 let mut peak = 0;
                 s.stage().draw_commands(|c| {
@@ -373,7 +373,7 @@ impl DesktopProbe for Probe {
                         "keyed cover did not crossfade on track change",
                     ));
                 }
-                self.record("Blur", p);
+                self.record("Fade", p);
                 Track
             }
             Track if settled => {

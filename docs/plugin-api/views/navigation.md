@@ -55,7 +55,7 @@ local tasks = island.ui.list {
 
 列表和每项都要指定 `key`。项从 1 连续排列，Key 在列表内唯一，跨页或重排时跟随对象和操作。
 
-每项必填 `title`，可附 `subtitle`、`icon`、`trailing` 和 `on_click`。文字为非空单行；窄屏优先保留标题。标题和状态用 `blur`，含 ASCII 数字的读数用 `numeric`。
+每项必填 `title`，可附 `subtitle`、`icon`、`trailing` 和 `on_click`。文字为非空单行；窄屏优先保留标题。标题和状态用 `fade`，含 ASCII 数字的读数用 `numeric`。
 
 省略回调即只读。整行点击沿用[按钮](controls.md)的键盘操作，按列表和项的 Key 找最新回调。移除或改为只读后旧点击失效。
 

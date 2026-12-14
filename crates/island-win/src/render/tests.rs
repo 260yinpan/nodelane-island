@@ -549,7 +549,7 @@ fn visible_chain_reports_advancing_present_and_refresh_counts() -> Result<()> {
 }
 
 #[test]
-fn legacy_blur_keeps_one_crisp_title_without_a_scratch_bitmap() -> Result<()> {
+fn fade_keeps_one_crisp_title_without_a_scratch_bitmap() -> Result<()> {
     use island_core::view::ContentTransition;
     let mut d = Desktop::new(1.5, false)?;
     let title = |name| ActivityViews {
@@ -558,7 +558,7 @@ fn legacy_blur_keeps_one_crisp_title_without_a_scratch_bitmap() -> Result<()> {
                 name,
                 TextStyle::Subtitle,
                 Some(Color::TEXT_PRIMARY),
-                Some(ContentTransition::Blur),
+                Some(ContentTransition::Fade),
             )
             .key("title"),
         ),

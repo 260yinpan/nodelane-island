@@ -358,6 +358,7 @@ fn text_parts_snapshot_unicode_ranges_and_reject_malformed_input() -> Result<()>
             {{text = "b", highlight = 1}},
         }) do assert(not pcall(ui.text, bad)) end
         assert(not pcall(ui.text, "abc", {truncate = "start"}))
+        assert(not pcall(ui.text, "abc", {transition = "blur"}))
         local parts = {}
         for i = 1, 64 do parts[i] = "" end
         assert(pcall(ui.text, parts))
@@ -492,7 +493,7 @@ fn canvas_scroll_validates_before_recording_and_snapshots_once() -> Result<()> {
             for _, ms in ipairs({499, 60001, 600.5, "1000", 1/0, 0/0, false}) do
                 assert(not pcall(ui.canvas, 8, 8, draw, {scroll={axis="y",period_ms=ms}}))
             end
-            assert(not pcall(ui.canvas, 8, 8, draw, {transition="blur"}))
+            assert(not pcall(ui.canvas, 8, 8, draw, {transition="fade"}))
             local scroll = {axis="x",period_ms=500}
             local x = ui.canvas(8, 8, draw, {scroll=scroll, transition="none"})
             scroll.axis, scroll.period_ms = "y", 60000
@@ -1000,7 +1001,7 @@ fn list_aligns_mixed_rows_and_preserves_text_identity_when_controls_change() -> 
             } else {
                 assert_eq!(r.x, 60.);
                 assert!(r.right() <= 248.);
-                assert_eq!(t.text.transition, Some(ContentTransition::Blur));
+                assert_eq!(t.text.transition, Some(ContentTransition::Fade));
             }
         }
     }

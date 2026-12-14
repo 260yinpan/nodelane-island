@@ -28,10 +28,10 @@ end
 ---@param subtitle? string
 ---@return IslandView
 function p.titles(title, subtitle)
-  local main = ui.text(title, { key = "title", style = "title", color = color.primary, transition = "blur" })
+  local main = ui.text(title, { key = "title", style = "title", color = color.primary, transition = "fade" })
   if not subtitle then return main end
   return ui.vstack { spacing = gap.title, align = "start", main,
-    ui.text(subtitle, { key = "sub", style = "subtitle", color = color.secondary, transition = "blur" }),
+    ui.text(subtitle, { key = "sub", style = "subtitle", color = color.secondary, transition = "fade" }),
   }
 end
 
@@ -89,7 +89,7 @@ function p.chip(spec)
     -- 空轨道只提供随内容伸缩的圆底，不产生按钮命中区或悬停反馈。
     ui.progress(0, { frame = { h = size.cover } }),
     -- 图标占左内边距，窄 Slot 只截字；增删图标不改变文字相对 Key 的子路径。
-    ui.text(text, { style = "caption", transition = "blur", color = tint,
+    ui.text(text, { style = "caption", transition = "fade", color = tint,
       padding = { x = inset, y = 3, left = spec.icon and (inset + glyph + gap.inline) } }),
     spec.icon and ui.symbol(spec.icon, { size = glyph, color = tint, padding = { left = inset, top = 4 } }),
   }
@@ -114,7 +114,7 @@ end
 function p.status(spec)
   return ui.hstack { key = required(spec.key, "status key required"), spacing = gap.inline,
     ui.symbol(required(spec.icon, "status icon required"), { size = size.icon, color = spec.color }),
-    ui.text(required(spec.label, "status label required"), { color = color.primary, transition = "blur" }),
+    ui.text(required(spec.label, "status label required"), { color = color.primary, transition = "fade" }),
   }
 end
 
@@ -130,7 +130,7 @@ function p.metric(spec)
   return ui.hstack { key = required(spec.key, "metric key required"), spacing = gap.inline, align = "end",
     ui.text(tostring(value), { style = style or "metric", color = spec.color, transition = "numeric" }),
     ui.text(required(spec.unit, "metric unit required"), {
-      style = style == "kpi" and "subtitle" or "caption", color = color.secondary, transition = "blur",
+      style = style == "kpi" and "subtitle" or "caption", color = color.secondary, transition = "fade",
     }),
   }
 end
@@ -178,7 +178,7 @@ function p.actions(actions)
     local icon = a.icon ~= nil and ui.symbol(required(a.icon, "action icon required"),
       { size = a.size or size.icon, color = color.primary })
     local label = a.label ~= nil and ui.text(required(a.label, "action label required"),
-      { color = color.primary, transition = "blur" })
+      { color = color.primary, transition = "fade" })
     -- 单图标和单文本保留原子路径，组合时整组居中且只提供一个焦点。
     local child = icon and label and ui.hstack { spacing = gap.inline, icon, label } or icon or label
     row[i] = ui.button(child, a.on_click, {
@@ -210,7 +210,7 @@ function p.timeline(spec)
     ui.hstack { spacing = gap.controls,
       ui.text(timestamp(position), { key = key .. ":pos", style = "caption", color = color.tertiary, transition = "numeric" }),
       ui.spacer(0),
-      ui.text(timestamp(duration), { key = key .. ":dur", style = "caption", color = color.tertiary, transition = "blur" }),
+      ui.text(timestamp(duration), { key = key .. ":dur", style = "caption", color = color.tertiary, transition = "fade" }),
     },
     spec.controls and ui.spacer(0),
     spec.controls,
@@ -236,7 +236,7 @@ function p.alert(spec)
   local leading = icon
   if spec.compact_title then
     leading = ui.hstack { spacing = gap.inline, icon,
-      ui.text(spec.title, { key = "title", color = color.primary, transition = "blur" }),
+      ui.text(spec.title, { key = "title", color = color.primary, transition = "fade" }),
     }
   end
   return {

@@ -210,7 +210,7 @@ fn ring_and_gauge_retarget_one_live_reading_and_return_to_idle() {
 #[test]
 fn instant_text_interrupts_rolls_and_replacements_with_one_frame() {
     for reduced in [false, true] {
-        for effect in [Transition::Numeric, Transition::Blur, Transition::Fade] {
+        for effect in [Transition::Numeric, Transition::Fade] {
             let mut h = Host::new(reduced);
             h.update("a", "11", effect);
             h.settle();
@@ -249,10 +249,10 @@ fn instant_text_leaves_a_later_opacity_change_in_flight() {
         )
     };
     for value in ["1", "2"] {
-        h.input(text(value, Transition::Blur, 0.2));
+        h.input(text(value, Transition::Fade, 0.2));
         h.settle();
     }
-    h.input(text("2", Transition::Blur, 1.));
+    h.input(text("2", Transition::Fade, 1.));
     h.tick(15);
     let alpha = h.samples("value")[0].alpha;
     assert!(alpha > 0.2 && alpha < 1.);
@@ -378,7 +378,7 @@ fn local_color_changes_transition_as_one_run_without_remeasuring_animation_frame
 
 #[test]
 fn reduced_replacements_sample_only_the_content_alpha_spring() {
-    for effect in [Transition::Numeric, Transition::Blur, Transition::Fade] {
+    for effect in [Transition::Numeric, Transition::Fade] {
         let mut h = Host::new(true);
         h.update("a", "11", effect);
         h.settle();
@@ -427,9 +427,9 @@ fn enabling_reduced_motion_during_a_digit_roll_never_stacks_two_digits() {
 #[test]
 fn switching_motion_policy_during_a_replacement_keeps_one_clear_run() {
     let mut h = Host::new(false);
-    h.update("a", "old", Transition::Blur);
+    h.update("a", "old", Transition::Fade);
     h.settle();
-    h.update("a", "new", Transition::Blur);
+    h.update("a", "new", Transition::Fade);
     h.tick(45);
     let before = h.single_value();
     assert!(before.alpha < 1.);
@@ -542,7 +542,7 @@ fn expanded_labels_fit_the_moving_contour_before_becoming_visible_or_clickable()
 #[test]
 fn activity_and_expanded_delays_are_one_shot_and_do_not_measure_on_frames() {
     let mut h = Host::new(false);
-    h.update("a", "12", Transition::Blur);
+    h.update("a", "12", Transition::Fade);
     assert_eq!(h.stage.next_deadline(), Some(Duration::from_millis(60)));
     h.tick(50);
     h.tick(10);
@@ -653,11 +653,11 @@ fn interrupted_kpi_rolls_keep_the_visible_digits_a_line_apart() {
 }
 
 #[test]
-fn legacy_blur_and_interrupted_font_migration_have_one_clear_screen_instance() {
+fn fade_and_interrupted_font_migration_have_one_clear_screen_instance() {
     let mut h = Host::new(false);
-    h.update("a", "old", Transition::Blur);
+    h.update("a", "old", Transition::Fade);
     h.settle();
-    h.update("a", "new", Transition::Blur);
+    h.update("a", "new", Transition::Fade);
     assert!(h.stage.next_deadline().is_none());
     h.tick(50);
     let before = h.single_value();
@@ -772,14 +772,14 @@ fn fade_changes_text_opacity_and_button_feedback_keeps_its_geometry() {
 #[test]
 fn a_burst_of_replacements_preserves_opacity_and_never_accumulates_old_ink() {
     let mut h = Host::new(false);
-    h.update("a", "AAA", Transition::Blur);
+    h.update("a", "AAA", Transition::Fade);
     h.settle();
-    h.update("a", "BBB", Transition::Blur);
+    h.update("a", "BBB", Transition::Fade);
     h.tick(40);
     h.tick(40);
     for value in ["AAA", "CCC", "DDD", "AAA"] {
         let alpha = h.samples("value")[0].alpha;
-        h.update("a", value, Transition::Blur);
+        h.update("a", value, Transition::Fade);
         let s = h.single_value();
         assert_eq!(s.text, value);
         near(s.alpha, alpha);
@@ -1526,7 +1526,7 @@ fn reduced_detached_retires_in_place_with_a_shape_fade_and_a_content_fade() {
 fn reducing_motion_clears_full_motion_entry_and_collapse_delays() {
     for delay in [60, 50, 20] {
         let mut h = Host::new(false);
-        h.update("a", "old", Transition::Blur);
+        h.update("a", "old", Transition::Fade);
         if delay != 60 {
             h.settle();
             match delay {
@@ -1644,7 +1644,7 @@ fn reduced_same_key_replacement_tracks_the_moving_blob_in_one_layer() {
 #[test]
 fn enabling_reduced_motion_mid_migration_fades_at_interruption_and_destination() {
     let mut h = Host::new(false);
-    h.update("a", "value", Transition::Blur);
+    h.update("a", "value", Transition::Fade);
     h.settle();
     let anchor = h.samples("value")[0].rect.midpoint();
     h.open();

@@ -2,7 +2,7 @@ use super::{Element, Kind};
 use crate::ui::{options::LIST_KEY_PREFIX, symbol};
 use island_core::view::{
     Align, Color, Common,
-    ContentTransition::{Blur, Numeric},
+    ContentTransition::{Fade, Numeric},
     Frame, Insets, Key, Stack, Symbol, TextStyle, View, ViewKind, Width,
 };
 use mlua::{AnyUserData, Error, Function, Lua, Result, Table, Value};
@@ -55,14 +55,14 @@ fn content(item: &Table, icons: bool) -> Result<View> {
         &required(item, "title")?,
         TextStyle::Label,
         None,
-        Some(Blur),
+        Some(Fade),
     )];
     if let Some(sub) = text(item, "subtitle")? {
         lines.push(View::text_with(
             &sub,
             TextStyle::Caption,
             Some(Color::TEXT_SECONDARY),
-            Some(Blur),
+            Some(Fade),
         ));
     }
     let mut labels = View::new(ViewKind::VStack(Stack {
@@ -77,7 +77,7 @@ fn content(item: &Table, icons: bool) -> Result<View> {
         let transition = if value.bytes().any(|c| c.is_ascii_digit()) {
             Numeric
         } else {
-            Blur
+            Fade
         };
         let metric = View::text_with(&value, TextStyle::Metric, None, Some(transition));
         // 沿用顶行 trailing 的宽度上限，超长读数不可挤掉标题。
