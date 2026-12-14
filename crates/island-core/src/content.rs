@@ -1580,6 +1580,9 @@ impl Content {
         mut draw: impl FnMut(DrawCommand<'a>),
     ) {
         let sy = body.transform(reduced).2;
+        let expanding =
+            (!reduced && matches!(body.id, BlobId::Expanded(_)) && !body.geom.settled())
+                .then(|| body.contour(reduced));
         for t in self.tracks.iter().filter(|t| t.blob == body.id) {
             let Some(page) = self.page_sample(t, body, reduced) else {
                 continue;
@@ -1605,6 +1608,21 @@ impl Content {
                 self.sample(t, body, reduced, hit_test)
             };
             rect.y += page.offset_y;
+            // 未迁移的字形随真实轮廓的内侧余量淡入淡出，底面仍按原有弹簧显现。
+            let mut covered = true;
+            if let Some(contour) = expanding
+                && !t.migrating
+                && page.clip.is_none()
+            {
+                let coverage = crate::geometry::smoothstep(0., -8., contour.ink_distance(rect));
+                if matches!(t.item.paint, Paint::Text(_) | Paint::Symbol(_)) {
+                    alpha *= coverage;
+                    if alpha <= 0. {
+                        continue;
+                    }
+                }
+                covered = coverage >= 0.5;
+            }
             // 弹簧过冲可能把仍有目标尺寸的控件压至零；按滑块增厚前的实时面积判定。
             let has_area = rect.width > 0. && rect.height > 0.;
             // 滑块只沿中心线增厚，长度和命中映射不随按压缩放。
@@ -1715,6 +1733,7 @@ impl Content {
                 },
                 blocks_input: visible && blocked && t.item.opacity > 0.,
                 interactive: visible
+                    && covered
                     && !blocked
                     // 新动作至少淡入到自身目标的一半后才接管鼠标与键盘，不把旧画面的输入交给它。
                     && (!hit_test && !t.item.paint.interactive()

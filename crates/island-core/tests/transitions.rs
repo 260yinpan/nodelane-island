@@ -497,6 +497,43 @@ fn reduced_button_press_uses_the_micro_spring_without_scaling_its_child() {
 }
 
 #[test]
+fn expanded_labels_fit_the_moving_contour_before_becoming_visible_or_clickable() {
+    let mut h = Host::new(false);
+    let label = View::text("Show all messages in this conversation", TextStyle::Label).key("label");
+    let mut views = ActivityViews {
+        compact_leading: Some(View::symbol("Clock")),
+        ..Default::default()
+    };
+    views.expanded.bottom = Some(View::button(label));
+    h.input(snapshot("a", 0, None, views));
+    h.settle();
+    h.open();
+    for opening in [true, false] {
+        if !opening {
+            h.input(Input::OutsideDown);
+        }
+        for _ in 0..50 {
+            h.tick(8);
+            let blobs = &h.stage.frame().blobs;
+            h.stage.draw_commands(|c| {
+                if matches!(c.paint, Paint::Text(_))
+                    || c.interactive && matches!(c.paint, Paint::Button(_))
+                {
+                    let contour = blobs.iter().find(|b| &b.id == c.blob).unwrap().contour;
+                    for x in [c.rect.x, c.rect.right()] {
+                        for y in [c.rect.y, c.rect.bottom()] {
+                            assert!(contour.sdf(Point::new(x, y)) <= 0., "t={}", h.now);
+                        }
+                    }
+                }
+            });
+        }
+        h.settle();
+        assert_eq!(h.samples("label").len(), usize::from(opening));
+    }
+}
+
+#[test]
 fn activity_and_expanded_delays_are_one_shot_and_do_not_measure_on_frames() {
     let mut h = Host::new(false);
     h.update("a", "12", Transition::Blur);
