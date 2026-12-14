@@ -122,6 +122,9 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     fn targets(&mut self) -> Vec<Target> {
+        if let Some((_, origin)) = self.pin {
+            return self.transient_targets(origin);
+        }
         let expanded = self.arbiter.decision().expanded.clone().and_then(|owner| {
             let (anchor, tier, stroke) = match &owner {
                 Owner::Overflow(_) => (Anchor::Dock, ExpandedSize::S, None),
@@ -292,6 +295,12 @@ impl<M: TextMeasurer> Stage<M> {
             BoxMotion::new(rect, rect.height.min(rect.width) * 0.5),
             source.map_or(0., |b| b.shadow.value),
         );
+        if self.is_transient() && target.id.dock() {
+            body.opacity.snap(0.);
+            if !self.reduced {
+                body.scale.snap(0.88);
+            }
+        }
         if target.id.detached() {
             body.bridge.target = Some(Anchor::Dock);
             body.bridge.connected = true;
@@ -476,6 +485,12 @@ impl<M: TextMeasurer> Stage<M> {
                         } else {
                             origin
                         };
+                        b.geom.target(origin, origin.height * 0.5);
+                        b.exponent.target = 2.;
+                    } else if self.pin.is_some()
+                        && !self.reduced
+                        && let Some(origin) = self.last_targets.first().and_then(|t| t.origin)
+                    {
                         b.geom.target(origin, origin.height * 0.5);
                         b.exponent.target = 2.;
                     }

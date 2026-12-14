@@ -1,0 +1,479 @@
+use super::*;
+use island_core::activity::ExpandedViews;
+
+fn snapshot(name: &str, status: &str) -> Box<ActivitySnapshot> {
+    Box::new(ActivitySnapshot {
+        id: ActivityId::new("region", name),
+        channel: "default".into(),
+        priority: 0,
+        accent: None,
+        views: ActivityViews {
+            compact_leading: Some(View::text("查", TextStyle::Label)),
+            expanded: ExpandedViews {
+                center: Some(View::text("选区", TextStyle::Title)),
+                bottom: Some(View::text(status, TextStyle::Subtitle)),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    })
+}
+
+fn publish(app: &mut App, name: &str, now: Duration) -> Result<(), Error> {
+    let command = HostCommand::Transient(snapshot(name, "正在查询"));
+    app.stage.handle(Input::Command(command), now);
+    app.sync_hook(now)
+}
+
+fn window(app: &App) -> &App {
+    &app.transient.as_ref().unwrap().window
+}
+
+fn draw(app: &mut App, now: &mut Duration) -> Result<Rect, Error> {
+    let w = &mut app.transient.as_mut().unwrap().window;
+    settle(&mut w.stage, now);
+    w.draw(false, *now)?;
+    assert_eq!(w.stage.frame().blobs.len(), 1);
+    Ok(w.stage.frame().blobs[0].contour.rect())
+}
+
+fn click(app: &mut App, point: Point, now: Duration) {
+    for kind in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+        app.transient_message(&mouse(window(app), kind, point), now);
+    }
+}
+
+#[test]
+fn single_hook_ignores_capsule_clicks_and_cancels_without_activation() -> Result<(), Error> {
+    desktop_fixture(
+        vec![],
+        |app, _| {
+            let mut now = Duration::ZERO;
+            let origin = app.display.viewport().work.midpoint();
+            settle(&mut app.stage, &mut now);
+            app.draw(false, now)?;
+            let owner = Window::new(w!("Transient owner"), WINDOW_EX_STYLE(0), RECT::default())?;
+            keyboard::tests::FOREGROUND.set(Some(owner.0));
+            CURSOR.set(Some(Some(app.display.screen(origin))));
+            publish(app, "cancel", now)?;
+            app.stage.dismiss_transient(now);
+            app.sync_hook(now)?;
+            assert!(app.transient.is_none() && app.hook.is_none());
+            assert_eq!(app.stage.drain_events().count(), 1);
+            for name in ["escape", "outside", "focus"] {
+                CURSOR.set(Some(Some(app.display.screen(origin))));
+                let started = Instant::now();
+                publish(app, name, now)?;
+                assert!(window(app).renderer.is_some());
+                let center = draw(app, &mut now)?.midpoint();
+                eprintln!("transient_open_and_draw={:?}", started.elapsed());
+                let w = window(app);
+                let input = w.input_window.0;
+                let inside = w.display.screen(center);
+                assert!(w.hook.is_none() && w.input_at(inside));
+                // SAFETY: Only inspect the fixture's nonactivating popup on its private desktop.
+                unsafe {
+                    assert_eq!(
+                        SendMessageW(input, WM_MOUSEACTIVATE, None, None).0,
+                        MA_NOACTIVATE as isize
+                    );
+                    assert_ne!(
+                        GetWindowLongPtrW(input, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0,
+                        0
+                    );
+                    assert_ne!(GetFocus(), input);
+                }
+                let hook = app.hook.as_ref().unwrap();
+                assert_eq!(hook.key_scope(), Some(hook::KeyScope::Escape));
+                let activation = WPARAM(hook.activation());
+                let event = |message, data| MSG {
+                    message,
+                    wParam: activation,
+                    lParam: LPARAM(data),
+                    ..Default::default()
+                };
+                let packed = inside.x as u32 as isize | ((inside.y as isize) << 32);
+                app.pointer_message(&event(hook::DOWN, packed), now)?;
+                assert!(app.stage.transient().is_some());
+                CURSOR.set(Some(Some(inside)));
+                click(app, center, now);
+                let body = draw(app, &mut now)?;
+                assert!(body.height > 34.);
+                assert_eq!(
+                    app.stage.drain_events().collect::<Vec<_>>(),
+                    [StageEvent::TransientExpanded(ActivityId::new(
+                        "region", name
+                    ))]
+                );
+                assert_eq!(app.input_deadline(), None);
+                let pressed = mouse(window(app), WM_LBUTTONDOWN, body.midpoint());
+                app.transient_message(&pressed, now);
+                match name {
+                    "escape" => assert!(
+                        app.keyboard_message(&event(hook::MENU_KEY, VK_ESCAPE.0 as isize), now)?
+                    ),
+                    "outside" => app.pointer_message(&event(hook::DOWN, 0), now)?,
+                    _ => {
+                        keyboard::tests::FOREGROUND.set(Some(app.input_window.0));
+                        app.pointer_message(&event(hook::WINDOW_INTERACTION, 0), now)?;
+                    }
+                }
+                assert!(app.stage.transient().is_none() && app.hook.is_none());
+                assert_eq!(
+                    app.stage.drain_events().collect::<Vec<_>>(),
+                    [StageEvent::TransientEnded(ActivityId::new("region", name))]
+                );
+                // SAFETY: No real desktop input is generated; check capture and visibility only.
+                unsafe {
+                    assert_ne!(GetCapture(), input);
+                    assert!(!IsWindowVisible(input).as_bool());
+                }
+                let w = &mut app.transient.as_mut().unwrap().window;
+                settle(&mut w.stage, &mut now);
+                app.sync_hook(now)?;
+                assert!(app.transient.is_none());
+            }
+            keyboard::tests::FOREGROUND.set(None);
+            Ok(())
+        },
+        |_| {},
+    )
+}
+
+#[test]
+fn transient_pins_dock_across_attached_displays_and_recovers_after_unplug() -> Result<(), Error> {
+    let _mouse = monitor::raw_mouse();
+    desktop_fixture(
+        vec![],
+        |app, _| {
+            let monitors = attached_monitors()?;
+            assert!(!monitors.is_empty());
+            let mut now = Duration::ZERO;
+            app.stage.handle(Input::IdleVisible(false), now);
+            settle(&mut app.stage, &mut now);
+            assert!(!app.needs_windows());
+            let dock = app.target;
+            app.tracker
+                .set_policy(MonitorPolicy::Cursor, app.render_window.0)?;
+            for (i, target) in monitors.into_iter().enumerate() {
+                let name = i.to_string();
+                let d = Display::on(target)?;
+                let origin = d.viewport().work.midpoint();
+                CURSOR.set(Some(Some(d.screen(origin))));
+                publish(app, &name, now)?;
+                app.follow_monitor(now)?;
+                assert_eq!(app.target, dock);
+                assert!(app.surfaces().any(App::needs_clock));
+                let center = draw(app, &mut now)?.midpoint();
+                let w = window(app);
+                assert!(w.display == d && w.target == target);
+                assert!(!app.surfaces().any(App::needs_clock));
+                let mut actual = RECT::default();
+                for (hwnd, expected) in [(w.input_window.0, d.work), (w.render_window.0, d.rect)] {
+                    // SAFETY: Both HWNDs belong to this private desktop's UI thread.
+                    unsafe { GetWindowRect(hwnd, &mut actual)? };
+                    assert_eq!(actual, expected);
+                }
+                click(app, center, now);
+                let before = draw(app, &mut now)?;
+                CURSOR.set(Some(Some(POINT::default())));
+                let update = HostCommand::UpdateTransient(snapshot(&name, "已完成"));
+                app.stage.handle(Input::Command(update.clone()), now);
+                app.sync_hook(now)?;
+                assert_eq!(draw(app, &mut now)?, before);
+                let w = &mut app.transient.as_mut().unwrap().window;
+                w.discard_renderer();
+                assert!(w.needs_clock());
+                w.present(false, false, now, &mut DeviceRetry::default())?;
+                assert!(!w.needs_clock() && w.renderer.is_some());
+                eprintln!(
+                    "display={i} scale={} work={:?} frame={} presents={} dock_pinned={}",
+                    d.scale,
+                    d.work,
+                    w.stats.frame,
+                    w.renderer.as_ref().unwrap().presents,
+                    app.target == dock
+                );
+                w.target = HMONITOR(std::ptr::without_provenance_mut(1));
+                let unplug = MSG {
+                    hwnd: w.render_window.0,
+                    message: ENVIRONMENT,
+                    wParam: WPARAM(WM_DISPLAYCHANGE as usize),
+                    ..Default::default()
+                };
+                app.transient_message(&unplug, now);
+                app.stage.handle(Input::Command(update), now);
+                app.sync_hook(now)?;
+                assert!(app.transient.is_none() && app.stage.transient().is_none());
+                assert_eq!(app.target, dock);
+            }
+            CURSOR.set(Some(None));
+            publish(app, "inaccessible", now)?;
+            assert!(app.transient.is_none() && app.stage.transient().is_none());
+            assert!(app.input_deadline().is_none());
+            Ok(())
+        },
+        |_| {},
+    )
+}
+
+#[test]
+fn transient_only_pump_renders_and_retires_while_the_dock_is_empty() -> Result<(), Error> {
+    desktop_fixture(
+        vec![Input::Command(HostCommand::Transient(snapshot(
+            "only", "查询",
+        )))],
+        |app, _| {
+            let mut now = Duration::ZERO;
+            app.stage.handle(Input::IdleVisible(false), now);
+            settle(&mut app.stage, &mut now);
+            CURSOR.set(Some(Some(
+                app.display.screen(app.display.viewport().work.midpoint()),
+            )));
+            Ok(())
+        },
+        |desktop| {
+            let input = desktop.until(|s| {
+                let cursor = s.display.viewport().work.midpoint();
+                let center = s.display.screen(Point::new(cursor.x, cursor.y + 29.));
+                // SAFETY: Query this fixture's private desktop at the visible capsule.
+                let hwnd = unsafe { WindowFromPoint(center) };
+                (s.stage.transient().is_some() && !hwnd.is_invalid() && hwnd != s.input)
+                    .then_some(hwnd.0 as usize)
+            });
+            desktop
+                .input
+                .send(Input::Command(HostCommand::End(ActivityId::new(
+                    "region", "only",
+                ))))
+                .unwrap();
+            desktop.until(move |s| {
+                // SAFETY: USER32 tests the opaque handle even after its owner destroys it.
+                let gone = !unsafe { IsWindow(Some(HWND(input as *mut _))) }.as_bool();
+                (gone && s.stage.transient().is_none() && s.stage.is_settled()).then(|| {
+                    assert!(s.stage.frame().blobs.is_empty());
+                    assert_eq!(s.presents(), 0);
+                })
+            });
+        },
+    )
+}
+
+#[test]
+#[ignore = "run alone to measure process-wide transient window and hook resources"]
+fn repeated_transient_windows_release_handles() -> Result<(), Error> {
+    use windows::Win32::{
+        Graphics::{Dwm::DwmFlush, Gdi::GdiFlush},
+        System::Threading::{
+            GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources,
+            GetProcessHandleCount,
+        },
+    };
+    fn usage() -> Result<[u32; 3], Error> {
+        // SAFETY: Flush this fixture's graphics queue and read the test process's counters.
+        unsafe {
+            DwmFlush()?;
+            GdiFlush().ok()?;
+            let process = GetCurrentProcess();
+            let mut count = 0;
+            GetProcessHandleCount(process, &mut count)?;
+            Ok([
+                count,
+                GetGuiResources(process, GR_USEROBJECTS),
+                GetGuiResources(process, GR_GDIOBJECTS),
+            ])
+        }
+    }
+    desktop_fixture(
+        vec![],
+        |app, _| {
+            let mut now = Duration::ZERO;
+            settle(&mut app.stage, &mut now);
+            app.draw(false, now)?;
+            CURSOR.set(Some(Some(
+                app.display.screen(app.display.viewport().work.midpoint()),
+            )));
+            let mut warm = [0; 3];
+            for cycle in 1..=60 {
+                let (tx, rx) = mpsc::channel();
+                hook::tests::BEFORE_INSTALL.set(Some(Box::new(move || {
+                    tx.send(hook::tests::current_worker()).unwrap();
+                })));
+                publish(app, &cycle.to_string(), now)?;
+                let center = draw(app, &mut now)?.midpoint();
+                click(app, center, now);
+                draw(app, &mut now)?;
+                let input = window(app).input_window.0;
+                app.stage.dismiss_transient(now);
+                app.sync_hook(now)?;
+                settle(&mut app.transient.as_mut().unwrap().window.stage, &mut now);
+                app.sync_hook(now)?;
+                hook::tests::assert_exited(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+                assert!(app.hook.is_none() && app.transient.is_none());
+                // SAFETY: USER32 only checks the retired HWND's identity.
+                assert!(!unsafe { IsWindow(Some(input)) }.as_bool());
+                assert_eq!(app.stage.drain_events().count(), 2);
+                if cycle == 10 || cycle == 60 {
+                    let current = usage()?;
+                    eprintln!("cycle={cycle} process/user/gdi={current:?}");
+                    if cycle == 10 {
+                        warm = current;
+                    } else {
+                        assert!(current.into_iter().zip(warm).all(|(n, start)| n <= start));
+                    }
+                }
+            }
+            Ok(())
+        },
+        |_| {},
+    )
+}
+
+#[test]
+fn transient_readback() -> Result<(), Error> {
+    let path = std::env::var_os("ISLAND_EXPORT_TRANSIENT_FRAMES");
+    desktop_fixture(
+        vec![],
+        |app, _| {
+            app.test = true;
+            let mut now = Duration::ZERO;
+            app.stage.handle(activity("dock", 1), now);
+            settle(&mut app.stage, &mut now);
+            app.draw(false, now)?;
+            let capture = |w: &App| w.renderer.as_ref().unwrap().capture(w.display.extent());
+            let dock = capture(app)?;
+            for (i, scale) in [1., 1.25, 1.5, 2., 2.5].into_iter().enumerate() {
+                let name = i.to_string();
+                CURSOR.set(Some(Some(POINT::default())));
+                publish(app, &name, now)?;
+                let w = &mut app.transient.as_mut().unwrap().window;
+                let x = [0., 1000., 0., 1000., 500.][i];
+                let y = [0., 0., 600., 600., 300.][i];
+                let rect = RECT {
+                    left: (-x * scale) as i32,
+                    top: (-y * scale) as i32,
+                    right: ((1000. - x) * scale) as i32,
+                    bottom: ((600. - y) * scale) as i32,
+                };
+                let work = RECT {
+                    left: rect.left + 24,
+                    top: rect.top + 32,
+                    bottom: rect.bottom - 48,
+                    ..rect
+                };
+                let d = Display {
+                    rect,
+                    work,
+                    scale,
+                    hz: 60,
+                };
+                w.apply_display(w.target, d, now)?;
+                app.sync_hook(now)?;
+                let compact = draw(app, &mut now)?;
+                let mut frames = vec![("compact", capture(window(app))?)];
+                let mut center = compact.midpoint();
+                let inside = OwnedRegion::from_window(window(app).input_window.0);
+                assert!(
+                    inside.contains(d.screen(center), d) && !inside.contains(POINT::default(), d)
+                );
+                click(app, center, now);
+                app.renderer.as_mut().unwrap().set_scale(app.display.scale);
+                app.draw(false, now)?;
+                assert_eq!(
+                    capture(app)?.bgra,
+                    dock.bgra,
+                    "mixed DPI corrupted the Dock"
+                );
+                let w = &mut app.transient.as_mut().unwrap().window;
+                let mut retry = DeviceRetry::default();
+                let step = Duration::from_millis(16);
+                for tick in 1..=150 {
+                    now += step;
+                    let changed = w.advance(step.as_secs_f32(), now)?;
+                    w.present(changed, false, now, &mut retry)?;
+                    if let Some(name) = match tick {
+                        5 => Some("open-080"),
+                        6 => Some("open-096"),
+                        8 => Some("open-128"),
+                        10 => Some("open-160"),
+                        13 => Some("open-208"),
+                        _ => None,
+                    } {
+                        frames.push((name, capture(w)?));
+                    }
+                    if w.stage.is_settled() {
+                        break;
+                    }
+                }
+                assert!(w.stage.is_settled() && !w.needs_clock());
+                let expanded = w.stage.frame().blobs[0].contour.rect();
+                assert!(expanded.height > compact.height);
+                let bounds = d.viewport().work;
+                for r in [compact, expanded] {
+                    assert!(
+                        r.x >= bounds.x
+                            && r.y >= bounds.y
+                            && r.right() <= bounds.right()
+                            && r.bottom() <= bounds.bottom()
+                    );
+                }
+                center = expanded.midpoint();
+                let region = OwnedRegion::from_window(w.input_window.0);
+                assert!(
+                    region.contains(d.screen(center), d) && !region.contains(POINT::default(), d)
+                );
+                frames.push(("expanded", capture(w)?));
+                assert!(
+                    frames.iter().all(|(_, p)| p
+                        .bgra
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|pixel| pixel[3] > 0))
+                );
+                let counts = (w.stats.frame, w.renderer.as_ref().unwrap().presents);
+                now += Duration::from_secs(1);
+                let changed = w.advance(1., now)?;
+                assert!(!w.needs_draw(changed));
+                assert_eq!(w.input_deadline(), None);
+                eprintln!(
+                    "scale={scale} compact={compact:?} expanded={expanded:?} frames={} presents={} idle_delta=0",
+                    counts.0, counts.1
+                );
+                if i == 2 {
+                    app.discard_renderer();
+                    assert!(
+                        app.surfaces()
+                            .all(|w| w.renderer.is_none() && w.needs_clock())
+                    );
+                    app.draw(false, now)?;
+                    draw(app, &mut now)?;
+                    assert_eq!(capture(app)?.bgra, dock.bgra);
+                    assert_eq!(capture(window(app))?.bgra, frames.last().unwrap().1.bgra);
+                }
+                app.stage.dismiss_transient(now);
+                app.sync_hook(now)?;
+                let w = &mut app.transient.as_mut().unwrap().window;
+                for tick in 1..=8 {
+                    now += step;
+                    let changed = w.advance(step.as_secs_f32(), now)?;
+                    w.present(changed, false, now, &mut retry)?;
+                    if tick == 3 || tick == 8 {
+                        frames.push((
+                            if tick == 3 { "close-048" } else { "close-128" },
+                            capture(w)?,
+                        ));
+                    }
+                }
+                if let Some(path) = &path {
+                    crate::export_frames(
+                        std::path::Path::new(path).join(format!("{}dpi", (96. * scale) as u32)),
+                        frames,
+                    )?;
+                }
+            }
+            Ok(())
+        },
+        |_| {},
+    )
+}

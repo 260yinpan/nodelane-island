@@ -9,7 +9,9 @@ use crate::{
     watchdog::Watchdog,
 };
 use island_core::{
-    activity::{AlertEndReason, AlertId, HOST_ALERT_CHANNEL, HostCommand, Presentation},
+    activity::{
+        ActivityId, AlertEndReason, AlertId, HOST_ALERT_CHANNEL, HostCommand, Presentation,
+    },
     arbiter::Owner,
     layout::{Identity, NodeId, ViewPath},
     prefs::{PrefsActionEvent, PreviewRequest},
@@ -71,6 +73,8 @@ pub enum PluginEvent {
         value: f32,
     },
     AlertEnded(AlertId, u64, AlertEndReason),
+    TransientExpanded(ActivityId),
+    TransientEnded(ActivityId),
     Presentation(Arc<str>, Option<Presentation>),
     /// 只投递按目标代次 Header 合并并校验过的完整 Settings，不能直接传入配置覆盖表。
     Settings(toml::Table),
@@ -624,6 +628,14 @@ impl PluginRouter {
             StageEvent::AlertEnded(id, revision, reason) => {
                 let plugin = id.plugin.clone();
                 self.send(&plugin, PluginEvent::AlertEnded(id, revision, reason))
+            }
+            StageEvent::TransientExpanded(id) => {
+                let plugin = id.plugin.clone();
+                self.send(&plugin, PluginEvent::TransientExpanded(id))
+            }
+            StageEvent::TransientEnded(id) => {
+                let plugin = id.plugin.clone();
+                self.send(&plugin, PluginEvent::TransientEnded(id))
             }
             StageEvent::UndeclaredChannel(id) => {
                 tracing::warn!(plugin = %id.plugin, channel = %id.channel, "undeclared Channel");

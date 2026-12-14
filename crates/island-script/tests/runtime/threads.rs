@@ -46,6 +46,51 @@ fn text(host: &PluginHost) -> String {
 }
 
 #[test]
+fn transient_coalesces_its_first_snapshot_and_ignores_work_after_close() {
+    let f = Fixture::new();
+    let published = Gate::new();
+    let resume = Gate::new();
+    plugin(
+        &f,
+        &r#"
+        local function view(value)
+            local label = island.ui.text(value)
+            return {compact = {leading = label}, expanded = {center = label}}
+        end
+        local t = island.transient {
+            view = view("a"),
+            on_expand = function() publish("stale expansion", "stale") end,
+            on_end = function() publish("closed") end,
+        }
+        t:update {view = view("b")}
+        signal(PUBLISHED)
+        wait(RESUME)
+        t:update {view = view("late")}
+        "#
+        .replace("PUBLISHED", &published.raw().to_string())
+        .replace("RESUME", &resume.raw().to_string()),
+    );
+    let host = f.start();
+    published.wait();
+    let HostCommand::Transient(first) = next(&host) else {
+        panic!("the initial publish must not turn into an update")
+    };
+    assert!(host.diagnostics().plugins[0].activities.is_empty());
+    assert!(
+        matches!(&first.views.compact_leading.unwrap().kind, ViewKind::Text(t) if &*t.content == "b")
+    );
+    assert!(
+        host.route(island_core::stage::StageEvent::TransientExpanded(
+            first.id.clone()
+        ))
+    );
+    assert!(host.route(island_core::stage::StageEvent::TransientEnded(first.id)));
+    resume.open();
+    assert_eq!(text(&host), "closed");
+    assert!(host.try_recv().is_none());
+}
+
+#[test]
 fn diagnostics_resolve_activity_channels_before_reporting_detached_members() {
     use island_core::activity::{DetachedGroup, Placement};
     let f = Fixture::new();

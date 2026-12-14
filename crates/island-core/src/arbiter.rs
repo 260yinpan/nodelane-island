@@ -42,6 +42,7 @@ pub struct Decision {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Notice {
     AlertEnded(AlertId, u64, AlertEndReason),
+    TransientEnded(ActivityId),
     UndeclaredChannel(ChannelId),
 }
 
@@ -150,10 +151,18 @@ impl Alert {
     }
 }
 
+pub(crate) struct Transient {
+    pub id: ActivityId,
+    channel: Arc<str>,
+    pub pending: Option<Box<ActivitySnapshot>>,
+    pub expanded: bool,
+}
+
 #[derive(Default)]
 pub struct Arbiter {
     policies: BTreeMap<Arc<str>, PluginPolicy>,
     activities: BTreeMap<ActivityId, Activity>,
+    pub(crate) transient: Option<Transient>,
     // Within a level, storage order is FIFO. A paused banner keeps its position at the head.
     alerts: Vec<Alert>,
     arrival: u64,
@@ -354,13 +363,52 @@ impl Arbiter {
         self.expire(now);
         match command {
             HostCommand::Upsert(snapshot) => self.upsert(snapshot),
+            HostCommand::Transient(snapshot) => {
+                let policy = self.policies.get(&snapshot.id.plugin);
+                let channel = resolve(policy, Publication::Activity(&snapshot.channel));
+                self.warn_unknown(&snapshot.id, &channel);
+                if !self.allows_anchor_click()
+                    || matches!(
+                        channel.policy,
+                        ChannelPolicy::Activity {
+                            resident: Residency::Off
+                        }
+                    )
+                {
+                    self.notices.push(Notice::TransientEnded(snapshot.id));
+                } else {
+                    self.end_transient();
+                    self.transient = Some(Transient {
+                        id: snapshot.id.clone(),
+                        channel: snapshot.channel.clone(),
+                        pending: Some(snapshot),
+                        expanded: false,
+                    });
+                }
+            }
+            HostCommand::UpdateTransient(snapshot) => {
+                if let Some(t) = &mut self.transient
+                    && t.id == snapshot.id
+                    && t.channel == snapshot.channel
+                {
+                    t.pending = Some(snapshot);
+                }
+                return;
+            }
             HostCommand::End(id) => {
+                self.transient.take_if(|t| t.id == id);
                 self.activities.remove(&id);
             }
             HostCommand::Alert(snapshot) => self.receive_alert(snapshot, now),
             HostCommand::Dismiss(id) => self.alerts.retain(|a| a.snapshot.id != id),
         }
         self.reconcile(now);
+    }
+
+    pub(crate) fn end_transient(&mut self) {
+        if let Some(t) = self.transient.take() {
+            self.notices.push(Notice::TransientEnded(t.id));
+        }
     }
 
     /// Store the snapshot before resolving its saved Placement. The Stage publishes
@@ -522,6 +570,11 @@ impl Arbiter {
     }
 
     pub(crate) fn apply_policy(&mut self, plugin: Arc<str>, policy: PluginPolicy) {
+        if self.transient.as_ref().is_some_and(|t| {
+            t.id.plugin == plugin && policy.activity_channel(&t.channel).1 == Residency::Off
+        }) {
+            self.end_transient();
+        }
         for a in self
             .activities
             .values_mut()
@@ -573,6 +626,7 @@ impl Arbiter {
 
     pub fn reload(&mut self, plugin: &str, now: Duration) {
         self.expire(now);
+        self.transient.take_if(|t| t.id.plugin.as_ref() == plugin);
         for a in self
             .activities
             .values_mut()
@@ -589,6 +643,7 @@ impl Arbiter {
 
     pub fn unload(&mut self, plugin: &str, now: Duration) {
         self.expire(now);
+        self.transient.take_if(|t| t.id.plugin.as_ref() == plugin);
         self.activities.retain(|id, _| id.plugin.as_ref() != plugin);
         self.alerts
             .retain(|a| a.snapshot.id.plugin.as_ref() != plugin);
@@ -609,6 +664,7 @@ impl Arbiter {
         self.expire(now);
         self.visibility = visibility;
         if self.hidden() {
+            self.end_transient();
             self.user_expanded = None;
             self.on_demand.clear();
             self.return_at = None;
@@ -896,9 +952,14 @@ impl Arbiter {
             .iter()
             .any(|a| a.level == InterruptionLevel::Prominent);
         if prominent {
+            self.end_transient();
             self.user_expanded = None;
         }
-        let blocked = prominent || self.user_expanded.is_some();
+        let transient = self.transient.as_ref().is_some_and(|t| t.expanded);
+        if transient {
+            self.user_expanded = None;
+        }
+        let blocked = prominent || transient || self.user_expanded.is_some();
         if blocked {
             for a in self
                 .alerts
@@ -917,7 +978,9 @@ impl Arbiter {
                 true
             }
         });
-        let expanded = if let Some(owner) = &self.user_expanded {
+        let expanded = if transient {
+            None
+        } else if let Some(owner) = &self.user_expanded {
             Some(owner.clone())
         } else {
             let level = if prominent {
@@ -927,7 +990,7 @@ impl Arbiter {
             };
             self.activate_first(level, now).map(Owner::Alert)
         };
-        let peek = if expanded.is_some() {
+        let peek = if transient || expanded.is_some() {
             self.alerts.retain(|a| {
                 if a.level != InterruptionLevel::Peek {
                     return true;

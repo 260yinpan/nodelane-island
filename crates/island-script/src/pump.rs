@@ -484,6 +484,12 @@ impl Pump<'_> {
             PluginEvent::AlertEnded(id, revision, reason) => self
                 .worker
                 .call(|| self.publications.ended(&id, revision, reason)),
+            PluginEvent::TransientExpanded(id) => self
+                .worker
+                .call(|| self.publications.transient_expanded(&id)),
+            PluginEvent::TransientEnded(id) => {
+                self.worker.call(|| self.publications.transient_ended(&id))
+            }
             PluginEvent::Unload => Flow::Break(()),
         })
     }

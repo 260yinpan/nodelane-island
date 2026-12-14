@@ -31,31 +31,32 @@ use windows::Win32::{
 
 const CAPACITY: usize = 256;
 pub(crate) const INBOX_FULL: &str = "plugin inbox is full";
+pub(crate) const TRANSIENT_PREFIX: &str = "\0island/transient/";
 
 /// A Stage reply can arrive after an id has been reused, even in a successor VM.
-pub(crate) fn next_alert_revision() -> u64 {
+pub(crate) fn next_revision() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .expect("exhausted all Alert revisions")
+        .expect("exhausted all publication revisions")
 }
 
 /// Build a banner on the reserved host Channel. Reusing a host-local id updates that Alert.
 pub fn host_banner(id: &str, message: &str) -> HostCommand {
     let mut snapshot = banner_snapshot(id, message, None);
-    snapshot.revision = next_alert_revision();
+    snapshot.revision = next_revision();
     HostCommand::Alert(snapshot)
 }
 
 /// 宿主诊断动作的目标独立于 Alert id；空目标表示打开宿主诊断入口。
 pub fn diagnostic_banner(id: &str, plugin: &str, message: &str) -> HostCommand {
     let mut snapshot = banner_snapshot(id, message, Some(plugin));
-    snapshot.revision = next_alert_revision();
+    snapshot.revision = next_revision();
     HostCommand::Alert(snapshot)
 }
 
 /// 试发沿用插件的 Channel 和 Arbiter 策略，不复用业务 Alert 的身份或回调。
 pub fn preview_alert(plugin: &str, channel: &str, response: PreviewResponse) -> HostCommand {
-    let revision = next_alert_revision();
+    let revision = next_revision();
     let id = AlertId::new(plugin, &format!("\0island/preview/{revision}"));
     let mut snapshot = AlertSnapshot::new(id, response.views);
     snapshot.channel = channel.into();
@@ -113,6 +114,8 @@ struct Incoming {
     next_order: u64,
     alerts: HashMap<AlertId, AlertSlot>,
     ended: VecDeque<(u64, AlertId, u64, AlertEndReason)>,
+    transient: Option<ActivityId>,
+    transient_event: Option<(u64, PluginEvent)>,
     executing_preview: Weak<PreviewSlot>,
     closed: bool,
     selected: Option<Arc<PageSlot>>,
@@ -122,10 +125,18 @@ struct Incoming {
 
 impl Incoming {
     fn is_empty(&self) -> bool {
-        self.queue.is_empty() && self.ended.is_empty()
+        self.queue.is_empty() && self.ended.is_empty() && self.transient_event.is_none()
     }
 
     fn pop(&mut self) -> Option<PluginEvent> {
+        // 先撤销已关闭的 Transient，避免积压的异步结果继续发送用户内容。
+        if let Some((first, event)) = &self.transient_event
+            && (matches!(event, PluginEvent::TransientEnded(_))
+                || self.queue.front().is_none_or(|(order, _)| first < order)
+                    && self.ended.front().is_none_or(|(order, ..)| first < order))
+        {
+            return self.transient_event.take().map(|(_, event)| event);
+        }
         // 共用投递序号，确保按钮点击先于同一次操作产生的 Alert 结局。
         if let Some((first, ..)) = self.ended.front()
             && self.queue.front().is_none_or(|(order, _)| first < order)
@@ -178,6 +189,14 @@ impl Inbox {
         if inbox.alerts.len() > inbox.ended.capacity() {
             let additional = inbox.alerts.len() - inbox.ended.len();
             inbox.ended.reserve(additional);
+        }
+    }
+
+    fn track_transient(&self, id: Option<&ActivityId>) {
+        let mut inbox = self.pending.lock().expect("inbox lock");
+        if !inbox.closed {
+            inbox.transient = id.cloned();
+            inbox.transient_event = None;
         }
     }
 
@@ -310,6 +329,18 @@ impl Inbox {
                 // 路由仍有效，迟到或重复的回执不入队，也不唤醒插件。
                 return true;
             }
+        } else if let PluginEvent::TransientExpanded(id) | PluginEvent::TransientEnded(id) = &event
+        {
+            if inbox.transient.as_ref() != Some(id) {
+                return true;
+            }
+            // 结束覆盖尚未消费的展开，避免插件恢复后才为已关闭的 Transient 发起工作。
+            if matches!(event, PluginEvent::TransientEnded(_)) {
+                inbox.transient = None;
+            } else if inbox.transient_event.is_some() {
+                return true;
+            }
+            inbox.transient_event = Some((order, event));
         } else {
             Self::enqueue_ordinary(&mut inbox.queue, order, event);
         }
@@ -378,6 +409,8 @@ impl Inbox {
             return;
         }
         inbox.closed = true;
+        inbox.transient = None;
+        inbox.transient_event = None;
         if let Some(slot) = inbox.selected.take() {
             slot.publish(PrefsUpdate::Closed);
         }
@@ -413,7 +446,8 @@ impl Inbox {
     pub fn batch_len(&self) -> usize {
         // 终态也计入每轮预算，剩余工作由 finish_batch 继续唤醒。
         let inbox = self.pending.lock().expect("inbox lock");
-        (inbox.queue.len() + inbox.ended.len()).min(CAPACITY)
+        (inbox.queue.len() + inbox.ended.len() + usize::from(inbox.transient_event.is_some()))
+            .min(CAPACITY)
     }
 
     pub fn finish_batch(&self) {
@@ -432,6 +466,7 @@ impl Inbox {
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Subject {
     Activity(ActivityId),
+    Transient(ActivityId),
     Alert(AlertId),
 }
 
@@ -439,6 +474,12 @@ impl Subject {
     fn of(command: &HostCommand) -> Self {
         match command {
             HostCommand::Upsert(s) => Self::Activity(s.id.clone()),
+            HostCommand::Transient(s) | HostCommand::UpdateTransient(s) => {
+                Self::Transient(s.id.clone())
+            }
+            HostCommand::End(id) if id.id.starts_with(TRANSIENT_PREFIX) => {
+                Self::Transient(id.clone())
+            }
             HostCommand::End(id) => Self::Activity(id.clone()),
             HostCommand::Alert(s) => Self::Alert(s.id.clone()),
             HostCommand::Dismiss(id) => Self::Alert(id.clone()),
@@ -451,7 +492,7 @@ impl Subject {
 
     fn end(self) -> HostCommand {
         match self {
-            Self::Activity(id) => HostCommand::End(id),
+            Self::Activity(id) | Self::Transient(id) => HostCommand::End(id),
             Self::Alert(id) => HostCommand::Dismiss(id),
         }
     }
@@ -517,7 +558,7 @@ impl Outgoing {
                 self.watchdog.push_back(banners);
                 snapshot
             };
-            snapshot.revision = next_alert_revision();
+            snapshot.revision = next_revision();
             return Some(HostCommand::Alert(snapshot));
         }
         if let Some(owners) = self.retiring.front_mut() {
@@ -535,9 +576,10 @@ impl Outgoing {
         if !key.is_host() {
             let ids = self.published.entry(generation).or_default();
             match &command {
-                HostCommand::Upsert(_) => {
+                HostCommand::Upsert(_) | HostCommand::Transient(_) => {
                     ids.insert(key, 0);
                 }
+                HostCommand::UpdateTransient(_) => {}
                 HostCommand::Alert(snapshot) => {
                     ids.insert(key, snapshot.revision);
                 }
@@ -664,14 +706,14 @@ impl Outbox {
         commands
     }
 
-    pub fn alert_ended(&self, generation: u64, id: &AlertId, revision: u64) {
+    fn ended(&self, generation: u64, key: Subject, revision: u64) {
         if let Some(ids) = self
             .queue
             .lock()
             .expect("outbox lock")
             .published
             .get_mut(&generation)
-            && let hash_map::Entry::Occupied(entry) = ids.entry(Subject::Alert(id.clone()))
+            && let hash_map::Entry::Occupied(entry) = ids.entry(key)
             && *entry.get() == revision
         {
             entry.remove();
@@ -703,10 +745,18 @@ impl Sender {
             self.retire();
             return true;
         }
-        if let PluginEvent::AlertEnded(id, revision, _) = &event
-            && let Some(out) = self.out.upgrade()
-        {
-            out.alert_ended(self.state.handle, id, *revision);
+        match &event {
+            PluginEvent::AlertEnded(id, revision, _) => {
+                if let Some(out) = self.out.upgrade() {
+                    out.ended(self.state.handle, Subject::Alert(id.clone()), *revision);
+                }
+            }
+            PluginEvent::TransientEnded(id) => {
+                if let Some(out) = self.out.upgrade() {
+                    out.ended(self.state.handle, Subject::Transient(id.clone()), 0);
+                }
+            }
+            _ => {}
         }
         self.state.is_active() && self.state.inbox.push(event)
     }
@@ -768,6 +818,10 @@ impl Sender {
                 self.state.inbox.track_alert(&a.id, Some(a.revision));
             }
             HostCommand::Dismiss(id) => self.state.inbox.track_alert(id, None),
+            HostCommand::Transient(a) => self.state.inbox.track_transient(Some(&a.id)),
+            HostCommand::End(_) if matches!(key, Subject::Transient(_)) => {
+                self.state.inbox.track_transient(None);
+            }
             _ => {}
         }
         // Unload callbacks may still fail and deserve the generation's one host Alert.
@@ -792,6 +846,23 @@ impl Sender {
         if !writable(&q) {
             return;
         }
+        // 未送达的首帧可被更新合并；已关闭的 Transient 不得因异步结果重新出现。
+        let command = match command {
+            HostCommand::UpdateTransient(snapshot)
+                if matches!(q.pending.get(&key), Some((_, HostCommand::Transient(_)))) =>
+            {
+                HostCommand::Transient(snapshot)
+            }
+            HostCommand::UpdateTransient(_)
+                if !q
+                    .published
+                    .get(&self.state.handle)
+                    .is_some_and(|ids| ids.contains_key(&key)) =>
+            {
+                return;
+            }
+            command => command,
+        };
         if self.state.observations.published(&command) {
             self.state.diagnostics.changed();
         }
@@ -861,7 +932,7 @@ impl Sender {
                 // Grace applies to live Activities. Deliver an explicit finish even
                 // when the Stage has not drained it before retirement.
                 ids.retain(|id, _| {
-                    matches!(id, Subject::Alert(_))
+                    matches!(id, Subject::Alert(_) | Subject::Transient(_))
                         || matches!(q.pending.get(id), Some((g, HostCommand::End(_))) if *g == generation)
                 });
             }
@@ -882,6 +953,36 @@ impl Sender {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transient_lifecycle_survives_overflow_but_not_replacement() {
+        let inbox = Inbox::new().unwrap();
+        let id = ActivityId::new("test", "first");
+        let other = ActivityId::new("test", "next");
+        inbox.track_transient(Some(&id));
+        let expand = PluginEvent::TransientExpanded(id.clone());
+        let end = PluginEvent::TransientEnded(id.clone());
+        for _ in 0..2 {
+            assert!(inbox.push(expand.clone()));
+        }
+        assert!(inbox.push(PluginEvent::Settings(Default::default())));
+        assert!(inbox.push(end.clone()));
+        assert!(inbox.push(end.clone()));
+        for i in 0..=CAPACITY {
+            assert!(inbox.push(PluginEvent::Presentation(i.to_string().into(), None)));
+        }
+        assert_eq!(inbox.batch_len(), CAPACITY);
+        assert!(matches!(inbox.pop(), Some(PluginEvent::TransientEnded(current)) if current == id));
+        assert!(matches!(inbox.pop(), Some(PluginEvent::Settings(_))));
+        assert_eq!(std::iter::from_fn(|| inbox.pop()).count(), CAPACITY - 1);
+        inbox.track_transient(Some(&id));
+        assert!(inbox.push(expand.clone()));
+        assert!(inbox.push(end.clone()));
+        inbox.track_transient(Some(&other));
+        assert!(inbox.push(expand));
+        assert!(inbox.push(end));
+        assert!(inbox.pop().is_none());
+    }
 
     #[test]
     fn merged_events_cannot_overtake_an_alert_outcome() {

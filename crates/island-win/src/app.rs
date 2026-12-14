@@ -1,3 +1,5 @@
+mod transient;
+
 #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
 use crate::probe::{self, Sample};
 use crate::{
@@ -78,6 +80,7 @@ fn cursor_position() -> Option<POINT> {
 }
 
 struct App {
+    transient: Option<Box<transient::Transient>>,
     fullscreen: Option<fullscreen::FullscreenMonitor>,
     hook: Option<hook::OutsideHook>,
     menu_keys: hook::MenuKeys,
@@ -86,7 +89,7 @@ struct App {
     keyboard_focus: Option<KeyboardFocus>,
     tracker: monitor::Tracker,
     renderer: Option<Renderer>,
-    _power: DisplayPower,
+    _power: Option<DisplayPower>,
     render_window: Window,
     input_window: Window,
     target: HMONITOR,
@@ -120,26 +123,33 @@ impl App {
 
     fn new(test: bool) -> Result<Self, Error> {
         let target = primary_monitor();
-        let display = Display::on(target)?;
         // SAFETY: Only this Island popup thread is affected. Its windows accept navigation
         // keys, never text composition. Disable the default IME before creating either HWND.
         unsafe {
             let _ = ImmDisableIME(GetCurrentThreadId());
         }
+        let mut app = Self::on_monitor(test, target, Display::on(target)?)?;
+        app._power = Some(DisplayPower::subscribe(app.render_window.0)?);
+        app.inputs.reserve(mailbox::CAPACITY);
+        Ok(app)
+    }
+
+    fn on_monitor(test: bool, target: HMONITOR, display: Display) -> Result<Self, Error> {
         let render_window = Window::new(
             w!("Island"),
             WS_EX_LAYERED | WS_EX_TRANSPARENT,
             display.rect,
         )?;
         let input_window = Window::new(w!("Island input"), WINDOW_EX_STYLE(0), display.work)?;
+        // Cached text can retain selection content and device-specific Direct2D brushes.
         let layouts = TextLayouts::new()?;
         let stage = Stage::new(
             display.viewport(),
             !test && reduced_motion()?,
             layouts.clone(),
         );
-        let power = DisplayPower::subscribe(render_window.0)?;
         Ok(Self {
+            transient: None,
             fullscreen: None,
             hook: None,
             menu_keys: hook::MenuKeys::default(),
@@ -148,13 +158,13 @@ impl App {
             keyboard_focus: None,
             tracker: monitor::Tracker::default(),
             renderer: None,
-            _power: power,
+            _power: None,
             render_window,
             input_window,
             target,
             display,
             monitor_point: Arc::new(Mutex::new((display.work.left, display.work.top))),
-            inputs: Vec::with_capacity(mailbox::CAPACITY),
+            inputs: Vec::new(),
             region: InputRegion::default(),
             stage,
             layouts,
@@ -240,10 +250,12 @@ impl App {
         {
             self.stage.handle(Input::Fullscreen(full), now);
         }
+        self.check_transient_fullscreen(now);
     }
 
     fn requested_monitor(&mut self, current: Option<HMONITOR>) -> Option<HMONITOR> {
-        let blocked = self.captured.is_some()
+        let blocked = self.transient.is_some()
+            || self.captured.is_some()
             || self.stage.capturing()
             || self.stage.menu_open()
             || self.stage.navigating()
@@ -302,11 +314,15 @@ impl App {
         if previous == target {
             self.sample_fullscreen(now);
         }
+        self.restore_positions(reason)
+    }
+
+    fn restore_positions(&self, reason: u32) -> Result<(), Error> {
         if matches!(reason, WM_MOVE | WM_DISPLAYCHANGE) {
             // Windows may reposition a popup itself while changing desktop topology.
             for (window, expected) in [
-                (&self.render_window, display.rect),
-                (&self.input_window, display.work),
+                (&self.render_window, self.display.rect),
+                (&self.input_window, self.display.work),
             ] {
                 let mut actual = RECT::default();
                 // SAFETY: Both HWNDs are owned by this PMv2 thread.
@@ -353,6 +369,10 @@ impl App {
                     let _ = reply.try_send(status);
                 }
                 Message::Input(Input::BeginNavigation) => self.begin_navigation(now)?,
+                Message::Input(Input::FullscreenHide(enabled)) => {
+                    self.stage.handle(Input::FullscreenHide(enabled), now);
+                    self.check_transient_fullscreen(now);
+                }
                 Message::Input(other) => self.stage.handle(other, now),
             }
             self.sync_hook(now)?;
@@ -372,11 +392,15 @@ impl App {
             // SAFETY: 只移除本线程即将处理的消息，MSG 在分发期间有效。
             if !unsafe { PeekMessageW(&mut msg, None, filter, filter, PM_REMOVE) }.as_bool() {
                 // 满批仅查询了 WM_QUIT，下一批可能还有更早的松手。
-                self.stage.set_button_input_through(if i == WINDOW_BATCH {
+                let through = if i == WINDOW_BATCH {
                     Duration::ZERO
                 } else {
                     checked_at
-                });
+                };
+                self.stage.set_button_input_through(through);
+                if let Some(t) = self.transient.as_mut() {
+                    t.window.stage.set_button_input_through(through);
+                }
                 break;
             }
             if msg.message == WM_QUIT {
@@ -384,12 +408,8 @@ impl App {
             }
             let now = input_time(&msg, start);
             self.check_cursor_deadline(now)?;
-            if let Some(full) = self
-                .fullscreen
-                .as_mut()
-                .and_then(|w| w.message(&msg, self.display.rect))
-            {
-                self.stage.handle(Input::Fullscreen(full), now);
+            if self.fullscreen.as_mut().is_some_and(|w| w.message(&msg)) {
+                self.sample_fullscreen(now);
             }
             if msg.hwnd == self.render_window.0 {
                 cursor_moved |= self.tracker.message(&msg);
@@ -398,15 +418,18 @@ impl App {
                 {
                     tracing::warn!(%error, "display transition deferred");
                 }
-                if msg.message == CHECK_DEVICE
-                    && self
-                        .renderer
-                        .as_ref()
-                        .is_some_and(|r| !r.is_valid().unwrap_or(false))
-                {
-                    self.discard_renderer();
-                }
             }
+            if msg.message == CHECK_DEVICE
+                && self.surfaces().any(|w| {
+                    w.render_window.0 == msg.hwnd
+                        && w.renderer
+                            .as_ref()
+                            .is_some_and(|r| !r.is_valid().unwrap_or(false))
+                })
+            {
+                self.discard_renderer();
+            }
+            self.transient_message(&msg, now);
             if (msg.hwnd == self.input_window.0
                 || msg.hwnd.is_invalid() && msg.message == hook::MENU_KEY)
                 && self.keyboard_message(&msg, now)?
@@ -445,13 +468,19 @@ impl App {
         }
         self.check_cursor_deadline(now)?;
         self.stage.expire(now);
+        if let Some(t) = self.transient.as_mut() {
+            t.window.stage.expire(now);
+        }
         self.follow_monitor(now)?;
-        dispatch(&mut self.stage);
         self.sync_hook(now)?;
+        dispatch(&mut self.stage);
         Ok(!rx.quitting())
     }
 
     fn discard_renderer(&mut self) {
+        if let Some(t) = &mut self.transient {
+            t.window.discard_renderer();
+        }
         self.renderer = None;
         self.burst = None;
         self.displayed = None;
@@ -485,6 +514,10 @@ impl App {
         self.sync_hook(now)
     }
 
+    fn escape_only(&self) -> bool {
+        self.stage.needs_escape() || self.stage.transient().is_some()
+    }
+
     fn keyboard_message(&mut self, msg: &MSG, now: Duration) -> Result<bool, Error> {
         if self.hotkeys.as_ref().is_some_and(|keys| keys.matches(msg)) {
             self.begin_navigation(now)?;
@@ -499,7 +532,7 @@ impl App {
             }
             return Ok(true);
         }
-        let escape_only = self.stage.needs_escape();
+        let escape_only = self.escape_only();
         if !self.stage.navigating() && !self.stage.menu_open() && !escape_only {
             return Ok(false);
         }
@@ -580,12 +613,13 @@ impl App {
         tracing::warn!(%error, "outside interaction hook unavailable");
         self.hook = None;
         let pointer_popup =
-            self.stage.needs_escape() || self.stage.menu_open() && !self.stage.navigating();
+            self.escape_only() || self.stage.menu_open() && !self.stage.navigating();
         if self.captured.is_some() {
             self.release_capture()?;
             self.stage.handle(Input::CaptureLost, now);
         }
         self.stage.handle(Input::CancelInteraction, now);
+        self.sync_transient(now);
         self.keyboard_focus = None;
         // 菜单或选择器取消后可退回普通钩子；普通钩子失败后不再为同一展开体逐帧重试。
         if !pointer_popup {
@@ -601,6 +635,11 @@ impl App {
             self.update_region()?;
             self.sync_cursor(now)?;
         }
+        // 同一 UI 线程上的两个输入窗共用一代 Esc 与岛外按下监听。
+        if self.stage.is_transient() {
+            return Ok(());
+        }
+        self.sync_transient(now);
         let menu = self.stage.menu_open();
         let navigating = self.stage.navigating();
         if let Some(focus) = &mut self.keyboard_focus {
@@ -615,7 +654,7 @@ impl App {
                 focus.allow_preferences();
             }
         }
-        let escape_only = self.stage.needs_escape();
+        let escape_only = self.escape_only();
         let scope = if navigating || self.testing() {
             None
         } else if escape_only {
@@ -691,7 +730,9 @@ impl App {
     }
 
     fn input_deadline(&self) -> Option<Duration> {
-        self.stage.next_deadline()
+        self.surfaces()
+            .filter_map(|w| w.stage.next_deadline())
+            .min()
     }
 
     fn check_cursor_deadline(&mut self, now: Duration) -> Result<(), Error> {
@@ -786,7 +827,9 @@ impl App {
         };
         let screen = screen?;
         let p = self.display.point(screen);
-        let inside = self.input_at(screen) && self.hits_island(p);
+        let inside = self
+            .surfaces()
+            .any(|w| w.input_at(screen) && w.hits_island(w.display.point(screen)));
         if msg.message != hook::DOWN
             && let Some(owner) = hook.foreground()
         {
@@ -1012,6 +1055,11 @@ impl App {
             || self.renderer.is_none() && !self.stage.frame().blobs.is_empty()
     }
 
+    fn needs_clock(&self) -> bool {
+        !self.stage.is_settled()
+            || (self.renderer.is_none() || self.redraw) && !self.stage.frame().blobs.is_empty()
+    }
+
     fn set_windows_visible(&mut self, visible: bool) -> Result<(), Error> {
         if self.windows_visible == visible {
             return Ok(());
@@ -1074,6 +1122,28 @@ impl App {
             self.stats.frame += 1;
         }
         Ok(())
+    }
+
+    fn present(
+        &mut self,
+        changed: bool,
+        overlay: bool,
+        now: Duration,
+        retry: &mut DeviceRetry,
+    ) -> Result<(), Error> {
+        if !self.needs_draw(changed) {
+            return Ok(());
+        }
+        match self.draw(overlay, now) {
+            Err(Error::Windows(e)) if device_loss(&e) => {
+                retry.fail(
+                    Instant::now(),
+                    Duration::from_secs_f64(1. / f64::from(self.display.hz)),
+                );
+                Ok(())
+            }
+            result => result,
+        }
     }
 
     fn sample_display(&mut self) {
@@ -1229,7 +1299,10 @@ fn run_app<F: FnMut(StageEvent)>(
         if !app.messages(&rx, start, &mut dispatch)? {
             break;
         }
-        if app.stage.frame().blobs.is_empty() && app.stage.is_settled() {
+        if app
+            .surfaces()
+            .all(|w| w.stage.frame().blobs.is_empty() && w.stage.is_settled())
+        {
             retry.reset();
         } else if let Some(deadline) = retry.deadline
             && let Some(delay) = deadline.checked_duration_since(Instant::now())
@@ -1240,11 +1313,17 @@ fn run_app<F: FnMut(StageEvent)>(
             wait(rx.event(), Some(input.map_or(delay, |d| d.min(delay))))?;
             continue;
         }
-        let has_blobs = !app.stage.frame().blobs.is_empty();
         if app.needs_windows() {
             app.set_windows_visible(true)?;
         }
-        if !app.stage.is_settled() || (app.renderer.is_none() || app.redraw) && has_blobs {
+        if let Some(t) = &mut app.transient
+            && t.window.needs_windows()
+            && let Err(error) = t.window.set_windows_visible(true)
+        {
+            app.transient_failed(error, start.elapsed());
+            dispatch(&mut app.stage);
+        }
+        if app.surfaces().any(App::needs_clock) {
             // SAFETY: Wait only while an animation or device rebuild is active.
             let status = unsafe { DCompositionWaitForCompositorClock(None, INFINITE) };
             if !app.messages(&rx, start, &mut dispatch)? {
@@ -1294,22 +1373,32 @@ fn run_app<F: FnMut(StageEvent)>(
             app.stats.fps = 1. / dt;
             app.stats.dropped += (dt * app.display.hz as f32).round().max(1.) as u64 - 1;
         }
-        let changed = app.advance(elapsed.as_secs_f32(), start.elapsed())?;
-        dispatch(&mut app.stage);
-        if app.needs_draw(changed) {
-            match app.draw(options.stats, start.elapsed()) {
-                Err(Error::Windows(e)) if device_loss(&e) => {
-                    app.discard_renderer();
-                    retry.fail(
-                        Instant::now(),
-                        Duration::from_secs_f64(1. / f64::from(app.display.hz)),
-                    );
-                    continue;
-                }
-                Ok(()) => retry.reset(),
-                Err(e) => return Err(e),
+        let at = start.elapsed();
+        let dt = elapsed.as_secs_f32();
+        let changed = app.advance(dt, at)?;
+        retry.deadline = None;
+        app.present(changed, options.stats, at, &mut retry)?;
+        if retry.deadline.is_none()
+            && let Some(t) = &mut app.transient
+        {
+            let w = &mut t.window;
+            if let Err(error) = w
+                .advance(dt, at)
+                .and_then(|changed| w.present(changed, false, at, &mut retry))
+            {
+                app.transient_failed(error, at);
+            }
+            app.sync_hook(at)?;
+            if app.transient.is_none() {
+                app.follow_monitor(at)?;
             }
         }
+        dispatch(&mut app.stage);
+        if retry.deadline.is_some() {
+            app.discard_renderer();
+            continue;
+        }
+        retry.reset();
         #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
         if let Some(p) = &mut options.probe
             && p.observe(Sample {
@@ -1324,7 +1413,7 @@ fn run_app<F: FnMut(StageEvent)>(
             break;
         }
         previous = Some(now);
-        if app.stage.is_settled() {
+        if !app.surfaces().any(App::needs_clock) {
             previous = None;
             app.burst = None;
             app.displayed = None;

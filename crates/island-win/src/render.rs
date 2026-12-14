@@ -179,6 +179,45 @@ impl Renderer {
         #[cfg(any(test, debug_assertions, feature = "dev-tools"))] capture: bool,
     ) -> Result<Self> {
         let pipeline = Pipeline::new(layouts.clone(), scale)?;
+        Self::attach(
+            hwnd,
+            scale,
+            layouts,
+            pipeline,
+            #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
+            capture,
+        )
+    }
+
+    pub fn sibling(&self, hwnd: HWND, scale: f32, layouts: TextLayouts) -> Result<Self> {
+        // SAFETY: Both pipelines submit serially on this UI thread. Each has its own D2D
+        // context and brushes, and composite binds every D3D input before each draw.
+        let d2d = unsafe { self.pipeline.painter.dc.GetDevice()? };
+        let pipeline = Pipeline {
+            device: self.pipeline.device.clone(),
+            context: self.pipeline.context.clone(),
+            vertex: self.pipeline.vertex.clone(),
+            pixel: self.pipeline.pixel.clone(),
+            constants: self.pipeline.constants.clone(),
+            painter: Painter::new(&d2d, layouts.clone(), scale)?,
+        };
+        Self::attach(
+            hwnd,
+            scale,
+            layouts,
+            pipeline,
+            #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
+            self.capture,
+        )
+    }
+
+    fn attach(
+        hwnd: HWND,
+        scale: f32,
+        layouts: TextLayouts,
+        pipeline: Pipeline,
+        #[cfg(any(test, debug_assertions, feature = "dev-tools"))] capture: bool,
+    ) -> Result<Self> {
         // SAFETY: 桌面 HWND 和对应设备的合成树均由当前 UI 线程持有。
         unsafe {
             let dxgi: IDXGIDevice = pipeline.device.cast()?;
