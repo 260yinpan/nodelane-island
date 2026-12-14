@@ -50,7 +50,7 @@ local leading = ui.hstack { spacing = 6,
 
 同一对象和操作保留 `key`。切换目标或动作时换 Key。普通 View 不能使用保留前缀 `\0list\0`（`\0` 是 NUL）。
 
-同一 Activity 的锚点和展开体之间，按显式 Key 或带 Key 容器内的相对子路径迁移。需要同时显示两份时用不同 Key；重复 Key 仅树序第一项获得稳定身份。
+同一 Activity 或同一次 Transient 发布内，胶囊与展开体按显式 Key 或带 Key 容器内的相对子路径迁移。需要同时显示两份时用不同 Key。重复 Key 仅树序第一项获得稳定身份。
 
 宿主负责动效、拖动、融合和 Placement。插件不能读写位置。Alert 和 Transient 不可拖动。
 

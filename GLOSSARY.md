@@ -58,7 +58,7 @@ _Avoid_: 标题栏、头部、把手
 _Avoid_: 面板、弹窗、卡片、抽屉
 
 **迁移（Migration）**:
-同一 **Activity** 中同一元素在**锚点**与**展开体**之间流动的 **Transition**，保证同一元素在屏幕上只出现一次。
+同一 **Activity** 或 **Transient** 中，元素在胶囊与**展开体**之间连续移动的 **Transition**。同一元素在屏幕上只出现一次。
 _Avoid_: 复制、飞入、Hero
 
 **Idle（空闲态）**:
