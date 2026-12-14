@@ -531,6 +531,13 @@ impl Body {
             },
             Limits::NORMALIZED,
         );
+        // 退场透明度首次过零即结束，避免弹簧回弹让已消失的旧层再次成为整簇的光栅锚点。
+        if self.presence == Presence::Retiring
+            && self.opacity.target == 0.
+            && self.opacity.value < 0.
+        {
+            self.opacity.snap(0.);
+        }
         self.hidden.advance(
             dt,
             if reduced {

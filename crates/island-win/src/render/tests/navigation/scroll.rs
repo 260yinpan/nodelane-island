@@ -67,7 +67,7 @@ fn scroll_text_transient_keeps_static_pixels_during_hover_and_wheel() -> TestRes
         Input::Command(HostCommand::Transient(Box::new(article))),
         d.now,
     );
-    // 临时岛锚定到鼠标所在物理像素中心，能暴露取整与亚像素采样之间的跳变。
+    // 故意传入半像素点，覆盖非整数缩放下取整与亚像素采样之间的跳变。
     let origin = Point::new(600.5 / d.scale, 160.5 / d.scale);
     assert!(host.sync_transient(&mut d.stage, origin, d.now));
     d.settle();

@@ -353,7 +353,7 @@
 
 ### 3.3 临时岛
 
-[Transient](../plugin-api/publication.md#transient) 首发时以指针位置水平居中，垂直相隔 `12 DIP`。按 XL 高度预留展开空间，优先向下，放不下且上方空间更大时向上，在工作区边缘留 `8 DIP`。宿主记录触发屏与物理点，切换 DPI 时重新换算，移动指针或更新视图时保留原锚点。Dock 和 Detached Blob 保持原位。
+[Transient](../plugin-api/publication.md#transient) 首发时以指针位置水平居中，垂直相隔 `12 DIP`。按 XL 高度预留展开空间，优先向下，放不下且上方空间更大时向上，在工作区边缘留 `8 DIP`。宿主记录触发屏与整像素锚点，切换 DPI 时重新换算，移动指针或更新视图时保留原锚点。命中仍取像素中心。退场透明度首次过零即停止，旧胶囊不再参与合成。Dock 和 Detached Blob 保持原位。
 
 胶囊淡入时从 `0.88×` 放大至 `1.00×`，未点按时不占展开位。点按整条胶囊后从原位按 `spring.morph.expand` 变为展开体，更新用 `spring.morph.retarget`，关闭用 `spring.morph.collapse`。降低动态效果时按实时尺寸沿用首发定位规则，贴边展开时始终覆盖原胶囊，关闭时原地淡出。点开时原用户展开收起，`banner` 带剩余时长回队。窗口不激活，不参与拖动、融合、停放或待阅。
 

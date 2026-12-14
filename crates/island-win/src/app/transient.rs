@@ -73,7 +73,12 @@ impl App {
         }
         let Some(t) = &mut self.transient else { return };
         let w = &mut t.window;
-        let origin = w.display.point(t.origin);
+        // 命中取像素中心，定位取整像素。半像素锚点会让展开弹簧的浮点误差变成整窗 1 px 跳动。
+        let d = w.display;
+        let origin = Point::new(
+            (t.origin.x - d.rect.left) as f32 / d.scale,
+            (t.origin.y - d.rect.top) as f32 / d.scale,
+        );
         if t.id.is_none() || !self.stage.sync_transient(&mut w.stage, origin, now) {
             // Retain only the rendered exit spring. Clicks must pass through immediately.
             if t.id.take().is_some() {

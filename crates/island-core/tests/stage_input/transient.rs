@@ -42,7 +42,13 @@ fn pins_the_capsule_and_expansion_on_the_same_side_without_moving_the_dock() {
             child.click(chip.midpoint());
             assert!(sync(&mut h, &mut child, point));
             child.input(Input::Leave);
-            child.ticks(180);
+            let mut layers = 2;
+            for _ in 0..180 {
+                child.tick();
+                let count = child.stage.frame().blobs.len();
+                assert!(count <= layers, "淡出的胶囊不能再次成为绘制层");
+                layers = count;
+            }
             assert!(sync(&mut h, &mut child, point));
             assert!(
                 h.stage

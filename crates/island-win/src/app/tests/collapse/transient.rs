@@ -468,6 +468,11 @@ fn transient_readback() -> Result<(), Error> {
                     now += step;
                     let changed = w.advance(step.as_secs_f32(), now)?;
                     w.present(changed, false, now, &mut retry)?;
+                    if i == 4 {
+                        // 屏幕中部向下展开，整段动效的顶边应落在同一个物理像素。
+                        let card = w.stage.frame().blobs.last().unwrap();
+                        assert_eq!((card.contour.rect().y * scale).round(), (y + 12.) * scale);
+                    }
                     if let Some(name) = match tick {
                         5 => Some("open-080"),
                         6 => Some("open-096"),
