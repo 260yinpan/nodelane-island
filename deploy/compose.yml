@@ -1,0 +1,32 @@
+services:
+  registry:
+    # NuShelf 0.2.0，固定发布镜像；只由本机 Caddy 转发。
+    image: ghcr.io/mckanpolat/nushelf@sha256:cbc4d814cb07784d9d9e382c92bde943732a2e1b9669210c386df15bac4f1c14
+    restart: unless-stopped
+    ports: ["127.0.0.1:5000:5000"]
+    environment:
+      PUBLIC_URL: https://island.nodelane.net
+      ADMIN_API_KEY: ${ADMIN_API_KEY:?}
+      DATABASE_URL: postgres://nushelf:${POSTGRES_PASSWORD:?}@postgres:5432/nushelf
+      STORAGE_PROVIDER: local
+      STORAGE_PATH: /data/packages
+      TRUST_PROXY_HEADERS: "true"
+    volumes: ["packages:/data/packages"]
+    depends_on:
+      postgres: {condition: service_healthy}
+  postgres:
+    image: postgres:17-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: nushelf
+      POSTGRES_USER: nushelf
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+    volumes: ["postgres-data:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "nushelf", "-d", "nushelf"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+volumes:
+  packages:
+  postgres-data:

@@ -1,0 +1,33 @@
+island.nodelane.net {
+	header {
+		?X-Content-Type-Options nosniff
+		?Referrer-Policy no-referrer
+		?Strict-Transport-Security "max-age=31536000"
+	}
+
+	# 仅开放客户端和作者工具使用的接口，管理端保留在回环地址。
+	@feed path /v3/* /api/v2/package /api/v2/package/* /api/packages/*/icon /api/packages/*/assets
+	handle @feed {
+		request_body {
+			max_size 105MB
+		}
+		reverse_proxy 127.0.0.1:5000
+	}
+
+	handle /updates/latest.json {
+		root * /srv/island
+		header Cache-Control "no-store"
+		file_server
+	}
+	@artifacts path /releases/* /store/*
+	handle @artifacts {
+		root * /srv/island
+		header Cache-Control "public, max-age=31536000, immutable"
+		file_server
+	}
+	handle {
+		root * /srv/island/website
+		encode gzip
+		file_server
+	}
+}

@@ -25,4 +25,6 @@
 
 ## VC++ 运行库
 
+0.4.0 安装程序用 Inno Setup 6 生成。`-RuntimeCab` 路径使用 Microsoft Visual C++ 14.51.36247 官方 x64 Redistributable 的 `vcRuntimeMinimum_amd64/cab1.cab`，CAB 的 SHA-256 固定在 `package.ps1`。随附的 `vcruntime140.dll` 版本为 `14.51.36247.0`，SHA-256 为 `D1F4225DF2CD877DBF130D5668A021DCE3F94118455FF5EC952061C30AFC9CE7`。
+
 再分发责任在发行方。按所用版本和版本类型核实 [Microsoft Software License Terms](https://visualstudio.microsoft.com/license-terms/) 的 **Distributable Code** 及对应 REDIST.TXT（[VS 2026](https://learn.microsoft.com/visualstudio/releases/2026/redistribution) / [VS 2022](https://learn.microsoft.com/visualstudio/releases/2022/redistribution) 的 **Visual C++ Runtime Files**）。只取获准的正式版 `VC\Redist\MSVC\<版本>\x64\Microsoft.VC*.CRT\` 中所需原始 DLL；排除 Preview、`debug_nonredist` 和系统目录副本。保留来源、版本、哈希和授权依据，落实相应分发条款。声明文件本身不授予再分发权。

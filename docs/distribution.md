@@ -1,5 +1,19 @@
 # Island 分发
 
+## Windows 11 x64 安装程序
+
+从[官网](https://island.nodelane.net/)获取 `Island-<版本>-windows-x64-setup.exe`，安装到当前用户的 `%LOCALAPPDATA%\Programs\NodeLane Island`。已有实例时先从托盘退出。覆盖安装保留设置和插件；从 Windows「已安装的应用」卸载只移除程序和指向本副本的自启项。
+
+首版安装程序没有 Windows 代码签名，系统可能显示「未知发布者」。官网下载可核对 SHA-256。应用内[升级](design/updates-and-store.md#应用升级)使用独立签名验证发布信息和安装包，插件沿用各自的签名。
+
+在下述构建环境加装 Inno Setup 6.5+。缺少简体中文语言文件时，将 [ChineseSimplified.isl](https://raw.githubusercontent.com/jrsoftware/issrc/6ef32198ef1f7b7b375cd4b6b90896c2a58eb4c2/Files/Languages/ChineseSimplified.isl) 放到 `dist/`。打包命令加 `-Installer` 复用同一份经检查的载荷，生成安装程序和 `.exe.sha256`。
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\package.ps1 -Unsigned -Installer
+```
+
+仅有预览编译工具时须通过 `-RuntimeCab` 传入微软正式版 VC++ 14.51.36247 x64 安装缓存中的 `vcRuntimeMinimum_amd64\cab1.cab`。脚本核对固定摘要、CAB 和 DLL 的 Microsoft 签名。发布前在临时目录测试首装、覆盖和卸载，按[部署说明](../deploy/README.md)先传安装程序，最后切换升级清单。
+
 ## 构建 Windows 11 x64 ZIP
 
 在 Windows 11 x64（Build 22000+）上使用 64 位 Windows PowerShell 5.1、Git、仓库固定的 Rust MSVC 工具链、Visual Studio x64 C++ 工具（含 Redist）和 Windows SDK（含 `rc.exe`、`signtool.exe`）。在宿主仓库根目录执行：
@@ -11,7 +25,7 @@ $env:CARGO_BUILD_JOBS = '2'
 # 正式包：指定 CurrentUser\My 中带私钥的代码签名证书指纹和 RFC 3161 时间戳服务。
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\package.ps1 -CertificateThumbprint $thumbprint -TimestampUrl $timestampUrl
 
-# 仅供本地验收，不能发布。
+# 未签名的 ZIP 仅供本地验收。
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\package.ps1 -Unsigned
 ```
 
@@ -33,7 +47,7 @@ $packages = @('D:\packages\quota.island', 'D:\packages\renamed.island')
 - 脚本固定 Rust 编译参数，拒绝环境里的 `RUSTFLAGS` 等覆盖；开发入口（`dev-tools` 或调试断言）会阻断打包。Rust 源码路径重映射用户目录与仓库根目录，自建 PE 只记录 PDB 文件名。
 - 按本次 Cargo 报告取 `island.exe`、`island-preferences.exe` 和 `island-script` 实际链接的 `lua51.dll`。两个 EXE 的 `FileVersion`、`ProductVersion` 来自 workspace，数值版为 `主.次.补丁.0`。
 - [第三方声明](third-party.md)按锁定发行依赖图离线生成，缺件或输入变更即失败。
-- `dumpbin` 检查 x64 和导入表，按需从正式版 VS 的 `VC\Redist\MSVC\<默认版本>\x64\Microsoft.VC*.CRT` 随附运行库，保留并验证 Microsoft 签名。仅本地未签验收可回退到预览版工具。发布者须具备对应 VS 版本的再分发许可。UCRT 由 Windows 11 提供。
+- `dumpbin` 检查 x64 和导入表，按需从正式版 VS 的 `VC\Redist\MSVC\<默认版本>\x64\Microsoft.VC*.CRT` 或指定的正式版 `-RuntimeCab` 随附运行库，保留并验证 Microsoft 签名。发布者须具备对应 VS 版本的再分发许可。UCRT 由 Windows 11 提供。
 
 ### 签名与完整性
 

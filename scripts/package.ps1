@@ -4,6 +4,8 @@ param(
     [Parameter(ParameterSetName = 'Signed')][string]$CertificateThumbprint,
     [Parameter(ParameterSetName = 'Signed')][string]$TimestampUrl,
     [Parameter(ParameterSetName = 'Unsigned')][switch]$Unsigned,
+    [switch]$Installer,
+    [string]$RuntimeCab,
     [string[]]$Plugins = @()
 )
 
@@ -41,7 +43,13 @@ function Copy-RequiredCrt($Path) {
         $name = $Matches[1].ToLowerInvariant()
         if ($files.Contains($name)) { continue }
         $dest = Join-Path $stage $name
-        [IO.File]::Copy((Join-Path $crt $name), $dest)
+        if ($RuntimeCab) {
+            & "$env:SystemRoot\System32\expand.exe" $runtime "-F:${name}_amd64" $work | Out-Null
+            if ($LASTEXITCODE) { throw "无法提取 VC++ 运行库：$name" }
+            [IO.File]::Move("$work\${name}_amd64", $dest)
+        } else {
+            [IO.File]::Copy((Join-Path $crt $name), $dest)
+        }
         & $signTool verify /pa /r Microsoft $dest
         if ($LASTEXITCODE) { throw "VC++ 运行库验签失败：$name" }
         $files.Add($name)
@@ -81,6 +89,13 @@ $work = Join-Path $dist ([guid]::NewGuid().ToString())
 $stage = Join-Path $work 'payload'
 $notices = Join-Path $PSScriptRoot 'notices.ps1'
 if (!(Test-Path -LiteralPath $notices -PathType Leaf)) { throw "缺少许可生成脚本：$notices" }
+if ($RuntimeCab) { $RuntimeCab = (Get-Item -LiteralPath $RuntimeCab).FullName }
+if ($Installer) {
+    $inno = "${env:ProgramFiles(x86)}\Inno Setup 6"
+    $iscc = (Get-Item -LiteralPath "$inno\ISCC.exe").FullName
+    $language = "$inno\Languages\ChineseSimplified.isl"
+    if (!(Test-Path -LiteralPath $language)) { $language = (Get-Item "$dist\ChineseSimplified.isl").FullName }
+}
 
 # 在切到仓库根之前按调用方目录解析；不展开通配符，也不扫描插件目录。
 $pluginPaths = @(foreach ($path in $Plugins) {
@@ -102,15 +117,27 @@ try {
     # 正式包只取正式版 Redist，避免已安装的 Insiders 抢占正式工具链。
     $vsArgs = @('-utf8', '-latest', '-products', '*', '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath')
     $vs = & $vswhere @vsArgs
-    if (!$vs -and $Unsigned) { $vs = & $vswhere @vsArgs -prerelease }
+    if (!$vs -and $Unsigned -and (!$Installer -or $RuntimeCab)) { $vs = & $vswhere @vsArgs -prerelease }
     if (!$vs -or $LASTEXITCODE) { throw '未找到适用的 Visual Studio x64 C++ 工具；正式包须使用正式版 Redist。' }
     $tools = (Get-Content "$vs\VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt" -Raw).Trim()
-    $redist = (Get-Content "$vs\VC\Auxiliary\Build\Microsoft.VCRedistVersion.default.txt" -Raw).Trim()
     $dumpbin = "$vs\VC\Tools\MSVC\$tools\bin\Hostx64\x64\dumpbin.exe"
-    $crt = (Get-Item "$vs\VC\Redist\MSVC\$redist\x64\Microsoft.VC*.CRT").FullName
     $kits = Get-ItemPropertyValue 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots' KitsRoot10
     $signTool = Get-Item (Join-Path $kits 'bin\*\x64\signtool.exe') |
         Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1 -ExpandProperty FullName
+    [void][IO.Directory]::CreateDirectory($stage)
+    if ($RuntimeCab) {
+        # 编译器与再分发包分开安装时，只从已审计的正式版 x64 Redist 提取所需 DLL。
+        $runtime = Join-Path $work 'runtime.cab'
+        [IO.File]::Copy($RuntimeCab, $runtime)
+        if ((Get-FileHash $runtime).Hash -ne '6E8EE73933678C55973E83366E48E948B394C7A36743A36B7224C95DE979B13F') {
+            throw '需要 VC++ 14.51.36247 x64 正式版 vcRuntimeMinimum_amd64\cab1.cab。'
+        }
+        & $signTool verify /pa /r Microsoft $runtime
+        if ($LASTEXITCODE) { throw 'VC++ 运行库 CAB 验签失败。' }
+    } else {
+        $redist = (Get-Content "$vs\VC\Auxiliary\Build\Microsoft.VCRedistVersion.default.txt" -Raw).Trim()
+        $crt = (Get-Item "$vs\VC\Redist\MSVC\$redist\x64\Microsoft.VC*.CRT").FullName
+    }
 
     $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
     if ($LASTEXITCODE) { throw '无法读取 workspace 版本。' }
@@ -157,7 +184,6 @@ try {
 
     $files = [Collections.Generic.List[string]]::new()
     $verified = @{}
-    [void][IO.Directory]::CreateDirectory($stage)
     if ($pluginPaths.Count) {
         $cli = $binaries['island-cli.exe']
         if (!$cli) { throw 'Cargo 未报告产物：island-cli.exe' }
@@ -227,6 +253,17 @@ try {
     }
     $digest = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
     [IO.File]::WriteAllText("$zip.sha256", "$digest  $stem.zip`n")
+    if ($Installer) {
+        $setup = "Island-$version-windows-x64-setup"
+        & $iscc /Q "/O$work" "/F$setup" "/DVersion=$version" "/DPayload=$stage" "/DChinese=$language" "$PSScriptRoot\island.iss"
+        if ($LASTEXITCODE) { throw '生成安装程序失败。' }
+        $exe = "$work\$setup.exe"
+        if (!$Unsigned) { Sign-ReleaseFile $exe }
+        $hash = (Get-FileHash -LiteralPath $exe).Hash
+        [IO.File]::WriteAllText("$exe.sha256", "$hash  $setup.exe`n")
+        Move-Item -LiteralPath "$exe.sha256", $exe -Destination $dist -Force
+        Write-Output "$hash  $dist\$setup.exe"
+    }
     if (!$Unsigned) { Move-Item -LiteralPath "$zip.cat" -Destination $dist -Force }
     Move-Item -LiteralPath "$zip.sha256", $zip -Destination $dist -Force
     Write-Output "$digest  $dist\$stem.zip"

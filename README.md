@@ -1,4 +1,12 @@
-# Island · 构建与自检
+# Island
+
+Windows 11 上的灵动岛。把天气、网速、翻译和其他插件放在桌面顶部，点击展开，拖出后可以单独停放。
+
+**[官网下载](https://island.nodelane.net/)** · [安装与升级](docs/distribution.md) · [服务部署](deploy/README.md)
+
+安装后点击系统托盘的黑白 **N**，在「插件 → 发现」安装插件。在「岛与环境」调整缩放或检查更新。
+
+## 构建与自检
 
 在 Windows 11 x64（Build 22000+）上安装 Rustup、Visual Studio x64 C++ 工具与 Windows SDK。首次检出后在仓库根目录运行：
 
