@@ -1,6 +1,6 @@
 # 画布指令
 
-用 `island.ui.canvas(w, h, draw, opts?)` 记录一幅静态图。`draw(g)` 在插件线程同步调用一次，返回后 `g` 失效。过渡期间不回调 Lua。
+用 `island.ui.canvas(w, h, draw, opts?)` 记录一幅图，默认静止。`draw(g)` 在插件线程同步调用一次，返回后 `g` 失效。过渡和滚动期间不回调 Lua。
 
 ```lua
 local chart = island.ui.canvas(120, 22, function(g)
@@ -14,6 +14,20 @@ end)
 ```
 
 原点在左上，向右、向下为正，坐标和尺寸为有限 DIP。宽高非负，为零时仍录制但不绘制。宿主按 View 实际大小缩放整幅图并裁掉越界部分。
+
+## 循环滚动
+
+声明 `@min_host 0.2.0` 后，可用 `scroll` 让宿主循环平移整幅图。将下面的画布放在 `expanded.bottom`，收起后它就会停帧。
+
+```lua
+local band = island.ui.canvas(48, 18, function(g)
+  g:rect(0, 8, 12, 2)
+end, { scroll = { axis = "x", period_ms = 1800 } })
+```
+
+- `axis = "x"` 每周期向右移动一个画布宽度，`"y"` 向下移动一个画布高度。`period_ms` 是 500–60000 的整数，单位毫秒。两项都必填。
+- 画布边界内首尾相接，每份图形单独裁剪。跨边的线条需在对边补齐。用 `ui.zstack` 将滚动画布放在静止的读数下方。
+- 只在可见时推进，隐藏或切到其他页时暂停。预览和初始降低动态效果时显示原图，运行中切换为降低动态效果时停在当前画面。
 
 ## 几何与裁剪
 

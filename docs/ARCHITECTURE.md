@@ -4,7 +4,7 @@
 
 ## 一句话
 
-面向 **Windows 11（Build 22000+）** 的单实例单岛 Rust 宿主，按需启动独立的偏好进程。宿主 **UI 线程**只做窗口、布局、弹簧动画和绘制；每个**插件**独占一个 LuaJIT VM 和一个带 Win32 消息泵的 OS 线程，只产出声明式的 **Activity 与 Alert 快照**；两者之间只有有界合并消息，没有共享可变状态。
+面向 **Windows 11（Build 22000+）** 的单实例 Rust 宿主，按需启动独立的偏好进程。**UI 线程**只做窗口、布局、弹簧动画和绘制。每个**插件**独占一个 LuaJIT VM 和一个带 Win32 消息泵的 OS 线程，只产出声明式的 **Activity、Alert 和 Transient 快照**。两者通过有界合并消息通信，不共享可变状态。
 
 ## 目标与预算
 
@@ -23,7 +23,7 @@
 ```
 crates/
   island-core/    纯逻辑，零 Windows 依赖，任何平台可 cargo test
-                  Activity 模型 · Alert 与 Channel 策略 · Arbiter · View 树 · 布局 · 弹簧 ·
+                  Activity、Alert 与 Transient · Channel 策略 · Arbiter · View 树 · 布局 · 弹簧 ·
                   场景差分与迁移 · 多 Blob 几何、附着展开与拖动脱离/融合 · 偏好值契约与校验
   island-script/  mlua + LuaJIT：插件包与安装记录、插件发现、Header 与 Channel 解析、每插件线程、
                   Lua 表 ↔ View / 偏好页转换、island.secrets、热重载、Safe Mode、island.h ABI
@@ -63,8 +63,8 @@ flowchart LR
     winrt["系统事件订阅"]
   end
   S -- "IslandApi::post" --> P1
-  P1 -- "HostCommand（按 Activity / Alert 合并）" --> UI
-  UI -- "PluginEvent（点击/展开/Alert 结局）" --> P1
+  P1 -- "HostCommand（按发布标识合并）" --> UI
+  UI -- "PluginEvent（点击/展开/结束回执）" --> P1
   prefs["偏好进程（按需）"] -- "匿名管道：命令" --> service["宿主偏好后台服务（按需）"]
   service -- "不可变快照" --> prefs
   service -- "PluginEvent（会话/动作/预览）" --> P1
@@ -84,8 +84,8 @@ flowchart LR
 ## 帧循环
 
 - 平时 UI 线程阻塞在 `MsgWaitForMultipleObjectsEx` 上：等 Win32 消息或插件快照的事件句柄。**没有动画就没有帧。**
-- 有活动弹簧或可见的不确定进度时以 `DCompositionWaitForCompositorClock` 等待合成器节拍，每轮分别消费最多 64 条邮箱输入和 64 条 Win32 消息（退出优先），再推进闭式解析弹簧、插值布局、绘制并调用 `Present(1, 0)`。有余量时保留事件或消息唤醒，不等生产者停下。弹簧静止且无活动循环时退出动画循环。
-- 转场全部由宿主的弹簧完成，可随时打断并从当前速度续接（见 [ADR-0004](adr/0004-host-owns-all-animation.md)）。不确定进度按同一帧的真实时间差更新共享相位，只使可见内容所在簇重绘，不新增定时器。降低动态效果默认跟随系统 `SPI_GETCLIENTAREAANIMATION`（Phase 4 支持在 `Island 插件与偏好` 中按三态覆盖：`跟随系统` / `始终降低动态` / `始终完整动效`），生效时冻结相位，复用同一套弹簧管线，切换为快响应临界阻尼预设（`0.12 s / 1.00`、`k_meta = 0`、无缩放与模糊）。
+- 有活动弹簧、可见的不确定进度或循环滚动画布时以 `DCompositionWaitForCompositorClock` 等待合成器节拍，每轮分别消费最多 64 条邮箱输入和 64 条 Win32 消息（退出优先），再推进闭式解析弹簧、插值布局、绘制并调用 `Present(1, 0)`。有余量时保留事件或消息唤醒，不等生产者停下。弹簧静止且无活动循环时退出动画循环。
+- 转场全部由宿主的弹簧完成，可随时打断并从当前速度续接（见 [ADR-0004](adr/0004-host-owns-all-animation.md)）。不确定进度与循环滚动画布按合成帧间隔推进。画布按指定周期平移与裁剪预录图元，只使可见内容所在簇重绘，不新增定时器。降低动态效果默认跟随系统 `SPI_GETCLIENTAREAANIMATION`（Phase 4 支持在 `Island 插件与偏好` 中按三态覆盖：`跟随系统` / `始终降低动态` / `始终完整动效`），生效时冻结相位，复用同一套弹簧管线，切换为快响应临界阻尼预设（`0.12 s / 1.00`、`k_meta = 0`、无缩放与模糊）。
 
 ## 渲染管线
 
@@ -99,35 +99,37 @@ GPU 设备丢失（`DXGI_ERROR_DEVICE_REMOVED/RESET/HUNG`）时整条管线重�
 
 ## 窗口与输入
 
-- 单实例单 **Island**：按主显示器、光标或前台窗口选择唯一目标显示器。**Dock** 停靠在其顶部居中，**Detached Blob** 依据 Placement 在同一显示器的工作区重排。
+- **Dock** 与 **Detached Blob** 共用一个目标显示器，按主屏、光标或前台窗口策略选择。Dock 停靠在顶部居中，Detached Blob 依 Placement 重排。**Transient** 首发时记录指针所在屏幕和物理点，按需使用同一 UI 线程上的非激活窗口对，独立核对该屏工作区、DPI 和全屏状态。
 - [双窗口分离](adr/0006-split-render-and-input-windows.md)：渲染窗口以 `WS_EX_LAYERED | WS_EX_TRANSPARENT` 跨进程穿透，覆盖整个目标显示器以保留阴影。输入窗口覆盖[工作区](adr/0010-seamless-multi-segment-fusion.md)，只接收可交互 Blob、它们之间的液桥和菜单上的输入。
 - 运动与静止均在物理像素中心按 SDF（`d ≤ 0`）命中，按簇缓存轮廓，像素并集不变时复用已安装的区域。退场 Blob 及其液桥只参与绘制，从收起首帧起交还外圈点击。拖动期间持有 `SetCapture`，不逐帧更新区域，`WM_CAPTURECHANGED` 视为在当前位置松手。
 - `Hidden` 态：收起弹簧静止后直接 `ShowWindow(SW_HIDE)`，唤醒前 `ShowWindow(SW_SHOWNA)`。
-- Expanded 打开时，专用线程安装 `WH_MOUSE_LL` 并订阅外部 WinEvent。移动消息合并，鼠标按下与窗口交互分别投递，收起时一并卸载钩子。只接受可见外部窗口自身的事件，菜单还可由其菜单或系统菜单对象报告。捕获、移动尺寸和菜单事件的窗口进程必须与光标下根窗口的进程相同。前台激活要求顶层窗口，两者进程不同时再核对当前前台窗口。
+- 需要检测展开体或临时岛外部输入时，专用线程安装 `WH_MOUSE_LL` 并订阅外部 WinEvent。移动消息合并，鼠标按下与窗口交互分别投递，监听结束后一并卸载钩子。只接受可见外部窗口自身的事件，菜单还可由其菜单或系统菜单对象报告。捕获、移动尺寸和菜单事件的窗口进程必须与光标下根窗口的进程相同。前台激活要求顶层窗口，两者进程不同时再核对当前前台窗口。
 - UI 线程按当帧轮廓和该点的实际窗口判定岛内外。岛外鼠标按下立即收起。用户展开的 Activity 在阅读保护区内会忽略窗口交互，保护区包括锚点与展开体的容错框，以及指针尚未移开时的原点击点。展开中的 Alert 仅响应与光标下进程相关的激活、捕获或移动尺寸，菜单事件保留 Alert 的停留期限。
-- 只在输入窗内移动、按下或滚动时订阅一次 `TME_LEAVE`。释放捕获、区域变化或收到 `WM_MOUSELEAVE` 后复核当前光标；此时 `WindowFromPoint` 命中不代表鼠标已进入，立即重挂可能使离开消息循环投递。没有跟踪时普通胶囊清除悬停，用户展开的 Activity 和层叠通知合并 `EVENT_OBJECT_LOCATIONCHANGE` 的 `OBJID_CURSOR` 事件，覆盖低级钩子未收到移动的阅读保护区。指针静止时不轮询。越出容错框后只等待 `450 ms` 收起期限，到期复核一次。
+- 只在输入窗内移动、按下或滚动时订阅一次 `TME_LEAVE`。释放捕获、区域变化或收到 `WM_MOUSELEAVE` 后复核当前光标；此时 `WindowFromPoint` 命中不代表鼠标已进入，立即重挂可能使离开消息循环投递。没有跟踪时普通胶囊清除悬停，用户展开的 Activity、更多和待阅合并 `EVENT_OBJECT_LOCATIONCHANGE` 的 `OBJID_CURSOR` 事件，覆盖低级钩子未收到移动的阅读保护区。指针静止时不轮询。越出容错框后只等待 `450 ms` 收起期限，到期复核一次。
 - Island 的指针交互和自绘紧凑菜单不激活窗口（`MA_NOACTIVATE`）。显式全局快捷键进入键盘导航，`Esc` 归还前台焦点，`Ctrl+,` 或应用键向偏好窗口交接焦点。快捷键注册由 Island 消息泵确认，改绑冲突时保留已生效的绑定。
 - Per-Monitor-V2 DPI；处理 `WM_DPICHANGED`、`WM_DISPLAYCHANGE`、显示器热插拔、`TaskbarCreated`（Explorer 重启）、睡眠唤醒。
 - **事件驱动全屏检测**（零轮询）：通过 `SetWinEventHook`（`EVENT_SYSTEM_FOREGROUND`、`EVENT_OBJECT_LOCATIONCHANGE`）与 AppBar 通知 `ABN_FULLSCREENAPP` 触发检查，事件到达时判定前台窗口是否完全覆盖目标显示器并核对 `SHQueryUserNotificationState`。
 
-## Activity、Alert 与 Arbiter
+## 发布与仲裁
 
 显示模型见 [ADR-0008](adr/0008-display-model-channels-attached-expansion.md)。插件发出的命令：
 
 - `HostCommand::Upsert(ActivitySnapshot)` / `HostCommand::End(id)`：快照包含所属 Channel、Priority、强调色和各 Presentation 的 View。插件可自行排版或使用[呈现令牌](design/plugin-presentation.md)。`island.presentation` 通过 `package.preload` 在首次 `require` 时由插件 VM 编译，源码与 LuaLS 共用；桌面只接收普通 View。
 - `HostCommand::Alert(AlertSnapshot)` / `HostCommand::Dismiss(id)`：Alert 带所属 Channel、`duration`、`ttl` 和 View。
+- [Transient](plugin-api/publication.md#transient) 复用 Activity 渠道与 View。`HostCommand::Transient` 确定发布身份和锚点，`UpdateTransient` 只更新当前身份，`End` 撤回。插件邮箱为结束事件保留一个槽，优先派发并撤销同一身份尚未处理的展开，防止在关闭后才启动异步任务。
 
 宿主回传 `PluginEvent::AlertEnded(id, revision, reason)`，仅当前版本的 Alert 接收结束原因。
 
-Arbiter 是 core 中的纯函数：`(Activity 集合, Alert 队列, Channel 用户策略, Detached 分组集合, 用户交互状态, 系统上下文) → 锚点层与展开层的决策`。
+core 的 Arbiter 根据发布内容、待阅记录、Channel 策略、Detached 分组、用户交互和系统上下文，决定锚点层与展开层。
 
 - **Channel 策略**：插件在 Header 中声明 Channel 及其默认值，用户在 `config.toml` 中覆盖。Activity Channel 的常驻程度为 `always`、`on_demand` 或 `off`；Alert Channel 有打扰等级 `peek` / `banner` / `prominent`、`enabled` 和 `break_fullscreen`。
-- **锚点层**：Dock 以[单条连续胶囊](adr/0010-seamless-multi-segment-fusion.md)承载全部未脱离的可见单元。超宽时低 Priority 单元在原位收窄为 Minimal。`peek` 占临时首单元；`on_demand` Activity 共用一个临时单元。全空时为 Idle。
-- **展开层（全局最多一个展开体）**：抢占顺序为 `prominent` > 用户展开 > `banner`，同级先进先出。单击某单元时，展开体对准**该单元水平中心**以液桥附着在锚点下方；同一 Activity 内同一元素在该单元与展开体之间迁移，胶囊内其余单元留在原位照常实时更新。所有 Alert 都附着在 Dock 上。
+- **锚点层**：Dock 以[单条连续胶囊](adr/0010-seamless-multi-segment-fusion.md)承载全部未脱离的可见单元。超宽时低 Priority 单元在原位收窄为 Minimal。`peek` 占临时首单元；`on_demand` Activity 共用一个临时单元。保留独立的更多与待阅入口，全空时为 Idle。
+- **展开层（全局最多一个展开体）**：抢占顺序为 `prominent` > 用户展开（含更多、待阅和 Transient）> `banner`，同级 Alert 先进先出。单击某单元时，展开体对准**该单元水平中心**以液桥附着在锚点下方；同一 Activity 内同一元素在该单元与展开体之间迁移，胶囊内其余单元留在原位照常实时更新。所有 Alert 都附着在 Dock 上。
 - **Alert 时序**：同 `id` 原地更新，停留、排队与结束原因见 [ADR-0008](adr/0008-display-model-channels-attached-expansion.md#channel)。
+- **待阅**在 Alert 结束后只保留[符合条件的只读内容](adr/0008-display-model-channels-attached-expansion.md#待阅)。宿主按插件分组，显示[叠片及计数](design/visual-and-motion.md#32-待阅)。背弧由同一 SDF 合成，不占额外 Blob 或参与命中。
 - **全桌面对等 Detached Blob**：Dock 与桌面任意位置的 Detached Blob 均可无缝容纳 `1..N` 个单元。左键拖多单元胶囊内某单元将该 Activity 单独液态撕出；左键拖单单元 Detached Blob 或右键/`Alt`+左键拖任意 Detached Blob 整条平移。拖动靠近 Dock **或桌面任意另一个静止 Detached Blob** 均拉出 `smooth-min` 液桥，松手按落点插槽无缝合为单条连续胶囊。Alert 不可拖动。几何与时序见视觉规格 2.6 节。
 - **Placement**：按 Detached Blob 分组持久化工作区归一化坐标 `(fx, fy)` 及其内部有序 `ActivityId` 列表，由持久化线程读写 `%LOCALAPPDATA%\Island\state\placement.toml`。每次松手或融合时立即写入一次，UI 线程只投递消息。带 Placement 的分组再次出现时，自 Dock 液态分离并飞向该位置；合入 Dock 即清除其脱离 Placement。
-- **交互**：单击单元定点附着展开，再次单击已展开单元、点击外部或移出后收起，单击同胶囊另一单元水平切换展开。单击 Idle、Dock 滚轮、层叠通知与隐藏 Idle 时的聚焦快捷键共用按需候选和顺序。Dock 三点复用唯一的用户展开体；背弧在同一 SDF 合成中绘制，不占用额外 Blob，也不参与命中。仅点前景时按 `ActivityId` 切换 Compact，不发布 Alert 或写回策略。入口与归还时序见[视觉规格 §3.1](design/visual-and-motion.md#31-dock-按需唤出与层叠通知)。
+- 单击单元定点附着展开，再次单击、点击外部或移出后收起，单击同胶囊另一单元水平切换展开。单击 Idle、Dock 滚轮与聚焦快捷键共用按需候选和顺序。Dock [更多](design/visual-and-motion.md#31-dock-按需唤出与更多)在实际折叠项后补入未显示的按需项，逐行展示真实 Compact。点行正文切入 Dock 并直接展开。
 
 ## 插件运行时
 

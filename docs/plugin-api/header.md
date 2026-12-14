@@ -39,7 +39,7 @@ Header 放在入口代码前的第一个块注释里。宿主在执行 Lua 前�
 
 可选字段：
 
-- `@min_host`：最低宿主版本，格式同 `@version`。商店按它和 `@api` 判断兼容性。
+- `@min_host` 指定最低宿主版本，格式同 `@version`。商店按它和 `@api` 判断兼容性。依赖[临时岛](publication.md#transient)或[画布循环滚动](views/canvas.md#循环滚动)时填 `@min_host 0.2.0`，保留 `@api 1`。
 - `@description`、`@author`、`@tags`：描述、署名、空格分隔的标签。
 - `@icon`：`ui.symbol` 语义名、单个 UTF-8 码位或插件内相对图片路径。
 - `@license`、`@source`：SPDX 许可表达式、HTTPS 仓库链接。
@@ -52,10 +52,10 @@ TOML 含 `[[数组表]]` 时，用 `--[=[` 和 `]=]` 包住整个 Header，避�
 
 Channel 名不能全为空白，在同一插件内跨种类唯一。`host` 是保留名。`label` 默认显示 Channel 名，可加 `description`。
 
-- `kind = "activity"`：`resident` 取 `always`（默认，常驻）、`on_demand`（滚轮切换或点击空闲胶囊时临时显示）或 `off`（隐藏）。
+- `kind = "activity"` 的 `resident` 取 `always`（默认，常驻）、`on_demand`（滚轮、空闲胶囊或 Dock 三点唤出）或 `off`（隐藏）。Transient 使用同类渠道，前两档都允许就近显示。
 - `kind = "alert"`：`level` 取 `peek`、`banner`（默认）或 `prominent`。`enabled = false` 关闭该渠道。
 
-省略 Channel 或引用未知、保留、种类不符的名称时，Activity 使用 `default`，Alert 使用 `alert`。先取该默认名的同类声明，缺省时分别用 `always`、`banner`，再应用用户覆盖。只有请求的名称被替换时才记录警告。
+省略 Channel 或引用未知、保留、种类不符的名称时，Activity 和 Transient 使用 `default`，Alert 使用 `alert`。先取该默认名的同类声明，缺省时分别用 `always`、`banner`，再应用用户覆盖。只有请求的名称被替换时才记录警告。
 
 ## 用户覆盖
 

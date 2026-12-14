@@ -83,7 +83,7 @@
 ---@class IslandViews
 ---@field compact? { leading?: IslandView, trailing?: IslandView }
 ---@field minimal? IslandView
----@field expanded? { size?: "s"|"m"|"l"|"xl", leading?: IslandView, trailing?: IslandView, center?: IslandView, bottom?: IslandView } # Only activities can request "xl".
+---@field expanded? { size?: "s"|"m"|"l"|"xl", leading?: IslandView, trailing?: IslandView, center?: IslandView, bottom?: IslandView } # Activity 和 Transient 可以指定 "xl"。
 
 ---@class IslandReadoutSpec
 ---@field key string # 同一行跨呈现复用，不同行使用不同 Key。
@@ -178,6 +178,9 @@
 ---@class IslandSpinnerOptions: IslandColorOptions
 ---@field size? number # Positive diameter in DIP. Defaults to 22.
 
+---@class IslandCanvasOptions: IslandViewOptions
+---@field scroll? { axis: "x"|"y", period_ms: integer } # 宿主 0.2.0 起。每 500–60000 ms 向右或向下滚过一幅。预览和降低动态效果时静止。
+
 ---@class IslandWaveformOptions: IslandColorOptions
 ---@field progress? number # 已播放比例 0..1，默认全部高亮。
 
@@ -242,7 +245,7 @@
 ---@field hstack fun(children: IslandStack): IslandView
 ---@field vstack fun(children: IslandStack): IslandView
 ---@field zstack fun(children: IslandStack): IslandView
----@field pager fun(pages: IslandPager): IslandView # Root of one Activity Expanded Slot. Includes the right-side indicator.
+---@field pager fun(pages: IslandPager): IslandView # Activity 或 Transient 的一个 Expanded Slot 的根节点，含右侧页码。
 ---@field page_indicator fun(page: integer, count: integer, opts?: IslandViewOptions): IslandView # Read-only, 1 <= page <= count <= 8. Hidden for one page.
 ---@field list fun(spec: IslandList): IslandView # Directly in expanded.bottom or as a whole page in its pager.
 ---@field spacer fun(min?: number, opts?: IslandViewOptions): IslandView
@@ -261,7 +264,7 @@
 ---@field waveform fun(samples: number[], opts?: IslandWaveformOptions): IslandView # 2–128 个归一化振幅。
 ---@field equalizer fun(levels: number[], opts?: IslandColorOptions): IslandView # 2–128 个归一化频带读数。
 ---@field sparkline fun(values: number[], opts?: IslandColorOptions): IslandView # 2–128 个归一化读数，最右为最新值。
----@field canvas fun(w: number, h: number, draw: fun(g: IslandGraphics), opts?: IslandViewOptions): IslandView # 宽高非负，任一为零时仍录制但不绘制。
+---@field canvas fun(w: number, h: number, draw: fun(g: IslandGraphics), opts?: IslandCanvasOptions): IslandView # 宽高非负，任一为零时仍录制但不绘制。
 ---@field button fun(child: IslandView, on_click: (fun())|nil, opts?: IslandButtonOptions): IslandView # 仅 disabled 或 loading 时允许 nil。
 
 ---@class IslandTimelineSpec
@@ -285,7 +288,7 @@
 ---@field color? IslandColor # 图文颜色，默认 p.color.secondary。
 
 ---@class IslandActivitySpec
----@field id? string # Defaults to "main".
+---@field id? string # 默认 main。保留前缀 \0island/transient/。
 ---@field channel? string # Defaults to "default".
 ---@field priority? integer # 0–100.
 ---@field accent? IslandColor
@@ -318,6 +321,17 @@
 ---@class IslandAlert
 ---@field update fun(self: IslandAlert, spec: IslandAlertPatch)
 ---@field dismiss fun(self: IslandAlert)
+
+---@class IslandTransientSpec
+---@field channel? string # Activity 渠道，默认 default。off 时抑制。
+---@field accent? IslandColor
+---@field view IslandViews # compact 和 expanded 均需有内容。整个 compact 用于展开。
+---@field on_expand? fun() # 点按展开时最多调用一次。关闭会取消尚未处理的展开。
+---@field on_end? fun() # 宿主关闭或抑制时调用。主动撤回、同插件替换和卸载不触发。
+
+---@class IslandTransient
+---@field update fun(self: IslandTransient, spec: {view: IslandViews}) # 整份替换，关闭后失效。
+---@field dismiss fun(self: IslandTransient)
 
 ---@class IslandSubscription
 ---@field cancel fun(self: IslandSubscription)
@@ -553,6 +567,11 @@ function island.activity(spec) end
 ---@param spec IslandAlertSpec
 ---@return IslandAlert
 function island.alert(spec) end
+
+---宿主 0.2.0 起，在触发时的指针附近显示临时岛。同一插件再次发布会替换原临时岛。
+---@param spec IslandTransientSpec
+---@return IslandTransient
+function island.transient(spec) end
 
 ---@param ms number
 ---@param fn fun()

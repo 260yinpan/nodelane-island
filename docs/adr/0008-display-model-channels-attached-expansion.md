@@ -13,7 +13,7 @@
 **Activity Channel 的常驻程度 `resident`：**
 
 - `always`：参与 Dock 仲裁，在 Dock 胶囊内占据一个**单元**；也可以单独拖出成 Detached Blob，或与其他 Detached Blob 无缝融合（[ADR-0010](0010-seamless-multi-segment-fusion.md)）。
-- `on_demand`：不主动占位。用户滚轮轮换或单击 Idle 胶囊时，它作为临时单元滑入 Dock 胶囊显示；指针离开 Dock `3 s` 后，或用户再次滚轮时，滑出归还。临时显示期间可以拖出，拖出后成为 Detached Blob 并获得 Placement。
+- `on_demand` 不主动占位。单击 Idle、滚轮轮换或从[更多](../design/visual-and-motion.md#31-dock-按需唤出与更多)打开时，Activity 作为临时单元进入 Dock。指针离开 Dock `3 s` 后，或用户再次滚轮时，滑出归还。临时显示期间可以拖出，拖出后成为 Detached Blob 并获得 Placement。
 - `off`：完全不显示，也不能拖出。
 
 **Alert Channel 的属性：**
@@ -33,7 +33,7 @@
 - 单击其他单元或其他 Blob：banner 带剩余停留时长回到队列，被单击的单元展开。
 - 单击 banner 的锚点（无单元命中或再次单击触发收起区）：banner 结束，原因 `user`。
 
-同 `id` 的 Alert 原地更新。同 Channel、同等级更新只重置正在显示的 `peek` 的停留时间。Alert 结束后不转为 Activity，不保留历史。
+同 `id` 的 Alert 原地更新。同 Channel、同等级更新只重置正在显示的 `peek` 的停留时间。Alert 结束后不转为 Activity，符合条件的内容进入[待阅](#待阅)。
 
 **结局回传 `on_end(reason)`：**
 
@@ -47,14 +47,28 @@
 
 插件自己调用 `dismiss()`、或插件卸载时，不回传。
 
+## 待阅
+
+仅收录实际显示、未经操作即自然超时的 `banner` 和 `prominent`。排除 `peek`、试发、撤回、压制、过期和手动关闭。即使没有立即结束 Alert，提交过控件调整也算已操作。
+
+已结束的 Alert 按原规则释放回调。宿主只在内存保留最后显示的展开内容，避免在用户回看时误触已失效的插件动作。最多保存 32 条，解码图像合计至多 32 MiB，单条内容内超过图像上限的图片略去。总量超限时优先淘汰最早的记录。关闭渠道、停用、换代或卸载时清除对应内容。退出宿主后全部失效。
+
+[叠片入口](../design/visual-and-motion.md#32-待阅)仅在有待阅时显示，独立于 Dock 的更多提示。展开、折叠和阅读保留记录，清除只影响选中的记录。
+
+## Transient
+
+[临时岛](../plugin-api/publication.md#transient)适用于用户在指针附近主动展开的内容。按首发时的指针位置确定锚点，保持 Dock 所在显示器和 Placement 不变。复用 Activity 渠道、档位及交互，`off` 抑制，其余策略均允许就近显示。位置、可用空间与 DPI 由宿主管理，插件无需提交坐标。
+
+宿主同时最多显示一个临时岛，接受新发布时替换原临时岛。宿主按发布身份核对事件，已关闭或已替换的句柄无法更新下一次发布。胶囊出现时不占展开位，用户点按才触发展开，外部关闭时用 `on_end()` 通知插件。临时岛不排入 Alert 队列，不占 Dock 单元，不进入待阅或 Placement。
+
 ## 两层仲裁
 
 两层各自决定一件事，互不挤占。banner 挂在正在播放的 Compact 下方，音乐不必让位。所有 Alert 都附着在 Dock 上。
 
 | 层 | 决定什么 | 抢占顺序（由高到低） |
 |---|---|---|
-| 锚点层 | Dock 本身显示哪些单元 | `peek` 临时首单元 + `always` Activity 单元（按宽裕上限并排，超限同舱精简）与临时显示的 `on_demand` 单元；全空时为 Idle |
-| 展开层 | 全局唯一的展开体给谁 | `prominent` → 用户展开 → `banner` |
+| 锚点层 | Dock 本身显示哪些单元 | `peek` 临时首单元、`always` 单元和临时显示的 `on_demand` 单元。按需保留更多和待阅入口，全空时为 Idle |
+| 展开层 | 全局唯一的展开位给谁 | `prominent` → 用户展开（含更多、待阅和 Transient）→ `banner` |
 
 ## 附着展开与液态迁移
 
@@ -64,7 +78,7 @@
 - **展开体**是另一个 Blob，从被点击**单元**的水平位置内部生成，下落到锚点下方（对准该单元水平中心），两者之间以常驻液桥相连（净距 `6 DIP`，耦合 `k = 20 DIP`）。
 - 同一胶囊内的其余单元随锚点移动，旁边的其他 Blob 留在原位，均照常实时更新。
 
-用户主动展开的 Activity 可选择 S、M、L 或 XL。XL 复用现有大尺寸几何；强调色描边、抢占和等待处理仍由 `prominent` 等级决定。Alert 只声明 S、M 或 L，以免降级为 `banner` 后仍占用 XL。
+用户主动展开的 Activity 和 Transient 可选择 S、M、L 或 XL。XL 复用现有大尺寸几何。强调色描边、抢占和等待处理仍由 `prominent` 等级决定。Alert 只声明 S、M 或 L，以免降级为 `banner` 后仍占用 XL。
 
 同一 Activity 内，作者用相同的显式 `key` 指定迁移节点。带 Key 容器内未标 Key 的后代按相对于最近带 Key 祖先的子路径匹配。同一 Presentation 内重复 Key 只有原树序第一个获得稳定身份。图像、符号和文本的内容均不表示身份。
 
@@ -86,5 +100,5 @@
 
 - `ActivitySnapshot` 用 `channel` 替代 `kind`。Alert 单独建模，带 `channel`、`duration`、`ttl`；等级由宿主按 Channel 策略解析。
 - Arbiter 的输入增加 Channel 用户策略、Detached 集合和 Alert 队列。core 测试必须覆盖两层仲裁、抢占与排队。
-- 锚点未被吸收时，Dock 展开纵向最多多占 `40 DIP`。Expanded-XL 最大占到顶边以下 `8 + 34 + 6 + 260 = 308 DIP`。
+- 锚点未被吸收时，Dock 展开纵向最多多占 `40 DIP`。常规 Expanded-XL 最大占到顶边以下 `8 + 34 + 6 + 260 = 308 DIP`。待阅另为返回操作和背弧预留空间。
 - 宿主需要按元素身份，在锚点与展开体之间做跨 Blob 的过渡。内容遮罩仍是簇内 SDF 并集，不新增渲染能力。
