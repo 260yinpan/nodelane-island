@@ -1171,11 +1171,11 @@ impl Content {
                         }
                         if instant {
                             t.digits.columns.clear();
-                            // 中断替换时一并撤掉旧层和入场等待，避免新旧墨迹叠印。
+                            // 直切总要回收同类旧层；作者同时改透明度时仍保留独立的透明度弹簧。
+                            self.tracks.retain(|old| {
+                                old.live || !same(old) || direct(&old.item.paint).is_none()
+                            });
                             if t.replacing {
-                                self.tracks.retain(|old| {
-                                    old.live || !same(old) || direct(&old.item.paint).is_none()
-                                });
                                 t.snap_appearance();
                             }
                         } else if rolling
@@ -1239,7 +1239,7 @@ impl Content {
                 next.push(Track::new(plan, p, local, fx, now, reduced));
             }
         }
-        // 未复用且已完全透明的旧节点无需退场。
+        let current = self.pager.as_ref().map(|pager| pager.index);
         self.tracks.retain(|t| {
             if t.alpha.value == 0. && t.alpha.velocity() == 0. {
                 return false;
@@ -1248,8 +1248,10 @@ impl Content {
             if matches!(t.item.paint, Paint::Text(_) | Paint::Choice(_)) {
                 let r = t.geom.rect();
                 for incoming in &mut next {
+                    // 换分页器时旧可见页已脱离页坐标，只让新当前页接管，隐藏页不能吞掉退场文字。
+                    let entering_page = t.item.page.is_none() && incoming.item.page == current;
                     if incoming.blob != t.blob
-                        || incoming.item.page != t.item.page
+                        || incoming.item.page != t.item.page && !entering_page
                         || incoming.alpha.target == 0.
                         || incoming.migrating
                         || !matches!(incoming.item.paint, Paint::Text(_) | Paint::Choice(_))

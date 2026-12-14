@@ -11,6 +11,15 @@ fn at_attachment_edge(mut slot: Rect, expansion: Rect, anchor: Point) -> Rect {
 }
 
 impl<M: TextMeasurer> Stage<M> {
+    pub(super) fn expanded_limits(&self) -> Size {
+        // 宽度交给档位扣除屏幕留白；工作区四边各留 8，非临时岛还要给锚点及净距留 34 + 6。
+        let work = self.viewport.work;
+        Size::new(
+            self.viewport.monitor.width.min(work.width + 16.),
+            work.height - if self.is_transient() { 16. } else { 56. },
+        )
+    }
+
     pub(super) fn layout(
         &mut self,
         owner: &Owner,
@@ -49,13 +58,11 @@ impl<M: TextMeasurer> Stage<M> {
             }
         };
         let prune = expanded.as_deref();
-        let width = self.viewport.monitor.width;
         let layout = Arc::new(match form {
-            // Expanded reserves 32 DIP on the monitor and 8 DIP per work-area edge.
             Form::Expanded(tier) => layout::expanded_with_scroll(
                 v,
                 tier,
-                width.min(self.viewport.work.width + 16.),
+                self.expanded_limits(),
                 &self.measurer,
                 self.content
                     .scroll()

@@ -159,16 +159,12 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn inbox_layout(&mut self) -> Arc<Layout> {
-        let width = self
-            .viewport
-            .monitor
-            .width
-            .min(self.viewport.work.width + 16.);
-        let w = ExpandedSize::Xl.dimensions(width).0;
+        let limits = self.expanded_limits();
+        let w = ExpandedSize::Xl.dimensions(limits.width).0;
         let room = (w - 48.).max(0.);
         let items = &self.arbiter.inbox;
         let depth = items.len().saturating_sub(1).min(2);
-        let available = (self.viewport.work.height - 56. - depth as f32 * 6.).max(100.);
+        let available = (limits.height - depth as f32 * 6.).max(100.);
         if let Some(item) = self.inbox.selected(&self.arbiter) {
             return Arc::new(self.inbox_detail(item, w, available));
         }

@@ -103,6 +103,23 @@ fn instant_charts_interrupt_fades_and_samples_once_then_sleep() {
                 assert_eq!(h.ticks(144), 0);
                 assert_eq!(h.stage.next_deadline(), None);
             }
+            // A → B 淡换中直切 C 并修改透明度，旧画布立即消失，透明度继续平滑变化。
+            h.upsert(update(1., false));
+            h.ticks(3);
+            let mut next = update(0.25, true);
+            next.views.compact_leading.as_mut().unwrap().common.opacity = 0.5;
+            h.upsert(next);
+            for frames in [1, 180] {
+                h.ticks(frames);
+                let mut alpha = None;
+                h.stage.draw_commands(|c| {
+                    if let Paint::Canvas(s) = c.paint {
+                        assert_eq!(&*s.ops, &[bar(0.25)]);
+                        assert!(alpha.replace(c.opacity).is_none());
+                    }
+                });
+                assert_eq!(alpha.unwrap() == 0.5, frames == 180);
+            }
         }
     }
 }
@@ -340,6 +357,52 @@ impl Host {
 
 fn near(a: f32, b: f32) {
     assert!((a - b).abs() < 0.01, "{a} != {b}");
+}
+
+#[test]
+fn short_and_narrow_work_areas_keep_dock_and_both_header_actions_clickable() {
+    for reduced in [false, true] {
+        let mut h = Host::new(reduced);
+        let mut a = snapshot("a", 1);
+        a.views.expanded.size = island_core::activity::ExpandedSize::Xl;
+        a.views.expanded.trailing = Some(View::hstack(
+            8.,
+            vec![
+                View::button(View::text("原文", TextStyle::Label)).key("toggle"),
+                View::button(View::symbol("Copy")).key("copy"),
+            ],
+        ));
+        h.upsert(a);
+        h.upsert(snapshot("b", 2));
+        h.ticks(180);
+        h.click(h.segment_center("a"));
+        for (w, height) in [(546.4, 288.), (288., 492.8)] {
+            let work = Rect::new(0., 0., w, height);
+            h.input(Input::Viewport(Viewport {
+                monitor: work,
+                work,
+            }));
+            h.ticks(180);
+            let dock = h.blob(&BlobId::Anchor(Anchor::Dock)).contour.rect();
+            let card = h.blob(&BlobId::Expanded(Anchor::Dock)).contour.rect();
+            near(card.y, dock.bottom() + 6.);
+            assert!(card.bottom() <= height - 8.);
+            assert_eq!(
+                h.stage.hit_test(h.segment_center("b")).unwrap().owner,
+                Some(Owner::Activity(id("b")))
+            );
+            let mut actions = 0;
+            h.stage.draw_commands(|c| {
+                if matches!(c.paint, Paint::Button(_)) && c.interactive {
+                    assert!(c.rect.width >= 36.);
+                    let hit = h.stage.hit_test(c.rect.midpoint()).unwrap();
+                    assert_eq!(&hit.button.unwrap().0, c.node);
+                    actions += 1;
+                }
+            });
+            assert_eq!(actions, 2);
+        }
+    }
 }
 
 #[test]

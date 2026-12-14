@@ -29,6 +29,7 @@
   - **Dock 最大宽 `W_dock_max`**：`min(max(320, work_area_width_dip - 288), max(168, work_area_width_dip - 64))`（常规屏幕顶边左右各留出 `144 DIP` 安全区，永不遮挡最大化 Win11 窗口右上角 `138 DIP` 的最小化/最大化/关闭三键，同时在 1080p–4K 屏上提供 `1000–1632+ DIP` 宽裕容量，可并排完整展示 10 个以上插件单元）。
   - **Detached Blob 最大宽 `W_detached_max`**：`min(max(240, work_area_width_dip - 96), max(168, work_area_width_dip - 16))`。
   - **展开体窄屏兜底**：`Expanded-S/M/L` 实际宽度 `W = min(380, monitor_width_dip - 32)`，`Expanded-XL` 为 `min(480, monitor_width_dip - 32)`；单单元 `Compact` 最大宽 `min(320, work_area_width_dip - 64)`。
+  - **小工作区**：顶行扣除间距后，左右栏分别至多占 `1/4`、`1/2`，中栏允许小于 `120`。高度为上下边距、锚点和净距预留 `56 DIP`（临时岛仅留 `16`），不足时先收紧垂直内边距至 `12`、行距至 `4`，再按余高重排正文。
 
 ### 1.2 圆角与同心圆规则（SDF 连续曲率）
 

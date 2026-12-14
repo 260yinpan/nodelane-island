@@ -1578,19 +1578,24 @@ pub fn expanded(
     monitor_width: f32,
     text: &dyn TextMeasurer,
 ) -> Layout {
-    expanded_with_scroll(views, tier, monitor_width, text, None)
+    expanded_with_scroll(views, tier, Size::new(monitor_width, f32::MAX), text, None)
 }
 
 pub(crate) fn expanded_with_scroll(
     views: &ActivityViews,
     tier: ExpandedSize,
-    monitor_width: f32,
+    limits: Size,
     text: &dyn TextMeasurer,
     previous_scroll: Option<&Primitive>,
 ) -> Layout {
     let v = &views.expanded;
-    let (w, h, r) = tier.dimensions(monitor_width);
-    let spec = tier_metrics(tier);
+    let (w, height, r) = tier.dimensions(limits.width);
+    let h = height.min(limits.height.max(100.));
+    let mut spec = tier_metrics(tier);
+    // 矮屏先收紧内边距和行距，再按剩余高度排版正文，不能仅裁掉底部控件。
+    let trim = ((height - h) * 0.5).min(spec.y - 12.);
+    spec.y -= trim;
+    spec.gap = (spec.gap - (height - h - 2. * trim)).max(4.);
     let x = spec.x.min(w * 0.5);
     let width = w - 2. * x;
     let mut m = Measure::new(text, Some(tier), None);
@@ -1601,13 +1606,12 @@ pub(crate) fn expanded_with_scroll(
         m.draw(&layer, Rect::new(0., 0., w, h), 1., None, &mut out);
         m.seen.clear();
     }
-    let leading = m.root(v.leading.as_ref(), Slot::Leading, spec.row);
     let gap = 12.0f32.min(width * 0.5);
     let room = width - 2. * gap;
-    let lw = spec.row.min(room);
-    // Reserve the flexible center's 120 DIP minimum while there is room after the leading Slot.
-    let max_trailing = (room - lw - 120.).clamp(0., 88.);
-    // Tree order across Slots is leading, center, trailing, bottom.
+    // 窄屏允许中栏截断，左右栏最多占 1/4、1/2，避免把顶行操作挤成零宽。
+    let lw = spec.row.min(room * 0.25);
+    let max_trailing = 88.0f32.min(room * 0.5);
+    let leading = m.root(v.leading.as_ref(), Slot::Leading, lw);
     let center = m.root(v.center.as_ref(), Slot::Center, (room - lw).max(0.));
     let trailing = m.root(v.trailing.as_ref(), Slot::Trailing, max_trailing);
     let tw = trailing

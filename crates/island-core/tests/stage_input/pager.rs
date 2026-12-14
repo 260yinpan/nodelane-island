@@ -224,6 +224,33 @@ fn compact_routes_yield_to_buttons_and_never_leak_to_other_activations() {
 }
 
 #[test]
+fn changing_pager_key_replaces_visible_text_without_overprinting_the_first_page() {
+    for reduced in [false, true] {
+        let (mut h, point) = open(reduced, &["home", "city"]);
+        h.input(Input::Wheel { point, delta: -120 });
+        h.ticks(180);
+        h.click(control(&h, "city"));
+        let mut next = pages(&["home", "city"]);
+        let pager = next.views.expanded.bottom.take().unwrap();
+        next.views.expanded.bottom = Some(pager.key("new"));
+        h.upsert(next);
+        for _ in 0..40 {
+            h.tick();
+            let mut labels = 0;
+            h.stage.draw_commands(|c| {
+                if c.path.slot == Slot::Bottom
+                    && let Paint::Text(run) = c.paint
+                {
+                    assert_eq!(&*run.text.content, "home");
+                    labels += 1;
+                }
+            });
+            assert_eq!(labels, 1);
+        }
+    }
+}
+
+#[test]
 fn wheel_accumulates_inside_expanded_and_retargets_without_wrapping() {
     for reduced in [false, true] {
         let (mut h, point) = open(reduced, &["first", "second", "third"]);
