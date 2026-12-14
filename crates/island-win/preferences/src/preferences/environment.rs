@@ -1,9 +1,12 @@
 use super::{Command, panel::Panel, ui::*};
 use gpui::{prelude::*, *};
-use gpui_component::Disableable;
+use gpui_component::{Disableable, button::ButtonVariants};
 use island_core::{
     Hotkey, HotkeyConfig, MonitorPolicy, ReducedMotionPolicy,
-    prefs::{PluginHealth, window::Open},
+    prefs::{
+        PluginHealth,
+        window::{AppUpdate, Open},
+    },
 };
 
 // 选中项和写回共用同一张表，不依赖策略枚举的声明顺序。
@@ -30,6 +33,42 @@ fn policy<T: Copy + Eq + 'static>(
 }
 
 impl Panel {
+    fn app_update(&self, cx: &Context<Self>) -> Div {
+        let busy = self.update_busy();
+        let mut actions = row().flex_wrap().child(
+            self.action("check-update", "检查更新", Command::CheckUpdate, cx)
+                .disabled(busy),
+        );
+        let status = match &self.snapshot.environment.update {
+            AppUpdate::Idle => "尚未检查".into(),
+            AppUpdate::Checking => "正在检查更新…".into(),
+            AppUpdate::Unpublished => "尚未发布稳定版".into(),
+            AppUpdate::Current => "已是最新版本".into(),
+            AppUpdate::Available(installer, notes) => {
+                let download = Command::DownloadUpdate(installer.clone());
+                actions = actions.child(
+                    self.action("download-update", "下载安装包", download, cx)
+                        .primary()
+                        .disabled(busy),
+                );
+                let size = installer.size as f64 / 1048576.;
+                format!("可更新至 {}（{size:.1} MiB）\n{notes}", installer.version)
+            }
+            AppUpdate::Downloading => "正在下载并校验安装包…".into(),
+            AppUpdate::Downloaded(version) => {
+                actions = actions.child(self.action(
+                    "show-update",
+                    "打开所在文件夹",
+                    Command::Open(Open::Updates),
+                    cx,
+                ));
+                format!("已校验 {version} 的发布签名和文件摘要。请退出 Island 后手动安装。")
+            }
+            AppUpdate::Failed(_) => "更新失败，请重新检查".into(),
+        };
+        setting(self.colors, "应用更新", Some(status.trim_end()), actions)
+    }
+
     pub(super) fn environment(&self, cx: &Context<Self>) -> Div {
         let c = self.colors;
         let env = &self.snapshot.environment;
@@ -157,14 +196,21 @@ impl Panel {
             )),
             files,
         );
-        let mut diagnostics =
-            section("关于与诊断", group(c).child(version)).when(env.log_failed, |s| {
-                s.child(info_bar(
-                    c,
-                    Severity::Warning,
-                    "无法写入日志文件，仍可在插件详情中查看诊断。",
-                ))
-            });
+        let about = group(c)
+            .child(version)
+            .child(divider(c))
+            .child(self.app_update(cx));
+        let mut diagnostics = section("关于与诊断", about);
+        if let AppUpdate::Failed(error) = &env.update {
+            diagnostics = diagnostics.child(info_bar(c, Severity::Warning, error.clone()));
+        }
+        if env.log_failed {
+            diagnostics = diagnostics.child(info_bar(
+                c,
+                Severity::Warning,
+                "无法写入日志文件，仍可在插件详情中查看诊断。",
+            ));
+        }
         for (i, plugin) in self.snapshot.rejected.iter().enumerate() {
             if let PluginHealth::Unloaded { path, reason } = plugin {
                 diagnostics = diagnostics.child(div().id(("rejected", i)).child(info_bar(

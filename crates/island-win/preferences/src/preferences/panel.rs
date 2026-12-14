@@ -65,6 +65,7 @@ pub(super) struct Panel {
     pub error: Option<String>,
     pub install_error: Option<(String, String)>,
     pub store_request: Option<(u64, Action)>,
+    update_serial: u64,
     pub market: Market,
     message: Option<(String, Task<()>)>,
     #[cfg(test)]
@@ -133,6 +134,7 @@ impl Panel {
             error: None,
             install_error: None,
             store_request: None,
+            update_serial: 0,
             market: Market::new(window, cx),
             message: None,
             #[cfg(test)]
@@ -197,6 +199,10 @@ impl Panel {
     }
 
     pub fn post(&mut self, command: Command, cx: &mut Context<Self>) -> Option<u64> {
+        let update = matches!(command, Command::CheckUpdate | Command::DownloadUpdate(_));
+        if update && self.update_busy() {
+            return None;
+        }
         // 按钮按会话和动作去重；连续编辑经表单单独投递，不丢后一次输入。
         let discrete = if let Command::Action { session, event } = &command {
             let id = key((session, &event.id));
@@ -224,6 +230,10 @@ impl Panel {
                 cx.notify();
             })
             .ok()?;
+        if update {
+            self.update_serial = serial;
+            cx.notify();
+        }
         if let Some(id) = discrete {
             self.submitted.insert(id);
             cx.notify();
@@ -242,6 +252,11 @@ impl Panel {
 
     pub fn store_busy(&self) -> bool {
         self.store_request.is_some() || self.snapshot.store.busy
+    }
+
+    pub fn update_busy(&self) -> bool {
+        // 宿主接收命令前也要拦住连击，回执后以后台检查或下载状态为准。
+        self.update_serial > self.received || self.snapshot.environment.update.busy()
     }
 
     pub fn completed(&mut self, message: String, cx: &mut Context<Self>) {

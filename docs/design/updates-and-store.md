@@ -48,8 +48,26 @@ plugin_sources = [{name="官方源", url="https://island.nodelane.net/v3/index.j
 
 ## 应用升级
 
-以下为独立设计，非本次交付；入口规划在「岛与环境」。
+宿主正常启动时在后台检查一次，独立于插件源。打开「[岛与环境](preferences.md#布局与导航) → 关于与诊断」可手动「检查更新」，查看尚未首发、已是最新版本、可更新版本与说明或失败原因。检查和下载共用一个在途任务，关偏好不取消，完成时刷新快照，静止不轮询。
 
-应用发布地址由发行配置提供。流水线核对 workspace 与 PE 版本，使用 [package.ps1](../../scripts/package.ps1) 生成签名整包。独立的应用密钥签署清单，绑定 `role: app`、版本、目标架构、ZIP 和 `.zip.cat` 的大小与摘要。
+固定匿名 GET `https://island.nodelane.net/updates/latest.json`（UTF-8，最多 64 KiB）。首发前为 `{"schema":1,"channel":"stable","latest":null}`。发布后 `latest` 结构如下，示例中的摘要和签名为占位符：
 
-宿主自动检查、下载并验签，提示「重启并更新」。发行包的签名清单包含[切换助手](../../scripts/switch-package.ps1)。助手等待宿主退出，复核 Windows 签名、发布者与摘要，按[整包升级与回退](../distribution.md#首装升级与回退)切换程序文件。失败时恢复上一版本，保留用户数据。
+```json
+{
+  "version": "0.4.0",
+  "published_at": "2026-12-14T01:02:03Z",
+  "notes": "更新说明",
+  "targets": {
+    "windows-x64": {
+      "url": "https://island.nodelane.net/releases/0.4.0/Island-0.4.0-windows-x64-setup.exe",
+      "size": 12345678,
+      "sha256": "<64 位十六进制>",
+      "signature": "<128 位十六进制>"
+    }
+  }
+}
+```
+
+- **信任边界**：只接受 `schema: 1`、`channel: stable` 和 `windows-x64`。用[内置应用公钥](../../crates/island/update-key.hex)验 Ed25519 签名。签名原文为 `["app",1,"stable",version,published_at,notes,"windows-x64",url,size,sha256]` 按值组成的紧凑 UTF-8 JSON 数组，无 BOM、额外空格或末尾换行，非 ASCII 字符不转义。时间带时区，说明为纯文本，大小为整数字节。允许新增展示字段和目标；改变验签规则须递增 `schema`。
+- **获取**：版本按三段规范十进制整数比较，仅高于宿主时允许操作。点击「下载安装包」才按已验签的版本和摘要下载，路径须与上例逐字匹配（两处版本同步替换）。清单和安装包均禁重定向。核对大小（1 B–128 MiB）和 SHA-256，写完后才在更新目录中显示 `.exe`；失败可重新检查。
+- **安装**：点击「打开所在文件夹」，退出 Island 后自行运行安装包。宿主不执行安装包或替换程序文件。当前安装包没有 Windows 代码签名，应用清单签名用于验证发布来源，不能替代 Authenticode。见[生成与发布](../distribution.md#发布宿主更新清单)。

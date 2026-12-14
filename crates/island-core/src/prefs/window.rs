@@ -181,6 +181,34 @@ pub struct Environment {
     pub log_failed: bool,
     pub version: String,
     pub luajit: String,
+    pub update: AppUpdate,
+}
+
+/// 只允许下载用户看到的这一份安装包；地址和保存路径由宿主决定。
+#[derive(Clone, PartialEq, Eq)]
+pub struct Installer {
+    pub version: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+#[derive(Clone, Default)]
+pub enum AppUpdate {
+    #[default]
+    Idle,
+    Checking,
+    Unpublished,
+    Current,
+    Available(Installer, String),
+    Downloading,
+    Downloaded(String),
+    Failed(String),
+}
+
+impl AppUpdate {
+    pub fn busy(&self) -> bool {
+        matches!(self, Self::Checking | Self::Downloading)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -197,6 +225,7 @@ pub enum Open {
     Config,
     Logs,
     State,
+    Updates,
     Source(PathBuf),
 }
 
@@ -247,4 +276,6 @@ pub enum Command {
     Hotkey(HotkeyConfig),
     Accessibility,
     Open(Open),
+    CheckUpdate,
+    DownloadUpdate(Installer),
 }

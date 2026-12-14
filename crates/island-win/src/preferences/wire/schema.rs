@@ -96,9 +96,11 @@ variants!(
     Autostart(value),
     Hotkey(config),
     Accessibility,
-    Open(location)
+    Open(location),
+    CheckUpdate,
+    DownloadUpdate(installer)
 );
-variants!(Open, Config, Logs, State, Source(path));
+variants!(Open, Config, Logs, State, Updates, Source(path));
 variants!(
     ChannelEdit,
     Resident(value),
@@ -140,7 +142,20 @@ record!(
     hotkey_error,
     log_failed,
     version,
-    luajit
+    luajit,
+    update
+);
+record!(Installer, version, size, sha256);
+variants!(
+    AppUpdate,
+    Idle,
+    Checking,
+    Unpublished,
+    Current,
+    Available(installer, notes),
+    Downloading,
+    Downloaded(version),
+    Failed(error)
 );
 variants!(MonitorPolicy, Primary, Cursor, Foreground);
 variants!(ReducedMotionPolicy, System, Reduced, Full);

@@ -99,6 +99,7 @@ impl Backend for Unavailable {
 fn open_location(open: Open, dev_root: Option<&std::path::Path>) -> Result<()> {
     match open {
         Open::Config => tray::edit_config()?,
+        Open::Updates => open_path(&super::update::folder()?)?,
         Open::Logs | Open::State => {
             let local =
                 PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA missing")?);
@@ -169,6 +170,8 @@ impl Window {
         let runtime = &self.runtime;
         match command {
             Command::Store(action) => runtime.store.send(action)?,
+            Command::CheckUpdate => runtime.updates.check(&runtime.routes),
+            Command::DownloadUpdate(setup) => runtime.updates.download(&runtime.routes, setup)?,
             Command::Resume => self.controls.set_paused(false)?,
             Command::Reload(id) => runtime.supervisor.reload_plugin(id),
             Command::Retry(id) => ensure!(
@@ -277,6 +280,7 @@ impl Backend for Window {
             self.runtime.store.sync();
         }
         self.state.store = self.runtime.store.snapshot();
+        self.state.environment.update = self.runtime.updates.snapshot();
         self.state.hidden = self.controls.paused();
         self.sync_selection();
         self.drain_previews();

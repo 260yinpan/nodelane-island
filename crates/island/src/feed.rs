@@ -12,8 +12,8 @@ use ureq::{
 };
 use url::Position;
 
-pub use transport::screenshot;
 use transport::{Network, address, bytes};
+pub use transport::{public_file, screenshot};
 
 const INDEX: &str = "/v3/index.json";
 const SEARCH: &str = "/v3/search";

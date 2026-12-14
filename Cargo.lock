@@ -2580,6 +2580,7 @@ dependencies = [
  "island-win",
  "markdown",
  "markup5ever_rcdom",
+ "ring",
  "serde",
  "serde_json",
  "toml 0.8.23",

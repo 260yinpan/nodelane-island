@@ -42,7 +42,7 @@ pub(super) fn address(input: &str) -> Result<Url> {
 #[derive(Debug)]
 pub(super) enum Network {
     Feed,
-    Screenshot,
+    Public,
 }
 
 impl Network {
@@ -79,7 +79,7 @@ impl Resolver for Network {
             Self::Feed => {
                 uri.scheme_str() == Some("https") || addr.ip().to_canonical().is_loopback()
             }
-            Self::Screenshot => public_ip(addr.ip()),
+            Self::Public => public_ip(addr.ip()),
         }) {
             Ok(addresses)
         } else {
@@ -128,12 +128,16 @@ pub(super) fn bytes(response: Response<Body>, limit: u64) -> Result<Vec<u8>> {
     Ok(body.into_with_config().limit(limit).read_to_vec()?)
 }
 
-/// 截图只走匿名公开 HTTPS 直链，与插件源隔离连接池。
-pub fn screenshot(url: &str) -> Result<Vec<u8>> {
+/// 截图和宿主更新只走匿名公开 HTTPS 直链，与插件源隔离连接池。
+pub fn public_file(url: &str, limit: u64) -> Result<Vec<u8>> {
     let url = address(url)?;
-    ensure!(url.scheme() == "https", "截图必须使用 HTTPS 直链");
-    let response = Network::Screenshot.agent().get(url.as_str()).call()?;
-    bytes(response, 8 * MIB)
+    ensure!(url.scheme() == "https", "必须使用 HTTPS 直链");
+    let response = Network::Public.agent().get(url.as_str()).call()?;
+    bytes(response, limit)
+}
+
+pub fn screenshot(url: &str) -> Result<Vec<u8>> {
+    public_file(url, 8 * MIB)
 }
 
 #[test]

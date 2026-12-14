@@ -1,6 +1,7 @@
 mod edits;
 mod preferences;
 mod store;
+mod update;
 mod window;
 
 #[cfg(any(debug_assertions, feature = "dev-tools"))]
@@ -170,6 +171,7 @@ struct Services<'a> {
 
 struct Runtime {
     store: store::Service,
+    updates: update::Service,
     dev_root: Option<PathBuf>,
     routes: PluginRouter,
     supervisor: Supervisor,
@@ -196,8 +198,14 @@ impl<'a> Services<'a> {
                 None => Supervisor::installed(routes.clone(), send)?,
             };
             let store = store::Service::start(&routes, &writers.config, &supervisor, bootstrap)?;
+            let updates = update::Service::default();
+            // 隔离自检不访问公网；正常启动只检查一次，与插件源、已装插件数量无关。
+            if primary.is_some() {
+                updates.check(&routes);
+            }
             Ok(Arc::new(Runtime {
                 store,
+                updates,
                 dev_root: development,
                 routes,
                 supervisor,
@@ -370,6 +378,7 @@ mod tests {
         let supervisor = Supervisor::development(routes.clone(), dir.clone(), send)?;
         Ok(Runtime {
             store: store::Service::start(&routes, &writers.config, &supervisor, Ok(()))?,
+            updates: update::Service::default(),
             dev_root: Some(dir),
             routes,
             supervisor,

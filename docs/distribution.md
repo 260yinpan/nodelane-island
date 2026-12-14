@@ -108,3 +108,15 @@ if ($? -and $LASTEXITCODE -eq 0) { & "$target\island.exe" }
 ### 可复现范围
 
 在相同 PowerShell / .NET 压缩实现下，给定相同的最终文件字节、版本和签名信息，ZIP 可逐字节复现。路径按 `StringComparer.Ordinal` 排序，使用 `/`、固定时间 `2000-01-01 00:00:00` 和固定属性。连续执行两次 `-Unsigned`，比较两次 ZIP 的 SHA-256。此保证只适用于**装配**；重新编译的 MSVC / LuaJIT 产物、构建路径、工具链与 Redist 版本、检出换行符、重新签名及时间戳都可能改变输入。原地更换工具链后需清理对应 `target/<profile>/build/island-luajit` 缓存。
+
+## 发布宿主更新清单
+
+对通过验收的最终 **EXE 安装包**，在 Windows 上用 Python 3.11+、`cryptography` 40+ 运行下列命令。`$key` 指向发布机上单独保管的应用 Ed25519 原始 32 字节种子文件，私钥不入库、不随产物发布。
+
+```powershell
+python .\scripts\update-manifest.py --setup .\dist\Island-0.4.0-windows-x64-setup.exe --key $key --notes '更新说明'
+```
+
+版本随 workspace 替换。脚本核对安装包文件名、PE 的 `FileVersion` / `ProductVersion`、大小和[内置公钥](../crates/island/update-key.hex)，对最终字节计算 SHA-256，生成同目录的 `latest.json`。当前安装包无 Windows 代码签名；[应用升级协议](design/updates-and-store.md#应用升级)通过独立的 Ed25519 签名校验发布来源与安装包摘要。
+
+先把安装包按原名上传到 `https://island.nodelane.net/releases/<版本>/` 并回读核对大小和摘要，再原子替换 `https://island.nodelane.net/updates/latest.json`。已发布的安装包不原地覆盖。用户在「岛与环境 → 关于与诊断」检查、下载并打开所在文件夹，退出 Island 后手动安装。
