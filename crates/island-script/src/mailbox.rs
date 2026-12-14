@@ -8,7 +8,7 @@ use crate::{
 use island_core::{
     activity::{
         ActivityId, ActivityViews, AlertEndReason, AlertId, AlertSnapshot, ExpandedViews,
-        HOST_ALERT_CHANNEL, HostCommand,
+        HOST_ALERT_CHANNEL, HostCommand, PREVIEW_ALERT_PREFIX,
     },
     prefs::{PreviewResponse, PreviewUnavailable},
     stage::Input,
@@ -56,7 +56,7 @@ pub fn diagnostic_banner(id: &str, plugin: &str, message: &str) -> HostCommand {
 /// 试发沿用插件的 Channel 和 Arbiter 策略，不复用业务 Alert 的身份或回调。
 pub fn preview_alert(plugin: &str, channel: &str, response: PreviewResponse) -> HostCommand {
     let revision = next_alert_revision();
-    let id = AlertId::new(plugin, &format!("\0island/preview/{revision}"));
+    let id = AlertId::new(plugin, &format!("{PREVIEW_ALERT_PREFIX}{revision}"));
     let mut snapshot = AlertSnapshot::new(id, response.views);
     snapshot.channel = channel.into();
     snapshot.revision = revision;

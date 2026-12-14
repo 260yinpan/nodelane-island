@@ -52,7 +52,7 @@ impl<M: TextMeasurer> Stage<M> {
                 })
                 .min_by_key(|s| {
                     (
-                        s.owner != &Owner::Overflow(Anchor::Dock),
+                        !matches!(s.owner, Owner::Overflow(Anchor::Dock) | Owner::Inbox),
                         s.rect.width >= 4.,
                     )
                 });
@@ -60,6 +60,7 @@ impl<M: TextMeasurer> Stage<M> {
         }
         // 重排时正文的按钮可能经过三点入口，入口内始终由宿主接管。
         if !matches!(owner, Some(Owner::Overflow(_)))
+            && !(b.id.dock() && owner == Some(Owner::Inbox))
             && let Some(body) = self.body(&b.id)
         {
             self.content.visit(body, self.reduced, true, |cmd| {
@@ -225,7 +226,7 @@ impl<M: TextMeasurer> Stage<M> {
         }
         let user_expanded = matches!(
             self.arbiter.decision().expanded,
-            Some(Owner::Activity(_) | Owner::Overflow(_))
+            Some(Owner::Activity(_) | Owner::Overflow(_) | Owner::Inbox)
         );
         let reading = if user_expanded {
             self.keeps_user_expansion(p)
@@ -238,6 +239,7 @@ impl<M: TextMeasurer> Stage<M> {
         self.arbiter.dock_hover(
             self.navigating()
                 || self.selector_open()
+                || self.inbox_open()
                 || hit.as_ref().is_some_and(|h| h.blob.dock())
                 || dock_expansion && reading,
             self.now,
@@ -289,11 +291,12 @@ impl<M: TextMeasurer> Stage<M> {
             self.feedback();
             return;
         }
-        self.arbiter.dock_hover(self.selector_open(), self.now);
+        self.arbiter
+            .dock_hover(self.selector_open() || self.inbox_open(), self.now);
         self.arbiter.banner_hover(false, self.now);
         if matches!(
             self.arbiter.decision().expanded,
-            Some(Owner::Activity(_) | Owner::Overflow(_))
+            Some(Owner::Activity(_) | Owner::Overflow(_) | Owner::Inbox)
         ) {
             self.collapse_at
                 .get_or_insert(self.now.saturating_add(COLLAPSE_DELAY));
@@ -579,6 +582,10 @@ impl<M: TextMeasurer> Stage<M> {
         if hit.blocked || !self.allows_input(hit.blob) {
             return;
         }
+        if hit.owner == Some(Owner::Inbox) {
+            self.activate_inbox(hit, click_point);
+            return;
+        }
         let mut open_at = None;
         if let (Some(owner), Some((node, path))) = (&hit.owner, hit.button) {
             // 分段选择沿用按钮路由，但调整值不代表处理完 Alert。
@@ -586,6 +593,9 @@ impl<M: TextMeasurer> Stage<M> {
             if choice && !self.content.can_select(owner, &node) {
                 self.feedback();
                 return;
+            }
+            if choice || hit.toggle.is_some() {
+                self.arbiter.mark_adjusted(owner);
             }
             // 按钮回调可使展开体换档甚至翻到锚点另一侧。保护原点击点，只抑制移到
             // 指针下的锚点悬停，不打断仍在原位的按钮反馈。

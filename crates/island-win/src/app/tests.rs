@@ -867,6 +867,41 @@ fn right_release_on_the_drag_threshold_at_fractional_dpi_is_not_a_click() {
 }
 
 #[test]
+fn inbox_accepts_navigation_keys_through_the_window() -> Result<(), Error> {
+    let _desktop = init_desktop()?;
+    let mut app = App::new(true)?;
+    let mut now = Duration::ZERO;
+    for name in ["旧提醒", "新提醒"] {
+        let mut alert =
+            AlertSnapshot::new(ActivityId::new("region", name), ActivityViews::default());
+        alert.duration = Some(Duration::from_millis(750));
+        alert.views.expanded.center = Some(View::text(name, TextStyle::Title));
+        app.stage
+            .handle(Input::Command(HostCommand::Alert(Box::new(alert))), now);
+        settle(&mut app.stage, &mut now);
+    }
+    app.begin_navigation(now)?;
+    for key in [VK_RETURN, VK_DOWN, VK_TAB, VK_RETURN] {
+        let msg = MSG {
+            hwnd: app.input_window.0,
+            message: WM_KEYDOWN,
+            wParam: WPARAM(key.0 as usize),
+            ..Default::default()
+        };
+        assert!(app.keyboard_message(&msg, now)?);
+        settle(&mut app.stage, &mut now);
+        assert!(app.stage.inbox_open() && app.stage.navigating());
+    }
+    assert_eq!(
+        app.stage
+            .focused_button()
+            .and_then(|b| b.accessible_name.as_deref()),
+        Some("返回待阅提醒")
+    );
+    Ok(())
+}
+
+#[test]
 fn alt_f4_during_slider_capture_ends_navigation_without_committing() -> Result<(), Error> {
     let _desktop = init_desktop()?;
     let mut app = App::new(true)?;

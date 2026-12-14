@@ -4,7 +4,9 @@ use crate::{
     arbiter::{Arbiter, Decision, Owner},
     digits::{Digits, TRAVEL},
     geometry::{Contour, Point},
-    layout::{Layout, NodeId, PagerLayout, Paint, Primitive, Slot, ViewPath, selector_track},
+    layout::{
+        Identity, Layout, NodeId, PagerLayout, Paint, Primitive, Slot, ViewPath, selector_track,
+    },
     motion::{AxisTransform, BoxMotion, scaled, translated},
     scene::{Anchor, BlobId, Body, Presence, SceneBlob},
     spring::{Limits, Spring},
@@ -596,7 +598,7 @@ impl Content {
                 Paint::ProgressBar(b) if b.indeterminate => b.progress.color,
                 _ => return false,
             };
-            if t.blob != body.id || color.unwrap_or(t.accent).a == 0 {
+            if t.blob != body.id || t.owner == Owner::Inbox || color.unwrap_or(t.accent).a == 0 {
                 return false;
             }
             let Some(page) = self.page_sample(t, body, false) else {
@@ -803,7 +805,7 @@ impl Content {
 
     pub fn retain_hidden_owners(&mut self, arbiter: &Arbiter) {
         self.tracks.retain(|t| match &t.owner {
-            Owner::Overflow(_) => false,
+            Owner::Overflow(_) | Owner::Inbox => false,
             Owner::Activity(id) => arbiter.enabled(id),
             Owner::Alert(id) => arbiter.alert(id).is_some(),
         });
@@ -1617,7 +1619,14 @@ impl Content {
                 paint: &t.item.paint,
                 rect,
                 radius,
-                opacity: alpha,
+                opacity: if t.owner == Owner::Inbox
+                    && matches!(t.item.paint, Paint::Button(_))
+                    && matches!(&t.item.id, NodeId::Stable(Identity::Key(key)) if key.0.starts_with("source:"))
+                {
+                    alpha * t.feedback.value.clamp(0., 1.)
+                } else {
+                    alpha
+                },
                 scale: ink_scale,
                 font_size,
                 // 只看本行，避免同岛的进度、悬停等无关动效让静止文字来回变糊。
@@ -1635,13 +1644,13 @@ impl Content {
                     Paint::PageIndicator { index: None, .. } if t.live => {
                         self.pager.as_ref().map(Pager::progress)
                     }
-                    Paint::ProgressBar(b) if b.indeterminate => {
-                        Some(if reduced || self.static_preview {
+                    Paint::ProgressBar(b) if b.indeterminate => Some(
+                        if reduced || self.static_preview || t.owner == Owner::Inbox {
                             0.5
                         } else {
                             self.sweep
-                        })
-                    }
+                        },
+                    ),
                     Paint::Progress(_)
                     | Paint::ProgressBar(_)
                     | Paint::Slider(_)
@@ -1653,7 +1662,11 @@ impl Content {
                     | Paint::PageIndicator { .. } => Some(t.progress.value.clamp(0., 1.)),
                     _ => None,
                 },
-                phase: self.phase as f32,
+                phase: if t.owner == Owner::Inbox {
+                    0.
+                } else {
+                    self.phase as f32
+                },
                 samples: &t.samples,
                 buffer: t
                     .buffer

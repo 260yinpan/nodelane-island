@@ -652,6 +652,7 @@ impl App {
     fn user_expanded(&self) -> bool {
         // 层叠通知与 Activity 展开体共用阅读保护区和移出到期复核。
         self.stage.selector_open()
+            || self.stage.inbox_open()
             || matches!(
                 self.stage.arbiter().decision().expanded,
                 Some(Owner::Activity(_))

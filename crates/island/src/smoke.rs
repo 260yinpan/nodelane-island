@@ -50,7 +50,7 @@ impl DemoFrame<'_> {
     fn owner(&self) -> Option<&str> {
         match self.stage().arbiter().decision().dock.first()? {
             Owner::Activity(id) | Owner::Alert(id) => Some(&id.id),
-            Owner::Overflow(_) => None,
+            Owner::Overflow(_) | Owner::Inbox => None,
         }
     }
     fn button(&self, key: &str) -> Result<(), Error> {

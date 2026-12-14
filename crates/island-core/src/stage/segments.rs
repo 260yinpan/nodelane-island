@@ -126,13 +126,48 @@ impl<M: TextMeasurer> Stage<M> {
     pub(super) fn capsule(
         &mut self,
         anchor: Anchor,
-        mut owners: Vec<Owner>,
+        owners: Vec<Owner>,
         expanded: Option<(&Owner, ExpandedSize)>,
     ) -> (Vec<SegmentPlan>, Size) {
         let budget = match anchor {
             Anchor::Dock => self.viewport.dock_limit(),
             Anchor::Detached(_) => self.viewport.detached_limit(),
         };
+        // 待阅既不参与轮换也不折入三点，先单独预留尾部宽度。
+        let Some(entry) = self.inbox_entry(anchor) else {
+            return self.capsule_body(anchor, owners, expanded, budget);
+        };
+        let w = entry.size.width;
+        let extra = w + 4.;
+        let (mut plans, size) = self.capsule_body(anchor, owners, expanded, budget - extra);
+        if let [only] = &mut plans[..] {
+            only.rect = Rect::around(Point::default(), Size::new((size.width - 8.).max(0.), 26.));
+        }
+        for p in &mut plans {
+            p.rect.x -= extra * 0.5;
+        }
+        let width = if plans.is_empty() {
+            w + 8.
+        } else {
+            size.width + extra
+        };
+        plans.push(SegmentPlan {
+            owner: Owner::Inbox,
+            form: Form::segment(false, true, w),
+            layout: entry,
+            accent: Color::ACCENT_DEFAULT,
+            rect: Rect::new(width * 0.5 - 4. - w, -13., w, 26.),
+        });
+        (plans, Size::new(width, 34.))
+    }
+
+    fn capsule_body(
+        &mut self,
+        anchor: Anchor,
+        mut owners: Vec<Owner>,
+        expanded: Option<(&Owner, ExpandedSize)>,
+        budget: f32,
+    ) -> (Vec<SegmentPlan>, Size) {
         // 正文展开时移除入口，让迁移与锚点吸收只看 Activity 自身。
         let selector = anchor == Anchor::Dock
             && self.arbiter.allows_anchor_click()
@@ -426,7 +461,7 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn update_density(&mut self) {
-        if self.menu_open() || self.selector_open() {
+        if self.menu_open() || self.selector_open() || self.inbox_open() {
             return;
         }
         let new = self
@@ -439,7 +474,7 @@ impl<M: TextMeasurer> Stage<M> {
                     && self.drag.is_none()
                     && self.arbiter.allows_anchor_click()
                     && self.stationary_click.is_none_or(|(id, _)| id != h.blob)
-                    && !matches!(h.owner, Some(Owner::Overflow(_)))
+                    && !matches!(h.owner, Some(Owner::Overflow(_) | Owner::Inbox))
                     && matches!(h.blob, BlobId::Anchor(_))
             })
             .and_then(|h| h.owner.as_ref().map(|o| (h.blob, o.clone())));

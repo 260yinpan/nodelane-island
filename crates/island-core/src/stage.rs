@@ -2,6 +2,7 @@
 //! clock. After handling input, call advance; present only when it returns true.
 mod button;
 mod composition;
+mod inbox;
 mod menu;
 mod navigation;
 mod pager;
@@ -298,6 +299,7 @@ pub struct Stage<M> {
     slider: Option<SliderCapture>,
     drag: Option<Drag>,
     menu: Option<Menu>,
+    inbox: inbox::Inbox,
     selector: Option<Selector>,
     navigation: Option<Navigation>,
     collapse_at: Option<Duration>,
@@ -350,6 +352,7 @@ impl<M: TextMeasurer> Stage<M> {
             slider: None,
             drag: None,
             menu: None,
+            inbox: inbox::Inbox::default(),
             selector: None,
             navigation: None,
             collapse_at: None,
@@ -407,6 +410,7 @@ impl<M: TextMeasurer> Stage<M> {
     /// 鼠标操作不激活输入窗，只向前台借用 Esc 取消当前交互。
     pub fn needs_escape(&self) -> bool {
         self.selector_open()
+            || self.inbox_open() && !self.navigating() && !self.menu_open()
             || self.slider.is_some()
             || self.turning_page()
             || self.holding_pointer()
@@ -561,10 +565,14 @@ impl<M: TextMeasurer> Stage<M> {
             }
             Input::BeginNavigation => self.begin_navigation(),
             Input::EndNavigation => {
-                if self.navigating() || self.menu_open() {
+                if self.navigating() || self.menu_open() || self.inbox_open() {
                     self.exit_interaction();
                     self.close();
                 }
+            }
+            Input::CancelInteraction | Input::Key(NavigationKey::Escape) if self.inbox_open() => {
+                self.exit_interaction();
+                self.close();
             }
             Input::CancelInteraction => self.exit_interaction(),
             Input::Key(key) => self.navigation_key(key, at),
@@ -625,6 +633,7 @@ impl<M: TextMeasurer> Stage<M> {
                     && let Some(blob) = self.hover.as_ref().map(|h| h.blob)
                     && (matches!(blob, BlobId::Anchor(_))
                         || self.selector_open()
+                        || self.inbox_open()
                         || self.has_pages())
                 {
                     self.wheel_delta += i64::from(delta);
@@ -633,6 +642,10 @@ impl<M: TextMeasurer> Stage<M> {
                         self.wheel_delta %= 120;
                         match blob {
                             BlobId::Anchor(anchor) => self.rotate(anchor, reverse),
+                            BlobId::Expanded(_) if self.inbox_open() => {
+                                self.wheel_at = now.saturating_add(WHEEL_INTERVAL);
+                                self.scroll_inbox(reverse);
+                            }
                             BlobId::Expanded(_) if self.selector_open() => self.turn_card(reverse),
                             BlobId::Expanded(_) => {
                                 self.wheel_at = now.saturating_add(WHEEL_INTERVAL);
@@ -981,6 +994,7 @@ impl<M: TextMeasurer> Stage<M> {
             self.discard_expansion();
         }
         self.rebuild_frame();
+        self.record_alert_frame();
         for b in &mut self.bodies {
             b.dirty = false;
         }

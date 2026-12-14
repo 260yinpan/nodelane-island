@@ -109,7 +109,7 @@ impl<M: TextMeasurer> Stage<M> {
                 return Some((contour, None));
             }
             // 目标布局只能预定位焦点环；开关可能正在换 Key，须等待当前墨迹可交互。
-            if !allow_pending || hit.toggle.is_some() {
+            if !allow_pending || hit.toggle.is_some() || hit.owner == Some(Owner::Inbox) {
                 return None;
             }
             let layout = &self
@@ -461,7 +461,12 @@ impl<M: TextMeasurer> Stage<M> {
             | NavigationKey::Down
             | NavigationKey::PageUp
             | NavigationKey::PageDown => {
-                self.turn_page(matches!(key, NavigationKey::Down | NavigationKey::PageDown));
+                let down = matches!(key, NavigationKey::Down | NavigationKey::PageDown);
+                if self.inbox_open() {
+                    self.scroll_inbox(down);
+                } else {
+                    self.turn_page(down);
+                }
             }
         }
     }
