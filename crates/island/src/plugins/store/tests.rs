@@ -89,7 +89,8 @@ fn versions_across_sources_use_one_candidate_and_only_its_download_count() -> Re
         return Ok(());
     };
     let make = |name: &str, v: &str, seed, downloads| -> Result<_> {
-        let p = package::verify_package(&package_at(&dir, "sample", v, seed, "")?)?;
+        let body = if name == "d" { "-- different" } else { "" };
+        let p = package::verify_package(&package_at(&dir, "sample", v, seed, body)?)?;
         Candidate::new(
             p,
             Source {
@@ -120,6 +121,8 @@ fn versions_across_sources_use_one_candidate_and_only_its_download_count() -> Re
     let chosen = choose(vec![&newer, &conflict], Some("d"));
     assert_eq!(chosen.selected_url.as_deref(), Some("d"));
     assert_eq!(chosen.ticket, conflict.ticket);
+    assert_ne!(chosen.size, newer.package.release.size);
+    assert_eq!(chosen.size, conflict.package.release.size);
     assert_eq!(
         (chosen.source.as_str(), chosen.status, chosen.downloads),
         ("c", Status::Install, Some(200))

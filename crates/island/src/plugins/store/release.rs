@@ -110,6 +110,7 @@ impl Candidate {
             license: release.license.clone(),
             repository: release.source.clone(),
             downloads: self.downloads,
+            size: release.size,
             source: self.source.name.clone(),
             status,
             error: self.incompatible.clone(),

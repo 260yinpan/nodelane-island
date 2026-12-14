@@ -255,6 +255,7 @@ record!(
     license,
     repository,
     downloads,
+    size,
     source,
     sources,
     selected_url,

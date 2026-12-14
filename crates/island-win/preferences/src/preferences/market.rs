@@ -571,7 +571,9 @@ impl Panel {
         let c = self.colors;
         let symbol = item.icon.as_deref().and_then(PluginIcon::parse);
         let id = item.id.clone();
-        let link = tile_link(c, "details", format!("查看 {} 的详情", item.name))
+        let size = plugin_size(item.size);
+        let label = format!("查看 {} 的详情，插件大小 {size}", item.name);
+        let link = tile_link(c, "details", label)
             .disabled(self.store_busy())
             .child(identity(
                 c,
@@ -584,7 +586,9 @@ impl Panel {
                 ),
                 &item.name,
                 item.author.as_deref(),
-                version(c, item.installed.as_deref(), &item.version),
+                version(c, item.installed.as_deref(), &item.version)
+                    .child("·")
+                    .child(size),
             ))
             .when_some(item.description.clone(), |d, text| {
                 d.child(description(c, text))

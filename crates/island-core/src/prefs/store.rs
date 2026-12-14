@@ -45,6 +45,8 @@ pub struct Item {
     pub license: Option<String>,
     pub repository: Option<String>,
     pub downloads: Option<u64>,
+    /// 所选发行清单中的插件 ZIP 字节数，不含商店资料和外层封装。
+    pub size: u64,
     /// 同版冲突时从 sources 中挑选，source 为当前选中源的显示名。
     pub source: String,
     pub sources: Vec<Source>,

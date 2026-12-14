@@ -466,6 +466,7 @@ pub fn catalog() -> Snapshot {
             ticket: format!("{id}:1.2.0"),
             status,
             downloads: Some(count),
+            size: 254_112 * (i as u64 + 1),
             license: Some("MIT".into()),
             repository: Some("https://example.org/".into()),
             ..Default::default()

@@ -34,6 +34,14 @@ pub fn tile_icon(
     )
 }
 
+pub fn plugin_size(bytes: u64) -> String {
+    match bytes {
+        0..1024 => format!("{bytes} B"),
+        1024..1_048_576 => format!("{:.1} KiB", bytes as f64 / 1024.),
+        _ => format!("{:.1} MiB", bytes as f64 / 1_048_576.),
+    }
+}
+
 pub fn version(c: Colors, installed: Option<&str>, target: &str) -> Div {
     let from = installed.filter(|v| !v.is_empty() && *v != target);
     row()

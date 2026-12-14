@@ -105,7 +105,14 @@ impl Panel {
             .child(tile)
             .child(info)
             .when_some(present(&item.version), |el, v| {
-                el.child(ui::version(c, item.installed.as_deref(), v).flex_shrink_0())
+                el.child(
+                    column()
+                        .flex_shrink_0()
+                        .items_end()
+                        .gap(space::XXS)
+                        .child(ui::version(c, item.installed.as_deref(), v))
+                        .child(caption(c, format!("插件大小 {}", plugin_size(item.size)))),
+                )
             });
         let mut tags = item
             .tags
