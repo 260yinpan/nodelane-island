@@ -31,7 +31,7 @@ impl<M: TextMeasurer> Stage<M> {
         // 仅重排锚点时需要展开体中实际可见的 Key，直接复用对应档位的布局。
         let expanded = omit.map(|tier| self.layout(owner, Form::Expanded(tier), None));
         let v = match owner {
-            Owner::Overflow(_) => unreachable!("宿主三点入口没有插件视图"),
+            Owner::Overflow(_) | Owner::Inbox => unreachable!("宿主入口没有插件视图"),
             Owner::Activity(id) => {
                 &self
                     .arbiter
@@ -71,6 +71,10 @@ impl<M: TextMeasurer> Stage<M> {
     pub(super) fn accent(&self, owner: &Owner) -> Color {
         match owner {
             Owner::Overflow(_) => None,
+            Owner::Inbox => self
+                .inbox
+                .selected(&self.arbiter)
+                .and_then(|item| item.accent),
             Owner::Activity(id) => self.arbiter.activity(id).and_then(|a| a.accent),
             Owner::Alert(id) => self.arbiter.alert(id).and_then(|(a, _)| a.accent),
         }
@@ -81,7 +85,7 @@ impl<M: TextMeasurer> Stage<M> {
     /// presenting its first frame. Interpolating from the old coordinates can cross other Blobs
     /// or leave the work area entirely. Resizing the same monitor keeps its position springs.
     pub fn move_to_monitor(&mut self, viewport: Viewport, now: Duration) {
-        if self.menu_open() || self.navigating() || self.more_open() {
+        if self.menu_open() || self.navigating() || self.more_open() || self.inbox_open() {
             self.handle(Input::EndNavigation, now);
         }
         if self.capturing() || self.pressed.is_some() {
@@ -128,6 +132,7 @@ impl<M: TextMeasurer> Stage<M> {
         let expanded = self.arbiter.decision().expanded.clone().and_then(|owner| {
             let (anchor, tier, stroke) = match &owner {
                 Owner::Overflow(_) => return None,
+                Owner::Inbox => (Anchor::Dock, ExpandedSize::Xl, None),
                 Owner::Activity(id) => (
                     self.anchor_for(id)?,
                     self.arbiter.activity(id)?.views.expanded.size,
@@ -192,13 +197,21 @@ impl<M: TextMeasurer> Stage<M> {
                 let origin =
                     local.map_or(rect, |r| crate::motion::translated(r, center.x, center.y));
                 let cx = origin.midpoint().x;
-                let layout = self.layout(owner, Form::Expanded(*tier), None);
+                let (layout, depth) = if *owner == Owner::Inbox {
+                    let depth = self.arbiter.inbox.len().saturating_sub(1).min(2) as u8;
+                    (self.inbox_layout(), depth)
+                } else {
+                    (self.layout(owner, Form::Expanded(*tier), None), 0)
+                };
                 let size = layout.size;
                 let radius = layout.radius;
-                let rect = self.viewport.attached_rect(rect, cx, size, absorbed);
+                // 背弧只参与工作区避让，前景的轮廓与液桥仍按正文计算。
+                let footprint = Size::new(size.width, size.height + 6. * f32::from(depth));
+                let mut rect = self.viewport.attached_rect(rect, cx, footprint, absorbed);
+                rect.height = size.height;
                 Target {
                     id: BlobId::Expanded(a),
-                    stack_depth: 0,
+                    stack_depth: depth,
                     radius,
                     rect,
                     origin: Some(origin),
@@ -582,6 +595,18 @@ impl<M: TextMeasurer> Stage<M> {
         if !matches!(self.arbiter.decision().expanded, Some(Owner::Overflow(_))) {
             self.clear_more();
         }
+        if !self.inbox_open() {
+            self.inbox.close();
+            if self
+                .body(&BlobId::Expanded(Anchor::Dock))
+                .is_some_and(|b| b.presence == Presence::Live && b.owner == Some(Owner::Inbox))
+            {
+                self.wheel_delta = 0;
+                if self.cursor.is_none() {
+                    self.arbiter.dock_hover(false, self.now);
+                }
+            }
+        }
         let anchor_click = self.arbiter.allows_anchor_click();
         // 展开体可以原位换主，旧按下不能在新内容上松手开菜单，或在抢占后起拖。
         self.pressed.take_if(|p| match p.hit.blob {
@@ -594,7 +619,7 @@ impl<M: TextMeasurer> Stage<M> {
             self.peek_origin = None;
         }
         self.cache.retain(|k, _| match &k.owner {
-            Owner::Overflow(_) => false,
+            Owner::Overflow(_) | Owner::Inbox => false,
             Owner::Activity(id) => self.arbiter.activity(id).is_some(),
             Owner::Alert(id) => self.arbiter.alert(id).is_some(),
         });

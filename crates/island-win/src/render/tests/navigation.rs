@@ -2,6 +2,7 @@ use super::*;
 use island_core::{activity::ExpandedViews, arbiter::PluginPolicy, stage::NavigationKey};
 use std::path::Path;
 
+mod inbox;
 mod pixel_grid;
 mod selector;
 mod toggle;

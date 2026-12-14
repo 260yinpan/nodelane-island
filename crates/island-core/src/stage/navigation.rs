@@ -111,7 +111,7 @@ impl<M: TextMeasurer> Stage<M> {
                 return Some((contour, None));
             }
             // 目标布局只能预定位焦点环；开关可能正在换 Key，须等待当前墨迹可交互。
-            if !allow_pending || hit.toggle.is_some() {
+            if !allow_pending || hit.toggle.is_some() || hit.owner == Some(Owner::Inbox) {
                 return None;
             }
             let layout = &self
@@ -302,6 +302,9 @@ impl<M: TextMeasurer> Stage<M> {
     fn focus_navigation(&mut self, focus: Hit) {
         let name: Option<Arc<str>> = match (focus.blob, focus.owner.as_ref(), &self.selector) {
             (BlobId::Anchor(Anchor::Dock), Some(Owner::Overflow(_)), _) => Some("更多活动".into()),
+            (BlobId::Anchor(Anchor::Dock), Some(Owner::Inbox), _) => {
+                Some(format!("待阅提醒，{} 条", self.arbiter.inbox.len()).into())
+            }
             (BlobId::Anchor(Anchor::More(row)), Some(owner), Some(more)) => {
                 self.arbiter.channel(owner).map(|(id, _)| {
                     let index = more.top + usize::from(row) + 1;
@@ -496,7 +499,12 @@ impl<M: TextMeasurer> Stage<M> {
             | NavigationKey::Down
             | NavigationKey::PageUp
             | NavigationKey::PageDown => {
-                self.turn_page(matches!(key, NavigationKey::Down | NavigationKey::PageDown));
+                let down = matches!(key, NavigationKey::Down | NavigationKey::PageDown);
+                if self.inbox_open() {
+                    self.scroll_inbox(down);
+                } else {
+                    self.turn_page(down);
+                }
             }
         }
     }

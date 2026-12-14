@@ -9,7 +9,7 @@ fn publish(h: &mut Host, name: &str) {
     h.input(Input::Command(HostCommand::Transient(Box::new(a))));
 }
 
-fn sync(h: &mut Host, child: &mut Host, point: Point) -> bool {
+pub(super) fn sync(h: &mut Host, child: &mut Host, point: Point) -> bool {
     h.now = h.now.max(child.now);
     child.now = h.now;
     h.stage.sync_transient(&mut child.stage, point, h.now)

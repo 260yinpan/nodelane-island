@@ -689,8 +689,9 @@ impl App {
     }
 
     fn user_expanded(&self) -> bool {
-        // 更多与 Activity 展开体共用阅读保护区和移出到期复核。
+        // 更多、待阅与 Activity 展开体共用阅读保护区和移出到期复核。
         self.stage.more_open()
+            || self.stage.inbox_open()
             || matches!(
                 self.stage.arbiter().decision().expanded,
                 Some(Owner::Activity(_))

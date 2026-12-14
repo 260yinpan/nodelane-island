@@ -25,7 +25,7 @@ fn sample(h: &Host) -> (f32, Option<f32>) {
     result.unwrap()
 }
 
-fn scrolling(vertical: bool, ms: u16) -> View {
+pub(super) fn scrolling(vertical: bool, ms: u16) -> View {
     View::new(ViewKind::Canvas(Canvas {
         width: 16.,
         height: 16.,

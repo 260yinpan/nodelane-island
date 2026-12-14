@@ -571,7 +571,7 @@ impl PluginRouter {
             } => {
                 let plugin = match &owner {
                     Owner::Activity(id) | Owner::Alert(id) => id.plugin.clone(),
-                    Owner::Overflow(_) => return false,
+                    Owner::Overflow(_) | Owner::Inbox => return false,
                 };
                 self.send(
                     &plugin,
@@ -592,7 +592,7 @@ impl PluginRouter {
             } => {
                 let plugin = match &owner {
                     Owner::Activity(id) | Owner::Alert(id) => id.plugin.clone(),
-                    Owner::Overflow(_) => return false,
+                    Owner::Overflow(_) | Owner::Inbox => return false,
                 };
                 self.send(
                     &plugin,
@@ -613,7 +613,7 @@ impl PluginRouter {
             } => {
                 let plugin = match &owner {
                     Owner::Activity(id) | Owner::Alert(id) => id.plugin.clone(),
-                    Owner::Overflow(_) => return false,
+                    Owner::Overflow(_) | Owner::Inbox => return false,
                 };
                 self.send(
                     &plugin,
