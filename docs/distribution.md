@@ -4,6 +4,8 @@
 
 从[官网](https://island.nodelane.net/)获取 `Island-<版本>-windows-x64-setup.exe`，安装到当前用户的 `%LOCALAPPDATA%\Programs\NodeLane Island`。已有实例时先从托盘退出。覆盖安装保留设置和插件；从 Windows「已安装的应用」卸载只移除程序和指向本副本的自启项。
 
+从 ZIP 版迁移时，先在旧版「岛与环境」关闭开机自启并退出，安装后按需在新版重新开启。首次使用点击托盘 **N**，在「插件 → 发现」安装插件。
+
 首版安装程序没有 Windows 代码签名，系统可能显示「未知发布者」。官网下载可核对 SHA-256。应用内[升级](design/updates-and-store.md#应用升级)使用独立签名验证发布信息和安装包，插件沿用各自的签名。
 
 在下述构建环境加装 Inno Setup 6.5+。缺少简体中文语言文件时，将 [ChineseSimplified.isl](https://raw.githubusercontent.com/jrsoftware/issrc/6ef32198ef1f7b7b375cd4b6b90896c2a58eb4c2/Files/Languages/ChineseSimplified.isl) 放到 `dist/`。打包命令加 `-Installer` 复用同一份经检查的载荷，生成安装程序和 `.exe.sha256`。

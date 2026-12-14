@@ -21,7 +21,7 @@ if (!$Unsigned) {
         !(Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Where-Object {
             $_.Thumbprint -eq $CertificateThumbprint -and $_.HasPrivateKey
         })) {
-        throw '正式包需要 -CertificateThumbprint 指定当前用户的代码签名证书和私钥。仅验收可用 -Unsigned。'
+        throw '签名包需要 -CertificateThumbprint 指定当前用户的代码签名证书和私钥。无证书时须显式指定 -Unsigned。'
     }
     if ($TimestampUrl -notmatch '^https?://\S+$') { throw '请用 -TimestampUrl 指定 RFC 3161 时间戳服务。' }
 }

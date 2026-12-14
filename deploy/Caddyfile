@@ -6,7 +6,7 @@ island.nodelane.net {
 	}
 
 	# 仅开放客户端和作者工具使用的接口，管理端保留在回环地址。
-	@feed path /v3/* /api/v2/package /api/v2/package/* /api/packages/*/icon /api/packages/*/assets
+	@feed path /v3/* /api/v2/package /api/v2/package/* /api/packages/*/*/icon /api/packages/*/*/assets
 	handle @feed {
 		request_body {
 			max_size 105MB
