@@ -15,6 +15,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
+    time::SystemTime,
 };
 
 const INDEX: &str = "https://island.nodelane.net/updates/latest.json";
@@ -145,7 +146,11 @@ fn save(dir: &Path, installer: &Installer, bytes: &[u8]) -> Result<()> {
         "安装包 SHA-256 不符"
     );
     // 写完并保留 Windows 的 Internet 来源标记后才发布 .exe；失败不覆盖已有文件。
-    let temp = dir.join(format!(".island-{}.part", std::process::id()));
+    // 异常退出的残片即使遇到 PID 复用也不阻断下一次下载，不覆盖来源不明的旧文件。
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_nanos();
+    let temp = dir.join(format!(".island-{}-{stamp}.part", std::process::id()));
     let mut file = fs::File::options()
         .write(true)
         .create_new(true)
@@ -213,7 +218,7 @@ impl Service {
         if let Err(error) = thread::Builder::new()
             .name("Island update".into())
             .spawn(move || {
-                let next = work().unwrap_or_else(|e| AppUpdate::Failed(e.to_string()));
+                let next = work().unwrap_or_else(|e| AppUpdate::Failed(format!("{e:#}")));
                 *result.lock().expect("app update") = next;
                 routes.notify_diagnostics();
             })

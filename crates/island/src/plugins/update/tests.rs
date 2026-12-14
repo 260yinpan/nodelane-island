@@ -86,7 +86,10 @@ fn bad_or_incomplete_download_never_replaces_an_existing_file() -> Result<()> {
         panic!("测试清单须有新版");
     };
     let path = dir.join(filename(&setup.version));
+    let stale = dir.join(format!(".island-{}.part", std::process::id()));
+    fs::write(&stale, b"old")?;
     save(&dir, &setup, b"abc")?;
+    assert_eq!(fs::read(stale)?, b"old");
     assert!(save(&dir, &setup, b"ab").is_err());
     assert!(save(&dir, &setup, b"abd").is_err());
     assert_eq!(fs::read(&path)?, b"abc");

@@ -132,8 +132,15 @@ pub(super) fn bytes(response: Response<Body>, limit: u64) -> Result<Vec<u8>> {
 pub fn public_file(url: &str, limit: u64) -> Result<Vec<u8>> {
     let url = address(url)?;
     ensure!(url.scheme() == "https", "必须使用 HTTPS 直链");
-    let response = Network::Public.agent().get(url.as_str()).call()?;
-    bytes(response, limit)
+    let mut request = Network::Public.agent().get(url.as_str());
+    // 超过截图上限的安装包给慢速连接最多 10 分钟；DNS、建连及日常后台检查仍用短时限。
+    if limit > 8 * MIB {
+        request = request
+            .config()
+            .timeout_global(Some(Duration::from_secs(600)))
+            .build();
+    }
+    bytes(request.call()?, limit)
 }
 
 pub fn screenshot(url: &str) -> Result<Vec<u8>> {

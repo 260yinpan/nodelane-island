@@ -777,6 +777,11 @@ fn environment() {
         cx.notify();
     });
     shot(&prefs, "environment-compact");
+    click(&prefs, 599., 428.);
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_secs(2)),
+        Ok(Command::CheckUpdate)
+    ));
     prefs.shutdown().unwrap();
 }
 
