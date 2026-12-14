@@ -161,9 +161,6 @@ impl<M: TextMeasurer> Stage<M> {
     /// Built only on input or a new layout, in layout order (never paint/Z order).
     fn navigation_targets(&self) -> Vec<Hit> {
         let mut targets = Vec::new();
-        if self.selector_open() {
-            return targets;
-        }
         let mut empty = None;
         if let Some(t) = self
             .last_targets
@@ -228,7 +225,7 @@ impl<M: TextMeasurer> Stage<M> {
         for target in self
             .last_targets
             .iter()
-            .filter(|t| matches!(t.id, BlobId::Anchor(_)))
+            .filter(|t| matches!(t.id, BlobId::Anchor(_)) && (!self.more_open() || t.id.more()))
         {
             if self.body(&target.id).is_none_or(|b| b.hidden.target == 0.) {
                 continue;
@@ -247,7 +244,7 @@ impl<M: TextMeasurer> Stage<M> {
                 target
                     .segments
                     .iter()
-                    .filter(|s| !matches!(s.owner, Owner::Overflow(_)))
+                    .filter(|s| !matches!(s.owner, Owner::Overflow(Anchor::Detached(_))))
                     .map(|s| Hit {
                         blob: target.id,
                         owner: Some(s.owner.clone()),
@@ -383,9 +380,27 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn navigation_key(&mut self, key: NavigationKey, at: Duration) {
-        let Some(nav) = &self.navigation else { return };
         // 按下到松手或失去捕获期间，菜单不能截走手势的结束事件；Esc 仍可退出导航。
         if key != NavigationKey::Escape && (self.pressed.is_some() || self.capturing()) {
+            return;
+        }
+        if let Some(row) = self.navigate_more(key) {
+            if let Some(next) = self.navigation_targets().get(row)
+                && let Some(nav) = &mut self.navigation
+            {
+                self.dirty |= nav.focus != *next;
+                nav.focus.clone_from(next);
+            }
+            return;
+        }
+        let Some(nav) = &self.navigation else { return };
+        if nav.focus.blob.more()
+            && matches!(
+                key,
+                NavigationKey::Enter | NavigationKey::Space | NavigationKey::ContextMenu
+            )
+            && !self.more_ready(nav.focus.blob)
+        {
             return;
         }
         // 接受连续翻页，但焦点随新页到位前，回车和调值不能触发未显示的动作。

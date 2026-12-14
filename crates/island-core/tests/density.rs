@@ -662,39 +662,44 @@ fn dock_selector_combines_only_folded_and_on_demand_members_and_wheel_continues_
         let entry = h.stage.segments(&DOCK).last().unwrap().rect;
         click(h, entry.midpoint());
         h.settle();
-        assert!(h.stage.selector_open() && !h.stage.menu_open());
-        let card = h
+        assert!(h.stage.more_open() && !h.stage.menu_open());
+        let rows: Vec<_> = h
             .stage
             .frame()
             .blobs
             .iter()
-            .find(|b| b.id == BlobId::Expanded(Anchor::Dock))
-            .unwrap();
-        let bounds = card.contour.rect();
-        assert!(bounds.x >= 8. && bounds.right() <= 224.);
-        assert_eq!(card.stack_depth, 2);
-        bounds.midpoint()
+            .filter_map(|b| {
+                if !matches!(b.id, BlobId::Anchor(Anchor::More(_))) {
+                    return None;
+                }
+                let bounds = b.contour.rect();
+                assert!(bounds.x >= 8. && bounds.right() <= 224.);
+                assert_eq!(b.stack_depth, 0);
+                Some((b.owner.clone().unwrap(), bounds.midpoint()))
+            })
+            .collect();
+        rows
     };
-    let pick = open(&mut h, 3);
-    // 首批折叠项依次为 4、3、1，再接尚未唤出的 5、2。
-    h.wheel(pick, 120);
-    h.settle();
-    click(&mut h, pick);
-    assert_eq!(h.stage.presentation(&id(3)), Some(Presentation::Compact));
+    let rows = open(&mut h, 3);
+    assert_eq!(
+        rows.iter().map(|r| r.0.clone()).collect::<Vec<_>>(),
+        [4, 3, 1, 5, 2].map(|i| Owner::Activity(id(i)))
+    );
+    click(&mut h, rows[1].1);
+    assert_eq!(h.stage.presentation(&id(3)), Some(Presentation::Expanded));
+    h.input(Input::OutsideDown);
     h.settle();
     h.wheel(h.member(3).rect.midpoint(), 120);
     assert_eq!(h.stage.presentation(&id(1)), Some(Presentation::Compact));
-    let pick = open(&mut h, 3);
-    for _ in 0..2 {
-        h.wheel(pick, -120);
-        h.settle();
-    }
-    click(&mut h, pick);
-    assert_eq!(h.stage.presentation(&id(5)), Some(Presentation::Compact));
-    open(&mut h, 4);
+    let rows = open(&mut h, 3);
+    click(&mut h, rows[3].1);
+    assert_eq!(h.stage.presentation(&id(5)), Some(Presentation::Expanded));
+    h.input(Input::OutsideDown);
+    let rows = open(&mut h, 4);
+    assert_eq!(rows.len(), 5);
     let entry = h.stage.segments(&DOCK).last().unwrap().rect.midpoint();
     click(&mut h, entry);
-    assert!(!h.stage.selector_open());
+    assert!(!h.stage.more_open());
     h.wheel(entry, 120);
     assert_eq!(h.stage.presentation(&id(2)), Some(Presentation::Compact));
     assert!(h.stage.drain_events().next().is_none());
@@ -728,31 +733,17 @@ fn selector_deduplicates_redocked_on_demand_members_and_ignores_detached_dots() 
         h.input(Input::Up(point));
     };
     click(&mut h, detached);
-    assert!(!h.stage.selector_open());
+    assert!(!h.stage.more_open());
     h.input(Input::ReturnMembers(members));
     h.settle();
     assert_eq!(h.kinds(), [SegmentKind::Compact, SegmentKind::Overflow(5)]);
     click(&mut h, DOCK);
     h.settle();
-    let card = h
-        .stage
-        .frame()
-        .blobs
-        .iter()
-        .find(|b| b.id == BlobId::Expanded(Anchor::Dock))
-        .unwrap();
-    let point = card.contour.center;
-    for i in 0..=6 {
-        let mut progress = None;
-        h.stage.draw_commands(|c| {
-            if *c.blob == BlobId::Expanded(Anchor::Dock) && c.progress.is_some() {
-                progress = c.progress;
-            }
-        });
-        close(progress.unwrap(), (i % 6) as f32 / 5.);
-        h.wheel(point, 120);
-        h.settle();
+    let mut seen = std::collections::HashSet::new();
+    for b in &h.stage.frame().blobs {
+        assert!(seen.insert(b.owner.clone().unwrap()));
     }
+    assert_eq!(seen, (1..=6).map(|i| Owner::Activity(id(i))).collect());
 }
 
 #[test]
@@ -818,7 +809,7 @@ fn hovering_a_wide_neighbor_keeps_the_temporary_hit_and_one_shared_entry() {
     let dots = h.stage.segments(&DOCK).last().unwrap().rect.midpoint();
     h.input(Input::Down(dots, Gesture::Left));
     h.input(Input::Up(dots));
-    assert!(h.stage.selector_open());
+    assert!(h.stage.more_open());
     assert_eq!(
         h.stage
             .segments(&DOCK)

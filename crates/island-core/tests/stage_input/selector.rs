@@ -5,24 +5,14 @@ use island_core::{
 };
 
 const DOCK: BlobId = BlobId::Anchor(Anchor::Dock);
-const CARD: BlobId = BlobId::Expanded(Anchor::Dock);
+const FIRST: BlobId = BlobId::Anchor(Anchor::More(0));
 
 fn policy() -> PluginPolicy {
-    let mut p = PluginPolicy {
-        name: Some("时钟".into()),
-        ..Default::default()
-    };
+    let mut p = PluginPolicy::default();
     p.channels.insert(
         "timer".into(),
         ChannelPolicy::Activity {
             resident: Residency::OnDemand,
-        },
-    );
-    p.channel_meta.insert(
-        "timer".into(),
-        island_core::prefs::ChannelMeta {
-            label: Some("计时".into()),
-            description: None,
         },
     );
     p
@@ -31,6 +21,8 @@ fn policy() -> PluginPolicy {
 fn timer(n: u8) -> ActivitySnapshot {
     let mut a = snapshot(&format!("T{n}"), 100 - n);
     a.channel = "timer".into();
+    a.views.compact_leading = Some(View::text(&format!("T{n}"), TextStyle::Label));
+    a.views.compact_trailing = Some(View::text("25:00", TextStyle::Metric));
     a
 }
 
@@ -57,214 +49,263 @@ fn entry(h: &Host) -> Rect {
 
 fn open(h: &mut Host) -> Rect {
     h.click(entry(h).midpoint());
-    assert!(h.stage.selector_open());
-    assert!(!h.stage.menu_open() && !h.stage.navigating() && !h.stage.can_navigate());
+    assert!(h.stage.more_open() && !h.stage.menu_open() && !h.stage.navigating());
+    assert!(h.stage.can_navigate());
     h.ticks(180);
-    h.blob(&CARD).contour.rect()
-}
-
-fn labels(h: &Host) -> Vec<String> {
-    let mut out = vec![];
-    h.stage.draw_commands(|cmd| {
-        if *cmd.blob == CARD
-            && let Paint::Text(run) = cmd.paint
-        {
-            assert_eq!(*cmd.owner, Owner::Overflow(Anchor::Dock));
-            out.push(run.text.content.to_string());
-        }
-    });
-    out
+    h.blob(&FIRST).contour.rect()
 }
 
 #[test]
-fn two_five_and_twenty_share_one_attached_expansion_and_only_the_front_can_confirm() {
-    for (n, reduced) in [(2, false), (5, true), (20, false), (20, true)] {
+fn more_keeps_the_dock_and_connects_only_real_compact_neighbors() {
+    for (n, reduced) in [(2, false), (5, true), (7, false), (20, false), (20, true)] {
         let mut h = timers(n, reduced);
-        let rect = entry(&h);
+        let dots = entry(&h);
         let dock = h.blob(&DOCK).contour.rect();
-        assert!((168. ..=320.).contains(&dock.width));
-        near(dock.right() - rect.right(), 4.);
-        near(rect.x, h.segment("T1").rect.right() + 4.);
-        near(rect.width, 26.);
-        near(rect.height, 26.);
-        let card = open(&mut h);
-        assert_eq!(h.stage.frame().blobs.len(), 2);
-        near(card.width, 380.);
-        near(card.height, 84.);
-        near(card.midpoint().x, rect.midpoint().x);
-        near(card.y, dock.bottom() + 6.);
-        assert_eq!(h.blob(&CARD).stack_depth, (n - 1).min(2));
-        near(h.blob(&CARD).stack_reveal, 1.);
-        assert!(
-            h.stage
-                .hit_test(Point::new(card.midpoint().x, card.bottom() + 3.))
-                .is_none()
-        );
+        near(dock.right() - dots.right(), 4.);
+        near(dots.x, h.segment("T1").rect.right() + 4.);
+        near(dots.width, 26.);
+        let first = open(&mut h);
+        assert_eq!(dock, h.blob(&DOCK).contour.rect());
+        assert_eq!(dots, entry(&h));
+        let count = (n - 1).min(6);
+        assert_eq!(h.stage.frame().blobs.len(), usize::from(count) + 1);
+        assert_eq!(h.stage.frame().clusters.len(), 1);
         let edges = h.stage.frame().clusters[0].couplings();
-        if reduced {
-            assert!(edges.is_empty());
-        } else {
-            near(edges[0].k, 20.);
-        }
-        assert_eq!(labels(&h), ["计时", "时钟 · T2"]);
-        let mut track = None;
-        h.stage.draw_commands(|cmd| {
-            if *cmd.blob == CARD
-                && let Some(progress) = cmd.progress
-            {
-                near(cmd.rect.x, card.x + 36.);
-                near(cmd.rect.right(), card.right() - 36.);
-                near(cmd.rect.midpoint().y, card.y + 74.);
-                near(cmd.rect.height, 4.);
-                track = Some(progress);
-            }
-        });
-        assert_eq!(track, (n >= 6).then_some(1. / 19.));
-        assert!(h.stage.is_settled() && h.stage.next_deadline().is_none());
-        assert_eq!(h.ticks(144 * 4), 0);
-        h.input(Input::Key(NavigationKey::Enter));
-        assert_eq!(h.stage.presentation(&id("T2")), None);
-        h.click(card.midpoint());
-        assert_eq!(h.stage.presentation(&id("T2")), Some(Presentation::Compact));
-        assert!(h.stage.arbiter().decision().expanded.is_none());
-        assert!(h.stage.drain_events().next().is_none());
-        assert_eq!(
-            h.stage.arbiter().next_deadline(),
-            Some(h.now + ON_DEMAND_LEAVE_DELAY)
-        );
-    }
-}
-
-#[test]
-fn wheel_accumulates_one_detent_per_throttle_interval_and_wraps_in_both_directions() {
-    let mut h = timers(5, false);
-    let card = open(&mut h);
-    let wheel = |delta| Input::Wheel {
-        point: card.midpoint(),
-        delta,
-    };
-    h.input(wheel(-60));
-    h.ticks(24);
-    assert_eq!(labels(&h)[1], "时钟 · T2");
-    h.input(wheel(-60));
-    h.ticks(10);
-    assert!(h.blob(&CARD).stack_reveal < 1.);
-    h.input(wheel(-120));
-    h.ticks(180);
-    assert_eq!(labels(&h)[1], "时钟 · T1");
-    for (delta, name) in [(-120, "T5"), (120, "T1")] {
-        h.input(wheel(delta));
-        h.ticks(180);
-        assert_eq!(labels(&h)[1], format!("时钟 · {name}"));
-        assert_eq!(card, h.blob(&CARD).contour.rect());
-    }
-    h.click(card.midpoint());
-    assert!(!h.stage.selector_open());
-    assert_eq!(h.stage.presentation(&id("T1")), Some(Presentation::Compact));
-}
-
-#[test]
-fn scrubbing_interrupts_a_turn_and_shows_only_the_current_labels_on_every_frame() {
-    for reduced in [false, true] {
-        let mut h = timers(20, reduced);
-        // 最后一项与插件同名，切到单行时必须同时清掉原副标题。
-        let mut p = policy();
-        p.channels.insert("时钟".into(), p.channels["timer"]);
-        h.input(Input::Configure("test".into(), p));
-        let mut last = timer(20);
-        last.channel = "时钟".into();
-        h.upsert(last);
-        let card = open(&mut h);
-        let at = |n: u8| {
-            Point::new(
-                card.x + 36. + (card.width - 72.) * f32::from(n - 1) / 19.,
-                card.y + 74.,
-            )
-        };
-        h.input(Input::Wheel {
-            point: card.midpoint(),
-            delta: 120,
-        });
-        h.tick();
-        // 在滚轮刚切到的同一项按下，再连续跨项、反向，不能等过渡结束才读到名称。
-        h.input(left_down(at(3)));
-        for n in [3, 4, 5, 18, 7, 20, 1] {
-            h.input(Input::Move(at(n)));
-            h.tick();
-            if n == 20 {
-                assert_eq!(labels(&h), ["时钟"]);
-            } else {
-                assert_eq!(labels(&h), ["计时", &format!("时钟 · T{n}")]);
-            }
+        assert_eq!(edges.len(), if reduced { 0 } else { usize::from(count) });
+        for i in 0..count {
+            let owner = format!("T{}", i + 2);
+            let row = h.blob(&BlobId::Anchor(Anchor::More(i)));
+            let r = row.contour.rect();
+            assert_eq!(h.anchor(&owner), Anchor::More(i));
+            assert_eq!(row.stack_depth, 0);
+            near(r.width, 168.);
+            near(r.height, 34.);
+            near(r.midpoint().x, dots.midpoint().x);
+            near(r.y, dock.bottom() + 6. + 40. * f32::from(i));
+            assert_eq!(
+                h.stage.presentation(&id(&owner)),
+                Some(Presentation::Compact)
+            );
+            let mut ink = vec![];
             h.stage.draw_commands(|cmd| {
-                if *cmd.blob == CARD && matches!(cmd.paint, Paint::Text(_)) {
-                    near(cmd.opacity, 1.);
-                    near(cmd.blur, 0.);
-                    near(cmd.scale, 1.);
-                    assert!(cmd.interactive);
+                if *cmd.blob == row.id
+                    && let Paint::Text(run) = cmd.paint
+                {
+                    assert_eq!(cmd.owner, &Owner::Activity(id(&owner)));
+                    ink.push(run.text.content.to_string());
                 }
             });
+            assert_eq!(ink, [owner.as_str(), "25:00"]);
+            let bridge = Point::new(r.midpoint().x, r.y - 3.);
+            assert_eq!(h.stage.frame().hit(bridge).is_none(), reduced);
+            if !reduced {
+                let edge = edges[usize::from(i)];
+                assert_eq!((edge.a, edge.b), (i, i + 1));
+                near(edge.k, 20.);
+            }
         }
-        h.input(Input::Up(at(1)));
-        h.ticks(180);
-        assert_eq!(labels(&h), ["计时", "时钟 · T1"]);
-        assert_eq!(h.ticks(144), 0);
+        assert!(h.stage.is_settled() && h.stage.next_deadline().is_none());
+        assert_eq!(h.ticks(144 * 4), 0);
+        h.click(first.midpoint());
+        assert!(!h.stage.more_open());
+        assert_eq!(
+            h.stage.presentation(&id("T2")),
+            Some(Presentation::Expanded)
+        );
+        assert_eq!(
+            h.stage.arbiter().decision().dock,
+            [Owner::Activity(id("T2"))]
+        );
+        assert!(h.stage.drain_events().next().is_none());
     }
 }
 
 #[test]
-fn scrubbing_across_and_beyond_both_ends_never_selects_or_tears_out_on_release() {
+fn scroll_is_bounded_and_partial_detents_are_throttled_without_rotating_the_dock() {
     let mut h = timers(20, false);
-    let card = open(&mut h);
-    let p = Point::new(card.midpoint().x, card.y + 74.);
-    h.input(left_down(p));
-    assert!(h.stage.pointer_captured() && h.stage.capturing());
+    let point = open(&mut h).midpoint();
+    let wheel = |delta| Input::Wheel { point, delta };
+    h.input(wheel(120));
+    h.input(wheel(-60));
+    h.ticks(24);
+    assert_eq!(h.anchor("T2"), Anchor::More(0));
+    h.input(wheel(-60));
+    h.ticks(10);
+    h.input(wheel(-120));
     h.ticks(180);
-    assert_eq!(labels(&h)[1], "时钟 · T11");
-    let end = Point::new(card.right() + 10., card.bottom() + 150.);
-    for (to, label) in [(Point::new(card.x, end.y), "T1"), (end, "T20")] {
-        h.input(Input::Move(to));
-        h.ticks(180);
-        assert_eq!(labels(&h)[1], format!("时钟 · {label}"));
-        assert!(h.stage.next_deadline().is_none() && h.stage.capturing());
+    assert_eq!(h.anchor("T3"), Anchor::More(0));
+    for _ in 0..16 {
+        h.input(wheel(-120));
+        h.ticks(24);
     }
-    h.input(Input::Up(end));
-    assert!(!h.stage.pointer_captured());
-    assert!(h.stage.collapse_deadline().is_some());
-    assert_eq!(h.stage.presentation(&id("T1")), Some(Presentation::Compact));
-    h.click(card.midpoint());
+    h.ticks(180);
+    assert_eq!(h.anchor("T20"), Anchor::More(5));
+    assert_eq!(h.stage.presentation(&id("T2")), None);
+    assert_eq!(
+        h.stage.arbiter().decision().dock,
+        [Owner::Activity(id("T1"))]
+    );
+    h.input(wheel(120));
+    assert_eq!(h.anchor("T14"), Anchor::More(0));
+    h.click(entry(&h).midpoint());
+    assert!(!h.stage.more_open());
+}
+
+#[test]
+fn keyboard_can_reach_the_last_hidden_member_in_a_short_work_area() {
+    let mut h = timers(20, false);
+    let work = Rect::new(20., 0., 232., 138.);
+    h.input(Input::Viewport(Viewport {
+        monitor: work,
+        work,
+    }));
+    h.ticks(180);
+    for key in [NavigationKey::Tab, NavigationKey::Enter] {
+        if !h.stage.navigating() {
+            h.input(Input::BeginNavigation);
+        }
+        h.input(Input::Key(key));
+    }
+    h.ticks(180);
+    assert!(h.stage.more_open() && !h.stage.needs_escape());
+    assert_eq!(h.stage.frame().blobs.len(), 3);
+    let last = h.blob(&BlobId::Anchor(Anchor::More(1))).contour.rect();
+    assert!(last.x >= work.x + 8. && last.right() <= work.right() - 8.);
+    assert!(last.bottom() <= work.bottom() - 8.);
+    h.input(Input::Key(NavigationKey::Down));
+    h.input(Input::Key(NavigationKey::PageDown));
+    assert_eq!(h.anchor("T5"), Anchor::More(1));
+    h.input(Input::Key(NavigationKey::PageUp));
+    h.input(Input::Key(NavigationKey::Up));
+    h.input(Input::Key(NavigationKey::BackTab));
+    assert_eq!(h.anchor("T20"), Anchor::More(1));
+    h.ticks(180);
+    h.input(Input::Key(NavigationKey::Space));
+    assert!(!h.stage.more_open());
     assert_eq!(
         h.stage.presentation(&id("T20")),
-        Some(Presentation::Compact)
+        Some(Presentation::Expanded)
     );
-    assert!(h.stage.drain_events().next().is_none());
+    h.input(Input::Key(NavigationKey::Escape));
+    assert!(!h.stage.navigating());
 }
 
 #[test]
-fn a_fading_track_cannot_confirm_the_preview_after_the_sixth_item_ends() {
+fn a_moving_button_cannot_activate_the_new_owner_of_its_old_row() {
     for reduced in [false, true] {
-        let mut h = timers(6, reduced);
-        let card = open(&mut h);
-        let point = Point::new(card.midpoint().x, card.y + 74.);
-        h.input(Input::Command(HostCommand::End(id("T6"))));
-        h.tick();
-        let mut fading = false;
-        h.stage.draw_commands(|cmd| {
-            if *cmd.blob == CARD && cmd.progress.is_some() && cmd.opacity > 0. {
-                assert!(!cmd.interactive);
-                fading = true;
-            }
+        let mut h = timers(10, reduced);
+        let mut a = timer(3);
+        a.views.compact_trailing = Some(View::button(View::symbol("Play")).key("play"));
+        h.upsert(a);
+        let first = open(&mut h);
+        let button = |h: &Host| {
+            let mut point = None;
+            h.stage.draw_commands(|c| {
+                if c.owner == &Owner::Activity(id("T3")) && matches!(c.paint, Paint::Button(_)) {
+                    point = Some(c.rect.midpoint());
+                }
+            });
+            point
+        };
+        let old = button(&h).unwrap();
+        h.input(Input::Wheel {
+            point: first.midpoint(),
+            delta: -120,
         });
-        assert!(fading);
-        h.input(left_down(point));
-        assert!(!h.stage.pointer_captured());
-        h.input(Input::Up(point));
-        assert!(h.stage.selector_open());
-        assert_eq!(h.stage.presentation(&id("T1")), Some(Presentation::Compact));
+        h.click(old);
+        for _ in 0..6 {
+            h.tick();
+            if let Some(point) = button(&h) {
+                h.click(point);
+            }
+        }
+        assert!(h.stage.more_open() && h.stage.drain_events().next().is_none());
         h.ticks(180);
-        h.click(point);
-        assert_eq!(h.stage.presentation(&id("T2")), Some(Presentation::Compact));
+        let now = button(&h).unwrap();
+        assert!(now.y < old.y);
+        h.click(now);
+        assert!(
+            matches!(h.stage.drain_events().next(), Some(StageEvent::Click {
+            owner: Owner::Activity(target), ..
+        }) if target == id("T3"))
+        );
     }
+}
+
+#[test]
+fn row_buttons_menu_and_drag_target_the_real_activity_and_never_persist_the_list() {
+    let mut h = timers(4, false);
+    let mut a = timer(3);
+    a.views.compact_trailing = Some(View::button(View::symbol("Play")).key("play"));
+    h.upsert(a);
+    open(&mut h);
+    let mut button = None;
+    h.stage.draw_commands(|c| {
+        if c.owner == &Owner::Activity(id("T3")) && matches!(c.paint, Paint::Button(_)) {
+            button = Some(c.rect.midpoint());
+        }
+    });
+    h.click(button.unwrap());
+    assert!(
+        matches!(h.stage.drain_events().next(), Some(StageEvent::Click {
+        owner: Owner::Activity(target), ..
+    }) if target == id("T3"))
+    );
+    let p = h.segment_center("T2");
+    h.input(Input::Down(p, Gesture::Right));
+    h.input(Input::Up(p));
+    assert!(
+        h.stage.menu_open()
+            && h.stage
+                .menu()
+                .unwrap()
+                .labels
+                .iter()
+                .any(|s| s.as_ref() == "设为常驻")
+    );
+    h.input(Input::Key(NavigationKey::Escape));
+    assert!(h.stage.more_open() && h.stage.drain_events().next().is_none());
+    let to = Point::new(420., 360.);
+    h.begin_drag(Anchor::More(0), to);
+    assert!(!h.stage.more_open());
+    h.ticks(180);
+    h.input(Input::Up(to));
+    assert!(matches!(h.anchor("T2"), Anchor::Detached(_)));
+    assert!(
+        matches!(h.stage.drain_events().next(), Some(StageEvent::Placements(v))
+        if v.len() == 1 && v[0].members == [id("T2")])
+    );
+    h.ticks(180);
+    open(&mut h);
+    assert_eq!(h.anchor("T3"), Anchor::More(0));
+    assert!(matches!(h.anchor("T2"), Anchor::Detached(_)));
+}
+
+#[test]
+fn opening_from_a_row_respects_the_compact_page_mapping() {
+    let mut h = timers(2, false);
+    let mut a = timer(2);
+    a.views.compact_leading = Some(View::symbol("Clock").key("dial"));
+    let mut pager = View::pager(vec![
+        View::text("first", TextStyle::Label).key("first"),
+        View::text("second", TextStyle::Label).key("second"),
+    ]);
+    let island_core::view::ViewKind::Pager { open_from, .. } = &mut pager.kind else {
+        unreachable!()
+    };
+    std::sync::Arc::make_mut(open_from).insert("dial".into(), "second".into());
+    a.views.expanded.bottom = Some(pager.key("pages"));
+    h.upsert(a);
+    let row = open(&mut h);
+    h.click(Point::new(row.x + 18., row.midpoint().y));
+    h.ticks(180);
+    let mut page = None;
+    h.stage.draw_commands(|c| {
+        if matches!(c.paint, Paint::PageIndicator { .. }) {
+            page = c.progress;
+        }
+    });
+    assert_eq!(page, Some(1.));
 }
 
 #[test]
@@ -277,13 +318,12 @@ fn cancel_and_external_capture_loss_end_the_whole_gesture() {
         Input::Hidden(true),
     ] {
         let mut h = timers(6, true);
-        let card = open(&mut h);
-        let p = Point::new(card.right() - 36., card.y + 74.);
+        let p = open(&mut h).midpoint();
         h.input(left_down(p));
-        assert!(h.stage.capturing());
+        assert!(h.stage.pointer_captured());
         h.input(cancel);
-        assert!(!h.stage.selector_open() && !h.stage.pointer_captured());
-        h.input(Input::Up(card.midpoint()));
+        assert!(!h.stage.more_open() && !h.stage.pointer_captured());
+        h.input(Input::Up(p));
         if h.stage.concealed() {
             h.input(Input::Hidden(false));
             assert!(h.stage.arbiter().decision().dock.is_empty());
@@ -300,15 +340,11 @@ fn threshold_cancels_only_the_click_and_the_body_can_still_expand_or_tear_out() 
     let p = entry(&h).midpoint();
     h.input(left_down(p));
     h.input(Input::Up(Point::new(p.x + 4., p.y)));
-    assert!(!h.stage.selector_open() && !h.stage.pointer_captured());
+    assert!(!h.stage.more_open() && !h.stage.pointer_captured());
     h.input(left_down(p));
     h.input(Input::Up(Point::new(p.x + 3.99, p.y)));
     h.ticks(180);
-    let q = h.blob(&CARD).contour.center;
-    h.input(left_down(q));
-    h.input(Input::Move(Point::new(q.x + 4., q.y)));
-    h.input(Input::Up(q));
-    assert!(h.stage.selector_open() && !h.stage.capturing());
+    assert!(h.stage.more_open());
     h.click(h.segment_center("T1"));
     assert_eq!(
         h.stage.presentation(&id("T1")),
@@ -321,7 +357,7 @@ fn threshold_cancels_only_the_click_and_the_body_can_still_expand_or_tear_out() 
     h.input(left_down(h.segment_center("T1")));
     let to = Point::new(420., 360.);
     h.input(Input::Move(to));
-    assert!(!h.stage.selector_open() && h.stage.capturing());
+    assert!(!h.stage.more_open() && h.stage.capturing());
     h.ticks(180);
     h.input(Input::Up(to));
     assert!(matches!(h.anchor("T1"), Anchor::Detached(_)));
@@ -332,11 +368,23 @@ fn threshold_cancels_only_the_click_and_the_body_can_still_expand_or_tear_out() 
 }
 
 #[test]
-fn leaving_the_reading_margin_starts_one_collapse_then_a_new_return_delay() {
-    let mut h = timers(5, true);
-    let card = open(&mut h);
-    let inside = Point::new(card.midpoint().x, card.bottom() + 11.99);
-    let outside = Point::new(inside.x, card.bottom() + 12.01);
+fn leaving_the_last_row_starts_one_collapse_then_a_new_return_delay() {
+    let mut h = timers(20, true);
+    open(&mut h);
+    let start = entry(&h).midpoint();
+    let last = h.blob(&BlobId::Anchor(Anchor::More(5))).contour.rect();
+    for i in 1..=60 {
+        let t = i as f32 / 60.;
+        let p = Point::new(
+            start.x + t * 65.,
+            start.y + t * (last.midpoint().y - start.y),
+        );
+        h.stage.sample_pointer(Some(p), h.now);
+        h.ticks(3);
+        assert!(h.stage.more_open() && h.stage.collapse_deadline().is_none());
+    }
+    let inside = Point::new(last.midpoint().x, last.bottom() + 11.99);
+    let outside = Point::new(inside.x, last.bottom() + 12.01);
     assert!(h.stage.keeps_user_expansion(inside));
     assert!(!h.stage.keeps_user_expansion(outside));
     h.stage.sample_pointer(Some(outside), h.now);
@@ -345,11 +393,11 @@ fn leaving_the_reading_margin_starts_one_collapse_then_a_new_return_delay() {
     assert!(h.stage.arbiter().next_deadline().is_none());
     h.now = deadline;
     h.stage.sample_pointer(Some(inside), h.now);
-    assert!(h.stage.selector_open() && h.stage.collapse_deadline().is_none());
+    assert!(h.stage.more_open() && h.stage.collapse_deadline().is_none());
     h.stage.sample_pointer(None, h.now);
     h.now += Duration::from_millis(450);
     h.stage.expire(h.now);
-    assert!(!h.stage.selector_open());
+    assert!(!h.stage.more_open());
     assert_eq!(
         h.stage.arbiter().next_deadline(),
         Some(h.now + ON_DEMAND_LEAVE_DELAY)
@@ -364,35 +412,15 @@ fn leaving_the_reading_margin_starts_one_collapse_then_a_new_return_delay() {
 }
 
 #[test]
-fn cancelling_a_scrub_on_an_unchanged_first_item_restores_the_leave_deadline() {
-    let mut h = timers(6, true);
-    let card = open(&mut h);
-    h.input(left_down(Point::new(card.x + 36., card.y + 74.)));
-    h.input(Input::Move(Point::new(card.x, card.bottom() + 80.)));
-    h.ticks(180);
-    assert!(h.stage.capturing() && h.stage.collapse_deadline().is_none());
-    h.upsert(timer(7));
-    assert!(h.stage.selector_open() && !h.stage.pointer_captured());
-    assert_eq!(
-        h.stage.collapse_deadline(),
-        Some(h.now + Duration::from_millis(450))
-    );
-}
-
-#[test]
-fn reordering_keeps_the_original_preview_and_invalidates_old_pressed_content() {
-    let mut h = timers(6, false);
-    let card = open(&mut h);
-    let p = card.midpoint();
+fn reordering_ending_or_scrolling_cancels_an_old_row_press() {
+    let mut h = timers(8, false);
+    let p = open(&mut h).midpoint();
     h.input(left_down(p));
     let mut newest = timer(6);
     newest.priority = timer(2).priority;
     h.upsert(newest);
-    assert!(h.stage.selector_open() && !h.stage.pointer_captured());
-    h.upsert(timer(2));
+    assert!(h.stage.more_open() && !h.stage.pointer_captured());
     h.input(Input::Up(p));
-    h.ticks(180);
-    assert_eq!(labels(&h)[1], "时钟 · T2");
     h.input(left_down(p));
     h.input(Input::Wheel {
         point: p,
@@ -400,17 +428,15 @@ fn reordering_keeps_the_original_preview_and_invalidates_old_pressed_content() {
     });
     h.input(Input::Up(p));
     h.ticks(180);
-    assert_eq!(labels(&h)[1], "时钟 · T6");
+    assert!(h.stage.more_open() && !h.stage.pointer_captured());
     h.input(left_down(p));
-    h.input(Input::Command(HostCommand::End(id("T6"))));
-    assert!(!h.stage.selector_open() && !h.stage.pointer_captured());
+    h.input(Input::Command(HostCommand::End(id("T2"))));
+    assert!(!h.stage.pointer_captured());
     h.input(Input::Up(h.segment_center("T1")));
     assert_eq!(h.stage.presentation(&id("T1")), Some(Presentation::Compact));
     assert!(h.stage.drain_events().next().is_none());
-    h.ticks(180);
-    open(&mut h);
     h.input(Input::Command(HostCommand::End(id("T1"))));
-    assert!(!h.stage.selector_open());
+    assert!(!h.stage.more_open());
     assert!(h.stage.arbiter().decision().dock.is_empty());
 }
 
@@ -447,7 +473,7 @@ fn replacing_a_user_expansion_or_being_preempted_does_not_restore_the_previous_o
         h.input(left_down(start));
         assert!(h.stage.pointer_captured());
         h.input(alert("incoming", "urgent"));
-        assert!(!h.stage.pointer_captured() && !h.stage.selector_open());
+        assert!(!h.stage.pointer_captured() && !h.stage.more_open());
         h.input(Input::Up(card.midpoint()));
         assert_eq!(
             h.stage.arbiter().decision().expanded,
@@ -473,7 +499,7 @@ fn banners_keep_their_original_stay_and_ttl_while_the_user_is_browsing() {
     later.ttl = Duration::from_secs(1);
     h.input(Input::Command(HostCommand::Alert(later)));
     h.ticks(180);
-    assert!(h.stage.selector_open());
+    assert!(h.stage.more_open());
     assert_eq!(
         h.stage.drain_events().collect::<Vec<_>>(),
         [StageEvent::AlertEnded(
@@ -488,122 +514,4 @@ fn banners_keep_their_original_stay_and_ttl_while_the_user_is_browsing() {
         Some(Owner::Alert(id("first")))
     );
     assert_eq!(h.stage.arbiter().next_deadline(), Some(h.now + remaining));
-}
-
-#[test]
-fn eliding_an_id_equal_to_the_plugin_or_channel_must_not_make_two_choices_identical() {
-    let mut h = Host::new(true);
-    let mut p = policy();
-    p.name = Some("clock".into());
-    p.channel_meta.clear();
-    h.input(Input::Configure("test".into(), p));
-    for (rank, name) in ["clock", "timer"].into_iter().enumerate() {
-        let mut a = timer(rank as u8);
-        a.id = id(name);
-        h.upsert(a);
-    }
-    h.ticks(180);
-    h.click(h.center(Anchor::Dock));
-    h.ticks(180);
-    let point = open(&mut h).midpoint();
-    assert_eq!(labels(&h), ["timer", "clock · test/timer"]);
-    h.input(Input::Wheel { point, delta: 120 });
-    h.ticks(180);
-    assert_eq!(labels(&h), ["timer", "clock · test/clock"]);
-}
-
-#[test]
-fn final_labels_distinguish_literal_slashes_and_multiple_differences_after_a_long_prefix() {
-    use island_core::layout::TextMeasurer;
-    for (width, prefix, suffixes) in [
-        (800., "", &["clock", "timer", "test/timer"][..]),
-        (
-            232.,
-            "项目工作日历每日任务",
-            &["甲组早场", "甲组晚场", "乙组早场", "乙组晚场"][..],
-        ),
-        (
-            232.,
-            "workday-tasks/",
-            &[
-                "groupA-morning-meeting-early",
-                "groupA-morning-meeting-late",
-                "groupB-morning-meeting-early",
-                "groupB-morning-meeting-late",
-            ][..],
-        ),
-    ] {
-        let mut h = Host::new(true);
-        let work = Rect::new(0., 0., width, 360.);
-        h.input(Input::Viewport(Viewport {
-            monitor: work,
-            work,
-        }));
-        let mut p = policy();
-        p.name = Some("clock".into());
-        p.channel_meta.clear();
-        h.input(Input::Configure("test".into(), p));
-        for (rank, suffix) in suffixes.iter().enumerate() {
-            let mut a = timer(rank as u8);
-            a.id = id(&format!("{}{suffix}", prefix.repeat(4)));
-            h.upsert(a);
-        }
-        h.ticks(180);
-        h.click(h.center(Anchor::Dock));
-        h.ticks(180);
-        let card = open(&mut h);
-        let mut distinct = std::collections::HashSet::new();
-        for _ in suffixes {
-            let lines = labels(&h);
-            assert!(
-                Monospace
-                    .measure(&lines[1], TextStyle::Subtitle, f32::MAX, 1)
-                    .width
-                    <= card.width - 36.
-            );
-            assert!(distinct.insert(lines.clone()), "{lines:?}");
-            h.input(Input::Wheel {
-                point: card.midpoint(),
-                delta: 120,
-            });
-            h.ticks(180);
-        }
-    }
-}
-
-#[test]
-fn long_names_keep_distinguishing_text_and_missing_channel_labels_use_the_id() {
-    let mut h = timers(2, true);
-    let work = Rect::new(0., 0., 232., 360.);
-    h.input(Input::Viewport(Viewport {
-        monitor: work,
-        work,
-    }));
-    let mut p = policy();
-    p.name = Some("很长的时钟插件名称".repeat(5).into());
-    p.channel_meta.clear();
-    h.input(Input::Configure("test".into(), p.clone()));
-    h.ticks(180);
-    let card = open(&mut h);
-    let names = labels(&h);
-    assert_eq!(names[0], "timer");
-    assert!(names[1].ends_with("… · T2"), "{names:?}");
-    p.name = Some("timer".into());
-    h.input(Input::Configure("test".into(), p));
-    h.ticks(180);
-    assert_eq!(labels(&h), ["timer", "T2"]);
-    for (i, name) in ["早", "晚"].into_iter().enumerate() {
-        let mut a = timer(3 + i as u8);
-        a.id = id(&format!("{}{}场", "活动".repeat(32), name));
-        h.upsert(a);
-    }
-    for name in ["早场", "晚场"] {
-        h.input(Input::Wheel {
-            point: card.midpoint(),
-            delta: 120,
-        });
-        h.ticks(180);
-        let names = labels(&h);
-        assert!(names[1].ends_with(&format!("…{name}")), "{names:?}");
-    }
 }

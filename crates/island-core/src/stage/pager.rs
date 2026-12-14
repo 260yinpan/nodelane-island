@@ -26,7 +26,15 @@ impl<M: TextMeasurer> Stage<M> {
         if open_from.is_empty() {
             return None;
         }
-        let body = self.body(&BlobId::Anchor(*expanded.id.anchor()))?;
+        let body = self
+            .bodies
+            .iter()
+            .find(|b| {
+                b.id.more()
+                    && b.presence == Presence::Live
+                    && b.owner.as_ref() == Some(&segment.owner)
+            })
+            .or_else(|| self.body(&BlobId::Anchor(*expanded.id.anchor())))?;
         let mut page = None;
         // 只让已映射的显式图元按绘制顺序覆盖命中，环中心的普通文字不挡住环。
         self.content.visit(body, self.reduced, true, |cmd| {

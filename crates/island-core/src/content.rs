@@ -4,7 +4,7 @@ use crate::{
     arbiter::{Arbiter, Decision, Owner},
     digits::{Digits, TRAVEL},
     geometry::{Contour, Point},
-    layout::{Layout, NodeId, PagerLayout, Paint, Primitive, Slot, ViewPath, selector_track},
+    layout::{Layout, NodeId, PagerLayout, Paint, Primitive, Slot, ViewPath},
     motion::{AxisTransform, BoxMotion, scaled, translated},
     scene::{Anchor, BlobId, Body, Presence, SceneBlob},
     spring::{Limits, Spring},
@@ -298,9 +298,7 @@ impl Track {
             Paint::Toggle(_) | Paint::Segmented(..) | Paint::Choice(_)
         ) {
             Preset::MICRO
-        } else if matches!(self.owner, Owner::Overflow(_))
-            || matches!(self.item.paint, Paint::Slider(_))
-        {
+        } else if matches!(self.item.paint, Paint::Slider(_)) {
             Preset::DRAG
         } else {
             Preset::CONTENT
@@ -761,10 +759,10 @@ impl Content {
         self.pager = None;
         self.tracks.retain(|t| {
             !matches!(t.blob, BlobId::Expanded(_))
-                && !t
-                    .handoff
-                    .as_ref()
-                    .is_some_and(|next| matches!(next.blob, BlobId::Expanded(_)))
+                && !t.blob.more()
+                && !t.handoff.as_ref().is_some_and(|next| {
+                    matches!(next.blob, BlobId::Expanded(_)) || next.blob.more()
+                })
         });
     }
 
@@ -820,21 +818,6 @@ impl Content {
             value(&t.item.paint),
             &mut t.progress,
         ))
-    }
-
-    pub fn snap_selector_labels(&mut self) {
-        // 扫选可能比 blur 的入场延迟更快。清掉旧字，只让当前文案立即就位，保留进度弹簧。
-        self.tracks.retain_mut(|t| {
-            if t.owner != Owner::Overflow(Anchor::Dock) || !matches!(t.item.paint, Paint::Text(_)) {
-                return true;
-            }
-            if !t.live {
-                return false;
-            }
-            t.geom.snap_to_target();
-            t.snap_appearance();
-            true
-        });
     }
 
     pub fn retain_hidden_owners(&mut self, arbiter: &Arbiter) {
@@ -983,7 +966,8 @@ impl Content {
                             if a.kind == b.kind && a.samples.len() == b.samples.len());
                     let migration = moved
                         && (matches!(t.blob, BlobId::Expanded(_))
-                            || matches!(blob, BlobId::Expanded(_)));
+                            || matches!(blob, BlobId::Expanded(_))
+                            || reduced && t.blob.more() && blob.more());
                     let minimal_switch = !migration
                         && (t.item.path.slot == Slot::Minimal) != (p.path.slot == Slot::Minimal);
                     // 可访问名称、手势和状态更新复用原按钮，按压和选中弹簧都从当前速度续接。
@@ -1405,6 +1389,18 @@ impl Content {
                 .all(|t| t.settled() && t.start.is_none_or(|at| now < at))
     }
 
+    pub fn more_moving(&self, body: &Body) -> bool {
+        // 调序时别行的墨迹也可能穿过当前行，不能把点击交给下面的新主人。
+        self.tracks.iter().any(|t| {
+            t.blob.more()
+                && (t.handoff.is_some()
+                    || t.live && (t.geom.y.value - t.geom.y.target).abs() > 1.
+                    || t.blob == body.id
+                        && Some(&t.owner) != body.owner.as_ref()
+                        && t.alpha.value > 0.01)
+        })
+    }
+
     /// Screen bounds which the moving source mask still needs to cover.
     pub fn fading_ink(&self, body: &Body) -> Option<Rect> {
         self.tracks
@@ -1588,25 +1584,17 @@ impl Content {
                 continue;
             };
             let mut alpha = page.opacity;
+            if body.id.more() {
+                // 液桥共用整簇裁剪，行高不足时先收回文字，避免墨迹穿入相邻单元。
+                alpha *= crate::geometry::smoothstep(22., 32., body.geom.height.value);
+            }
             let blocked = t.item.paint.blocks_input();
             // 新轨道的首帧透明度为零，只有命中遍历需要按原 Z 序保留遮挡。
             if alpha <= 0. && !(hit_test && blocked && t.live && t.item.opacity > 0.) {
                 continue;
             }
             let mut thumb_radius = 0.;
-            let (mut rect, scale) = if matches!(t.owner, Owner::Overflow(_))
-                && matches!(t.item.paint, Paint::Progress(_))
-            {
-                let (rect, opacity) = selector_track(body.contour(reduced).rect());
-                if rect.width <= 0. || opacity <= 0. {
-                    continue;
-                }
-                alpha *= opacity;
-                thumb_radius = rect.height;
-                (rect, 1.)
-            } else {
-                self.sample(t, body, reduced, hit_test)
-            };
+            let (mut rect, scale) = self.sample(t, body, reduced, hit_test);
             rect.y += page.offset_y;
             // 未迁移的字形随真实轮廓的内侧余量淡入淡出，底面仍按原有弹簧显现。
             let mut covered = true;

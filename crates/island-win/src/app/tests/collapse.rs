@@ -554,7 +554,7 @@ fn hotkey_reveals_on_demand_from_empty_idle_and_escape_returns_focus() -> Result
             };
             hotkey(app)?;
             assert!(!app.windows_visible && app.keyboard_focus.is_none());
-            for (name, priority) in [("first", 2), ("second", 1)] {
+            for (name, priority) in [("first", 4), ("second", 3), ("third", 2), ("fourth", 1)] {
                 app.stage.handle(activity(name, priority), start.elapsed());
             }
             keyboard::tests::DENY_FOREGROUND.set(true);
@@ -593,6 +593,28 @@ fn hotkey_reveals_on_demand_from_empty_idle_and_escape_returns_focus() -> Result
             let due = app.stage.arbiter().next_deadline().unwrap();
             app.stage.expire(due);
             assert!(app.stage.arbiter().decision().dock.is_empty());
+
+            // 获得焦点后，三点与各行都应走正常键盘导航，不能仍只接收 Esc。
+            hotkey(app)?;
+            send(app, WM_KEYDOWN, VK_TAB.0 as usize, 0)?;
+            send(app, WM_KEYDOWN, VK_RETURN.0 as usize, 0)?;
+            assert!(app.stage.more_open() && app.stage.navigating());
+            now = due;
+            settle(&mut app.stage, &mut now);
+            send(app, WM_KEYDOWN, VK_DOWN.0 as usize, 0)?;
+            assert_eq!(
+                app.stage.focus_ring().unwrap().outline_of,
+                Some(BlobId::Anchor(Anchor::More(1)))
+            );
+            send(app, WM_KEYDOWN, VK_TAB.0 as usize, 0)?;
+            send(app, WM_KEYDOWN, VK_RETURN.0 as usize, 0)?;
+            assert_eq!(
+                app.stage.arbiter().decision().expanded,
+                Some(Owner::Activity(ActivityId::new("region", "fourth")))
+            );
+            send(app, WM_KEYDOWN, VK_ESCAPE.0 as usize, 0)?;
+            assert!(!app.stage.navigating() && !app.stage.more_open());
+            assert_eq!(keyboard::foreground_window(), external.window);
             Ok(external)
         },
         |_| {},
@@ -1140,7 +1162,7 @@ fn fullscreen_deadline_releases_press_or_drag_and_old_region_while_prominent_sta
 }
 
 #[test]
-fn dock_selector_is_nonactivating_and_sleeps_with_the_stack_open() -> Result<(), Error> {
+fn dock_selector_is_nonactivating_and_sleeps_with_more_open() -> Result<(), Error> {
     let mut policy = PluginPolicy::default();
     policy.channels.insert(
         "default".into(),
@@ -1152,7 +1174,7 @@ fn dock_selector_is_nonactivating_and_sleeps_with_the_stack_open() -> Result<(),
     inputs.extend((1..=20).map(|i| activity(&i.to_string(), 21 - i)));
     on_desktop(inputs, |desktop| {
         const DOCK: BlobId = BlobId::Anchor(Anchor::Dock);
-        const CARD: BlobId = BlobId::Expanded(Anchor::Dock);
+        const FIRST: BlobId = BlobId::Anchor(Anchor::More(0));
         desktop.until(|s| {
             settled(s).then(|| {
                 let point = contour(s, DOCK).midpoint();
@@ -1174,7 +1196,7 @@ fn dock_selector_is_nonactivating_and_sleeps_with_the_stack_open() -> Result<(),
             })
         });
         let turn = desktop.until(move |s| {
-            (settled(s) && s.stage.selector_open()).then(|| {
+            (settled(s) && s.stage.more_open()).then(|| {
                 assert!(s.stats.frame > start.0 && s.presents() > start.2);
                 eprintln!(
                     "selector_frames={} missed_periods={} presents={}",
@@ -1182,54 +1204,51 @@ fn dock_selector_is_nonactivating_and_sleeps_with_the_stack_open() -> Result<(),
                     s.stats.dropped - start.1,
                     s.presents() - start.2
                 );
-                let card = contour(s, CARD);
-                let p = card.midpoint();
-                assert!(in_region(s, p));
-                assert!(!in_region(s, Point::new(p.x, card.bottom() + 3.)));
+                let p = contour(s, FIRST).midpoint();
+                for i in 0..6 {
+                    let r = contour(s, BlobId::Anchor(Anchor::More(i)));
+                    assert!(in_region(s, r.midpoint()));
+                }
+                let last = contour(s, BlobId::Anchor(Anchor::More(5)));
+                assert!(!in_region(s, Point::new(p.x, last.bottom() + 3.)));
                 // SAFETY: 私有桌面的输入窗口仅查激活响应，不切换前台。
                 assert_eq!(
                     unsafe { SendMessageW(s.input, WM_MOUSEACTIVATE, None, None) }.0,
                     MA_NOACTIVATE as isize
                 );
                 set_cursor(s, p);
-                s.wheel_at(p, 120).unwrap();
+                s.wheel_at(p, -120).unwrap();
                 (s.stats.frame, s.stats.dropped, s.presents())
             })
         });
         desktop.until(move |s| {
-            (s.stats.frame > turn.0 && settled(s) && s.stage.selector_open()).then(|| {
+            (s.stats.frame > turn.0 && settled(s) && s.stage.more_open()).then(|| {
                 eprintln!(
                     "turn_frames={} missed_periods={} presents={}",
                     s.stats.frame - turn.0,
                     s.stats.dropped - turn.1,
                     s.presents() - turn.2
                 );
-                let card = contour(s, CARD);
-                let p = Point::new(card.right() - 38., card.y + 74.);
-                assert!(in_region(s, p));
-                set_cursor(s, p);
-                s.click(p).unwrap();
+                assert_eq!(
+                    s.stage.anchor_for(&ActivityId::new("region", "3")),
+                    Some(Anchor::More(0))
+                );
+                assert_eq!(
+                    s.stage.arbiter().decision().dock,
+                    [Owner::Activity(ActivityId::new("region", "1"))]
+                );
             })
-        });
-        desktop.until(|s| {
-            let mut progress = None;
-            s.stage.draw_commands(|c| {
-                if *c.blob == CARD && c.progress.is_some() {
-                    progress = c.progress;
-                }
-            });
-            (settled(s) && progress == Some(1.) && !s.stage.pointer_captured()).then_some(())
         });
         idle_second(desktop, true);
         let close = desktop.read(|s| {
-            assert!(s.stage.selector_open());
-            let p = contour(s, CARD).midpoint();
+            assert!(s.stage.more_open());
+            let p = s.stage.segments(&DOCK).last().unwrap().rect.midpoint();
             set_cursor(s, p);
             s.click(p).unwrap();
             (s.stats.frame, s.stats.dropped, s.presents())
         });
         desktop.until(move |s| {
-            (!s.stage.selector_open() && s.stage.is_settled()).then(|| {
+            (!s.stage.more_open() && s.stage.is_settled()).then(|| {
                 eprintln!(
                     "collapse_frames={} missed_periods={} presents={}",
                     s.stats.frame - close.0,
@@ -1238,10 +1257,10 @@ fn dock_selector_is_nonactivating_and_sleeps_with_the_stack_open() -> Result<(),
                 );
                 assert_eq!(
                     s.stage.arbiter().decision().dock,
-                    [Owner::Activity(ActivityId::new("region", "20"))]
+                    [Owner::Activity(ActivityId::new("region", "1"))]
                 );
                 assert!(s.stage.arbiter().decision().expanded.is_none());
-                assert!(s.stage.next_deadline().is_some());
+                assert!(s.stage.next_deadline().is_none());
             })
         });
     })

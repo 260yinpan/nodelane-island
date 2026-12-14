@@ -1,11 +1,12 @@
 use super::*;
 use island_core::{
-    activity::{ChannelPolicy, Residency},
+    activity::{ChannelPolicy, ExpandedSize, Residency},
+    arbiter::Owner,
     scene::SegmentKind,
 };
 
 const DOCK: BlobId = BlobId::Anchor(Anchor::Dock);
-const CARD: BlobId = BlobId::Expanded(Anchor::Dock);
+const FIRST: BlobId = BlobId::Anchor(Anchor::More(0));
 
 fn entry(d: &Desktop) -> Rect {
     let more = d.stage.segments(&DOCK).last().unwrap();
@@ -18,7 +19,22 @@ fn click(d: &mut Desktop, point: Point) {
     d.input(Input::Up(point));
 }
 
-fn export_stack(scale: f32, frames: Vec<(&'static str, Pixels)>) -> TestResult {
+fn timer(name: &str) -> ActivityViews {
+    ActivityViews {
+        compact_leading: Some(View::text(name, TextStyle::Label).key("name")),
+        compact_trailing: Some(View::text("25:00", TextStyle::Metric).key("remaining")),
+        expanded: ExpandedViews {
+            size: ExpandedSize::S,
+            leading: Some(View::ring(0.75, Some(Color::SEMANTIC_WARNING))),
+            center: Some(View::text(name, TextStyle::Title).key("name")),
+            trailing: Some(View::text("25:00", TextStyle::Metric).key("remaining")),
+            bottom: None,
+        },
+        ..Default::default()
+    }
+}
+
+fn export_rows(scale: f32, frames: Vec<(&'static str, Pixels)>) -> TestResult {
     if let Some(dir) = std::env::var_os("ISLAND_EXPORT_SELECTOR_FRAMES") {
         crate::export_frames(
             Path::new(&dir).join(format!("{}dpi", (96. * scale) as u32)),
@@ -32,39 +48,21 @@ fn export_stack(scale: f32, frames: Vec<(&'static str, Pixels)>) -> TestResult {
 fn selector_readback() -> TestResult {
     for scale in SCALES {
         let mut d = Desktop::new(scale, false)?;
-        let mut policy = PluginPolicy {
-            name: Some("计时器".into()),
-            ..Default::default()
-        };
+        let mut policy = PluginPolicy::default();
         policy.channels.insert(
             "default".into(),
             ChannelPolicy::Activity {
                 resident: Residency::OnDemand,
             },
         );
-        policy.channel_meta.insert(
-            "default".into(),
-            island_core::prefs::ChannelMeta {
-                label: Some("倒计时".into()),
-                description: None,
-            },
-        );
-        d.input(Input::Configure("test".into(), policy.clone()));
+        d.input(Input::Configure("test".into(), policy));
         let mut frames = vec![];
         let names = [
             "专注", "咖啡", "阅读", "写作", "午休", "听力", "跑步", "散步", "烘焙", "拉伸", "小憩",
             "背词", "泡茶", "通勤", "洗衣", "练琴", "冥想", "健身", "会议", "晚餐",
         ];
         for (i, name) in names.iter().enumerate() {
-            d.activity(
-                name,
-                100 - i as u8,
-                ActivityViews {
-                    compact_leading: Some(View::text(name, TextStyle::Label)),
-                    compact_trailing: Some(View::text("25:00", TextStyle::Metric)),
-                    ..Default::default()
-                },
-            );
+            d.activity(name, 100 - i as u8, timer(name));
             match i + 1 {
                 1 => {
                     d.settle();
@@ -72,22 +70,101 @@ fn selector_readback() -> TestResult {
                     d.settle();
                     frames.push(("single", d.capture(None)?));
                 }
-                count @ (2 | 5) => {
+                count @ (2 | 3 | 5 | 7) => {
                     d.settle();
                     let p = entry(&d).midpoint();
                     click(&mut d, p);
                     d.settle();
-                    let card = d.blob(CARD);
-                    assert_eq!(card.stack_depth, if count == 2 { 1 } else { 2 });
-                    let center = card.contour.center;
-                    let y = card.contour.rect().bottom() + 6. * f32::from(card.stack_depth);
+                    assert_eq!(d.stage.frame().blobs.len(), count);
+                    let last = d
+                        .blob(BlobId::Anchor(Anchor::More(count as u8 - 2)))
+                        .contour
+                        .rect();
                     let image = d.capture(None)?;
-                    assert_eq!(
-                        d.pixel(&image, Point::new(center.x, y - 3.)),
-                        [0, 0, 0, 255]
-                    );
-                    assert!(d.pixel(&image, Point::new(center.x, y + 2.))[3] < 255);
-                    frames.push((if count == 2 { "two" } else { "five" }, image));
+                    let below = Point::new(last.midpoint().x, last.bottom() + 3.);
+                    assert!(d.pixel(&image, below)[3] < 255);
+                    frames.push((
+                        match count {
+                            2 => "two",
+                            3 => "two-rows",
+                            5 => "five",
+                            _ => "six-rows",
+                        },
+                        image,
+                    ));
+                    if count == 5 {
+                        for (j, (icon, label, value)) in [
+                            (
+                                View::symbol_with("Cloud", None, Some(Color::ACCENT_DEFAULT)),
+                                "小雨",
+                                "18°",
+                            ),
+                            (
+                                View::ring(0.72, Some(Color::SEMANTIC_POSITIVE)),
+                                "正在同步文档",
+                                "72% · 8.4 MB/s",
+                            ),
+                            (
+                                View::symbol_with(
+                                    "Headphones",
+                                    None,
+                                    Some(Color::SEMANTIC_WARNING),
+                                ),
+                                "耳机",
+                                "86%",
+                            ),
+                            (View::symbol("Calendar"), "下次会议", "14:30"),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            d.activity(
+                                names[j + 1],
+                                99 - j as u8,
+                                ActivityViews {
+                                    compact_leading: Some(View::hstack(
+                                        6.,
+                                        vec![icon, View::text(label, TextStyle::Label)],
+                                    )),
+                                    compact_trailing: Some(View::text(value, TextStyle::Metric)),
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                        d.input(Input::Move(
+                            d.blob(BlobId::Anchor(Anchor::More(1))).contour.center,
+                        ));
+                        d.settle();
+                        assert!(
+                            d.blob(BlobId::Anchor(Anchor::More(1))).contour.rect().width
+                                > d.blob(FIRST).contour.rect().width
+                        );
+                        frames.push(("mixed", d.capture(None)?));
+                        for (j, name) in names[1..5].iter().enumerate() {
+                            d.activity(name, 99 - j as u8, timer(name));
+                        }
+                        d.input(Input::Move(p));
+                        d.settle();
+                        let dock = d.blob(DOCK).contour.center;
+                        let target = d.blob(BlobId::Anchor(Anchor::More(1))).contour.center;
+                        click(&mut d, target);
+                        d.settle();
+                        assert_eq!(
+                            d.blob(BlobId::Expanded(Anchor::Dock)).owner,
+                            Some(Owner::Activity(ActivityId::new("test", names[2])))
+                        );
+                        frames.push(("selected", d.capture(None)?));
+                        d.input(Input::OutsideDown);
+                        d.input(Input::Move(dock));
+                        d.settle();
+                        for _ in 0..2 {
+                            d.input(Input::Wheel {
+                                point: dock,
+                                delta: -120,
+                            });
+                            d.settle();
+                        }
+                    }
                     d.input(Input::Key(NavigationKey::Escape));
                     d.settle();
                 }
@@ -112,46 +189,58 @@ fn selector_readback() -> TestResult {
         assert_eq!(d.stage.segments(&DOCK).last().unwrap().scale, 0.96);
         frames.extend([("after", rest), ("hover", hover), ("press", press)]);
         d.input(Input::Up(p));
-        assert!(d.stage.selector_open() && !d.stage.menu_open());
+        assert!(d.stage.more_open() && !d.stage.menu_open());
         for name in [
             "open-016", "open-032", "open-048", "open-064", "open-080", "open-096", "open-112",
-            "open-128",
+            "open-128", "open-144", "open-160", "open-176", "open-192", "open-208", "open-224",
+            "open-240", "open-256",
         ] {
             d.advance(Duration::from_millis(16));
             frames.push((name, d.capture(None)?));
         }
         d.settle();
-        let card = d.blob(CARD).contour.rect();
-        let point = card.midpoint();
-        assert_eq!(card.width, 380.);
-        assert_eq!(card.y - d.blob(DOCK).contour.rect().bottom(), 6.);
+        let first = d.blob(FIRST).contour.rect();
+        let point = first.midpoint();
+        assert_eq!(first.width, 168.);
+        assert_eq!(first.height, 34.);
+        assert_eq!(first.y - d.blob(DOCK).contour.rect().bottom(), 6.);
         let image = d.capture(None)?;
-        let bridge = Point::new(p.x, card.y - 3.);
-        assert!(d.stage.frame().hit(bridge).is_some());
-        assert_eq!(d.pixel(&image, bridge), [0, 0, 0, 255]);
+        let bridge = Point::new(p.x, first.y - 3.);
+        assert_eq!(d.stage.frame().blobs.len(), 7);
+        for i in 0..6 {
+            let row = d.blob(BlobId::Anchor(Anchor::More(i))).contour.rect();
+            let gap = Point::new(p.x, row.y - 3.);
+            assert!(d.stage.frame().hit(gap).is_some());
+            assert_eq!(d.pixel(&image, gap), [0, 0, 0, 255]);
+            assert!(d.pixel(&image, Point::new(row.right() - 2., row.y - 3.))[3] < 255);
+        }
         frames.push(("twenty", image));
-        d.input(Input::Wheel { point, delta: 120 });
+        d.input(Input::Wheel { point, delta: -120 });
         d.advance(Duration::from_millis(80));
-        assert!((0. ..1.).contains(&d.blob(CARD).stack_reveal));
         frames.push(("turn", d.capture(None)?));
         d.settle();
+        assert_eq!(
+            d.blob(FIRST).owner,
+            Some(Owner::Activity(ActivityId::new("test", names[2])))
+        );
         frames.push(("turned", d.capture(None)?));
-        let start = Point::new(card.x + 36., card.y + 74.);
-        let end = Point::new(card.right() - 36., start.y);
-        d.input(Input::Down(start, Gesture::Left));
+        d.input(Input::Wheel { point, delta: 120 });
         d.settle();
-        let first = d.capture(None)?;
-        assert_eq!(d.pixel(&first, start), bgra(Color::TEXT_PRIMARY));
-        d.input(Input::Move(end));
-        d.input(Input::Up(end));
+        frames.push(("first", d.capture(None)?));
+        for _ in 0..13 {
+            d.input(Input::Wheel { point, delta: -120 });
+            d.advance(Duration::from_millis(150));
+        }
         d.settle();
-        let last = d.capture(None)?;
-        assert_eq!(d.pixel(&last, end), bgra(Color::TEXT_PRIMARY));
-        frames.extend([("first", first), ("last", last)]);
+        let last = d.blob(BlobId::Anchor(Anchor::More(5)));
+        assert_eq!(
+            last.owner,
+            Some(Owner::Activity(ActivityId::new("test", names[19])))
+        );
+        frames.push(("last", d.capture(None)?));
         assert_idle(&mut d)?;
-        click(&mut d, point);
-        assert!(!d.stage.selector_open());
-        d.input(Input::Move(p));
+        click(&mut d, p);
+        assert!(!d.stage.more_open());
         for name in [
             "close-016",
             "close-032",
@@ -164,18 +253,10 @@ fn selector_readback() -> TestResult {
         ] {
             d.advance(Duration::from_millis(16));
             let image = d.capture(None)?;
-            if matches!(name, "close-048" | "close-064") {
-                let rect = d.blob(CARD).contour.rect();
-                let y = rect.y + rect.height * (74. / 84.);
-                // 轨道随实时前景内收，最右端定位点的外半圆必须与轨道同时可见。
-                assert!(d.pixel(&image, Point::new(rect.right() - 33., y))[0] > 0);
-                assert!(d.pixel(&image, Point::new(rect.midpoint().x, y))[0] > 0);
-                assert_eq!(d.pixel(&image, Point::new(rect.right() - 26., y))[0], 0);
-            }
             frames.push((name, image));
         }
         d.settle();
-        frames.push(("selected", d.capture(None)?));
+        frames.push(("closed", d.capture(None)?));
         d.input(Input::ReducedMotion(true));
         d.settle();
         let dots = d.capture(None)?;
@@ -187,15 +268,10 @@ fn selector_readback() -> TestResult {
         let reduced = d.capture(None)?;
         assert!(d.stage.frame().hit(bridge).is_none());
         assert!(d.pixel(&reduced, bridge)[3] < 255);
-        assert_eq!(d.pixel(&reduced, start), bgra(Color::TEXT_PRIMARY));
-        assert_eq!(
-            d.pixel(&reduced, Point::new(point.x, start.y)),
-            [26, 26, 26, 255]
-        );
-        assert_eq!(
-            d.pixel(&reduced, Point::new(point.x, card.bottom() + 9.)),
-            bgra(Color::ISLAND_BG)
-        );
+        for i in 0..6 {
+            let row = d.blob(BlobId::Anchor(Anchor::More(i))).contour.rect();
+            assert!(d.pixel(&reduced, Point::new(row.midpoint().x, row.y - 3.))[3] < 255);
+        }
         frames.push(("reduced", reduced));
         d.input(Input::ReducedMotion(false));
         let work = Rect::new(360., 0., 232., 512.);
@@ -204,12 +280,19 @@ fn selector_readback() -> TestResult {
             work,
         }));
         d.settle();
-        let narrow = d.blob(CARD).contour.rect();
+        let narrow = d.blob(FIRST).contour.rect();
         assert!(narrow.x >= work.x + 8. && narrow.right() <= work.right() - 8.);
-        assert_eq!(narrow.width, 200.);
+        assert_eq!(narrow.width, 168.);
         frames.push(("narrow", d.capture(None)?));
-        policy.name = Some("任务提醒与日常专注时间管理工具".repeat(3).into());
-        d.input(Input::Configure("test".into(), policy));
+        d.activity(
+            names[1],
+            99,
+            ActivityViews {
+                compact_leading: Some(View::text("任务提醒与日常专注时间管理", TextStyle::Label)),
+                compact_trailing: Some(View::text("25:00", TextStyle::Metric)),
+                ..Default::default()
+            },
+        );
         d.settle();
         frames.push(("long-name", d.capture(None)?));
         d.input(Input::Key(NavigationKey::Escape));
@@ -251,7 +334,7 @@ fn selector_readback() -> TestResult {
         let dock_entry = more(&d, DOCK);
         let remote = more(&d, detached);
         click(&mut d, remote);
-        assert!(!d.stage.selector_open());
+        assert!(!d.stage.more_open());
         d.input(Input::Move(Point::new(dock_entry.x - 15., dock_entry.y)));
         d.settle();
         let folded = d.capture(None)?;
@@ -262,11 +345,48 @@ fn selector_readback() -> TestResult {
             assert_eq!(d.pixel(&folded, Point::new(p.x, p.y + 7.)), [0, 0, 0, 255]);
         }
         frames.push(("folded", folded));
+        let parked = d.blob(detached).contour.rect();
+        click(&mut d, dock_entry);
+        for _ in 0..400 {
+            if d.advance(Duration::from_millis(16)) {
+                d.gpu.draw(&d.stage, None)?;
+            } else if d.stage.is_settled() {
+                break;
+            }
+        }
+        assert!(d.stage.more_open());
+        let bottom = d
+            .blob(BlobId::Anchor(Anchor::More(5)))
+            .contour
+            .rect()
+            .bottom();
+        assert!(d.blob(detached).contour.rect().y >= bottom + 16.);
+        frames.push(("folded-open", d.capture(None)?));
         click(&mut d, dock_entry);
         d.settle();
-        assert!(d.stage.selector_open());
-        frames.push(("folded-open", d.capture(None)?));
-        export_stack(scale, frames)?;
+        assert_eq!(d.blob(detached).contour.rect(), parked);
+        click(&mut d, dock_entry);
+        d.settle();
+        let from = d.blob(FIRST).contour.center;
+        let held = d.blob(FIRST).owner.clone();
+        let to = Point::new(work.midpoint().x, work.bottom() - 72.);
+        d.input(Input::Down(from, Gesture::Left));
+        d.input(Input::Move(to));
+        for _ in 0..16 {
+            d.advance(Duration::from_millis(16));
+            d.gpu.draw(&d.stage, None)?;
+        }
+        assert!(d.stage.capturing() && !d.stage.more_open());
+        frames.push(("drag", d.capture(None)?));
+        d.input(Input::Up(to));
+        assert!(
+            d.stage
+                .frame()
+                .blobs
+                .iter()
+                .any(|b| b.owner == held && matches!(b.id, BlobId::Anchor(Anchor::Detached(_))))
+        );
+        export_rows(scale, frames)?;
     }
     Ok(())
 }
