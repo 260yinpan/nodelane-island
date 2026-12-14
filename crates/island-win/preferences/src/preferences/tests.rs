@@ -771,12 +771,17 @@ fn environment() {
     assert!(
         matches!(rx.recv_timeout(Duration::from_secs(2)), Ok(Command::Hotkey(config)) if config.binding == "Ctrl+Alt+K".parse().unwrap())
     );
-    drive(&prefs, |p, w, cx| {
-        w.resize(gpui::size(px(680.), px(480.)));
-        p.scroll.set_offset(point(px(0.), px(-10000.)));
-        cx.notify();
-    });
-    shot(&prefs, "environment-compact");
+    for (size, name) in [
+        (layout::DEFAULT, "environment-about"),
+        (layout::MIN, "environment-compact"),
+    ] {
+        drive(&prefs, move |p, w, cx| {
+            w.resize(size);
+            p.scroll.set_offset(point(px(0.), px(-10000.)));
+            cx.notify();
+        });
+        shot(&prefs, name);
+    }
     click(&prefs, 599., 428.);
     assert!(matches!(
         rx.recv_timeout(Duration::from_secs(2)),

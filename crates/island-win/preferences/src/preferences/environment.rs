@@ -1,6 +1,6 @@
 use super::{Command, panel::Panel, ui::*};
 use gpui::{prelude::*, *};
-use gpui_component::{Disableable, button::ButtonVariants};
+use gpui_component::{Disableable, Icon, IconName, button::ButtonVariants};
 use island_core::{
     Hotkey, HotkeyConfig, IslandScale, MonitorPolicy, ReducedMotionPolicy,
     prefs::{
@@ -31,6 +31,53 @@ fn policy<T: Copy + Eq + 'static, const N: usize>(
         locked,
         cx.processor(move |p, i: usize, _, cx| p.send(command(values[i]), cx)),
     )
+}
+
+fn project_links(c: Colors, notify: impl Fn(&str, &mut Window, &mut App) + 'static) -> Div {
+    const QQ_GROUP: &str = "1137977195";
+    let link = |icon: IconName, label: &'static str, url: &'static str| {
+        button(url, url)
+            .link()
+            .px_0()
+            .icon(Icon::new(icon).text_color(c.text))
+            .text_color(c.accent)
+            .tooltip(label)
+            .accessibility_label(format!("{label}：{url}"))
+            .on_click(move |_, _, cx| cx.open_url(url))
+    };
+    // 窄窗只在两个链接之间换行，群号和复制按钮始终相邻。
+    let links = row()
+        .flex_1()
+        .flex_wrap()
+        .gap_x(space::SECTION)
+        .gap_y_0()
+        .child(link(
+            IconName::Github,
+            "GitHub 开源仓库",
+            "https://github.com/Wy2926/nodelane-island",
+        ))
+        .child(link(
+            IconName::Globe,
+            "Island 官网",
+            "https://island.nodelane.net/",
+        ));
+    let copy = button("copy-qq-group", "复制群号")
+        .accessibility_label(format!("复制 QQ 群号 {QQ_GROUP}"))
+        .on_click(move |_, w, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(QQ_GROUP.into()));
+            notify("已复制 QQ 群号", w, cx);
+        });
+    row()
+        .px(space::CARD_X)
+        .py(space::CARD_Y)
+        .gap(space::SECTION)
+        .child(links)
+        .child(
+            row()
+                .flex_shrink_0()
+                .child(format!("QQ 群 {QQ_GROUP}"))
+                .child(copy),
+        )
 }
 
 impl Panel {
@@ -218,6 +265,11 @@ impl Panel {
         let about = group(c)
             .child(version)
             .child(divider(c))
+            .child(project_links(
+                c,
+                cx.listener(|p, message: &str, _, cx| p.completed(message.into(), cx)),
+            ))
+            .child(divider(c))
             .child(self.app_update(cx));
         let mut diagnostics = section("关于与诊断", about);
         if let AppUpdate::Failed(error) = &env.update {
@@ -246,5 +298,60 @@ impl Panel {
             .child(section("显示", display))
             .child(shortcuts)
             .child(diagnostics)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Colors, project_links};
+    use gpui::{KeyUpEvent, Keystroke, TestAppContext, VisualTestContext, Window, prelude::*};
+
+    #[derive(Default)]
+    struct Links(String);
+
+    impl Render for Links {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            project_links(
+                Colors::new(false, None),
+                cx.listener(|view, message: &str, _, _| view.0 = message.into()),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn keyboard_opens_project_links_and_copies_only_the_group_number(cx: &mut TestAppContext) {
+        // 仅用 GPUI 测试平台记录外链和剪贴板；私有桌面仍与用户共享系统剪贴板。
+        cx.update(gpui_component::init);
+        let links = cx.new(|_| Links::default());
+        let (_, cx) = cx.add_window_view(|w, cx| gpui_component::Root::new(links.clone(), w, cx));
+        cx.update(|w, cx| {
+            w.draw(cx).clear(cx);
+            w.focus_next(cx);
+        });
+        let press = |cx: &mut VisualTestContext, key: &'static str| {
+            cx.simulate_keystrokes(key);
+            cx.simulate_event(KeyUpEvent {
+                keystroke: Keystroke::parse(key).unwrap(),
+            });
+        };
+        press(cx, "enter");
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://github.com/Wy2926/nodelane-island")
+        );
+        press(cx, "tab");
+        press(cx, "space");
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://island.nodelane.net/")
+        );
+        assert!(cx.read_from_clipboard().is_none());
+        press(cx, "tab");
+        press(cx, "enter");
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().as_deref(),
+            Some("1137977195")
+        );
+        cx.update(|_, cx| assert_eq!(links.read(cx).0, "已复制 QQ 群号"));
     }
 }
