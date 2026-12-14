@@ -221,9 +221,6 @@ struct CachedImage {
     bitmap: ID2D1Bitmap1,
 }
 
-// 进度环与不确定进度共用圆头笔迹，接近整圈时每段三次贝塞尔也不超过 90°。
-const ARC_SEGMENTS: usize = 4;
-
 pub(super) struct TextInk {
     brushes: Vec<ID2D1SolidColorBrush>,
     highlights: Vec<(Rect, Option<Color>)>,
@@ -308,7 +305,7 @@ impl TextInk {
 }
 
 pub(super) struct Painter {
-    pub dc: ID2D1DeviceContext2,
+    pub dc: ID2D1DeviceContext,
     solid: ID2D1SolidColorBrush,
     image: ID2D1BitmapBrush1,
     images: HashMap<(u64, u32, u32), CachedImage>,
@@ -316,7 +313,6 @@ pub(super) struct Painter {
     semicircle: ID2D1Geometry,
     ring_layers: [ID2D1Layer; 2],
     ring_paths: [[Option<ID2D1PathGeometry>; Ring::MAX_SEGMENTS as usize]; 2],
-    arc: ID2D1Ink,
     blur: ID2D1Effect,
     fade: [ID2D1LinearGradientBrush; 2],
     layouts: TextLayouts,
@@ -327,9 +323,7 @@ impl Painter {
         layouts.discard_inks();
         // SAFETY: Resources share the UI thread's D2D device context.
         unsafe {
-            let dc: ID2D1DeviceContext2 = device
-                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?
-                .cast()?;
+            let dc = device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             dc.SetDpi(96. * scale, 96. * scale);
             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let solid = dc.CreateSolidColorBrush(&color(Color::TEXT_PRIMARY, 1.), None)?;
@@ -351,8 +345,6 @@ impl Painter {
                 })?
                 .cast()?;
             let ring_layers = [dc.CreateLayer(None)?, dc.CreateLayer(None)?];
-            let arc = dc.CreateInk(&D2D1_INK_POINT::default())?;
-            arc.AddSegments(&[D2D1_INK_BEZIER_SEGMENT::default(); ARC_SEGMENTS])?;
             let blur = dc.CreateEffect(&CLSID_D2D1GaussianBlur)?;
             let stops = dc.CreateGradientStopCollection(
                 &[0., 1.].map(|t| D2D1_GRADIENT_STOP {
@@ -383,7 +375,6 @@ impl Painter {
                 semicircle,
                 ring_layers,
                 ring_paths: [const { [const { None }; Ring::MAX_SEGMENTS as usize] }; 2],
-                arc,
                 blur,
                 fade: [brush()?, brush()?],
                 dc,
@@ -544,43 +535,6 @@ impl Painter {
                     text_options(scale == 1.),
                 );
             }
-        }
-        Ok(())
-    }
-
-    fn round_arc(
-        &self,
-        orbit: &D2D1_ELLIPSE,
-        stroke: f32,
-        start: f32,
-        sweep: f32,
-        brush: &ID2D1SolidColorBrush,
-    ) -> Result<()> {
-        let step = sweep / ARC_SEGMENTS as f32;
-        // 沿圆弧端点的切线取控制点；整条弧共用一个圆头笔迹，半透明也没有接缝。
-        let tangent = (step * 0.25).tan() * (4. / 3.);
-        let point = |(sin, cos): (f32, f32), k: f32| D2D1_INK_POINT {
-            x: orbit.point.X + orbit.radiusX * (cos - k * sin),
-            y: orbit.point.Y + orbit.radiusY * (sin + k * cos),
-            radius: stroke * 0.5,
-        };
-        let mut from = start.sin_cos();
-        let origin = point(from, 0.);
-        let segments = std::array::from_fn::<_, ARC_SEGMENTS, _>(|i| {
-            let to = (start + (i + 1) as f32 * step).sin_cos();
-            let segment = D2D1_INK_BEZIER_SEGMENT {
-                point1: point(from, tangent),
-                point2: point(to, -tangent),
-                point3: point(to, 0.),
-            };
-            from = to;
-            segment
-        });
-        // SAFETY: 笔迹与画刷同属当前绘制上下文；只原位改写初始化时预留的固定段。
-        unsafe {
-            self.arc.SetStartPoint(&origin);
-            self.arc.SetSegments(0, &segments)?;
-            self.dc.DrawInk(&self.arc, brush, None);
         }
         Ok(())
     }
@@ -930,33 +884,19 @@ impl Painter {
                 }
                 Paint::Ring(p) => self.ring(*p, c, r)?,
                 Paint::Spinner(color) => {
-                    let side = r.height.min(r.width);
-                    let stroke = if c.scale > 1e-4 {
-                        (side / c.scale / 11.).clamp(2., 4.) * c.scale
-                    } else {
-                        0.
+                    // 弧心从正右方的 135° 匀速前进；进度环从正上方计角。
+                    let value = 0.46 + 0.28 * (c.phase * TAU).cos();
+                    let ring = Ring {
+                        value,
+                        color: *color,
+                        width: None,
+                        start_angle: 225. + 360. * c.phase - 180. * value,
+                        clockwise: true,
+                        round: true,
+                        segments: 1,
+                        gauge: false,
                     };
-                    let radius = ((side - stroke) * 0.5).max(0.);
-                    let (x, y) = r.center();
-                    let ellipse = D2D1_ELLIPSE {
-                        point: Vector2::new(x, y),
-                        radiusX: radius,
-                        radiusY: radius,
-                    };
-                    dc.DrawEllipse(
-                        &ellipse,
-                        self.ink(Color::SURFACE_SUBTLE, c.opacity),
-                        stroke,
-                        None,
-                    );
-                    let brush = self.ink(color.unwrap_or(c.accent), c.opacity);
-                    if radius > 0. {
-                        // 弧心匀速前进，弧长在 18%–74% 间平滑伸缩，两端始终顺时针流动。
-                        let angle = c.phase * TAU;
-                        let sweep = TAU * (0.46 + 0.28 * angle.cos());
-                        let start = angle + 0.375 * TAU - sweep * 0.5;
-                        self.round_arc(&ellipse, stroke, start, sweep, brush)?;
-                    }
+                    self.ring(ring, c, r)?;
                 }
                 Paint::Series(s) => self.series(s, c, r),
                 Paint::Canvas(canvas) if canvas.width > 0. && canvas.height > 0. => {

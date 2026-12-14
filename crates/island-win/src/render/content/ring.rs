@@ -55,47 +55,27 @@ impl Painter {
             radiusX: radius,
             radiusY: radius,
         };
-        let circle = |brush: &ID2D1SolidColorBrush| {
-            // SAFETY: 圆与画刷属于当前绘制上下文，整圈没有端点接缝。
-            unsafe { dc.DrawEllipse(&orbit, brush, stroke, None) }
+        let round = p.round && count == 1 && radius > 0.;
+        // 分数 DPI 下外缘可能落在半个像素上。只给裁剪留白，圆心和笔画尺寸不变。
+        let bounds = if round { r.outset(1.) } else { r };
+        // 仪表两端内收至圆头与量程边界相切，粗笔画也保留 90° 开口。
+        let inset = if round && p.gauge {
+            (stroke * 0.5 / radius).min(1.).asin().to_degrees()
+        } else {
+            0.
         };
-        if p.round && count == 1 && radius > 0. {
-            // 仪表端点向内退到圆头与量程边界相切，粗笔画也保留 90° 开口。
-            let inset = if p.gauge {
-                (stroke * 0.5 / radius).min(1.).asin()
-            } else {
-                0.
-            };
-            let direction = if p.clockwise { 1. } else { -1. };
-            let start = (p.start_angle - 90.).to_radians() + direction * inset;
-            let sweep = direction * (range.to_radians() - 2. * inset);
-            for (t, color) in [
-                (1., Color::SURFACE_SUBTLE),
-                (value, p.color.unwrap_or(c.accent)),
-            ] {
-                // 零值不留圆点，满环与平头共用无接缝的整圆。
-                if t <= 0. {
-                    continue;
-                }
-                let brush = self.ink(color, c.opacity);
-                if !p.gauge && t >= 1. {
-                    circle(brush);
-                } else {
-                    self.round_arc(&orbit, stroke, start, sweep * t, brush)?;
-                }
-            }
-            return Ok(());
-        }
         // 整圈首尾也留缝；仪表只留内部缝，两端精确落在量程边界。
         let gap = if count == 1 {
             0.
         } else {
             (range / n * 0.2).min(6.)
         };
-        let step = (range + if p.gauge { gap } else { 0. }) / n;
+        let step = (range - 2. * inset + if p.gauge { gap } else { 0. }) / n;
         let arc = step - gap;
-        let (shape, index) = (usize::from(p.gauge), usize::from(count - 1));
-        if (p.gauge || count > 1) && self.ring_paths[shape][index].is_none() {
+        // 连续圆头直接裁剪整圆，不能复用平头仪表的固定开口。
+        let gauge_path = p.gauge && !round;
+        let (shape, index) = (usize::from(gauge_path), usize::from(count - 1));
+        if (gauge_path || count > 1) && self.ring_paths[shape][index].is_none() {
             self.ring_paths[shape][index] = Some(track(dc, count, step, arc)?);
         }
         let path = if let Some(path) = self.ring_paths[shape][index].as_ref() {
@@ -118,30 +98,76 @@ impl Painter {
                     dc.DrawGeometry(path, brush, width, None);
                     dc.SetTransform(&Matrix3x2::identity());
                 } else {
-                    circle(brush);
+                    dc.DrawEllipse(&orbit, brush, stroke, None);
                 }
             };
-            draw(self.ink(Color::SURFACE_SUBTLE, c.opacity));
-            if value <= 0. || (radius <= 0. && value < 1.) {
-                return Ok(());
+            for (t, tint) in [
+                (1., Color::SURFACE_SUBTLE),
+                (value, p.color.unwrap_or(c.accent)),
+            ] {
+                // 零值不留圆点，满环走无接缝的整圆。
+                if t <= 0. || (radius <= 0. && t < 1.) {
+                    continue;
+                }
+                if t >= 1. && !(round && p.gauge) {
+                    draw(self.ink(tint, c.opacity));
+                    continue;
+                }
+                // 按有效弧长插值，跳过缝隙。逆时针区间从终点起算。
+                let units = t * n;
+                let sweep = units.floor() * step + units.fract() * arc;
+                let start = if p.clockwise {
+                    p.start_angle + inset
+                } else {
+                    p.start_angle - inset - sweep
+                }
+                .rem_euclid(360.);
+                // 圆头和弧身重合处只合成一次透明度；不透明时省去整层。
+                let opacity = color(tint, c.opacity).a;
+                let brush = if round && opacity < 1. {
+                    dc.PushLayer(
+                        &D2D1_LAYER_PARAMETERS1 {
+                            contentBounds: rect(bounds),
+                            opacity,
+                            ..Default::default()
+                        },
+                        None,
+                    );
+                    self.ink(Color { a: 255, ..tint }, 1.)
+                } else {
+                    self.ink(tint, c.opacity)
+                };
+                let legacy = path.is_none() && p.start_angle == 0. && p.clockwise;
+                self.clip_arc(bounds, start, sweep, legacy, || draw(brush));
+                if round {
+                    for angle in [start, start + sweep] {
+                        let (sin, cos) = angle.to_radians().sin_cos();
+                        dc.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: Vector2::new(x + radius * sin, y - radius * cos),
+                                radiusX: stroke * 0.5,
+                                radiusY: stroke * 0.5,
+                            },
+                            brush,
+                        );
+                    }
+                    if opacity < 1. {
+                        dc.PopLayer();
+                    }
+                }
             }
-            let brush = self.ink(p.color.unwrap_or(c.accent), c.opacity);
-            if value >= 1. {
-                draw(brush);
-                return Ok(());
-            }
-            // 按有效弧长插值，跳过缝隙。逆时针区间换成从终点起算的顺时针区间。
-            let units = value * n;
-            let sweep = units.floor() * step + units.fract() * arc;
-            let mut start = if p.clockwise {
-                p.start_angle
-            } else {
-                p.start_angle - sweep
-            }
-            .rem_euclid(360.);
+        }
+        Ok(())
+    }
+
+    fn clip_arc(&self, r: Rect, mut start: f32, sweep: f32, legacy: bool, draw: impl Fn()) {
+        let dc = &self.dc;
+        let (x, y) = r.center();
+        let side = r.width.min(r.height);
+        // SAFETY: 裁剪与遮罩按逆序弹出，绘制期间不切换目标。
+        unsafe {
             let end = start + sweep;
             // 以竖直直径拆成至多三块。整半圆只需裁剪，部分半圆取起止半平面的交集。
-            let legacy = path.is_none() && p.start_angle == 0. && p.clockwise;
             while start < end {
                 let half = (start / 180.).floor();
                 let bounds = rect(Rect::new(
@@ -179,7 +205,7 @@ impl Painter {
                 if tail {
                     mask(end - 90., &self.ring_layers[1]);
                 }
-                draw(brush);
+                draw();
                 if tail {
                     dc.PopLayer();
                 }
@@ -192,6 +218,5 @@ impl Painter {
                 start = boundary;
             }
         }
-        Ok(())
     }
 }

@@ -272,7 +272,9 @@ fn round_dials_extend_both_ends_without_dots_or_double_ink() -> Result<()> {
                 render(false, true, value, scale)?.bgra == render(false, false, value, scale)?.bgra
             );
         }
-        for (gauge, value) in [(false, 0.25), (true, 0.5), (true, 1.)] {
+        // 先绘制平头仪表，圆头不能误用已缓存的固定开口。
+        render(true, false, 1., scale)?;
+        for (gauge, value) in [(false, 0.25), (false, 0.99), (true, 0.5), (true, 1.)] {
             let image = render(gauge, true, value, scale)?;
             let stride = image.width as usize;
             let top = image
@@ -292,6 +294,14 @@ fn round_dials_extend_both_ends_without_dots_or_double_ink() -> Result<()> {
                 assert!(at(16., 0.) > 120 && at(-5., -16.) > 120);
                 assert_eq!(at(-16., 0.) > 120, value == 1.);
                 assert_eq!(at(0., 11.), 0);
+            } else if value == 0.99 {
+                // 两个半圆交界处不能漏出背轨，重叠圆头也只能合成一次透明度。
+                assert!(at(0., 23.) > 120 && at(0., -23.) > 120);
+                assert!(image.bgra.as_chunks::<4>().0.iter().all(|p| p[0] <= 142));
+                // 125% 时右缘覆盖半个物理像素，不能只剩背轨。
+                if scale == 1.25 {
+                    assert!(at(28., 0.) > 45);
+                }
             } else {
                 // 四分之一圈的两端切线外仍有半径 5 的圆头，但不能填满方角。
                 assert!(at(-2., -23.) > 120 && at(23., 2.) > 120);
@@ -299,9 +309,6 @@ fn round_dials_extend_both_ends_without_dots_or_double_ink() -> Result<()> {
                 assert!(at(-23., 0.) < 60);
             }
         }
-        // 近满环时首尾重叠，半透明前景仍只能叠在背轨上一次。
-        let almost = render(false, true, 0.99, scale)?;
-        assert!(almost.bgra.as_chunks::<4>().0.iter().all(|p| p[0] <= 142));
     }
     Ok(())
 }
