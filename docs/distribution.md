@@ -14,7 +14,7 @@
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\package.ps1 -Unsigned -Installer
 ```
 
-仅有预览编译工具时须通过 `-RuntimeCab` 传入微软正式版 VC++ 14.51.36247 x64 安装缓存中的 `vcRuntimeMinimum_amd64\cab1.cab`。脚本核对固定摘要、CAB 和 DLL 的 Microsoft 签名。发布前在临时目录测试首装、覆盖和卸载，按[部署说明](../deploy/README.md)先传安装程序，最后切换升级清单。
+仅有预览编译工具时须通过 `-RuntimeCab` 传入微软正式版 VC++ 14.51.36247 x64 安装缓存中的 `vcRuntimeMinimum_amd64\cab1.cab`。脚本核对固定摘要、CAB 和 DLL 的 Microsoft 签名。发布前在临时目录测试首装、覆盖和卸载，按[升级协议](design/updates-and-store.md#应用升级)先上传安装程序和摘要，公网回读核对后再切换签名清单。
 
 ## 构建 Windows 11 x64 ZIP
 
