@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#b4d6ef">
+  <meta name="description" content="NodeLane Island 是为 Windows 11 x64 打造的桌面灵动岛。轻点展开音乐、计时和天气，拖开单独停放，靠近自然融合。">
+  <title>NodeLane Island · Windows 11 桌面灵动岛</title>
+  <link rel="icon" type="image/png" href="/island.png">
+  <link rel="stylesheet" href="island.css">
+  <script src="island.js" defer></script>
+  <script src="release.js" defer></script>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <symbol id="windows" viewBox="0 0 24 24" fill="currentColor" stroke="none"><path d="M2 2h9.3v9.3H2zm10.7 0H22v9.3h-9.3zM2 12.7h9.3V22H2zm10.7 0H22V22h-9.3z"/></symbol>
+      <symbol id="out" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+      <symbol id="down" viewBox="0 0 24 24"><path d="M12 4v16m-7-7 7 7 7-7"/></symbol>
+      <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></symbol>
+      <symbol id="github" viewBox="0 0 24 24" fill="currentColor" stroke="none"><path d="M12 .9a11.3 11.3 0 0 0-3.57 22c.57.1.77-.24.77-.55v-2.1c-3.14.68-3.8-1.34-3.8-1.34-.52-1.3-1.26-1.65-1.26-1.65-1.02-.7.08-.7.08-.7 1.14.08 1.73 1.17 1.73 1.17 1 1.74 2.65 1.25 3.3.96.1-.73.4-1.23.72-1.51-2.5-.28-5.14-1.25-5.14-5.58 0-1.23.44-2.24 1.16-3.03-.12-.28-.5-1.43.12-2.98 0 0 .95-.31 3.1 1.15a10.64 10.64 0 0 1 5.67 0c2.16-1.46 3.1-1.15 3.1-1.15.62 1.55.24 2.7.12 2.98.72.8 1.16 1.8 1.16 3.03 0 4.34-2.64 5.3-5.15 5.58.4.35.76 1.04.76 2.1v3.06c0 .31.21.66.78.55A11.3 11.3 0 0 0 12 .9Z"/></symbol>
+      <symbol id="music" viewBox="0 0 24 24"><path d="M8 17V5l12-2v12M8 9l12-2"/><ellipse cx="5" cy="18" rx="3" ry="2.5"/><ellipse cx="17" cy="16" rx="3" ry="2.5"/></symbol>
+      <symbol id="timer" viewBox="0 0 24 24"><circle cx="12" cy="13.6" r="8.4"/><path d="M9.5 2h5M12 5V2m0 12 3-4M18 7.5l1.8-2"/></symbol>
+      <symbol id="weather" viewBox="0 0 24 24"><path d="M6 20a4 4 0 0 1 0-8 6.1 6.1 0 0 1 11.8 1 3.5 3.5 0 1 1 .7 7zM14 7a4.1 4.1 0 0 1 6 4M16.5 2v1M22 4l-.9.9M11 4l.9.9"/></symbol>
+      <symbol id="headphones" viewBox="0 0 24 24"><path d="M3 17v-5a9 9 0 0 1 18 0v5"/><rect x="3" y="12" width="5" height="9" rx="2"/><rect x="16" y="12" width="5" height="9" rx="2"/></symbol>
+      <symbol id="play" viewBox="0 0 24 24" stroke="none" fill="currentColor"><path d="M5 5q0-4 3.5-2L21 10.2q3 1.8 0 3.6L8.5 21Q5 23 5 19Z"/></symbol>
+      <symbol id="pause" viewBox="0 0 24 24" stroke="none" fill="currentColor"><rect x="4.5" y="3" width="5.6" height="18" rx="1.6"/><rect x="14" y="3" width="5.6" height="18" rx="1.6"/></symbol>
+      <symbol id="skip" viewBox="0 0 24 24" stroke="none" fill="currentColor"><path d="M2 6q0-3.2 2.8-1.6L15 10.8q2 1.2 0 2.4L4.8 19.6Q2 21.2 2 18Z"/><rect x="17" y="4" width="4" height="16" rx="1.5"/></symbol>
+      <symbol id="speaker" viewBox="0 0 24 24"><path d="M3 9h4l5-5v16l-5-5H3z" fill="currentColor"/><path d="M16 9a5 5 0 0 1 0 6m3-9a9 9 0 0 1 0 12"/></symbol>
+      <symbol id="mute" viewBox="0 0 24 24"><path d="M3 9h4l5-5v16l-5-5H3z" fill="currentColor"/><path d="m16 10 5 5m0-5-5 5"/></symbol>
+      <symbol id="fold" viewBox="0 0 24 24"><path d="m5 15 7-7 7 7"/></symbol>
+      <symbol id="arrow" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+      <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="3"/><path d="M4 16a2 2 0 0 1-1-2V6a3 3 0 0 1 3-3h8a2 2 0 0 1 2 1"/></symbol>
+      <symbol id="sunny" viewBox="0 0 32 32" stroke="#ffd479" stroke-width="1.8"><circle cx="16" cy="16" r="8.5" fill="#ffc552"/><path d="M16 2v2m0 24v2M2 16h2m24 0h2M6 6l1.5 1.5m17 17L26 26M6 26l1.5-1.5m17-17L26 6"/></symbol>
+      <symbol id="cloudy" viewBox="0 0 32 32" stroke="none"><circle cx="11" cy="10" r="8" fill="#ffc552"/><path fill="white" d="M9 28a6 6 0 1 1 1-12 8 8 0 1 1 15 2 5 5 0 0 1 0 10Z"/></symbol>
+      <symbol id="rain" viewBox="0 0 32 32"><path fill="#d4ebff" stroke="none" d="M8 22a6 6 0 1 1 1-12 8 8 0 1 1 15 2 5 5 0 0 1 0 10Z"/><path stroke="#85d9ff" stroke-width="2.5" d="m10 25-2 4m9-4-2 4m9-4-2 4"/></symbol>
+    </defs>
+  </svg>
+  <a class="skip" href="#get">跳到获取 Island</a>
+  <main>
+    <section id="home" aria-labelledby="slogan">
+      <div class="scenery" aria-hidden="true">
+        <div class="sun"></div>
+        <svg class="flock" viewBox="0 0 176 68" fill="currentColor" stroke="none">
+          <path d="M7 44q8-2 12 4 3-8 11-9-7 4-10 12-5-6-13-7Z"/>
+          <path d="M56 17q11 1 16 7 2-7 12-9-9 5-12 12-5-6-16-10Z"/>
+          <path d="M93 46q5 1 8 4 1-5 8-6-6 3-8 8-2-4-8-6Z"/>
+          <path d="M130 28q5-1 9 3 2-5 8-6-6 3-8 8-4-4-9-5Z"/>
+        </svg>
+      </div>
+      <header>
+        <a class="brand" href="#home"><img src="/island.png" alt="" width="34" height="34">NodeLane Island</a>
+        <nav aria-label="站点导航">
+          <a class="wide" href="#liquid">液态交互</a>
+          <a class="wide" href="#plugins">插件</a>
+          <a href="https://github.com/Wy2926/nodelane-island" aria-label="GitHub 源码"><svg><use href="#github"/></svg><span class="wide">GitHub</span></a>
+          <a class="cta" href="#get">获取 Island<svg><use href="#down"/></svg></a>
+        </nav>
+      </header>
+      <div class="intro">
+        <div class="platform"><svg><use href="#windows"/></svg>Windows 11 <span>·</span> x64</div>
+        <h1 id="slogan">桌面上的灵动岛</h1>
+        <p>音乐、计时、天气与提醒，在屏幕顶端自然流转。</p>
+      </div>
+      <div class="theatre" role="region" aria-label="插件交互预览，使用示例数据">
+        <div class="water" aria-hidden="true"><i></i><i></i><i></i></div>
+        <div id="island">
+          <div class="anchor" aria-hidden="true">
+            <img class="art" src="echo0.webp" alt=""><span class="song">落日航线</span>
+            <span class="wave"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>
+          </div>
+          <div class="blob">
+            <div class="scene" id="player">
+              <button class="identity" aria-expanded="true">
+                <img class="art" src="echo0.webp" alt="" width="68" height="68">
+                <span><strong class="song">落日航线</strong><small>Island Radio</small></span>
+                <span class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>
+              </button>
+              <input type="range" id="seek" min="0" max="204" value="73" aria-label="播放进度">
+              <div class="times" aria-hidden="true"><span id="now">1:13</span><span id="duration">3:24</span></div>
+              <div class="controls">
+                <button id="sound" aria-label="打开声音"><svg><use href="#mute"/></svg></button>
+                <button id="prev" aria-label="上一首"><svg class="back"><use href="#skip"/></svg></button>
+                <button id="toggle" aria-label="暂停播放"><svg><use href="#pause"/></svg></button>
+                <button id="next" aria-label="下一首"><svg><use href="#skip"/></svg></button>
+                <button class="collapse" aria-label="收起正在播放"><svg><use href="#fold"/></svg></button>
+              </div>
+            </div>
+            <div class="scene" id="countdown" hidden>
+              <div class="row">
+                <button class="identity" aria-expanded="true">
+                  <span class="dial"><svg><use href="#timer"/></svg></span>
+                  <span><strong class="digits">25:00</strong><small id="phase">正在倒计时</small></span>
+                </button>
+                <button id="preset" aria-label="切换计时预设">25 分钟</button>
+              </div>
+              <div class="row actions"><button id="run">暂停</button><button id="reset">重置</button><button id="add">+1 分钟</button></div>
+            </div>
+            <div class="scene" id="forecast" hidden>
+              <div class="row">
+                <button class="identity" aria-expanded="true">
+                  <svg><use href="#cloudy"/></svg>
+                  <span><strong id="place"></strong><small id="condition"></small></span>
+                </button>
+                <button id="switch" aria-label="切换城市"><svg><use href="#arrow"/></svg></button>
+              </div>
+              <div class="row" id="hours"></div>
+            </div>
+            <div class="scene" id="alert" hidden>
+              <button class="identity" aria-expanded="true">
+                <span class="headset"><svg><use href="#headphones"/></svg></span>
+                <span><strong>蓝牙耳机</strong><small>已连接 · 示例设备</small></span>
+                <span class="battery" aria-label="电量 86%">86%</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="selector" role="group" aria-label="切换交互预览，支持左右方向键">
+        <button data-scene="player" aria-pressed="true"><svg><use href="#music"/></svg>音乐</button>
+        <button data-scene="countdown" aria-pressed="false"><svg><use href="#timer"/></svg>计时</button>
+        <button data-scene="forecast" aria-pressed="false"><svg><use href="#weather"/></svg>天气</button>
+        <button data-scene="alert" aria-pressed="false"><svg><use href="#headphones"/></svg>设备</button>
+      </div>
+      <a class="explore" href="#liquid">探索液态交互<svg><use href="#down"/></svg></a>
+      <button id="motion" aria-label="暂停动效" title="暂停动效"><svg><use href="#pause"/></svg></button>
+    </section>
+
+    <section id="liquid" class="wrap">
+      <div>
+        <h2>拖开，<br>再靠近。</h2>
+        <p>把计时器从音乐旁拖出来，停在顺手的位置。重新靠近时，两者之间会拉出一条液桥，松手就合为一体。</p>
+        <button id="separate" class="outline">试试分离</button>
+      </div>
+      <div class="playground" role="group" aria-label="拖动或点按任一单元，体验分离与融合">
+        <canvas aria-hidden="true"></canvas>
+        <button id="track" aria-label="分离正在播放">
+          <img class="art" src="echo0.webp" alt=""><span class="song">落日航线</span>
+          <span class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>
+        </button>
+        <button id="clock" aria-label="分离计时器"><svg><use href="#timer"/></svg><span class="digits">25:00</span></button>
+        <small>拖动或点按黑色胶囊</small>
+      </div>
+    </section>
+
+    <section id="plugins" class="wrap">
+      <div class="heading">
+        <h2>只装你需要的插件。</h2>
+        <p>打开「Island 插件与偏好」，在「发现」里按需安装。<br>哪些信息常驻，哪些提醒可以打断你，都由你决定。</p>
+      </div>
+      <dl>
+        <div><dt><svg><use href="#music"/></svg>正在播放</dt><dd>切歌、调音量，跟着同步歌词听</dd></div>
+        <div><dt><svg><use href="#timer"/></svg>计时器</dt><dd>切换预设，暂停或再加一分钟</dd></div>
+        <div><dt><svg><use href="#weather"/></svg>天气</dt><dd>切换城市，查看逐时气温和降水</dd></div>
+        <div><dt><svg><path d="M2 5h12M8 2v3m3 0q-1 8-9 12m2-9q2 5 7 7m1 6 5-13 5 13m-8-4h6"/></svg>划词翻译</dt><dd>选中文字，点光标旁的「译」</dd></div>
+        <div><dt><svg><use href="#headphones"/></svg>设备连接</dt><dd>蓝牙或音频设备连上、断开时提醒</dd></div>
+        <div><dt><svg><rect x="2" y="6" width="17" height="12" rx="3"/><path d="M22 10v4M6 10v4m4-4v4"/></svg>电池</dt><dd>接通电源时轻提示，低电量时提醒</dd></div>
+        <div><dt><svg><path d="M2 12h5l4-9 4 18 3-9h4"/></svg>资源占用</dt><dd>查看 CPU、GPU、内存和磁盘负载</dd></div>
+        <div><dt><svg><path d="M7 20V4L2 9m5-5 5 5m5-5v16l-5-5m5 5 5-5"/></svg>网络速度</dt><dd>查看实时上下行速度和流量统计</dd></div>
+        <div><dt><svg><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11a7 7 0 0 0 14 0m-7 7v4"/></svg>隐私指示</dt><dd>了解谁在使用麦克风或摄像头</dd></div>
+        <div><dt><svg><rect x="2" y="6" width="20" height="15" rx="4"/><path d="m7 2 4 4m6-4-4 4m-5 6v3m8-3v3"/></svg>哔哩哔哩</dt><dd>接收私信和互动提醒，查看未读</dd></div>
+        <div><dt><svg><path d="M21 11.5a9 9 0 0 1-9 9c-2 0-3-.2-4.6-1L3 21l1.5-4.5A9 9 0 1 1 21 11.5Z"/><path d="M8 11.5h8"/></svg>NodeSeek</dt><dd>跟进回复、私信和关键词新帖</dd></div>
+      </dl>
+    </section>
+
+    <section id="get">
+      <img src="/island.png" width="76" height="76" alt="">
+      <h2>NodeLane Island</h2>
+      <p>适用于 Windows 11 x64（Build 22000 及以上）</p>
+      <div id="release" hidden>
+        <a class="cta" id="installer"><svg><use href="#download"/></svg>下载安装程序</a>
+        <p id="info"></p>
+        <p>安装程序未做 Windows 代码签名。应用内更新使用 Ed25519 验签。</p>
+        <div class="digest"><span>SHA-256</span><code id="hash"></code>
+          <button id="copy-hash" aria-label="复制 SHA-256"><svg><use href="#copy"/></svg><span role="status">复制</span></button>
+        </div>
+        <details hidden><summary>版本说明</summary><p></p></details>
+      </div>
+      <div id="preview">
+        <a class="cta" href="#liquid"><svg><use href="#play"/></svg>体验液态交互</a>
+        <p role="status">在网页中试用桌面交互，或到 GitHub 查看源码。</p>
+      </div>
+      <footer class="wrap">
+        <a class="brand" href="#home">NodeLane Island <svg><use href="#fold"/></svg></a>
+        <a href="https://github.com/Wy2926/nodelane-island"><svg><use href="#github"/></svg>GitHub 源码 <svg><use href="#out"/></svg></a>
+      </footer>
+    </section>
+  </main>
+</body>
+</html>
