@@ -36,11 +36,13 @@ pub struct Release {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode {
+pub enum Mode<'a> {
     /// 随包初装：已有记录（包括已卸载）时跳过。
     Initial,
-    /// 用户确认的安装、更新或重试。
+    /// 用户确认的安装或重试。
     Manual,
+    /// 仅从选版时看到的发行包更新，不能把下载期间卸载的插件装回。
+    Update(&'a Release),
 }
 
 /// 记录自身就是初装标记。卸载后保留 ID，签名公钥只属于具体发行包。
@@ -90,6 +92,11 @@ pub fn install(
             ..Record::default()
         },
     };
+    if let Mode::Update(old) = mode
+        && record.current.as_ref() != Some(old)
+    {
+        return Err(io::Error::other("安装记录已变化，请刷新"));
+    }
     fs::create_dir_all(root)?;
     plain(root)?;
     let dir = folder(root, &release.id);

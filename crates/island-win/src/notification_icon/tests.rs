@@ -399,6 +399,78 @@ fn private_icon(
 }
 
 #[test]
+fn private_tray_accepts_only_local_packages_from_a_second_process() -> Result<(), Error> {
+    const DESKTOP: &str = "ISLAND_TEST_IMPORT_DESKTOP";
+    const PACKAGE: &str = r"C:\插件 目录\我的 🪟.ISLAND";
+    fn ready(name: &str) -> Result<crate::named_objects::Event, Error> {
+        crate::named_objects::Event::create(Some(&format!(r"Local\{name}.Ready")), true)
+    }
+    if let Ok(name) = std::env::var(DESKTOP) {
+        let ready = ready(&name)?;
+        // SAFETY: 子进程只加入父测试持有的私有桌面，不接触用户托盘。
+        let desktop = unsafe {
+            PrivateDesktop(Owned::new(OpenDesktopW(
+                &HSTRING::from(name),
+                Default::default(),
+                false,
+                GENERIC_ALL.0,
+            )?))
+        };
+        return desktop.enter(|| {
+            let forward =
+                |path: &str| crate::preferences::allow_activation(&ready, Some(path.as_ref()));
+            forward(PACKAGE)?;
+            for invalid in [
+                r"a.island",
+                r"C:a.island",
+                r"\\server\share\a.island",
+                r"\\?\C:\a.island",
+                r"\\.\pipe\a.island",
+                r"C:\a.txt:stream.island",
+                r"C:\com¹ .island",
+                r"C:\NUL\a.island",
+                "C:\\a\0.island",
+                r"C:\a.island.zip",
+            ] {
+                assert!(forward(invalid).is_err(), "{invalid:?}");
+            }
+            Ok(())
+        });
+    }
+    on_private_desktop(|desktop| {
+        let mut name = [0u16; 128];
+        // SAFETY: 私有桌面句柄在查询期间有效；名称含末尾 NUL，容量按字节传入。
+        let name = unsafe {
+            GetUserObjectInformationW(
+                HANDLE(desktop.0.0),
+                UOI_NAME,
+                Some(name.as_mut_ptr().cast()),
+                size_of_val(&name) as u32,
+                None,
+            )?;
+            PCWSTR(name.as_ptr()).to_string().unwrap()
+        };
+        let ready = ready(&name)?;
+        let child = std::process::Command::new(std::env::current_exe()?)
+            .arg("--exact")
+            .arg("notification_icon::tests::private_tray_accepts_only_local_packages_from_a_second_process")
+            .env(DESKTOP, name)
+            .stdout(std::process::Stdio::piped())
+            .spawn()?;
+        let (send, recv) = mpsc::channel();
+        let icon = private_icon(desktop, Vec::new, move |event| send.send(event).unwrap())?;
+        ready.signal()?;
+        let child = child.wait_with_output()?;
+        assert!(child.status.success(), "{child:?}");
+        assert_eq!(
+            recv.recv_timeout(TIMEOUT).unwrap(),
+            NotificationEvent::Import(PACKAGE.into())
+        );
+        icon.stop()
+    })
+}
+
+#[test]
 fn private_desktop_without_explorer_accepts_activation_and_stops_during_tracking()
 -> Result<(), Error> {
     on_private_desktop(private_menu)

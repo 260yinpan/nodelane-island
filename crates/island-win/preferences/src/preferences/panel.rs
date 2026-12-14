@@ -14,7 +14,10 @@ use gpui_component::{
 };
 use island_core::{
     activity::ChannelId,
-    prefs::{store::Action, window::Open},
+    prefs::{
+        store::Action,
+        window::{AppUpdate, Open},
+    },
 };
 use std::{collections::HashSet, sync::Arc};
 
@@ -68,6 +71,7 @@ pub(super) struct Panel {
     pub install_error: Option<(String, String)>,
     pub store_request: Option<(u64, Action)>,
     update_serial: u64,
+    install_serial: u64,
     pub market: Market,
     message: Option<(String, Task<()>)>,
     #[cfg(test)]
@@ -137,6 +141,7 @@ impl Panel {
             install_error: None,
             store_request: None,
             update_serial: 0,
+            install_serial: 0,
             market: Market::new(window, cx),
             message: None,
             #[cfg(test)]
@@ -201,7 +206,9 @@ impl Panel {
     }
 
     pub fn post(&mut self, command: Command, cx: &mut Context<Self>) -> Option<u64> {
-        let update = matches!(command, Command::CheckUpdate | Command::DownloadUpdate(_));
+        let install = matches!(command, Command::InstallUpdate(_));
+        let update =
+            install || matches!(command, Command::CheckUpdate | Command::DownloadUpdate(_));
         if update && self.update_busy() {
             return None;
         }
@@ -217,7 +224,10 @@ impl Panel {
         };
         let request = match &command {
             Command::Store(action) if !action.quiet() => {
-                if self.store_busy() {
+                // 已运行的宿主可能还在检查更新；接受外部导入，先显示读取状态。
+                if self.store_request.is_some()
+                    || self.snapshot.store.busy && !matches!(action, Action::Import(_))
+                {
                     return None;
                 }
                 Some(action.clone())
@@ -234,6 +244,9 @@ impl Panel {
             .ok()?;
         if update {
             self.update_serial = serial;
+            if install {
+                self.install_serial = serial;
+            }
             cx.notify();
         }
         if let Some(id) = discrete {
@@ -241,7 +254,7 @@ impl Panel {
             cx.notify();
         }
         if let Some(action) = request {
-            if matches!(action, Action::Install(_)) {
+            if matches!(action, Action::Install(_) | Action::UpdateAll(_)) {
                 // 全局提示只跟随本次安装；其他票据的错误仍由各自的卡片展示。
                 self.install_error = None;
             }
@@ -257,8 +270,13 @@ impl Panel {
     }
 
     pub fn update_busy(&self) -> bool {
-        // 宿主接收命令前也要拦住连击，回执后以后台检查或下载状态为准。
+        // 宿主接收命令前也要拦住连击，回执后以后台任务状态为准。
         self.update_serial > self.received || self.snapshot.environment.update.busy()
+    }
+
+    pub fn installing(&self) -> bool {
+        self.install_serial > self.received
+            || matches!(self.snapshot.environment.update, AppUpdate::Installing)
     }
 
     pub fn completed(&mut self, message: String, cx: &mut Context<Self>) {
@@ -396,6 +414,10 @@ impl Panel {
             self.ready = true;
             let previous = self.snapshot.store.clone();
             self.snapshot = Arc::new(next);
+            // 安装期间重开窗口也停在「关于」，避免宿主退出时丢失新草稿。
+            if self.installing() {
+                self.page = Page::About;
+            }
             if self.draft().is_none() {
                 self.cancel_sent = None;
             }
@@ -453,6 +475,13 @@ impl Panel {
                         None
                     }
                     Action::RemoveSource(_) => Some("已移除插件源".into()),
+                    Action::UpdateAll(tickets)
+                        if tickets
+                            .iter()
+                            .all(|t| !catalog.updates.iter().any(|i| i.ticket == *t)) =>
+                    {
+                        Some(format!("已更新 {} 个插件", tickets.len()))
+                    }
                     Action::Refresh | Action::Filter(None)
                         if catalog.offline.is_empty() && catalog.check_errors.is_empty() =>
                     {
@@ -505,7 +534,7 @@ impl Panel {
                 });
             let item = Button::new(label)
                 .ghost()
-                .disabled(self.leaving.is_some())
+                .disabled(self.leaving.is_some() || self.installing())
                 .toggled(selected)
                 .accessibility_label(label)
                 .w_full()

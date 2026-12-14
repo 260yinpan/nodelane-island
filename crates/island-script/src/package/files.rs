@@ -13,7 +13,8 @@ use windows::Win32::{
     Foundation::HANDLE,
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, GetFileInformationByHandle,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        GetFileInformationByHandle,
     },
 };
 
@@ -81,21 +82,31 @@ fn reparse(meta: &fs::Metadata) -> bool {
     meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
 }
 
-/// 打开目录本身，不跟随重解析点；持有句柄期间禁止改名、替换和写入重解析数据。
 pub(super) fn directory(path: &Path) -> Result<File, Error> {
+    lock_directory(path, false)
+}
+
+/// 不跟随重解析点，禁止改名和替换；仅向目录内原子发布文件时允许共享写入。
+pub fn lock_directory(path: &Path, publishing: bool) -> Result<File, Error> {
+    let share = if publishing {
+        FILE_SHARE_READ | FILE_SHARE_WRITE
+    } else {
+        FILE_SHARE_READ
+    };
     let file = File::options()
         .read(true)
         .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
-        .share_mode(FILE_SHARE_READ.0)
+        .share_mode(share.0)
         .open(path)?;
     let meta = file.metadata()?;
     if !meta.is_dir() || reparse(&meta) {
-        return Err(Error::Invalid("插件目录无效或包含重解析点"));
+        return Err(Error::Invalid("目录无效或包含重解析点"));
     }
     Ok(file)
 }
 
-pub(super) fn read_file(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, Error> {
+/// 打包和应用更新共用只读锁；按句柄验证，路径上的链接不能冒充普通文件。
+pub fn lock_file(path: &Path) -> Result<Option<File>, Error> {
     let file = File::options()
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
@@ -109,6 +120,14 @@ pub(super) fn read_file(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, Erro
     if reparse(&meta) || !meta.is_file() || info.nNumberOfLinks != 1 {
         return Ok(None);
     }
+    Ok(Some(file))
+}
+
+pub(super) fn read_file(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, Error> {
+    let Some(file) = lock_file(path)? else {
+        return Ok(None);
+    };
+    let meta = file.metadata()?;
     if meta.len() > limit {
         return Err(Error::Invalid("插件文件超过大小限制"));
     }

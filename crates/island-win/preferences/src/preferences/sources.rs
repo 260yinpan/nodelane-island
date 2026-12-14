@@ -16,6 +16,12 @@ pub(super) struct Sources {
     primary: OnceCell<FocusHandle>,
 }
 
+impl Sources {
+    pub fn editing(&self) -> bool {
+        self.draft.is_some()
+    }
+}
+
 struct Draft {
     previous: Option<Source>,
     name: Entity<InputState>,

@@ -1,4 +1,4 @@
-use crate::{Error, native::Apartment};
+use crate::{Error, named_objects::Event, native::Apartment};
 use std::{
     ffi::OsString,
     os::windows::ffi::OsStringExt,
@@ -6,19 +6,54 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{MAX_PATH, RPC_E_CHANGED_MODE},
-        System::SystemInformation::GetSystemDirectoryW,
+        Foundation::{MAX_PATH, RPC_E_CHANGED_MODE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        System::{SystemInformation::GetSystemDirectoryW, Threading::WaitForMultipleObjects},
         UI::{
-            Shell::{SE_ERR_ASSOCINCOMPLETE, SE_ERR_NOASSOC, ShellExecuteW},
+            Shell::{
+                SE_ERR_ASSOCINCOMPLETE, SE_ERR_NOASSOC, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
+                SHELLEXECUTEINFOW, ShellExecuteExW, ShellExecuteW,
+            },
             WindowsAndMessaging::SW_SHOWNORMAL,
         },
     },
-    core::{HSTRING, PCWSTR, w},
+    core::{HSTRING, Owned, PCWSTR, w},
 };
 
 /// Opens a file or directory with its registered Shell open verb.
 pub fn open_path(path: &Path) -> Result<(), Error> {
     check(shell_open(&shell_path(path)?, None)?)
+}
+
+/// 在后台线程经 Shell 启动，保留 Windows 来源检查。只在子进程确认接手后返回成功。
+pub fn launch_and_wait_ready(path: &Path, args: &str, ready: &Event) -> Result<(), Error> {
+    let _apartment = Apartment::init()?;
+    let file = shell_path(path)?;
+    let args = HSTRING::from(args);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: w!("open"),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(args.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    // SAFETY: 参数与路径分离，均在同步启动期间有效；进程句柄由调用者关闭。
+    unsafe { ShellExecuteExW(&mut info)? };
+    if info.hProcess.is_invalid() {
+        return Err(Error::Check("未能启动安装程序"));
+    }
+    // SAFETY: Shell 交回独占句柄；进程和握手事件在等待期间都存活。
+    let status = unsafe {
+        let process = Owned::new(info.hProcess);
+        WaitForMultipleObjects(&[*process, ready.handle()], false, 30_000)
+    };
+    match status {
+        s if s.0 == WAIT_OBJECT_0.0 + 1 => Ok(()),
+        WAIT_TIMEOUT => Err(Error::Check("等待安装程序就绪超时")),
+        WAIT_FAILED => Err(windows::core::Error::from_thread().into()),
+        _ => Err(Error::Check("安装程序已取消或提前退出")),
+    }
 }
 
 /// Opens a text file with its registered handler, falling back to the system

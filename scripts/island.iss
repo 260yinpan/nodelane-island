@@ -26,6 +26,7 @@ WizardStyle=modern
 Compression=lzma2
 SolidCompression=yes
 RestartApplications=no
+ChangesAssociations=yes
 
 [Languages]
 Name: "zh"; MessagesFile: "{#Chinese}"
@@ -63,8 +64,17 @@ Source: "{#Payload}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
 [Icons]
 Name: "{autoprograms}\Island"; Filename: "{app}\island.exe"
 
+[Registry]
+; 仅补空缺的默认关联；Windows 中已选定的打开方式优先。
+Root: HKCU; Subkey: "Software\Classes\.island"; ValueType: string; ValueData: "NodeLane.Island.Plugin"; Flags: createvalueifdoesntexist uninsdeletekeyifempty
+Root: HKCU; Subkey: "Software\Classes\.island\OpenWithProgids"; ValueType: string; ValueName: "NodeLane.Island.Plugin"; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKCU; Subkey: "Software\Classes\NodeLane.Island.Plugin"; ValueType: string; ValueData: "Island Plugin"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\NodeLane.Island.Plugin\DefaultIcon"; ValueType: string; ValueData: """{app}\island.exe"",0"
+Root: HKCU; Subkey: "Software\Classes\NodeLane.Island.Plugin\shell\open\command"; ValueType: string; ValueData: """{app}\island.exe"" ""%1"""
+
 [Run]
 Filename: "{app}\island.exe"; Description: "{cm:LaunchProgram,Island}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\island.exe"; Flags: nowait; Check: InAppUpdate
 
 [Code]
 const
@@ -135,24 +145,70 @@ begin
     or SameText(Copy(Data, 1, Length(Dir)), Dir));
 end;
 
-function PrepareToInstall(var NeedsRestart: Boolean): String;
-var
-  Dir, Path, Previous: String;
+function InAppUpdate: Boolean;
 begin
-  { 写入前统一复核向导和静默 /DIR。跨目录升级会留下仍能删除新注册的卸载程序。 }
-  Result := CustomMessage('BadDir');
-  Dir := WizardDirValue;
+  Result := ExpandConstant('{param:ISLANDUPDATE|}') <> '';
+end;
+
+function ValidDestination(Dir: String): Boolean;
+var
+  Path, Previous: String;
+begin
+  Result := False;
   Path := VolumePath(Dir);
   if not PlainDirectory(Dir + '\plugins') or not PlainDirectory(ExpandConstant(Roaming))
     or not PlainDirectory(ExpandConstant(LocalData + '\shadow'))
     or Overlaps(Path, Roaming) or Overlaps(Path, LocalData) then Exit;
-  if RegKeyExists(HKCU, AppKey) then begin
+  if InAppUpdate or RegKeyExists(HKCU, AppKey) then begin
     { 上次路径可能已被其他程序复用，不能只凭注册表放行覆盖。 }
     if not RegQueryStringValue(HKCU, AppKey, 'Inno Setup: App Path', Previous)
       or (Previous <> Dir) or not FileExists(Dir + '\island.exe')
       or not FileExists(Dir + '\lua51.dll') or not FileExists(Dir + '\manifest.json') then Exit;
   end else if DirExists(Dir) and (IsEmptyDirectory(Dir) = 0) then Exit;
-  Result := '';
+  Result := True;
+end;
+
+function OpenHost(Access: Cardinal; Inherit: Integer; PID: Cardinal): Cardinal;
+  external 'OpenProcess@kernel32.dll stdcall setuponly';
+function OpenReady(Access: Cardinal; Inherit: Integer; Name: String): Cardinal;
+  external 'OpenEventW@kernel32.dll stdcall setuponly';
+function SignalReady(Handle: Cardinal): Integer;
+  external 'SetEvent@kernel32.dll stdcall setuponly';
+function WaitForHost(Handle, Millis: Cardinal): Cardinal;
+  external 'WaitForSingleObject@kernel32.dll stdcall setuponly';
+function HostExitCode(Handle: Cardinal; var Code: Cardinal): Integer;
+  external 'GetExitCodeProcess@kernel32.dll stdcall setuponly';
+procedure CloseObject(Handle: Cardinal);
+  external 'CloseHandle@kernel32.dll stdcall setuponly';
+
+<event('InitializeSetup')>
+function WaitForIsland: Boolean;
+var
+  Attempt: String;
+  Host, Ready, Code: Cardinal;
+begin
+  Result := not InAppUpdate;
+  if Result then Exit;
+  Attempt := ExpandConstant('{param:ISLANDUPDATE|}');
+  if not WizardSilent or not ValidDestination(ExpandConstant('{param:DIR|}')) then Exit;
+  { Inno 在 InitializeSetup 后检查 AppMutex。先持有进程句柄再通知宿主退出，
+    最多等 30 秒供插件卸载与配置落盘；失败或超时均不覆盖程序。 }
+  Host := OpenHost($101000, 0, StrToIntDef(Copy(Attempt, 1, Pos('.', Attempt) - 1), 0));
+  if Host = 0 then Exit;
+  Ready := OpenReady(2, 0, 'Local\Island.Update.' + Attempt);
+  if Ready <> 0 then begin
+    Result := (SignalReady(Ready) <> 0) and (WaitForHost(Host, 30000) = 0)
+      and (HostExitCode(Host, Code) <> 0) and (Code = 0);
+    CloseObject(Ready);
+  end;
+  CloseObject(Host);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  { 宿主退出后，在写入前统一复核向导和静默 /DIR。 }
+  if ValidDestination(WizardDirValue) then Result := ''
+  else Result := CustomMessage('BadDir');
 end;
 
 { Windows 任务对话框提供默认未选中的验证框，取消、关闭或创建失败均中止卸载。 }
@@ -307,9 +363,15 @@ var
   Ok: Boolean;
   Command: String;
 begin
-  if (Step = usUninstall) and not CurrentInstallation then begin
-    Warn('NotCurrent', UninstallSilent);
-    Abort;
+  if Step = usUninstall then begin
+    if not CurrentInstallation then begin
+      Warn('NotCurrent', UninstallSilent);
+      Abort;
+    end;
+    { 不删除安装后用户改选的其他打开方式。 }
+    if RegQueryStringValue(HKCU, 'Software\Classes\.island', '', Command)
+      and (Command = 'NodeLane.Island.Plugin') then
+      RegDeleteValue(HKCU, 'Software\Classes\.island', '');
   end;
   if Step <> usPostUninstall then Exit;
   if RegQueryStringValue(HKCU, RunKey, 'Island', Command)

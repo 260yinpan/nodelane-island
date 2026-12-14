@@ -22,8 +22,8 @@ pub use app::run;
 pub use keyboard::HotkeyStatus;
 pub use mailbox::InputSender;
 pub use notification_icon::{
-    NotificationActivation, NotificationEvent, NotificationIcon, NotificationMenuItem, open_path,
-    open_text_file,
+    NotificationActivation, NotificationEvent, NotificationIcon, NotificationMenuItem,
+    launch_and_wait_ready, open_path, open_text_file,
 };
 #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
 pub use {

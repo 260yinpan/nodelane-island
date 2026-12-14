@@ -138,7 +138,7 @@ impl Arbiter {
         &mut self,
         layout: &Arc<Layout>,
         visible: impl FnOnce() -> bool,
-    ) {
+    ) -> Option<Arc<str>> {
         if let Some(Owner::Alert(id)) = &self.decision.expanded
             && let Some(a) = self.alerts.iter_mut().find(|a| a.snapshot.id == *id)
             && !a.shown.as_ref().is_some_and(|old| Arc::ptr_eq(old, layout))
@@ -146,8 +146,13 @@ impl Arbiter {
             && !id.id.starts_with(PREVIEW_ALERT_PREFIX)
             && visible()
         {
-            a.shown = Some(layout.clone());
+            // 宿主只需要首次呈现回执，重排、抢占后恢复都不重复报告。
+            if a.shown.replace(layout.clone()).is_none() && id.plugin.as_ref() == HOST_ALERT_CHANNEL
+            {
+                return Some(id.id.clone());
+            }
         }
+        None
     }
 
     pub(crate) fn mark_adjusted(&mut self, owner: &Owner) {

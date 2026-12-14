@@ -12,7 +12,7 @@ use island_core::{
     },
     prefs::{PreviewResponse, PreviewUnavailable},
     stage::Input,
-    view::{TextStyle, View},
+    view::{TextStyle, View, Width},
 };
 use std::{
     collections::{HashMap, VecDeque, hash_map},
@@ -40,18 +40,26 @@ pub(crate) fn next_revision() -> u64 {
         .expect("exhausted all publication revisions")
 }
 
-/// Build a banner on the reserved host Channel. Reusing a host-local id updates that Alert.
-pub fn host_banner(id: &str, message: &str) -> HostCommand {
-    let mut snapshot = banner_snapshot(id, message, None);
+/// 宿主专用 Channel。同一 id 更新原 Alert；按钮的 Key 独立标识动作。
+pub fn host_alert(id: &str, expanded: ExpandedViews) -> HostCommand {
+    let mut snapshot = banner_snapshot(id, expanded);
     snapshot.revision = next_revision();
     HostCommand::Alert(snapshot)
 }
 
+pub fn host_banner(id: &str, message: &str) -> HostCommand {
+    host_alert(
+        id,
+        ExpandedViews {
+            center: Some(View::text(message, TextStyle::Label)),
+            ..Default::default()
+        },
+    )
+}
+
 /// 宿主诊断动作的目标独立于 Alert id；空目标表示打开宿主诊断入口。
 pub fn diagnostic_banner(id: &str, plugin: &str, message: &str) -> HostCommand {
-    let mut snapshot = banner_snapshot(id, message, Some(plugin));
-    snapshot.revision = next_revision();
-    HostCommand::Alert(snapshot)
+    host_alert(id, diagnostic_views(plugin, message))
 }
 
 /// 试发沿用插件的 Channel 和 Arbiter 策略，不复用业务 Alert 的身份或回调。
@@ -65,14 +73,19 @@ pub fn preview_alert(plugin: &str, channel: &str, response: PreviewResponse) -> 
     HostCommand::Alert(Box::new(snapshot))
 }
 
-fn banner_snapshot(id: &str, message: &str, target: Option<&str>) -> Box<AlertSnapshot> {
+fn diagnostic_views(plugin: &str, message: &str) -> ExpandedViews {
+    let mut button = View::button(View::text("查看与处理", TextStyle::Label)).key(plugin);
+    button.common.frame.width = Width::Fill;
+    ExpandedViews {
+        center: Some(View::text(message, TextStyle::Label)),
+        bottom: Some(button),
+        ..Default::default()
+    }
+}
+
+fn banner_snapshot(id: &str, expanded: ExpandedViews) -> Box<AlertSnapshot> {
     let views = ActivityViews {
-        expanded: ExpandedViews {
-            center: Some(View::text(message, TextStyle::Label)),
-            bottom: target
-                .map(|plugin| View::button(View::text("查看与处理", TextStyle::Label)).key(plugin)),
-            ..Default::default()
-        },
+        expanded,
         ..Default::default()
     };
     let mut snapshot = AlertSnapshot::new(AlertId::new(HOST_ALERT_CHANNEL, id), views);
@@ -771,8 +784,7 @@ impl Sender {
         let count = episodes.end - episodes.start;
         let last = banner_snapshot(
             &watchdog_id(handle, episodes.end - 1),
-            &format!("插件 {plugin} 已有 2 秒未返回消息泵"),
-            Some(plugin),
+            diagnostic_views(plugin, &format!("插件 {plugin} 已有 2 秒未返回消息泵")),
         );
         let mut q = out.queue.lock().expect("outbox lock");
         if q.closed || self.retired.load(Ordering::Acquire) {

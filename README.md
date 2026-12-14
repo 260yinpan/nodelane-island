@@ -4,7 +4,7 @@ Windows 11 上的灵动岛。把天气、网速、翻译和其他插件放在桌
 
 **[官网下载](https://island.nodelane.net/)** · [安装与升级](docs/distribution.md) · [插件商店](https://island.nodelane.net/#plugins)
 
-安装后点击系统托盘的黑白 **N**，在「插件 → 发现」安装插件。在「岛与环境」调整缩放，在「关于」查看版本和检查更新。
+安装后点击系统托盘的黑白 **N**，在「插件 → 发现」安装插件，在「岛与环境」调整缩放。启动时发现新版会提醒一次，点击「查看更新」或进入「关于」下载，安装版可「立即重启并安装」。
 
 ## 构建与自检
 
@@ -30,13 +30,15 @@ Dock 的[更多](docs/design/visual-and-motion.md#31-dock-按需唤出与更多)
 cargo build --release --locked -p island -p island-preferences --bin island --bin island-preferences
 ```
 
-`island.exe` 仅支持无参数启动或 `--stats`（帧统计覆盖层）。同目录放置 `lua51.dll` 和同一构建的 `island-preferences.exe`。后者仅在打开偏好时启动，关窗退出。
+`island.exe` 支持无参数启动、`--stats`（帧统计覆盖层）或传入一个本机 `.island` 文件的绝对路径。同目录放置 `lua51.dll` 和同一构建的 `island-preferences.exe`。后者仅在打开偏好时启动，关窗退出。
 
 ## 安装与更新插件
 
 正式模式只按安装记录加载受管插件。发行包默认不带插件；发行方可通过 [`-Plugins`](docs/distribution.md#构建输入) 随附本地签名包，仅首次导入，卸载后不会自动装回。
 
-在「[Island 插件与偏好](docs/design/preferences.md) → 插件」管理[插件源](docs/design/updates-and-store.md#插件商店)，从「发现」安装，或在「已安装」导入本地 `.island`。宿主自动检查所有已安装插件，在「可更新」逐项更新。
+在「[Island 插件与偏好](docs/design/preferences.md) → 插件」管理[插件源](docs/design/updates-and-store.md#插件商店)。可在「已安装」导入本地 `.island`，安装版也可直接双击文件，查看详情后确认安装。
+
+启动时自动检查已安装插件。在「可更新」可逐项或全部更新；搜索或筛选来源后只更新匹配项。「启动时自动更新」默认关闭，开启后从下次启动起自动更新签名公钥不变、兼容且无冲突的插件。
 
 安装记录原子替换后，新版立即生效并热重载，停用或 Safe Mode 状态保留。替换前出错会显示原因，旧版继续运行；新版初始化失败则保留新版，可在「已安装」的插件详情查看诊断并重载。
 

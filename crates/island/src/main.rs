@@ -26,6 +26,7 @@ use anyhow::{Result, bail};
 
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
+    let single = args.len() == 1;
     let mut stats = false;
     #[cfg(any(debug_assertions, feature = "dev-tools"))]
     let mut development = None;
@@ -34,6 +35,9 @@ fn main() -> Result<()> {
     #[cfg(any(debug_assertions, feature = "dev-tools"))]
     let (mut demo, mut test, mut spike, mut smoke) = (false, false, false, smoke::Smoke::default());
     while let Some(arg) = args.next().as_deref() {
+        if single && island_win::preferences::is_package_path(arg.as_ref()) {
+            return plugins::run(false, None, Some(arg.into()));
+        }
         if arg == "--stats" {
             stats = true;
             continue;
@@ -119,5 +123,5 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
-    plugins::run(stats, development)
+    plugins::run(stats, development, None)
 }

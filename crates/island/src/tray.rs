@@ -59,6 +59,7 @@ fn menu(paused: bool, mode: Mode) -> Vec<NotificationMenuItem> {
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
     Preferences,
+    Import(PathBuf),
     ReloadAll,
     VisibilityChanged,
 }
@@ -141,6 +142,7 @@ impl Tray {
             NotificationEvent::Activate | NotificationEvent::Menu(PREFERENCES) => {
                 action(Action::Preferences)
             }
+            NotificationEvent::Import(path) => action(Action::Import(path)),
             NotificationEvent::Menu(RELOAD) => action(Action::ReloadAll),
             NotificationEvent::Menu(PAUSE) => {
                 self.update_paused(|paused| !paused)?;
@@ -162,6 +164,7 @@ pub(crate) fn start(
     let menu_state = tray.clone();
     let action = move |action| match action {
         Action::Preferences => Ok(window.open(Target::Home)?),
+        Action::Import(path) => Ok(window.open(Target::Import(path))?),
         Action::ReloadAll => reload_all(),
         Action::VisibilityChanged => {
             window.refresh();

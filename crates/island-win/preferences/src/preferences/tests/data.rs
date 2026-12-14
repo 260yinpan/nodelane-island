@@ -312,6 +312,18 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
             let store = Arc::make_mut(&mut s.store);
             store.detail = store.items.iter().find(|i| i.id == *id).cloned();
         }
+        Command::Store(Action::Import(path)) => {
+            let store = Arc::make_mut(&mut s.store);
+            let mut item = store.items.last().unwrap().clone();
+            item.source = path.file_name().unwrap().to_string_lossy().into_owned();
+            item.sources.clear();
+            item.downloads = None;
+            store.detail = Some(item);
+        }
+        Command::Store(Action::AutoUpdate(on)) => Arc::make_mut(&mut s.store).auto_update = *on,
+        Command::InstallUpdate(_) => {
+            s.environment.update = island_core::prefs::window::AppUpdate::Installing
+        }
         Command::Store(Action::CloseDetail) => Arc::make_mut(&mut s.store).detail = None,
         Command::Store(Action::SaveSource { source, .. }) => {
             let store = Arc::make_mut(&mut s.store);

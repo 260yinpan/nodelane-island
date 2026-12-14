@@ -72,6 +72,31 @@ fn click(h: &mut Host, prefix: &str) {
 }
 
 #[test]
+fn host_receives_one_receipt_only_after_visible_ink() {
+    use island_core::activity::HOST_ALERT_CHANNEL;
+    let mut h = Host::new(false);
+    let mut a = message(HOST_ALERT_CHANNEL, "更新");
+    a.channel = HOST_ALERT_CHANNEL.into();
+    h.input(Input::Hidden(true));
+    publish(&mut h, a.clone());
+    h.ticks(60);
+    h.input(Input::Hidden(false));
+    publish(&mut h, a);
+    assert!(
+        !h.stage
+            .drain_events()
+            .any(|e| matches!(e, StageEvent::HostAlertShown(_)))
+    );
+    h.ticks(100);
+    let mut receipts = h.stage.drain_events().filter_map(|e| match e {
+        StageEvent::HostAlertShown(id) => Some(id),
+        _ => None,
+    });
+    assert_eq!(receipts.next().as_deref(), Some("reused"));
+    assert!(receipts.next().is_none());
+}
+
+#[test]
 fn only_presented_unhandled_timeouts_are_collected_and_outcomes_are_unchanged() {
     let mut h = Host::new(false);
     h.input(Input::IdleVisible(false));

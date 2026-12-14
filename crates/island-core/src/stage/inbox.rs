@@ -54,7 +54,7 @@ impl<M: TextMeasurer> Stage<M> {
         let Some(body) = self.bodies.iter().find(|b| b.id == CARD) else {
             return;
         };
-        self.arbiter.record_alert_frame(&slot.layout, || {
+        if let Some(id) = self.arbiter.record_alert_frame(&slot.layout, || {
             let mut visible = false;
             self.content.draw(body, self.reduced, |c| {
                 visible |= *c.owner == slot.owner
@@ -62,7 +62,9 @@ impl<M: TextMeasurer> Stage<M> {
                     && body.contour(self.reduced).sdf(c.rect.midpoint()) <= 0.;
             });
             visible
-        });
+        }) {
+            self.events.push(StageEvent::HostAlertShown(id));
+        }
     }
 
     pub(super) fn inbox_entry(&mut self, anchor: Anchor) -> Option<Arc<Layout>> {

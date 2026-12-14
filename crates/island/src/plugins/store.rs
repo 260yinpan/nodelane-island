@@ -5,7 +5,7 @@ mod source;
 #[cfg(test)]
 mod tests;
 
-use crate::config_writer::ConfigWriter;
+use crate::config_writer::{ConfigEdit, ConfigWriter};
 use anyhow::{Context, Result, ensure};
 use island::feed::{self, Feed};
 use island_core::{
@@ -42,7 +42,7 @@ pub(super) fn bootstrap(config: &ConfigWriter) -> Result<()> {
 // 随包初装和用户新装都只清除同 ID 的停用覆盖，保留设置和渠道；更新不调用。
 fn enable_new(config: &ConfigWriter, id: &str) -> Result<()> {
     config
-        .submit(vec![crate::config_writer::ConfigEdit::new(
+        .submit(vec![ConfigEdit::new(
             &["plugins", id, "enabled"],
             None,
             None,
@@ -53,6 +53,7 @@ fn enable_new(config: &ConfigWriter, id: &str) -> Result<()> {
 enum Request {
     Action(Action),
     Sync,
+    Drained(mpsc::Sender<()>),
     Stop,
 }
 
@@ -81,6 +82,7 @@ impl Service {
         config: &Arc<ConfigWriter>,
         supervisor: &Supervisor,
         bootstrap: Result<()>,
+        normal_start: bool,
     ) -> Result<Self> {
         let mut state = State::new(routes, config, supervisor.refresher())?;
         let shared = state.shared.clone();
@@ -90,9 +92,17 @@ impl Service {
             .spawn(move || {
                 let _ = fs::create_dir_all(&state.cache);
                 let result = state.sync().and_then(|_| {
-                    state.publish(true, None);
-                    state.check(false);
-                    bootstrap
+                    // 双击冷启动只读本机记录，不能让慢源把导入确认挡在网络请求后。
+                    if normal_start {
+                        state.publish(true, None);
+                        state.check(false);
+                    }
+                    bootstrap?;
+                    // 开发目录、隔离自检和双击导入也会启动商店，只有正常启动才自动更新。
+                    if normal_start && state.auto_update {
+                        state.update_all(None)?;
+                    }
+                    Ok(())
                 });
                 state.finish(result);
                 while let Ok(request) = rx.recv() {
@@ -101,6 +111,9 @@ impl Service {
                     }
                     match request {
                         Request::Stop => break,
+                        Request::Drained(done) => {
+                            let _ = done.send(());
+                        }
                         Request::Sync => {
                             state.shared.syncing.store(false, Ordering::Release);
                             match state.sync() {
@@ -182,6 +195,15 @@ impl Service {
             self.shared.syncing.store(false, Ordering::Release);
         }
     }
+
+    // 和商店操作共用串行队列，连不占 busy 的图片请求也必须在安装握手前结束。
+    pub fn drained(&self) -> Result<mpsc::Receiver<()>> {
+        let (done, wait) = mpsc::channel();
+        self.tx
+            .try_send(Request::Drained(done))
+            .map_err(|_| anyhow::anyhow!("商店正忙，请稍后重试"))?;
+        Ok(wait)
+    }
 }
 
 impl Drop for Service {
@@ -208,6 +230,7 @@ struct State {
     root: PathBuf,
     cache: PathBuf,
     sources: Vec<Source>,
+    auto_update: bool,
     origins: BTreeMap<String, Origin>,
     records: BTreeMap<String, Record>,
     query: Option<String>,
@@ -234,6 +257,7 @@ impl State {
             cache: root.with_file_name("store-cache"),
             root,
             sources: vec![],
+            auto_update: false,
             origins: BTreeMap::new(),
             records: BTreeMap::new(),
             query: None,
@@ -267,8 +291,9 @@ impl State {
     }
 
     fn sync(&mut self) -> Result<bool> {
-        let changed = self.records()?;
-        let sources = source::load(&self.config)?;
+        let (sources, auto_update) = source::load(&self.config)?;
+        let changed = self.records()? || self.auto_update != auto_update;
+        self.auto_update = auto_update;
         if sources == self.sources {
             return Ok(changed);
         }
@@ -361,6 +386,7 @@ impl State {
             filter: self.filter.clone(),
             items,
             updates,
+            auto_update: self.auto_update,
             managed,
             detail: self.detail.as_ref().map(|d| decorate(d.item.clone())),
             last_install: self.last_install.clone(),
@@ -421,15 +447,21 @@ impl State {
         let bytes = feed
             .download(&r.id, &r.version)
             .with_context(|| format!("从「{}」下载失败", candidate.source.name))?;
+        ensure!(!self.shared.stopping.load(Ordering::Acquire), "商店已关闭");
         self.apply_package(candidate, &bytes)
     }
 
     fn apply_package(&self, c: &Candidate, bytes: &[u8]) -> Result<()> {
         let id = &c.package.release.id;
-        if !c.install(&self.root, bytes, Mode::Manual)? {
+        let current = self.records.get(id).and_then(|r| r.current.as_ref());
+        if !c.install(
+            &self.root,
+            bytes,
+            current.map_or(Mode::Manual, Mode::Update),
+        )? {
             return Ok(());
         }
-        let enabled = if self.records.get(id).is_none_or(|r| r.current.is_none()) {
+        let enabled = if current.is_none() {
             enable_new(&self.config, id)
         } else {
             Ok(())
@@ -437,6 +469,52 @@ impl State {
         // 在线安装和本地导入共用热重载；是否启动由现有启用与隔离策略决定。
         (self.refresh)();
         enabled
+    }
+
+    fn update_all(&mut self, mut tickets: Option<BTreeSet<String>>) -> Result<()> {
+        self.sync()?;
+        // 从已安装项重新选版；票据只缩小范围，不能引用本地包或借详情绕过同版冲突。
+        for id in self.records.keys().cloned().collect::<Vec<_>>() {
+            if self.shared.stopping.load(Ordering::Acquire) {
+                break;
+            }
+            let Some(old) = self.records.get(&id).and_then(|r| r.current.as_ref()) else {
+                continue;
+            };
+            let Some((candidate, item)) = self.selected(&id, None) else {
+                continue;
+            };
+            if item.status != Status::Update {
+                continue;
+            }
+            let confirmed = if let Some(tickets) = &mut tickets {
+                tickets.remove(&item.ticket)
+            } else {
+                // 离线缓存、查询失败、旧清单失效或换签都留给用户手动确认。
+                let origin = &self.origins[&candidate.source.url];
+                self.auto_update
+                    && origin.feed.is_some()
+                    && origin.error.is_none()
+                    && !origin.lookup_errors.contains_key(&id)
+                    && old.key == candidate.package.key
+                    && Candidate::saved(old).is_ok()
+            };
+            if !confirmed {
+                continue;
+            }
+            let candidate = candidate.clone();
+            self.install_errors.remove(&item.ticket);
+            self.publish(true, Some(&item.ticket));
+            if let Err(e) = self.download(&candidate) {
+                self.install_errors.insert(item.ticket, format!("{e:#}"));
+            }
+            self.sync()?;
+        }
+        ensure!(
+            tickets.is_none_or(|pending| pending.is_empty()),
+            "部分更新已变化，请刷新后重试"
+        );
+        Ok(())
     }
 
     fn install(&mut self, ticket: &str) -> Result<()> {
@@ -626,10 +704,22 @@ impl State {
                     .context("缺少插件包文件名")?
                     .to_string_lossy();
                 let candidate = Candidate::local(&bytes, &name)?;
-                let item = candidate.item(self.records.get(&candidate.package.release.id));
+                let mut item = candidate.item(self.records.get(&candidate.package.release.id));
+                // 确认本地包前不访问包内声明的外部截图地址。
+                item.screenshots.clear();
                 self.open(candidate, item, Some(bytes));
             }
             Action::Install(ticket) => self.install(&ticket)?,
+            Action::UpdateAll(tickets) => self.update_all(Some(tickets.into_iter().collect()))?,
+            Action::AutoUpdate(enabled) => {
+                self.config.submit(vec![ConfigEdit::new(
+                    &[source::AUTO_UPDATE],
+                    Some(&false.into()),
+                    Some(&enabled.into()),
+                )])?;
+                self.config.flush()?;
+                self.auto_update = enabled;
+            }
             Action::Uninstall(id) => {
                 ensure!(
                     self.records.get(&id).is_some_and(|r| r.current.is_some()),

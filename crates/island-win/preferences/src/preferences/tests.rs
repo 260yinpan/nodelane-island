@@ -409,6 +409,9 @@ fn plugins() {
     click(&prefs, 961., 706.);
     shot(&prefs, "source-form");
     type_input(&prefs, "主站");
+    prefs.open(Target::About).unwrap();
+    settle(&prefs);
+    assert!(drive(&prefs, |p, _, _| p.market.sources.editing()));
     keypress(&prefs, "enter");
     type_input(&prefs, "https://offline.example.org");
     keypress(&prefs, "enter");
@@ -460,7 +463,7 @@ fn plugins() {
     shot(&prefs, "updates");
     let hold = gate.lock().unwrap();
     click(&prefs, 739., 300.);
-    click(&prefs, 909., 47.);
+    click(&prefs, 850., 47.);
     let opened = drive(&prefs, |p, _, _| p.store_busy() && p.market.open());
     drop(hold);
     assert!(opened);
@@ -489,6 +492,38 @@ fn plugins() {
     click(&prefs, 452., 300.);
     assert!(drive(&prefs, |p, _, _| p.install_error.is_none()
         && p.snapshot.store.updates.is_empty()));
+    prefs.shutdown().unwrap();
+}
+
+#[test]
+#[ignore = "私有桌面检查双击插件包、筛选后更新与自动更新设置"]
+fn package_updates() {
+    let path = PathBuf::from(r"C:\测试 目录\随手记.island");
+    let (prefs, rx) = window(Target::Import(path.clone()));
+    shot(&prefs, "import");
+    assert!(drive(&prefs, |p, _, _| p.market.open()
+        && p.snapshot.store.detail.is_some()));
+    assert!(
+        rx.try_iter()
+            .any(|c| matches!(c, Command::Store(Action::Import(p)) if p == path))
+    );
+    keypress(&prefs, "escape");
+    click(&prefs, 510., 100.);
+    click(&prefs, 781., 47.);
+    assert!(drive(&prefs, |p, _, _| p.snapshot.store.auto_update));
+    click(&prefs, 1026., 47.);
+    assert!(rx.try_iter().any(
+        |c| matches!(c, Command::Store(Action::UpdateAll(t)) if t == ["timer:1.2.0", "clock:1.2.0"])
+    ));
+    click(&prefs, 946., 99.);
+    type_input(&prefs, "专注");
+    drive(&prefs, |_, w, _| w.resize(layout::MIN));
+    shot(&prefs, "updates-compact");
+    click(&prefs, 602., 32.);
+    assert!(
+        rx.try_iter()
+            .any(|c| matches!(c, Command::Store(Action::UpdateAll(t)) if t == ["clock:1.2.0"]))
+    );
     prefs.shutdown().unwrap();
 }
 
@@ -771,8 +806,9 @@ fn environment() {
     assert!(
         matches!(rx.recv_timeout(Duration::from_secs(2)), Ok(Command::Hotkey(config)) if config.binding == "Ctrl+Alt+K".parse().unwrap())
     );
-    click(&prefs, 80., 212.);
+    prefs.open(Target::About).unwrap();
     shot(&prefs, "about");
+    assert_eq!(drive(&prefs, |p, _, _| p.page), super::panel::Page::About);
     drive(&prefs, |_, w, _| w.resize(layout::MIN));
     shot(&prefs, "about-compact");
     click(&prefs, 590., 115.);
@@ -796,10 +832,30 @@ fn environment() {
     });
     shot(&prefs, "about-update-dark");
     click(&prefs, 590., 115.);
+    let Ok(Command::DownloadUpdate(installer)) = rx.recv_timeout(Duration::from_secs(2)) else {
+        panic!("未收到下载请求");
+    };
+    assert_eq!(installer.version, "1.2.3");
+    drive(&prefs, move |p, _, cx| {
+        Arc::make_mut(&mut p.snapshot).environment.update =
+            island_core::prefs::window::AppUpdate::Downloaded {
+                installer,
+                installed: true,
+            };
+        cx.notify();
+    });
+    shot(&prefs, "about-ready");
+    click(&prefs, 590., 115.);
     assert!(matches!(
         rx.recv_timeout(Duration::from_secs(2)),
-        Ok(Command::DownloadUpdate(installer)) if installer.version == "1.2.3"
+        Ok(Command::InstallUpdate(installer)) if installer.version == "1.2.3"
     ));
+    prefs.open(Target::Diagnostic("clock".into())).unwrap();
+    click(&prefs, 30., 124.);
+    shot(&prefs, "about-installing");
+    assert!(drive(&prefs, |p, _, _| p.installing()
+        && p.page == super::panel::Page::About
+        && p.detail.is_none()));
     prefs.shutdown().unwrap();
 }
 

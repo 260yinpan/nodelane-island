@@ -43,12 +43,17 @@ impl Event {
 
     /// Creates an initially clear auto-reset event, or opens the existing named event.
     pub fn auto_reset(name: Option<&str>) -> Result<Self, Error> {
+        Self::create(name, false)
+    }
+
+    pub fn create(name: Option<&str>, manual_reset: bool) -> Result<Self, Error> {
         let name = name.map(object_name).transpose()?;
         let ptr = name.as_ref().map_or(PCWSTR::null(), |n| PCWSTR(n.as_ptr()));
         // SAFETY: The optional name remains live through the call. OwnedHandle
         // takes the one non-inheritable handle returned by CreateEventW.
-        let handle =
-            unsafe { OwnedHandle::from_raw_handle(CreateEventW(None, false, false, ptr)?.0) };
+        let handle = unsafe {
+            OwnedHandle::from_raw_handle(CreateEventW(None, manual_reset, false, ptr)?.0)
+        };
         Ok(Self(handle))
     }
 

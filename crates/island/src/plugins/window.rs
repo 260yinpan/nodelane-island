@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use interaction::Preview;
 use island_core::{
     activity::ChannelId,
-    prefs::window::{Command, Open, Snapshot},
+    prefs::window::{AppUpdate, Command, Open, Snapshot},
     stage::Input,
 };
 use island_script::{DiagnosticsSubscription, PrefsSession};
@@ -99,7 +99,7 @@ impl Backend for Unavailable {
 fn open_location(open: Open, dev_root: Option<&std::path::Path>) -> Result<()> {
     match open {
         Open::Config => tray::edit_config()?,
-        Open::Updates => open_path(&super::update::folder()?)?,
+        Open::Updates => open_path(&super::update::folder(false)?.0)?,
         Open::Logs | Open::State => {
             let local =
                 PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA missing")?);
@@ -169,9 +169,22 @@ impl Window {
     fn dispatch(&mut self, command: Command) -> Result<()> {
         let runtime = &self.runtime;
         match command {
-            Command::Store(action) => runtime.store.send(action)?,
-            Command::CheckUpdate => runtime.updates.check(&runtime.routes),
+            Command::Store(action) => {
+                // 排空商店后不能再开始新的下载；取消或失败时立即恢复。
+                ensure!(
+                    !matches!(runtime.updates.snapshot(), AppUpdate::Installing),
+                    "正在安装 Island 更新"
+                );
+                runtime.store.send(action)?;
+            }
+            Command::CheckUpdate => runtime.updates.check(&runtime.routes, None),
             Command::DownloadUpdate(setup) => runtime.updates.download(&runtime.routes, setup)?,
+            Command::InstallUpdate(setup) => runtime.updates.install(
+                &runtime.routes,
+                setup,
+                self.controls.ui.clone(),
+                runtime.store.drained()?,
+            )?,
             Command::Resume => self.controls.set_paused(false)?,
             Command::Reload(id) => runtime.supervisor.reload_plugin(id),
             Command::Retry(id) => ensure!(

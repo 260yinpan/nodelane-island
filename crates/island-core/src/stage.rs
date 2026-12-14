@@ -153,6 +153,7 @@ pub enum Input {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum StageEvent {
+    HostAlertShown(Arc<str>),
     AlertEnded(AlertId, u64, AlertEndReason),
     TransientExpanded(ActivityId),
     TransientEnded(ActivityId),
@@ -373,7 +374,8 @@ impl<M: TextMeasurer> Stage<M> {
             bodies: Vec::new(),
             content: Content::default(),
             frame: Frame::default(),
-            events: Vec::new(),
+            // 首次呈现使用已有槽位，动画帧不为回执分配内存。
+            events: Vec::with_capacity(1),
             presentations: Presentations::default(),
             cursor: None,
             hover: None,

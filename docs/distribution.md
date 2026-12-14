@@ -4,11 +4,13 @@
 
 从[官网](https://island.nodelane.net/)获取 `Island-<版本>-windows-x64-setup.exe`，已有实例时先从托盘退出。安装仅对当前用户生效，无需管理员权限。在「选择目标位置」可将默认的 `%LOCALAPPDATA%\Programs\NodeLane Island` 改为本用户可写的本机空目录。使用完整长路径，避开目录联接，程序目录不得与两处 Island 用户数据目录相同或相互包含。
 
-升级沿用原安装目录，保留设置、插件和自启项。要换位置，请先按默认选项卸载并保留数据，再选择新目录重装，按需重新开启自启。
+升级沿用原安装目录，保留设置、插件和自启项。安装版可在「关于」下载后点击「立即重启并安装」。要换位置，请先按默认选项卸载并保留数据，再选择新目录重装，按需重新开启自启。
 
 从 ZIP 版迁移时，先在旧版「岛与环境」关闭开机自启并退出，安装后按需在新版重新开启。首次使用点击托盘 **N**，在「插件 → 发现」安装插件。
 
-从 Windows「已安装的应用」卸载。**默认和静默卸载保留用户数据**，仅移除程序、快捷方式和指向本副本的自启项。要重置本用户的全部 Island 数据，勾选「同时清空所有 Island 用户数据」并确认卸载。在确认或退出运行中实例的提示处取消，均不会清空数据。
+安装程序为当前用户注册 `.island` 打开方式，尊重已有默认选择。双击本地插件包会打开或前置安装确认页。
+
+从 Windows「已安装的应用」卸载。**默认和静默卸载保留用户数据**，仅移除程序、快捷方式、Island 的文件关联和指向本副本的自启项。要重置本用户的全部 Island 数据，勾选「同时清空所有 Island 用户数据」并确认卸载。在确认或退出运行中实例的提示处取消，均不会清空数据。
 
 **同一用户的安装版与 ZIP 版共享数据，清空后无法撤销。** 清空会重置随包初装记录，移除以下内容：
 
@@ -133,4 +135,4 @@ python .\scripts\update-manifest.py --setup .\dist\Island-0.4.1-windows-x64-setu
 
 版本随 workspace 替换。脚本核对安装包文件名、PE 的 `FileVersion` / `ProductVersion`、大小和[内置公钥](../crates/island/update-key.hex)，对最终字节计算 SHA-256，生成同目录的 `latest.json`。当前安装包无 Windows 代码签名；[应用升级协议](design/updates-and-store.md#应用升级)通过独立的 Ed25519 签名校验发布来源与安装包摘要。
 
-先把安装包按原名上传到 `https://island.nodelane.net/releases/<版本>/` 并回读核对大小和摘要，再原子替换 `https://island.nodelane.net/updates/latest.json`。已发布的安装包不原地覆盖。用户在「关于」检查、下载并打开所在文件夹，退出 Island 后手动安装。
+先把安装包按原名上传到 `https://island.nodelane.net/releases/<版本>/` 并回读核对大小和摘要，再原子替换 `https://island.nodelane.net/updates/latest.json`。已发布的安装包不原地覆盖。用户操作见[应用升级](design/updates-and-store.md#应用升级)。

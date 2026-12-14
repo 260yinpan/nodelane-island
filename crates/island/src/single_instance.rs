@@ -2,6 +2,7 @@ use anyhow::Result;
 use island_win::named_objects::{Event, create_named_mutex};
 use std::{
     os::windows::io::OwnedHandle,
+    path::PathBuf,
     sync::Arc,
     thread::{self, JoinHandle},
 };
@@ -11,28 +12,42 @@ const PREFIX: &str = r"Local\Island.SingleInstance";
 pub(crate) struct Primary {
     // Release our event handle before the mutex name becomes available again.
     activate: Arc<Event>,
+    ready: Event,
+    pub(crate) import: Option<PathBuf>,
     _mutex: OwnedHandle,
 }
 
 /// A secondary launch requests activation and returns None.
-pub(crate) fn acquire() -> Result<Option<Primary>> {
-    acquire_with_prefix(PREFIX)
+pub(crate) fn acquire(import: Option<PathBuf>) -> Result<Option<Primary>> {
+    acquire_with_prefix(PREFIX, import)
 }
 
-fn acquire_with_prefix(prefix: &str) -> Result<Option<Primary>> {
+fn acquire_with_prefix(prefix: &str, import: Option<PathBuf>) -> Result<Option<Primary>> {
     // Every contender holds the same event before publishing or observing the
     // mutex. Even a secondary that exits before listen() can leave a pending wake.
     let activate = Event::auto_reset(Some(&format!("{prefix}.Activate")))?;
+    // 手动复位让所有并发启动的导入请求都能等到同一托盘。
+    let ready = Event::create(Some(&format!("{prefix}.Ready")), true)?;
     let Some(mutex) = create_named_mutex(&format!("{prefix}.Mutex"))? else {
         // 在通知前交出本次启动的前台权限；隔离测试只操作自己的命名对象。
         if prefix == PREFIX {
-            island_win::preferences::allow_activation();
+            let result = island_win::preferences::allow_activation(&ready, import.as_deref());
+            if import.is_some() {
+                result.inspect_err(|error| {
+                    island_win::preferences::import_error(&format!(
+                        "未能将插件包交给正在运行的 Island。请退出其他 Island 副本后重试。\n\n{error}"
+                    ));
+                })?;
+                return Ok(None);
+            }
         }
         activate.signal()?;
         return Ok(None);
     };
     Ok(Some(Primary {
         activate: Arc::new(activate),
+        ready,
+        import,
         _mutex: mutex,
     }))
 }
@@ -43,6 +58,7 @@ impl Primary {
         &mut self,
         mut callback: impl FnMut() + Send + 'static,
     ) -> Result<Listener<'_>> {
+        self.ready.signal()?;
         let stop = Arc::new(Event::auto_reset(None)?);
         let cancel = stop.clone();
         let activate = self.activate.clone();
@@ -107,7 +123,7 @@ mod tests {
                 .map(|_| {
                     scope.spawn(|| {
                         start.wait();
-                        acquire_with_prefix(&prefix)
+                        acquire_with_prefix(&prefix, None)
                     })
                 })
                 .collect();
@@ -123,30 +139,30 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let listener = primary.listen(move || tx.send(()).unwrap())?;
         rx.recv_timeout(TIMEOUT)?;
-        assert!(acquire_with_prefix(&prefix)?.is_none());
+        assert!(acquire_with_prefix(&prefix, None)?.is_none());
         rx.recv_timeout(TIMEOUT)?;
         drop(listener);
         assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
         drop(primary);
-        assert!(acquire_with_prefix(&prefix)?.is_some());
+        assert!(acquire_with_prefix(&prefix, None)?.is_some());
         Ok(())
     }
 
     #[test]
     fn shutdown_joins_the_current_callback_with_another_activation_pending() -> Result<()> {
         let prefix = format!(r"Local\Island.Test.Shutdown.{}", process::id());
-        let mut primary = acquire_with_prefix(&prefix)?.unwrap();
+        let mut primary = acquire_with_prefix(&prefix, None)?.unwrap();
         let (called, calls) = mpsc::channel();
         let (release, gate) = mpsc::channel::<()>();
         let listener = primary.listen(move || {
             called.send(()).unwrap();
             let _ = gate.recv_timeout(TIMEOUT);
         })?;
-        assert!(acquire_with_prefix(&prefix)?.is_none());
+        assert!(acquire_with_prefix(&prefix, None)?.is_none());
         calls.recv_timeout(TIMEOUT)?;
 
         // Queue both wakes while the first callback is still running.
-        assert!(acquire_with_prefix(&prefix)?.is_none());
+        assert!(acquire_with_prefix(&prefix, None)?.is_none());
         listener.stop.signal()?;
         drop(release);
         drop(listener);
@@ -160,11 +176,11 @@ mod tests {
         let prefix = |pid: u32| format!(r"Local\Island.Test.Process.{pid}");
         if let Some(pid) = env::var_os(PARENT_PID) {
             let pid = pid.to_str().unwrap().parse()?;
-            assert!(acquire_with_prefix(&prefix(pid))?.is_none());
+            assert!(acquire_with_prefix(&prefix(pid), None)?.is_none());
             return Ok(());
         }
 
-        let mut primary = acquire_with_prefix(&prefix(process::id()))?.unwrap();
+        let mut primary = acquire_with_prefix(&prefix(process::id()), None)?.unwrap();
         let (tx, rx) = mpsc::channel();
         let listener = primary.listen(move || tx.send(()).unwrap())?;
         let child = process::Command::new(env::current_exe()?)

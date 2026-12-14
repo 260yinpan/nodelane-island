@@ -56,9 +56,17 @@ impl Panel {
         } else {
             present(&item.source)
         };
+        let local = item.sources.is_empty() && !item.source.is_empty();
         let from = column().flex_1().gap_0().when_some(source, |el, name| {
-            el.child(caption(c, "下载来源"))
-                .child(div().truncate().child(name.to_owned()))
+            el.child(caption(
+                c,
+                if local {
+                    "本地文件"
+                } else {
+                    "下载来源"
+                },
+            ))
+            .child(div().truncate().child(name.to_owned()))
         });
         let install = self.install_button(item, cx).when(unresolved, |b| {
             let label = if item.installed.is_some() {
@@ -78,7 +86,11 @@ impl Panel {
             )
             .child(row().child(from).child(install));
         ui::Drawer {
-            title: "插件详情",
+            title: if local {
+                "导入插件包"
+            } else {
+                "插件详情"
+            },
             body,
             footer: Some(footer),
         }

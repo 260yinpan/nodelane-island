@@ -214,6 +214,171 @@ fn install_probe(dir: &Path, root: &Path) -> Result<Vec<u8>> {
 }
 
 #[test]
+fn cold_import_is_offline_and_restart_waits_for_an_inflight_refresh() -> Result<()> {
+    use std::{io::Read, net::TcpListener};
+    let Some(dir) = isolated_installation()? else {
+        return Ok(());
+    };
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    let url = server.local_addr()?;
+    fs::write(
+        dir.join("config.toml"),
+        format!("plugin_auto_update=true\nplugin_sources=[{{name='QA',url='http://{url}'}}]"),
+    )?;
+    let root = managed::root()?;
+    let path = dir.join("本地 更新.island");
+    fs::write(&path, install_probe(&dir, &root)?)?;
+    let (routes, writers) = crate::plugins::preferences::connect(PluginRouter::default())?;
+    let supervisor = Supervisor::installed(routes.clone(), |_| true)?;
+    let store = Service::start(&routes, &writers.config, &supervisor, Ok(()), false)?;
+    let view = send(&store, Action::Import(path.clone()))?;
+    assert_eq!(view.detail.as_ref().unwrap().status, Status::Update);
+    fs::write(&path, "invalid")?;
+    let invalid = send(&store, Action::Import(path))?;
+    assert!(invalid.detail.is_none() && invalid.error.is_some());
+    assert_eq!(
+        managed::scan(&root)?[0].current.as_ref().unwrap().version,
+        "0.0.9"
+    );
+
+    // 让手动检查停在真实响应之前，确认升级回执没有越过网络请求。
+    store.send(Action::Refresh)?;
+    let drained = store.drained()?;
+    let (mut socket, _) = server.accept()?;
+    socket.read_exact(&mut [0; 1])?;
+    assert!(matches!(drained.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    drop(socket);
+    drained.recv_timeout(Duration::from_secs(5))?;
+    assert!(!store.snapshot().offline.is_empty());
+    drop(store);
+    supervisor.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn startup_updates_continue_after_failure_and_leave_changed_keys_and_stale_cache() -> Result<()> {
+    use test_server::{index, reply, server};
+    let Some(dir) = isolated_installation()? else {
+        return Ok(());
+    };
+    let root = managed::root()?;
+    let mut packages = BTreeMap::new();
+    let mut entries = Vec::new();
+    for (id, seed) in [("a", 1), ("b", 1), ("c", 2), ("d", 1)] {
+        let old = package_at(&dir, id, "1.0.0", 1, "")?;
+        Candidate::local(&old, "QA")?.install(&root, &old, Mode::Initial)?;
+        let new = package_at(&dir, id, "2.0.0", seed, "")?;
+        entries.push(serde_json::json!({"token":package::verify_package(&new)?.token}));
+        packages.insert(id, new);
+    }
+    let (base, requests) = server(|url| {
+        let mut replies = vec![reply(200, &index(url))];
+        replies.extend(vec![reply(200, r#"{"totalHits":0,"data":[]}"#); 4]);
+        let versions =
+            r#"{"items":[{"items":[{"catalogEntry":{"version":"2.0.0","listed":true}}]}]}"#;
+        replies.extend(vec![reply(200, versions); 3]);
+        // d 注册页失败；a 下载失败，b 仍更新；最后一次响应留给一键重试。
+        replies.extend([
+            reply(503, ""),
+            reply(502, ""),
+            reply(200, &packages["b"]),
+            reply(200, &packages["a"]),
+        ]);
+        replies
+    });
+    let cache = root.with_file_name("store-cache");
+    fs::create_dir_all(&cache)?;
+    fs::write(
+        cache.join(package::sha256(feed::normalize(&base)?.as_bytes())),
+        serde_json::to_vec(&entries)?,
+    )?;
+    let config = dir.join("config.toml");
+    fs::write(
+        &config,
+        format!("plugin_sources=[{{name='QA',url='{base}'}}]\n[plugins.b]\nenabled=false\n"),
+    )?;
+    let (routes, writers) = crate::plugins::preferences::connect(PluginRouter::default())?;
+    let mut state = State::new(&routes, &writers.config, || {})?;
+    state.sync()?;
+    assert!(!state.auto_update);
+    state.handle(Action::AutoUpdate(true))?;
+    let saved = || -> Result<_> { Ok(fs::read_to_string(&config)?.parse::<toml::Table>()?) };
+    assert_eq!(saved()?["plugin_auto_update"].as_bool(), Some(true));
+    let supervisor = Supervisor::installed(routes.clone(), |_| true)?;
+    let store = Service::start(&routes, &writers.config, &supervisor, Ok(()), true)?;
+    let view = send(&store, Action::UpdateAll(vec![]))?;
+    assert!(view.auto_update && view.error.is_none());
+    let pending = view.updates.iter().map(|i| i.id.as_str());
+    assert!(pending.eq(["a", "c", "d"]));
+    assert!(view.updates[0].error.as_ref().unwrap().contains("502"));
+    assert_eq!(saved()?["plugins"]["b"]["enabled"].as_bool(), Some(false));
+    assert_eq!(requests.try_iter().count(), 11);
+    let ticket = view.updates[0].ticket.clone();
+    let retry = send(&store, Action::UpdateAll(vec![ticket.clone(), ticket]))?;
+    assert_eq!(retry.updates.len(), 2);
+    assert_eq!(requests.try_iter().count(), 1);
+    assert!(!send(&store, Action::AutoUpdate(false))?.auto_update);
+    assert!(!saved()?.contains_key("plugin_auto_update"));
+    drop(store);
+    supervisor.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn batch_rejects_detail_choices_local_tickets_and_uninstalled_plugins() -> Result<()> {
+    let Some(dir) = isolated_installation()? else {
+        return Ok(());
+    };
+    fs::write(
+        dir.join("config.toml"),
+        "plugin_sources=[{name='A',url='http://127.0.0.1:1'},{name='B',url='http://127.0.0.1:2'}]",
+    )?;
+    let (routes, writers) = crate::plugins::preferences::connect(PluginRouter::default())?;
+    let mut state = State::new(&routes, &writers.config, || {})?;
+    let update = install_probe(&dir, &state.root)?;
+    state.sync()?;
+    let other = package_at(&dir, "probe", "0.1.0", 3, "")?;
+    for (source, bytes) in state.sources.iter().zip([&update, &other]) {
+        let c = Candidate::new(package::verify_package(bytes)?, source.clone(), None)?;
+        let origin = state.origins.get_mut(&source.url).unwrap();
+        origin.visible.insert("probe".into());
+        origin.items.insert("probe".into(), vec![c]);
+    }
+    let url = state.sources[0].url.clone();
+    state.details("probe".into(), Some(url.clone()))?;
+    let online = state.detail.as_ref().unwrap().item.ticket.clone();
+    assert!(
+        state
+            .handle(Action::UpdateAll(vec![online.clone()]))
+            .is_err()
+    );
+    assert!(state.install_errors.is_empty());
+    state.filter = Some(url);
+    let file = dir.join("local.island");
+    fs::write(&file, &update)?;
+    state.handle(Action::Import(file))?;
+    let local = &state.detail.as_ref().unwrap().item;
+    assert_eq!(local.status, Status::Update);
+    assert!(
+        state
+            .handle(Action::UpdateAll(vec![local.ticket.clone()]))
+            .is_err()
+    );
+    assert_eq!(
+        state.records["probe"].current.as_ref().unwrap().version,
+        "0.0.9"
+    );
+    // 模拟下载期间被卸载；写锁内复核和下一次旧票据重放都不得重装。
+    managed::uninstall(&state.root, "probe")?;
+    let (candidate, _) = state.selected("probe", None).unwrap();
+    assert!(state.apply_package(candidate, &update).is_err());
+    assert!(state.handle(Action::UpdateAll(vec![online])).is_err());
+    assert!(state.install_errors.is_empty());
+    assert!(managed::scan(&state.root)?[0].current.is_none());
+    Ok(())
+}
+
+#[test]
 fn gallery_reloads_from_cache_without_retaining_previous_pixels() -> Result<()> {
     let Some(dir) = isolated_installation()? else {
         return Ok(());
@@ -368,7 +533,7 @@ fn changed_signer_update_waits_for_click_hot_reloads_and_survives_source_removal
     assert_eq!(activity()?, 17);
     let old = routes.generation("probe").unwrap().handle;
     let origin = routes.plugin_spec("probe").unwrap().origin.clone();
-    let store = Service::start(&routes, &writers.config, &supervisor, Ok(()))?;
+    let store = Service::start(&routes, &writers.config, &supervisor, Ok(()), true)?;
     let view = send(&store, Action::Detail("probe".into()))?;
     assert_eq!(view.updates[0].status, Status::Update);
     assert_eq!(requests.try_iter().count(), 3);
@@ -455,6 +620,8 @@ fn a_failed_download_reports_the_selected_source_without_retrying_a_mirror() -> 
     }
     let (tx, rx) = mpsc::channel();
     let rt = crate::plugins::tests::start_runtime(move |i| tx.send(i).is_ok())?;
+    // 开发夹具不联网启动；手动检查两个源后再打开详情。
+    send(&rt.store, Action::Refresh)?;
     let view = send(&rt.store, Action::Detail("probe".into()))?;
     let item = &view.updates[0];
     assert!(item.sources.len() == 2 && item.source == "A" && item.version == "9.0.0");

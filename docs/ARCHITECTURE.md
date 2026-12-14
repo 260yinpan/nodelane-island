@@ -139,7 +139,7 @@ core 的 Arbiter 根据发布内容、待阅记录、Channel 策略、Detached �
 公开接口见[插件 API 参考](plugin-api/index.md)。架构层面的要点：
 
 - **LuaJIT 动态链接与统一 CRT**：`island.exe`、`lua51.dll` 与插件 C 模块统一使用动态 UCRT（`/MD`）并共享同一份 `lua51.dll`，防止双 Lua 运行时或跨模块 `FILE*` 崩溃（[ADR-0002](adr/0002-luajit-dynamic-lua51-dll.md)）。
-- **受管加载**：正式模式仅按安装记录加载。商店、随包初装与本地导入共用[插件检查](design/updates-and-store.md#客户端插件检查)。所有已安装插件自动检查、逐项手动更新。签名公钥指纹用于隔离凭据。
+- **受管加载**：正式模式仅按安装记录加载。商店、随包初装与本地导入共用[插件检查](design/updates-and-store.md#客户端插件检查)。启动检查已有插件，支持逐项、批量与可选的同签自动更新。签名公钥指纹用于隔离凭据。
 - **安装生效**：[安装记录的原子替换](adr/0014-managed-plugin-installations.md)是唯一生效点。下载、验签、解包或写入失败时明确报错，原记录有效，旧版继续运行。替换成功立即热重载，保留停用及 Safe Mode 状态。新版初始化失败仍保留新版，按运行诊断和重载流程处理。
 - **开发源码**：仅 Debug 或 `dev-tools` 构建显式传入 [`--dev-plugins DIR`](plugin-api/runtime.md) 时加载并监听指定目录的源码。同 ID 受管插件优先。
 - **无条件信任**：VM 用 `Lua::unsafe_new_with(StdLib::ALL, …)` 创建，`ffi`、`debug`、`io`、`os`、`package.loadlib` 全开；不做沙箱、不做权限弹窗（[ADR-0003](adr/0003-trusted-in-process-plugins.md)）。
@@ -166,7 +166,7 @@ core 的 Arbiter 根据发布内容、待阅记录、Channel 策略、Detached �
 
 ## Island 插件与偏好
 
-- 托盘、紧凑菜单、宿主诊断 Alert、键盘导航和二次启动都向同一窗口投递打开目标。首次打开才启动同目录的 `island-preferences.exe`。四页、商店浮层与已安装插件详情共用 [GPUI 组件](design/preferences.md)；关窗退出偏好进程，宿主释放服务订阅、偏好会话和请求。
+- 托盘、紧凑菜单、宿主 Alert、键盘导航和二次启动（含双击 `.island`）都向同一窗口投递打开目标。首次打开才启动同目录的 `island-preferences.exe`。五页、商店浮层与已安装插件详情共用 [GPUI 组件](design/preferences.md)；关窗退出偏好进程，宿主释放服务订阅、偏好会话和请求。
 - 后台服务同时等待命令、诊断、选中插件的页面和预览事件。快照携带已处理的末条命令序号；托管 Settings 每键只保留最新的待确认值，避免旧快照覆盖连续编辑。诊断生产者只置位，列表只取摘要；选中详情才读取待保存的 Settings、查询凭据状态并格式化日志。页面和预览回包共享 `Arc<[Plugin]>`。仅在安装记录与加载状态完整且无错误时允许清理 Placement。离线 `@icon` 在服务线程复用 WIC 解码。
 - 全局渠道、全屏穿透计数及总览只纳入正在运行的插件（含告警）；离线治理保留在插件详情。可见卡片在原 VM 线程独立请求 `preview`，无需挂载插件偏好页。后台服务通过独立 Stage 与桌面 SDF 渲染并读回静态快照；手动试发另行请求并交给桌面 Arbiter。
 - 偏好窗口打开且静止时要求 0 新增绘制，单独计量官方 Windows 后端的垂直同步唤醒。关窗释放后端，桌面 Island 的空闲预算和零唤醒约束照常执行。

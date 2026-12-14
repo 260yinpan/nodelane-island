@@ -70,6 +70,7 @@ pub struct Catalog {
     pub filter: Option<String>,
     pub items: Vec<Item>,
     pub updates: Vec<Item>,
+    pub auto_update: bool,
     pub managed: BTreeSet<String>,
     pub detail: Option<Item>,
     /// 更新成功后候选会离开列表，仍须能用提交时的票据确认结果。
@@ -102,6 +103,9 @@ pub enum Action {
     Import(PathBuf),
     Install(String),
     Uninstall(String),
+    /// 只确认本次列表中的更新票据，服务端逐项复核。
+    UpdateAll(Vec<String>),
+    AutoUpdate(bool),
 }
 
 impl Action {

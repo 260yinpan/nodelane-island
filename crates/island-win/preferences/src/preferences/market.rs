@@ -290,6 +290,16 @@ impl Panel {
         ))
     }
 
+    pub fn open_package(
+        &mut self,
+        path: std::path::PathBuf,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.market.tab = INSTALLED;
+        self.show_store(Action::Import(path), w, cx);
+    }
+
     fn import_package(&mut self, w: &Window, cx: &mut Context<Self>) {
         if self.market.picking || self.store_busy() {
             return;
@@ -302,7 +312,7 @@ impl Panel {
                 p.market.picking = false;
                 match path {
                     Ok(Some(path)) if p.page == Page::Plugins && p.detail.is_none() => {
-                        p.show_store(Action::Import(path), w, cx)
+                        p.open_package(path, w, cx)
                     }
                     Err(error) => p.error = Some(error),
                     _ => {}
@@ -328,8 +338,18 @@ impl Panel {
         let snapshot = self.snapshot.clone();
         let catalog = &snapshot.store;
         let busy = self.store_busy();
-        let header = row()
+        let locked = busy || snapshot.config_error.is_some();
+        let mut header = row()
             .child(title("插件").flex_1())
+            .when(tab == UPDATES, |r| {
+                r.child("启动时自动更新").child(toggle(
+                    "auto-update-plugins",
+                    "启动时自动更新插件",
+                    catalog.auto_update,
+                    locked,
+                    cx.listener(|p, &on, _, cx| p.send(Command::Store(Action::AutoUpdate(on)), cx)),
+                ))
+            })
             .child(
                 button("sources", "插件源").on_click(cx.listener(|p, _, w, cx| {
                     p.market.layer = Some((Layer::Sources, DrawerState::open(w, cx)));
@@ -407,32 +427,6 @@ impl Panel {
         } else {
             filters = filters.child(search);
         }
-        let mut body = column().gap(space::SECTION).child(header).child(filters);
-        if !self.market.open()
-            && let Some(e) = &catalog.error
-        {
-            body = body.child(info_bar(c, Severity::Error, e.clone()));
-        }
-        for source in catalog
-            .sources
-            .iter()
-            .filter(|s| tab == INSTALLED || catalog.filter.as_ref().is_none_or(|u| u == &s.url))
-        {
-            if let Some(e) = catalog.offline.get(&source.url) {
-                body = body.child(div().id(key(&source.url)).child(info_bar(
-                    c,
-                    Severity::Warning,
-                    format!("{} 暂时离线：{e}", source.name),
-                )));
-            }
-        }
-        for (i, e) in catalog.check_errors.iter().enumerate() {
-            body = body.child(div().id(("check-error", i)).child(info_bar(
-                c,
-                Severity::Warning,
-                e.clone(),
-            )));
-        }
         let query = self.market.search[tab]
             .read(cx)
             .text()
@@ -452,6 +446,7 @@ impl Panel {
         };
         let mut cards = grid(width, tile::PLUGIN_MIN);
         let mut ids = Vec::new();
+        let mut tickets = Vec::new();
         if tab == INSTALLED {
             for p in snapshot.plugins.iter().filter(|p| {
                 matches(
@@ -483,7 +478,55 @@ impl Panel {
                 }
                 cards = cards.child(self.store_card(item, cx));
                 ids.push(Some((item.id.clone(), item.ticket.clone())));
+                // 批量动作只携带当前筛选可见的确定版本；冲突项仍需单独选源。
+                if tab == UPDATES && item.status == Status::Update {
+                    tickets.push(item.ticket.clone());
+                }
             }
+        }
+        if tab == UPDATES {
+            let label = if query.is_empty() && catalog.filter.is_none() {
+                "全部更新"
+            } else {
+                "更新匹配项"
+            };
+            let disabled = locked || tickets.is_empty();
+            header = header.child(
+                self.action(
+                    "update-all",
+                    label,
+                    Command::Store(Action::UpdateAll(tickets)),
+                    cx,
+                )
+                .primary()
+                .disabled(disabled),
+            );
+        }
+        let mut body = column().gap(space::SECTION).child(header).child(filters);
+        if !self.market.open()
+            && let Some(e) = &catalog.error
+        {
+            body = body.child(info_bar(c, Severity::Error, e.clone()));
+        }
+        for source in catalog
+            .sources
+            .iter()
+            .filter(|s| tab == INSTALLED || catalog.filter.as_ref().is_none_or(|u| u == &s.url))
+        {
+            if let Some(e) = catalog.offline.get(&source.url) {
+                body = body.child(div().id(key(&source.url)).child(info_bar(
+                    c,
+                    Severity::Warning,
+                    format!("{} 暂时离线：{e}", source.name),
+                )));
+            }
+        }
+        for (i, e) in catalog.check_errors.iter().enumerate() {
+            body = body.child(div().id(("check-error", i)).child(info_bar(
+                c,
+                Severity::Warning,
+                e.clone(),
+            )));
         }
         if ids.is_empty() {
             let message = match tab {

@@ -5,6 +5,7 @@ mod files;
 mod manifest;
 mod store;
 
+pub use files::{lock_directory, lock_file};
 pub use manifest::{verify_manifest, verify_token};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};

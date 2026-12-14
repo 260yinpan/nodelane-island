@@ -373,7 +373,7 @@ impl PluginHost {
     }
 }
 
-type DiagnosticHandler = dyn Fn(Arc<str>) + Send + Sync;
+type HostActionHandler = dyn Fn(Arc<str>) + Send + Sync;
 type PolicySource = dyn Fn(Option<&str>) -> Result<Option<String>, ConfigDiagnostic> + Send + Sync;
 
 /// UI-thread routes. The lifecycle coordinator only holds this lock to replace
@@ -382,7 +382,7 @@ type PolicySource = dyn Fn(Option<&str>) -> Result<Option<String>, ConfigDiagnos
 pub struct PluginRouter {
     routes: Arc<RwLock<HashMap<String, Route>>>,
     pub(crate) diagnostics: Arc<crate::diagnostics::Diagnostics>,
-    diagnostic_handler: Arc<OnceLock<Box<DiagnosticHandler>>>,
+    host_action_handler: Arc<OnceLock<Box<HostActionHandler>>>,
     config_writer: ConfigWriter,
     pub(crate) policy_source: Option<Arc<PolicySource>>,
     pub(crate) after_scan: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -397,11 +397,11 @@ struct Route {
 
 impl PluginRouter {
     /// 供所有路由副本共用；回调在 Island UI 线程执行，只能投递打开请求。
-    pub fn set_diagnostic_handler(
+    pub fn set_host_action_handler(
         &self,
         handler: impl Fn(Arc<str>) + Send + Sync + 'static,
     ) -> bool {
-        self.diagnostic_handler.set(Box::new(handler)).is_ok()
+        self.host_action_handler.set(Box::new(handler)).is_ok()
     }
 
     pub(crate) fn presentations(
@@ -557,7 +557,7 @@ impl PluginRouter {
                 node: NodeId::Stable(Identity::Key(key)),
                 ..
             } if id.plugin.as_ref() == HOST_ALERT_CHANNEL => {
-                let Some(open) = self.diagnostic_handler.get() else {
+                let Some(open) = self.host_action_handler.get() else {
                     return false;
                 };
                 open(key.0);
@@ -645,7 +645,7 @@ impl PluginRouter {
                 self.set_placements(&groups);
                 true
             }
-            StageEvent::Menu(_) => false,
+            StageEvent::Menu(_) | StageEvent::HostAlertShown(_) => false,
         }
     }
 }

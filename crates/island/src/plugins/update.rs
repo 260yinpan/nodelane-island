@@ -1,19 +1,27 @@
-//! 宿主升级独立于插件源。只检查和下载，安装由用户在资源管理器中发起。
+//! 宿主升级独立于插件源。启动检查只提醒；下载和重启安装分别由用户发起。
 #[cfg(test)]
 mod tests;
 
 use anyhow::{Context, Result, ensure};
 use island::feed::public_file;
-use island_core::prefs::window::{AppUpdate, Installer};
+use island_core::{
+    activity::{ExpandedSize, ExpandedViews, HostCommand},
+    prefs::window::{AppUpdate, Installer},
+    stage::Input,
+    view::{Align, Color, Size, Stack, TextStyle, View, ViewKind, Width},
+};
 use island_script::{PluginRouter, package};
+use island_win::{
+    InputSender, launch_and_wait_ready, named_objects::Event, registry::CurrentUserKey,
+};
 use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::Deserialize;
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::SystemTime,
 };
@@ -21,6 +29,59 @@ use std::{
 const INDEX: &str = "https://island.nodelane.net/updates/latest.json";
 const PUBLIC_KEY: &str = include_str!("../../update-key.hex");
 const MAX_SETUP: u64 = 128 << 20;
+const ZONE: &[u8] = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+// 插件 ID 不含 NUL，宿主按钮不会与任何诊断目标重名。
+pub(super) const ACTION: &str = "\0island/update/";
+
+fn announcement(setup: &Installer, notes: &str) -> HostCommand {
+    use TextStyle::{Label, Metric, Subtitle, Title};
+    let column = |spacing, children| {
+        View::new(ViewKind::VStack(Stack {
+            spacing,
+            align: Align::Start,
+            children,
+        }))
+    };
+    let version = format!("v{}  →  v{}", env!("CARGO_PKG_VERSION"), setup.version);
+    let size = format!("{:.1} MiB", setup.size as f64 / 1048576.);
+    // 岛上只展示两行摘要，保留原始换行和完整说明供「关于」查看。
+    let summary = notes.split_whitespace().collect::<Vec<_>>().join(" ");
+    let summary = if summary.is_empty() {
+        "前往「关于」下载新版。安装前，Island 会校验安装包。"
+    } else {
+        &summary
+    };
+    let mut body = View::text_with(summary, Subtitle, Some(Color::rgb(0xD6D6DE)), None);
+    if let ViewKind::Text(text) = &mut body.kind {
+        text.lines = 2;
+    }
+    let arrow = View::symbol_with("ChevronRight", Some(12.), None);
+    let label = View::hstack(6., vec![View::text("查看更新", Metric), arrow]);
+    let mut primary = View::accent_button(label, Color::rgb(0x1569E0)).key(ACTION);
+    primary.common.frame.width = Width::Fill;
+    primary.common.frame.min.width = 92.;
+    // 普通按钮自动结束 Alert；只有带动作 Key 的主按钮才打开偏好窗口。
+    let later = View::button(View::text("暂不更新", Label)).frame(Some(112.), None);
+    let logo = island_script::decode_image(
+        include_bytes!("../../update.png"),
+        Some(Size::new(56., 56.)),
+    )
+    .map(|image| View::image(image, None, Some(0.)))
+    .unwrap_or_else(|_| View::symbol("Sync"));
+    let actions = View::hstack(10., vec![later, primary]);
+    let title = View::text("Island 系统升级", Title);
+    let version = View::text_with(&version, Subtitle, Some(Color::rgb(0x77BDFF)), None);
+    let download = View::symbol_with("Download", Some(14.), Some(Color::ACCENT_DEFAULT));
+    let expanded = ExpandedViews {
+        size: ExpandedSize::L,
+        leading: Some(logo),
+        center: Some(column(2., vec![title, version])),
+        trailing: Some(View::hstack(6., vec![download, View::text(&size, Metric)])),
+        bottom: Some(column(0., vec![body, View::spacer(0.), actions])),
+        ..Default::default()
+    };
+    island_script::host_alert(&format!("{ACTION}{}", setup.version), expanded)
+}
 
 fn filename(version: &str) -> String {
     format!("Island-{version}-windows-x64-setup.exe")
@@ -128,23 +189,50 @@ fn parse(bytes: &[u8], current: &str, key: &str) -> Result<AppUpdate> {
     Ok(AppUpdate::Available(installer, release.notes))
 }
 
-pub(super) fn folder() -> Result<PathBuf> {
-    let mut dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA missing")?);
-    ensure!(dir.is_absolute(), "本地数据目录不可用");
-    for name in ["Island", "updates"] {
-        dir.push(name);
-        fs::create_dir_all(&dir)?;
-        ensure!(fs::symlink_metadata(&dir)?.is_dir(), "更新目录不可用");
-    }
-    Ok(dir)
+pub(super) fn folder(publishing: bool) -> Result<(PathBuf, [fs::File; 2])> {
+    let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA missing")?);
+    ensure!(base.is_absolute(), "本地数据目录不可用");
+    // Shell 会再次按路径打开文件，故从本机数据根逐层锁到安装程序接手。
+    let root = base.join("Island");
+    fs::create_dir_all(&root)?;
+    let island = package::lock_directory(&root, false)?;
+    let dir = root.join("updates");
+    fs::create_dir_all(&dir)?;
+    let updates = package::lock_directory(&dir, publishing)?;
+    Ok((dir, [island, updates]))
 }
 
-fn save(dir: &Path, installer: &Installer, bytes: &[u8]) -> Result<()> {
+fn newer_than_record(bytes: &[u8], version: &str) -> Result<bool> {
+    let next = package::version(version)?;
+    let last = str::from_utf8(bytes)
+        .ok()
+        .and_then(|s| package::version(s).ok());
+    Ok(last.is_none_or(|v| v < next))
+}
+
+fn should_notify(dir: &Path, version: &str) -> Result<bool> {
+    let last = crate::config_writer::read_file(&dir.join("notified"))?;
+    newer_than_record(last.as_deref().unwrap_or_default(), version)
+}
+
+pub(super) fn mark_notified(dir: &Path, version: &str) -> Result<bool> {
+    // 只记最高已提醒版本，清单回退也不重复打扰。
+    crate::config_writer::update_file(&dir.join("notified"), |bytes| {
+        Ok(newer_than_record(bytes, version)?.then(|| version.to_owned()))
+    })
+}
+
+fn verify(installer: &Installer, bytes: &[u8]) -> Result<()> {
     ensure!(bytes.len() as u64 == installer.size, "安装包大小不符");
     ensure!(
         package::sha256(bytes).eq_ignore_ascii_case(&installer.sha256),
         "安装包 SHA-256 不符"
     );
+    Ok(())
+}
+
+fn save(dir: &Path, installer: &Installer, bytes: &[u8]) -> Result<()> {
+    verify(installer, bytes)?;
     // 写完并保留 Windows 的 Internet 来源标记后才发布 .exe；失败不覆盖已有文件。
     // 异常退出的残片即使遇到 PID 复用也不阻断下一次下载，不覆盖来源不明的旧文件。
     let stamp = SystemTime::now()
@@ -160,16 +248,44 @@ fn save(dir: &Path, installer: &Installer, bytes: &[u8]) -> Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        fs::write(
-            temp.with_extension("part:Zone.Identifier"),
-            b"[ZoneTransfer]\r\nZoneId=3\r\n",
-        )?;
+        fs::write(temp.with_extension("part:Zone.Identifier"), ZONE)?;
         fs::rename(&temp, dir.join(filename(&installer.version)))?;
         Ok(())
     })()
     .inspect_err(|_| {
         let _ = fs::remove_file(&temp);
     })
+}
+
+fn installation() -> Result<Option<PathBuf>> {
+    let exe = std::env::current_exe()?;
+    let dir = exe.parent().context("找不到程序目录")?;
+    let key = CurrentUserKey::new(
+        r"Software\Microsoft\Windows\CurrentVersion\Uninstall\NodeLane.Island_is1",
+    )?;
+    // ZIP、开发目录和旧副本不能借用本机另一份安装记录。
+    Ok((exe
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("island.exe"))
+        && key.string_eq_ignore_case("Inno Setup: App Path", dir.as_os_str())?)
+    .then(|| dir.to_owned()))
+}
+
+fn verified_file(path: &Path, installer: &Installer) -> Result<[fs::File; 2]> {
+    let mut file = package::lock_file(path)?.context("安装包路径无效")?;
+    ensure!(file.metadata()?.len() == installer.size, "安装包大小不符");
+    let mut bytes = Vec::with_capacity(installer.size as usize);
+    file.read_to_end(&mut bytes)?;
+    verify(installer, &bytes)?;
+    // 来源标记是独立数据流，需要单独锁到 Shell 完成检查。
+    let mut zone =
+        package::lock_file(&path.with_extension("exe:Zone.Identifier"))?.context("来源标记无效")?;
+    bytes.clear();
+    (&mut zone)
+        .take(ZONE.len() as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(bytes == ZONE, "安装包来源标记已改变");
+    Ok([file, zone])
 }
 
 #[derive(Default)]
@@ -180,10 +296,19 @@ impl Service {
         self.0.lock().expect("app update").clone()
     }
 
-    pub fn check(&self, routes: &PluginRouter) {
-        self.start(routes, AppUpdate::Checking, || {
+    pub fn check(&self, routes: &PluginRouter, startup: Option<InputSender>) {
+        self.start(routes, AppUpdate::Checking, move || {
             let data = public_file(INDEX, 64 << 10).context("无法获取更新清单")?;
-            parse(&data, env!("CARGO_PKG_VERSION"), PUBLIC_KEY)
+            let update = parse(&data, env!("CARGO_PKG_VERSION"), PUBLIC_KEY)?;
+            // 全屏、暂停或排队过期都不算看过；首帧回执交给宿主后台写入。
+            if let (Some(ui), AppUpdate::Available(setup, notes)) = (startup, &update)
+                && folder(true)
+                    .and_then(|(dir, _locks)| should_notify(&dir, &setup.version))
+                    .unwrap_or(false)
+            {
+                ui.send(Input::Command(announcement(setup, notes)))?;
+            }
+            Ok(update)
         });
     }
 
@@ -195,8 +320,46 @@ impl Service {
         self.start(routes, AppUpdate::Downloading, move || {
             let bytes =
                 public_file(&url(&installer.version), installer.size).context("无法下载安装包")?;
-            save(&folder()?, &installer, &bytes)?;
-            Ok(AppUpdate::Downloaded(installer.version))
+            save(&folder(true)?.0, &installer, &bytes)?;
+            Ok(AppUpdate::Downloaded {
+                installer,
+                installed: installation()?.is_some(),
+            })
+        });
+        Ok(())
+    }
+
+    pub fn install(
+        &self,
+        routes: &PluginRouter,
+        installer: Installer,
+        ui: InputSender,
+        drained: mpsc::Receiver<()>,
+    ) -> Result<()> {
+        ensure!(
+            matches!(self.snapshot(), AppUpdate::Downloaded { installer: shown, installed: true } if shown == installer),
+            "安装包已变化，请重新检查更新"
+        );
+        self.start(routes, AppUpdate::Installing, move || {
+            // Inno 给宿主的退出时间有限，先在后台等商店空闲，再启动安装程序。
+            drained.recv().context("插件商店已停止")?;
+            let dir = installation()?.context("安装记录已变化，请重新检查更新")?;
+            let (updates, _locks) = folder(false)?;
+            let path = updates.join(filename(&installer.version));
+            let _file = verified_file(&path, &installer).context("请重新下载安装包")?;
+            // 重试须有自己的握手事件，上一轮超时后的迟到信号不能令宿主退出。
+            let attempt = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)?
+                .as_nanos();
+            let id = format!("{}.{attempt}", std::process::id());
+            let ready = Event::auto_reset(Some(&format!(r"Local\Island.Update.{id}")))?;
+            let args = format!(
+                r#"/SILENT /NORESTART /NOCLOSEAPPLICATIONS /ISLANDUPDATE={id} /DIR="{}""#,
+                dir.to_str().context("无法识别安装路径")?
+            );
+            launch_and_wait_ready(&path, &args, &ready)?;
+            ui.quit()?;
+            Ok(AppUpdate::Installing)
         });
         Ok(())
     }
@@ -223,7 +386,7 @@ impl Service {
                 routes.notify_diagnostics();
             })
         {
-            *state = AppUpdate::Failed(format!("无法启动更新检查：{error}"));
+            *state = AppUpdate::Failed(format!("无法启动更新任务：{error}"));
         }
     }
 }

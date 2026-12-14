@@ -274,7 +274,8 @@ impl Panel {
     }
 
     pub fn navigate(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
-        if self.leaving.is_none()
+        if !self.installing()
+            && self.leaving.is_none()
             && !self.confirm_discard(w, cx, Some(Leave::Page(page)))
             && self.commit_fields(w, cx)
         {
@@ -297,15 +298,12 @@ impl Panel {
         let Some(target) = self.target.take() else {
             return;
         };
-        let id = match &target {
-            Target::Diagnostic(id) => id,
-            Target::Channel(channel) => &channel.plugin,
-            Target::Home => return,
-        };
+        if matches!(target, Target::Home) || self.installing() {
+            return;
+        }
         // 外部直达不能越过用户正在处理的确认或草稿。
-        if self.draft().is_some() || w.has_active_dialog(cx) {
-            self.error = Some("请先完成当前编辑，再打开目标插件。".into());
-            cx.notify();
+        if self.draft().is_some() || self.market.sources.editing() || w.has_active_dialog(cx) {
+            self.completed("请先完成当前编辑，再打开目标页面。".into(), cx);
             return;
         }
         if self.detail.is_some() {
@@ -318,6 +316,22 @@ impl Panel {
                 return;
             }
         }
+        let id = match &target {
+            Target::Home => return,
+            Target::About => return self.switch_page(Page::About, w, cx),
+            Target::Import(path) => {
+                // 已在确认的操作先收到回执；多次唤起只保留最近一次。
+                if self.store_request.is_some() {
+                    self.target = Some(target);
+                } else {
+                    self.switch_page(Page::Plugins, w, cx);
+                    self.open_package(path.clone(), w, cx);
+                }
+                return;
+            }
+            Target::Diagnostic(id) => id,
+            Target::Channel(channel) => &channel.plugin,
+        };
         let Some(plugin) = self.snapshot.plugins.iter().find(|p| p.id == *id) else {
             if self.snapshot.scanning {
                 self.target = Some(target);

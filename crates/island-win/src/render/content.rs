@@ -8,6 +8,8 @@ use super::{
 };
 use island_core::{
     DrawCommand,
+    activity::HOST_ALERT_CHANNEL,
+    arbiter::Owner,
     geometry::Point,
     layout::{Paint, SCROLL_GUTTER, segmented_cell},
     scene::{MAX_CLUSTER_BLOBS, MenuSnapshot},
@@ -390,14 +392,18 @@ impl Painter {
 
     // 按钮底、开关和滑块背轨共用三态透明度，切换中途从当前采样续接。
     fn surface(&self, accent: Option<Color>, c: &DrawCommand<'_>) -> &ID2D1SolidColorBrush {
-        let (idle, hover, pressed) = accent.map_or(
-            (
+        let (idle, hover, pressed) = match (accent, c.owner) {
+            // 宿主 Alert 主操作用实色胶囊，复用普通按钮的反馈弹簧和禁用过渡。
+            (Some(a), Owner::Alert(id)) if id.plugin.as_ref() == HOST_ALERT_CHANNEL => {
+                (a.with_alpha(0.92), a, a.with_alpha(0.80))
+            }
+            (Some(a), _) => a.accent_button_tints(),
+            (None, _) => (
                 Color::SURFACE_SUBTLE,
                 Color::SURFACE_HOVER,
                 Color::SURFACE_PRESSED,
             ),
-            Color::accent_button_tints,
-        );
+        };
         let t = c.button_feedback;
         let (from, to, f) = if t <= 1. {
             (idle, hover, t)

@@ -702,6 +702,11 @@ fn host_diagnostic_banner_anchor_and_button_offer_only_host_preferences() {
     banner.views.expanded.center = Some(buttons(&["inspect"]));
     h.input(Input::Command(HostCommand::Alert(Box::new(banner))));
     h.ticks(180);
+    assert!(
+        h.stage
+            .drain_events()
+            .eq([StageEvent::HostAlertShown(diagnostic.id.clone())])
+    );
     let (button, _) = button_rect(&h, "inspect");
     for point in [h.center(Anchor::Dock), button.midpoint()] {
         open_at(&mut h, point);

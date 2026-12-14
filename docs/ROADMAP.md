@@ -50,14 +50,14 @@
 
 - 托盘菜单、开机自启、单实例（二次启动前置 `Island 插件与偏好`）、事件驱动全屏隐藏、降低动态效果（三态策略：默认跟随系统 / 始终降低动态 / 始终完整动效，复用快响应临界阻尼弹簧）。
 - 延后交互与可访问性：多显示器策略（主屏 / 跟随光标 / 跟随前台窗口）、自绘右键紧凑菜单、全局快捷键（默认 `Win+Alt+I`，支持可选改绑与冲突检测）与键盘焦点环导航。
-- [Island 插件与偏好](design/preferences.md)：按需打开 [GPUI 窗口](adr/0013-gpui-preferences-window.md)，四页共用 WinUI 3 风格组件。支持停靠与渠道管理、真实预览和手动试发；商店详情保留列表上下文，已安装插件可离线配置、诊断和解除 Safe Mode 隔离。凭据、差分写回与撤销遵循[两层契约](adr/0011-plugin-preferences-two-tier-contract.md)。
+- [Island 插件与偏好](design/preferences.md)：按需打开 [GPUI 窗口](adr/0013-gpui-preferences-window.md)，五页共用 WinUI 3 风格组件。支持停靠与渠道管理、真实预览和手动试发；商店详情保留列表上下文，已安装插件可离线配置、诊断和解除 Safe Mode 隔离。凭据、差分写回与撤销遵循[两层契约](adr/0011-plugin-preferences-two-tier-contract.md)。
 
 退出条件：[qa-checklist.md](qa-checklist.md) 全部通过；通过 `Island 插件与偏好` 与直接编辑 `config.toml` 均能热生效且保持一致；关窗后 Island 空闲仍满足 0 帧与内存预算。
 
 ## Phase 5 — 分发
 
 - 首发 [Windows 11 x64 ZIP](distribution.md)：带版本及签名的宿主、动态 LuaJIT、VC++ 运行库、第三方许可和完整性清单。默认不带插件，可通过 `-Plugins` 附带本地签名包。整包升级或回退，用户数据单独保留。
-- [插件商店](design/updates-and-store.md#插件安装与更新)与[发布 CLI](design/plugin-publishing.md#打包与发布)：所有已安装插件自动检查、逐项手动更新，与本地导入共用安装流程，原子替换安装记录后立即热重载。
+- [插件商店](design/updates-and-store.md#插件安装与更新)与[发布 CLI](design/plugin-publishing.md#打包与发布)：启动检查、逐项或批量更新，可开启同签自动更新。与双击本地包导入共用安装流程，原子替换安装记录后立即热重载。
 
 退出条件：在干净 Windows 11 环境中通过签名与完整性校验、加载全部随包组件、升级与回退演练，并完成[桌面验收](qa-checklist.md)。
 

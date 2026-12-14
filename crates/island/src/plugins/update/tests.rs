@@ -86,6 +86,16 @@ fn bad_or_incomplete_download_never_replaces_an_existing_file() -> Result<()> {
         panic!("测试清单须有新版");
     };
     let path = dir.join(filename(&setup.version));
+    let publish = package::lock_directory(&dir, true)?;
+    assert!(should_notify(&dir, "1.9.3")?);
+    assert!(!dir.join("notified").exists());
+    assert!(mark_notified(&dir, "1.9.3")?);
+    assert!(should_notify(&dir, "1.10.2")?);
+    assert!(mark_notified(&dir, "1.10.2")?);
+    assert!(!mark_notified(&dir, "1.9.9")?);
+    assert!(!should_notify(&dir, "1.10.2")?);
+    assert!(!should_notify(&dir, "1.9.9")?);
+    assert_eq!(fs::read_to_string(dir.join("notified"))?, "1.10.2");
     let stale = dir.join(format!(".island-{}.part", std::process::id()));
     fs::write(&stale, b"old")?;
     save(&dir, &setup, b"abc")?;
@@ -93,7 +103,23 @@ fn bad_or_incomplete_download_never_replaces_an_existing_file() -> Result<()> {
     assert!(save(&dir, &setup, b"ab").is_err());
     assert!(save(&dir, &setup, b"abd").is_err());
     assert_eq!(fs::read(&path)?, b"abc");
-    assert!(fs::read_to_string(path.with_extension("exe:Zone.Identifier"))?.contains("ZoneId=3"));
+    drop(publish);
+    let zone = path.with_extension("exe:Zone.Identifier");
+    {
+        let _directory = package::lock_directory(&dir, false)?;
+        let _files = verified_file(&path, &setup)?;
+        assert!(fs::rename(&dir, dir.with_extension("moved")).is_err());
+        assert!(fs::write(&path, b"xyz").is_err());
+        assert!(fs::write(&zone, b"").is_err());
+    }
+    fs::write(&zone, b"ZoneId=0")?;
+    assert!(verified_file(&path, &setup).is_err());
+    fs::write(&zone, ZONE)?;
+    fs::hard_link(&path, dir.join("other.exe"))?;
+    assert!(verified_file(&path, &setup).is_err());
+    fs::remove_file(dir.join("other.exe"))?;
+    fs::write(&path, b"xyz")?;
+    assert!(verified_file(&path, &setup).is_err());
     fs::remove_dir_all(dir)?;
     Ok(())
 }

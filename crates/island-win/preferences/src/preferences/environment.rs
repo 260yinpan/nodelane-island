@@ -136,7 +136,7 @@ impl Panel {
         let busy = self.update_busy();
         let extra = matches!(
             env.update,
-            AppUpdate::Available(..) | AppUpdate::Downloaded(_)
+            AppUpdate::Available(..) | AppUpdate::Downloaded { .. }
         );
         let check = if extra {
             icon_button("check-update", "\u{e72c}", "检查更新")
@@ -164,19 +164,25 @@ impl Panel {
                 format!("可更新至 {} · {size:.1} MiB", installer.version)
             }
             AppUpdate::Downloading => "正在下载并校验安装包…".into(),
-            AppUpdate::Downloaded(version) => {
+            AppUpdate::Downloaded {
+                installer,
+                installed,
+            } => {
+                let (label, command) = if *installed {
+                    note = "已校验发布签名和文件摘要。安装后将自动重新打开 Island。";
+                    ("立即重启并安装", Command::InstallUpdate(installer.clone()))
+                } else {
+                    note = "当前副本未登记安装。请退出 Island 后手动运行安装包。";
+                    ("打开所在文件夹", Command::Open(Open::Updates))
+                };
                 actions = actions.child(
-                    self.action(
-                        "show-update",
-                        "打开所在文件夹",
-                        Command::Open(Open::Updates),
-                        cx,
-                    )
-                    .primary(),
+                    self.action("install-update", label, command, cx)
+                        .primary()
+                        .disabled(busy),
                 );
-                note = "已校验发布签名和文件摘要。请退出 Island 后手动安装。";
-                format!("{version} 安装包已就绪")
+                format!("{} 安装包已就绪", installer.version)
             }
+            AppUpdate::Installing => "正在准备安装，等待插件操作完成…".into(),
             AppUpdate::Failed(_) => "更新失败，请重新检查".into(),
         };
         let name = row().flex_wrap().child(title("NodeLane Island")).child(
@@ -191,7 +197,10 @@ impl Panel {
         let state = row()
             .text_color(c.secondary)
             .when(
-                matches!(env.update, AppUpdate::Current | AppUpdate::Downloaded(_)),
+                matches!(
+                    env.update,
+                    AppUpdate::Current | AppUpdate::Downloaded { .. }
+                ),
                 |r| {
                     r.child(
                         Icon::new(IconName::CircleCheck)

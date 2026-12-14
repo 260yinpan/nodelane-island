@@ -16,6 +16,7 @@ use toml::Value;
 
 const INDEX: &str = "https://island.nodelane.net/v3/index.json";
 const SOURCES: &str = "plugin_sources";
+pub(super) const AUTO_UPDATE: &str = "plugin_auto_update";
 const PAGE: usize = 20;
 
 pub(super) fn configured(value: Option<&Value>) -> Result<Vec<Source>> {
@@ -61,8 +62,13 @@ pub(super) fn configured(value: Option<&Value>) -> Result<Vec<Source>> {
         .collect()
 }
 
-pub(super) fn load(config: &ConfigWriter) -> Result<Vec<Source>> {
-    configured(config.overrides()?.get(SOURCES))
+pub(super) fn load(config: &ConfigWriter) -> Result<(Vec<Source>, bool)> {
+    let values = config.overrides()?;
+    let auto_update = match values.get(AUTO_UPDATE) {
+        Some(v) => v.as_bool().context("plugin_auto_update 应为布尔值")?,
+        None => false,
+    };
+    Ok((configured(values.get(SOURCES))?, auto_update))
 }
 
 pub(super) fn edit(

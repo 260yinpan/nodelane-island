@@ -32,7 +32,7 @@ pub use discovery::{
 };
 pub use host::{HostError, PluginEvent, PluginHost, PluginRouter, SettingsUpdate, UnloadResult};
 pub use island_core::prefs::window::Activity as ActivityStatus;
-pub use mailbox::{diagnostic_banner, host_banner, preview_alert};
+pub use mailbox::{diagnostic_banner, host_alert, host_banner, preview_alert};
 pub use native::{GenerationState, ISLAND_API, IslandApi};
 pub use prefs::{
     PendingPreview, PreferenceDraft, PrefsCapabilities, PrefsSession, PrefsSessionId, PrefsUpdate,

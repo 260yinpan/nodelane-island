@@ -29,11 +29,11 @@ use std::{
     thread,
 };
 
-pub(crate) fn run(stats: bool, development: Option<PathBuf>) -> Result<()> {
-    let Some(mut primary) = single_instance::acquire()? else {
+pub(crate) fn run(stats: bool, dev_root: Option<PathBuf>, import: Option<PathBuf>) -> Result<()> {
+    let Some(mut primary) = single_instance::acquire(import)? else {
         return Ok(());
     };
-    run_host(stats, Some(&mut primary), development)
+    run_host(stats, Some(&mut primary), dev_root)
 }
 
 /// 仅在夹具的隔离目录中绕过单实例与全局快捷键。
@@ -78,7 +78,8 @@ struct StageConnection {
 
 enum Request {
     Menu(MenuAction),
-    Diagnostic(Arc<str>),
+    HostAction(Arc<str>),
+    HostAlertShown(Arc<str>),
 }
 
 fn run_services(
@@ -88,7 +89,7 @@ fn run_services(
     stage: impl FnOnce(StageConnection) -> Result<(), island_win::Error>,
 ) -> Result<()> {
     let (ready, input) = mpsc::sync_channel::<(InputSender, mpsc::Receiver<()>)>(1);
-    // 仅接收用户菜单和诊断点击；即使反向 UI 输入队列已满，Stage 也不等待。
+    // 仅接收用户菜单、宿主按钮和呈现回执；反向 UI 输入队列已满时 Stage 也不等待。
     let (menu, actions) = mpsc::channel();
     // The writer outlives both the UI and its startup thread, including failed connections.
     let mut log = None;
@@ -133,13 +134,13 @@ fn run_stage(
     let menu = Arc::new(connect.menu);
     // 路由由运行时共享，只有 Stage 持有发送端。否则退出时启动线程将等不到断开。
     let requests = Arc::downgrade(&menu);
-    if !routes.set_diagnostic_handler(move |id| {
+    if !routes.set_host_action_handler(move |id| {
         if let Some(requests) = requests.upgrade() {
-            let _ = requests.send(Request::Diagnostic(id));
+            let _ = requests.send(Request::HostAction(id));
         }
     }) {
         return Err(island_win::Error::Check(
-            "diagnostic handler already installed",
+            "host action handler already installed",
         ));
     }
     island_win::run(options, move |out| {
@@ -154,6 +155,9 @@ fn run_stage(
             StageEvent::Placements(groups) => store.update(groups),
             StageEvent::Menu(action) => {
                 let _ = menu.send(Request::Menu(action));
+            }
+            StageEvent::HostAlertShown(id) => {
+                let _ = menu.send(Request::HostAlertShown(id));
             }
             other => {
                 routes.route(other);
@@ -189,19 +193,27 @@ impl<'a> Services<'a> {
         let runtime = (|| -> Result<_> {
             loaded.recv()?;
             let (routes, writers) = preferences::connect(plugins)?;
-            let out = out.clone();
+            let output = out.clone();
             // 仅从发行清单引入随包插件。离线也能在首次发现前完成安装。
             let bootstrap = store::bootstrap(&writers.config);
-            let send = move |input| out.send(input).is_ok();
+            let send = move |input| output.send(input).is_ok();
             let supervisor = match development.clone() {
                 Some(dir) => Supervisor::development(routes.clone(), dir, send)?,
                 None => Supervisor::installed(routes.clone(), send)?,
             };
-            let store = store::Service::start(&routes, &writers.config, &supervisor, bootstrap)?;
+            let normal_start =
+                development.is_none() && primary.as_ref().is_some_and(|p| p.import.is_none());
+            let store = store::Service::start(
+                &routes,
+                &writers.config,
+                &supervisor,
+                bootstrap,
+                normal_start,
+            )?;
             let updates = update::Service::default();
-            // 隔离自检不访问公网；正常启动只检查一次，与插件源、已装插件数量无关。
-            if primary.is_some() {
-                updates.check(&routes);
+            // 双击导入、开发和自检不消费新版提醒；正常启动只检查一次。
+            if normal_start {
+                updates.check(&routes, Some(out.clone()));
             }
             Ok(Arc::new(Runtime {
                 store,
@@ -240,6 +252,9 @@ impl<'a> Services<'a> {
                         Ok(())
                     },
                 )?;
+                if let Some(path) = primary.import.take() {
+                    window.open(Target::Import(path))?;
+                }
                 let activate = icon.activation();
                 let listener = primary.listen(move || {
                     if let Err(error) = activate.activate() {
@@ -263,11 +278,17 @@ impl<'a> Services<'a> {
 
     fn dispatch(&self, request: Request) -> Result<()> {
         let action = match request {
-            Request::Diagnostic(id) => {
-                let target = if id.is_empty() {
-                    Target::Home
-                } else {
-                    Target::Diagnostic(id)
+            Request::HostAlertShown(id) => {
+                if let Some(version) = id.strip_prefix(update::ACTION) {
+                    update::mark_notified(&update::folder(true)?.0, version)?;
+                }
+                return Ok(());
+            }
+            Request::HostAction(id) => {
+                let target = match &*id {
+                    update::ACTION => Target::About,
+                    "" => Target::Home,
+                    _ => Target::Diagnostic(id),
                 };
                 return Ok(self.window.open(target)?);
             }
@@ -377,7 +398,7 @@ mod tests {
         let dir = tray::app_dir()?.join("plugins");
         let supervisor = Supervisor::development(routes.clone(), dir.clone(), send)?;
         Ok(Runtime {
-            store: store::Service::start(&routes, &writers.config, &supervisor, Ok(()))?,
+            store: store::Service::start(&routes, &writers.config, &supervisor, Ok(()), false)?,
             updates: update::Service::default(),
             dev_root: Some(dir),
             routes,

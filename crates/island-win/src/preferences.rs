@@ -11,6 +11,7 @@ use std::{
         ffi::OsStringExt,
         io::{AsRawHandle, BorrowedHandle},
     },
+    path::Path,
     process::{Child, Stdio},
     sync::{Arc, Mutex, mpsc},
     thread::{self, JoinHandle},
@@ -19,11 +20,13 @@ use windows::{
     Win32::{
         Foundation::{HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT},
         System::Threading::*,
+        UI::Shell::PathIsNetworkPathW,
         UI::WindowsAndMessaging::{
-            AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId,
+            AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, MB_ICONWARNING,
+            MessageBoxW,
         },
     },
-    core::{Owned, PWSTR},
+    core::{HSTRING, Owned, PCWSTR, PWSTR, w},
 };
 
 pub use crate::{
@@ -334,34 +337,72 @@ fn serve(
     result.and(Err(Error::Check("偏好进程未能按时退出")))
 }
 
-/// 二次启动者持有前台权；将它交给同一可执行文件的托盘所属进程。
-pub fn allow_activation() {
-    let Ok(exe) = std::env::current_exe() else {
-        return;
+/// 命令行与托盘消息共用入口校验；这里只检查路径，验签由本地导入流程完成。
+pub fn is_package_path(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    let [letter, b':', b'\\' | b'/', ..] = text.as_bytes() else {
+        return false;
     };
-    // SAFETY: 只查询目标的路径和 PID，不向窗口发送同步消息。进程句柄仅拥有查询权限。
+    let extension = path.extension().unwrap_or_default();
+    if !letter.is_ascii_alphabetic() || !extension.eq_ignore_ascii_case("island") {
+        return false;
+    }
+    // 逐段拒绝空段、尾点和空格、数据流及非法字符。带扩展名或上标数字的设备名也无效。
+    static INVALID: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r#"^$|[. ]$|[:<>"|?*\p{Cc}]|"#,
+            r"(?i)^(con|conin\$|conout\$|clock\$|nul|aux|prn|(com|lpt)[0-9¹²³]) *(\.|$)",
+        ))
+        .expect("invalid Windows file names")
+    });
+    let root = [u16::from(*letter), b':' as u16, b'\\' as u16, 0];
+    // SAFETY: 只用以 NUL 结尾的盘符根目录检查映射网络驱动器。
+    !unsafe { PathIsNetworkPathW(PCWSTR(root.as_ptr())) }.as_bool()
+        && !text[3..]
+            .split(['\\', '/'])
+            .any(|part| INVALID.is_match(part))
+}
+
+/// 转交失败的次实例没有控制台或偏好窗口，直接在启动桌面提示。
+pub fn import_error(message: &str) {
+    // SAFETY: 两个字符串在对话框关闭前有效，无所属窗口。
     unsafe {
-        let Ok(hwnd) = FindWindowW(notification_icon::CLASS, None) else {
-            return;
-        };
+        MessageBoxW(
+            None,
+            &HSTRING::from(message),
+            w!("Island · 无法导入插件包"),
+            MB_ICONWARNING,
+        )
+    };
+}
+
+/// 只向同一桌面上、同一可执行文件的托盘进程转交前台权和可选的插件包路径。
+pub fn allow_activation(ready: &Event, import: Option<&Path>) -> Result<(), Error> {
+    let exe = std::env::current_exe()?;
+    // SAFETY: 就绪事件和查询缓冲区均在调用期间有效，进程句柄持有到路径转交结束。
+    unsafe {
+        // 普通激活可预先置位；导入要等托盘能接收路径，启动失败时也须限时退出。
+        if import.is_some() && WaitForSingleObject(ready.handle(), 15_000) != WAIT_OBJECT_0 {
+            return Err(Error::Check("等待 Island 托盘就绪超时"));
+        }
+        let hwnd = FindWindowW(notification_icon::CLASS, None)?;
         let mut pid = 0;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return;
-        };
-        let process = Owned::new(process);
+        let thread = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let process = Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?);
         let mut path = vec![0; 32768];
         let mut len = path.len() as u32;
-        if QueryFullProcessImageNameW(
-            *process,
-            PROCESS_NAME_WIN32,
-            PWSTR(path.as_mut_ptr()),
-            &mut len,
-        )
-        .is_ok()
-            && exe.as_os_str() == std::ffi::OsString::from_wide(&path[..len as usize])
+        let buffer = PWSTR(path.as_mut_ptr());
+        QueryFullProcessImageNameW(*process, PROCESS_NAME_WIN32, buffer, &mut len)?;
+        if pid == std::process::id()
+            || exe.as_os_str() != std::ffi::OsString::from_wide(&path[..len as usize])
+            || GetWindowThreadProcessId(hwnd, None) != thread
         {
-            let _ = AllowSetForegroundWindow(pid);
+            return Err(Error::Check("托盘进程不是当前 Island"));
+        }
+        let _ = AllowSetForegroundWindow(pid);
+        if let Some(path) = import {
+            notification_icon::send_import(hwnd, path)?;
         }
     }
+    Ok(())
 }

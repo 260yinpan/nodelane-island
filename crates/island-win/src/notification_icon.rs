@@ -9,11 +9,14 @@ use crate::{
     Error,
     native::{Window, init_desktop},
 };
-pub use open::{open_path, open_text_file};
+pub use open::{launch_and_wait_ready, open_path, open_text_file};
 use shell::ShellIcon;
 use std::{
     cell::Cell,
+    ffi::OsString,
     num::NonZeroU16,
+    os::windows::ffi::OsStringExt,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, mpsc},
     thread::{self, JoinHandle},
 };
@@ -30,7 +33,7 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{PCWSTR, w},
+    core::{HSTRING, PCWSTR, w},
 };
 
 pub(crate) const CLASS: PCWSTR = w!("Island.NotificationIcon");
@@ -38,6 +41,42 @@ const CALLBACK: u32 = WM_APP + 1;
 const ACTIVATE: u32 = WM_APP + 2;
 const ICON_ID: u16 = 1;
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
+
+// WM_COPYDATA 的 COPYDATASTRUCT；载荷是无终止符的 UTF-16，长度以字节计。
+#[repr(C)]
+struct CopyData {
+    tag: usize,
+    bytes: u32,
+    path: *const u16,
+}
+const IMPORT: usize = u32::from_le_bytes(*b"ISLP") as usize;
+
+pub(crate) fn send_import(hwnd: HWND, path: &Path) -> Result<(), Error> {
+    let path = HSTRING::from(path);
+    let bytes = u16::try_from(path.len() * 2).map_err(|_| Error::Check("插件包路径过长"))?;
+    let data = CopyData {
+        tag: IMPORT,
+        bytes: u32::from(bytes),
+        path: path.as_ptr(),
+    };
+    let mut accepted = 0;
+    // SAFETY: 两块存储在同步发送期间有效；USER32 负责跨进程复制，托盘卡住时限时返回。
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_COPYDATA,
+            WPARAM(0),
+            LPARAM((&raw const data) as isize),
+            SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
+            3000,
+            Some(&mut accepted),
+        )
+    };
+    if sent.0 == 0 || accepted == 0 {
+        return Err(Error::Check("未能向 Island 转交插件包路径"));
+    }
+    Ok(())
+}
 
 /// A flat native popup menu, in display order. One command can be the bold default.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,9 +90,10 @@ pub enum NotificationMenuItem {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NotificationEvent {
     Activate,
+    Import(PathBuf),
     Menu(NonZeroU16),
 }
 
@@ -213,6 +253,7 @@ struct Requests {
     closing: Cell<bool>,
     restore: Cell<bool>,
     activations: Cell<usize>,
+    import: Cell<Option<PathBuf>>,
     menu_at: Cell<Option<POINT>>,
     in_menu: Cell<bool>,
     click: Cell<(Click, u64)>,
@@ -357,6 +398,29 @@ fn point(packed: usize) -> POINT {
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     REQUESTS.with(|requests| {
+        if msg == WM_COPYDATA && l.0 != 0 && !requests.closing.get() {
+            // SAFETY: USER32 在 WM_COPYDATA 返回前保留结构和对应字节；校验后只留下路径副本。
+            let data = unsafe { &*(l.0 as *const CopyData) };
+            if data.tag != IMPORT
+                || data.path.is_null()
+                || !data.path.is_aligned()
+                || !(2..=65_534).contains(&data.bytes)
+                || !data.bytes.is_multiple_of(2)
+            {
+                return LRESULT(0);
+            }
+            // SAFETY: 仅借用消息中非空、长度已验证的 UTF-16 缓冲区。
+            let units = unsafe { std::slice::from_raw_parts(data.path, data.bytes as usize / 2) };
+            let path = PathBuf::from(OsString::from_wide(units));
+            if !crate::preferences::is_package_path(&path) {
+                return LRESULT(0);
+            }
+            // 与偏好窗口相同，只保留尚未消费的最后一次导入。
+            if requests.import.replace(Some(path)).is_none() {
+                requests.receive(hwnd, Request::Activate);
+            }
+            return LRESULT(1);
+        }
         if let Some(request) = requests.decode(msg, w, l) {
             requests.receive(hwnd, request);
             LRESULT(0)
@@ -405,7 +469,8 @@ fn run(
                 icon.restore();
             } else if let Some(remaining) = requests.activations.get().checked_sub(1) {
                 requests.activations.set(remaining);
-                on_event(NotificationEvent::Activate);
+                use NotificationEvent::{Activate, Import};
+                on_event(requests.import.take().map_or(Activate, Import));
             } else if let Some(point) = requests.menu_at.take() {
                 requests.in_menu.set(true);
                 let selection = icon.popup(point, &menu(), requests);

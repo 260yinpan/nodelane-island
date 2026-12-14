@@ -65,7 +65,14 @@ variants!(
     Bye
 );
 variants!(Up, Batch(serial, commands), Activated(id), Closed(bounds));
-variants!(Target, Home, Channel(id), Diagnostic(id));
+variants!(
+    Target,
+    Home,
+    About,
+    Import(path),
+    Channel(id),
+    Diagnostic(id)
+);
 variants!(
     Command,
     Store(action),
@@ -99,7 +106,8 @@ variants!(
     Accessibility,
     Open(location),
     CheckUpdate,
-    DownloadUpdate(installer)
+    DownloadUpdate(installer),
+    InstallUpdate(installer)
 );
 variants!(Open, Config, Logs, State, Updates, Source(path));
 variants!(
@@ -156,7 +164,11 @@ variants!(
     Current,
     Available(installer, notes),
     Downloading,
-    Downloaded(version),
+    Downloaded {
+        installer,
+        installed
+    },
+    Installing,
     Failed(error)
 );
 variants!(MonitorPolicy, Primary, Cursor, Foreground);
@@ -273,6 +285,7 @@ record!(
     filter,
     items,
     updates,
+    auto_update,
     managed,
     detail,
     last_install,
@@ -296,7 +309,9 @@ variants!(
     CloseDetail,
     Import(path),
     Install(ticket),
-    Uninstall(id)
+    Uninstall(id),
+    UpdateAll(tickets),
+    AutoUpdate(enabled)
 );
 
 variants!(

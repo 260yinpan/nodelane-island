@@ -23,6 +23,8 @@ pub enum Target {
     /// 已有窗口只前置，首次打开显示起始页。
     #[default]
     Home,
+    About,
+    Import(PathBuf),
     Channel(ChannelId),
     Diagnostic(Arc<str>),
 }
@@ -185,7 +187,7 @@ pub struct Environment {
     pub update: AppUpdate,
 }
 
-/// 只允许下载用户看到的这一份安装包；地址和保存路径由宿主决定。
+/// 只允许下载和运行用户看到的这一份安装包；地址和保存路径由宿主决定。
 #[derive(Clone, PartialEq, Eq)]
 pub struct Installer {
     pub version: String,
@@ -202,13 +204,18 @@ pub enum AppUpdate {
     Current,
     Available(Installer, String),
     Downloading,
-    Downloaded(String),
+    /// 只有当前用户登记的安装副本才能原地升级。
+    Downloaded {
+        installer: Installer,
+        installed: bool,
+    },
+    Installing,
     Failed(String),
 }
 
 impl AppUpdate {
     pub fn busy(&self) -> bool {
-        matches!(self, Self::Checking | Self::Downloading)
+        matches!(self, Self::Checking | Self::Downloading | Self::Installing)
     }
 }
 
@@ -280,4 +287,5 @@ pub enum Command {
     Open(Open),
     CheckUpdate,
     DownloadUpdate(Installer),
+    InstallUpdate(Installer),
 }

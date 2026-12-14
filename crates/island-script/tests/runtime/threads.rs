@@ -209,7 +209,7 @@ fn diagnostics_coalesce_changes_and_route_faults_after_the_generation_exits() {
     assert_eq!(host.unload("test"), UnloadResult::Exited);
     assert!(next_snapshot().plugins[0].generation.is_none());
     let (tx, rx) = std::sync::mpsc::channel();
-    assert!(router.set_diagnostic_handler(move |plugin| tx.send(plugin).unwrap()));
+    assert!(router.set_host_action_handler(move |plugin| tx.send(plugin).unwrap()));
     let button = banner.views.expanded.bottom.unwrap();
     assert!(matches!(button.kind, ViewKind::Button { .. }));
     assert!(host.route(StageEvent::Click {
