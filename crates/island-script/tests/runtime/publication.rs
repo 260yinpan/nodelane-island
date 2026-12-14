@@ -28,6 +28,13 @@ fn alert(host: &PluginHost) -> AlertSnapshot {
     }
 }
 
+fn transient(host: &PluginHost) -> ActivitySnapshot {
+    match next(host) {
+        HostCommand::Transient(snapshot) => *snapshot,
+        other => panic!("expected Transient, received {other:?}"),
+    }
+}
+
 fn text(view: &Option<View>) -> &str {
     let ViewKind::Text(text) = &view.as_ref().expect("text Slot").kind else {
         panic!("expected text in {view:?}");
@@ -339,6 +346,228 @@ fn hidden_stage() -> Stage<Monospace> {
     );
     stage.handle(Input::Hidden(true), Duration::ZERO);
     stage
+}
+
+#[test]
+fn transient_validates_before_replacement_and_stops_actions_at_end() {
+    let f = Fixture::new();
+    f.plugin(
+        "fly",
+        r##"
+        local ui, t = island.ui
+        local label = ui.text("open")
+        local compact = {leading = label}
+        local function ready()
+            t:update {view = {compact = compact, expanded = {
+                center = ui.button(ui.text("done"), function() island.activity {id = "clicked"} end)
+            }}}
+        end
+        t = island.transient {
+            view = {compact = compact, expanded = {size = "xl", bottom = ui.pager {label, ui.text("more")}}},
+            accent = "#ff9f0a",
+            on_expand = function()
+                ready()
+                assert(not pcall(function() t:update {view = {compact = compact}} end))
+            end,
+            on_end = function()
+                t:dismiss()
+                ready()
+                island.activity {id = "ended"}
+            end,
+        }
+        assert(not pcall(island.activity, {id = "\0island/transient/1"}))
+        for _, v in ipairs {
+            {compact = compact},
+            {compact = {leading = ui.spacer()}, expanded = {center = label}},
+            {compact = {leading = ui.button(label, ready)}, expanded = {center = label}},
+            {compact = compact, expanded = {size = "s", bottom = label}},
+        } do assert(not pcall(island.transient, {view = v})) end
+        island.on("late", function() ready(); island.activity {id = "ack"} end)
+    "##,
+    );
+    let host = f.start();
+    let first = transient(&host);
+    assert_eq!(first.channel.as_ref(), "default");
+    assert_eq!(first.accent, Some(Color::rgb(0xff9f0a)));
+    let expanded = StageEvent::TransientExpanded(first.id.clone());
+    assert!(host.route(expanded.clone()));
+    let HostCommand::UpdateTransient(updated) = next(&host) else {
+        panic!("expected an in-place update")
+    };
+    assert_eq!(updated.id, first.id);
+    assert_eq!(updated.accent, first.accent);
+    let click = button(Owner::Activity(first.id.clone()), &updated.views, 0);
+    assert!(host.route(expanded));
+    assert!(host.route(click.clone()));
+    assert_eq!(&*activity(&host).id.id, "clicked");
+    let ended = StageEvent::TransientEnded(first.id);
+    assert!(host.route(ended.clone()));
+    assert_eq!(&*activity(&host).id.id, "ended");
+    assert!(host.route(click));
+    assert!(host.route(ended));
+    assert!(host.send(
+        "fly",
+        PluginEvent::Custom {
+            name: "late".into(),
+            payload: None
+        }
+    ));
+    assert_eq!(&*activity(&host).id.id, "ack");
+    assert!(host.try_recv().is_none());
+}
+
+#[test]
+fn transient_end_revokes_queued_actions_and_async_results_before_the_vm_resumes() {
+    let f = Fixture::new();
+    let entered = Gate::new();
+    let resume = Gate::new();
+    f.plugin(
+        "fly",
+        &r#"
+        local ui, ffi = island.ui, require "ffi"
+        ffi.cdef [[int SetEvent(void*); unsigned long WaitForSingleObject(void*, unsigned long);]]
+        local live = true
+        local action = ui.button(ui.text("action"), function() error("stale action") end)
+        island.transient {
+            view = {compact = {leading = ui.text("open")}, expanded = {center = action}},
+            on_expand = function()
+                assert(ffi.C.SetEvent(ffi.cast("void*", ENTERED)) ~= 0)
+                assert(ffi.C.WaitForSingleObject(ffi.cast("void*", RESUME), 5000) == 0)
+            end,
+            on_end = function() live = false end,
+        }
+        island.on("ready", function() island.activity {id = live and "stale" or "discarded"} end)
+    "#
+        .replace("ENTERED", &entered.raw().to_string())
+        .replace("RESUME", &resume.raw().to_string()),
+    );
+    let host = f.start();
+    let first = transient(&host);
+    assert!(host.route(StageEvent::TransientExpanded(first.id.clone())));
+    entered.wait();
+    assert!(host.route(button(Owner::Activity(first.id.clone()), &first.views, 0)));
+    assert!(host.send(
+        "fly",
+        PluginEvent::Custom {
+            name: "ready".into(),
+            payload: None
+        }
+    ));
+    assert!(host.route(StageEvent::TransientEnded(first.id)));
+    resume.open();
+    assert_eq!(&*activity(&host).id.id, "discarded");
+}
+
+#[test]
+fn transient_replacement_dismiss_and_reload_revoke_old_callbacks() {
+    let f = Fixture::new();
+    f.plugin(
+        "fly",
+        r#"
+        local label = island.ui.text("open")
+        local view = {compact = {leading = label}, expanded = {center = label}}
+        local t
+        local function publish()
+            local old = t
+            t = island.transient {
+                view = view, on_expand = function() island.activity {id = "live"} end,
+                on_end = function() error("stale end") end,
+            }
+            if old then old:update {view = view}; old:dismiss() end
+        end
+        publish()
+        island.on("replace", publish)
+        island.on("dismiss", function() t:dismiss(); t:update {view = view} end)
+    "#,
+    );
+    let mut host = f.start();
+    let send = |host: &PluginHost, name: &str| {
+        assert!(host.send(
+            "fly",
+            PluginEvent::Custom {
+                name: name.into(),
+                payload: None
+            }
+        ));
+    };
+    let first = transient(&host).id;
+    send(&host, "replace");
+    assert_eq!(next(&host), HostCommand::End(first.clone()));
+    let second = transient(&host).id;
+    assert_ne!(first, second);
+    assert!(host.route(StageEvent::TransientExpanded(first.clone())));
+    assert!(host.route(StageEvent::TransientEnded(first)));
+    send(&host, "dismiss");
+    assert_eq!(next(&host), HostCommand::End(second.clone()));
+    assert!(host.route(StageEvent::TransientEnded(second)));
+    send(&host, "replace");
+    let third = transient(&host).id;
+    let spec = host.plugins()[0].clone();
+    // SAFETY: The same trusted fixture is loaded in both generations.
+    assert_eq!(
+        unsafe { host.reload(spec, None) }.unwrap(),
+        UnloadResult::Exited
+    );
+    assert_eq!(next(&host), HostCommand::End(third.clone()));
+    let current = transient(&host).id;
+    assert_ne!(third, current);
+    assert!(host.route(StageEvent::TransientEnded(third)));
+    assert!(host.route(StageEvent::TransientExpanded(current.clone())));
+    assert_eq!(activity(&host).id, ActivityId::new("fly", "live"));
+    assert_eq!(host.unload("fly"), UnloadResult::Exited);
+    assert!(host.drain().contains(&HostCommand::End(current)));
+}
+
+#[test]
+fn transient_channel_off_cleans_up_before_a_failing_end_callback() {
+    let f = Fixture::new();
+    f.plugin_with_header(
+        "fly",
+        "==Channels==\nmanual={kind='activity',resident='on_demand'}\n==/Channels==\n",
+        r#"
+        local label = island.ui.text("open")
+        local view = {compact = {leading = label}, expanded = {center = label}}
+        local t
+        t = island.transient {channel = "manual", view = view, on_end = function()
+            t:update {view = view}
+            error("failed on_end")
+        end}
+        island.on("retry", function() island.transient {view = view} end)
+    "#,
+    );
+    std::fs::write(
+        f.dir.join("config.toml"),
+        "[plugins.fly.channels.manual]\nresident='off'",
+    )
+    .unwrap();
+    let host = f.start();
+    let first = transient(&host);
+    assert_eq!(&*first.channel, "manual");
+    let id = first.id.clone();
+    let mut stage = hidden_stage();
+    stage.handle(Input::Hidden(false), Duration::ZERO);
+    stage.handle(
+        Input::Configure("fly".into(), host.plugins()[0].policy.clone()),
+        Duration::ZERO,
+    );
+    stage.handle(
+        Input::Command(HostCommand::Transient(Box::new(first))),
+        Duration::ZERO,
+    );
+    assert_eq!(
+        stage.drain_events().collect::<Vec<_>>(),
+        [StageEvent::TransientEnded(id.clone())]
+    );
+    assert!(host.route(StageEvent::TransientEnded(id.clone())));
+    assert!(text(&alert(&host).views.expanded.center).contains("failed on_end"));
+    assert!(host.send(
+        "fly",
+        PluginEvent::Custom {
+            name: "retry".into(),
+            payload: None
+        }
+    ));
+    assert_ne!(transient(&host).id, id);
 }
 
 #[test]

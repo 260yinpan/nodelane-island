@@ -59,7 +59,8 @@ impl<M: TextMeasurer> Stage<M> {
             owner = slot.map(|s| s.owner.clone());
         }
         // 重排时正文的按钮可能经过三点入口，入口内始终由宿主接管。
-        if !matches!(owner, Some(Owner::Overflow(_)))
+        if !(self.is_transient() && b.id.dock())
+            && !matches!(owner, Some(Owner::Overflow(_)))
             && let Some(body) = self.body(&b.id)
         {
             self.content.visit(body, self.reduced, true, |cmd| {
@@ -250,7 +251,7 @@ impl<M: TextMeasurer> Stage<M> {
                 }),
             self.now,
         );
-        if user_expanded {
+        if user_expanded && !self.is_transient() {
             if reading {
                 self.collapse_at = None;
             } else {
@@ -284,7 +285,11 @@ impl<M: TextMeasurer> Stage<M> {
         {
             press.clickable = false;
         }
-        if self.menu_open() || self.navigating() || self.selector_open() && self.capturing() {
+        if self.is_transient()
+            || self.menu_open()
+            || self.navigating()
+            || self.selector_open() && self.capturing()
+        {
             self.hold_reading();
             self.feedback();
             return;
@@ -347,6 +352,9 @@ impl<M: TextMeasurer> Stage<M> {
             }
             return;
         };
+        if self.is_transient() {
+            return;
+        }
         let Some(body) = self.body(&hit.blob) else {
             return;
         };

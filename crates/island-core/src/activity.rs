@@ -273,6 +273,9 @@ pub enum AlertEndReason {
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostCommand {
     Upsert(Box<ActivitySnapshot>),
+    /// 首次发布锁定指针位置；更新不得重开已退出的临时岛。
+    Transient(Box<ActivitySnapshot>),
+    UpdateTransient(Box<ActivitySnapshot>),
     End(ActivityId),
     Alert(Box<AlertSnapshot>),
     Dismiss(AlertId),

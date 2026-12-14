@@ -1,3 +1,5 @@
+mod transient;
+
 use super::*;
 use crate::DesktopProbe;
 use island_core::view::Rect;

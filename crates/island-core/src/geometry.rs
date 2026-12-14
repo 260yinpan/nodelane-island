@@ -128,6 +128,10 @@ impl Viewport {
         } else {
             below
         };
+        self.fit_rect(x, y, size)
+    }
+
+    pub(crate) fn fit_rect(self, x: f32, y: f32, size: Size) -> Rect {
         fn axis(start: f32, length: f32, size: f32, at: f32) -> f32 {
             if length >= size + 16. {
                 at.clamp(start + 8., start + length - size - 8.)

@@ -689,7 +689,9 @@ fn content(view: &View) -> bool {
 pub(crate) fn validate_alert(views: &ActivityViews) -> Result<()> {
     let expanded = &views.expanded;
     if expanded.size == ExpandedSize::Xl {
-        return Err(Error::runtime("expanded.size = 'xl' requires an Activity"));
+        return Err(Error::runtime(
+            "Alert does not support expanded.size = 'xl'",
+        ));
     }
     if [
         &expanded.leading,
@@ -701,8 +703,26 @@ pub(crate) fn validate_alert(views: &ActivityViews) -> Result<()> {
     .flatten()
     .any(is_pager)
     {
-        return Err(Error::runtime("pager requires an Activity"));
+        return Err(Error::runtime("Alert does not support pager"));
     }
+    validate_content(views, "Alert")
+}
+
+pub(crate) fn transient_views(table: Table) -> Result<(ActivityViews, Actions)> {
+    let (views, actions) = views(table)?;
+    validate_content(&views, "Transient")?;
+    if actions
+        .callbacks
+        .iter()
+        .any(|c| c.path.slot.presentation() == Presentation::Compact)
+    {
+        return Err(Error::runtime("Transient compact cannot contain actions"));
+    }
+    Ok((views, actions))
+}
+
+fn validate_content(views: &ActivityViews, kind: &str) -> Result<()> {
+    let expanded = &views.expanded;
     let compact = [&views.compact_leading, &views.compact_trailing]
         .into_iter()
         .flatten()
@@ -713,9 +733,9 @@ pub(crate) fn validate_alert(views: &ActivityViews) -> Result<()> {
         .any(content);
     let bottom = expanded.size != ExpandedSize::S && expanded.bottom.as_ref().is_some_and(content);
     if !compact || !(top || bottom) {
-        return Err(Error::runtime(
-            "Alert requires both compact and expanded content",
-        ));
+        return Err(Error::runtime(format!(
+            "{kind} requires both compact and expanded content"
+        )));
     }
     Ok(())
 }

@@ -1201,9 +1201,7 @@ fn work_area_change_keeps_the_renderer_and_moves_the_input_window() -> Result<()
     Ok(())
 }
 
-#[test]
-#[ignore = "requires two attached monitors"]
-fn dpi_monitor_change_moves_full_monitor_render_and_work_area_input() -> Result<(), Error> {
+fn attached_monitors() -> Result<Vec<HMONITOR>, Error> {
     unsafe extern "system" fn collect(
         monitor: HMONITOR,
         _: HDC,
@@ -1217,7 +1215,6 @@ fn dpi_monitor_change_moves_full_monitor_render_and_work_area_input() -> Result<
         }
         true.into()
     }
-    let _desktop = init_desktop()?;
     let mut monitors = Vec::<HMONITOR>::new();
     // SAFETY: The callback appends only to our vector before the call returns.
     unsafe {
@@ -1229,6 +1226,14 @@ fn dpi_monitor_change_moves_full_monitor_render_and_work_area_input() -> Result<
         )
         .ok()?;
     }
+    Ok(monitors)
+}
+
+#[test]
+#[ignore = "requires two attached monitors"]
+fn dpi_monitor_change_moves_full_monitor_render_and_work_area_input() -> Result<(), Error> {
+    let _desktop = init_desktop()?;
+    let monitors = attached_monitors()?;
     let _raw_mouse = monitor::raw_mouse();
     let mut app = App::new(true)?;
     let (sender, receiver) = mailbox::channel(&app.monitor_point)?;

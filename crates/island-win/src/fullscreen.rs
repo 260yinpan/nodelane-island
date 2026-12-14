@@ -77,7 +77,7 @@ impl Foreground {
     }
 }
 
-fn observe(hwnd: HWND, bounds: RECT) -> bool {
+pub(super) fn observe(hwnd: HWND, bounds: RECT) -> bool {
     let Some(window) = external_window(hwnd) else {
         return false;
     };
@@ -336,16 +336,16 @@ impl FullscreenMonitor {
         })
     }
 
-    pub fn message(&mut self, msg: &MSG, bounds: RECT) -> Option<bool> {
+    pub fn message(&mut self, msg: &MSG) -> bool {
         if msg.hwnd != self.bar.window.0 {
-            return None;
+            return false;
         }
         match msg.message {
             CHECK => self.hooks.pending.store(false, Ordering::Release),
             REGISTER_APPBAR => self.bar.register(),
-            _ => return None,
+            _ => return false,
         }
-        self.sample(bounds)
+        true
     }
 
     pub fn sample(&mut self, bounds: RECT) -> Option<bool> {

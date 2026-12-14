@@ -12,6 +12,7 @@ pub mod preview;
 mod segments;
 mod selector;
 mod slider;
+mod transient;
 
 use button::ButtonPress;
 pub use button::ButtonRepeat;
@@ -130,6 +131,8 @@ pub enum Input {
 #[derive(Clone, Debug, PartialEq)]
 pub enum StageEvent {
     AlertEnded(AlertId, u64, AlertEndReason),
+    TransientExpanded(ActivityId),
+    TransientEnded(ActivityId),
     UndeclaredChannel(ChannelId),
     Click {
         owner: Owner,
@@ -280,6 +283,8 @@ pub struct Stage<M> {
     idle_visible: bool,
     /// 偏好窗口指定静态预览；桌面单元仍按可用宽度决定呈现。
     preview: Option<Presentation>,
+    /// 临时窗口以首发指针为锚点，保持独立的工作区和 DPI。
+    pin: Option<(ActivityId, Point)>,
     cache: HashMap<LayoutKey, Arc<Layout>>,
     more: Arc<Layout>,
     placements: BTreeMap<GroupId, DetachedGroup>,
@@ -333,6 +338,7 @@ impl<M: TextMeasurer> Stage<M> {
             reduced: reduced_motion,
             idle_visible: true,
             preview: None,
+            pin: None,
             cache: HashMap::new(),
             placements: BTreeMap::new(),
             parks: BTreeMap::new(),
@@ -406,7 +412,8 @@ impl<M: TextMeasurer> Stage<M> {
     }
     /// 鼠标操作不激活输入窗，只向前台借用 Esc 取消当前交互。
     pub fn needs_escape(&self) -> bool {
-        self.selector_open()
+        self.is_transient() && !self.arbiter.decision().dock.is_empty()
+            || self.selector_open()
             || self.slider.is_some()
             || self.turning_page()
             || self.holding_pointer()
@@ -443,6 +450,9 @@ impl<M: TextMeasurer> Stage<M> {
         // 同一批次中先应用松手、抢占和换代，再由宿主的 expire 处理仍有效的长按。
         self.expire_scene(at);
         let now = self.now;
+        if self.transient_input(&input) {
+            return;
+        }
         if self.button_input(&input, at) || self.slider_input(&input) || self.page_input(&input) {
             self.collect_notices();
             return;
@@ -464,9 +474,14 @@ impl<M: TextMeasurer> Stage<M> {
                 | Input::Hidden(_)
         );
         match input {
+            Input::Command(command @ HostCommand::UpdateTransient(_)) => {
+                self.arbiter.command(command, now);
+            }
             Input::Command(command) => {
                 let owner = match &command {
-                    HostCommand::Upsert(a) => Owner::Activity(a.id.clone()),
+                    HostCommand::Upsert(a)
+                    | HostCommand::Transient(a)
+                    | HostCommand::UpdateTransient(a) => Owner::Activity(a.id.clone()),
                     HostCommand::End(id) => Owner::Activity(id.clone()),
                     HostCommand::Alert(a) => Owner::Alert(a.id.clone()),
                     HostCommand::Dismiss(id) => Owner::Alert(id.clone()),
@@ -655,6 +670,7 @@ impl<M: TextMeasurer> Stage<M> {
                 Notice::AlertEnded(id, revision, reason) => {
                     StageEvent::AlertEnded(id, revision, reason)
                 }
+                Notice::TransientEnded(id) => StageEvent::TransientEnded(id),
                 Notice::UndeclaredChannel(c) => StageEvent::UndeclaredChannel(c),
             }));
     }

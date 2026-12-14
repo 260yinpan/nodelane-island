@@ -8,7 +8,7 @@ mod tree;
 pub use image::decode_image;
 
 pub(crate) use options::{color, flag, read_array};
-pub(crate) use tree::{Action, Actions, validate_alert, views};
+pub(crate) use tree::{Action, Actions, transient_views, validate_alert, views};
 
 use island_core::view::{
     Color, ContentTransition, MAX_PAGES, Progress, ProgressBar, Series, SeriesKind, Stack, Symbol,

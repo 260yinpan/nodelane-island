@@ -1,6 +1,6 @@
-//! Activity and Alert state owned by a single plugin thread.
+//! Publication state owned by a single plugin thread.
 use crate::{
-    mailbox::{Sender, next_alert_revision},
+    mailbox::{Sender, TRANSIENT_PREFIX, next_revision},
     ui::{self, Action, Actions},
 };
 use island_core::{
@@ -176,6 +176,44 @@ impl UserData for Handle<Activity> {
     }
 }
 
+#[derive(Clone)]
+struct Transient {
+    channel: Arc<str>,
+    accent: Option<Color>,
+    on_expand: Option<Function>,
+    on_end: Option<Function>,
+}
+
+impl Transient {
+    fn snapshot(&self, id: &ActivityId, spec: &Table) -> Result<(Box<ActivitySnapshot>, Actions)> {
+        let (views, actions) = ui::transient_views(spec.get("view")?)?;
+        let snapshot = ActivitySnapshot {
+            id: id.clone(),
+            channel: self.channel.clone(),
+            priority: 50,
+            accent: self.accent,
+            views,
+        };
+        Ok((Box::new(snapshot), actions))
+    }
+}
+
+impl UserData for Handle<Transient> {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method("update", |_, this, patch: Table| {
+            if let Some(spec) = this.spec() {
+                let (snapshot, actions) = spec.snapshot(&this.id, &patch)?;
+                this.update(spec, (HostCommand::UpdateTransient(snapshot), actions));
+            }
+            Ok(())
+        });
+        methods.add_method("dismiss", |_, this, ()| {
+            this.withdraw(HostCommand::End);
+            Ok(())
+        });
+    }
+}
+
 fn seconds(spec: &Table, key: &str) -> Result<Option<Duration>> {
     spec.get::<Option<f64>>(key)?
         .map(|value| {
@@ -247,7 +285,7 @@ impl Alert {
             None => return Err(Error::runtime("Alert.view required")),
         };
         ui::validate_alert(&views)?;
-        self.revision = next_alert_revision();
+        self.revision = next_revision();
         let snapshot = AlertSnapshot {
             id: id.clone(),
             revision: self.revision,
@@ -280,6 +318,7 @@ impl UserData for Handle<Alert> {
 
 pub(crate) struct Publications {
     activities: Rc<Registry<Activity>>,
+    transients: Rc<Registry<Transient>>,
     alerts: Rc<Registry<Alert>>,
 }
 
@@ -293,6 +332,12 @@ impl Publications {
         args: impl mlua::IntoLuaMulti,
     ) -> Result<()> {
         let callback = match owner {
+            Owner::Activity(id) if id.id.starts_with(TRANSIENT_PREFIX) => self
+                .transients
+                .live
+                .borrow()
+                .get(id)
+                .and_then(|t| t.borrow().actions.get(node, path, action, false)),
             Owner::Activity(id) => self
                 .activities
                 .live
@@ -318,6 +363,27 @@ impl Publications {
         };
         if let Some(callback) = callback {
             callback.call::<()>(args)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn transient_expanded(&self, id: &ActivityId) -> Result<()> {
+        let callback = self
+            .transients
+            .live
+            .borrow()
+            .get(id)
+            .and_then(|t| t.borrow_mut().spec.on_expand.take());
+        if let Some(callback) = callback {
+            callback.call::<()>(())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn transient_ended(&self, id: &ActivityId) -> Result<()> {
+        let retired = self.transients.live.borrow_mut().remove(id);
+        if let Some(callback) = retired.and_then(|t| t.borrow_mut().spec.on_end.take()) {
+            callback.call::<()>(())?;
         }
         Ok(())
     }
@@ -353,6 +419,7 @@ pub(crate) fn install(
     out: Sender,
 ) -> Result<Publications> {
     let activities = Registry::new(out.clone());
+    let transients = Registry::new(out.clone());
     let alerts = Registry::new(out);
     let registry = Rc::downgrade(&activities);
     let activity_plugin = plugin.to_owned();
@@ -368,11 +435,45 @@ pub(crate) fn install(
                     .as_deref()
                     .unwrap_or("main"),
             );
+            if id.id.starts_with(TRANSIENT_PREFIX) {
+                return Err(Error::runtime("Activity id prefix reserved for Transient"));
+            }
             let activity = Activity::new(lua, spec)?;
             let snapshot = activity.snapshot(&id)?;
             let state = &registry.out.state;
             state.diagnostics.reported(state, activity.priority);
             Ok(registry.insert(id, activity, snapshot))
+        })?,
+    )?;
+
+    let registry = Rc::downgrade(&transients);
+    let transient_plugin = plugin.to_owned();
+    island.set(
+        "transient",
+        lua.create_function(move |_, spec: Table| {
+            let registry = registry
+                .upgrade()
+                .ok_or_else(|| Error::runtime("plugin unloaded"))?;
+            let id = ActivityId::new(
+                &transient_plugin,
+                &format!("{TRANSIENT_PREFIX}{}", next_revision()),
+            );
+            let transient = Transient {
+                channel: spec
+                    .get::<Option<String>>("channel")?
+                    .as_deref()
+                    .unwrap_or(DEFAULT_ACTIVITY_CHANNEL)
+                    .into(),
+                accent: accent(&spec)?,
+                on_expand: spec.get("on_expand")?,
+                on_end: spec.get("on_end")?,
+            };
+            let (snapshot, actions) = transient.snapshot(&id, &spec)?;
+            // Validate the replacement before revoking the old handle and its pending actions.
+            for (old, _) in registry.live.borrow_mut().drain() {
+                registry.out.send(HostCommand::End(old));
+            }
+            Ok(registry.insert(id, transient, (HostCommand::Transient(snapshot), actions)))
         })?,
     )?;
 
@@ -401,5 +502,9 @@ pub(crate) fn install(
             Ok(registry.insert(id, alert, snapshot))
         })?,
     )?;
-    Ok(Publications { activities, alerts })
+    Ok(Publications {
+        activities,
+        transients,
+        alerts,
+    })
 }
