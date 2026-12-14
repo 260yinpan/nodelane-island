@@ -1,6 +1,8 @@
 use super::{Command, panel::Panel, ui::*};
 use gpui::{prelude::*, *};
-use gpui_component::{Disableable, Icon, IconName, button::ButtonVariants};
+use gpui_component::{
+    Disableable, Icon, IconName, Sizable, button::ButtonVariants, tooltip::Tooltip,
+};
 use island_core::{
     Hotkey, HotkeyConfig, IslandScale, MonitorPolicy, ReducedMotionPolicy,
     prefs::{
@@ -8,6 +10,7 @@ use island_core::{
         window::{AppUpdate, Open},
     },
 };
+use std::sync::{Arc, LazyLock};
 
 // 选中项和写回共用同一张表，不依赖策略枚举的声明顺序。
 fn policy<T: Copy + Eq + 'static, const N: usize>(
@@ -35,60 +38,117 @@ fn policy<T: Copy + Eq + 'static, const N: usize>(
 
 fn project_links(c: Colors, notify: impl Fn(&str, &mut Window, &mut App) + 'static) -> Div {
     const QQ_GROUP: &str = "1137977195";
-    let link = |icon: IconName, label: &'static str, url: &'static str| {
-        button(url, url)
-            .link()
-            .px_0()
-            .icon(Icon::new(icon).text_color(c.text))
-            .text_color(c.accent)
-            .tooltip(label)
-            .accessibility_label(format!("{label}：{url}"))
-            .on_click(move |_, _, cx| cx.open_url(url))
+    static QQ: LazyLock<Arc<Image>> = LazyLock::new(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../../qq.png").to_vec(),
+        ))
+    });
+    let card = |mark: AnyElement,
+                background: Hsla,
+                label: &'static str,
+                address: &'static str,
+                hint: String,
+                action| {
+        let badge = row()
+            .size(tile::ICON_COMPACT)
+            .rounded(radius::CARD)
+            .bg(background)
+            .justify_center()
+            .child(mark);
+        let top = row().w_full().justify_between().child(badge).child(
+            Icon::new(action)
+                .with_size(space::LG)
+                .text_color(c.secondary),
+        );
+        let text = column()
+            .gap(space::XS)
+            .child(heading(label))
+            .child(caption(c, address));
+        tile_link(c, label, hint).child(top).child(text)
     };
-    // 窄窗只在两个链接之间换行，群号和复制按钮始终相邻。
-    let links = row()
-        .flex_1()
-        .flex_wrap()
-        .gap_x(space::SECTION)
-        .gap_y_0()
+    let link = |mark, ink, label, address, url: &'static str| {
+        let mark = Icon::new(mark).with_size(space::XL).text_color(ink);
+        group(c)
+            .id(url)
+            .tooltip(move |w, cx| Tooltip::new(url).build(w, cx))
+            .child(
+                card(
+                    mark.into_any_element(),
+                    tint(ink),
+                    label,
+                    address,
+                    format!("{label}：{url}"),
+                    IconName::ExternalLink,
+                )
+                .on_click(move |_, _, cx| cx.open_url(url)),
+            )
+    };
+    let copy = card(
+        img(QQ.clone()).size(space::XL).into_any_element(),
+        white(),
+        "QQ 交流群",
+        QQ_GROUP,
+        format!("复制 QQ 群号 {QQ_GROUP}"),
+        IconName::Copy,
+    )
+    .on_click(move |_, w, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(QQ_GROUP.into()));
+        notify("已复制 QQ 群号", w, cx);
+    });
+    div()
+        .grid()
+        .grid_cols(3)
+        .gap(space::MD)
+        .w_full()
         .child(link(
             IconName::Github,
+            c.text,
             "GitHub 开源仓库",
+            "Wy2926/nodelane-island",
             "https://github.com/Wy2926/nodelane-island",
         ))
         .child(link(
             IconName::Globe,
-            "Island 官网",
+            c.accent,
+            "官方网站",
+            "island.nodelane.net",
             "https://island.nodelane.net/",
-        ));
-    let copy = button("copy-qq-group", "复制群号")
-        .accessibility_label(format!("复制 QQ 群号 {QQ_GROUP}"))
-        .on_click(move |_, w, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(QQ_GROUP.into()));
-            notify("已复制 QQ 群号", w, cx);
-        });
-    row()
-        .px(space::CARD_X)
-        .py(space::CARD_Y)
-        .gap(space::SECTION)
-        .child(links)
+        ))
         .child(
-            row()
-                .flex_shrink_0()
-                .child(format!("QQ 群 {QQ_GROUP}"))
+            group(c)
+                .id("qq")
+                .tooltip(|w, cx| Tooltip::new("复制群号").build(w, cx))
                 .child(copy),
         )
 }
 
 impl Panel {
-    fn app_update(&self, cx: &Context<Self>) -> Div {
+    fn app_update(&self, compact: bool, cx: &Context<Self>) -> Div {
+        static LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
+            Arc::new(Image::from_bytes(
+                ImageFormat::Ico,
+                include_bytes!(concat!(env!("OUT_DIR"), "/island.ico")).to_vec(),
+            ))
+        });
+        let c = self.colors;
+        let env = &self.snapshot.environment;
         let busy = self.update_busy();
-        let mut actions = row().flex_wrap().child(
-            self.action("check-update", "检查更新", Command::CheckUpdate, cx)
-                .disabled(busy),
+        let extra = matches!(
+            env.update,
+            AppUpdate::Available(..) | AppUpdate::Downloaded(_)
         );
-        let status = match &self.snapshot.environment.update {
-            AppUpdate::Idle => "尚未检查".into(),
+        let check = if extra {
+            icon_button("check-update", "\u{e72c}", "检查更新")
+                .on_click(cx.listener(|p, _, _, cx| p.send(Command::CheckUpdate, cx)))
+        } else {
+            self.action("check-update", "检查更新", Command::CheckUpdate, cx)
+                .primary()
+        };
+        let mut actions = row().child(check.disabled(busy));
+        let mut note = "";
+        let status = match &env.update {
+            AppUpdate::Idle => "尚未检查更新".into(),
             AppUpdate::Checking => "正在检查更新…".into(),
             AppUpdate::Unpublished => "尚未发布稳定版".into(),
             AppUpdate::Current => "已是最新版本".into(),
@@ -100,21 +160,79 @@ impl Panel {
                         .disabled(busy),
                 );
                 let size = installer.size as f64 / 1048576.;
-                format!("可更新至 {}（{size:.1} MiB）\n{notes}", installer.version)
+                note = notes.trim();
+                format!("可更新至 {} · {size:.1} MiB", installer.version)
             }
             AppUpdate::Downloading => "正在下载并校验安装包…".into(),
             AppUpdate::Downloaded(version) => {
-                actions = actions.child(self.action(
-                    "show-update",
-                    "打开所在文件夹",
-                    Command::Open(Open::Updates),
-                    cx,
-                ));
-                format!("已校验 {version} 的发布签名和文件摘要。请退出 Island 后手动安装。")
+                actions = actions.child(
+                    self.action(
+                        "show-update",
+                        "打开所在文件夹",
+                        Command::Open(Open::Updates),
+                        cx,
+                    )
+                    .primary(),
+                );
+                note = "已校验发布签名和文件摘要。请退出 Island 后手动安装。";
+                format!("{version} 安装包已就绪")
             }
             AppUpdate::Failed(_) => "更新失败，请重新检查".into(),
         };
-        setting(self.colors, "应用更新", Some(status.trim_end()), actions)
+        let name = row().flex_wrap().child(title("NodeLane Island")).child(
+            div()
+                .font_weight(typography::EMPHASIS)
+                .child(format!("v{}", env.version))
+                .bg(c.pressed)
+                .rounded_full()
+                .px(space::INSET)
+                .py(space::XXS),
+        );
+        let state = row()
+            .text_color(c.secondary)
+            .when(
+                matches!(env.update, AppUpdate::Current | AppUpdate::Downloaded(_)),
+                |r| {
+                    r.child(
+                        Icon::new(IconName::CircleCheck)
+                            .with_size(space::LG)
+                            .text_color(c.positive),
+                    )
+                },
+            )
+            .child(status);
+        let brand = row()
+            .gap(space::LG)
+            .child(img(LOGO.clone()).flex_shrink_0().size(if compact {
+                tile::ICON_DETAIL
+            } else {
+                layout::ABOUT_LOGO
+            }))
+            .child(column().gap(space::XS).child(name).child(state));
+        let mut header = group(c)
+            .bg(linear_gradient(
+                110.,
+                linear_color_stop(c.elevated, 0.2),
+                linear_color_stop(c.elevated.blend(tint(c.accent)), 1.),
+            ))
+            .p(if compact { space::LG } else { space::XL })
+            .gap(space::LG)
+            .child(
+                row()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap(space::LG)
+                    .py(if compact { space::XS } else { space::MD })
+                    .child(brand)
+                    .child(actions),
+            )
+            .when(!note.is_empty(), |el| {
+                el.child(divider(c)).child(note.to_owned())
+            });
+        if let AppUpdate::Failed(error) = &env.update {
+            header = header.child(info_bar(c, Severity::Warning, error.clone()));
+        }
+        header
     }
 
     pub(super) fn environment(&self, cx: &Context<Self>) -> Div {
@@ -248,33 +366,32 @@ impl Panel {
                 s.child(info_bar(c, Severity::Warning, error.clone()))
             });
 
+        column()
+            .gap(space::SECTION)
+            .child(title("岛与环境"))
+            .child(section("显示", display))
+            .child(shortcuts)
+    }
+
+    pub(super) fn about(&self, width: Pixels, cx: &Context<Self>) -> Div {
+        let c = self.colors;
+        let env = &self.snapshot.environment;
+        let compact = width < layout::DOCK_COMPACT_AT;
         let files = row()
             .flex_wrap()
             .child(self.action("config", "打开配置文件", Command::Open(Open::Config), cx))
             .child(self.action("logs", "打开日志目录", Command::Open(Open::Logs), cx))
             .child(self.action("state", "打开状态目录", Command::Open(Open::State), cx));
-        let version = setting(
+        let tools = setting(
             c,
-            format!("Island {}", env.version),
+            "运行环境",
             Some(&format!(
                 "LuaJIT {}",
                 env.luajit.trim_start_matches("LuaJIT ")
             )),
             files,
         );
-        let about = group(c)
-            .child(version)
-            .child(divider(c))
-            .child(project_links(
-                c,
-                cx.listener(|p, message: &str, _, cx| p.completed(message.into(), cx)),
-            ))
-            .child(divider(c))
-            .child(self.app_update(cx));
-        let mut diagnostics = section("关于与诊断", about);
-        if let AppUpdate::Failed(error) = &env.update {
-            diagnostics = diagnostics.child(info_bar(c, Severity::Warning, error.clone()));
-        }
+        let mut diagnostics = section("诊断与文件", group(c).child(tools));
         if env.log_failed {
             diagnostics = diagnostics.child(info_bar(
                 c,
@@ -293,10 +410,16 @@ impl Panel {
         }
 
         column()
-            .gap(space::SECTION)
-            .child(title("岛与环境"))
-            .child(section("显示", display))
-            .child(shortcuts)
+            .gap(if compact { space::MD } else { space::XL })
+            .child(title("关于"))
+            .child(self.app_update(compact, cx))
+            .child(section(
+                "项目与交流",
+                project_links(
+                    c,
+                    cx.listener(|p, message: &str, _, cx| p.completed(message.into(), cx)),
+                ),
+            ))
             .child(diagnostics)
     }
 }

@@ -587,8 +587,8 @@ impl Panel {
                 &item.name,
                 item.author.as_deref(),
                 version(c, item.installed.as_deref(), &item.version)
-                    .child("·")
-                    .child(size),
+                    .flex_wrap()
+                    .child(div().flex_shrink_0().child(format!("· {size}"))),
             ))
             .when_some(item.description.clone(), |d, text| {
                 d.child(description(c, text))

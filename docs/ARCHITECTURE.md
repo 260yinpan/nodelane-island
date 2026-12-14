@@ -159,7 +159,7 @@ core 的 Arbiter 根据发布内容、待阅记录、Channel 策略、Detached �
 | `island.exe` 同级 `plugins\` | 发行方通过 `-Plugins` 选配的 `.island`，只用于初次导入 |
 | `%LOCALAPPDATA%\Island\packages\` | 受管插件文件与安装记录 `index.toml`。仅 `current` 保存签名公钥；卸载后记录只保留 ID 标记、代次和退役清单 |
 | `%LOCALAPPDATA%\Island\updates\` | 用户主动下载并校验的[宿主安装包](design/updates-and-store.md#应用升级)，安装后可删除 |
-| `%LOCALAPPDATA%\Island\logs\` | `island.log` 与上一轮 `.1`，各最多 4 MiB。写线程接收最多 512 条、每条正文最多 16 KiB；不可写时保留插件内存诊断，在「岛与环境」提示，不影响启动或 Safe Mode 归因 |
+| `%LOCALAPPDATA%\Island\logs\` | `island.log` 与上一轮 `.1`，各最多 4 MiB。写线程接收最多 512 条、每条正文最多 16 KiB；不可写时保留插件内存诊断，在「关于 → 诊断与文件」提示，不影响启动或 Safe Mode 归因 |
 | `%LOCALAPPDATA%\Island\state\` | Safe Mode 标记、`placement.toml`（Detached Blob 的 Placement）、`credential-cleanup.toml`（正常退出时尚待清理的凭据槽与版本）及最近自报 Priority 等运行态缓存 |
 | `%LOCALAPPDATA%\Island\shadow\` | 原生 DLL 影子拷贝 |
 | Windows 凭据库（CredMan / DPAPI） | `island.secrets` 按[来源和插件 ID](plugin-api/preferences/storage.md)隔离，访问锁内复核代次。作者工具另存各源 API 密钥和默认 Ed25519 签名身份。凭据不写入 `config.toml` |

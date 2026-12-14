@@ -771,21 +771,34 @@ fn environment() {
     assert!(
         matches!(rx.recv_timeout(Duration::from_secs(2)), Ok(Command::Hotkey(config)) if config.binding == "Ctrl+Alt+K".parse().unwrap())
     );
-    for (size, name) in [
-        (layout::DEFAULT, "environment-about"),
-        (layout::MIN, "environment-compact"),
-    ] {
-        drive(&prefs, move |p, w, cx| {
-            w.resize(size);
-            p.scroll.set_offset(point(px(0.), px(-10000.)));
-            cx.notify();
-        });
-        shot(&prefs, name);
-    }
-    click(&prefs, 599., 428.);
+    click(&prefs, 80., 212.);
+    shot(&prefs, "about");
+    drive(&prefs, |_, w, _| w.resize(layout::MIN));
+    shot(&prefs, "about-compact");
+    click(&prefs, 590., 115.);
     assert!(matches!(
         rx.recv_timeout(Duration::from_secs(2)),
         Ok(Command::CheckUpdate)
+    ));
+    drive(&prefs, |p, _, cx| {
+        use island_core::prefs::window::{AppUpdate, Installer};
+        p.colors = Colors::new(true, None);
+        p.colors.apply(cx);
+        Arc::make_mut(&mut p.snapshot).environment.update = AppUpdate::Available(
+            Installer {
+                version: "1.2.3".into(),
+                size: 14_000_000,
+                sha256: "ab".repeat(32),
+            },
+            "改善偏好窗口的键盘导航，修复插件更新时的显示问题。".into(),
+        );
+        cx.notify();
+    });
+    shot(&prefs, "about-update-dark");
+    click(&prefs, 590., 115.);
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_secs(2)),
+        Ok(Command::DownloadUpdate(installer)) if installer.version == "1.2.3"
     ));
     prefs.shutdown().unwrap();
 }

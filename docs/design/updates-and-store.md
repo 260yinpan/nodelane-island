@@ -48,7 +48,7 @@ plugin_sources = [{name="官方源", url="https://island.nodelane.net/v3/index.j
 
 ## 应用升级
 
-宿主正常启动时在后台检查一次，独立于插件源。打开「[岛与环境](preferences.md#布局与导航) → 关于与诊断」可手动「检查更新」，查看尚未首发、已是最新版本、可更新版本与说明或失败原因。检查和下载共用一个在途任务，关偏好不取消，完成时刷新快照，静止不轮询。
+宿主正常启动时在后台检查一次，独立于插件源。打开「[关于](preferences.md#布局与导航)」可手动「检查更新」，查看尚未首发、已是最新版本、可更新版本与说明或失败原因。检查和下载共用一个在途任务，关偏好不取消，完成时刷新快照，静止不轮询。
 
 固定匿名 GET `https://island.nodelane.net/updates/latest.json`（UTF-8，最多 64 KiB）。首发前为 `{"schema":1,"channel":"stable","latest":null}`。发布后 `latest` 结构如下，示例中的摘要和签名为占位符：
 

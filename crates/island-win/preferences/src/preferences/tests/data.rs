@@ -376,6 +376,7 @@ pub fn catalog() -> Snapshot {
     s.environment.idle_visible = true;
     s.environment.fullscreen_hide = true;
     s.environment.version = env!("CARGO_PKG_VERSION").into();
+    s.environment.update = island_core::prefs::window::AppUpdate::Current;
     s.environment.luajit = "LuaJIT 2.1".into();
     s.environment.active_hotkey = Some(s.environment.hotkey.binding);
     s.placements = vec![DetachedGroup {

@@ -121,4 +121,4 @@ python .\scripts\update-manifest.py --setup .\dist\Island-0.4.0-windows-x64-setu
 
 版本随 workspace 替换。脚本核对安装包文件名、PE 的 `FileVersion` / `ProductVersion`、大小和[内置公钥](../crates/island/update-key.hex)，对最终字节计算 SHA-256，生成同目录的 `latest.json`。当前安装包无 Windows 代码签名；[应用升级协议](design/updates-and-store.md#应用升级)通过独立的 Ed25519 签名校验发布来源与安装包摘要。
 
-先把安装包按原名上传到 `https://island.nodelane.net/releases/<版本>/` 并回读核对大小和摘要，再原子替换 `https://island.nodelane.net/updates/latest.json`。已发布的安装包不原地覆盖。用户在「岛与环境 → 关于与诊断」检查、下载并打开所在文件夹，退出 Island 后手动安装。
+先把安装包按原名上传到 `https://island.nodelane.net/releases/<版本>/` 并回读核对大小和摘要，再原子替换 `https://island.nodelane.net/updates/latest.json`。已发布的安装包不原地覆盖。用户在「关于」检查、下载并打开所在文件夹，退出 Island 后手动安装。

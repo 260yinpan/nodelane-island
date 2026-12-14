@@ -24,14 +24,16 @@ pub(super) enum Page {
     Channels,
     Plugins,
     Environment,
+    About,
 }
 
 impl Page {
-    const ALL: [(Self, &'static str, &'static str); 4] = [
+    const ALL: [(Self, &'static str, &'static str); 5] = [
         (Self::Overview, "总览与停靠", "\u{e80f}"),
         (Self::Channels, "打扰与渠道", "\u{ea8f}"),
         (Self::Plugins, "插件", "\u{eca5}"),
         (Self::Environment, "岛与环境", "\u{e713}"),
+        (Self::About, "关于", "\u{e946}"),
     ];
 }
 
@@ -556,6 +558,7 @@ impl Panel {
             Page::Plugins if self.detail.is_some() => self.installed_detail(width, w, cx),
             Page::Plugins => self.plugins(width, cx),
             Page::Environment => self.environment(cx),
+            Page::About => self.about(width, cx),
         }
     }
 
