@@ -1,6 +1,6 @@
 # 插件 API（内核 API 1，原生 ABI 2）
 
-> Lua 签名见 [island.d.lua](../sdk/lua/island.d.lua) 和可选的 [island.presentation](../sdk/lua/island/presentation.lua)。原生 ABI 见 [island.h](../sdk/include/island.h)，术语见 [GLOSSARY.md](../GLOSSARY.md)。
+> Lua 签名见 [island.d.lua](../sdk/lua/island.d.lua)、[island.presentation](../sdk/lua/island/presentation.lua) 和 [island.forms](../sdk/lua/island/forms.lua)。原生 ABI 见 [island.h](../sdk/include/island.h)，术语见 [GLOSSARY.md](../GLOSSARY.md)。
 
 ## 设计原则
 
@@ -26,7 +26,8 @@ DIR\
 ```
 
 - 开发目录忽略以 `.` 开头的文件与目录。入口须有 `==IslandPlugin==` Header。使用 LuaLS 时手动将仓库的 `sdk/lua` 加入 `workspace.library`。
-- `island.presentation` 通过 `package.preload` 按需加载。默认 `package.path` 在插件自身目录查找 Lua 源码，`package.cpath` 只查该插件本代的**影子拷贝目录**。`require("./helper")` 按模块所在的搜索根解析。将 DLL 及其依赖放入含 `init.lua` 的目录并一起打包。用 `require` 或 `ffi.load(island.native(...))` 加载后，可在原目录重新编译。
+- 宿主通过 `package.preload` 按需提供两个公开入口：`require "island.presentation"` 和 `require "island.forms"`。无需随包复制 SDK。`island.forms` 的子模块和自动生成的动作名属于内部实现。
+- 默认 `package.path` 在插件自身目录查找 Lua 源码，`package.cpath` 只查该插件本代的**影子拷贝目录**。`require("./helper")` 按模块所在的搜索根解析。将 DLL 及其依赖放入含 `init.lua` 的目录并一起打包。用 `require` 或 `ffi.load(island.native(...))` 加载后，可在原目录重新编译。
 
 ## Header
 
@@ -826,7 +827,6 @@ end)
 |---|---|
 | `island.activity` / `island.alert` / `island.ui` | 发布与内容，见上文 |
 | `island.preferences { mount = fn, preview? = fn }` / `island.prefs` | 按需挂载偏好会话，构建不可变业务页面 |
-| `require "island.forms"` | [偏好表单 SDK](#偏好表单-sdk)：绑定、草稿、向导、实体、数据源、授权、规则和设备树 |
 | `island.preview(fn)` | 注册 Activity 与 Alert 的真实业务预览 |
 | `island.secrets.get/set/has/delete/list` | 访问当前插件的 Windows 本机凭据槽 |
 | `island.after(ms, fn)` / `island.every(ms, fn)` | 定时器，返回可 `:cancel()` 的句柄 |
@@ -836,6 +836,8 @@ end)
 | `island.settings` | 合并用户覆盖后的设置表 |
 | `island.native(path)` | 返回该 DLL 在本代影子目录中的绝对路径供 `ffi.load` 使用（同目录附属 DLL 一并位于影子目录，允许边运行边重编译） |
 | `island.native_api()` / `island.native_handle()` | 传给原生模块的 `IslandApi*` 与插件句柄，见下文 |
+
+在全局表之外，宿主按需提供两个公开 Lua 模块：[`require "island.presentation"`](#可选呈现模块) 组合 View 和呈现令牌，[`require "island.forms"`](#偏好表单-sdk) 组合表单、向导、实体、授权、规则和设备树。
 
 ## 调用 C / C++
 
@@ -870,7 +872,9 @@ island.log.info("插件线程", ffi.C.GetCurrentThreadId())
 
 包含 `island.h`，通过 `native_api()` 取得指向 `IslandApi` 的 lightuserdata，通过 `native_handle()` 取得可由 Lua number 精确表示的带代次 `uint64_t` 句柄。插件卸载后旧句柄失效。访问 ABI 2 字段前须确认 `api->abi_version >= 2 && api->size >= sizeof(IslandApi)`。后续版本只追加字段。
 
-任意线程都可调用 `api->post(plugin, event, payload, len)`。宿主在返回前拷贝数据，返回 0 表示成功，负数表示失败。`payload == NULL && len == 0` 向 `island.on(event, fn)` 传 `nil`，非空指针传指定长度的字节串（包括长度为 0 的空串）。`api->log` 的 UTF-8 消息按 `ISLAND_LOG_DEBUG/INFO/WARN/ERROR`（0、1、2、3）分级。`busy_begin` 与 `busy_end` 必须在插件线程配对，可嵌套。
+任意线程都可调用 `api->post(plugin, event, payload, len)`。宿主在返回前拷贝数据，返回 0 表示已入队，负数表示投递失败。队列有界，满时可能淘汰已入队的自定义事件。需要可靠获取的结果应由模块保留，供插件线程取回。`payload == NULL && len == 0` 向 `island.on(event, fn)` 传 `nil`，非空指针传指定长度的字节串（包括长度为 0 的空串）。
+
+`api->log` 的 UTF-8 消息按 `ISLAND_LOG_DEBUG/INFO/WARN/ERROR`（0、1、2、3）分级。`busy_begin` 与 `busy_end` 必须在插件线程配对，可嵌套。
 
 ```lua
 ffi.cdef [[ void meter_start(const void* api, uint64_t plugin); void meter_stop(void); ]]

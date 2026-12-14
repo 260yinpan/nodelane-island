@@ -75,7 +75,7 @@ f.textarea = field("textarea")
 f.time_picker = field("time_picker")
 f.file_picker = field("file_picker")
 
----@param spec {id:string,title:string,start:fun(show:fun(challenge:{message?:string,qr?:string,url?:string}),finish:fun(result:any)):fun(),on_success:fun(result:any,ctx:IslandPrefsContext)}
+---@param spec {id:string,title:string,start:(fun(show:fun(challenge:{message?:string,qr?:string,url?:string}),finish:fun(result:any)):fun()),on_success:fun(result:any,ctx:IslandPrefsContext)}
 ---@return IslandFormChild
 function f.authorization(spec)
   identifier(spec.id)
@@ -567,7 +567,7 @@ local function bound(ui, id, fields, current, apply)
   end)
 end
 
----@param spec {id:string, fields:IslandField[], values:fun(ctx:IslandPrefsContext):table, on_change:fun(key:string, value:any, ctx:IslandPrefsContext)}
+---@param spec {id:string, fields:IslandField[], values:(fun(ctx:IslandPrefsContext):table), on_change:fun(key:string, value:any, ctx:IslandPrefsContext)}
 ---@return IslandFormChild
 function f.bind(spec)
   local id = "bind:" .. identifier(spec.id)
@@ -610,13 +610,13 @@ local function tree(spec, leaf)
   end
 end
 
----@param spec {id:string, items:fun(ctx:IslandPrefsContext):IslandTreeItem[], render:fun(item:IslandTreeItem,ctx:IslandPrefsContext):IslandPrefsNode[]}
+---@param spec {id:string, items:(fun(ctx:IslandPrefsContext):IslandTreeItem[]), render:fun(item:IslandTreeItem,ctx:IslandPrefsContext):IslandPrefsNode[]}
 ---@return IslandFormChild
 function f.tree(spec)
   return tree(spec, function(item, ctx) return spec.render(item, ctx) end)
 end
 
----@param spec {id:string,items:fun(ctx:IslandPrefsContext):IslandTreeItem[],on_change:fun(id:string,key:string,value:any,ctx:IslandPrefsContext)}
+---@param spec {id:string,items:(fun(ctx:IslandPrefsContext):IslandTreeItem[]),on_change:fun(id:string,key:string,value:any,ctx:IslandPrefsContext)}
 ---@return IslandFormChild
 function f.devices(spec)
   return tree(spec, function(item, ctx, ui, scope)
