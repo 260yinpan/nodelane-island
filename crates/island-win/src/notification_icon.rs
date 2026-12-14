@@ -1,6 +1,5 @@
 //! A notification-area icon with its own blocking Win32 message pump.
 
-pub(crate) mod capsule;
 mod open;
 mod shell;
 #[cfg(test)]

@@ -587,7 +587,31 @@ fn taskbar_created_and_dpi_changed_reinstall_only_the_fixture_icon() -> Result<(
 fn draw_on_background(gray: u8) -> Result<crate::Pixels, Error> {
     const WIDTH: i32 = 120;
     const HEIGHT: i32 = 96;
-    let (bitmap, pixels) = capsule::dib(WIDTH, HEIGHT)?;
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: WIDTH,
+            biHeight: -HEIGHT,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits = std::ptr::null_mut();
+    // SAFETY: 32 位自顶向下位图，像素地址仅在位图存活期间使用。
+    let bitmap = unsafe {
+        Owned::new(CreateDIBSection(
+            None,
+            &info,
+            DIB_RGB_COLORS,
+            &mut bits,
+            None,
+            0,
+        )?)
+    };
+    let pixels = bits.cast::<u32>();
     let bgra = u32::from_le_bytes([gray, gray, gray, 255]);
     let canvas = vec![bgra; (WIDTH * HEIGHT) as usize];
     // Preserve the original 16/24/32px row for comparison with the before PNGs.
@@ -596,7 +620,7 @@ fn draw_on_background(gray: u8) -> Result<crate::Pixels, Error> {
         let mut x = 8;
         for size in sizes {
             let y = row as i32 * 48 + (48 - size) / 2;
-            icons.push((capsule::create(size)?, x, y, size));
+            icons.push((shell::application_icon(size)?, x, y, size));
             x += size + 8;
         }
     }
@@ -620,36 +644,14 @@ fn draw_on_background(gray: u8) -> Result<crate::Pixels, Error> {
     };
     let at = |x: i32, y: i32| &bytes[((y * WIDTH + x) * 4) as usize..][..4];
     for (_, x, y, size) in icons {
-        let mid = x + size / 2;
-        let top = y + (size * 5 + 8) / 16;
-        let bottom = y + (size * 11 + 8) / 16 - 1;
-        assert_eq!(at(mid, top - 1), [gray, gray, gray, 255]);
-        assert_eq!(at(mid, top), [132, 132, 132, 255]);
-        assert_eq!(at(mid, top + 1), [0, 0, 0, 255]);
-        assert_eq!(at(mid, bottom), [84, 84, 84, 255]);
-        assert_eq!(at(mid, bottom + 1), [gray, gray, gray, 255]);
+        // 检查透明圆角、黑底以及 N 的两根竖笔和中部斜笔。
+        // 最小尺寸的抗锯齿圆角允许少量覆盖。
+        assert!(at(x, y)[0].abs_diff(gray) <= 5);
+        assert_eq!(at(x + size / 2, y), [0, 0, 0, 255]);
+        for column in [size / 4, size / 2, size * 3 / 4] {
+            assert!(at(x + column, y + size / 2)[0] > 220);
+        }
     }
-    assert_eq!(at(8, 24), [gray, gray, gray, 255]);
-    assert_eq!(at(23, 24), [gray, gray, gray, 255]);
-    // At local (2,5), the circle's 58.45% coverage gives alpha 149. Its
-    // straight RGB 132 must blend exactly once against either background.
-    let edge = at(10, 21)[0];
-    let expected = ((149 * 132 + (255 - 149) * u32::from(gray) + 127) / 255) as u8;
-    assert!(
-        edge.abs_diff(expected) <= 1,
-        "edge {edge}, expected {expected}"
-    );
-    let linear = |v: u8| ((f64::from(v) / 255.0 + 0.055) / 1.055).powf(2.4);
-    let top = at(16, 21)[0];
-    let (bright, dark) = (gray.max(top), gray.min(top));
-    let contrast = (linear(bright) + 0.05) / (linear(dark) + 0.05);
-    if gray == 0x20 {
-        assert!(contrast >= 3.0, "dark top stroke contrast {contrast:.2}:1");
-    }
-    eprintln!(
-        "DrawIconEx background {gray}, 16px top {top}, bottom {}, edge {edge}, top contrast {contrast:.2}:1",
-        at(16, 26)[0]
-    );
     Ok(crate::Pixels {
         left: 0,
         top: 0,

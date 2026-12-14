@@ -1,4 +1,4 @@
-use super::{CALLBACK, ICON_ID, NotificationMenuItem, Requests, capsule};
+use super::{CALLBACK, ICON_ID, NotificationMenuItem, Requests};
 use crate::Error;
 use std::num::NonZeroU16;
 use windows::{
@@ -31,7 +31,25 @@ pub(super) struct ShellIcon {
 fn small_icon(hwnd: HWND) -> Result<Owned<HICON>, Error> {
     // SAFETY: This live PMv2 window belongs to the notification thread.
     let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(hwnd)) };
-    capsule::create(size)
+    application_icon(size)
+}
+
+pub(super) fn application_icon(size: i32) -> Result<Owned<HICON>, Error> {
+    // 测试程序没有链接宿主的资源表，改从同一份多尺寸 ICO 加载。
+    #[cfg(test)]
+    let path = HSTRING::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../island/island.ico"));
+    #[cfg(test)]
+    let (module, icon, flags) = (None, &path, LR_LOADFROMFILE);
+    #[cfg(not(test))]
+    // SAFETY: 主模块随进程存活，低位整数标识 island.rc 的图标资源。
+    let module = Some(unsafe { super::GetModuleHandleW(None)? }.into());
+    #[cfg(not(test))]
+    let (icon, flags) = (PCWSTR(1 as _), LR_DEFAULTCOLOR);
+    // SAFETY: 加载非共享图标，Owned 在托盘移除后调用 DestroyIcon。
+    unsafe {
+        let handle = LoadImageW(module, icon, IMAGE_ICON, size, size, flags)?;
+        Ok(Owned::new(HICON(handle.0)))
+    }
 }
 
 impl ShellIcon {
