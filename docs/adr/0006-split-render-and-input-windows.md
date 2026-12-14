@@ -4,6 +4,8 @@ Phase 0 采用方案 A。渲染窗口常驻主显示器工作区顶边，保留�
 
 矩形输入窗会截获端帽外角的点击。方案 A 用 `ExtCreateRegion` 和 `SetWindowRgn` 安装 SDF 内部的像素行，按物理像素中心取样。core 用同一 `L_n` 场的 `d ≤ 0` 判定悬停、按下和松开。
 
+指针所在显示器可能与 Dock 不同。为让 [Transient](0008-display-model-channels-attached-expansion.md#transient) 原地展开，宿主按需在同一 UI 线程上创建另一对非激活窗口，按触发屏的工作区和 DPI 独立布局。这样 Dock 与 Detached Blob 保持原位，两个显示器仍共用输入仲裁与合成帧时钟。
+
 现行区域更新和输入捕获规则见[窗口与输入](../ARCHITECTURE.md#窗口与输入)。下表为 Phase 0 方案对照，运动时使用内接矩形的探针数据不代表当前实现。
 
 ## Windows 11 实测

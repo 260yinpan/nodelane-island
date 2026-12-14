@@ -12,6 +12,8 @@ git submodule update --init -- third_party/luajit
 
 **[插件 API 参考](docs/plugin-api/index.md)** · [呈现模板](docs/plugin-api/views/presentation.md) · [偏好表单](docs/plugin-api/preferences/forms.md) · [Lua 声明](sdk/lua/island.d.lua) · [原生 ABI](sdk/include/island.h)
 
+Dock 的[更多](docs/design/visual-and-motion.md#31-dock-按需唤出与更多)逐行展示隐藏的 Activity。[待阅](docs/design/visual-and-motion.md#32-待阅)单独收纳本次运行内未操作便超时的提醒。使用[临时岛](docs/plugin-api/publication.md#transient)或[画布循环滚动](docs/plugin-api/views/canvas.md#循环滚动)的插件声明 `@min_host 0.2.0` 和 `@api 1`。
+
 ## 正式宿主
 
 ```powershell

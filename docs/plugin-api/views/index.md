@@ -1,6 +1,6 @@
 # 桌面 View
 
-用 `island.ui` 构建单个 View，填入 [Activity 或 Alert](../publication.md) 的 Slot。只想组合图标、标题和读数？从[呈现模板](presentation.md)开始。
+用 `island.ui` 构建单个 View，填入 [Activity、Alert 或 Transient](../publication.md) 的 Slot。只想组合图标、标题和读数？从[呈现模板](presentation.md)开始。
 
 - [文字、图标和图像](content.md)
 - [按钮、开关、滑块和选择](controls.md)
@@ -12,9 +12,9 @@
 
 | 呈现 | 可填内容 |
 | --- | --- |
-| `compact` | `leading`、`trailing`。Alert 至少提供一侧 |
+| `compact` | `leading`、`trailing`。Alert 和 Transient 至少提供一侧 |
 | `minimal` | 单个 View，空间不足时显示。宜用符号、封面或进度环 |
-| `expanded` | `leading`、`center`、`trailing`、`bottom`。Alert 至少填一个可用 Slot |
+| `expanded` | `leading`、`center`、`trailing`、`bottom`。Alert 和 Transient 至少填一个可用 Slot |
 
 Activity 的各呈现可选。`expanded.size` 取 `s`（无 `bottom`）、`m`（默认）、`l` 或 `xl`（480 × 260 DIP，`bottom` 高 140 DIP）。
 
@@ -52,6 +52,6 @@ local leading = ui.hstack { spacing = 6,
 
 同一 Activity 的锚点和展开体之间，按显式 Key 或带 Key 容器内的相对子路径迁移。需要同时显示两份时用不同 Key；重复 Key 仅树序第一项获得稳定身份。
 
-宿主负责动效、拖动、融合和 Placement。插件不能读写位置。Alert 不可拖动。
+宿主负责动效、拖动、融合和 Placement。插件不能读写位置。Alert 和 Transient 不可拖动。
 
 [API 目录](../index.md) · [发布与预览](../publication.md)

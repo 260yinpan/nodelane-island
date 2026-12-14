@@ -1,6 +1,6 @@
-# 发布 Activity 和 Alert
+# 发布与预览
 
-持续状态用 Activity，一次变化用 Alert。以下示例使用[配额插件的 Header](header.md)，用这段代码替换它的 Lua 正文。
+持续状态用 Activity，一次提醒用 Alert。在指针旁响应用户操作用 [Transient](#transient)。以下示例使用[配额插件的 Header](header.md)，用这段代码替换它的 Lua 正文。
 
 ## Activity
 
@@ -22,11 +22,11 @@ local act = island.activity {
 act:set { pct = 79 }
 ```
 
-- `id` 在插件内唯一，默认 `main`。`channel` 默认 `default`。`priority` 默认为 50，限制到 0–100，用户可覆盖。空间不足时，低优先级的 Activity 先收窄为 Minimal。
-- Activity 和 Alert 均可用 `accent` 指定强调色，如 `"#0A84FF"`。
+- `id` 在插件内唯一，默认 `main`，不能使用保留前缀 `\0island/transient/`（`\0` 是 NUL）。`channel` 默认 `default`。`priority` 默认为 50，限制到 0–100，用户可覆盖。空间不足时，低优先级的 Activity 先收窄为 Minimal。
+- 三种发布均可用 `accent` 指定强调色，如 `"#0A84FF"`。
 - 读 `act.state` 获取当前状态。`act:set(patch)` 浅合并后重新求值 `view`；`act:finish()` 结束 Activity。
 - 只在可见内容变化时更新。`view` 在插件线程根据状态构建[不可变快照](views/index.md)，不做阻塞操作。
-- `island.on("presentation", function(id, p) ... end)` 在呈现改变时收到 `compact`、`minimal`、`expanded` 或 `nil`（不可见）。热重载接管时新代会收到当前呈现。
+- `island.on("presentation", function(id, p) ... end)` 在呈现改变时收到 `compact`、`minimal`、`expanded` 或 `nil`（不可见）。[更多](../design/visual-and-motion.md#31-dock-按需唤出与更多)中正在显示的行也会收到 `compact`。热重载接管时新代会收到当前呈现。
 
 ## Alert
 
@@ -56,6 +56,35 @@ a:update { view = warning(10) }
 同渠道、同等级更新仅重置正在显示的 `peek` 的停留时间。
 
 `on_end(reason)` 接收 `timeout`（停留到期）、`user`（用户处理）、`preempted`（同渠道其他 peek 替换）、`suppressed`（渠道关闭、隐藏或无法显示 peek）或 `expired`（排队过期）。主动撤回和卸载不回传。
+
+自宿主 0.2.0 起，实际显示且未经操作就自然超时的 `banner` 和 `prominent` 可在本次运行内[待阅](../design/visual-and-motion.md#32-待阅)。试发不收录。只读内容不写盘，查看或清除不会重放动作或再次调用 `on_end`。避免在提醒中包含敏感信息。
+
+## Transient
+
+在 Header 的 `==IslandPlugin==` 中加入 `@min_host 0.2.0`。用户触发操作时调用 `island.transient`，宿主将胶囊固定在当时的指针附近，按所在屏幕的工作区避边。移动指针时胶囊留在原处，Dock 保持原位。
+
+```lua
+local function detail(text)
+  return {
+    compact = { leading = ui.text("查配额") },
+    expanded = { size = "s", center = ui.text(text) },
+  }
+end
+local t
+t = island.transient {
+  channel = "level",
+  view = detail("正在读取…"),
+  on_expand = function()
+    t:update { view = detail("剩余配额 " .. act.state.pct .. "%") }
+  end,
+}
+```
+
+- `channel` 使用 Activity 渠道，默认 `default`。`always` 和 `on_demand` 都允许显示，`off` 抑制。全屏等[打扰限制](../design/visual-and-motion.md#33-临时岛)仍生效。预览按 Activity 返回视图。临时岛不进入 Dock、待阅或 Placement，也不触发 `presentation`。
+- `view` 是同时含有 Compact 和 Expanded 内容的表。整个 Compact 用于展开，不能绑定动作。Expanded 沿用 Activity 的档位、控件和[分页](views/navigation.md)。
+- 用户点按胶囊时，宿主向插件投递一次展开事件。在可选的 `on_expand()` 中启动异步请求。关闭事件会取消尚未处理的展开，并优先于积压的按钮和异步结果送达。已启动的请求仍需核对发布和请求身份。
+- 用 `t:update { view = ... }` 整份替换视图，校验失败保留原快照。渠道、强调色、展开和结束回调在首发时指定。每次发布使用独立的局部句柄，关闭后的更新无效。
+- 点外部、按 Esc、切换前台窗口或被抢占、抑制时，宿主调用一次可选的 `on_end()`，可在其中取消请求、释放敏感数据。`t:dismiss()`、同插件再次发布替换和卸载均不触发它，这些路径需自行取消请求。
 
 ## 预览
 

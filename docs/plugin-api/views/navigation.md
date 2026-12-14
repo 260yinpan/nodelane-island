@@ -1,10 +1,10 @@
 # 分页与短列表
 
-同一档位内翻页用 `ui.pager`。更换整个展开体或改变 `size` 时，改用 Activity 的 `state` 切换 `view`。
+同一档位内翻页用 `ui.pager`。更换整个展开体或改变 `size` 时，用 Activity 的 `state` 切换 `view`，或用 [Transient](../publication.md#transient) 的 `update` 替换 `view`。
 
 ## 分页
 
-每个 Activity 最多一个分页器，直接放在 Expanded 的一个 Slot 根部。提供 1–8 个有内容的 View。S 没有 `bottom`，Alert 不支持分页。
+每个 Activity 或 Transient 最多一个分页器，直接放在 Expanded 的一个 Slot 根部。提供 1–8 个有内容的 View。S 没有 `bottom`，Alert 不支持分页。
 
 ```lua
 local ui = island.ui
@@ -18,7 +18,7 @@ local bottom = ui.pager {
 宿主预排所有页，右侧显示页码。仅当前页可交互。翻页不调用 Lua，也不改变 Presentation。迁移元素放在固定 Slot，分页内容不迁移。
 
 - 向下滚动或向上拖动进入下一页，反向回上一页，首尾不循环。滑块上起拖始终调值，普通按钮上起拖只翻页。Esc 或失去捕获取消拖动。
-- 键盘用 PageUp / PageDown，未聚焦滑块时也可用上下键。
+- Activity 键盘导航用 PageUp / PageDown，未聚焦滑块时也可用上下键。临时岛不接管键盘，使用滚轮或拖动翻页，按 Esc 会关闭临时岛。
 - 页根用独立 `key`，重排时跟随当前 Key，否则按位置。删除当前页后选原位置或末页。更换分页器 Key、重载或收起再展开默认从第一页开始。
 
 自行管理页码时用 `ui.page_indicator(page, count, opts?)`。两项都是整数，`1 ≤ page ≤ count ≤ 8`，单页不占空间。

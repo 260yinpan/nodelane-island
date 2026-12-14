@@ -32,7 +32,7 @@
 ## Phase 2 — 插件运行时
 
 - 按[安装记录](adr/0014-managed-plugin-installations.md)加载插件，解析 Header / Settings / Channels；每插件 VM + 带 Win32 消息泵线程；Lua 表 → View 转换；有界合并通道；`config.toml` 的 Channel 策略覆盖与热重载。
-- 内核 API：`island.activity`、`island.alert`（`on_end` 结局回传）、事件回传（最新 View 按钮回调、`presentation` 变化）、定时器、`island.wait`、日志。
+- 内核提供 `island.activity`、`island.alert`（`on_end` 结局回传）、`island.transient`、事件回传（最新 View 按钮回调、`presentation` 变化）、定时器、`island.wait`、日志。
 - 无闪烁热重载（1 s Activity 宽限期）、Safe Mode、CPU 看门狗与卡死线程放弃策略、无分配模块地址崩溃归因。
 - 整目录 `*.dll` 影子拷贝（同时覆盖 `require` C 模块与 `island.native`）、`island.h`（ABI 2，含 `busy_begin/end`）；用本仓库测试夹具验证 FFI 与 Lua C 模块。
 - 提供 `sdk/lib/lua51.lib`；开发时[为 LuaLS 引入 `sdk/lua`](plugin-api/runtime.md)。

@@ -8,11 +8,12 @@ Windows 11 x64 · LuaJIT 2.1（Lua 5.1 语义）· 内核 API 1 · 原生 ABI 2
 
 - [写一个可运行的插件](header.md) — Header、Settings 和 Channel。
 - [加载与事件](runtime.md) — 开发目录、热重载、计时器、诊断和恢复。
-- [发布 Activity 和 Alert](publication.md) — 持续状态、一次提醒和渠道预览。
+- [发布与预览](publication.md) — 持续状态、一次提醒和[指针旁的临时岛](publication.md#transient)。
 
 ## 组织界面
 
 - [桌面 View](views/index.md) — Slot、布局、控件、图形和 `island.presentation`。
+- [画布指令](views/canvas.md) — 静态图形与[循环滚动](views/canvas.md#循环滚动)。
 - [插件偏好](preferences/index.md) — 静态设置、`island.forms`、自定义页面和凭据。
 
 ## 原生模块与 SDK

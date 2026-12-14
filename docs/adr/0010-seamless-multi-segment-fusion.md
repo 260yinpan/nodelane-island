@@ -7,7 +7,8 @@
    - 单元之间平时保持纯黑留白，**不绘制任何分割线**；仅当指针悬停在某单元上时，浮现与胶囊外框严格同心的单元浅底胶囊（`surface.hover`，按下为 `surface.pressed`）。
 2. **宽裕的中心 Dock 与同舱三级自适应密度**：
    - **Dock** 宽度按工作区计算，在目标显示器顶边留出标题栏按钮的操作空间。单单元与多单元的宽度规则见[视觉规格](../design/visual-and-motion.md)。
-   - 仅当全部完整单元总宽超出该上限时，按 Priority 从低到高将非悬停单元在**同一条黑胶囊内部**平滑收窄为 `22 × 22` **同舱精简单元**（指针悬停到精简单元上时原地横向舒展为完整单元）；极端数量下仍超限的队尾才折入胶囊右端，以三点提示，由滚轮轮换。Dock 可单击三点翻阅，见[视觉规格 §3.1](../design/visual-and-motion.md#31-dock-按需唤出与层叠通知)。
+   - 仅当全部完整单元总宽超出该上限时，按 Priority 从低到高将非悬停单元在**同一条黑胶囊内部**平滑收窄为 `22 × 22` **同舱精简单元**。悬停时原地横向舒展为完整单元。仍超限才折叠队尾，以三点提示，由滚轮轮换。
+   - Dock 的[更多](../design/visual-and-motion.md#31-dock-按需唤出与更多)将隐藏的 Activity 竖排，每行复用一条真实 Compact 胶囊，以液桥连接上一行。这样可保留完整读数、点击与拖出手势。各行临时并入 Dock 簇，按可用高度与簇容量限制可见行数。浏览不改变单元顺序或 Placement。
 3. **全桌面任意位置对等融合与撕裂**：
    - **Dock** 与桌面任意位置的 **Detached Blob** 地位对等，均可无缝容纳 `1..N` 个单元。
    - **撕出单个 Activity**：在 Dock 或含 `≥ 2` 个单元的 Detached Blob 上，**左键按住某单元拖动**（位移 `≥ 4 DIP`）将该 Activity 单独液态撕出（`k = 24 DIP`，`g = 12 DIP` 断桥），原胶囊平滑收缩闭合。
@@ -37,9 +38,9 @@
 
 ## Consequences
 
-- `Arbiter` 与 `Stage` 将桌面状态统一建模为 `Dock`（有序可见单元列表）和若干 `DetachedGroup`（各自拥有坐标与有序 `ActivityId` 列表）。
-- Alert 仍只附着在 Dock，不可拖动；全局同一时刻最多一个展开体（[ADR-0008](0008-display-model-channels-attached-expansion.md)）。
-- `WH_MOUSE_LL` 仍只在存在展开体时安装。
+- `Arbiter` 与 `Stage` 将常驻部分建模为 `Dock`（有序可见单元列表）和若干 `DetachedGroup`（各自拥有坐标与有序 `ActivityId` 列表）。
+- Alert 仍只附着在 Dock，Transient 由宿主就近定位。两者均不可拖动。全局同一时刻最多一个展开体（[ADR-0008](0008-display-model-channels-attached-expansion.md)）。
+- 展开和临时岛共用岛外输入监听，结束后卸载，见[窗口与输入](../ARCHITECTURE.md#窗口与输入)。
 
 ## Phase 1 多单元融合与 16 个 Detached Blob 并发运动实测（2026-12-11）
 

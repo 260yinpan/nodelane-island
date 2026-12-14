@@ -5,7 +5,7 @@
 ## 岛与呈现
 
 **Island（岛）**:
-单个目标显示器上全部 **Blob** 构成的可变形黑色整体：停靠在顶部居中的 **Dock**，加上任意数量的 **Detached Blob**。
+宿主呈现的可变形黑色整体。顶部居中的 **Dock** 和 **Detached Blob** 共用一个目标显示器，**Transient** 可在指针所在显示器就近出现。
 _Avoid_: 刘海、Notch、窗口、浮窗、岛体
 
 **Blob**:
@@ -37,24 +37,24 @@ _Avoid_: 浮窗、悬浮球、小部件、子岛
 _Avoid_: 坐标、布局、窗口位置
 
 **Presentation（呈现）**:
-**Activity** 在 **Island** 上的显示形态：Compact、Minimal 或 Expanded。**Alert** 按打扰等级使用 Compact 或 Expanded。
+**Activity** 在 **Island** 上的显示形态，包括 Compact、Minimal 和 Expanded。**Alert** 与 **Transient** 使用 Compact 或 Expanded。
 _Avoid_: 模式、布局、尺寸
 
 **Compact**:
-**Activity** 在胶囊 **Blob**（**Dock** 或 **Detached Blob**）中的完整常驻呈现，内容分为 leading 与 trailing 两个 **Slot**（单单元胶囊保留中部留白，多单元胶囊内作为紧凑完整**单元**并排；peek 级 **Alert** 可作为临时单元滑入）。
+胶囊 **Blob** 中的完整呈现，包含 leading 与 trailing 两个 **Slot**。单单元胶囊保留中部留白，多单元胶囊内紧凑并排。**更多**让每项单独占一行。`peek` 级 **Alert** 可作为临时单元滑入，**Transient** 使用单个紧凑单元。
 
 **Minimal**:
 同一胶囊 **Blob** 内 **Activity** 数量多到总宽超出上限时，低 **Priority** 单元在**同一条黑胶囊内部**自动收窄成的 `22 × 22` 精简呈现（悬停时原地舒展回 Compact），不再拆分为外部独立圆形 Blob。
 
 **Expanded**:
-用户单击某个**单元**（或 banner / prominent 级 **Alert** 到达）时的大尺寸呈现，由附着在**锚点**下方（对准该单元水平中心）的**展开体**承载，内容分为 leading、trailing、center、bottom 四个 **Slot**。Activity 可选 S / M / L / XL，banner 可选 S / M / L，prominent 固定使用 XL。
+**Activity** 或 **Transient** 由用户点按展开，**Alert** 按打扰等级展开。**展开体**提供 leading、trailing、center、bottom 四个 **Slot**。Activity 和 Transient 可选 S / M / L / XL，banner 可选 S / M / L，prominent 固定使用 XL。
 
 **锚点（Anchor）**:
 展开时与**展开体**以常驻**液桥**相连的胶囊 **Blob**（被单击单元所在的 Blob，或 Alert 所附着的 Dock）；仅含单单元且元素全部迁走时并入展开体，含多单元时其余单元保留在锚点内、锚点不并入。工作区上下空间均不足时 Detached 锚点可临时下移。
 _Avoid_: 标题栏、头部、把手
 
 **展开体（Expanded Blob）**:
-承载 **Expanded** 的 **Blob**，从**锚点**内部生成并附着在其下方（下方放不下时在上方）；全局同一时刻最多一个。
+承载 **Expanded** 的 **Blob**，全局同一时刻最多一个。常规展开体从**锚点**内部生成并附着在下方，放不下时翻到上方。**Transient** 从胶囊原位展开。
 _Avoid_: 面板、弹窗、卡片、抽屉
 
 **迁移（Migration）**:
@@ -62,7 +62,7 @@ _Avoid_: 面板、弹窗、卡片、抽屉
 _Avoid_: 复制、飞入、Hero
 
 **Idle（空闲态）**:
-**Dock** 中没有任何 **Activity**（含全部 Activity 均已脱离）时 Dock 的形态（极小胶囊或完全隐藏，由用户配置）。
+**Dock** 无可见单元和待阅入口时的形态（极小胶囊或完全隐藏，由用户配置）。
 
 **Hidden（隐藏态）**:
 全屏应用或用户手动隐藏时 **Island** 完全不可见且不可交互的状态，与无 **Activity** 的 **Idle** 不同（唯一例外：用户开启 `break_fullscreen` 的 prominent **Alert** 及其 Dock **锚点**）。
@@ -78,8 +78,17 @@ _Avoid_: 区域、槽位、面板
 _Avoid_: 卡片、通知、Widget、Live Activity
 
 **Alert**:
-插件发布的一次性提示（如电量不足、耳机已连接），按所属 **Channel** 的**打扰等级**显示，到期、被处理或被压制后结束，不留历史。
+插件发布的一次性提示（如电量不足、耳机已连接），按所属 **Channel** 的**打扰等级**显示，到期、被处理或被压制后结束。
 _Avoid_: Toast、弹窗、通知
+
+**更多**
+单击 **Dock** 的三点后纵向排列隐藏的 **Activity**，每行显示真实的 **Compact**，各行用**液桥**相连。
+
+**待阅**
+宿主为本次运行中已显示、未经操作就自然超时的 banner 和 prominent **Alert** 保留的只读内容。用户可按来源展开、收起和逐条清除。
+
+**Transient（临时岛）**
+插件响应用户操作在指针附近发布的临时胶囊。宿主确定位置，用户点按后原地展开。它使用 **Activity Channel**，不占 **Dock** 单元，不参与融合、停放或待阅。
 
 **Channel（渠道）**:
 插件在 **Header** 中静态声明的一类 **Activity** 或 **Alert**；用户按 Channel 配置常驻程度（always / on_demand / off）与打扰等级。
@@ -93,7 +102,7 @@ _Avoid_: 优先级、重要性
 **Arbiter** 决定同一胶囊 **Blob** 内各 **Activity** 排列优先级及超宽时谁先收窄为 **Minimal** 单元的数值，插件给默认值，用户可覆盖。
 
 **Arbiter（仲裁器）**:
-根据 **Channel** 用户策略、**Priority**、打扰等级、时间先后与脱离分组状态，决定每个 **Activity** 与 **Alert** 当前所在 **Blob**、单元顺序与 **Presentation** 的唯一决策者。
+根据 **Channel** 用户策略、**Priority**、打扰等级、时间先后与脱离分组状态，决定 **Activity**、**Alert** 和 **Transient** 的显示与抢占顺序。
 _Avoid_: 调度器、管理器
 
 ## 视图
@@ -111,7 +120,7 @@ _Avoid_: 组件、控件、Widget、DOM
 ## 插件
 
 **Plugin（插件）**:
-以单个 `.lua` 文件或含 `init.lua` 的文件夹开发，通过插件包安装的受信任程序，可发布任意数量的 **Activity**。
+以单个 `.lua` 文件或含 `init.lua` 的文件夹开发，通过插件包安装的受信任程序，可发布 **Activity**、**Alert** 和 **Transient**。
 _Avoid_: Mod、扩展、脚本、Widget
 
 **Header（头部）**:

@@ -2,7 +2,7 @@
 
 开关、滑块、步进器和分段选择只在 Expanded 中独立交互。在 Compact、Minimal 或按钮内只显示值。可用 `color` 着色。
 
-回调收到的是**请求值**。用 `act:set` 或 `a:update` 发布接受的结果。宿主按同一代次、同一呈现的最新快照解析 Key 或树路径，切换对象或动作时要换 Key。
+回调收到的是**请求值**。用 Activity 的 `set` 或 Alert、Transient 的 `update` 发布接受的结果。宿主按同一代次、同一呈现的最新快照解析 Key 或树路径，切换对象或动作时要换 Key。
 
 ```lua
 local ui, act = island.ui
