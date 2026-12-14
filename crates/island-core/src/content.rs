@@ -35,7 +35,7 @@ pub struct DrawCommand<'a> {
     pub blur: f32,
     /// 已完成比例；不确定态为短条在可用行程中的位置，不代表完成度。
     pub progress: Option<f32>,
-    /// 不确定进度共用的周期相位（圈），与有终点的进度弹簧分开。
+    /// 循环指示器或滚动画布的相位（圈），与有终点的进度弹簧分开。
     pub phase: f32,
     /// 仅同形采样序列更新时有值，空切片直接使用快照。
     pub samples: &'a [Spring],
@@ -116,6 +116,7 @@ struct Track {
     blur: Spring, // normalized to the 6 DIP maximum
     font: Spring,
     progress: Spring,
+    scroll_phase: f64,
     samples: Vec<Spring>,
     buffer: Option<Spring>,
     effect: Effect,
@@ -210,6 +211,7 @@ impl Track {
             blur: Spring::with_velocity(blur / 6., 0., 0.),
             font: Spring::new(font_size(&p.paint).unwrap_or_default()),
             progress: Spring::new(value(&p.paint)),
+            scroll_phase: 0.,
             samples: Vec::new(),
             buffer: buffer(&p.paint).map(Spring::new),
             effect,
@@ -589,59 +591,92 @@ impl Content {
         })
     }
 
-    pub fn cycle_visible(&self, body: &Body, above: &[SceneBlob], monitor: Rect) -> bool {
-        self.tracks.iter().enumerate().any(|(i, t)| {
-            let color = match t.item.paint {
-                Paint::Spinner(color) => color,
-                Paint::ProgressBar(b) if b.indeterminate => b.progress.color,
-                _ => return false,
-            };
-            if t.blob != body.id || color.unwrap_or(t.accent).a == 0 {
-                return false;
+    pub fn cycle_visible(
+        &mut self,
+        body: &Body,
+        above: &[SceneBlob],
+        monitor: Rect,
+        dt: f32,
+    ) -> bool {
+        let mut visible = false;
+        for i in 0..self.tracks.len() {
+            let t = &self.tracks[i];
+            if t.blob != body.id {
+                continue;
             }
-            let Some(page) = self.page_sample(t, body, false) else {
-                return false;
-            };
-            if page.opacity <= 0. {
-                return false;
-            }
-            let (mut rect, scale) = self.sample(t, body, false, false);
-            rect.y += page.offset_y;
-            if rect.width <= 0. || rect.height <= 0. {
-                return false;
-            }
-            // 前景端盖可能包住整圆而没包住外接矩形；圆弧还要扣除半个最小线宽。
-            if matches!(t.item.paint, Paint::Spinner(_)) {
-                let center = rect.midpoint();
-                let radius = rect.width.min(rect.height) * 0.5;
-                if radius <= scale
-                    || above
-                        .iter()
-                        .any(|b| b.opacity == 1. && b.contour.sdf(center) <= -radius)
+            let period = match &t.item.paint {
+                Paint::Spinner(color) if color.unwrap_or(t.accent).a > 0 => None,
+                Paint::ProgressBar(b)
+                    if b.indeterminate && b.progress.color.unwrap_or(t.accent).a > 0 =>
                 {
-                    return false;
+                    None
                 }
-                rect = Rect::around(center, Size::new(2. * radius, 2. * radius));
-            } else if above
-                .iter()
-                .any(|b| b.opacity == 1. && b.contour.ink_distance(rect) <= 0.)
+                Paint::Canvas(c) if c.width > 0. && c.height > 0. && !c.ops.is_empty() => {
+                    let Some(scroll) = c.scroll else { continue };
+                    Some(scroll.period_ms)
+                }
+                _ => continue,
+            };
+            if !self.exposed(i, body, above, monitor) {
+                continue;
+            }
+            visible = true;
+            // 各画布周期独立，别处仍在续帧时也不推进被遮挡的图层。
+            if let Some(ms) = period
+                && dt.is_finite()
+                && dt > 0.
+            {
+                self.tracks[i].scroll_phase =
+                    (t.scroll_phase + f64::from(dt) * 1000. / f64::from(ms.get())).fract();
+            }
+        }
+        visible
+    }
+
+    fn exposed(&self, i: usize, body: &Body, above: &[SceneBlob], monitor: Rect) -> bool {
+        let t = &self.tracks[i];
+        let Some(page) = self.page_sample(t, body, false) else {
+            return false;
+        };
+        if page.opacity <= 0. {
+            return false;
+        }
+        let (mut rect, scale) = self.sample(t, body, false, false);
+        rect.y += page.offset_y;
+        if rect.width <= 0. || rect.height <= 0. {
+            return false;
+        }
+        // 前景端盖可能包住整圆而没包住外接矩形；圆弧还要扣除半个最小线宽。
+        if matches!(t.item.paint, Paint::Spinner(_)) {
+            let center = rect.midpoint();
+            let radius = rect.width.min(rect.height) * 0.5;
+            if radius <= scale
+                || above
+                    .iter()
+                    .any(|b| b.opacity == 1. && b.contour.sdf(center) <= -radius)
             {
                 return false;
             }
-            // 与绘制入口一致，视口边缘保留三倍模糊半径和 1 DIP 抗锯齿余量。
-            let pad = 18. * t.blur.value.clamp(0., 1.) + 1.;
-            rect.right() > monitor.x
-                && rect.x < monitor.right()
-                && rect.bottom() > monitor.y
-                && rect.y < monitor.bottom()
-                && page
-                    .clip
-                    .is_none_or(|v| rect.bottom() + pad > v.y && rect.y - pad < v.bottom())
-                && (t.blur.value > 0.
-                    || !self.tracks[i + 1..]
-                        .iter()
-                        .any(|front| self.canvas_covers(front, body, rect)))
-        })
+            rect = Rect::around(center, Size::new(2. * radius, 2. * radius));
+        } else if above
+            .iter()
+            .any(|b| b.opacity == 1. && b.contour.ink_distance(rect) <= 0.)
+        {
+            return false;
+        }
+        // 与绘制入口一致，视口边缘保留三倍模糊半径和 1 DIP 抗锯齿余量。
+        let pad = 18. * t.blur.value.clamp(0., 1.) + 1.;
+        rect.right() > monitor.x
+            && rect.x < monitor.right()
+            && rect.bottom() > monitor.y
+            && rect.y < monitor.bottom()
+            && page
+                .clip
+                .is_none_or(|v| rect.bottom() + pad > v.y && rect.y - pad < v.bottom())
+            && (t.blur.value > 0.
+                || !self.tracks[i + 1..]
+                    .iter()
+                    .any(|front| self.canvas_covers(front, body, rect)))
     }
 
     fn canvas_covers(&self, t: &Track, body: &Body, rect: Rect) -> bool {
@@ -650,6 +685,7 @@ impl Content {
         };
         // 翻页渐隐区不是实心遮挡；只有无页遮罩、完全不透明的画布能截停下层动画。
         if t.blob != body.id
+            || canvas.scroll.is_some()
             || t.blur.value > 0.
             || self
                 .page_sample(t, body, false)
@@ -1653,7 +1689,11 @@ impl Content {
                     | Paint::PageIndicator { .. } => Some(t.progress.value.clamp(0., 1.)),
                     _ => None,
                 },
-                phase: self.phase as f32,
+                phase: if matches!(t.item.paint, Paint::Canvas(_)) {
+                    t.scroll_phase as f32
+                } else {
+                    self.phase as f32
+                },
                 samples: &t.samples,
                 buffer: t
                     .buffer

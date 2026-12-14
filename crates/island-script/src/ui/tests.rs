@@ -473,6 +473,46 @@ fn canvas_records_local_geometry_immediately_and_releases_the_recorder() -> Resu
 }
 
 #[test]
+fn canvas_scroll_validates_before_recording_and_snapshots_once() -> Result<()> {
+    let (views, _) = views(
+        vm()?
+            .load(
+                r#"
+            local calls = 0
+            local function draw(g)
+                calls = calls + 1
+                g:rect(1, 1, 2, 2)
+            end
+            for _, bad in ipairs({false, "x", {}, {axis="z",period_ms=500}, {period_ms=500}}) do
+                assert(not pcall(ui.canvas, 8, 8, draw, {scroll=bad}))
+            end
+            for _, ms in ipairs({499, 60001, 600.5, "1000", 1/0, 0/0, false}) do
+                assert(not pcall(ui.canvas, 8, 8, draw, {scroll={axis="y",period_ms=ms}}))
+            end
+            local scroll = {axis="x",period_ms=500}
+            local x = ui.canvas(8, 8, draw, {scroll=scroll})
+            scroll.axis, scroll.period_ms = "y", 60000
+            local y = ui.canvas(8, 8, draw, {scroll=scroll})
+            assert(calls == 2)
+            return {minimal=x, compact={leading=y}}
+        "#,
+            )
+            .eval()?,
+    )?;
+    for (view, vertical, ms) in [
+        (views.minimal, false, 500),
+        (views.compact_leading, true, 60000),
+    ] {
+        let ViewKind::Canvas(c) = view.unwrap().kind else {
+            panic!()
+        };
+        let scroll = c.scroll.unwrap();
+        assert_eq!((scroll.vertical, scroll.period_ms.get()), (vertical, ms));
+    }
+    Ok(())
+}
+
+#[test]
 fn canvas_snapshots_gradients_and_rolls_back_only_the_failed_clip() -> Result<()> {
     let lua = vm()?;
     let (views, _) = views(

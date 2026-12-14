@@ -1227,6 +1227,83 @@ fn chinese_fallback_has_the_same_glyph_ink_as_explicit_yahei_ui() -> Result<()> 
 }
 
 #[test]
+fn canvas_scroll_wraps_and_clips_both_axes() -> std::result::Result<(), crate::Error> {
+    use island_core::view::{Canvas, CanvasScroll, ViewKind};
+    let blue = Color::rgb(0x0a84ff);
+    let tile = |vertical| {
+        View::new(ViewKind::Canvas(Canvas {
+            width: 48.,
+            height: 16.,
+            ops: [
+                CanvasOp::Rect {
+                    rect: Rect::new(0., 0., 48., 16.),
+                    corner: 0.,
+                    color: blue.into(),
+                },
+                CanvasOp::Rect {
+                    rect: Rect::new(2., 1., 8., 4.),
+                    corner: 0.,
+                    color: Color::TEXT_PRIMARY.into(),
+                },
+            ]
+            .into(),
+            scroll: Some(CanvasScroll {
+                vertical,
+                period_ms: 2000_u16.try_into().unwrap(),
+            }),
+        }))
+    };
+    for scale in SCALES {
+        let mut d = Desktop::new(scale, true)?;
+        d.activity(
+            "scroll",
+            1,
+            ActivityViews {
+                compact_leading: Some(tile(false)),
+                compact_trailing: Some(tile(true)),
+                ..Default::default()
+            },
+        );
+        d.settle();
+        let before = d.capture(None)?;
+        let mut bounds = [Rect::default(); 2];
+        d.stage.draw_commands(|c| {
+            if let Paint::Canvas(canvas) = c.paint {
+                bounds[usize::from(canvas.scroll.unwrap().vertical)] = c.rect;
+            }
+        });
+        d.input(Input::ReducedMotion(false));
+        d.advance(Duration::from_millis(625));
+        let during = d.capture(None)?;
+        for (vertical, r) in [(false, bounds[0]), (true, bounds[1])] {
+            let at = |img, x, y| d.pixel(img, Point::new(r.x + x, r.y + y));
+            assert_eq!(at(&before, 6., 3.), bgra(Color::TEXT_PRIMARY));
+            assert_eq!(at(&during, 6., 3.), bgra(blue));
+            let (x, y) = if vertical { (6., 8.) } else { (21., 3.) };
+            assert_eq!(at(&during, x, y), bgra(Color::TEXT_PRIMARY));
+            let (x, y) = if vertical { (24., 5.) } else { (15., 8.) };
+            assert_eq!(at(&during, x, y), bgra(blue), "{scale} {vertical}");
+            let (x, y) = if vertical { (24., -2.) } else { (-2., 8.) };
+            assert_eq!(at(&during, x, y), bgra(Color::ISLAND_BG));
+        }
+        d.advance(Duration::from_millis(1375));
+        let after = d.capture(None)?;
+        assert!(before.bgra == after.bgra, "画布回卷后须逐像素复原");
+        if let Some(dir) = std::env::var_os("ISLAND_EXPORT_CANVAS_FRAMES") {
+            crate::export_frames(
+                std::path::Path::new(&dir).join(format!("{}dpi", (96. * scale) as u32)),
+                vec![
+                    ("canvas-static", before),
+                    ("canvas-scroll", during),
+                    ("canvas-wrap", after),
+                ],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn dead_image_and_path_sources_are_collected_without_uploading_another_asset() -> Result<()> {
     use island_core::view::Canvas;
     let mut d = Desktop::new(1., false)?;
@@ -1247,6 +1324,7 @@ fn dead_image_and_path_sources_are_collected_without_uploading_another_asset() -
             Paint::Canvas(Canvas {
                 width: 4.,
                 height: 4.,
+                scroll: None,
                 ops: Arc::from([CanvasOp::Path {
                     points,
                     width: 1.,

@@ -118,7 +118,7 @@ impl<M: TextMeasurer> Stage<M> {
         self.content.move_to_monitor(&self.bodies);
         scene::bridges(&mut self.bodies, self.reduced, 0.);
         self.dirty = true;
-        self.rebuild_frame();
+        self.rebuild_frame(0.);
     }
 
     fn targets(&mut self) -> Vec<Target> {
@@ -585,7 +585,7 @@ impl<M: TextMeasurer> Stage<M> {
             if self.bodies.iter().all(|b| b.hidden.is_settled()) {
                 self.discard_expansion();
             }
-            self.rebuild_frame();
+            self.rebuild_frame(0.);
             self.collect_notices();
             return;
         }
@@ -718,7 +718,7 @@ impl<M: TextMeasurer> Stage<M> {
         }
         self.last_targets = targets;
         scene::bridges(&mut self.bodies, self.reduced, 0.);
-        self.rebuild_frame();
+        self.rebuild_frame(0.);
         self.dirty |= visible_changed;
         self.track_pointer();
         self.feedback();

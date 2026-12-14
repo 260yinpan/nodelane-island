@@ -900,12 +900,29 @@ impl Painter {
                 }
                 Paint::Series(s) => self.series(s, c, r),
                 Paint::Canvas(canvas) if canvas.width > 0. && canvas.height > 0. => {
-                    dc.SetTransform(
-                        &(Matrix3x2::scale(r.width / canvas.width, r.height / canvas.height)
-                            * Matrix3x2::translation(r.x, r.y)),
-                    );
+                    let scale = Matrix3x2::scale(r.width / canvas.width, r.height / canvas.height);
                     let bounds = Rect::new(0., 0., canvas.width, canvas.height);
-                    let result = self.canvas(bounds, &canvas.ops, c);
+                    let mut tile = |x, y| {
+                        dc.SetTransform(&(scale * Matrix3x2::translation(x, y)));
+                        self.canvas(bounds, &canvas.ops, c)
+                    };
+                    let result = if let Some(scroll) = canvas.scroll
+                        && c.phase > 0.
+                    {
+                        // 外层固定在 View，内层跟随每份图块，越界笔画不能串到另一份。
+                        dc.PushAxisAlignedClip(&rect(r), D2D1_ANTIALIAS_MODE_ALIASED);
+                        let (dx, dy) = if scroll.vertical {
+                            (0., r.height)
+                        } else {
+                            (r.width, 0.)
+                        };
+                        let (x, y) = (r.x + dx * c.phase, r.y + dy * c.phase);
+                        let result = tile(x, y).and_then(|_| tile(x - dx, y - dy));
+                        dc.PopAxisAlignedClip();
+                        result
+                    } else {
+                        tile(r.x, r.y)
+                    };
                     dc.SetTransform(&Matrix3x2::identity());
                     result?;
                 }

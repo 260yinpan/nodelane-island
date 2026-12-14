@@ -1,7 +1,7 @@
 use super::{Painter, color, rect, rounded};
 use island_core::{
     DrawCommand,
-    layout::Slot,
+    layout::{Paint, Slot},
     view::{CanvasBrush, CanvasGradient, CanvasOp, Color, GradientKind, MAX_GRADIENT_STOPS, Rect},
 };
 use std::{
@@ -277,8 +277,23 @@ impl Painter {
                 CanvasOp::Line {
                     from, to, width, ..
                 } => dc.DrawLine(point(from), point(to), brush, width, None),
-                CanvasOp::Rect { rect, corner, .. } => {
-                    dc.FillRoundedRectangle(&rounded(rect, corner), brush)
+                CanvasOp::Rect {
+                    rect: r, corner, ..
+                } => {
+                    // 铺满图块的矩形与裁剪框共用像素边界，避免拼接处二次抗锯齿露底。
+                    if corner == 0.
+                        && let Paint::Canvas(tile) = c.paint
+                        && tile.scroll.is_some()
+                        && r.contains(0., 0.)
+                        && r.contains(tile.width, tile.height)
+                    {
+                        let aa = dc.GetAntialiasMode();
+                        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                        dc.FillRectangle(&rect(r), brush);
+                        dc.SetAntialiasMode(aa);
+                    } else {
+                        dc.FillRoundedRectangle(&rounded(r, corner), brush);
+                    }
                 }
                 // 起终点重合的 D2D 弧段为空，整圆用椭圆图元，避免接缝。
                 CanvasOp::Arc {
