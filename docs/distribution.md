@@ -2,9 +2,21 @@
 
 ## Windows 11 x64 安装程序
 
-从[官网](https://island.nodelane.net/)获取 `Island-<版本>-windows-x64-setup.exe`，安装到当前用户的 `%LOCALAPPDATA%\Programs\NodeLane Island`。已有实例时先从托盘退出。覆盖安装保留设置和插件；从 Windows「已安装的应用」卸载只移除程序和指向本副本的自启项。
+从[官网](https://island.nodelane.net/)获取 `Island-<版本>-windows-x64-setup.exe`，已有实例时先从托盘退出。安装仅对当前用户生效，无需管理员权限。在「选择目标位置」可将默认的 `%LOCALAPPDATA%\Programs\NodeLane Island` 改为本用户可写的本机空目录。使用完整长路径，避开目录联接，程序目录不得与两处 Island 用户数据目录相同或相互包含。
+
+升级沿用原安装目录，保留设置、插件和自启项。要换位置，请先按默认选项卸载并保留数据，再选择新目录重装，按需重新开启自启。
 
 从 ZIP 版迁移时，先在旧版「岛与环境」关闭开机自启并退出，安装后按需在新版重新开启。首次使用点击托盘 **N**，在「插件 → 发现」安装插件。
+
+从 Windows「已安装的应用」卸载。**默认和静默卸载保留用户数据**，仅移除程序、快捷方式和指向本副本的自启项。要重置本用户的全部 Island 数据，勾选「同时清空所有 Island 用户数据」并确认卸载。在确认或退出运行中实例的提示处取消，均不会清空数据。
+
+**同一用户的安装版与 ZIP 版共享数据，清空后无法撤销。** 清空会重置随包初装记录，移除以下内容：
+
+- `%APPDATA%\Island` 下的 `config.toml` 和宿主写入配置的临时文件。
+- `%LOCALAPPDATA%\Island` 下的 `packages`（受管插件和安装记录）、`state`（含 Placement 和 Safe Mode）、`logs`、`store-cache`、`shadow`、`updates`（下载的更新安装包）六个专用目录。
+- Windows 凭据管理器中受管插件和开发插件的[本机凭据](plugin-api/preferences/storage.md)，包括已卸载插件和旧签名的账号凭据。保留 `island-cli` 的发布密钥和签名身份。
+
+旧 `plugins` 源码、外部自定义路径和两处数据根目录中的其他内容保留。清理不会沿目录联接删除目标。遇到数据根目录重定向、文件占用或权限不足等情况会提示未完全清空；请核对上述位置，已删除的部分不会回滚。
 
 首版安装程序没有 Windows 代码签名，系统可能显示「未知发布者」。官网下载可核对 SHA-256。应用内[升级](design/updates-and-store.md#应用升级)使用独立签名验证发布信息和安装包，插件沿用各自的签名。
 
@@ -103,7 +115,7 @@ if ($? -and $LASTEXITCODE -eq 0) { & "$target\island.exe" }
 - 初装只导入 `manifest.json` 列出的选配插件包，核对摘要、签名、兼容性、ID 和版本；已有记录（含已卸载）的 ID 跳过。正式模式只按 `%LOCALAPPDATA%\Island\packages\index.toml` 的安装记录加载受管插件。开发调试见 [`--dev-plugins DIR`](plugin-api/runtime.md)。
 - 卸载插件后，安装记录只保留 ID 标记、代次和退役清单，升级或回退宿主不会自动复装。非敏感 Settings、Channel 策略与 Placement 按 ID 保存；[本机凭据](plugin-api/preferences/storage.md)另按签名公钥隔离。
 - 保持原路径升级时沿用已启用的自启项。移动前在「[Island 插件与偏好 → 岛与环境](design/preferences.md#布局与导航)」关闭开机自启，退出后移动整个目录，再由新副本按需开启。关闭只移除命令完整匹配当前程序的 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 中的 `Island` 值。
-- 移除宿主时先关闭自启并退出，删除专用程序目录与不再需要的备份。默认保留[配置、受管插件、Placement、日志及本机凭据](ARCHITECTURE.md#配置与目录)。若另行清空 `%APPDATA%\Island`、`%LOCALAPPDATA%\Island`，先备份旧源码和用户数据；删除安装记录会重置初装状态。清理 Windows 凭据时逐项核对插件凭据，勿误删作者签名身份。
+- 移除 ZIP 版时先关闭自启并退出，删除专用程序目录与不再需要的备份。默认保留[配置、受管插件、Placement、日志及本机凭据](ARCHITECTURE.md#配置与目录)。如需手动清空，先备份用户数据，逐项核对[安装程序的清理范围](#windows-11-x64-安装程序)。
 
 商店、随包初装和本地导入共用[客户端插件检查](design/updates-and-store.md#客户端插件检查)。插件版本独立于宿主版本，以安装记录原子替换为唯一生效点。
 
@@ -116,7 +128,7 @@ if ($? -and $LASTEXITCODE -eq 0) { & "$target\island.exe" }
 对通过验收的最终 **EXE 安装包**，在 Windows 上用 Python 3.11+、`cryptography` 40+ 运行下列命令。`$key` 指向发布机上单独保管的应用 Ed25519 原始 32 字节种子文件，私钥不入库、不随产物发布。
 
 ```powershell
-python .\scripts\update-manifest.py --setup .\dist\Island-0.4.0-windows-x64-setup.exe --key $key --notes '更新说明'
+python .\scripts\update-manifest.py --setup .\dist\Island-0.4.1-windows-x64-setup.exe --key $key --notes '更新说明'
 ```
 
 版本随 workspace 替换。脚本核对安装包文件名、PE 的 `FileVersion` / `ProductVersion`、大小和[内置公钥](../crates/island/update-key.hex)，对最终字节计算 SHA-256，生成同目录的 `latest.json`。当前安装包无 Windows 代码签名；[应用升级协议](design/updates-and-store.md#应用升级)通过独立的 Ed25519 签名校验发布来源与安装包摘要。

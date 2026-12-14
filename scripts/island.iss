@@ -16,7 +16,10 @@ ArchitecturesInstallIn64BitMode=x64os
 PrivilegesRequired=lowest
 DefaultDirName={localappdata}\Programs\NodeLane Island
 DisableProgramGroupPage=yes
-DisableDirPage=yes
+DisableDirPage=auto
+DirExistsWarning=no
+AllowUNCPath=no
+AllowNetworkDrive=no
 SetupIconFile=..\crates\island\island.ico
 UninstallDisplayIcon={app}\island.exe
 WizardStyle=modern
@@ -31,6 +34,28 @@ Name: "en"; MessagesFile: "compiler:Default.isl"
 [Messages]
 zh.SetupAppRunningError=请先在系统托盘退出 Island，再点击“确定”继续安装。
 zh.UninstallAppRunningError=请先在系统托盘退出 Island，再点击“确定”继续卸载。
+zh.ConfirmUninstall=确定要卸载 %1 吗？
+en.ConfirmUninstall=Uninstall %1?
+zh.UninstalledAll=已移除 %1 的程序文件。
+en.UninstalledAll=The %1 program files have been removed.
+
+[CustomMessages]
+zh.BadDir=请选择与 Island 用户数据分开的本机空目录，不要使用目录联接。升级只能覆盖原安装；要更换位置，请先保留数据卸载。
+en.BadDir=Choose an empty local folder separate from Island data. Avoid junctions. Upgrades require the original installation. To move, uninstall first and keep your data.
+zh.NotCurrent=无法确认这是当前用户安装的 Island。请检查安装记录与目录路径，避免从旧副本或目录联接卸载。
+en.NotCurrent=Cannot verify this user's installation. Check the registered path and avoid uninstalling from an old copy or a junction.
+zh.RunFailed=无法移除 Island 的登录启动项，请在 Windows 中检查启动应用。
+en.RunFailed=Unable to remove Island's startup entry. Check Startup apps in Windows.
+zh.DataTitle=卸载 Island
+en.DataTitle=Uninstall Island
+zh.DataPrompt=默认保留当前用户的 Island 数据
+en.DataPrompt=Keep this user's Island data by default
+zh.DataDetail=勾选后会永久删除本用户所有副本共享的设置、受管插件、日志、缓存、运行状态、下载的更新及插件账号凭据。此操作无法撤销。
+en.DataDetail=Checking the box permanently deletes settings, managed plugins, logs, caches, runtime state, downloaded updates and plugin credentials shared by all copies for this user. This cannot be undone.
+zh.ClearData=同时清空所有 Island 用户数据
+en.ClearData=Also delete all Island user data
+zh.DataFailed=未能清空全部数据。请检查 Island 数据目录是否有链接、占用或权限限制，并检查 Windows 凭据管理器中的插件凭据。
+en.DataFailed=Some data could not be removed. Check the Island data folders for links, open files or access restrictions, and review plugin credentials in Windows Credential Manager.
 
 [Files]
 Source: "{#Payload}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
@@ -43,14 +68,262 @@ Filename: "{app}\island.exe"; Description: "{cm:LaunchProgram,Island}"; Flags: n
 
 [Code]
 const
+  AppKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#SetupSetting("AppId")}_is1';
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+  Roaming = '{userappdata}\Island';
+  LocalData = '{localappdata}\Island';
+  ReparsePoint = $400;
+  GenericCredential = 1;
+  NotFound = 1168;
+
+var
+  ClearData: Boolean;
+
+procedure Warn(Key: String; Silent: Boolean);
+begin
+  Log(CustomMessage(Key));
+  if not Silent then MsgBox(CustomMessage(Key), mbError, MB_OK);
+end;
+
+function IsEmptyDirectory(Path: String): Integer;
+  external 'PathIsDirectoryEmptyW@shlwapi.dll stdcall setuponly';
+function VolumeName(Drive, Buffer: String; Size: Cardinal): Integer;
+  external 'GetVolumeNameForVolumeMountPointW@kernel32.dll stdcall';
+function GetFileAttributes(Path: String): Integer;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
+
+{ 同一卷可有多个盘符。按卷比较路径，不接受 SUBST 指向的子目录。 }
+function VolumePath(Path: String): String;
+var
+  Volume: String;
+begin
+  Result := '';
+  SetLength(Volume, 50);
+  if (Copy(Path, 2, 2) <> ':\') or (VolumeName(Copy(Path, 1, 3), Volume, Length(Volume)) = 0) then Exit;
+  Result := Copy(Volume, 1, Pos(#0, Volume) - 1) + Copy(Path, 4, Length(Path)) + '\';
+end;
+
+{ 检查到盘符为止；DelTree 不跟随内部联接，但无法防止祖先目录把路径导到别处。 }
+function PlainDirectory(Path: String): Boolean;
+var
+  Attr, Err: Integer;
+  Info: TFindRec;
+begin
+  Result := False;
+  if VolumePath(Path) = '' then Exit;
+  while Length(Path) > 3 do begin
+    if (Path[Length(Path)] = '.') or (Path[Length(Path)] = ' ') then Exit;
+    Attr := GetFileAttributes(Path);
+    if Attr = -1 then begin
+      Err := DLLGetLastError;
+      if (Err <> 2) and (Err <> 3) then Exit;
+    end else begin
+      if (Attr and (FILE_ATTRIBUTE_DIRECTORY or ReparsePoint)) <> FILE_ATTRIBUTE_DIRECTORY then Exit;
+      if not FindFirst(Path, Info) then Exit;
+      FindClose(Info);
+      if not SameText(Info.Name, ExtractFileName(Path)) then Exit;
+    end;
+    Path := ExtractFileDir(Path);
+  end;
+  Result := True;
+end;
+
+function Overlaps(Dir, Data: String): Boolean;
+begin
+  Data := VolumePath(ExpandConstant(Data));
+  Result := (Data <> '') and (SameText(Copy(Dir, 1, Length(Data)), Data)
+    or SameText(Copy(Data, 1, Length(Dir)), Dir));
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Dir, Path, Previous: String;
+begin
+  { 写入前统一复核向导和静默 /DIR。跨目录升级会留下仍能删除新注册的卸载程序。 }
+  Result := CustomMessage('BadDir');
+  Dir := WizardDirValue;
+  Path := VolumePath(Dir);
+  if not PlainDirectory(Dir + '\plugins') or not PlainDirectory(ExpandConstant(Roaming))
+    or not PlainDirectory(ExpandConstant(LocalData + '\shadow'))
+    or Overlaps(Path, Roaming) or Overlaps(Path, LocalData) then Exit;
+  if RegKeyExists(HKCU, AppKey) then begin
+    { 上次路径可能已被其他程序复用，不能只凭注册表放行覆盖。 }
+    if not RegQueryStringValue(HKCU, AppKey, 'Inno Setup: App Path', Previous)
+      or (Previous <> Dir) or not FileExists(Dir + '\island.exe')
+      or not FileExists(Dir + '\lua51.dll') or not FileExists(Dir + '\manifest.json') then Exit;
+  end else if DirExists(Dir) and (IsEmptyDirectory(Dir) = 0) then Exit;
+  Result := '';
+end;
+
+{ Windows 任务对话框提供默认未选中的验证框，取消、关闭或创建失败均中止卸载。 }
+type
+  TTaskDialogConfig = record
+    Size, Parent, Instance, Flags, Buttons: Cardinal;
+    Title: String;
+    Icon: Cardinal;
+    Instruction, Content: String;
+    Count, Items, DefaultButton, RadioCount, Radios, DefaultRadio: Cardinal;
+    Verification: String;
+    Expanded, ExpandedText, CollapsedText, FooterIcon, Footer, Callback, CallbackData, Width: Cardinal;
+  end;
+
+function TaskDialogIndirect(var Config: TTaskDialogConfig; var Button, Radio, Checked: Integer): Integer;
+  external 'TaskDialogIndirect@comctl32.dll stdcall uninstallonly';
+
+function CurrentInstallation: Boolean;
+var
+  Dir, Command: String;
+begin
+  Result := RegQueryStringValue(HKCU, AppKey, 'Inno Setup: App Path', Dir)
+    and (Dir = ExpandConstant('{app}')) and PlainDirectory(Dir + '\plugins')
+    and RegQueryStringValue(HKCU, AppKey, 'UninstallString', Command)
+    and (RemoveQuotes(Command) = ExpandConstant('{uninstallexe}'));
+end;
+
+function InitializeUninstall: Boolean;
+var
+  Dialog: TTaskDialogConfig;
+  Button, Radio, Checked: Integer;
+begin
+  Result := CurrentInstallation;
+  if not Result then begin
+    Warn('NotCurrent', UninstallSilent);
+    Exit;
+  end;
+  if UninstallSilent then Exit;
+  Dialog.Size := SizeOf(Dialog);
+  Dialog.Buttons := 1 or 8; { TDCBF_OK_BUTTON | TDCBF_CANCEL_BUTTON }
+  Dialog.Title := CustomMessage('DataTitle');
+  Dialog.Instruction := CustomMessage('DataPrompt');
+  Dialog.Content := CustomMessage('DataDetail');
+  Dialog.Verification := CustomMessage('ClearData');
+  Result := (TaskDialogIndirect(Dialog, Button, Radio, Checked) = 0) and (Button = IDOK);
+  ClearData := Result and (Checked <> 0);
+end;
+
+function ContainsOnly(Text, Chars: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to Length(Text) do
+    if Pos(Text[I], Chars) = 0 then Exit;
+  Result := Text <> '';
+end;
+
+function IsConfig(Name: String): Boolean;
+var
+  Parts: TArrayOfString;
+begin
+  { 配置原子替换可能留下 .island-write-<pid>-<序号>.tmp；旧 plugins 源码不归宿主管理。 }
+  Parts := StringSplit(Name, ['-'], stAll);
+  Result := (Name = 'config.toml') or ((GetArrayLength(Parts) = 4) and
+    (Parts[0] = '.island') and (Parts[1] = 'write') and ContainsOnly(Parts[2], '0123456789')
+    and (ExtractFileExt(Parts[3]) = '.tmp') and ContainsOnly(ChangeFileExt(Parts[3], ''), '0123456789'));
+end;
+
+function ClearFolder(Root: String; Local: Boolean): Boolean;
+var
+  Info: TFindRec;
+  Name: String;
+begin
+  Root := ExpandConstant(Root);
+  Result := PlainDirectory(Root);
+  if not Result or not DirExists(Root) then Exit;
+  Result := FindFirst(Root + '\*', Info);
+  if not Result then Exit;
+  try
+    repeat
+      Name := Lowercase(Info.Name);
+      if (Local and ((Name = 'packages') or (Name = 'logs') or (Name = 'store-cache')
+        or (Name = 'shadow') or (Name = 'state') or (Name = 'updates')))
+        or (not Local and IsConfig(Name)) then begin
+        { 大小写敏感卷上 LOGS 可能是另一个目录，歧义项只提示，不递归。 }
+        if (Name <> Info.Name) or ((Info.Attributes and ReparsePoint) <> 0)
+          or (((Info.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0) <> Local)
+          or not DelTree(Root + '\' + Info.Name, Local, True, Local) then Result := False;
+      end;
+    until not FindNext(Info);
+  finally
+    FindClose(Info);
+  end;
+  RemoveDir(Root); { 只移除空目录，保留未识别的文件。 }
+end;
+
+function CredEnumerate(Filter: String; Flags: Cardinal; var Count, Entries: Cardinal): Integer;
+  external 'CredEnumerateW@advapi32.dll stdcall uninstallonly';
+function CredDelete(Target: String; Kind, Flags: Cardinal): Integer;
+  external 'CredDeleteW@advapi32.dll stdcall uninstallonly';
+procedure CredFree(Entries: Cardinal);
+  external 'CredFree@advapi32.dll stdcall uninstallonly';
+procedure ReadDWord(var Value: Cardinal; Address, Bytes: Cardinal);
+  external 'RtlMoveMemory@kernel32.dll stdcall uninstallonly';
+
+function PluginTarget(Name, Prefix: String): Boolean;
+var
+  Separator: Integer;
+begin
+  { 与 island-script 的来源摘要、插件 ID 和非空槽名对齐。槽名本身可以含冒号。 }
+  Result := False;
+  if Copy(Name, 1, Length(Prefix)) <> Prefix then Exit;
+  Delete(Name, 1, Length(Prefix));
+  if (Copy(Name, 65, 1) <> ':') or not ContainsOnly(Copy(Name, 1, 64), '0123456789abcdef') then Exit;
+  Delete(Name, 1, 65);
+  Separator := Pos(':', Name);
+  Result := (Separator > 1) and (Separator < Length(Name)) and (Copy(Name, 1, Separator - 1) <> 'host')
+    and ContainsOnly(Copy(Name, 1, Separator - 1), 'abcdefghijklmnopqrstuvwxyz0123456789-');
+end;
+
+function ClearCredentials(Prefix: String): Boolean;
+var
+  Count, Entries, Entry, Kind, Target, I: Cardinal;
+  Name: String;
+begin
+  if CredEnumerate(Prefix + '*', 0, Count, Entries) = 0 then begin
+    Result := DLLGetLastError = NotFound;
+    Exit;
+  end;
+  Result := True;
+  try
+    { Inno 6 的卸载进程为 32 位。只读指针数组中 CREDENTIALW 的 Type 和 TargetName，
+      不访问凭据正文，不记录目标名；所有指针在 CredFree 前有效。 }
+    for I := 1 to Count do begin
+      ReadDWord(Entry, Entries + (I - 1) * 4, 4);
+      ReadDWord(Kind, Entry + 4, 4);
+      if Kind = GenericCredential then begin
+        ReadDWord(Target, Entry + 8, 4);
+        Name := CastIntegerToString(Target);
+        if PluginTarget(Name, Prefix) and (CredDelete(Name, Kind, 0) = 0)
+          and (DLLGetLastError <> NotFound) then Result := False;
+      end;
+    end;
+  finally
+    CredFree(Entries);
+  end;
+end;
 
 procedure CurUninstallStepChanged(Step: TUninstallStep);
 var
+  Ok: Boolean;
   Command: String;
 begin
-  { 多个副本共用一个启动项，只移除本安装目录注册的命令。 }
-  if (Step = usPostUninstall) and RegQueryStringValue(HKCU, RunKey, 'Island', Command)
-    and (CompareText(Command, ExpandConstant('"{app}\island.exe"')) = 0) then
-    RegDeleteValue(HKCU, RunKey, 'Island');
+  if (Step = usUninstall) and not CurrentInstallation then begin
+    Warn('NotCurrent', UninstallSilent);
+    Abort;
+  end;
+  if Step <> usPostUninstall then Exit;
+  if RegQueryStringValue(HKCU, RunKey, 'Island', Command)
+    and SameText(Command, ExpandConstant('"{app}\island.exe"')) and not RegDeleteValue(HKCU, RunKey, 'Island') then
+    Warn('RunFailed', UninstallSilent);
+  if not ClearData then Exit;
+  if FileExists(ExpandConstant('{app}\island.exe')) or CheckForMutexes('{#SetupSetting("AppMutex")}') then begin
+    Warn('DataFailed', False);
+    Exit;
+  end;
+  { 确认和运行检查均可取消。卸载结束后才清理，一项失败不跳过其余项。 }
+  Ok := ClearFolder(Roaming, False);
+  if not ClearFolder(LocalData, True) then Ok := False;
+  if not ClearCredentials('Island-key-') then Ok := False;
+  if not ClearCredentials('Island-file-') then Ok := False;
+  if not Ok then Warn('DataFailed', False);
 end;
