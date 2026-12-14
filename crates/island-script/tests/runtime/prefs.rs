@@ -576,6 +576,7 @@ fn subview_opened_by_hot_settings_pins_displayed_values_across_partial_saves() {
     let s = open(&host);
     assert!(page(&s).subview.is_none());
     let mut last_close = None;
+    let mut draft = None;
     for high in [10, 20] {
         let settings = host.plugins()[0]
             .validate_settings(&values(1, high))
@@ -587,6 +588,8 @@ fn subview_opened_by_hot_settings_pins_displayed_values_across_partial_saves() {
         assert_eq!(sub.title, high.to_string());
         assert_eq!(sub.on_close, sub.footer_actions[2].on_click);
         assert_ne!(sub.on_close, sub.footer_actions[3].on_click);
+        // 同一个 Lua 函数保持编辑焦点，但旧页的内联动作不能借新页继续投递。
+        assert_eq!(*draft.get_or_insert(sub.draft_id), sub.draft_id);
         assert_ne!(last_close.as_ref(), Some(&sub.on_close));
         last_close = Some(sub.on_close.clone());
     }
@@ -1197,6 +1200,62 @@ fn a_secret_cannot_be_forwarded_to_a_same_named_text_input_after_rebuild() {
 }
 
 #[test]
+fn failed_credential_clear_cancels_the_queued_save() {
+    let f = Fixture::new();
+    let (entered, release) = (Gate::new(), Gate::new());
+    plugin(
+        &f,
+        &r#"
+        local saves = 0
+        local function clear(value)
+            assert(value == nil)
+            signal(ENTERED); wait(RELEASE)
+            error("private-clear-error")
+        end
+        island.on("check", function() mark("saves:" .. saves) end)
+        island.preferences { mount = function()
+            return { actions = { clear=clear, save=function() saves=saves+1 end },
+                view = function()
+                    return tab("draft", {
+                        p.secret {label="token", has_value=true, on_change="clear", on_clear="clear"},
+                        p.secret {label="key", has_value=true, on_change=clear, on_clear=clear},
+                        p.action {label="save", on_click="save"}
+                    })
+                end }
+        end }
+        "#
+        .replace("ENTERED", &entered.raw().to_string())
+        .replace("RELEASE", &release.raw().to_string()),
+    );
+    let mut host = f.start();
+    let s = open(&host);
+    let initial = page(&s);
+    for field in &initial.tabs[0].children[..2] {
+        let PrefsNode::SecretInput {
+            on_change,
+            on_clear,
+            ..
+        } = field
+        else {
+            panic!()
+        };
+        assert_ne!(on_change, on_clear);
+        assert!(s.action(on_clear.clone(), None));
+        entered.wait();
+        assert!(s.action(named("save"), None));
+        custom(&host, "check", None);
+        release.open();
+        assert!(matches!(update(&s), PrefsUpdate::InputFailed(e)
+            if e.contains("credential input failed") && !e.contains("private-clear-error")));
+        if matches!(on_clear, ActionId::ClearNamed(_)) {
+            assert!(matches!(next(&host), HostCommand::Alert(_)));
+        }
+        assert_eq!(marker(&host), "saves:0");
+    }
+    host.unload(PLUGIN);
+}
+
+#[test]
 fn preferences_cannot_save_past_evicted_input_or_overflow() {
     let f = Fixture::new();
     let (entered, release) = (Gate::new(), Gate::new());
@@ -1411,6 +1470,144 @@ fn an_unread_valid_page_precedes_its_inline_error_and_a_success_supersedes_both(
 }
 
 #[test]
+fn queued_file_choice_follows_only_the_expected_confirmation_before_save() {
+    let f = Fixture::new();
+    let (entered, release) = (Gate::new(), Gate::new());
+    plugin(
+        &f,
+        &r#"
+        island.on("barrier", function() signal(ENTERED) end)
+        island.preferences { mount=function()
+            local function choose(path, session)
+                if path=="b" or path=="outside" or path=="roundtrip" then
+                    signal(ENTERED)
+                    wait(RELEASE)
+                end
+                if path=="roundtrip" then
+                    session:set { path="outside" }
+                    session:set { path=path }
+                else
+                    session:set { path=path=="outside" and "other" or path }
+                end
+            end
+            return { actions={choose=choose, save=function(_,s) s:set { saved=s.state.path } end},
+                view=function(s)
+                    return tab(s.saved or "未保存", {
+                        p.file_picker{value=s.path or "a", on_change="choose"},
+                        p.action{label="保存", on_click="save"}
+                    })
+                end }
+        end }
+        "#
+        .replace("ENTERED", &entered.raw().to_string())
+        .replace("RELEASE", &release.raw().to_string()),
+    );
+    let mut host = f.start();
+    for pending in ["b", "outside", "roundtrip"] {
+        let s = open(&host);
+        let first = page(&s);
+        let PrefsNode::Input {
+            on_change: ActionId::File { field, revision },
+            ..
+        } = first.tabs[0].children[0]
+        else {
+            panic!()
+        };
+        assert!(s.action(
+            ActionId::File { field, revision },
+            Some(SettingValue::String(pending.into()))
+        ));
+        entered.wait();
+        // 窗口已经显示在途路径，但第二次选择和保存先于第一次确认入队。
+        let next = ActionId::FileAfter {
+            field,
+            revision,
+            pending: pending.into(),
+        };
+        assert!(s.action(next, Some(SettingValue::String("c".into()))));
+        assert!(s.action(named("save"), None));
+        custom(&host, "barrier", None);
+        release.open();
+        entered.wait();
+        let last = page(&s);
+        if pending == "b" {
+            assert_eq!(last.tabs[0].title, "c");
+        } else {
+            assert_eq!(last.tabs[0].title, "未保存");
+            assert!(matches!(update(&s), PrefsUpdate::InputFailed(_)));
+        }
+        assert!(s.try_take().is_none());
+    }
+    host.unload(PLUGIN);
+}
+
+#[test]
+fn file_selection_cannot_cross_coalesced_path_or_availability_changes() {
+    let f = Fixture::new();
+    plugin(
+        &f,
+        r#"
+        local session
+        island.on("burst", function(mode)
+            session:set { mode=mode }
+            session:set { mode="restored" }
+            mark("published")
+        end)
+        island.preferences { mount=function(ctx)
+            session=ctx.session
+            return { actions={file=function(path) mark(path) end}, view=function(s)
+                local group = s.mode ~= "implicit" and "group" or nil
+                return tab("导出", {p.card {id=group, title=group and s.mode or "group", disabled=s.mode=="disabled",
+                    visible=s.mode~="hidden", children={
+                        p.file_picker{id="path",label="路径",value=s.mode=="path" and "b" or "a",on_change="file"}
+                    }}})
+            end }
+        end }
+        "#,
+    );
+    let mut host = f.start();
+    let s = open(&host);
+    let current = || {
+        let page = page(&s);
+        let PrefsNode::Card { children, .. } = page.tabs[0].children[0].content() else {
+            panic!()
+        };
+        let PrefsNode::Input { on_change, .. } = children[0].content() else {
+            panic!()
+        };
+        on_change.clone()
+    };
+    let mut before = current();
+    let token = |id: &ActionId| match id {
+        ActionId::File { field, revision } => (*field, *revision),
+        _ => panic!("命名文件字段应携带连续身份和版本"),
+    };
+    for mode in ["title", "path", "hidden", "disabled", "implicit"] {
+        custom(&host, "burst", Some(mode));
+        // 两次重建都成功后才读取，强制窗口只拿到还原后的那一页。
+        assert_eq!(marker(&host), "published");
+        let after = current();
+        assert!(s.try_take().is_none());
+        if mode == "title" {
+            assert_eq!(before, after);
+        } else {
+            let (field, revision) = token(&before);
+            if mode == "path" {
+                assert_eq!(token(&after), (field, revision + 2));
+            } else {
+                assert_ne!(token(&after).0, field);
+            }
+            assert!(s.action(before, Some(SettingValue::String("stale".into()))));
+            assert!(matches!(update(&s), PrefsUpdate::InputFailed(_)));
+        }
+        assert!(s.action(after.clone(), Some(SettingValue::String("c".into()))));
+        assert_eq!(marker(&host), "c");
+        before = after;
+    }
+    host.unload(PLUGIN);
+}
+
+#[test]
 fn only_the_latest_snapshot_and_callbacks_survive_a_burst_and_none_survive_close() {
     let (finished, closed) = (Gate::new(), Gate::new());
     let f = Fixture::new();
@@ -1526,3 +1723,10 @@ fn recoverable_close_errors_allow_reselection_and_fatal_preview_errors_retire_th
     );
     host.unload(PLUGIN);
 }
+
+#[path = "prefs/forms.rs"]
+mod forms;
+#[path = "prefs/layout.rs"]
+mod layout;
+#[path = "prefs/roundtrip.rs"]
+mod roundtrip;

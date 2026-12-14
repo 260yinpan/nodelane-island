@@ -97,14 +97,24 @@ pub(super) fn save(
         Ok(())
     })?;
     let live = live.context("缺少草稿校验结果")?;
+    // 单独清除凭据和删除实体都须核对提交后的引用，不能抹掉其他实体共用的槽。
+    let check_unused = |slot: &str| -> Result<()> {
+        ensure!(
+            !referenced(&spec, &live.effective, &live.overrides, slot),
+            "凭据仍在使用"
+        );
+        Ok(())
+    };
+    for (slot, value) in &draft.secrets {
+        if value.is_none() {
+            check_unused(slot)?;
+        }
+    }
     let mut slots = Vec::new();
     if let Some(remove) = &draft.remove {
         ensure!(next.is_some(), "删除必须同时移除对应设置");
         for slot in &remove.slots {
-            ensure!(
-                !referenced(&spec, &live.effective, &live.overrides, slot),
-                "凭据仍在使用"
-            );
+            check_unused(slot)?;
             if let Some(revision) = draft.credentials.revision(slot)? {
                 slots.push((slot.clone(), revision));
             }

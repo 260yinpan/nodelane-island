@@ -1,3 +1,5 @@
+mod choices;
+
 use super::*;
 use gpui_base::ColorSwatch;
 use gpui_component::{
@@ -29,6 +31,7 @@ impl Control {
         label: &str,
         description: Option<&str>,
         reset: Option<Button>,
+        in_card: bool,
     ) -> Div {
         // 复原按钮向左展开，避免首次改值时滑轨和步进按钮在指针下横移。
         let end = row()
@@ -41,9 +44,16 @@ impl Control {
             .gap_0()
             .flex_shrink_0()
             .whitespace_normal()
-            .child(setting(c, label.to_owned(), description, end))
+            .child(
+                setting(c, label.to_owned(), description, end)
+                    .when(in_card, |row| row.p_0().min_h(control::HEIGHT)),
+            )
             .when_some(self.detail, |el, detail| {
-                el.child(column().px(space::CARD_X).pb(space::CARD_Y).child(detail))
+                el.child(
+                    column()
+                        .when(!in_card, |d| d.px(space::CARD_X).pb(space::CARD_Y))
+                        .child(detail),
+                )
             })
     }
 }
@@ -68,6 +78,9 @@ impl Panel {
             plugin,
             window,
             cx,
+            disabled: false,
+            in_card: false,
+            width: Pixels::ZERO,
         };
         let mut specs = plugin.schema.iter().peekable();
         // Header 中仅连续同组的设置共享表面，不对插件声明重新排序。
@@ -111,6 +124,69 @@ fn choice(value: &SelectValue) -> Value {
     }
 }
 
+struct FileButton {
+    focus: FocusHandle,
+    open: bool,
+    reply: Option<(FileTarget, Result<String, &'static str>)>,
+}
+
+#[derive(Clone)]
+struct FileTarget {
+    binding: Binding,
+    original: SharedString,
+    shown: SharedString,
+}
+
+impl FileTarget {
+    fn accepts(&self, next: &Self) -> bool {
+        if self.binding.id != next.binding.id || self.shown != next.shown {
+            return false;
+        }
+        let (Source::Action(session, old), Source::Action(current, new)) =
+            (&self.binding.source, &next.binding.source)
+        else {
+            return false;
+        };
+        if session != current {
+            return false;
+        }
+        if self.original == next.original {
+            return old == new;
+        }
+        // 只有此前显示的在途路径可以被确认一次。即使中间页被合并，A→B→A 也会跨过两个版本。
+        next.original == self.shown
+            && matches!((old, new),
+            (ActionId::File { field: a, revision: x }, ActionId::File { field: b, revision: y })
+                if a == b && x.checked_add(1) == Some(*y))
+    }
+}
+
+impl FileButton {
+    fn new(cx: &mut Context<Self>) -> Self {
+        Self {
+            focus: cx.focus_handle(),
+            open: false,
+            reply: None,
+        }
+    }
+
+    fn pick(&mut self, target: FileTarget, w: &mut Window, cx: &mut Context<Self>) {
+        // GPUI 按钮默认阻止鼠标移焦，先结束原输入，再让对话框归还焦点给按钮。
+        self.focus.focus(w, cx);
+        self.open = true;
+        let selection = prompt_file(cx);
+        cx.spawn(async move |weak, cx| {
+            let result = selection.await.transpose();
+            let _ = weak.update(cx, |state, cx| {
+                state.open = false;
+                state.reply = result.map(|r| (target, r));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
 fn summary(value: &Value) -> String {
     match value {
         Value::Array(a) => format!("数组，{} 项", a.len()),
@@ -137,7 +213,7 @@ impl Form<'_, '_> {
         let valid_slot = slot.is_some();
         // 动态页嵌入的托管凭据也不能跨页面复用编辑器。
         let page = valid_slot.then_some(self.panel.fields.page.as_ptr());
-        let b = self.panel.fields.bind(
+        let b = self.binding(
             key((scope, name, discriminant(&spec.kind), &slot, page)),
             Source::Managed(self.plugin.id.clone(), name.into(), slot),
         );
@@ -189,16 +265,18 @@ impl Form<'_, '_> {
                 placeholder.as_deref(),
                 b.source.clone(),
             ),
-            (SettingType::Custom, v) => {
-                Control::inline(row().flex_wrap().child(caption(c, summary(v))).child(
-                    self.panel.action(
-                        b.id,
-                        "打开 config.toml",
-                        Command::Open(Open::Config),
-                        self.cx,
-                    ),
-                ))
-            }
+            (SettingType::Custom, v) => Control::inline(
+                row().flex_wrap().child(caption(c, summary(v))).child(
+                    self.panel
+                        .action(
+                            b.id,
+                            "打开 config.toml",
+                            Command::Open(Open::Config),
+                            self.cx,
+                        )
+                        .disabled(self.disabled),
+                ),
+            ),
             _ => Control::inline(caption(c, "设置值与 Header 声明不符").text_color(c.warning)),
         };
         let modified = value != &spec.default && !matches!(spec.kind, SettingType::Custom);
@@ -207,6 +285,7 @@ impl Form<'_, '_> {
             label,
             spec.description.as_deref(),
             modified.then(|| self.reset(b, label)),
+            self.in_card,
         )
     }
 
@@ -217,6 +296,10 @@ impl Form<'_, '_> {
         field: &PrefsInput,
     ) -> Control {
         let pending = self.panel.fields.pending(b).cloned();
+        let text = match &pending {
+            Some(Value::String(s)) => Some(s),
+            _ => None,
+        };
         match field {
             PrefsInput::Toggle(on) => Control::inline(self.toggle(b, label, *on)),
             PrefsInput::Slider { value, bounds } | PrefsInput::Number { value, bounds } => self
@@ -241,23 +324,47 @@ impl Form<'_, '_> {
                     style,
                 )
             }
+            PrefsInput::SearchSelect {
+                value,
+                options,
+                searchable,
+            } => self.search_select(b, label, options, value.as_ref(), pending, *searchable),
+            PrefsInput::MultiSelect {
+                value,
+                options,
+                searchable,
+            } => self.multiselect(b, label, options, value, pending, *searchable),
             PrefsInput::Text {
                 value,
                 placeholder,
                 validation_error,
-            } => {
-                let text = match &pending {
-                    Some(Value::String(s)) => s,
-                    _ => value,
-                };
-                self.text(
+            } => self.text(
+                b,
+                label,
+                text.unwrap_or(value),
+                placeholder.as_deref(),
+                validation_error.as_deref(),
+            ),
+            PrefsInput::Textarea { value, placeholder } => Control {
+                trailing: row(),
+                detail: Some(self.edit(
                     b,
+                    Entry::Textarea,
                     label,
-                    text,
-                    placeholder.as_deref(),
-                    validation_error.as_deref(),
-                )
+                    text.unwrap_or(value).clone(),
+                    placeholder.as_deref().unwrap_or_default(),
+                )),
+            },
+            PrefsInput::TimePicker { value, placeholder } => {
+                self.time_picker(b, label, text.unwrap_or(value), placeholder.as_deref())
             }
+            PrefsInput::FilePicker { value, placeholder } => self.file_picker(
+                b,
+                label,
+                value,
+                text.map(String::as_str),
+                placeholder.as_deref(),
+            ),
             PrefsInput::Tags(items) => {
                 let values = match pending {
                     Some(Value::Array(items)) => items.into(),
@@ -280,6 +387,148 @@ impl Form<'_, '_> {
                 self.palette(b, label, &text, presets.iter().copied())
             }
         }
+    }
+
+    fn time_picker(&self, b: &Binding, label: &str, value: &str, hint: Option<&str>) -> Control {
+        // 两列选项固定，重绘时直接复用 GPUI 线程上的列表。
+        thread_local! {
+            static PARTS: [std::rc::Rc<[SharedString]>; 2] = [24, 60].map(|count| {
+                (0..count).map(|n| SharedString::from(format!("{n:02}"))).collect()
+            });
+        }
+
+        fn clock(value: &str) -> Option<[usize; 2]> {
+            let (h, m) = value.split_once(':')?;
+            let (h, m) = (h.parse().ok()?, m.parse().ok()?);
+            (h < 24 && m < 60).then_some([h, m])
+        }
+
+        let current = clock(value);
+        let part = |i: usize, name: &str| {
+            let id = key((b.id, name));
+            let labels = PARTS.with(|parts| parts[i].clone());
+            let count = labels.len();
+            let b = b.clone();
+            let choose = self.cx.listener(move |p, &index: &usize, w, cx| {
+                if index >= count || !p.prepare(&b, w, cx) {
+                    return;
+                }
+                // 两次选择之间可能尚未重绘。另一段优先沿用在途值，首次选择时补零。
+                let mut time = match p.fields.pending(&b) {
+                    Some(Value::String(s)) => clock(s),
+                    _ => current,
+                }
+                .unwrap_or_default();
+                time[i] = index;
+                let [h, m] = time;
+                p.submit(&b, Some(Value::String(format!("{h:02}:{m:02}"))), cx);
+            });
+            div().w(field::TIME_PART).child(search_combo(
+                id,
+                format!("{label}，{name}"),
+                labels,
+                current.map(|time| time[i]),
+                self.locked(),
+                false,
+                move |index, w, cx| choose(&index, w, cx),
+            ))
+        };
+        let picker = row()
+            .gap(space::XS)
+            .child(part(0, "小时"))
+            .child(":")
+            .child(part(1, "分钟"));
+        Control::inline(
+            row()
+                .flex_wrap()
+                .justify_end()
+                .max_w_full()
+                .when_some(hint.filter(|_| value.is_empty()), |r, hint| {
+                    r.child(caption(self.panel.colors, hint.to_owned()).max_w(field::TEXT_MAX))
+                })
+                .child(picker),
+        )
+    }
+
+    fn file_picker(
+        &mut self,
+        b: &Binding,
+        label: &str,
+        value: &str,
+        pending: Option<&str>,
+        hint: Option<&str>,
+    ) -> Control {
+        let locked = self.locked();
+        let id = key((b.id, "file", locked));
+        let trigger = self
+            .window
+            .use_keyed_state(id, self.cx, |_, cx| FileButton::new(cx));
+        let original = SharedString::from(value);
+        let shown = pending.map_or_else(|| original.clone(), SharedString::from);
+        let target = FileTarget {
+            binding: b.clone(),
+            original,
+            shown: shown.clone(),
+        };
+        // 回执可能先于新快照的排版到达。由原按钮取走，排版完成后再核对焦点和当前绑定。
+        if trigger.read(self.cx).reply.is_some()
+            && let Some((old, result)) = trigger.update(self.cx, |s, _| s.reply.take())
+            && old.accepts(&target)
+        {
+            let binding = b.clone();
+            let focus = trigger.read(self.cx).focus.clone();
+            self.cx.defer_in(self.window, move |p, w, cx| {
+                if !focus.is_rendered(w)
+                    || !focus.is_focused(w)
+                    || w.has_active_dialog(cx)
+                    || !p.fields.current(&p.snapshot, &binding)
+                {
+                    return;
+                }
+                match result {
+                    Ok(path) => {
+                        p.submit(&binding, Some(Value::String(path)), cx);
+                    }
+                    Err(message) => {
+                        p.error = Some(message.into());
+                        cx.notify();
+                    }
+                }
+            });
+        }
+        let pick = button(b.id, "选择文件")
+            .accessibility_label(format!("为“{label}”选择文件"))
+            .track_focus(&trigger.read(self.cx).focus)
+            .disabled(locked)
+            .when(!shown.is_empty(), |btn| btn.tooltip(shown.clone()))
+            .on_click(self.cx.listener(move |p, _, w, cx| {
+                let state = trigger.read(cx);
+                if state.open
+                    || state.reply.is_some()
+                    || w.has_active_dialog(cx)
+                    || !p.prepare(&target.binding, w, cx)
+                {
+                    return;
+                }
+                trigger.update(cx, |state, cx| state.pick(target.clone(), w, cx));
+            }));
+        let preview = if shown.is_empty() {
+            hint.unwrap_or("未选择文件").into()
+        } else {
+            shown
+        };
+        Control::inline(
+            row()
+                .max_w_full()
+                .flex_wrap()
+                .justify_end()
+                .child(
+                    caption(self.panel.colors, preview)
+                        .max_w(field::TEXT_MAX)
+                        .truncate(),
+                )
+                .child(pick),
+        )
     }
 
     pub(super) fn reset(&self, b: Binding, label: &str) -> Button {
@@ -379,9 +628,11 @@ impl Form<'_, '_> {
     pub(super) fn disclosure(&mut self, field: u64, label: &str, section: bool) -> (bool, Button) {
         let id = key((field, "expand", section));
         let fields = &mut self.panel.fields;
-        fields.visible.insert(id);
+        if !self.disabled {
+            fields.visible.insert(id);
+        }
         // 分节默认展开，编辑器默认收起，只记录相对默认状态的切换。
-        let open = section != fields.disclosures.contains(&id);
+        let open = section != (!self.disabled && fields.disclosures.contains(&id));
         let (glyph, verb) = if open {
             ("\u{e70e}", "收起")
         } else if section {
@@ -391,6 +642,7 @@ impl Form<'_, '_> {
         };
         let button = icon_button(id, glyph, format!("{verb}{label}"))
             .aria_expanded(open)
+            .disabled(self.disabled)
             .on_click(self.cx.listener(move |p, _, w, cx| {
                 if !p.fields.visible.contains(&id) || !p.blur_field(w, cx) {
                     return;
@@ -469,7 +721,7 @@ impl Form<'_, '_> {
             let input = form.edit(b, Entry::Secret, label, String::new(), hint);
             let title = format!("清除“{label}”的凭据？");
             input.when(saved, |el| {
-                let clear = form.panel.fields.bind(b.id, clear);
+                let clear = form.binding(b.id, clear);
                 el.child(
                     row().justify_end().child(
                         button(key((clear.id, "clear")), "清除凭据")
@@ -698,6 +950,20 @@ pub(super) struct List {
 }
 
 impl List {
+    fn slot(&self, i: usize) -> u64 {
+        // 集合按显示顺序排版，在途顺序可能与快照不同；同一位置换了实体也要撤销旧手柄。
+        let name = match self.values.get(i) {
+            Some(Value::String(name)) => Some(name),
+            _ => None,
+        };
+        key(("reorder", &self.binding, i, name))
+    }
+
+    fn movable(&self, fields: &Fields, from: usize, to: usize) -> bool {
+        // 移除再插入会移动区间内的每一行。拖放和方向键都不能挤动禁用项。
+        (from.min(to)..=from.max(to)).all(|i| fields.visible.contains(&self.slot(i)))
+    }
+
     fn change(
         &self,
         from: usize,
@@ -706,7 +972,9 @@ impl List {
         w: &mut Window,
         cx: &mut Context<Panel>,
     ) {
-        if to == Some(from) || !panel.prepare(&self.binding, w, cx) {
+        if to.is_some_and(|i| i == from || !self.movable(&panel.fields, from, i))
+            || !panel.prepare(&self.binding, w, cx)
+        {
             return;
         }
         let latest = panel.fields.items(&self.binding, &self.values);
@@ -726,10 +994,31 @@ impl List {
     }
 }
 
+#[derive(Clone)]
 struct Drag {
-    id: u64,
+    panel: WeakEntity<Panel>,
+    list: List,
     from: usize,
-    values: Arc<[Value]>,
+}
+
+impl Drag {
+    fn movable(&self, to: usize, cx: &App) -> bool {
+        self.panel
+            .upgrade()
+            .is_some_and(|p| self.list.movable(&p.read(cx).fields, self.from, to))
+    }
+}
+
+impl Render for Drag {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.movable(self.from, cx) {
+            // GPUI 排版拖动视图时暂时取走了拖动对象，归还后再撤销，避免重新启用时复活。
+            cx.defer_in(w, |_, w, cx| {
+                cx.stop_active_drag(w);
+            });
+        }
+        Empty
+    }
 }
 
 impl Form<'_, '_> {
@@ -743,9 +1032,9 @@ impl Form<'_, '_> {
         let c = self.panel.colors;
         let list = list.clone();
         let drag = Drag {
-            id: list.binding.id,
+            panel: self.cx.weak_entity(),
+            list: list.clone(),
             from,
-            values: list.values.clone(),
         };
         focus_target(row())
             .id(key((item, "grip")))
@@ -761,7 +1050,7 @@ impl Form<'_, '_> {
                     .aria_label(format!("{label}，拖动或按方向键排序"))
                     .cursor(CursorStyle::OpenHand)
                     .focus_visible(|s| s.border(stroke::LINE).border_color(c.accent))
-                    .on_drag(drag, |_, _, _, cx| cx.new(|_| Empty))
+                    .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
                     .on_key_down(self.cx.listener(move |p, e: &KeyDownEvent, w, cx| {
                         let to = match e.keystroke.key.as_str() {
                             "left" | "up" => from.saturating_sub(1),
@@ -774,21 +1063,148 @@ impl Form<'_, '_> {
             })
     }
 
-    pub(super) fn drop_target(&self, entry: Div, list: &List, to: usize) -> Div {
+    pub(super) fn drop_target(&mut self, entry: Div, list: &List, to: usize) -> Div {
+        if self.locked() {
+            return entry;
+        }
+        self.panel.fields.visible.insert(list.slot(to));
         let list = list.clone();
         let id = list.binding.id;
         let c = self.panel.colors;
-        entry.when(!self.locked(), |el| {
-            el.drag_over::<Drag>(
-                move |s, drag, _, _| {
-                    if drag.id == id { s.bg(c.pressed) } else { s }
-                },
-            )
+        entry
+            .drag_over::<Drag>(move |s, drag, _, cx| {
+                if drag.list.binding.id == id && drag.movable(to, cx) {
+                    s.bg(c.pressed)
+                } else {
+                    s
+                }
+            })
             .on_drop(self.cx.listener(move |p, drag: &Drag, w, cx| {
-                if drag.id == id && list.values.starts_with(&drag.values) {
+                if key(&drag.list.binding) == key(&list.binding)
+                    && list.values.starts_with(&drag.list.values)
+                {
                     list.change(drag.from, Some(to), p, w, cx);
                 }
             }))
-        })
+    }
+}
+
+fn prompt_file(cx: &App) -> impl Future<Output = Result<Option<String>, &'static str>> + use<> {
+    let selection = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: None,
+    });
+    async move {
+        let paths = match selection.await {
+            Ok(Ok(Some(paths))) => paths,
+            Ok(Ok(None)) => return Ok(None),
+            _ => return Err("无法打开文件选择器"),
+        };
+        // Lua 路径必须原样传递，不能以替代字符悄悄指向另一个文件。
+        let [path] = paths.as_slice() else {
+            return Err("请选择一个文件");
+        };
+        let path = path
+            .to_str()
+            .filter(|s| !s.is_empty())
+            .ok_or("无法读取所选文件的路径")?;
+        Ok(Some(path.to_owned()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ActionId, Binding, Fields, FileButton, FileTarget, List, Source, Value, prompt_file,
+    };
+    use gpui::{AppContext as _, TestAppContext};
+
+    #[gpui::test]
+    fn file_reply_survives_blur_only_for_the_same_named_field_and_path(cx: &mut TestAppContext) {
+        let target = |field, revision, original: &'static str, shown: &'static str| FileTarget {
+            binding: Binding {
+                id: 1,
+                source: Source::Action(2, ActionId::File { field, revision }),
+            },
+            original: original.into(),
+            shown: shown.into(),
+        };
+        let trigger = cx.new(FileButton::new);
+        let cx = cx.add_empty_window();
+        cx.update(|w, cx| trigger.update(cx, |s, cx| s.pick(target(3, 0, "a", "a"), w, cx)));
+        cx.simulate_path_prompt_response(|_| Some(vec!["c".into()]));
+        cx.run_until_parked();
+        let (reply, result) = trigger.update(cx, |s, _| s.reply.take().unwrap());
+        assert_eq!(result.as_deref(), Ok("c"));
+        assert!(reply.accepts(&target(3, 0, "a", "a")));
+        assert!(!reply.accepts(&target(3, 2, "a", "a")));
+        assert!(!reply.accepts(&target(4, 0, "a", "a")));
+        let pending = target(3, 0, "a", "b");
+        assert!(pending.accepts(&target(3, 1, "b", "b")));
+        assert!(!pending.accepts(&target(3, 1, "external", "b")));
+        assert!(!pending.accepts(&target(3, 2, "a", "b")));
+        assert!(!pending.accepts(&target(3, 3, "b", "b")));
+        // 第二次选择先回到窗口时，命令还需在插件执行处核对在途路径。
+        let mut fields = Fields::default();
+        fields.submitted(
+            &Default::default(),
+            &pending.binding,
+            Some(Value::String("b".into())),
+            1,
+        );
+        let super::Command::Action { event, .. } =
+            fields.input_command(&pending.binding, Some(Value::String("c".into())))
+        else {
+            panic!()
+        };
+        assert!(matches!(event.id,
+            ActionId::FileAfter { field: 3, revision: 0, ref pending } if **pending == *"b"));
+        assert_eq!(event.payload, Some(Value::String("c".into())));
+        let mut changed = reply.clone();
+        changed.binding.source = Source::Action(
+            4,
+            ActionId::File {
+                field: 3,
+                revision: 0,
+            },
+        );
+        assert!(!reply.accepts(&changed));
+        changed.binding.source = Source::Action(2, ActionId::Inline(7));
+        assert!(!reply.accepts(&changed));
+    }
+
+    #[test]
+    fn reorder_checks_both_ends_and_cannot_shift_a_disabled_row() {
+        let mut fields = Fields::default();
+        let list = List {
+            binding: fields.bind(1, Source::Action(1, ActionId::Named("order".into()))),
+            values: ["A", "B", "C"].map(|s| Value::String(s.into())).into(),
+        };
+        fields.visible.extend((0..3).map(|i| list.slot(i)));
+        assert!(list.movable(&fields, 0, 1));
+        fields.visible.remove(&list.slot(0));
+        assert!(!list.movable(&fields, 0, 1));
+        assert!(!list.movable(&fields, 1, 0));
+        assert!(list.movable(&fields, 1, 2));
+        fields.visible.insert(list.slot(0));
+        fields.visible.remove(&list.slot(1));
+        assert!(!list.movable(&fields, 2, 0));
+    }
+
+    #[gpui::test]
+    async fn file_prompt_distinguishes_cancel_from_a_single_path(cx: &mut TestAppContext) {
+        let cancelled = cx.update(|cx| prompt_file(cx));
+        cx.simulate_path_prompt_response(|options| {
+            assert!(options.files && !options.directories && !options.multiple);
+            None
+        });
+        assert_eq!(cancelled.await, Ok(None));
+
+        let picked = cx.update(|cx| prompt_file(cx));
+        let path = r"C:\用户\a b.txt";
+        cx.simulate_path_prompt_response(|_| Some(vec![path.into()]));
+        assert_eq!(picked.await, Ok(Some(path.to_owned())));
     }
 }

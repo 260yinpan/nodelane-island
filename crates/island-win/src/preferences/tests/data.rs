@@ -32,6 +32,49 @@ fn sample() -> PreviewResponse {
     }
 }
 
+fn form_grid(values: &[u8], disabled: bool) -> PrefsNode {
+    use island_core::prefs::{NumberBounds, PrefsGap};
+
+    let children = values
+        .iter()
+        .map(|&value| PrefsNode::With {
+            id: Some(value.to_string()),
+            disabled: false,
+            node: Box::new(PrefsNode::Input {
+                label: Some("数量".into()),
+                field: PrefsInput::Number {
+                    value: value.into(),
+                    bounds: NumberBounds {
+                        min: None,
+                        max: None,
+                        step: None,
+                        unit: None,
+                    },
+                },
+                on_change: ActionId::Named("edit".into()),
+            }),
+        })
+        .collect();
+    let mut node = PrefsNode::Grid {
+        columns: 2,
+        gap: PrefsGap::Md,
+        children,
+    };
+    // 在允许的最深布局上验证真实窗口栈；内层卡片不应反复扣减列宽。
+    for _ in 0..14 {
+        node = PrefsNode::Card {
+            title: None,
+            gap: PrefsGap::Sm,
+            children: vec![node],
+        };
+    }
+    PrefsNode::With {
+        id: Some("group".into()),
+        disabled,
+        node: Box::new(node),
+    }
+}
+
 pub fn apply(s: &mut Snapshot, command: &Command) {
     if matches!(command, Command::Store(a) if !a.quiet()) {
         Arc::make_mut(&mut s.store).error = None;
@@ -80,6 +123,10 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
                     })),
                 });
         }
+        // 会话序号可单独变化，原页面和忙碌标记仍保留。
+        Command::Action { event, .. } if event.id == ActionId::Named("replace-session".into()) => {
+            s.session.as_mut().unwrap().id += 1;
+        }
         Command::Action { event, .. } => {
             let session = s.session.as_mut().unwrap();
             let page = Arc::make_mut(session.page.as_mut().unwrap());
@@ -91,6 +138,7 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
                         "cancel"
                     };
                     page.subview = Some(Subview {
+                        draft_id: 1,
                         title: "添加账号".into(),
                         on_close: ActionId::Named(cancel.into()),
                         children: vec![PrefsNode::SecretInput {
@@ -99,7 +147,7 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
                             masked_hint: None,
                             placeholder: None,
                             on_change: ActionId::SecretNamed("change".into()),
-                            on_clear: ActionId::Named("clear".into()),
+                            on_clear: ActionId::ClearNamed("clear".into()),
                         }],
                         footer_actions: vec![],
                     })
@@ -109,7 +157,84 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
                     session.error = Some("取消失败".into());
                 }
                 ActionId::Named(id) if id == "redraw" => session.error = None,
-                ActionId::Named(id) if id == "pending" || id == "name" => s.actions_pending = true,
+                ActionId::Named(id) if id == "grid" => {
+                    page.tabs[0].children = vec![form_grid(&[1, 2], false)]
+                }
+                ActionId::Named(id) if id == "reorder" => {
+                    page.tabs[0].children = vec![form_grid(&[2, 3, 1], false)]
+                }
+                ActionId::Named(id) if id == "disable" => {
+                    page.tabs[0].children = vec![form_grid(&[1], true)]
+                }
+                ActionId::Named(id) if id == "choices" => {
+                    use island_core::prefs::{SelectOption, SelectValue};
+                    let input = PrefsNode::Input {
+                        label: Some("提醒".into()),
+                        field: PrefsInput::MultiSelect {
+                            value: vec![],
+                            options: ["A", "B"]
+                                .into_iter()
+                                .map(|s| SelectOption {
+                                    value: SelectValue::String(s.into()),
+                                    label: s.into(),
+                                })
+                                .collect(),
+                            searchable: false,
+                        },
+                        on_change: ActionId::Named("pick".into()),
+                    };
+                    page.tabs = ["工作", "休息"]
+                        .into_iter()
+                        .map(|name| Subpage {
+                            id: name.into(),
+                            title: name.into(),
+                            actions: vec![],
+                            children: vec![input.clone()],
+                        })
+                        .collect();
+                }
+                ActionId::Named(id) if id == "revoke-choices" => {
+                    page.tabs[0].children.clear();
+                    let input = page.tabs[1].children.pop().unwrap();
+                    page.tabs[1].children.push(PrefsNode::With {
+                        id: None,
+                        disabled: true,
+                        node: Box::new(input),
+                    });
+                }
+                ActionId::Named(id) if id == "notes" => {
+                    page.subview = Some(Subview {
+                        draft_id: 1,
+                        title: "编辑".into(),
+                        on_close: ActionId::Inline(1),
+                        children: vec![PrefsNode::With {
+                            id: Some("notes".into()),
+                            disabled: false,
+                            node: Box::new(PrefsNode::Input {
+                                label: Some("备注".into()),
+                                field: PrefsInput::Textarea {
+                                    value: String::new(),
+                                    placeholder: None,
+                                },
+                                on_change: ActionId::Named("edit".into()),
+                            }),
+                        }],
+                        footer_actions: vec![],
+                    });
+                }
+                ActionId::Named(id) if id == "rename" => {
+                    let draft = page.subview.as_mut().unwrap();
+                    draft.title = "编辑（已修改）".into();
+                    draft.on_close = ActionId::Inline(2);
+                }
+                ActionId::Named(id) if id == "switch-account" => {
+                    let draft = page.subview.as_mut().unwrap();
+                    draft.draft_id += 1;
+                    draft.on_close = ActionId::Inline(3);
+                }
+                ActionId::Named(id) if matches!(id.as_str(), "pending" | "name" | "pick") => {
+                    s.actions_pending = true;
+                }
                 ActionId::Named(id) if id == "done" => s.actions_pending = false,
                 ActionId::Named(id) if id == "reject" => {
                     s.actions_pending = false;

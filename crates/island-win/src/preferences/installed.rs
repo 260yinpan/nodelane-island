@@ -57,7 +57,7 @@ impl Panel {
         {
             return body
                 .children(feedback)
-                .child(self.business(plugin, session, 0, w, cx));
+                .child(self.business(plugin, session, 0, width, w, cx));
         }
 
         let tabs = page.map_or(&[][..], |page| page.tabs.as_slice());
@@ -113,10 +113,17 @@ impl Panel {
             )
             .children(feedback);
         if selected == diagnostics {
+            // 诊断不绘制业务控件，也要接收当前会话的页面、拒绝和空闲回执。
+            self.fields.begin(
+                key(("diagnostics", &plugin.id)),
+                &snapshot,
+                session,
+                self.received,
+            );
             return body.child(self.channel_diagnostics(plugin, width, cx));
         }
         if let Some(session) = session.filter(|_| !tabs.is_empty()) {
-            return body.child(self.business(plugin, session, selected, w, cx));
+            return body.child(self.business(plugin, session, selected, width, w, cx));
         }
         // 首次挂载失败仍可改 Header 声明的设置；停用和隔离时不等待动态页。
         if plugin.health.running()

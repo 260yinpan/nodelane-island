@@ -1,8 +1,13 @@
 use super::*;
-use gpui_base::{Radio, RadioGroup, Switch, SwitchThumb, SwitchTrack, spring};
+use gpui_base::{
+    Radio, RadioGroup, Switch, SwitchThumb, SwitchTrack,
+    actions::{Cancel, Confirm, SelectDown, SelectUp},
+    spring,
+};
 use gpui_component::{
-    ActiveTheme, IndexPath, ThemeStyled,
-    select::{Select, SelectEvent, SelectItem, SelectState},
+    ActiveTheme, ThemeStyled, WindowExt,
+    input::{Enter, Escape},
+    select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState},
     tooltip::Tooltip,
 };
 use std::rc::Rc;
@@ -110,31 +115,52 @@ impl SelectItem for OptionRow {
 }
 
 type Pick = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+type Rows = SearchableVec<OptionRow>;
+
+pub fn choice_target(el: Div, searchable: bool) -> Div {
+    let target = focus_target(el);
+    if !searchable {
+        return target;
+    }
+    // 输入框和列表分别绑定了回车和 Esc；需在输入框解除预编辑之前拦截。
+    fn guard<A>(_: &A, w: &mut Window, cx: &mut App) {
+        if w.focused_input(cx)
+            .and_then(|s| s.as_input().cloned())
+            .is_some_and(|input| input.read(cx).is_composing())
+        {
+            cx.stop_propagation();
+        }
+    }
+    target
+        .capture_action(guard::<Enter>)
+        .capture_action(guard::<Escape>)
+        .capture_action(guard::<Confirm>)
+        .capture_action(guard::<Cancel>)
+        .capture_action(guard::<SelectDown>)
+        .capture_action(guard::<SelectUp>)
+}
 
 struct Combo {
-    select: Entity<SelectState<Vec<OptionRow>>>,
-    items: Vec<SharedString>,
+    select: Entity<SelectState<Rows>>,
+    items: Rc<[SharedString]>,
     change: Pick,
 }
 
 impl Combo {
-    fn new(change: Pick, w: &mut Window, cx: &mut Context<Self>) -> Self {
-        let select = cx.new(|cx| SelectState::new(Vec::new(), None, w, cx));
-        cx.subscribe_in(
-            &select,
-            w,
-            |this, _, event: &SelectEvent<Vec<OptionRow>>, w, cx| {
-                if let SelectEvent::Confirm(Some(index)) = event
-                    && *index < this.items.len()
-                {
-                    (this.change)(*index, w, cx);
-                }
-            },
-        )
+    fn new(change: Pick, searchable: bool, w: &mut Window, cx: &mut Context<Self>) -> Self {
+        let select =
+            cx.new(|cx| SelectState::new(Rows::new(vec![]), None, w, cx).searchable(searchable));
+        cx.subscribe_in(&select, w, |this, _, event: &SelectEvent<Rows>, w, cx| {
+            if let SelectEvent::Confirm(Some(index)) = event
+                && *index < this.items.len()
+            {
+                (this.change)(*index, w, cx);
+            }
+        })
         .detach();
         Self {
             select,
-            items: Vec::new(),
+            items: Rc::default(),
             change,
         }
     }
@@ -148,9 +174,22 @@ pub fn combo(
     disabled: bool,
     change: impl Fn(usize, &mut Window, &mut App) + 'static,
 ) -> Div {
+    search_combo(id, label, items, Some(selected), disabled, false, change)
+}
+
+pub fn search_combo(
+    id: u64,
+    label: impl Into<SharedString>,
+    items: impl Into<Rc<[SharedString]>>,
+    selected: Option<usize>,
+    disabled: bool,
+    searchable: bool,
+    change: impl Fn(usize, &mut Window, &mut App) + 'static,
+) -> Div {
     let label = label.into();
+    let items = items.into();
     let disabled = disabled || items.is_empty();
-    let selected = (selected < items.len()).then_some(selected);
+    let selected = selected.filter(|&i| i < items.len());
     let change: Pick = Rc::new(move |index, w, cx| {
         if !disabled && selected != Some(index) {
             change(index, w, cx);
@@ -162,10 +201,10 @@ pub fn combo(
         .min_w_0()
         .h(control::HEIGHT)
         .min_h(control::HEIGHT);
-    focus_target(trigger).child(container_query(move |_, w, cx| {
+    choice_target(trigger, searchable).child(container_query(move |_, w, cx| {
         // 禁用时一并撤下已展开的菜单；正常刷新保留焦点，订阅只取最新回调。
-        let state = w.use_keyed_state(("combo", key((id, disabled))), cx, |w, cx| {
-            Combo::new(change.clone(), w, cx)
+        let state = w.use_keyed_state(("combo", key((id, disabled, searchable))), cx, |w, cx| {
+            Combo::new(change.clone(), searchable, w, cx)
         });
         let select = state.update(cx, |this, cx| {
             this.change = change;
@@ -176,12 +215,16 @@ pub fn combo(
                         .cloned()
                         .enumerate()
                         .map(|(i, text)| OptionRow(i, text));
-                    list.set_items(rows.collect(), w, cx);
+                    list.set_items(Rows::new(rows.collect::<Vec<_>>()), w, cx);
                     this.items = items;
                 }
                 // selected_index 是键盘游标；比较已提交值才不会打断方向键导航。
                 if list.selected_value().copied() != selected {
-                    list.set_selected_index(selected.map(IndexPath::new), w, cx);
+                    // 筛选后行号不再等于选项下标，外部更新须按原值定位。
+                    match selected {
+                        Some(i) => list.set_selected_value(&i, w, cx),
+                        None => list.set_selected_index(None, w, cx),
+                    }
                 }
                 debug_assert_eq!(list.selected_value().copied(), selected);
             });
@@ -191,6 +234,7 @@ pub fn combo(
             .accessibility_label(label)
             .disabled(disabled)
             .placeholder("—")
+            .search_placeholder("搜索选项")
             .w_full()
             .min_w_0()
             .h(control::HEIGHT)
@@ -271,4 +315,49 @@ pub fn selector(
             .track_scroll(&handle)
             .children(segments)
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::search_combo;
+    use gpui::{TestAppContext, Window, prelude::*};
+    use gpui_component::Root;
+    use std::{cell::Cell, rc::Rc};
+
+    struct Probe(Rc<Cell<usize>>);
+
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let picked = self.0.clone();
+            search_combo(
+                1,
+                "选项",
+                vec!["Alpha".into(), "Beta".into()],
+                Some(picked.get()),
+                false,
+                true,
+                move |i, _, _| picked.set(i),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn filtering_out_the_selection_keeps_it_until_confirm(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let picked = Rc::new(Cell::new(0));
+        let (_, cx) =
+            cx.add_window_view(|w, cx| Root::new(cx.new(|_| Probe(picked.clone())), w, cx));
+        cx.update(|w, cx| {
+            w.draw(cx).clear(cx);
+            w.focus_next(cx);
+        });
+        cx.simulate_keystrokes("enter");
+        cx.update(|w, cx| w.draw(cx).clear(cx));
+        cx.simulate_keystrokes("b");
+        // 强制在已选项被过滤掉时重新排版，命中同步已提交值的断言。
+        cx.update(|w, cx| w.draw(cx).clear(cx));
+        assert_eq!(picked.get(), 0);
+        cx.simulate_keystrokes("enter");
+        assert_eq!(picked.get(), 1);
+    }
 }

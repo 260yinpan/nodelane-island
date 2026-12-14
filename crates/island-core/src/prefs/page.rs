@@ -64,6 +64,8 @@ pub struct Subpage {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Subview {
+    /// 同一会话内连续编辑的草稿标识。标题和内联动作的投递标识都可能在重建时变化。
+    pub draft_id: u64,
     pub title: String,
     pub on_close: ActionId,
     pub children: Vec<PrefsNode>,
@@ -75,12 +77,26 @@ pub struct Subview {
 pub enum ActionId {
     Named(String),
     Inline(u64),
+    // 命名文件字段连续可用时保留身份。路径每次变化都换投递版本，合并快照不能复活旧选择。
+    File {
+        field: u64,
+        revision: u64,
+    },
+    // 仅用于投递：再次选择时，窗口显示的上一次选择可能尚未得到插件确认。
+    FileAfter {
+        field: u64,
+        revision: u64,
+        pending: Box<str>,
+    },
     // 凭据属性随页面快照和动作一起投递，重建后不能把旧输入转交给同名普通控件。
     SecretNamed(String),
     SecretInline(u64),
+    // 清除没有载荷，但仍是凭据输入；不能与替换凭据或同名按钮互相转投。
+    ClearNamed(String),
+    ClearInline(u64),
 }
 
-/// Missing payload denotes a button/reset. Inputs carry plain values, including collections
+/// Missing payload denotes a button/reset or credential clear. Inputs carry plain values, including collections
 /// (ordered entity ids) and range pairs (a table with low and high).
 pub type ActionPayload = Option<SettingValue>;
 
@@ -93,9 +109,15 @@ pub struct PrefsActionEvent {
 impl fmt::Debug for PrefsActionEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // A change from SecretInput carries the credential only as a transient action payload.
-        f.debug_struct("PrefsActionEvent")
-            .field("id", &self.id)
-            .finish_non_exhaustive()
+        let mut event = f.debug_struct("PrefsActionEvent");
+        // 在途路径和输入载荷一样不进入日志。
+        match &self.id {
+            ActionId::FileAfter {
+                field, revision, ..
+            } => event.field("field", field).field("revision", revision),
+            id => event.field("id", id),
+        }
+        .finish_non_exhaustive()
     }
 }
 
@@ -120,6 +142,7 @@ pub enum ActionStyle {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Action {
+    pub id: Option<String>,
     pub label: String,
     pub icon: Option<SymbolId>,
     pub style: ActionStyle,
@@ -166,6 +189,7 @@ pub struct Empty {
 #[derive(Clone, Debug, PartialEq)]
 pub struct EntityItem {
     pub id: String,
+    pub disabled: bool,
     pub icon: Option<SymbolId>,
     pub title: String,
     pub subtitle: Option<String>,
@@ -187,8 +211,96 @@ pub struct PrefsTemplate {
     pub icon: Option<SymbolId>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefsAxis {
+    Vertical,
+    Horizontal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefsGap {
+    Xs,
+    Sm,
+    Md,
+    Lg,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct PrefsImage {
+    pub source: Arc<crate::view::DecodedImage>,
+    pub alt: String,
+}
+
+impl fmt::Debug for PrefsImage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // 二维码像素可还原原文，诊断只记录尺寸。
+        f.debug_struct("PrefsImage")
+            .field("size", &self.source.natural)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefsChartKind {
+    Sparkline,
+    Line,
+    Bar,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrefsChart {
+    pub kind: PrefsChartKind,
+    pub label: String,
+    // 偏好图表保留原始量程和精度，读屏与显示共用同一份读数。
+    pub values: Vec<f64>,
+    pub labels: Option<Vec<String>>,
+    pub unit: Option<String>,
+    pub tone: PrefsTone,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum PrefsNode {
+    // 只为显式指定公共属性的节点保留一层元数据，不改变原有节点形状或增加布局层级。
+    With {
+        id: Option<String>,
+        disabled: bool,
+        node: Box<Self>,
+    },
+    Stack {
+        axis: PrefsAxis,
+        gap: PrefsGap,
+        children: Vec<Self>,
+    },
+    Grid {
+        columns: u16,
+        gap: PrefsGap,
+        children: Vec<Self>,
+    },
+    Card {
+        title: Option<String>,
+        gap: PrefsGap,
+        children: Vec<Self>,
+    },
+    Tree {
+        title: String,
+        children: Vec<Self>,
+    },
+    Divider,
+    Link {
+        label: String,
+        url: String,
+    },
+    ActionGroup(Vec<Action>),
+    Menu {
+        label: String,
+        actions: Vec<Action>,
+    },
+    Dialog {
+        label: String,
+        title: String,
+        message: String,
+        actions: Vec<Action>,
+    },
     Section {
         title: String,
         description: Option<String>,
@@ -207,6 +319,11 @@ pub enum PrefsNode {
     },
     Empty(Empty),
     SummaryStrip(Vec<SummaryMetric>),
+    Table {
+        columns: Vec<String>,
+        rows: Vec<Vec<String>>,
+    },
+    Chart(PrefsChart),
     Meter(Meter),
     Badge(Badge),
     Callout {
@@ -216,6 +333,9 @@ pub enum PrefsNode {
         action: Option<Action>,
     },
     IslandPreview(Arc<PreviewResponse>),
+    Image(PrefsImage),
+    Avatar(PrefsImage),
+    QrCode(PrefsImage),
     Collection {
         items: Vec<EntityItem>,
         empty: Option<Empty>,
@@ -257,6 +377,33 @@ pub enum PrefsNode {
     },
 }
 
+impl PrefsNode {
+    pub fn id(&self) -> Option<&str> {
+        match self {
+            Self::With { id, .. } => id.as_deref(),
+            Self::EntityItem(item) => Some(&item.id),
+            Self::Action(action) => action.id.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn disabled(&self) -> bool {
+        match self {
+            Self::With { disabled, .. } => *disabled,
+            Self::EntityItem(item) => item.disabled,
+            Self::Action(action) => action.disabled,
+            _ => false,
+        }
+    }
+
+    pub fn content(&self) -> &Self {
+        match self {
+            Self::With { node, .. } => node,
+            _ => self,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct NumberBounds {
     pub min: Option<f64>,
@@ -287,6 +434,16 @@ pub enum PrefsInput {
         value: SelectValue,
         options: Vec<SelectOption>,
     },
+    SearchSelect {
+        value: Option<SelectValue>,
+        options: Arc<[SelectOption]>,
+        searchable: bool,
+    },
+    MultiSelect {
+        value: Vec<SelectValue>,
+        options: Arc<[SelectOption]>,
+        searchable: bool,
+    },
     Text {
         value: String,
         placeholder: Option<String>,
@@ -296,5 +453,17 @@ pub enum PrefsInput {
     Color {
         value: Color,
         presets: Vec<Color>,
+    },
+    Textarea {
+        value: String,
+        placeholder: Option<String>,
+    },
+    TimePicker {
+        value: String,
+        placeholder: Option<String>,
+    },
+    FilePicker {
+        value: String,
+        placeholder: Option<String>,
     },
 }

@@ -54,7 +54,7 @@ island.preferences {
         remove = function()
           ctx.config.commit {
             settings = {count=1},
-            remove = {title="条目", slots={"missing-" .. os.getenv("APPDATA")}},
+            remove = {title="条目", slots={}},
           }
         end,
         fail = function() error("action failed") end,

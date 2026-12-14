@@ -151,15 +151,17 @@ low = 15                   # 插件键：与宿主键隔离，永不冲突
 
 **保存实体草稿**：在 `p.subview` 中用会话局部变量保留输入。取消按钮的 `on_click` 应复用 `on_close` 的动作名或同一个内联函数；与返回一样，即使输入无效也能丢弃草稿。测试连接期间不要调用写入接口。点击保存时调用一次 `ctx.config.commit { settings = { ... }, secrets = { [slot] = bytes } }`。`settings` 是非空的已声明键补丁，实体只保存槽名。可选的 `secrets` 中，字符串替换本插件的凭据，`false` 清除，省略的槽保持原样。不要把凭据放进页面、日志或错误文本。
 
-`p.subview` 首次显示时记录生效值。热更新不重置草稿基线；若要保存的同一键已改变，提交报错，取消后重新编辑即可。子视图内（含嵌套行、分节）不能放立即写入的 `p.setting` / `p.settings_section`，请使用 `p.text`、`p.secret` 等输入构件。新建实体时分配未使用的槽，编辑和删除时读取该实体原有的槽。
+`p.subview` 首次显示时记录生效值。连续重建时，`on_close` 使用同一动作名或同一个 Lua 函数对象表示同一份草稿，改标题可保留稳定命名字段的编辑和焦点。切换编辑对象时更换动作名或函数；关闭后再打开是新草稿。内联动作仍只在当前页有效。热更新不重置草稿基线；若要保存的同一键已改变，提交报错，取消后重新编辑即可。子视图内（含嵌套行、分节）不能放立即写入的 `p.setting` / `p.settings_section`，请使用 `p.text`、`p.secret` 等输入构件。新建实体时分配未使用的槽，编辑和删除时读取该实体原有的槽。
 
-显式提交在后台校验整批 Settings、写入凭据并原子替换 `config.toml`，完成后更新 `ctx.settings`，无返回值。校验、写槽或文件发布失败会抛出 Lua 错误，已改凭据逆序回滚，可保留草稿重试。CredMan 与文件系统没有共同的崩溃事务；回滚本身失败时会单独报告。
+`custom` 的表递归继承 Header 默认值，数组整项替换。实体数组用唯一的非空字符串 `id` 匹配原有日期、整数和浮点类型，普通数组按位置匹配。返回 Lua 的空容器通过元表保留类型；手写新值时可用 `setmetatable({}, {__island_array=true})` 表示 `[]`，用 `false` 表示 `{}`。`island.forms` 已处理实体、标签和多选的空数组。
 
-**删除与撤销**：用绑定当前实体的内联 `on_delete`，让旧页面上的操作随重建失效。传入移除实体后的 `settings` 和 `remove = { title = "工作账号", slots = { "account.1" } }`，不能同时传 `secrets`。宿主立即更新列表数据，显示 5 秒撤销条；撤销仅恢复本次改动的键，同键已更新时拒绝覆盖。即使关窗，宿主仍在到期时清理未被重新写入、未被磁盘或内存 Settings 引用的槽。配置不可读时等恢复后再试；正常退出后，下次启动继续清理。
+显式提交在后台校验整批 Settings、写入凭据并原子替换 `config.toml`，完成后更新 `ctx.settings`，无返回值。清除凭据前应在同次提交中移除所有引用；若仍有引用，宿主拒绝整笔提交。校验、写槽或文件发布失败会抛出 Lua 错误，已改凭据逆序回滚，可保留草稿重试。CredMan 与文件系统没有共同的崩溃事务；回滚本身失败时会单独报告。
 
-`session:set(patch)` 浅合并状态并立即重建和投递不可变页面。视图函数报错或返回非法节点时，偏好窗口显示错误，并保留上一次成功的页面、状态和动作；旧页的 `commit` 不能覆盖尚未成功显示的外部改动。动作可引用 `actions` 中的键，或直接传 `function(payload, session)`。页面重建成功后，命名动作按新页解析，`p.secret` 的 `on_change` 只能转交同名凭据输入，旧内联动作失效并提示重新确认。输入动作失效或回调报错时，宿主撤销该会话已排队的后续动作，防止用旧值保存。
+**删除与撤销**：用绑定当前实体的内联 `on_delete`，让旧页面上的操作随重建失效。用 `ctx.new_id()` 为新实体和新槽分配不同的标识。传入移除实体后的 `settings` 和 `remove = { title = "工作账号", slots = { "account.1" } }`，无凭据时传 `slots = {}`，不能同时传 `secrets`。宿主立即更新列表数据，显示 5 秒撤销条；撤销仅恢复本次改动的键，同键已更新时拒绝覆盖。即使关窗，宿主仍在到期时清理未被重新写入、未被磁盘或内存 Settings 引用的槽。配置不可读时等恢复后再试；正常退出后，下次启动继续清理。
 
-以下动作读取当前设置，用 `session:set` 更新页面。执行耗时操作时，可先用同一方法显示忙碌状态。
+`session:set(patch)` 浅合并状态并立即重建和投递不可变页面。视图函数报错或返回非法节点时，偏好窗口显示错误，并保留上一次成功的页面、状态和动作；旧页的 `commit` 不能覆盖尚未成功显示的外部改动。动作可引用 `actions` 中的键，或直接传 `function(payload, session)`。页面重建成功后，命名动作按新页解析，旧内联动作失效并提示重新确认。`p.secret` 的替换和清除各自只转交同名、同类的凭据动作。输入动作（包括无载荷的清除）失效或回调报错时，宿主撤销该会话已排队的后续动作，防止用旧值保存。
+
+`ctx.session:is_open()` 在宿主撤销会话时立即返回 `false`，即使 Lua `close` 还在排队。异步回执在保存凭据、写设置或启动下一个任务前应检查会话与请求身份。以下动作读取当前设置，用 `session:set` 更新页面。执行耗时操作时，可先用同一方法显示忙碌状态。
 
 ```lua
 local p = island.prefs
@@ -185,20 +187,64 @@ island.preferences {
 
 示例读取上文 Header 声明的 `low`。所有 `p` 构造器接受一张具名参数表，返回值只能用于构造页面。完整字段与类型见 [LuaLS 类型声明](../sdk/lua/island.d.lua)。
 
+业务节点和动作可以传 `id`、`visible` 和 `disabled`。非空字符串 `id` 在同级可见项中唯一；普通输入用稳定的容器与字段 ID、命名 `on_change`，即使换序或改文案也能保持编辑。换对象时更换身份。`visible=false` 跳过整棵子树，`disabled=true` 使后代输入和动作失效。子树（含 `trailing`）最多 16 层，不允许循环。
+
 | 构件 | 参数与返回内容 |
 |---|---|
 | `page`, `subview` | `page { tabs, subview? }` 含 1–3 个 `{id,title,children,actions?}` 子页。`subview {title,on_close,children,footer_actions?}` 承载草稿 |
+| `stack`, `grid`, `columns`, `card`, `filter_bar`, `divider` | 前五项接收 `children,gap?`，间距选 `xs/sm/md/lg`，默认 `md`。堆叠的 `axis` 为 `vertical` 或 `horizontal`；筛选栏默认横排。网格和分栏的 `columns` 默认 2，窄列自动回落。卡片可带 `title`。`p.divider {}` 分隔内容 |
 | `section`, `row`, `empty` | 分节接收 `title,description?,children,actions?,collapsible?`。行接收 `title,description?,icon?,badge?,modified?,on_reset?,trailing?`。空态接收 `icon,title,description,primary_action?,quick_picks?` |
+| `detail`, `tree`, `key_value`, `table` | 详情分节与树枝使用 `title,children`，均可折叠，详情可带 `description`。键值行用 `label,value,icon?`。表格用 `columns={"列名",...},rows={{"值",...},...}`，各行须与列数一致 |
 | `summary_strip`, `meter`, `badge`, `callout` | 指标带接收 2–4 个 `items={ {label,value,sub?,tone?,icon?}, ... }`。计量条使用 `value,max?,text?,sub?,tone?,markers?`。徽章使用 `text,tone?,icon?`，反馈条使用 `title,tone?,message?,action?` |
+| `metric`, `progress`, `status`, `loading`, `error` | 单项指标直接传一项 `summary_strip` 的字段；进度和状态分别同 `meter`、`badge`。加载和错误同反馈条，加载可省标题，错误采用危险色。`action` 可放重试或取消按钮 |
+| `image`, `avatar`, `qrcode` | 图片和头像传二进制 `bytes`（每张最多 8 MiB）；二维码传 `value`（非空 UTF-8，最多 512 字节）。一份页面快照的所有子页及草稿合计最多 16,777,216 像素：相同 `bytes` 的图片和头像按原图面积计一次，相同 `value` 的二维码按生成面积计一次。均须提供非空 `alt`（最多 1024 字节，不含控制字符），仅描述用途 |
+| `sparkline`, `line_chart`, `bar_chart` | `label,values,labels?,unit?,tone?`；顺序传有限数字，横轴文字与取样数相同。支持负值，柱形图从零开始 |
 | `island_preview` | `{view=IslandViews,accent?}`，直接送入插件生成的真实 Compact / Minimal / Expanded |
-| `collection`, `entity_item`, `template_picker` | 集合使用 `items,empty?,reorderable?,on_reorder?`。实体行需要 `id,title`，可附图标、副标、徽章、计量条、开关、编辑、删除及快捷动作。模板选择器使用 `items={ {id,title,description?,icon?}, ... },on_select` |
+| `collection`, `list`, `entity_item`, `template_picker` | 集合与列表使用 `items,empty?,reorderable?,on_reorder?`。实体行需要 `id,title`，可附图标、副标、徽章、计量条、开关、编辑、删除及快捷动作。模板选择器使用 `items={ {id,title,description?,icon?}, ... },on_select` |
 | `setting`, `settings_section` | 嵌入静态托管项 `p.setting { key = "low" }` 或 `p.settings_section { keys = {"low","critical"}, title = "配额" }`，省略键列表时展示全部托管项 |
 | `action`, `secret`, `range_pair` | 动作使用 `label,icon?,style?,loading?,disabled?,on_click`。凭据输入使用 `label,has_value,masked_hint?,placeholder?,on_change,on_clear`。关联阈值使用 `low,high,min?,max?,step?,unit?,on_change,on_reset?` |
+| `link`, `action_group`, `menu`, `confirm`, `dialog` | 链接用 `label,url`，只接受不含凭据的 HTTPS 地址。动作组传 `actions`，菜单另加 `label`。确认框与对话框传 `label,title,message`，前者传 `on_click`，后者传 `actions`；取消由宿主提供 |
 | `toggle`, `slider`, `number`, `select`, `text`, `tags`, `color` | 共享 `value,label?,on_change`。数值项可设上下限、步长和单位，选择项传 `options`，文本可附 `validation_error`，标签传数组，颜色可附 `presets` |
+| `textarea`, `time_picker`, `file_picker` | `value,label?,placeholder?,on_change`。多行文本按 Enter 换行，失焦提交。时间为 24 小时制 `HH:MM` 或空串。选择单个文件返回路径，取消不回调 |
+| `search_select`, `multiselect` | `options={{value=字符串或整数,label=文字},...},label?,value,on_change,searchable?`。默认本地搜索。值唯一；单选未选时可省 `value`。多选传数组，筛选批量操作保留未匹配项，按选项顺序回传 |
 
 `icon` 与 `ui.symbol` 共用符号名或单个字形。`tone` 取 `neutral`、`accent`、`positive`、`warning`、`destructive`。`action.style` 取 `primary`、`secondary`、`subtle`、`destructive`。
 
+文件选择器使用稳定的容器和字段 `id`、命名 `on_change`，可在其他输入失焦触发页面重建后接收结果。选择期间若字段曾隐藏、禁用、切换草稿或路径被外部改动，即使窗口只收到恢复原状的最后一页，旧选择也不会写入。上一次选择的路径得到确认不算外部改动。
+
 运行期 `p.slider` 与 `p.range_pair` 的 `min`、`max` 可省略。`range_pair` 的 `low` 和 `high` 必填且满足 `low <= high`。
+
+### 偏好表单 SDK
+
+`require "island.forms"` 按需加载[纯 Lua 组合库](../sdk/lua/island/forms.lua)。`f.page` 返回 `mount`，每次挂载独立保存草稿、查询和任务，仍由 `island.prefs` 渲染。简单的托管项可直接放在同一页。例：在 Header 的 `==Settings==` 中声明 `services = {type="custom", label="服务", default=[]}`：
+
+```lua
+local f = require "island.forms"
+island.on("settings", function() end) -- 接收撤销和外部更新，保留当前代
+local services = f.entities {
+  key = "services", title = "额度服务", searchable = true, reorderable = true, toggleable = true,
+  item = function(v) return {title = v.name, subtitle = "低于 " .. v.low .. "% 时提醒"} end,
+  editor = f.form { title = "编辑服务", fields = {
+    f.text("name", "服务名称", {required = true}),
+    f.secret("token", "访问凭据", {required = true}),
+    f.slider("low", "提醒阈值", {min = 0, max = 100, default = 20, unit = "%"}),
+  }},
+}
+island.preferences { mount = f.page { tabs = {
+  {id = "services", title = "服务", children = {services}},
+}} }
+```
+
+- `f.page {tabs, close?}` 的 `children` 可混排节点、`function(ctx) return node end`、表单与组合组件。`f.compose(p.grid, {columns=2,children={...}})` 可将组件放进接受 `children` 的容器。视图只读取状态；在动作和异步回执里调用 `ctx.session:set {}` 刷新。
+- `f.bind {id,fields,values=function(ctx) return values end,on_change=function(key,value,ctx) ... end}` 绑定即时状态，先用当前选项、范围、必填和字段校验检查输入，再调用 `on_change`。`f.form {key,title,fields,validate?,test?}` 单独使用时编辑一个 `custom` 表，放进 `f.entities` 时省略 `key`。`f.wizard` 改用 `steps={{title,fields},...}`，每步校验，最终一次保存。草稿重建失败时保留上一次成功显示的值和请求。
+- 字段用 `f.text / textarea / number / slider / range_pair / toggle / select / search_select / multiselect / tags / color / time_picker / file_picker / secret`，签名均为 `(key,label,options?)`。键由字母、数字、`_` 和 `-` 组成。支持原控件参数、`default`（`range_pair` 用 `{low=10,high=90}`）、`required`、`validate(value,values)`，以及 `visible_when`、`disabled_when`（如 `{custom=true}` 或 `function(values) return ... end`）。条件表各项须同时满足。隐藏、禁用字段不参加字段校验。校验通过返回 `nil`，失败返回提示，表单级校验也可返回按字段键索引的错误表。
+- `f.entities` 管理 `custom` 数组，自动生成不可变 `id`、处理编辑、取消、删除撤销和失败重试。`item` 返回实体行的参数表。`toggleable` 管理 `enabled`，配合 `batch=true` 可批量启停筛选结果；筛选时不重排。实体键、字段键和组件 ID 在各自作用域须唯一。
+- `secret` 只用于草稿，设置中仅保存槽名，显式清除后写 `false` 以覆盖可能继承的默认槽。`test(values,secret,done)` 用 `secret("token")` 在测试期间读取凭据；可直接返回布尔值，异步测试则返回取消函数并在完成时调用 `done(ok)`。测试不提交，编辑或关闭使旧测试失效。不要在消息泵中阻塞等待网络。
+- 草稿选择字段可用 `source(values,done)` 代替 `options`。同步返回选项数组，或启动异步工作后返回取消函数，在插件线程调用 `done(options)`，失败传 `nil`。`depends_on={"account"}` 只能引用前置字段；从已保存值回填时逐级确认选项有效才请求下级。上级变更或失效会撤销旧请求、清空下游选择，过期回执无效。失败可重试。
+- 带数据源的可选单选在草稿中用 `nil` 表示未选，保存时写入 `false`，避免 `custom` 表递归合并时恢复 Header 中的默认 ID。读取设置时用 `if settings.device then ... end` 判断。多选与标签清空后保存为空数组。
+- `f.authorization {id,title,start,on_success}`：`start(show,finish)` 返回取消函数。用 `show {qr=内容,url=链接,message=提示}` 更新挑战，各字段均可省略；成功用 `finish(result)` 交给 `on_success(result,ctx)`，失败或到期传 `false`。协议、到期检测和凭据存储由插件完成。取消、换草稿或关闭后回执失效。
+- `f.rules {key,title,fields={{value="title",label="标题"}},sample=function() return {title="示例"} end}` 编辑优先级有序的包含与排除规则。条件可全部或任一满足，按字面量比较包含、不包含、等于或前缀，忽略 ASCII 大小写。`f.evaluate(items,record)` 返回首条已启用且命中的 `"include"` 或 `"exclude"` 及规则 ID；未命中返回 `nil`。
+- `f.tree {id,items,render}` 用 `items(ctx)` 返回 `{id,title,children?,disabled?}` 数组，`render(item,ctx)` 为叶子返回节点数组。树内 ID 唯一。`f.devices {id,items,on_change}` 的叶子改用 `values` 与 `capabilities`（字段数组），例如 `{id="lamp",title="台灯",values={power=true},capabilities={f.toggle("power","电源")}}`。离线用 `disabled=true`；`on_change(id,key,value,ctx)` 由插件按设备 ID 路由，收到新读数后刷新页面。
 
 ### 真实业务预览与本机凭据
 
@@ -220,7 +266,7 @@ island.preferences {
 | `delete(slot) -> boolean` | 删除并报告是否存在 |
 | `list() -> string[]` | 按名称排序返回本插件槽位 |
 
-调用失败会抛出 Lua 错误。宿主报告凭据库错误、`p.secret.on_change` 及其同步触发的 `view` 错误时只使用固定摘要。配置文件只存槽引用。例如，先用 `local slot = island.settings.api_key` 读取槽名，再用 `island.secrets.get(slot ~= "" and slot or "api_key")` 读取凭据。凭据值只交给实际使用它的调用，避免将其拼入日志、异常、预览或页面快照。
+调用失败会抛出 Lua 错误。宿主报告凭据库错误、`p.secret` 的 `on_change`、`on_clear` 及其同步触发的 `view` 错误时只使用固定摘要。配置文件只存槽引用。例如，先用 `local slot = island.settings.api_key` 读取槽名，再用 `island.secrets.get(slot ~= "" and slot or "api_key")` 读取凭据。凭据值只交给实际使用它的调用，避免将其拼入日志、异常、预览或页面快照。
 
 ## Activity 与 Alert
 
@@ -780,6 +826,7 @@ end)
 |---|---|
 | `island.activity` / `island.alert` / `island.ui` | 发布与内容，见上文 |
 | `island.preferences { mount = fn, preview? = fn }` / `island.prefs` | 按需挂载偏好会话，构建不可变业务页面 |
+| `require "island.forms"` | [偏好表单 SDK](#偏好表单-sdk)：绑定、草稿、向导、实体、数据源、授权、规则和设备树 |
 | `island.preview(fn)` | 注册 Activity 与 Alert 的真实业务预览 |
 | `island.secrets.get/set/has/delete/list` | 访问当前插件的 Windows 本机凭据槽 |
 | `island.after(ms, fn)` / `island.every(ms, fn)` | 定时器，返回可 `:cancel()` 的句柄 |

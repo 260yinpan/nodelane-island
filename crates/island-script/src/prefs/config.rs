@@ -51,6 +51,15 @@ pub(super) fn context(
 ) -> Result<Table> {
     let spec = &prefs.spec;
     let ctx = lua.create_table()?;
+    // 实体 ID 和凭据槽都不能从列表位置生成；删除撤销期间也不能重用。
+    ctx.raw_set(
+        "new_id",
+        lua.create_function(|_, ()| {
+            windows::core::GUID::new()
+                .map(|id| format!("{id:?}"))
+                .map_err(Error::external)
+        })?,
+    )?;
     ctx.raw_set("session", session)?;
     let settings = settings_table(lua, &spec.borrow().settings)?;
     ctx.raw_set("settings", &settings)?;
@@ -173,9 +182,10 @@ pub(super) fn context(
             if let Some(remove) = input.raw_get::<Option<Table>>("remove")? {
                 let title = remove.raw_get::<String>("title")?;
                 let slots = super::page::read_array(remove.raw_get("slots")?, slot_name)?;
-                if title.trim().is_empty() || slots.is_empty() || !draft.secrets.is_empty() {
+                // 纯规则等实体也享有撤销期，只是没有待清理凭据。
+                if title.trim().is_empty() || !draft.secrets.is_empty() {
                     return Err(Error::runtime(
-                        "removal needs a title, slots and no simultaneous credential edits",
+                        "removal needs a title and no simultaneous credential edits",
                     ));
                 }
                 draft.remove = Some(Removal { title, slots });
@@ -204,7 +214,19 @@ pub(super) fn context(
     Ok(ctx)
 }
 
-/// Empty Lua tables and integral Lua numbers need the existing TOML type to round-trip.
+// 每层数组只索引一次。仅当旧值全部具有唯一的非空字符串 ID 时，才把它视为实体集合。
+fn entity_hints(value: &toml::Value) -> Option<BTreeMap<&str, &toml::Value>> {
+    let mut by_id = BTreeMap::new();
+    for item in value.as_array()? {
+        let id = item.get("id")?.as_str()?;
+        if id.trim().is_empty() || by_id.insert(id, item).is_some() {
+            return None;
+        }
+    }
+    Some(by_id)
+}
+
+/// 日期、整数值和无标记的 Lua 空表需参考旧 TOML 类型。
 fn to_toml(
     lua: &Lua,
     value: Value,
@@ -253,6 +275,7 @@ fn to_toml(
             ancestors.push(t.clone());
             let mut fields = toml::Table::new();
             let mut items = BTreeMap::new();
+            let mut entities = hint.and_then(entity_hints);
             t.for_each(|key: Value, value| {
                 match key {
                     Value::String(s) if items.is_empty() => {
@@ -261,7 +284,14 @@ fn to_toml(
                         fields.insert(key.to_owned(), to_toml(lua, value, child, ancestors)?);
                     }
                     Value::Integer(i) if i > 0 && fields.is_empty() => {
-                        let child = hint.and_then(|h| h.get(i as usize - 1));
+                        // 旧实体的类型提示只能用一次；新实体不能继承原位置的日期或浮点类型。
+                        let child = match (&mut entities, &value) {
+                            (Some(by_id), Value::Table(item)) => match item.raw_get("id")? {
+                                Value::String(id) => by_id.remove(&*id.to_str()?),
+                                _ => None,
+                            },
+                            _ => hint.and_then(|h| h.get(i as usize - 1)),
+                        };
                         items.insert(i, to_toml(lua, value, child, ancestors)?);
                     }
                     _ => {
@@ -273,7 +303,15 @@ fn to_toml(
                 Ok(())
             })?;
             ancestors.pop();
-            if items.is_empty() && (!fields.is_empty() || !matches!(hint, Some(Toml::Array(_)))) {
+            // 无 ID 数组重排后位置提示可能失效，空表的显式标记（含 false）优先于旧值。
+            let empty_array = items.is_empty()
+                && fields.is_empty()
+                && t.metatable()
+                    .map(|m| m.raw_get::<Value>("__island_array"))
+                    .transpose()?
+                    .and_then(|v| v.as_boolean())
+                    .unwrap_or(matches!(hint, Some(Toml::Array(_))));
+            if items.is_empty() && !empty_array {
                 Ok(Toml::Table(fields))
             } else if items.keys().copied().eq(1..=items.len() as i64) {
                 Ok(Toml::Array(items.into_values().collect()))

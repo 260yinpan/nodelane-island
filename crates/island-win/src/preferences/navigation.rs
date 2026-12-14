@@ -107,7 +107,7 @@ impl Panel {
             return false;
         };
         let weak = cx.weak_entity();
-        let action = draft.on_close.clone();
+        let target = (serial, draft.draft_id);
         let message = format!("「{}」中尚未保存的更改将丢失。", draft.title);
         confirm(
             "放弃更改？".into(),
@@ -115,12 +115,16 @@ impl Panel {
             "放弃",
             move |w, cx| {
                 let _ = weak.update(cx, |p, cx| {
+                    // 确认期间可刷新标题或更换草稿。仅放弃原草稿，且只投递当前页的关闭动作。
+                    let Some((id, draft)) = p.draft() else {
+                        return;
+                    };
+                    if (id, draft.draft_id) != target {
+                        return;
+                    }
+                    let action = draft.on_close.clone();
                     // on_close 报错后，插件重建同一草稿会清掉错误。再次确认放弃时直接撤销会话。
-                    let valid = p
-                        .draft()
-                        .is_some_and(|(id, d)| id == serial && d.on_close == action);
-                    if !valid
-                        || p.cancel_sent == Some(serial)
+                    if p.cancel_sent == Some(target)
                         || p.snapshot.config_error.is_some()
                         || p.snapshot
                             .session
@@ -146,7 +150,7 @@ impl Panel {
                         )
                         .is_some()
                     {
-                        p.cancel_sent = Some(serial);
+                        p.cancel_sent = Some(target);
                         p.discard_fields(w, cx);
                         if let Some(leave) = leave {
                             p.leave_when_ready(leave, w, cx);

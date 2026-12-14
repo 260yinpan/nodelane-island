@@ -396,6 +396,12 @@ pub(crate) fn settings_table(lua: &Lua, settings: &toml::Table) -> mlua::Result<
 }
 
 pub(crate) fn settings_value(lua: &Lua, value: &toml::Value) -> mlua::Result<Value> {
+    // Lua 空表无法区分 [] 和 {}。仅给空容器加元表，类型随值移动且不混入 Settings 字段。
+    let empty = |is_array: bool| {
+        let table = lua.create_table()?;
+        table.set_metatable(Some(lua.create_table_from([("__island_array", is_array)])?))?;
+        Ok(Value::Table(table))
+    };
     match value {
         toml::Value::String(s) => s.as_str().into_lua(lua),
         // Beyond LuaJIT's consecutive integer range, an int64_t literal preserves all 64 bits.
@@ -406,6 +412,8 @@ pub(crate) fn settings_value(lua: &Lua, value: &toml::Value) -> mlua::Result<Val
         toml::Value::Float(f) => f.into_lua(lua),
         toml::Value::Boolean(b) => b.into_lua(lua),
         toml::Value::Datetime(d) => d.to_string().into_lua(lua),
+        toml::Value::Array(values) if values.is_empty() => empty(true),
+        toml::Value::Table(table) if table.is_empty() => empty(false),
         toml::Value::Array(values) => {
             let array = lua.create_table_with_capacity(values.len(), 0)?;
             for (i, value) in values.iter().enumerate() {

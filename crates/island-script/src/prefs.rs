@@ -117,6 +117,14 @@ impl Preferences {
             };
             let session = lua.create_table()?;
             session.raw_set("state", lua.create_table()?)?;
+            // Custom 回执可能排在 Lua 的 close 前面，须直接查询宿主是否已撤销会话。
+            let status = Arc::downgrade(&slot);
+            session.raw_set(
+                "is_open",
+                lua.create_function(move |_, _: Table| {
+                    Ok(status.upgrade().is_some_and(|s| s.is_open()))
+                })?,
+            )?;
             let binding = Rc::new(RefCell::new(std::rc::Weak::<Mounted>::new()));
             let target = binding.clone();
             let lease = Arc::downgrade(&slot);
@@ -154,6 +162,7 @@ impl Preferences {
                 settings,
                 spec: self.spec.clone(),
                 draft_base,
+                refreshing_settings: Cell::new(false),
                 actions: RefCell::default(),
                 error_target: Cell::new(ErrorTarget::Page),
                 rendering: Cell::new(false),
@@ -206,6 +215,8 @@ impl Preferences {
             live.draft_base.borrow_mut().get_or_insert(previous);
             live.settings.clear()?;
             merged.for_each(|key: Value, value: Value| live.settings.raw_set(key, value))?;
+            // settings 监听器也可能在宿主调用 refresh 前通过 session:set 打开子视图。
+            live.refreshing_settings.set(true);
         }
         Ok(())
     }
@@ -213,7 +224,9 @@ impl Preferences {
     pub fn refresh(&self) -> Result<()> {
         let live = self.mounted.borrow().clone();
         if let Some(live) = live.filter(|m| m.slot.is_open()) {
-            live.render(live.session.raw_get("state")?)?;
+            let result = live.session.raw_get("state").and_then(|s| live.render(s));
+            live.refreshing_settings.set(false);
+            result?;
         }
         Ok(())
     }
@@ -232,18 +245,23 @@ impl Preferences {
         let Some(live) = live.filter(|m| m.slot.id == id && m.slot.is_open()) else {
             return Ok(());
         };
-        let callback = live.actions.borrow().callbacks.get(&event.id).cloned();
+        let callback = live.actions.borrow().resolve(&event.id).cloned();
         let secret = matches!(
             event.id,
-            ActionId::SecretNamed(_) | ActionId::SecretInline(_)
+            ActionId::SecretNamed(_)
+                | ActionId::SecretInline(_)
+                | ActionId::ClearNamed(_)
+                | ActionId::ClearInline(_)
         );
         let input = secret || event.payload.is_some();
         if let Some(Some(callback)) = callback {
-            if secret {
-                live.error_target.set(ErrorTarget::SecretInput);
-            } else if input {
-                live.error_target.set(ErrorTarget::Caller);
-            }
+            // session:set 的重建错误会沿 Lua 栈返回此处。只在动作结束时发布一次，
+            // 避免窗口收到第一次失败后已重试，又读到同一次动作的第二份错误。
+            live.error_target.set(if secret {
+                ErrorTarget::SecretInput
+            } else {
+                ErrorTarget::Caller
+            });
             let result = event
                 .payload
                 .as_ref()
@@ -252,8 +270,12 @@ impl Preferences {
                 .and_then(|payload| callback.call::<()>((payload, live.session.clone())))
                 .map_err(|e| live.page_error(e));
             live.error_target.set(ErrorTarget::Page);
-            if input && let Err(error) = &result {
-                self.generation.inbox.reject_input(id, error_message(error));
+            if let Err(error) = &result {
+                if input {
+                    self.generation.inbox.reject_input(id, error_message(error));
+                } else {
+                    live.slot.publish(PrefsUpdate::Failed(error_message(error)));
+                }
             }
             result?;
         } else if callback.is_none() {
@@ -388,6 +410,7 @@ struct Mounted {
     settings: Table,
     spec: Rc<RefCell<PluginSpec>>,
     draft_base: Rc<RefCell<Option<toml::Table>>>,
+    refreshing_settings: Cell<bool>,
     actions: RefCell<page::Actions>,
     error_target: Cell<ErrorTarget>,
     rendering: Cell<bool>,
@@ -395,7 +418,7 @@ struct Mounted {
 
 impl Mounted {
     fn page_error(&self, error: Error) -> Error {
-        // 预览和输入由外层一次性报告。凭据回调及同步 view 只返回摘要，原生异常交给消息泵停代。
+        // 预览和动作由外层一次性报告。凭据回调及同步 view 只返回摘要，原生异常交给消息泵停代。
         match self.error_target.get() {
             ErrorTarget::SecretInput if !native_exception(&error) => {
                 return Error::runtime("credential input failed");
@@ -419,16 +442,22 @@ impl Mounted {
         let render = || {
             self.session.raw_set("state", &state)?;
             let root: AnyUserData = self.view.call((state, &self.session))?;
-            page::snapshot(root, self.definition.raw_get("actions")?)
+            page::snapshot(
+                root,
+                self.definition.raw_get("actions")?,
+                &self.actions.borrow(),
+            )
         };
         let result = render();
         self.rendering.set(false);
         match result {
             Ok((page, actions)) => {
-                // 热更新也能首次打开子视图，取新页的值；已打开的草稿则保留原基线。
+                // 热更新直接打开子视图时取新值；重建失败后从旧页进入则沿用旧基线。
                 if actions.on_close.is_none() {
                     self.draft_base.take();
-                } else if self.actions.borrow().on_close.is_none() {
+                } else if self.actions.borrow().on_close.is_none()
+                    && (self.refreshing_settings.get() || self.draft_base.borrow().is_none())
+                {
                     self.draft_base
                         .replace(Some(self.spec.borrow().settings.clone()));
                 }

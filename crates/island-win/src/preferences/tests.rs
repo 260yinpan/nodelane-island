@@ -65,7 +65,7 @@ pub(super) fn private_desktop() -> Result<Desktop, Error> {
 
 pub(super) type Observer = Box<dyn FnOnce(&mut Panel, &mut Window, &mut Context<Panel>) + Send>;
 
-fn drive<T: Send + 'static>(
+pub(super) fn drive<T: Send + 'static>(
     prefs: &Preferences,
     action: impl FnOnce(&mut Panel, &mut Window, &mut Context<Panel>) -> T + Send + 'static,
 ) -> T {
@@ -101,7 +101,7 @@ fn type_input(prefs: &Preferences, text: &'static str) {
     settle(prefs);
 }
 
-fn action(prefs: &Preferences, name: &'static str) {
+pub(super) fn action(prefs: &Preferences, name: &'static str) {
     let receipt = drive(prefs, move |p, _, cx| {
         let serial = p.post(
             Command::Action {
@@ -161,11 +161,11 @@ fn mouse<const N: usize>(prefs: &Preferences, events: [PlatformInput; N]) {
     settle(prefs);
 }
 
-fn click(prefs: &Preferences, x: f32, y: f32) {
+pub(super) fn click(prefs: &Preferences, x: f32, y: f32) {
     mouse(prefs, [down(x, y), up(x, y)]);
 }
 
-fn settle(prefs: &Preferences) {
+pub(super) fn settle(prefs: &Preferences) {
     let (tx, rx) = mpsc::channel();
     drive(prefs, move |_, w, _| {
         w.on_next_frame(move |w, _| w.on_next_frame(move |_, _| tx.send(()).unwrap()));
@@ -225,7 +225,7 @@ impl Backend for Fixture {
     }
 }
 
-fn window(target: Target) -> (Preferences, mpsc::Receiver<Command>) {
+pub(super) fn window(target: Target) -> (Preferences, mpsc::Receiver<Command>) {
     gated_window(target, Arc::default())
 }
 
@@ -559,6 +559,29 @@ fn draft() {
         Ok(Command::Select(None))
     ));
     prefs.shutdown().unwrap();
+}
+
+#[test]
+#[ignore = "私有桌面核对放弃确认期间的草稿重建"]
+fn discard_uses_the_current_close_action_only_for_the_confirmed_draft() {
+    let (prefs, rx) = window(Target::Diagnostic("clock".into()));
+    for change in ["switch-account", "rename"] {
+        action(&prefs, "notes");
+        click(&prefs, 50., 37.);
+        assert!(drive(&prefs, |_, w, cx| w.has_active_dialog(cx)));
+        action(&prefs, change);
+        rx.try_iter().for_each(drop);
+        keypress(&prefs, "tab");
+        keypress(&prefs, "enter");
+        if change == "switch-account" {
+            assert!(drive(&prefs, |p, _, _| p.cancel_sent.is_none()
+                && p.draft().unwrap().1.draft_id == 2));
+            assert!(rx.try_recv().is_err());
+        } else {
+            assert!(matches!(rx.recv_timeout(Duration::from_secs(2)),
+                Ok(Command::Action { event, .. }) if event.id == ActionId::Inline(2)));
+        }
+    }
 }
 
 #[test]

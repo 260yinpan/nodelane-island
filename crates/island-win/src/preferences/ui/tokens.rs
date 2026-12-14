@@ -122,8 +122,11 @@ pub mod field {
     pub const SEGMENT: Pixels = px(84.);
     pub const SELECT_MIN: Pixels = px(128.);
     pub const SELECT_MAX: Pixels = px(320.);
+    pub const CHOICE_ROWS: usize = 6;
     pub const TAG: Pixels = px(144.);
     pub const TEXT_MAX: Pixels = px(224.);
+    pub const TEXTAREA_ROWS: (usize, usize) = (3, 6);
+    pub const TIME_PART: Pixels = px(80.);
     pub const SECRET_MAX: Pixels = px(208.);
     pub const COLOR: Pixels = px(132.);
     pub const SWATCH: Pixels = px(22.);
@@ -134,6 +137,24 @@ pub mod field {
     pub const METER: Pixels = px(204.);
     pub const METER_HEIGHT: Pixels = px(4.);
     pub const MARKER_OVERHANG: Pixels = px(2.);
+}
+
+pub mod chart {
+    use super::*;
+
+    pub const SPARKLINE_HEIGHT: Pixels = px(40.);
+    pub const HEIGHT: Pixels = px(132.);
+    pub const TICK_MIN: Pixels = px(64.);
+    pub const BAR_MAX: Pixels = px(32.);
+}
+
+pub mod media {
+    use super::*;
+
+    pub const IMAGE_MAX_HEIGHT: Pixels = px(240.);
+    pub const AVATAR: Pixels = px(48.);
+    pub const QR_CODE: Pixels = px(288.);
+    pub const QR_HEIGHT_RATIO: f32 = 0.4;
 }
 
 pub mod layout {
@@ -153,6 +174,7 @@ pub mod layout {
     // 下列断点使用去掉导航和页边距后的内容宽度。
     pub const DOCK_COMPACT_AT: Pixels = px(640.);
     pub const TOOLBAR_WRAP_AT: Pixels = px(780.);
+    pub const FORM_COLUMN_MIN: Pixels = px(320.);
     pub const DRAG_LABEL_MAX: Pixels = px(240.);
     pub const CHANNEL_FILTER: Pixels = px(312.);
     pub const MARKET_TABS: Pixels = px(346.);

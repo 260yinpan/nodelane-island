@@ -1,7 +1,10 @@
 use super::{Command, Error, Factory, Signals, Snapshot, preview::Tile};
 use crate::native::Apartment;
 use gpui::{RenderImage, Window};
-use island_core::{prefs::store::Action, view::DecodedImage};
+use island_core::{
+    prefs::{PrefsNode as Node, store::Action},
+    view::DecodedImage,
+};
 use std::{
     collections::HashMap,
     os::windows::io::AsRawHandle,
@@ -15,6 +18,24 @@ use windows::Win32::{
 
 #[derive(Default)]
 pub(super) struct Images(HashMap<(u64, u32, u32), Arc<RenderImage>>);
+
+fn visit_media(nodes: &[Node], add: &mut impl FnMut(&DecodedImage)) {
+    for node in nodes {
+        match node.content() {
+            Node::Image(item) | Node::Avatar(item) | Node::QrCode(item) => add(&item.source),
+            Node::Stack { children, .. }
+            | Node::Grid { children, .. }
+            | Node::Card { children, .. }
+            | Node::Tree { children, .. }
+            | Node::Section { children, .. } => visit_media(children, add),
+            Node::Row {
+                trailing: Some(child),
+                ..
+            } => visit_media(std::slice::from_ref(child.as_ref()), add),
+            _ => {}
+        }
+    }
+}
 
 impl Images {
     pub fn get(&self, image: &DecodedImage) -> Option<&Arc<RenderImage>> {
@@ -45,7 +66,7 @@ impl Images {
                 .chain(item.screenshots.iter().filter_map(|s| s.image.as_ref()))
         });
         let mut next = Self::default();
-        for image in icons.chain(cards).chain(detail) {
+        let mut add = |image: &DecodedImage| {
             let key = (image.source_hash, image.width, image.height);
             if let std::collections::hash_map::Entry::Vacant(slot) = next.0.entry(key)
                 && let Some(frame) = self
@@ -54,6 +75,19 @@ impl Images {
                     .or_else(|| super::render_image(image.width, image.height, image.bgra.to_vec()))
             {
                 slot.insert(frame);
+            }
+        };
+        for image in icons.chain(cards).chain(detail) {
+            add(image);
+        }
+        if let Some(page) = snapshot.session.as_ref().and_then(|s| s.page.as_deref()) {
+            // 窗口切换标签不重新请求快照；草稿打开时只有子视图可见。
+            if let Some(draft) = &page.subview {
+                visit_media(&draft.children, &mut add);
+            } else {
+                for tab in &page.tabs {
+                    visit_media(&tab.children, &mut add);
+                }
             }
         }
         next

@@ -42,7 +42,7 @@ pub(super) struct Panel {
     pub detail: Option<Detail>,
     pub plugin_focus: Option<(Arc<str>, FocusHandle)>,
     pub leaving: Option<Leave>,
-    pub cancel_sent: Option<u64>,
+    pub cancel_sent: Option<(u64, u64)>,
     pub received: u64,
     pub channel_target: Option<ChannelId>,
     pub channel_kind: usize,

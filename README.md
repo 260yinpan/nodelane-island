@@ -8,7 +8,7 @@ git submodule update --init -- third_party/luajit
 
 原地更换工具链时，先清理 `target/<profile>/build/island-luajit` 下的旧构建产物。
 
-本仓库包含宿主、通用 SDK、`island.presentation` 和独立的 `island-cli.exe`。插件、原生模块及可运行示例在并列的 `island-plugins` 仓库维护。只需本仓库即可构建、测试和[分发宿主](docs/distribution.md)。
+本仓库包含宿主、通用 SDK、`island.presentation`、[偏好表单 `island.forms`](docs/PLUGIN_API.md#偏好表单-sdk) 和独立的 `island-cli.exe`。插件、原生模块及可运行示例在并列的 `island-plugins` 仓库维护。只需本仓库即可构建、测试和[分发宿主](docs/distribution.md)。
 
 ## 正式宿主
 

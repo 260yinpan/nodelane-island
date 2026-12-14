@@ -142,15 +142,32 @@ impl Worker {
             .parent()
             .expect("discovered entry has a directory");
         let package: Table = lua.globals().get("package")?;
-        // 只注册加载器：未使用呈现令牌的 VM 不编译 Lua 源码，也无需额外搜索路径。
-        package.get::<Table>("preload")?.set(
-            "island.presentation",
-            lua.create_function(|lua, ()| {
-                lua.load(include_str!("../../../sdk/lua/island/presentation.lua"))
-                    .set_name("@island/presentation.lua")
-                    .eval::<Table>()
-            })?,
-        )?;
+        // 按需加载内置 SDK，不使用的插件不编译源码，也无需额外搜索路径。
+        let preload = package.get::<Table>("preload")?;
+        for (name, source) in [
+            (
+                "presentation",
+                include_str!("../../../sdk/lua/island/presentation.lua"),
+            ),
+            ("forms", include_str!("../../../sdk/lua/island/forms.lua")),
+            (
+                "forms.data",
+                include_str!("../../../sdk/lua/island/forms/data.lua"),
+            ),
+            (
+                "forms.rules",
+                include_str!("../../../sdk/lua/island/forms/rules.lua"),
+            ),
+        ] {
+            preload.set(
+                format!("island.{name}"),
+                lua.create_function(move |lua, ()| {
+                    lua.load(source)
+                        .set_name(format!("@island/{name}.lua"))
+                        .eval::<Table>()
+                })?,
+            )?;
+        }
         native::install_loaders(lua, package, source_dir, native_dir, modules)?;
         let island = lua.create_table()?;
         island.set("settings", settings_table(lua, &spec.settings)?)?;

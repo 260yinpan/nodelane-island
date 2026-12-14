@@ -218,6 +218,7 @@ contain material derived from BSD and use the BSD 3-clause license.
                 Add-Notice "option-ext/$($file -replace '\.orig$', '')" (Read-Text "$dir\$file")
             }
         }
+        '^qrcodegen$'    { Add-Excerpt 'src/lib.rs' 1 22 }
         '^read-fonts$'   { Add-Excerpt 'data/glyphlist.txt' 1 38 }
         '^regex-syntax$' { Add-Notice 'Unicode tables' (Read-Text "$dir\src\unicode_tables\LICENSE-UNICODE") }
         '^ring$' {
@@ -286,7 +287,7 @@ try {
 } finally {
     $sha.Dispose()
 }
-if ($digest -ne 'B95BCCEB05C946834211847DA36E3C1040718822E81F5C13C161B4B68EF7DDB2') {
+if ($digest -ne '0A4A3BE8EC22EEE0E9BF5D5D29827E363A688B20E10794EA6BFE0CBAFE6C01A2') {
     throw "Release dependencies or notices changed. Check missing files and review docs/third-party.md. Input SHA256: $digest"
 }
 

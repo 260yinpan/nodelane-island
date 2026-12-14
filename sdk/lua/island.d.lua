@@ -362,7 +362,7 @@
 ---@class IslandPrefsDraft
 ---@field settings table<string, any> # Nonempty patch of declared Settings. Never pass secret bytes here.
 ---@field secrets? table<string, string|false> # Slot to bytes; false clears a slot on save.
----@field remove? {title: string, slots: string[]} # Instead of secrets: remove an entity with five seconds to undo.
+---@field remove? {title: string, slots: string[]} # 删除实体后有 5 秒可撤销；无凭据时 slots={}。不能与 secrets 同时提交。
 
 ---@class IslandPrefsConfig
 ---@field get fun(key: string): any
@@ -372,9 +372,11 @@
 
 ---@class IslandPrefsSession
 ---@field state table
+---@field is_open fun(self: IslandPrefsSession): boolean # 宿主撤销会话即返回 false，即使 Lua 的 close 尚未执行。
 ---@field set fun(self: IslandPrefsSession, patch: table) # Shallow merge and publish immediately. A failed view keeps its last successful state, page and callbacks.
 
 ---@class IslandPrefsContext
+---@field new_id fun():string # 用于新实体和新凭据槽，不随列表排序变化。
 ---@field config IslandPrefsConfig
 ---@field session IslandPrefsSession
 ---@field settings table<string, any>
@@ -383,6 +385,7 @@
 ---@alias IslandPrefsCallback fun(payload: any, session: IslandPrefsSession)
 ---@alias IslandActionId string|IslandPrefsCallback # Name in the mounted actions table or an inline callback.
 ---@alias IslandPrefsTone "neutral"|"accent"|"positive"|"warning"|"destructive"
+---@alias IslandPrefsGap "xs"|"sm"|"md"|"lg"
 ---@class IslandPrefsNode
 ---@class IslandPrefsAction: IslandPrefsNode
 ---@class IslandPrefsSubview: IslandPrefsNode
@@ -408,8 +411,9 @@
 ---@field mount fun(ctx: IslandPrefsContext): IslandPrefsMount
 ---@field preview? IslandPreviewCallback
 
----@class IslandPrefsEntityOptions
----@field id string
+---@class IslandPrefsEntitySummary
+---@field visible? boolean
+---@field disabled? boolean
 ---@field title string
 ---@field subtitle? string
 ---@field icon? IslandSymbolName
@@ -422,7 +426,39 @@
 ---@field on_delete? IslandActionId
 ---@field quick_actions? IslandPrefsAction[]
 
----@class IslandPrefsNumber
+---@class IslandPrefsEntityOptions: IslandPrefsEntitySummary
+---@field id string
+
+---@class IslandPrefsNodeOptions
+---@field id? string # 同级可见节点内唯一、非空的稳定身份。重排时保持不变，切换对象时更换。
+---@field visible? boolean # false 时忽略整棵子树及其动作。
+---@field disabled? boolean # true 时禁用本节点和子树中的输入与动作。
+
+---@class IslandPrefsLayout: IslandPrefsNodeOptions
+---@field gap? IslandPrefsGap # 默认 md。
+---@field children IslandPrefsNode[]
+
+---@class IslandPrefsStack: IslandPrefsLayout
+---@field axis? "horizontal"|"vertical" # 默认 vertical。
+
+---@class IslandPrefsGrid: IslandPrefsLayout
+---@field columns? integer # 默认 2；可用宽度不足时自动减列。
+
+---@class IslandPrefsCard: IslandPrefsLayout
+---@field title? string
+
+---@class IslandPrefsChart: IslandPrefsNodeOptions
+---@field label string
+---@field values number[] # 有限数值数组，空数组显示“暂无数据”。
+---@field labels? string[] # 与 values 一一对应。
+---@field unit? string
+---@field tone? IslandPrefsTone
+
+---@class IslandPrefsPreview: IslandPrefsNodeOptions
+---@field view IslandViews
+---@field accent? IslandColor
+
+---@class IslandPrefsNumber: IslandPrefsNodeOptions
 ---@field label? string
 ---@field value number
 ---@field min? number
@@ -433,30 +469,62 @@
 
 ---@class IslandPrefs
 ---@field page fun(spec: {tabs: IslandPrefsTab[], subview?: IslandPrefsSubview}): IslandPrefsPage
----@field section fun(spec: {title: string, description?: string, collapsible?: boolean, actions?: IslandPrefsAction[], children: IslandPrefsNode[]}): IslandPrefsNode
----@field row fun(spec: {title: string, description?: string, icon?: IslandSymbolName, badge?: IslandPrefsBadge, modified?: boolean, on_reset?: IslandActionId, trailing?: IslandPrefsNode}): IslandPrefsNode
----@field subview fun(spec: {title: string, on_close: IslandActionId, children: IslandPrefsNode[], footer_actions?: IslandPrefsAction[]}): IslandPrefsSubview # Draft only; no immediate setting or settings_section nodes, including nested ones. Reuse the on_close name or function for a cancel button.
----@field empty fun(spec: {icon: IslandSymbolName, title: string, description: string, primary_action?: IslandPrefsAction, quick_picks?: IslandPrefsAction[]}): IslandPrefsEmpty
----@field summary_strip fun(spec: {items: {label: string, value: string, sub?: string, tone?: IslandPrefsTone, icon?: IslandSymbolName}[]}): IslandPrefsNode
----@field meter fun(spec: {value: number, max?: number, text?: string, sub?: string, tone?: IslandPrefsTone, markers?: number[]}): IslandPrefsMeter
----@field badge fun(spec: {text: string, tone?: IslandPrefsTone, icon?: IslandSymbolName}): IslandPrefsBadge
----@field callout fun(spec: {title: string, tone?: IslandPrefsTone, message?: string, action?: IslandPrefsAction}): IslandPrefsNode
----@field island_preview fun(spec: IslandPreviewResponse): IslandPrefsNode
----@field collection fun(spec: {items: IslandPrefsEntity[], empty?: IslandPrefsEmpty, reorderable?: boolean, on_reorder?: IslandActionId}): IslandPrefsNode
+---@field stack fun(spec: IslandPrefsStack): IslandPrefsNode
+---@field grid fun(spec: IslandPrefsGrid): IslandPrefsNode
+---@field columns fun(spec: IslandPrefsGrid): IslandPrefsNode
+---@field card fun(spec: IslandPrefsCard): IslandPrefsNode
+---@field tree fun(spec: {id?: string, visible?: boolean, disabled?: boolean, title: string, children: IslandPrefsNode[]}): IslandPrefsNode # 默认展开的树枝；children 可继续嵌套或放业务构件。
+---@field divider fun(spec: IslandPrefsNodeOptions): IslandPrefsNode
+---@field link fun(spec: {id?: string, visible?: boolean, disabled?: boolean, label: string, url: string}): IslandPrefsNode # 仅允许不含凭据的 HTTPS 地址。
+---@field action_group fun(spec: {id?: string, visible?: boolean, disabled?: boolean, actions: IslandPrefsAction[]}): IslandPrefsNode
+---@field menu fun(spec: {id?: string, visible?: boolean, disabled?: boolean, label: string, actions: IslandPrefsAction[]}): IslandPrefsNode # Esc 关闭操作菜单。
+---@field confirm fun(spec: {id?: string, visible?: boolean, disabled?: boolean, label: string, title: string, message: string, on_click: IslandActionId}): IslandPrefsNode # 点击按钮后弹出原生确认框，取消不触发动作。
+---@field dialog fun(spec: {id?: string, visible?: boolean, disabled?: boolean, label: string, title: string, message: string, actions: IslandPrefsAction[]}): IslandPrefsNode # 原生对话框只列出可用动作，宿主另加取消按钮。
+---@field detail fun(spec: {id?: string, visible?: boolean, disabled?: boolean, title: string, description?: string, children: IslandPrefsNode[]}): IslandPrefsNode # 可折叠的详情分节。
+---@field section fun(spec: {id?: string, visible?: boolean, disabled?: boolean, title: string, description?: string, collapsible?: boolean, actions?: IslandPrefsAction[], children: IslandPrefsNode[]}): IslandPrefsNode
+---@field row fun(spec: {id?: string, visible?: boolean, disabled?: boolean, title: string, description?: string, icon?: IslandSymbolName, badge?: IslandPrefsBadge, modified?: boolean, on_reset?: IslandActionId, trailing?: IslandPrefsNode}): IslandPrefsNode
+---@field subview fun(spec: {title: string, on_close: IslandActionId, children: IslandPrefsNode[], footer_actions?: IslandPrefsAction[]}): IslandPrefsSubview # 草稿内不能嵌套托管设置。取消按钮复用 on_close；同一草稿重建时复用动作名或函数对象，切换编辑对象时更换。
+---@field empty fun(spec: {id?: string, visible?: boolean, disabled?: boolean, icon: IslandSymbolName, title: string, description: string, primary_action?: IslandPrefsAction, quick_picks?: IslandPrefsAction[]}): IslandPrefsEmpty
+---@field summary_strip fun(spec: {id?: string, visible?: boolean, disabled?: boolean, items: {label: string, value: string, sub?: string, tone?: IslandPrefsTone, icon?: IslandSymbolName}[]}): IslandPrefsNode
+---@field metric fun(spec: {id?: string, visible?: boolean, disabled?: boolean, label: string, value: string, sub?: string, tone?: IslandPrefsTone, icon?: IslandSymbolName}): IslandPrefsNode
+---@field filter_bar fun(spec: IslandPrefsLayout): IslandPrefsNode
+---@field list fun(spec: {id?: string, visible?: boolean, disabled?: boolean, items: IslandPrefsEntity[], empty?: IslandPrefsEmpty, reorderable?: boolean, on_reorder?: IslandActionId}): IslandPrefsNode
+---@field table fun(spec: {id?: string, visible?: boolean, disabled?: boolean, columns: string[], rows: string[][]}): IslandPrefsNode
+---@field sparkline fun(spec: IslandPrefsChart): IslandPrefsNode
+---@field line_chart fun(spec: IslandPrefsChart): IslandPrefsNode
+---@field bar_chart fun(spec: IslandPrefsChart): IslandPrefsNode # 柱条从零基线向正负两侧延伸。
+---@field key_value fun(spec: {id?: string, visible?: boolean, disabled?: boolean, label: string, value: string, icon?: IslandSymbolName}): IslandPrefsNode
+---@field status fun(spec: {id?: string, visible?: boolean, disabled?: boolean, text: string, tone?: IslandPrefsTone, icon?: IslandSymbolName}): IslandPrefsBadge
+---@field loading fun(spec: {id?: string, visible?: boolean, disabled?: boolean, title?: string, message?: string, action?: IslandPrefsAction}): IslandPrefsNode
+---@field error fun(spec: {id?: string, visible?: boolean, disabled?: boolean, title: string, message?: string, action?: IslandPrefsAction}): IslandPrefsNode
+---@field progress fun(spec: {id?: string, visible?: boolean, disabled?: boolean, value: number, max?: number, text?: string, sub?: string, tone?: IslandPrefsTone, markers?: number[]}): IslandPrefsMeter
+---@field meter fun(spec: {id?: string, visible?: boolean, disabled?: boolean, value: number, max?: number, text?: string, sub?: string, tone?: IslandPrefsTone, markers?: number[]}): IslandPrefsMeter
+---@field badge fun(spec: {id?: string, visible?: boolean, disabled?: boolean, text: string, tone?: IslandPrefsTone, icon?: IslandSymbolName}): IslandPrefsBadge
+---@field callout fun(spec: {id?: string, visible?: boolean, disabled?: boolean, title: string, tone?: IslandPrefsTone, message?: string, action?: IslandPrefsAction}): IslandPrefsNode
+---@field island_preview fun(spec: IslandPrefsPreview): IslandPrefsNode
+---@field image fun(spec: {id?: string, visible?: boolean, disabled?: boolean, bytes: string, alt: string}): IslandPrefsNode # 单图最多 8 MiB；整页图片、头像和二维码去重后共用 16777216 像素上限。alt 为非空读屏文本，最多 1024 字节，不含控制字符。
+---@field avatar fun(spec: {id?: string, visible?: boolean, disabled?: boolean, bytes: string, alt: string}): IslandPrefsNode # 图片居中裁成圆形，bytes、alt 限制同 image。
+---@field qrcode fun(spec: {id?: string, visible?: boolean, disabled?: boolean, value: string, alt: string}): IslandPrefsNode # value 为非空 UTF-8 文本（最多 512 字节）。alt 限制同 image，描述用途即可。
+---@field collection fun(spec: {id?: string, visible?: boolean, disabled?: boolean, items: IslandPrefsEntity[], empty?: IslandPrefsEmpty, reorderable?: boolean, on_reorder?: IslandActionId}): IslandPrefsNode
 ---@field entity_item fun(spec: IslandPrefsEntityOptions): IslandPrefsEntity
----@field template_picker fun(spec: {items: {id: string, title: string, description?: string, icon?: IslandSymbolName}[], on_select: IslandActionId}): IslandPrefsNode
----@field setting fun(spec: {key: string}): IslandPrefsNode
----@field settings_section fun(spec: {keys?: string[], title?: string}): IslandPrefsNode
----@field action fun(spec: {label: string, icon?: IslandSymbolName, style?: "primary"|"secondary"|"subtle"|"destructive", loading?: boolean, disabled?: boolean, on_click: IslandActionId}): IslandPrefsAction
----@field secret fun(spec: {label: string, has_value: boolean, masked_hint?: string, placeholder?: string, on_change: IslandActionId, on_clear: IslandActionId}): IslandPrefsNode # 命名 on_change 只转投同名凭据输入。输入失败撤销后续排队动作，回调和同步 view 错误只显示摘要。
----@field range_pair fun(spec: {low: number, high: number, min?: number, max?: number, step?: number, unit?: string, on_change: IslandActionId, on_reset?: IslandActionId}): IslandPrefsNode
----@field toggle fun(spec: {value: boolean, label?: string, on_change: IslandActionId}): IslandPrefsNode
+---@field template_picker fun(spec: {id?: string, visible?: boolean, disabled?: boolean, items: {id: string, title: string, description?: string, icon?: IslandSymbolName}[], on_select: IslandActionId}): IslandPrefsNode
+---@field setting fun(spec: {id?: string, visible?: boolean, disabled?: boolean, key: string}): IslandPrefsNode
+---@field settings_section fun(spec: {id?: string, visible?: boolean, disabled?: boolean, keys?: string[], title?: string}): IslandPrefsNode
+---@field action fun(spec: {id?: string, visible?: boolean, disabled?: boolean, label: string, icon?: IslandSymbolName, style?: "primary"|"secondary"|"subtle"|"destructive", loading?: boolean, on_click: IslandActionId}): IslandPrefsAction
+---@field secret fun(spec: {id?: string, visible?: boolean, disabled?: boolean, label: string, has_value: boolean, masked_hint?: string, placeholder?: string, on_change: IslandActionId, on_clear: IslandActionId}): IslandPrefsNode # 替换、清除只转投同名同类的凭据动作。两者失败均撤销后续排队动作，回调和同步 view 错误只显示摘要。
+---@field range_pair fun(spec: {id?: string, visible?: boolean, disabled?: boolean, low: number, high: number, min?: number, max?: number, step?: number, unit?: string, on_change: IslandActionId, on_reset?: IslandActionId}): IslandPrefsNode
+---@field toggle fun(spec: {id?: string, visible?: boolean, disabled?: boolean, value: boolean, label?: string, on_change: IslandActionId}): IslandPrefsNode
 ---@field slider fun(spec: IslandPrefsNumber): IslandPrefsNode
 ---@field number fun(spec: IslandPrefsNumber): IslandPrefsNode
----@field select fun(spec: {value: string|integer, options: {value: string|integer, label: string}[], label?: string, on_change: IslandActionId}): IslandPrefsNode
----@field text fun(spec: {value: string, placeholder?: string, validation_error?: string, label?: string, on_change: IslandActionId}): IslandPrefsNode
----@field tags fun(spec: {value: (string|number)[], label?: string, on_change: IslandActionId}): IslandPrefsNode
----@field color fun(spec: {value: string, presets?: string[], label?: string, on_change: IslandActionId}): IslandPrefsNode
+---@field select fun(spec: {id?: string, visible?: boolean, disabled?: boolean, value: string|integer, options: {value: string|integer, label: string}[], label?: string, on_change: IslandActionId}): IslandPrefsNode
+---@field search_select fun(spec: {id?: string, visible?: boolean, disabled?: boolean, value?: string|integer, options: {value: string|integer, label: string}[], searchable?: boolean, label?: string, on_change: IslandActionId}): IslandPrefsNode # 默认本地搜索；省略 value 表示未选择。选项值唯一，选中后回传单值。
+---@field multiselect fun(spec: {id?: string, visible?: boolean, disabled?: boolean, value: (string|integer)[], options: {value: string|integer, label: string}[], searchable?: boolean, label?: string, on_change: IslandActionId}): IslandPrefsNode # 默认本地搜索；选项值和已选值各自唯一。批量操作仅影响匹配项，按 options 顺序回传全部已选值。
+---@field text fun(spec: {id?: string, visible?: boolean, disabled?: boolean, value: string, placeholder?: string, validation_error?: string, label?: string, on_change: IslandActionId}): IslandPrefsNode
+---@field textarea fun(spec: {id?: string, visible?: boolean, disabled?: boolean, value: string, label?: string, placeholder?: string, on_change: IslandActionId}): IslandPrefsNode # Enter 换行，失焦提交。
+---@field time_picker fun(spec: {id?: string, visible?: boolean, disabled?: boolean, value: string, label?: string, placeholder?: string, on_change: IslandActionId}): IslandPrefsNode # 24 小时制 HH:MM，空串表示未选择。
+---@field file_picker fun(spec: {id?: string, visible?: boolean, disabled?: boolean, value: string, label?: string, placeholder?: string, on_change: IslandActionId}): IslandPrefsNode # 选择单个文件后返回路径。同一命名字段可跨失焦重建；取消、曾隐藏或禁用、切换草稿或路径被外部修改后不写入。
+---@field tags fun(spec: {id?: string, visible?: boolean, disabled?: boolean, value: (string|number)[], label?: string, on_change: IslandActionId}): IslandPrefsNode
+---@field color fun(spec: {id?: string, visible?: boolean, disabled?: boolean, value: string, presets?: string[], label?: string, on_change: IslandActionId}): IslandPrefsNode
 
 ---A failed top-level load, require or execution stops this generation. Reload to retry.
 ---Ordinary callback errors are recoverable. A C++ exception reaching the host as

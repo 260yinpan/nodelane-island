@@ -194,8 +194,12 @@ fn install_writer(
 mod tests {
     use super::*;
     use crate::plugins::tests::{isolated_installation, start_runtime};
-    use island_core::{activity::HostCommand, prefs::ActionId, stage::Input};
-    use island_script::{Credentials, PluginEvent, Supervisor};
+    use island_core::{
+        activity::HostCommand,
+        prefs::{ActionId, PrefsNode, PrefsUpdate, SettingValue},
+        stage::Input,
+    };
+    use island_script::{Credentials, PluginEvent, PrefsSession, Supervisor};
     use std::{
         fs,
         os::windows::fs::OpenOptionsExt,
@@ -867,9 +871,128 @@ island.activity {id="ready"}
         Ok(())
     }
 
+    const ACCOUNTS: &str =
+        "==Settings==\naccounts={type='custom',label='账号',default=[]}\n==/Settings==\n";
+
+    fn next_update(session: &PrefsSession) -> Result<PrefsUpdate> {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(update) = session.try_take() {
+                return Ok(update);
+            }
+            ensure!(Instant::now() < end, "no draft response");
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn draft_opened_from_a_failed_collection_refresh_keeps_the_visible_baseline() -> Result<()> {
+        let Some(dir) = isolated_installation()? else {
+            return Ok(());
+        };
+        fs::write(
+            dir.join("plugins/accounts.lua"),
+            entry("accounts", ACCOUNTS)
+                + r#"
+local f = require "island.forms"
+island.on("settings", function() end)
+island.preferences {mount=f.page {tabs={{id="list", title="账号", children={
+  f.entities {key="accounts", title="账号", item=function(a) return {title=a.name} end,
+    editor=f.form {title="编辑", fields={f.text("name","名称")}}},
+}}}}}
+island.activity {id="ready"}
+"#,
+        )?;
+        let file = dir.join("config.toml");
+        let original = "plugins.accounts.settings.accounts=[{id='A',name='原值'}]\n";
+        fs::write(&file, original)?;
+        let (routes, _writers, supervisor, _rx) = start("ready")?;
+        let session = routes.open_preferences("accounts")?.context("offline")?;
+        let update = || next_update(&session);
+        let PrefsUpdate::Page(page) = update()? else {
+            anyhow::bail!("missing account page")
+        };
+        let PrefsNode::Section { children, .. } = page.tabs[0].children[0].content() else {
+            anyhow::bail!("missing account section")
+        };
+        let PrefsNode::Collection { items, .. } = children[0].content() else {
+            anyhow::bail!("missing accounts")
+        };
+        let edit = items[0].on_edit.clone().context("missing edit")?;
+        let duplicate = original.replace(']', ",{id='A',name='外部'}]");
+        fs::write(&file, &duplicate)?;
+        assert!(matches!(update()?, PrefsUpdate::Failed(e) if e.contains("invalid entity id")));
+        // 旧动作捕获的是只有 A 的数组；子视图本身不再构建列表，所以仍能打开。
+        assert!(session.action(edit, None));
+        assert!(matches!(update()?, PrefsUpdate::Page(p) if p.subview.is_some()));
+        assert!(session.action(
+            ActionId::Named("draft:1:text:name".into()),
+            Some(SettingValue::String("编辑值".into()))
+        ));
+        assert!(matches!(update()?, PrefsUpdate::Page(_)));
+        assert!(session.action(ActionId::Named("draft:1:save".into()), None));
+        assert!(matches!(update()?, PrefsUpdate::Failed(e) if e.contains("设置已更新")));
+        assert_eq!(fs::read_to_string(&file)?, duplicate);
+        supervisor.shutdown()?;
+        Ok(())
+    }
+
+    #[test]
+    fn draft_clear_requires_the_last_case_insensitive_slot_reference_to_be_removed() -> Result<()> {
+        let Some(dir) = isolated_installation()? else {
+            return Ok(());
+        };
+        let source = dir.join("plugins/shared.lua");
+        let (plugin, cleanup) = account_store(source.clone())?;
+        cleanup.store.set("Shared", b"fixture")?;
+        fs::write(
+            source,
+            entry(&plugin, ACCOUNTS)
+                + r#"
+local p = island.prefs
+island.on("settings", function() end)
+island.preferences {mount=function(ctx)
+  local function clear(both)
+    local accounts = ctx.config.get("accounts")
+    local slot = accounts[1].token
+    accounts[1].token = nil
+    if both then accounts[2].token = nil end
+    ctx.config.commit {settings={accounts=accounts}, secrets={[slot]=false}}
+    ctx.session:set {}
+  end
+  return {view=function() return p.page {tabs={{id="list", title="账号", children={
+    p.action {label="清除一个", on_click="one"}, p.action {label="清除全部", on_click="both"}
+  }}}} end, actions={one=function() clear(false) end, both=function() clear(true) end}}
+end}
+island.activity {id="ready"}
+"#,
+        )?;
+        let file = dir.join("config.toml");
+        let shared = format!(
+            "plugins.{plugin}.settings.accounts=[{{id='A',token='Shared'}},{{id='B',token='shared'}}]\n"
+        );
+        fs::write(&file, &shared)?;
+        let (routes, _writers, supervisor, _rx) = start("ready")?;
+        let session = routes.open_preferences(&plugin)?.context("offline")?;
+        let update = || next_update(&session);
+        assert!(matches!(update()?, PrefsUpdate::Page(_)));
+        assert!(session.action(ActionId::Named("one".into()), None));
+        assert!(matches!(update()?, PrefsUpdate::Failed(e) if e.contains("凭据仍在使用")));
+        assert_eq!(fs::read_to_string(&file)?, shared);
+        assert_eq!(
+            cleanup.store.get("Shared")?.as_deref(),
+            Some(b"fixture".as_slice())
+        );
+        assert!(session.action(ActionId::Named("both".into()), None));
+        assert!(matches!(update()?, PrefsUpdate::Page(_)));
+        assert!(!fs::read_to_string(&file)?.contains("token"));
+        assert!(!cleanup.store.has("Shared")?);
+        supervisor.shutdown()?;
+        Ok(())
+    }
+
     #[test]
     fn account_draft_rolls_back_on_locked_config_and_expires_after_session_close() -> Result<()> {
-        use island_core::prefs::{PrefsNode, PrefsUpdate, SettingValue};
         let Some(dir) = isolated_installation()? else {
             return Ok(());
         };
@@ -937,15 +1060,9 @@ island.activity {id = "ready"}
             .open_preferences(&plugin)?
             .context("fixture not running")?;
         let update = || -> Result<_> {
-            let end = Instant::now() + Duration::from_secs(5);
-            loop {
-                if let Some(update) = session.try_take() {
-                    ensure!(!format!("{update:?}").contains(TOKEN), "secret in snapshot");
-                    return Ok(update);
-                }
-                ensure!(Instant::now() < end, "no draft response");
-                thread::yield_now();
-            }
+            let update = next_update(&session)?;
+            ensure!(!format!("{update:?}").contains(TOKEN), "secret in snapshot");
+            Ok(update)
         };
         let action = |name: &str, text: Option<&str>| {
             assert!(session.action(

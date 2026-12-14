@@ -5,9 +5,13 @@ mod number;
 
 use super::{Panel, ui::*};
 use gpui::{prelude::*, *};
+use gpui_base::input::{InputBaseState, InputMode, InputModeKind, TextareaMode};
 use gpui_component::{
     Disableable, WindowExt,
-    input::{InputContentType, InputEvent, InputState, NumberInput, NumberInputEvent, StepAction},
+    input::{
+        Enter, Escape, InputContentType, InputEvent, InputState, NumberInput, NumberInputEvent,
+        StepAction, Textarea, TextareaState,
+    },
 };
 use island_core::{
     prefs::{
@@ -33,6 +37,7 @@ pub(super) struct Fields {
     disclosures: HashSet<u64>,
     number_tags: HashSet<u64>,
     edits: HashMap<u64, Edit>,
+    areas: HashMap<u64, Edit<TextareaMode>>,
     tracks: HashMap<u64, Track>,
     errors: HashMap<u64, String>,
     settings: HashMap<Arc<str>, HashMap<String, Pending>>,
@@ -143,9 +148,11 @@ impl Fields {
     }
 
     fn edit_target(&mut self, id: u64, event: &InputEvent, cx: &App) -> Option<Binding> {
-        let edit = self.edits.get_mut(&id)?;
-        edit.dirty |= matches!(event, InputEvent::Change);
-        (edit.dirty && !edit.state.read(cx).is_composing()).then(|| edit.binding.clone())
+        if let Some(area) = self.areas.get_mut(&id) {
+            area.target(event, &self.visible, cx)
+        } else {
+            self.edits.get_mut(&id)?.target(event, &self.visible, cx)
+        }
     }
 
     pub(super) fn acknowledge(&mut self, through: u64) {
@@ -157,6 +164,10 @@ impl Fields {
     }
 
     pub(super) fn revoke_secrets(&mut self, snapshot: &Snapshot, w: &mut Window, cx: &mut App) {
+        // 两次排版之间可能收到多页。被隐藏或禁用过的字段重新出现时，不能复活旧输入。
+        if !self.inputs.is_empty() {
+            self.revoke_inputs(snapshot);
+        }
         // 最小化时可能连续换槽或换账号；动态凭据即使动作同名也只属于原页面。
         self.edits.retain(|id, edit| {
             if !matches!(edit.kind, Entry::Secret) {
@@ -172,25 +183,31 @@ impl Fields {
     }
 
     fn reset_page(&mut self) {
-        // 切换子页后，另一端的数值约束仍须看到同一插件尚未确认的写入。
+        // 放弃编辑或更换会话时撤销动态输入；托管设置由服务序号独立确认。
         *self = Self {
             settings: mem::take(&mut self.settings),
             ..Self::default()
         };
     }
 
-    fn begin(&mut self, scope: u64, snapshot: &Snapshot, session: Option<&Session>, received: u64) {
+    pub(super) fn begin(
+        &mut self,
+        scope: u64,
+        snapshot: &Snapshot,
+        session: Option<&Session>,
+        received: u64,
+    ) {
         // 相同错误文案也可能是第二次拒绝；同一失败事件只回滚一次。
         fn failed(last: &mut Option<Arc<str>>, next: Option<&Arc<str>>) -> bool {
             let new = next.is_some_and(|e| last.as_ref().is_none_or(|old| !Arc::ptr_eq(old, e)));
             *last = next.cloned();
             new
         }
+        // 控件状态属于子页，已提交的输入属于会话。切换分段不代表插件已处理输入。
         if self.scope != scope {
             self.scope = scope;
             self.confirm = false;
             self.blurred = false;
-            self.inputs.clear();
             self.disclosures.clear();
             self.number_tags.clear();
             self.errors.clear();
@@ -238,6 +255,7 @@ impl Fields {
             }
             keep
         });
+        self.areas.retain(|id, _| self.visible.contains(id));
         self.tracks.retain(|id, _| self.visible.contains(id));
         self.errors.retain(|id, _| self.visible.contains(id));
         self.disclosures.retain(|id| self.visible.contains(id));
@@ -253,6 +271,22 @@ impl Fields {
             Source::Managed(id, name, _) => self.setting(id, name),
             Source::Action(..) => self.inputs.get(&b.id).map(|p| &p.latest),
         }
+    }
+
+    fn input_command(&self, b: &Binding, value: Option<Value>) -> Command {
+        let mut command = b.command(value);
+        // 窗口核对后到回调执行前，插件仍可能确认上一次选择。只携带用户已看到的在途路径。
+        if let Command::Action { event, .. } = &mut command
+            && let ActionId::File { field, revision } = event.id
+            && let Some(Value::String(path)) = self.pending(b)
+        {
+            event.id = ActionId::FileAfter {
+                field,
+                revision,
+                pending: path.as_str().into(),
+            };
+        }
+        command
     }
 
     fn items<'a>(&'a self, b: &Binding, items: &'a [Value]) -> &'a [Value] {
@@ -359,8 +393,9 @@ impl Fields {
     }
 }
 
-struct Edit {
-    state: Entity<InputState>,
+// GPUI 在类型层区分单行与多行；两种编辑器共享草稿、焦点组、失焦和冲突处理。
+struct Edit<M: InputModeKind = InputMode> {
+    state: Entity<InputBaseState<M>>,
     group: FocusHandle,
     _events: [Subscription; 2],
     _step: Option<Subscription>,
@@ -372,6 +407,7 @@ struct Edit {
 
 enum Entry {
     Text,
+    Textarea,
     Color,
     Number(Scale, bool),
     Tag(Arc<[Value]>, TagItemType),
@@ -397,7 +433,73 @@ fn parse_color(text: &str) -> Option<Color> {
     u32::from_str_radix(rgb, 16).ok().map(Color::rgb)
 }
 
-impl Edit {
+impl<M: InputModeKind> Edit<M> {
+    fn new(
+        state: Entity<InputBaseState<M>>,
+        id: u64,
+        b: &Binding,
+        value: &str,
+        w: &mut Window,
+        cx: &mut Context<Panel>,
+    ) -> Self {
+        let group = cx.focus_handle();
+        let editor = group.clone();
+        let mut ime_blur = false;
+        let events = cx.subscribe_in(&state, w, move |p, input, event: &InputEvent, w, cx| {
+            match event {
+                InputEvent::Focus => ime_blur = false,
+                InputEvent::Blur => {
+                    // 输入法可能在失焦后才确认候选词；仅补交这一种迟到的 Change。
+                    ime_blur =
+                        M::MULTI_LINE && input.read(cx).is_composing() && !w.has_active_dialog(cx);
+                }
+                InputEvent::Change | InputEvent::PressEnter { .. } => {
+                    p.edit_event(id, event, w, cx);
+                    if matches!(event, InputEvent::Change)
+                        && mem::take(&mut ime_blur)
+                        && !editor.contains_focused(w, cx)
+                        && !w.has_active_dialog(cx)
+                    {
+                        p.edit_event(id, &InputEvent::Blur, w, cx);
+                    }
+                }
+            }
+        });
+        // 切到同一编辑器内的冲突处理按钮时，不能先把草稿写回去。
+        let blur = cx.on_focus_out(&group, w, move |p, _, w, cx| {
+            // 对话框在重新排版后才接管焦点。此时不能把准备放弃的输入发给插件。
+            if !w.has_active_dialog(cx) {
+                p.edit_event(id, &InputEvent::Blur, w, cx);
+            }
+        });
+        Self {
+            state,
+            group,
+            _events: [events, blur],
+            _step: None,
+            binding: b.clone(),
+            kind: Entry::Text,
+            original: value.to_owned(),
+            dirty: false,
+        }
+    }
+
+    fn target(&mut self, event: &InputEvent, visible: &HashSet<u64>, cx: &App) -> Option<Binding> {
+        if !visible.contains(&key(&self.binding)) {
+            return None;
+        }
+        self.dirty |= matches!(event, InputEvent::Change);
+        // 多行编辑器插入换行后也会发 PressEnter；只在失焦时读取整段文字。
+        if M::MULTI_LINE && !matches!(event, InputEvent::Blur) {
+            return None;
+        }
+        (self.dirty && !self.state.read(cx).is_composing()).then(|| self.binding.clone())
+    }
+
+    fn unfinished(&self, cx: &App) -> bool {
+        self.dirty || self.state.read(cx).is_composing()
+    }
+
     fn clear(&mut self, w: &mut Window, cx: &mut App) {
         self.dirty = false;
         if matches!(self.kind, Entry::Secret | Entry::Tag(..)) {
@@ -407,13 +509,81 @@ impl Edit {
         }
     }
 
-    fn parse(&self, text: String, fields: &Fields) -> Result<Value, String> {
-        match &self.kind {
-            Entry::Number(scale, upper) => scale
-                .with_value(fields.pending(&self.binding))
-                .edit(&text, *upper),
+    fn frame(
+        &mut self,
+        id: u64,
+        value: &str,
+        hint: &str,
+        errors: &mut HashMap<u64, String>,
+        w: &mut Window,
+        cx: &mut Context<Panel>,
+    ) -> (Div, Option<FocusHandle>) {
+        if self.state.read(cx).presentation().placeholder().as_str() != hint {
+            self.state.update(cx, |state, cx| {
+                state.set_placeholder(hint.to_owned(), w, cx)
+            });
+        }
+        let secret = matches!(self.kind, Entry::Secret);
+        let state = self.state.read(cx);
+        if !secret && !state.is_composing() {
+            let same = state.text() == value;
+            if !self.dirty || same {
+                if self.dirty {
+                    errors.remove(&id);
+                }
+                self.dirty = false;
+                value.clone_into(&mut self.original);
+                if !same {
+                    self.state
+                        .update(cx, |state, cx| state.set_value(value.to_owned(), w, cx));
+                }
+            }
+        }
+        let state = self.state.clone();
+        let body = focus_target(column())
+            .gap(space::XS)
+            .track_focus(&self.group)
+            .on_action(cx.listener(move |p, _: &Escape, w, cx| {
+                if !state.read(cx).is_composing() {
+                    p.discard(id, w, cx);
+                    p.focus.focus(w, cx);
+                }
+                cx.stop_propagation();
+            }));
+        let conflict = !secret && !matches!(self.kind, Entry::Tag(..)) && self.original != value;
+        (body, conflict.then(|| self.state.focus_handle(cx)))
+    }
+}
+
+impl Edit<TextareaMode> {
+    fn textarea(&self, frame: Div, label: &str, locked: bool) -> Div {
+        // GPUI 处理 Enter 会插入换行，处理 Esc 会先解除预编辑再冒泡，须在捕获阶段拦截。
+        let state = self.state.clone();
+        let guard = move |cx: &mut App| {
+            if state.read(cx).is_composing() {
+                cx.stop_propagation();
+            }
+        };
+        let enter = guard.clone();
+        frame
+            .capture_action(move |_: &Enter, _, cx| enter(cx))
+            .capture_action(move |_: &Escape, _, cx| guard(cx))
+            .child(
+                Textarea::new(&self.state)
+                    .aria_label(label.to_owned())
+                    .text_size(typography::BODY)
+                    .w_full()
+                    .disabled(locked),
+            )
+    }
+}
+
+impl Entry {
+    fn parse(&self, b: &Binding, text: String, fields: &Fields) -> Result<Value, String> {
+        match self {
+            Entry::Number(scale, upper) => scale.with_value(fields.pending(b)).edit(&text, *upper),
             Entry::Color if parse_color(&text).is_none() => Err("请输入 #RRGGBB 颜色值".into()),
-            Entry::Text | Entry::Color => Ok(Value::String(text)),
+            Entry::Text | Entry::Textarea | Entry::Color => Ok(Value::String(text)),
             Entry::Tag(items, kind) => {
                 let item = match kind {
                     TagItemType::Int => {
@@ -422,7 +592,7 @@ impl Edit {
                     TagItemType::Float => number::value(number::parse(&text)?),
                     TagItemType::String => Value::String(text),
                 };
-                let mut values = fields.items(&self.binding, items).to_vec();
+                let mut values = fields.items(b, items).to_vec();
                 values.push(item);
                 Ok(Value::Array(values))
             }
@@ -436,6 +606,11 @@ impl Panel {
         if let Some(edit) = self.fields.edits.get_mut(&id) {
             edit.clear(w, cx);
         }
+        if let Some(area) = self.fields.areas.get_mut(&id)
+            && !area.state.read(cx).is_composing()
+        {
+            area.clear(w, cx);
+        }
         self.fields.errors.remove(&id);
         cx.notify();
     }
@@ -443,7 +618,7 @@ impl Panel {
     fn enqueue(&mut self, b: &Binding, value: Option<Value>) -> Result<(), String> {
         let serial = self
             .service
-            .send(b.command(value.clone()))
+            .send(self.fields.input_command(b, value.clone()))
             .map_err(|e| e.to_string())?;
         self.fields.submitted(&self.snapshot, b, value, serial);
         Ok(())
@@ -478,14 +653,18 @@ impl Panel {
             return;
         }
         let change = matches!(event, InputEvent::Change);
-        let edit = &self.fields.edits[&id];
-        let text = edit.state.read(cx).text();
-        if matches!(edit.kind, Entry::Tag(..) | Entry::Secret) && text.len() == 0 {
+        let (kind, text) = if let Some(area) = self.fields.areas.get(&id) {
+            (&area.kind, area.state.read(cx).text())
+        } else {
+            let edit = &self.fields.edits[&id];
+            (&edit.kind, edit.state.read(cx).text())
+        };
+        if matches!(kind, Entry::Tag(..) | Entry::Secret) && text.len() == 0 {
             // 空输入永远不是删除指令，清除已保存的凭据需要单独确认。
             self.discard(id, w, cx);
             return;
         }
-        let result = if matches!(edit.kind, Entry::Secret) {
+        let result = if matches!(kind, Entry::Secret) {
             // CredMan 限制按字节计算。明文只在提交时取出一次，不缓存、回显或参与校验日志。
             if text.len() > 2560 {
                 Err("凭据不能超过 2560 字节".to_owned())
@@ -498,14 +677,15 @@ impl Panel {
                     .map_err(|e| e.to_string())
             }
         } else {
-            edit.parse(text.to_string(), &self.fields).and_then(|v| {
-                self.fields.validate(&self.snapshot, &b, Some(&v))?;
-                if change {
-                    Ok(())
-                } else {
-                    self.enqueue(&b, Some(v))
-                }
-            })
+            kind.parse(&b, text.to_string(), &self.fields)
+                .and_then(|v| {
+                    self.fields.validate(&self.snapshot, &b, Some(&v))?;
+                    if change {
+                        Ok(())
+                    } else {
+                        self.enqueue(&b, Some(v))
+                    }
+                })
         };
         match result {
             Err(message) => {
@@ -525,6 +705,18 @@ impl Panel {
     }
 
     fn blur_field(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some((&id, _)) = self
+            .fields
+            .areas
+            .iter()
+            .find(|(_, e)| e.group.contains_focused(w, cx))
+        {
+            self.edit_event(id, &InputEvent::Blur, w, cx);
+        }
+        // 键盘已移焦但多行草稿仍在组词或投递失败时，不能折叠、复原或继续提交。
+        if self.fields.areas.values().any(|e| e.unfinished(cx)) {
+            return false;
+        }
         // 鼠标激活按钮不一定改变焦点；IME 预编辑也未必已触发 Change。
         if let Some((&id, edit)) = self
             .fields
@@ -547,18 +739,17 @@ impl Panel {
         }
         // 已 Tab 离开的无效草稿同样阻止保存。失焦回调可能重建页面，使本次内联动作过期。
         if matches!(b.source, Source::Action(..))
-            && self
-                .fields
-                .edits
-                .values()
-                .any(|e| e.dirty || e.state.read(cx).is_composing())
+            && self.fields.edits.values().any(|e| e.unfinished(cx))
         {
             return false;
         }
         self.fields.confirm = mem::take(&mut self.fields.blurred)
             && matches!(
                 b.source,
-                Source::Action(_, ActionId::Inline(_) | ActionId::SecretInline(_))
+                Source::Action(
+                    _,
+                    ActionId::Inline(_) | ActionId::SecretInline(_) | ActionId::ClearInline(_)
+                )
             );
         cx.notify();
         !self.fields.confirm
@@ -611,19 +802,33 @@ impl Panel {
             .edits
             .iter()
             .filter_map(|(&id, e)| e.dirty.then_some(id))
+            .chain(
+                self.fields
+                    .areas
+                    .iter()
+                    .filter_map(|(&id, e)| e.dirty.then_some(id)),
+            )
             .collect();
         for id in dirty {
             self.edit_event(id, &InputEvent::Blur, w, cx);
         }
         // 入队失败、校验错误或输入法仍在组词时保留编辑器，避免关窗丢失输入。
         if self.snapshot.config_error.is_none()
-            && let Some(edit) = self
+            && let Some(focus) = self
                 .fields
                 .edits
                 .values()
-                .find(|e| e.dirty || e.state.read(cx).is_composing())
+                .find(|e| e.unfinished(cx))
+                .map(|e| e.state.focus_handle(cx))
+                .or_else(|| {
+                    self.fields
+                        .areas
+                        .values()
+                        .find(|e| e.unfinished(cx))
+                        .map(|e| e.state.focus_handle(cx))
+                })
         {
-            edit.state.focus_handle(cx).focus(w, cx);
+            focus.focus(w, cx);
             w.on_next_frame(|w, cx| w.dispatch_action(Box::<Reveal>::default(), cx));
             return false;
         }
@@ -643,11 +848,33 @@ struct Form<'a, 'cx> {
     plugin: &'a Plugin,
     window: &'a mut Window,
     cx: &'a mut Context<'cx, Panel>,
+    disabled: bool,
+    in_card: bool,
+    width: Pixels,
 }
 
-impl Form<'_, '_> {
+impl<'cx> Form<'_, 'cx> {
+    fn nested(&mut self, disabled: bool) -> Form<'_, 'cx> {
+        Form {
+            panel: self.panel,
+            window: self.window,
+            cx: self.cx,
+            disabled: self.disabled || disabled,
+            ..*self
+        }
+    }
+
     fn locked(&self) -> bool {
-        self.panel.snapshot.config_error.is_some()
+        self.disabled || self.panel.snapshot.config_error.is_some()
+    }
+
+    fn binding(&mut self, id: u64, source: Source) -> Binding {
+        // 禁用控件只读快照，不登记动作；旧弹层、拖动或失焦回调也无法通过 current。
+        if self.disabled {
+            Binding { id, source }
+        } else {
+            self.panel.fields.bind(id, source)
+        }
     }
 
     fn edit(&mut self, b: &Binding, kind: Entry, label: &str, value: String, hint: &str) -> Div {
@@ -658,128 +885,75 @@ impl Form<'_, '_> {
         let numeric = matches!(kind, Entry::Number(..));
         let fields = &mut self.panel.fields;
         fields.visible.insert(id);
-        let edit = fields.edits.entry(id).or_insert_with(|| {
-            let state = self.cx.new(|cx| {
-                kind.input(self.window, cx)
-                    .placeholder(hint.to_owned())
-                    .default_value(value.clone())
-            });
-            let events = self.cx.subscribe_in(
-                &state,
-                self.window,
-                move |p, _, event: &InputEvent, w, cx| {
-                    if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
-                        p.edit_event(id, event, w, cx);
-                    }
-                },
-            );
-            // 切到同一编辑器内的冲突处理按钮时，不能先把草稿写回去。
-            let group = self.cx.focus_handle();
-            let blur = self
-                .cx
-                .on_focus_out(&group, self.window, move |p, _, w, cx| {
-                    // 对话框在重新排版后才接管焦点。此时不能把准备放弃的输入发给插件。
-                    if !w.has_active_dialog(cx) {
-                        p.edit_event(id, &InputEvent::Blur, w, cx);
-                    }
+        let (mut body, conflict) = if matches!(kind, Entry::Textarea) {
+            let area = fields.areas.entry(id).or_insert_with(|| {
+                let (min, max) = field::TEXTAREA_ROWS;
+                let state = self.cx.new(|cx| {
+                    // 自适应行高保留 Tab 焦点导航，超出上限后在编辑器内滚动。
+                    TextareaState::new(self.window, cx)
+                        .auto_grow(min, max)
+                        .placeholder(hint.to_owned())
+                        .default_value(value.clone())
                 });
-            let step = numeric.then(|| {
-                self.cx.subscribe_in(
-                    &state,
-                    self.window,
-                    move |p, _, event: &NumberInputEvent, w, cx| {
-                        let NumberInputEvent::Step(action) = event;
-                        p.step_field(
-                            id,
-                            if *action == StepAction::Increment {
-                                1
-                            } else {
-                                -1
-                            },
-                            w,
-                            cx,
-                        );
-                    },
-                )
+                Edit::new(state, id, b, &value, self.window, self.cx)
             });
-            Edit {
-                state,
-                group,
-                _events: [events, blur],
-                _step: step,
-                binding: b.clone(),
-                kind: Entry::Text,
-                original: value.clone(),
-                dirty: false,
-            }
-        });
-        edit.kind = kind;
-        if edit
-            .state
-            .read(self.cx)
-            .presentation()
-            .placeholder()
-            .as_str()
-            != hint
-        {
-            edit.state.update(self.cx, |state, cx| {
-                state.set_placeholder(hint.to_owned(), self.window, cx)
-            });
-        }
-        let state = edit.state.read(self.cx);
-        if !secret && !state.is_composing() {
-            let same = state.text() == value.as_str();
-            if !edit.dirty || same {
-                if edit.dirty {
-                    fields.errors.remove(&id);
-                }
-                edit.dirty = false;
-                edit.original.clone_from(&value);
-                if !same {
-                    edit.state.update(self.cx, |state, cx| {
-                        state.set_value(value.clone(), self.window, cx)
-                    });
-                }
-            }
-        }
-        let mut body = focus_target(column())
-            .gap(space::XS)
-            .track_focus(&edit.group)
-            .on_action(
-                self.cx
-                    .listener(move |p, _: &gpui_component::input::Escape, w, cx| {
-                        if !p
-                            .fields
-                            .edits
-                            .get(&id)
-                            .is_some_and(|e| e.state.read(cx).is_composing())
-                        {
-                            p.discard(id, w, cx);
-                            p.focus.focus(w, cx);
-                        }
-                        cx.stop_propagation();
-                    }),
-            );
-        body = if numeric {
-            body.child(
-                row().h(control::HEIGHT).child(
-                    NumberInput::new(&edit.state)
-                        .accessibility_label(label.to_owned())
-                        .disabled(locked)
-                        .h(control::HEIGHT),
-                ),
-            )
+            area.kind = kind;
+            let (frame, conflict) =
+                area.frame(id, &value, hint, &mut fields.errors, self.window, self.cx);
+            (area.textarea(frame, label, locked), conflict)
         } else {
-            body.child(
-                text_box(&edit.state, label.to_owned())
-                    .disabled(locked)
-                    .when(secret, |input| {
-                        input.content_type(InputContentType::Password)
-                    }),
-            )
+            let edit = fields.edits.entry(id).or_insert_with(|| {
+                let state = self.cx.new(|cx| {
+                    kind.input(self.window, cx)
+                        .placeholder(hint.to_owned())
+                        .default_value(value.clone())
+                });
+                let mut edit = Edit::new(state, id, b, &value, self.window, self.cx);
+                edit._step = numeric.then(|| {
+                    self.cx.subscribe_in(
+                        &edit.state,
+                        self.window,
+                        move |p, _, event: &NumberInputEvent, w, cx| {
+                            let NumberInputEvent::Step(action) = event;
+                            p.step_field(
+                                id,
+                                if *action == StepAction::Increment {
+                                    1
+                                } else {
+                                    -1
+                                },
+                                w,
+                                cx,
+                            );
+                        },
+                    )
+                });
+                edit
+            });
+            edit.kind = kind;
+            let (frame, conflict) =
+                edit.frame(id, &value, hint, &mut fields.errors, self.window, self.cx);
+            let body = if numeric {
+                frame.child(
+                    row().h(control::HEIGHT).child(
+                        NumberInput::new(&edit.state)
+                            .accessibility_label(label.to_owned())
+                            .disabled(locked)
+                            .h(control::HEIGHT),
+                    ),
+                )
+            } else {
+                frame.child(
+                    text_box(&edit.state, label.to_owned())
+                        .disabled(locked)
+                        .when(secret, |input| {
+                            input.content_type(InputContentType::Password)
+                        }),
+                )
+            };
+            (body, conflict)
         };
-        if !secret && !matches!(edit.kind, Entry::Tag(..)) && edit.original != value {
-            let focus = edit.state.focus_handle(self.cx);
+        if let Some(focus) = conflict {
             body = body
                 .child(caption(c, format!("外部值：{value}")).text_color(c.warning))
                 .child(
@@ -797,5 +971,72 @@ impl Form<'_, '_> {
                 .get(&id)
                 .map(|e| caption(c, e.clone()).text_color(c.danger)),
         )
+    }
+}
+
+#[cfg(test)]
+mod textarea_tests {
+    use super::{ActionId, Edit, Entry, Fields, InputEvent, Source, TextareaState, column, field};
+    use gpui::{EntityInputHandler, Focusable, Subscription, TestAppContext, Window, prelude::*};
+
+    struct Probe(Fields);
+
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.0.areas[&1].textarea(column(), "备注", false)
+        }
+    }
+
+    #[gpui::test]
+    fn textarea_waits_for_blur_and_never_submits_preedit(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let (view, cx) = cx.add_window_view(|w, cx: &mut Context<Probe>| {
+            let mut fields = Fields::default();
+            let binding = fields.bind(1, Source::Action(1, ActionId::Named("edit".into())));
+            let (min, max) = field::TEXTAREA_ROWS;
+            let state = cx.new(|cx| TextareaState::new(w, cx).auto_grow(min, max));
+            let events = cx.subscribe(&state, |p, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
+                    assert!(p.0.edit_target(1, event, cx).is_none());
+                }
+            });
+            fields.areas.insert(
+                1,
+                Edit {
+                    state,
+                    group: cx.focus_handle(),
+                    _events: [events, Subscription::new(|| {})],
+                    _step: None,
+                    binding,
+                    kind: Entry::Textarea,
+                    original: String::new(),
+                    dirty: false,
+                },
+            );
+            Probe(fields)
+        });
+        let state = cx.update(|w, cx| {
+            let state = view.read(cx).0.areas[&1].state.clone();
+            state.focus_handle(cx).focus(w, cx);
+            state
+        });
+        cx.simulate_keystrokes("enter");
+        cx.update(|w, cx| {
+            assert!(view.read(cx).0.areas[&1].dirty);
+            state.update(cx, |s, cx| {
+                s.replace_and_mark_text_in_range(None, "ni", None, w, cx);
+            });
+        });
+        cx.simulate_keystrokes("enter escape");
+        cx.update(|w, cx| {
+            view.update(cx, |p, cx| {
+                assert!(p.0.edit_target(1, &InputEvent::Blur, cx).is_none());
+                state.update(cx, |s, cx| s.replace_text_in_range(None, "你", w, cx));
+                assert_eq!(state.read(cx).value().as_str(), "\n你");
+                assert!(p.0.edit_target(1, &InputEvent::Blur, cx).is_some());
+                p.0.visible.clear();
+                assert!(p.0.edit_target(1, &InputEvent::Blur, cx).is_none());
+            });
+        });
     }
 }

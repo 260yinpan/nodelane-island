@@ -10,6 +10,7 @@
 
 以 `Cargo.lock` 中 SHA-256 对应的 `.crate` 为准，用包内 `.cargo_vcs_info.json` 的 `git.sha1` 定位上游。MIT 正文与 `adler2` 的 `LICENSE-MIT` 逐词相同时只存一份，署名单列。
 
+- `qrcodegen 1.8.0` 的完整 MIT 声明及 Project Nayuki 署名在包内 `src/lib.rs` 第 1–22 行，直接取原文。
 - `mlua-sys`、`rust-i18n-{macro,support}`、`gpui-kit-assets` 分别复用同提交的 `mlua`、`rust-i18n`、`gpui-component` 许可。图标以 `default-icons.txt` 为准，另附完整 `LICENSE-LUCIDE`（含 Feather）。GPUI 测试字体和示例图片不随包。
 - [AccessKit](https://github.com/AccessKit/accesskit) 三包：根 `LICENSE-MIT`、`LICENSE.chromium` 和源码署名。[lyon](https://github.com/nical/lyon) 两包、[profiling](https://github.com/aclysma/profiling) 两包取根 `LICENSE-MIT`；[svg_fmt](https://github.com/nical/rust_debug)、[Taffy](https://github.com/DioxusLabs/taffy) 取根 `LICENSE`；[zune-inflate](https://github.com/etemesi254/zune-image/blob/69502ce83fdfecdd0beefd677e2abb3781b29d98/LICENSE.md) 取根声明、源码头和标准 MIT。
 - [mac](https://github.com/reem/rust-mac) 与 [seahash](https://gitlab.redox-os.org/redox-os/seahash/-/tree/94b632aeac099031c373599313d5b5f0acbbaec0) 未提供独立许可文件；按发布清单明示的 MIT 附标准全文和清单作者，不补造版权人或年份。
