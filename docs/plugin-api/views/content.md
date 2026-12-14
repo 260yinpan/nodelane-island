@@ -13,8 +13,8 @@ local file = ui.text("设计稿 / 冬季作品集 / 海报.pdf", {
 ```
 
 - `style`：`label`、`title`、`subtitle`、`metric`、`kpi`、`caption`。后三种使用等宽数字。
-- `transition`：`numeric` 数字滚动，`blur` 模糊替换，`fade` 淡入缩放，`none` 直接替换同一节点的文字。省略时换字默认用 `blur`；稳定 Key、原文不变的单行纯文本能随重排平滑调整字号。
-- `color`：片段默认继承整段颜色，`highlight` 在可见文字后铺同色浅底。整段共用一个字号、Key 和 Transition。局部样式使 `numeric` 回退为整段 `blur`。不要拆分 emoji 或组合字符。
+- `transition`：`numeric` 仅滚动变化的数位，`none` 直接替换同一节点的文字。默认换字和 `blur`、`fade` 都只绘制新文字，透明度从目标值的 72% 恢复至目标值。`blur` 保留兼容名称，不对文字施加模糊。保留 Key 可在迁移时平滑调整字号。
+- `color`：片段默认继承整段颜色，`highlight` 在可见文字后铺同色浅底。整段共用一个字号、Key 和 Transition。局部样式使 `numeric` 回退为整段淡入；仅更新颜色或高亮时直接重绘。不要拆分 emoji 或组合字符。
 - `lines`：最大行数 1–255，默认 1，受 Slot 和 `frame.h` 限制。Compact 和 Minimal 始终单行。
 - `truncate`：单行省略位置 `tail`（默认）、`head` 或 `middle`。多行或含换行符时只在尾部省略。省略号沿用整段颜色、不高亮，放不下则留空。
 

@@ -2,7 +2,7 @@
 use crate::{
     SpringPreset as Preset,
     arbiter::{Arbiter, Decision, Owner},
-    digits::{Digits, TRAVEL},
+    digits::Digits,
     geometry::{Contour, Point},
     layout::{Identity, Layout, NodeId, PagerLayout, Paint, Primitive, Slot, ViewPath},
     motion::{AxisTransform, BoxMotion, scaled, translated},
@@ -32,8 +32,6 @@ pub struct DrawCommand<'a> {
     pub scale: f32,
     /// 符号的当前字号，或切换到降低动态效果时冻结的文本字号（DIP）。
     pub font_size: Option<f32>,
-    /// 行框在簇的内容层内已纵向落位，绘制端可以对齐文字基线。
-    pub baseline_stable: bool,
     pub blur: f32,
     /// 已完成比例；不确定态为短条在可用行程中的位置，不代表完成度。
     pub progress: Option<f32>,
@@ -71,6 +69,13 @@ fn font_size(paint: &Paint) -> Option<f32> {
     }
 }
 
+fn is_text(paint: &Paint) -> bool {
+    matches!(
+        paint,
+        Paint::Text(_) | Paint::ScrollText(_) | Paint::Choice(_)
+    )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Effect {
     Activity,
@@ -79,11 +84,11 @@ enum Effect {
     Fade,
 }
 impl Effect {
-    fn values(self, enter: bool, reduced: bool) -> (f32, f32, Preset, u64) {
+    fn values(self, enter: bool, reduced: bool, paint: &Paint) -> (f32, f32, Preset, u64) {
         if reduced {
             return (1., 0., Preset::REDUCED_CONTENT, 0);
         }
-        match (self, enter) {
+        let (scale, blur, preset, delay) = match (self, enter) {
             (Self::Activity, true) => (0.88, 6., Preset::CONTENT, 60),
             (Self::Activity, false) => (0.90, 4., Preset::CONTENT_EXIT, 0),
             (Self::Expanded, true) => (0.86, 0., Preset::CONTENT, 50),
@@ -92,6 +97,12 @@ impl Effect {
             (Self::Blur, false) => (0.94, 6., Preset::BLUR_EXIT, 0),
             (Self::Fade, true) => (0.86, 0., Preset::CONTENT, 0),
             (Self::Fade, false) => (0.86, 0., Preset::CONTENT_EXIT, 0),
+        };
+        // 文字只随容器和字号变换，入退场保留透明度与时序，不叠加装饰缩放或高斯模糊。
+        if is_text(paint) {
+            (1., 0., preset, delay)
+        } else {
+            (scale, blur, preset, delay)
         }
     }
 }
@@ -124,7 +135,7 @@ pub(crate) struct Track {
     samples: Vec<Spring>,
     buffer: Option<Spring>,
     effect: Effect,
-    // 入场也会使用 Blur 或 Fade，直切只能中断同一节点的内容替换。
+    // 直切只能中断同一节点的内容替换，不能跳过入场或作者指定的透明度变化。
     replacing: bool,
     start: Option<Duration>,
     digits: Digits,
@@ -202,7 +213,7 @@ impl Track {
         reduced: bool,
     ) -> Self {
         // 全透明目标不需要入场缩放、模糊或延迟唤醒。
-        let (scale, blur, _, delay) = effect.values(true, reduced || p.opacity == 0.);
+        let (scale, blur, _, delay) = effect.values(true, reduced || p.opacity == 0., &p.paint);
         Self {
             blob: plan.blob,
             owner: plan.owner.clone(),
@@ -234,7 +245,7 @@ impl Track {
         }
     }
     fn exit(&mut self, effect: Effect, reduced: bool) {
-        let (scale, blur, _, _) = effect.values(false, reduced);
+        let (scale, blur, _, _) = effect.values(false, reduced, &self.item.paint);
         self.alpha.target = 0.;
         self.scale.target = scale;
         self.blur.target = blur / 6.;
@@ -253,6 +264,13 @@ impl Track {
         self.alpha.snap(self.item.opacity);
         self.scale.snap(1.);
         self.blur.snap(0.);
+    }
+    fn replace_text(&mut self) {
+        // 同一轨道立即换字，再从次级文字亮度淡至原色。连续更新沿用当前进度，不反复压暗。
+        if self.alpha.is_settled() && self.alpha.value > 0. {
+            self.alpha.value *= 0.72;
+            self.replacing = true;
+        }
     }
     fn rebase(&mut self, old: &Body, new: &Body, reduced: bool) {
         self.geom.hold_horizontal(false);
@@ -325,7 +343,7 @@ impl Track {
         };
         self.feedback.advance(dt, micro, Limits::NORMALIZED);
         self.button_scale.advance(dt, micro, Limits::NORMALIZED);
-        self.digits.advance(dt, reduced);
+        self.digits.advance(dt);
         if self.start.is_some_and(|at| now < at) {
             return;
         }
@@ -333,9 +351,12 @@ impl Track {
             .start
             .take()
             .map_or(dt, |at| dt.min(now.saturating_sub(at).as_secs_f32()));
-        let preset = self.effect.values(self.live, reduced).2;
+        let preset = self.effect.values(self.live, reduced, &self.item.paint).2;
         for s in [&mut self.alpha, &mut self.scale, &mut self.blur] {
             s.advance(dt, preset, Limits::NORMALIZED);
+        }
+        if self.replacing && self.appearance_settled() {
+            self.replacing = false;
         }
         if self.alpha.value == 0. && self.alpha.is_settled() {
             self.finish_handoff();
@@ -425,8 +446,12 @@ impl Pager {
     }
 
     // 画面采样和中途退出共用相同的位移与透明度曲线。
-    fn sample(&self, distance: f32, reduced: bool) -> (f32, f32) {
+    fn sample(&self, distance: f32, reduced: bool, paint: &Paint) -> (f32, f32) {
         if reduced {
+            // 降动效时两页原位交接，只绘制较近一页的文字；正中间归后一页。
+            if is_text(paint) && (distance <= -0.5 || distance > 0.5) {
+                return (0., 0.);
+            }
             (0., 1. - distance.abs())
         } else {
             (distance * self.travel(), 1. - distance * distance)
@@ -515,7 +540,7 @@ impl Content {
                     if distance.abs() >= 1. {
                         return false;
                     }
-                    let (offset, opacity) = old.sample(distance, reduced);
+                    let (offset, opacity) = old.sample(distance, reduced, &t.item.paint);
                     t.alpha.value *= opacity;
                     if offset != 0. {
                         let y = t.geom.y;
@@ -578,7 +603,7 @@ impl Content {
             // 翻页中途的两页都不可点击，避免把一次点击交给经过指针的操作。
             interactive =
                 index == pager.index && pager.drag_origin.is_none() && distance.abs() < 0.02;
-            let (offset, alpha) = pager.sample(distance, reduced);
+            let (offset, alpha) = pager.sample(distance, reduced, &t.item.paint);
             opacity *= alpha;
             if offset != 0. {
                 offset_y = offset;
@@ -937,7 +962,7 @@ impl Content {
                             .iter()
                             .position(|t| same(t) && t.item.paint == p.paint)
                     });
-                let mut fx = if blur == Some(*blob) {
+                let fx = if blur == Some(*blob) {
                     Effect::Blur
                 } else if matches!(blob, BlobId::Expanded(_)) {
                     Effect::Expanded
@@ -967,24 +992,18 @@ impl Content {
                         _ => None,
                     };
                     let instant = changed && direct(&t.item.paint) == Some(true);
-                    let (rolling, resize_text) = match (&t.item.paint, &p.paint) {
-                        (Paint::Text(a), Paint::Text(b)) if !reduced => {
-                            let rolling = !a.cells.is_empty()
-                                && !b.cells.is_empty()
-                                && a.text.style == b.text.style;
-                            // 同一单行文字换字号时续接位置和字号弹簧，避免两层文字叠印。
-                            // 其余情况按作者指定的过渡或宿主默认过渡处理。
-                            let (a, b) = (&a.text, &b.text);
-                            let resize = matches!(p.id, NodeId::Stable(_))
-                                && a.style.metrics().size != b.style.metrics().size
-                                && a.content == b.content
-                                && [a, b].iter().all(|t| {
-                                    t.lines == 1 && t.transition.is_none() && t.spans.is_empty()
-                                });
-                            (rolling, resize)
-                        }
-                        _ => (false, false),
+                    let texts = match (&t.item.paint, &p.paint) {
+                        (Paint::Text(a), Paint::Text(b)) => Some((a, b)),
+                        _ => None,
                     };
+                    let rolling = !reduced
+                        && texts.is_some_and(|(a, b)| {
+                            !a.cells.is_empty()
+                                && !b.cells.is_empty()
+                                && a.text.style == b.text.style
+                        });
+                    let replace_text =
+                        !moved && texts.is_some_and(|(a, b)| a.text.content != b.text.content);
                     // 降低动态效果时仅开关变值才淡换两端；换色须沿用当前轨道和按压。
                     let progress = match (&t.item.paint, &p.paint) {
                         (
@@ -1014,28 +1033,10 @@ impl Content {
                     // 可访问名称、手势和状态更新复用原按钮，按压和选中弹簧都从当前速度续接。
                     let same_button = matches!((&t.item.paint, &p.paint),
                         (Paint::Button(a), Paint::Button(b)) if a.accent == b.accent);
-                    let replacement = minimal_switch
-                        || changed
-                            && !(instant
-                                || rolling
-                                || resize_text
-                                || progress
-                                || series
-                                || same_button
-                                || moved);
-                    if replacement {
-                        fx = if minimal_switch {
-                            Effect::Fade
-                        } else if let Paint::Text(run) = &p.paint {
-                            if run.text.transition == Some(ContentTransition::Fade) {
-                                Effect::Fade
-                            } else {
-                                Effect::Blur
-                            }
-                        } else {
-                            Effect::Fade
-                        };
-                    }
+                    // 文字复用原轨道和字号弹簧，包括显式 blur、fade、富文本和 Minimal 切换。
+                    let replacement = texts.is_none()
+                        && (minimal_switch
+                            || changed && !(instant || progress || series || same_button || moved));
                     if reduced && (migration || t.handoff.is_some()) {
                         let center = bodies
                             .iter()
@@ -1085,6 +1086,7 @@ impl Content {
                     }
                     if replacement {
                         let replacing = !minimal_switch && direct(&t.item.paint).is_some();
+                        let fx = Effect::Fade;
                         t.exit(fx, reduced);
                         t.fixed_center = None;
                         t.seen = true;
@@ -1150,7 +1152,7 @@ impl Content {
                                 body.shape
                             };
                         }
-                        if moved || resize_text || instant {
+                        if moved || changed && matches!(p.paint, Paint::Text(_)) {
                             // 字号独立于徽标外框。直接续接 DIP 速度，极小目标字号不会放大弹簧行程。
                             let size = font_size(&p.paint).unwrap_or_default();
                             if reduced || size == 0. || t.font.target == 0. {
@@ -1158,6 +1160,14 @@ impl Content {
                             } else {
                                 t.font.target = size;
                             }
+                        }
+                        // 同 Key 的非文字图元迁成文字时，不能继承上一个图元未结束的模糊或缩放。
+                        if is_text(&p.paint) && !is_text(&t.item.paint) {
+                            t.scale.snap(1.);
+                            t.blur.snap(0.);
+                        }
+                        if t.alpha.target != p.opacity {
+                            t.replacing = false;
                         }
                         if instant {
                             t.digits.columns.clear();
@@ -1175,6 +1185,9 @@ impl Content {
                             t.digits.update(a, b);
                         } else if changed {
                             t.digits = digits(&p.paint, reduced);
+                            if replace_text && t.alpha.target == p.opacity {
+                                t.replace_text();
+                            }
                         }
                         t.geom.target(local, p.radius);
                         // 其他 Activity 的重排不能让已提交、等待插件回传的滑块跳回旧值。
@@ -1214,10 +1227,6 @@ impl Content {
                             t.effect = fx;
                             t.start = None;
                         }
-                        // 替换结束后，单独改透明度不再属于可中断的内容过渡。
-                        if t.replacing && t.start.is_none() && t.appearance_settled() {
-                            t.replacing = false;
-                        }
                         t.alpha.target = p.opacity;
                         t.scale.target = 1.;
                         t.blur.target = 0.;
@@ -1231,8 +1240,34 @@ impl Content {
             }
         }
         // 未复用且已完全透明的旧节点无需退场。
-        self.tracks
-            .retain(|t| t.alpha.value != 0. || !t.alpha.is_settled());
+        self.tracks.retain(|t| {
+            if t.alpha.value == 0. && t.alpha.velocity() == 0. {
+                return false;
+            }
+            // 换 Key、切换单元或 Alert 换主时不能迁移旧身份；新旧行框重合则由新文字直接接管。
+            if matches!(t.item.paint, Paint::Text(_) | Paint::Choice(_)) {
+                let r = t.geom.rect();
+                for incoming in &mut next {
+                    if incoming.blob != t.blob
+                        || incoming.item.page != t.item.page
+                        || incoming.alpha.target == 0.
+                        || incoming.migrating
+                        || !matches!(incoming.item.paint, Paint::Text(_) | Paint::Choice(_))
+                    {
+                        continue;
+                    }
+                    let n = incoming.geom.rect();
+                    if n.x < r.right() && n.right() > r.x && n.y < r.bottom() && n.bottom() > r.y {
+                        if incoming.alpha.value == 0. {
+                            incoming.snap_appearance();
+                            incoming.replace_text();
+                        }
+                        return false;
+                    }
+                }
+            }
+            true
+        });
         for t in &mut self.tracks {
             if !t.live {
                 continue;
@@ -1341,9 +1376,11 @@ impl Content {
                     t.progress.snap(s.progress);
                 }
                 t.start = None;
-                if t.digits.settled() {
-                    t.digits.columns.clear();
+                // 切换后数字不再位移，直接交给目标整行，避免把上下两字叠回同一格。
+                if !t.digits.settled() {
+                    t.replace_text();
                 }
+                t.digits.columns.clear();
             } else {
                 if let Some(size) = t.handoff.take().and_then(|h| h.source_font_size)
                     && let Some(target) = font_size(&t.item.paint)
@@ -1360,7 +1397,7 @@ impl Content {
                     t.digits = digits(&t.item.paint, false);
                 }
                 if !t.live {
-                    let (scale, blur, ..) = t.effect.values(false, false);
+                    let (scale, blur, ..) = t.effect.values(false, false, &t.item.paint);
                     t.scale.target = scale;
                     t.blur.target = blur / 6.;
                 }
@@ -1619,7 +1656,6 @@ impl Content {
         hit_test: bool,
         mut draw: impl FnMut(DrawCommand<'a>),
     ) {
-        let sy = body.transform(reduced).2;
         // 降动效下中断展开会冻结轮廓，退场仍需遮住尚未容纳的文字。
         let expanding = (matches!(body.id, BlobId::Expanded(_))
             && (!body.geom.settled() || reduced && body.presence == Presence::Retiring))
@@ -1757,13 +1793,6 @@ impl Content {
                 },
                 scale: ink_scale,
                 font_size,
-                // 只看本行，避免同岛的进度、悬停等无关动效让静止文字来回变糊。
-                baseline_stable: ink_scale == 1.
-                    && !t.migrating
-                    && (!matches!(t.item.paint, Paint::ScrollText(_)) || t.progress.is_settled())
-                    && page.clip.is_none()
-                    && t.geom.y.is_settled()
-                    && body.raster_y_stable,
                 blur: t.blur.value.clamp(0., 1.) * 6.,
                 layout_size: Size::new(
                     if matches!(t.item.paint, Paint::ScrollText(_)) {
@@ -1839,10 +1868,15 @@ impl Content {
                 page_clip: page.clip,
             };
             // 数字滚动只拆绘制，不拆命中；固定宽度读数的留白仍属于整段文字。
-            if hit_test || t.digits.columns.is_empty() {
-                draw(cmd);
-                continue;
-            }
+            let line = match cmd.paint {
+                Paint::Text(run) if !hit_test && !t.digits.columns.is_empty() => {
+                    run.text.style.metrics().line_height
+                }
+                _ => {
+                    draw(cmd);
+                    continue;
+                }
+            };
             let cell_scale = cmd.scale * type_ratio;
             let left = rect.midpoint().x - t.item.rect.width * cell_scale * 0.5;
             for col in &t.digits.columns {
@@ -1854,25 +1888,17 @@ impl Content {
                 );
                 for g in [col.back, col.front].into_iter().flatten() {
                     let offset = g.offset.value;
-                    let travel = (offset.abs() / TRAVEL).min(1.);
+                    let travel = offset.abs() / line;
+                    if travel >= 1. {
+                        continue;
+                    }
                     draw(DrawCommand {
                         glyph: Some(g.ch),
-                        baseline_stable: cmd.baseline_stable && (reduced || g.offset.is_settled()),
-                        rect: if reduced {
-                            window
-                        } else {
-                            translated(window, 0., offset * sy)
-                        },
-                        digit_window: (!reduced
-                            && g.ch.is_ascii_digit()
+                        rect: translated(window, 0., offset * cell_scale),
+                        digit_window: (g.ch.is_ascii_digit()
                             && (col.back.is_some() || !g.offset.is_settled()))
                         .then_some(window),
                         opacity: cmd.opacity * (1. - travel),
-                        blur: if reduced {
-                            0.
-                        } else {
-                            cmd.blur.max(travel * 2.)
-                        },
                         ..cmd.clone()
                     });
                 }

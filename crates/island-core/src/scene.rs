@@ -237,8 +237,6 @@ pub(crate) struct Body {
     pub bridge_motion: BridgeMotion,
     pub drop_target: bool,
     pub in_expansion: bool,
-    /// 当前 Blob 的纵向位置在簇的内容层内已落位。
-    pub raster_y_stable: bool,
     pub dirty: bool,
     pub content_revision: u64,
     pub bridge: Bridge,
@@ -289,7 +287,6 @@ impl Body {
             bridge_motion: BridgeMotion::Resting,
             drop_target: false,
             in_expansion: false,
-            raster_y_stable: true,
             dirty: true,
             content_revision: 0,
             bridge: Bridge::default(),

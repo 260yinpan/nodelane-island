@@ -7,8 +7,6 @@ use crate::{
 };
 use std::cmp::Ordering;
 
-pub(crate) const TRAVEL: f32 = 12.;
-
 #[derive(Clone, Copy)]
 pub(crate) struct Glyph {
     pub ch: char,
@@ -68,7 +66,9 @@ impl Digits {
         }
     }
     pub fn update(&mut self, old: &TextRun, new: &TextRun) {
-        let travel = TRAVEL * direction(&old.text.content, &new.text.content);
+        // 相邻字形始终相隔一行，避免大字号的笔画在滚动中交叠。
+        let line = new.text.style.metrics().line_height;
+        let travel = line * direction(&old.text.content, &new.text.content);
         let mut incoming = new.text.content.chars().rev().zip(new.cells.iter().rev());
         let mut left_edge = new.cells.first().map_or(0., |cell| cell.0);
         let count = self.columns.len().max(new.cells.len());
@@ -96,16 +96,25 @@ impl Digits {
                     continue;
                 }
             }
-            let outgoing = col.front.take();
+            let returning = col.back.filter(|g| next.is_some_and(|(ch, _)| ch == g.ch));
+            let mut outgoing = col.front.take().filter(|g| g.ch.is_ascii_digit());
+            // 反向时沿原路返回；第三个值打断时只保留最靠近中心的数字，从它的当前位置续接。
+            if returning.is_none()
+                && let Some(back) = col.back
+                && outgoing.is_none_or(|g| back.offset.value.abs() < g.offset.value.abs())
+            {
+                outgoing = Some(back);
+            }
+            let travel = returning.map_or(travel, |g| g.offset.target);
             let mut incoming_glyph = next.map(|(ch, _)| {
-                if let Some(mut previous) = col.back.filter(|g| g.ch == ch) {
+                if let Some(mut previous) = returning {
                     previous.offset.target = 0.;
                     previous
                 } else {
-                    let velocity = outgoing.map_or(0., |g| g.offset.velocity());
+                    let offset = outgoing.map_or_default(|g| g.offset);
                     Glyph {
                         ch,
-                        offset: Spring::with_velocity(travel, 0., velocity),
+                        offset: Spring::with_velocity(offset.value + travel, 0., offset.velocity()),
                     }
                 }
             });
@@ -115,7 +124,7 @@ impl Digits {
                 }
                 col.back = None;
             } else {
-                col.back = outgoing.filter(|g| g.ch.is_ascii_digit()).map(|mut g| {
+                col.back = outgoing.map(|mut g| {
                     g.offset.target = -travel;
                     g
                 });
@@ -123,24 +132,10 @@ impl Digits {
             col.front = incoming_glyph;
         }
     }
-    pub fn advance(&mut self, dt: f32, reduced: bool) {
-        // During an interrupted roll only alpha = 1 - |offset| / TRAVEL is
-        // sampled. Express the alpha spring's tolerances and speed in its units.
-        let (preset, limits) = if reduced {
-            (
-                SpringPreset::REDUCED_CONTENT,
-                Limits {
-                    displacement: Limits::NORMALIZED.displacement * TRAVEL,
-                    speed: Limits::NORMALIZED.speed * TRAVEL,
-                    max_speed: Limits::NORMALIZED.max_speed * TRAVEL,
-                },
-            )
-        } else {
-            (SpringPreset::DIGIT, Limits::DIP)
-        };
+    pub fn advance(&mut self, dt: f32) {
         for c in &mut self.columns {
             for g in [&mut c.front, &mut c.back].into_iter().flatten() {
-                g.offset.advance(dt, preset, limits);
+                g.offset.advance(dt, SpringPreset::DIGIT, Limits::DIP);
             }
             if c.back.is_some_and(|g| g.offset.is_settled()) {
                 c.back = None;
@@ -152,9 +147,6 @@ impl Digits {
             .is_some_and(|c| c.front.is_none() && c.back.is_none())
         {
             self.columns.pop();
-        }
-        if reduced && self.settled() {
-            self.columns.clear();
         }
     }
     pub fn settled(&self) -> bool {

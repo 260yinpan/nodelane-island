@@ -35,7 +35,6 @@ struct Sample {
     alpha: f32,
     scale: f32,
     font_size: Option<f32>,
-    baseline_stable: bool,
     blur: f32,
     glyph: Option<char>,
     window: Option<Rect>,
@@ -116,7 +115,6 @@ impl Host {
                         Paint::Symbol(_) => c.font_size.map(|size| size * c.scale),
                         _ => None,
                     },
-                    baseline_stable: c.baseline_stable,
                     blur: c.blur,
                     glyph: c.glyph,
                     window: c.digit_window,
@@ -126,6 +124,11 @@ impl Host {
             }
         });
         out
+    }
+    fn single_value(&self) -> Sample {
+        let [s]: [Sample; 1] = self.samples("value").try_into().unwrap();
+        assert_eq!(s.blur, 0.);
+        s
     }
     fn dock_center(&self) -> Point {
         self.stage
@@ -218,11 +221,9 @@ fn instant_text_interrupts_rolls_and_replacements_with_one_frame() {
                 h.update("a", value, Transition::Instant);
                 assert!(h.tick(0) && h.stage.frame().clusters[0].dirty);
                 assert_ne!(h.stage.frame().blobs[0].content_revision, revision);
-                let layers = h.samples("value");
-                assert_eq!(layers.len(), 1);
-                let s = &layers[0];
+                let s = h.single_value();
                 assert_eq!(s.text, value);
-                assert_eq!((s.alpha, s.scale, s.blur, s.glyph), (1., 1., 0., None));
+                assert_eq!((s.alpha, s.scale, s.glyph), (1., 1., None));
                 assert!(h.stage.next_deadline().is_none() && !h.tick(1000));
             }
         }
@@ -362,15 +363,10 @@ fn local_color_changes_transition_as_one_run_without_remeasuring_animation_frame
             let measured = h.measured.get();
             if color == Color::SEMANTIC_POSITIVE {
                 h.tick(if reduced { 5 } else { 50 });
-                let layers = h.samples("value");
-                assert_eq!(layers.len(), 2);
-                for s in layers {
-                    assert_eq!((s.glyph, s.window), (None, None));
-                    assert_eq!(s.blur == 0., reduced);
-                    if reduced {
-                        near(s.scale, 1.);
-                    }
-                }
+                let s = h.single_value();
+                assert_eq!((s.glyph, s.window), (None, None));
+                assert_eq!((s.alpha, s.scale), (1., 1.));
+                assert!(h.stage.is_settled(), "只改颜色不应启动换字动画");
             }
             h.settle();
             assert_eq!(h.samples("value").len(), 1);
@@ -389,14 +385,11 @@ fn reduced_replacements_sample_only_the_content_alpha_spring() {
         let rect = h.samples("value")[0].rect;
         h.update("a", "22", effect);
         h.tick(2);
-        let layers = h.samples("value");
-        assert_eq!(layers.len(), 2);
-        for s in &layers {
-            assert_eq!(s.rect, rect);
-            assert_eq!((s.scale, s.blur, s.glyph, s.window), (1., 0., None, None));
-            let alpha = critical_step(0.10, 0.002);
-            near(s.alpha, if s.text == "22" { alpha } else { 1. - alpha });
-        }
+        let s = h.single_value();
+        assert_eq!(s.text, "22");
+        assert_eq!(s.rect, rect);
+        assert_eq!((s.scale, s.glyph, s.window), (1., None, None));
+        near(s.alpha, 0.72 + 0.28 * critical_step(0.10, 0.002));
         h.settle();
         assert_eq!(h.samples("value")[0].text, "22");
         assert!(!h.tick(1000));
@@ -404,7 +397,7 @@ fn reduced_replacements_sample_only_the_content_alpha_spring() {
 }
 
 #[test]
-fn enabling_reduced_motion_during_a_digit_roll_preserves_both_glyphs_alpha() {
+fn enabling_reduced_motion_during_a_digit_roll_never_stacks_two_digits() {
     let mut h = Host::new(false);
     h.update("a", "8", Transition::Numeric);
     h.settle();
@@ -412,64 +405,43 @@ fn enabling_reduced_motion_during_a_digit_roll_preserves_both_glyphs_alpha() {
     h.tick(24);
     let rolling = h.samples("value");
     assert_eq!(rolling.len(), 2);
-    assert!(rolling.iter().all(|s| s.window.is_some() && s.blur > 0.));
+    assert!(rolling.iter().all(|s| s.window.is_some() && s.blur == 0.));
     h.input(Input::ReducedMotion(true));
-    let fixed = h.samples("value");
-    assert_eq!(fixed.len(), 2);
-    assert_eq!(fixed[0].rect, fixed[1].rect);
-    for (old, new) in rolling.iter().zip(&fixed) {
-        assert_eq!(new.glyph, old.glyph);
-        near(new.alpha, old.alpha);
-        assert_eq!((new.scale, new.blur, new.window), (1., 0., None));
-    }
+    let new = h.single_value();
+    assert_eq!(new.text, "9");
+    assert_eq!((new.scale, new.window, new.glyph), (1., None, None));
     h.tick(12);
-    for s in h.samples("value") {
-        assert_eq!(s.rect, fixed[0].rect);
-        let before = fixed.iter().find(|v| v.glyph == s.glyph).unwrap().alpha;
-        if s.glyph == Some('9') {
-            assert!(s.alpha > before);
-        } else {
-            assert!(s.alpha < before);
-        }
-    }
+    let moving = h.single_value();
+    assert_eq!(moving.rect, new.rect);
+    assert!(moving.alpha > new.alpha);
     h.settle();
     assert_eq!(h.samples("value")[0].glyph, None);
     h.input(Input::ReducedMotion(false));
     h.update("a", "7", Transition::Numeric);
     h.tick(8);
-    assert!(
-        h.samples("value")
-            .iter()
-            .all(|s| s.window.is_some() && s.blur > 0.)
-    );
+    let rolling = h.samples("value");
+    assert_eq!(rolling.len(), 2);
+    assert!(rolling.iter().all(|s| s.window.is_some() && s.blur == 0.));
 }
 
 #[test]
-fn switching_an_active_blur_keeps_opacity_and_restores_full_exit_feedback() {
+fn switching_motion_policy_during_a_replacement_keeps_one_clear_run() {
     let mut h = Host::new(false);
     h.update("a", "old", Transition::Blur);
     h.settle();
     h.update("a", "new", Transition::Blur);
     h.tick(45);
-    let before = h.samples("value");
-    assert!(before.iter().all(|s| s.blur > 0. && s.scale < 1.));
+    let before = h.single_value();
+    assert!(before.alpha < 1.);
     h.input(Input::ReducedMotion(true));
-    for s in h.samples("value") {
-        near(
-            s.alpha,
-            before.iter().find(|old| old.text == s.text).unwrap().alpha,
-        );
-        assert_eq!((s.scale, s.blur), (1., 0.));
-    }
+    near(h.single_value().alpha, before.alpha);
     h.tick(4);
     h.input(Input::ReducedMotion(false));
     h.tick(4);
-    let old = h
-        .samples("value")
-        .into_iter()
-        .find(|s| s.text == "old")
-        .unwrap();
-    assert!(old.blur > 0. && old.scale < 1.);
+    let after = h.single_value();
+    assert_eq!(after.text, "new");
+    assert!(after.alpha > before.alpha);
+    assert_eq!(after.scale, 1.);
     h.settle();
     assert!(!h.tick(1000));
 }
@@ -577,9 +549,9 @@ fn activity_and_expanded_delays_are_one_shot_and_do_not_measure_on_frames() {
     assert!(h.samples("value").is_empty());
     let count = h.measured.get();
     h.tick(1);
-    let first = &h.samples("value")[0];
+    let first = h.single_value();
     assert!(first.alpha > 0. && first.alpha < 0.01);
-    assert!(first.scale >= 0.88 && first.scale < 0.90 && first.blur > 5.);
+    assert_eq!(first.scale, 1.);
     h.settle();
     assert_eq!(h.measured.get(), count);
     h.open();
@@ -600,8 +572,9 @@ fn activity_and_expanded_delays_are_one_shot_and_do_not_measure_on_frames() {
         "sample", "a",
     ))));
     h.tick(10);
-    let exiting = &h.samples("value")[0];
-    assert!(exiting.alpha < 1. && exiting.blur > 0. && exiting.scale < 1.);
+    let exiting = h.single_value();
+    assert!(exiting.alpha < 1.);
+    assert_eq!(exiting.scale, 1.);
     h.settle();
     assert!(!h.tick(600_000));
     assert_eq!(h.stage.next_deadline(), None);
@@ -614,16 +587,20 @@ fn numeric_rolls_only_changed_columns_in_the_direction_of_the_whole_value() {
     h.settle();
     h.update("a", "110", Transition::Numeric);
     let samples = h.samples("value");
-    assert_eq!(samples.len(), 5);
+    assert_eq!(samples.len(), 3, "全透明的入场数字不用绘制");
     let old = samples.iter().find(|s| s.glyph == Some('9')).unwrap();
     near(old.rect.y, old.window.unwrap().y);
-    assert!(samples.iter().any(|s| s.glyph == Some('0')
-        && (s.rect.y - s.window.unwrap().y - 12.).abs() < 0.002
-        && s.blur == 2.));
     h.tick(16);
     let samples = h.samples("value");
+    assert_eq!(samples.len(), 5);
     let old = samples.iter().find(|s| s.glyph == Some('9')).unwrap();
-    assert!(old.rect.y < old.window.unwrap().y && old.blur > 0.);
+    let new = samples.iter().find(|s| s.glyph == Some('0')).unwrap();
+    assert!(old.rect.y < old.window.unwrap().y && new.rect.y > new.window.unwrap().y);
+    near(
+        new.rect.y - old.rect.y,
+        TextStyle::Metric.metrics().line_height,
+    );
+    assert!(samples.iter().all(|s| s.blur == 0.));
     assert_eq!(
         samples
             .iter()
@@ -646,28 +623,55 @@ fn numeric_rolls_only_changed_columns_in_the_direction_of_the_whole_value() {
 }
 
 #[test]
-fn blur_crossfade_and_interrupted_font_migration_have_one_live_screen_instance() {
+fn interrupted_kpi_rolls_keep_the_visible_digits_a_line_apart() {
+    let mut h = Host::new(false);
+    h.update("a", "8", Transition::Numeric);
+    h.settle();
+    h.open();
+    h.settle();
+    let mut pairs = 0;
+    for value in ["9", "8", "6", "7", "2", "4"] {
+        h.update("a", value, Transition::Numeric);
+        for _ in 0..8 {
+            h.tick(8);
+            let digits = h.samples("value");
+            assert!((1..=2).contains(&digits.len()));
+            assert!(digits.iter().all(|s| s.blur == 0. && s.alpha > 0.));
+            if let [a, b] = digits.as_slice() {
+                near(
+                    (a.rect.y - b.rect.y).abs(),
+                    TextStyle::Kpi.metrics().line_height,
+                );
+                pairs += 1;
+            }
+        }
+    }
+    assert!(pairs > 8);
+    h.settle();
+    assert_eq!(h.samples("value")[0].glyph, Some('4'));
+    assert!(!h.tick(1000));
+}
+
+#[test]
+fn legacy_blur_and_interrupted_font_migration_have_one_clear_screen_instance() {
     let mut h = Host::new(false);
     h.update("a", "old", Transition::Blur);
     h.settle();
     h.update("a", "new", Transition::Blur);
-    h.tick(39);
-    assert!(h.samples("value").iter().all(|s| s.text == "old"));
-    h.tick(11);
-    let samples = h.samples("value");
-    assert_eq!(samples.len(), 2);
-    let before = samples.iter().find(|s| s.text == "new").unwrap();
-    assert!(before.alpha > 0. && before.scale < 1. && before.blur > 0.);
+    assert!(h.stage.next_deadline().is_none());
+    h.tick(50);
+    let before = h.single_value();
+    assert_eq!(before.text, "new");
+    assert_eq!(before.scale, 1.);
+    assert!(before.alpha > 0.72 && before.alpha < 1.);
     h.open();
-    let samples = h.samples("value");
-    assert_eq!(samples.len(), 1);
-    let after = &samples[0];
+    let after = h.single_value();
     near(after.rect.midpoint().x, before.rect.midpoint().x);
     near(after.rect.midpoint().y, before.rect.midpoint().y);
     near(after.scale, before.scale * 13. / 24.);
     for _ in 0..5 {
         h.tick(10);
-        assert_eq!(h.samples("value").len(), 1);
+        h.single_value();
     }
     let before = h.samples("value")[0].rect;
     h.input(Input::OutsideDown);
@@ -712,12 +716,8 @@ fn reduced_migration_fades_at_two_stationary_positions_and_disables_digit_effect
     );
     h.update("a", "120", Transition::Numeric);
     h.tick(10);
-    assert_eq!(h.samples("value").len(), 2);
-    assert!(
-        h.samples("value")
-            .iter()
-            .all(|s| s.glyph.is_none() && s.blur == 0. && s.scale == 1.)
-    );
+    let s = h.single_value();
+    assert_eq!((s.glyph, s.scale), (None, 1.));
 }
 
 #[test]
@@ -730,32 +730,28 @@ fn replacing_an_activity_never_migrates_its_key_to_the_next_activity() {
     ))));
     h.update("second", "same", Transition::Fade);
     h.tick(30);
-    let first = Owner::Activity(ActivityId::new("sample", "first"));
-    let samples = h.samples("value");
-    assert_eq!(samples.len(), 1);
-    assert_eq!(samples[0].owner, first);
-    assert!(samples[0].alpha < 1.);
+    let second = Owner::Activity(ActivityId::new("sample", "second"));
+    let s = h.single_value();
+    assert_eq!(s.owner, second);
+    assert!(s.alpha < 1.);
     h.tick(40);
-    assert_eq!(h.samples("value").len(), 2);
+    assert_eq!(h.single_value().owner, second);
     h.settle();
-    assert_eq!(
-        h.samples("value")[0].owner,
-        Owner::Activity(ActivityId::new("sample", "second"))
-    );
+    assert_eq!(h.single_value().owner, second);
 }
 
 #[test]
-fn fade_scales_around_center_and_button_feedback_is_sampled_from_the_same_geometry() {
+fn fade_changes_text_opacity_and_button_feedback_keeps_its_geometry() {
     let mut h = Host::new(false);
     h.update("a", "one", Transition::Fade);
     h.settle();
+    let before = h.samples("value")[0].rect;
     h.update("a", "two", Transition::Fade);
     h.tick(1);
-    let samples = h.samples("value");
-    assert_eq!(samples.len(), 2);
-    near(samples[0].rect.midpoint().x, samples[1].rect.midpoint().x);
-    assert!((samples[1].scale - 0.86).abs() < 0.001);
-    assert!(samples.iter().all(|s| s.blur == 0.));
+    let s = h.single_value();
+    assert_eq!(s.rect, before);
+    assert_eq!(s.scale, 1.);
+    assert!(s.alpha < 1.);
     h.open();
     h.settle();
     let button = h.samples("action")[0].rect;
@@ -774,28 +770,21 @@ fn fade_scales_around_center_and_button_feedback_is_sampled_from_the_same_geomet
 }
 
 #[test]
-fn reversing_a_blur_before_settle_reuses_the_returning_layer() {
+fn a_burst_of_replacements_preserves_opacity_and_never_accumulates_old_ink() {
     let mut h = Host::new(false);
     h.update("a", "AAA", Transition::Blur);
     h.settle();
     h.update("a", "BBB", Transition::Blur);
     h.tick(40);
     h.tick(40);
-    let alpha = h
-        .samples("value")
-        .into_iter()
-        .find(|s| s.text == "AAA")
-        .unwrap()
-        .alpha;
-    h.update("a", "AAA", Transition::Blur);
-    let samples = h.samples("value");
-    assert_eq!(samples.len(), 2);
-    near(
-        samples.iter().find(|s| s.text == "AAA").unwrap().alpha,
-        alpha,
-    );
-    h.tick(50);
-    assert_eq!(h.samples("value").len(), 2);
+    for value in ["AAA", "CCC", "DDD", "AAA"] {
+        let alpha = h.samples("value")[0].alpha;
+        h.update("a", value, Transition::Blur);
+        let s = h.single_value();
+        assert_eq!(s.text, value);
+        near(s.alpha, alpha);
+        h.tick(10);
+    }
     h.settle();
     assert_eq!(h.samples("value")[0].text, "AAA");
 }
@@ -858,7 +847,7 @@ fn fully_migrated_anchor_is_absorbed_only_in_full_motion_and_accepts_returning_c
 }
 
 #[test]
-fn expanded_text_keeps_subpixels_until_the_returning_anchor_is_in_place() {
+fn expanded_text_follows_the_returning_anchor_without_blur() {
     let mut h = Host::new(false);
     let activity = |extra| {
         let title = || Some(View::text("今日活动", TextStyle::Title).key("title"));
@@ -882,15 +871,15 @@ fn expanded_text_keeps_subpixels_until_the_returning_anchor_is_in_place() {
     h.open();
     h.settle();
     let before = &h.samples("title")[0];
-    assert!(before.baseline_stable);
+    assert_eq!(before.blur, 0.);
     // 新增的符号留在锚点，展开体整体下移，标题自身的局部坐标不变。
     h.input(activity(Some(View::symbol("Clock"))));
     h.tick(32);
     let during = &h.samples("title")[0];
-    assert!(during.rect.y > before.rect.y && !during.baseline_stable);
+    assert!(during.rect.y > before.rect.y && during.blur == 0.);
     h.settle();
     let after = &h.samples("title")[0];
-    assert!(after.rect.y > during.rect.y && after.baseline_stable);
+    assert!(after.rect.y > during.rect.y && after.blur == 0.);
 }
 
 #[test]
@@ -1534,15 +1523,14 @@ fn reduced_detached_retires_in_place_with_a_shape_fade_and_a_content_fade() {
 }
 
 #[test]
-fn reducing_motion_clears_full_motion_entry_replacement_and_collapse_delays() {
-    for delay in [60, 50, 40, 20] {
+fn reducing_motion_clears_full_motion_entry_and_collapse_delays() {
+    for delay in [60, 50, 20] {
         let mut h = Host::new(false);
         h.update("a", "old", Transition::Blur);
         if delay != 60 {
             h.settle();
             match delay {
                 50 => h.open(),
-                40 => h.update("a", "new", Transition::Blur),
                 20 => h.input(Input::Command(HostCommand::End(ActivityId::new(
                     "sample", "a",
                 )))),
@@ -1610,7 +1598,7 @@ fn reduced_ordinary_content_follows_the_live_blob_during_hiding_and_work_area_ch
 }
 
 #[test]
-fn reduced_same_key_replacement_tracks_the_moving_blob_in_both_layers() {
+fn reduced_same_key_replacement_tracks_the_moving_blob_in_one_layer() {
     let mut h = Host::new(true);
     let replace = |value| {
         snapshot(
@@ -1640,18 +1628,15 @@ fn reduced_same_key_replacement_tracks_the_moving_blob_in_both_layers() {
             h.input(Input::Hidden(true));
         }
         h.tick(4);
-        let layers = h.samples("value");
-        assert!(layers.iter().any(|s| s.text == "old"));
-        assert!(layers.iter().any(|s| s.text == "new"));
+        let layer = h.single_value();
+        assert_eq!(layer.text, "new");
         let center = h.dock_center();
         moving |= center.x != start.x;
         hiding |= center.y < start.y;
-        for layer in layers {
-            let p = layer.rect.midpoint();
-            near(p.x - center.x, text.x - start.x);
-            near(p.y - center.y, text.y - start.y);
-            assert_eq!((layer.scale, layer.blur), (1., 0.));
-        }
+        let p = layer.rect.midpoint();
+        near(p.x - center.x, text.x - start.x);
+        near(p.y - center.y, text.y - start.y);
+        assert_eq!(layer.scale, 1.);
     }
     assert!(moving && hiding);
 }

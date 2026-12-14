@@ -236,7 +236,12 @@ fn wheel_accumulates_inside_expanded_and_retargets_without_wrapping() {
         h.input(wheel(-120));
         h.ticks(if reduced { 4 } else { 10 });
         let mut moving = 0;
+        let mut labels = 0;
         h.stage.draw_commands(|c| {
+            if c.path.slot == Slot::Bottom && matches!(c.paint, Paint::Text(_)) {
+                assert_eq!(c.blur, 0.);
+                labels += 1;
+            }
             if matches!(c.paint, Paint::Button(_)) {
                 assert!(!c.interactive);
                 assert_eq!(c.page_clip.is_none(), reduced);
@@ -245,6 +250,7 @@ fn wheel_accumulates_inside_expanded_and_retargets_without_wrapping() {
             }
         });
         assert_eq!(moving, 2);
+        assert_eq!(labels, if reduced { 1 } else { 2 });
         assert!((0. ..0.5).contains(&indicator(&h).unwrap()));
         h.ticks(180);
         assert_eq!(control(&h, "second").y, original.y);

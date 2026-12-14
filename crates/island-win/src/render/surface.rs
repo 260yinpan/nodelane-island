@@ -245,16 +245,13 @@ pub(super) struct Surface {
     pub presents: u64,
 }
 
-pub(super) fn offset(bounds: Rect, reference: Rect, scale: f32, settled: bool) -> (f32, f32) {
-    // Keep the reference Blob's local center X and top Y on physical pixels.
-    // Its fractional world translation is carried solely by the visual.
-    let x = reference.center().0 * scale - ((reference.center().0 - bounds.x) * scale).round();
-    let y = reference.y * scale - ((reference.y - bounds.y) * scale).round();
-    if settled {
-        (x.round(), y.round())
-    } else {
-        (x, y)
-    }
+pub(super) fn offset(bounds: Rect, reference: Contour, scale: f32) -> ((f32, f32), (f32, f32)) {
+    // 簇首在画布内落整像素，纯平移可复用光栅。先对齐世界锚点再减去画布内偏移，
+    // 避免负出血区的半像素与静止描边向相反方向取整。
+    let (x, y) = raster_anchor(reference, scale, false);
+    let dx = ((reference.center.x - bounds.x) * scale).round();
+    let dy = ((reference.rect().y - bounds.y) * scale).round();
+    ((x - dx, y - dy), (x.round() - dx, y.round() - dy))
 }
 
 /// World-space center X and top Y used by the Blob shader, in physical pixels.

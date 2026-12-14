@@ -327,15 +327,16 @@ impl DesktopProbe for Probe {
                 Blur
             }
             Blur => {
+                // 保留旧插件的 blur 声明和采样名；换曲时封面交叉淡化，标题只能有一层清晰墨迹。
                 let mut titles = 0;
+                let mut changing = false;
                 s.stage().draw_commands(|c| {
-                    titles += usize::from(
-                        matches!(c.node,NodeId::Stable(Identity::Key(k)) if &*k.0=="title")
-                            && c.blur > 0.15
-                            && c.opacity > 0.08,
-                    )
+                    if matches!(c.node,NodeId::Stable(Identity::Key(k)) if &*k.0=="title") {
+                        titles += 1;
+                        changing = c.blur == 0. && (0.73..0.98).contains(&c.opacity);
+                    }
                 });
-                if titles < 2 {
+                if titles != 1 || !changing {
                     return Ok(false);
                 }
                 let p = self.save("Blur", &s)?;
@@ -364,8 +365,8 @@ impl DesktopProbe for Probe {
                         }
                     }
                 });
-                if peak < 24 {
-                    return Err(Error::Check("blurred title disappeared from GPU readback"));
+                if peak < 100 {
+                    return Err(Error::Check("title disappeared from GPU readback"));
                 }
                 if !matches!(covers, [Some(old), Some(new)] if old != new) {
                     return Err(Error::Check(
@@ -416,9 +417,8 @@ impl DesktopProbe for Probe {
             Digits => {
                 let mut digit = false;
                 s.stage().draw_commands(|c| {
-                    digit |= c.digit_window.is_some()
-                        && (0.67..1.34).contains(&c.blur)
-                        && c.opacity > 0.25
+                    digit |=
+                        c.digit_window.is_some() && c.blur == 0. && (0.3..0.7).contains(&c.opacity)
                 });
                 if !digit {
                     return Ok(false);

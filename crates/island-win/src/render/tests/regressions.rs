@@ -529,10 +529,16 @@ fn reduced_migration_is_visible_at_the_two_fixed_endpoints_in_both_directions() 
 }
 
 #[test]
-fn reduced_text_replacements_only_change_the_alpha_of_the_two_glyph_runs() -> Result<()> {
+fn text_replacement_matches_the_new_glyph_mask_at_every_pixel() -> Result<()> {
     use island_core::view::ContentTransition::{Blur, Fade, Numeric};
-    for effect in [Numeric, Blur, Fade] {
-        let mut d = Desktop::new(1.5, true)?;
+    for (effect, reduced) in [
+        (Numeric, true),
+        (Blur, true),
+        (Fade, true),
+        (Blur, false),
+        (Fade, false),
+    ] {
+        let mut d = Desktop::new(1.5, reduced)?;
         let views = |s, color| ActivityViews {
             compact_leading: Some(
                 View::text_with(s, TextStyle::Metric, Some(Color::rgb(color)), Some(effect))
@@ -546,13 +552,16 @@ fn reduced_text_replacements_only_change_the_alpha_of_the_two_glyph_runs() -> Re
         d.activity("value", 1, views("11", 0x00ff00));
         d.advance(Duration::from_millis(24));
         let during = d.capture(None)?;
-        let mut alpha = [0.; 2];
+        let mut alpha = None;
         d.stage.draw_commands(|c| {
             if let Paint::Text(run) = c.paint {
-                alpha[usize::from(&*run.text.content == "11")] = c.opacity;
+                assert_eq!(&*run.text.content, "11");
+                assert_eq!((c.scale, c.blur), (1., 0.));
+                assert!(alpha.replace(c.opacity).is_none());
             }
         });
-        assert!(alpha.iter().all(|&v| (0.2..0.8).contains(&v)));
+        let alpha = alpha.unwrap();
+        assert!((0.72..1.).contains(&alpha));
         d.settle();
         let after = d.capture(None)?;
         let bounds = |p: &Pixels| (p.left, p.top, p.width, p.height);
@@ -569,13 +578,13 @@ fn reduced_text_replacements_only_change_the_alpha_of_the_two_glyph_runs() -> Re
         {
             let red = old[2].saturating_sub(old[0]);
             let green = new[1].saturating_sub(new[0]);
-            if red == 0 && green == 0 {
-                assert!(mid[2].abs_diff(mid[0]) <= 1 && mid[1].abs_diff(mid[0]) <= 1);
-            } else if red > 32 && green == 0 {
-                assert!((f32::from(mid[2]) - f32::from(red) * alpha[0]).abs() < 3.);
+            // 旧字独有的笔画应完全消失；新字只变透明度，边缘也不能扩散。
+            assert!(mid[2].abs_diff(mid[0]) <= 1);
+            let visible = mid[1].saturating_sub(mid[0]);
+            assert!((f32::from(visible) - f32::from(green) * alpha).abs() < 3.);
+            if red > 32 && green == 0 {
                 exclusive[0] += 1;
             } else if green > 32 && red == 0 {
-                assert!((f32::from(mid[1]) - f32::from(green) * alpha[1]).abs() < 3.);
                 exclusive[1] += 1;
             }
         }
@@ -910,7 +919,7 @@ fn decorative_arcs_stay_behind_the_expansion_and_outside_its_hits() -> Result<()
         frame.blobs[i].stack_depth = depth;
         frame.blobs[i].stack_reveal = reveal;
         let c = Constants::from_cluster(&frame, &frame.clusters[0], d.scale, origin, &d.stage);
-        d.gpu.paint(&d.stage, 0, surface, &c, None)?;
+        d.gpu.paint(&d.stage, 0, surface, &c, origin, None)?;
         let image = d.gpu.capture(d.extent)?;
         let bottom = 6. * f32::from(depth) * reveal;
         assert!(frame.hit(sample(bottom - 2.5)).is_none());
@@ -965,7 +974,7 @@ fn bridge_blends_prominent_stroke_and_opacity_with_the_same_smooth_min_weight() 
             frame.blobs[j].opacity = a;
         }
         let constants = Constants::from_cluster(&frame, c, d.scale, origin, &d.stage);
-        d.gpu.paint(&d.stage, 0, index, &constants, None)?;
+        d.gpu.paint(&d.stage, 0, index, &constants, origin, None)?;
         let image = d.gpu.capture(d.extent)?;
         assert!(
             image

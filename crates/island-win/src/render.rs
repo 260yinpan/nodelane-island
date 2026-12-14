@@ -451,22 +451,19 @@ impl Renderer {
                 if same && !overlay_changed && s.last.is_some() && !c.dirty && c.settled {
                     continue;
                 }
-                let origin = offset(
-                    c.bounds,
-                    frame.blobs[c.blobs()[0]].contour.rect(),
-                    self.scale,
-                    c.raster_stable,
-                );
-                if s.offset != Some(origin) {
+                // 只按整像素提交画布，防止合成器再次插值整簇文字。局部绘制仍相对浮点原点。
+                let (origin, visual) =
+                    offset(c.bounds, frame.blobs[c.blobs()[0]].contour, self.scale);
+                if s.offset != Some(visual) {
                     #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
                     let t = self.measurements.as_ref().map(|_| Instant::now());
-                    s.visual.SetOffsetX2(origin.0)?;
-                    s.visual.SetOffsetY2(origin.1)?;
+                    s.visual.SetOffsetX2(visual.0)?;
+                    s.visual.SetOffsetY2(visual.1)?;
                     #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
                     if let Some(t) = t {
                         offset_time += t.elapsed();
                     }
-                    s.offset = Some(origin);
+                    s.offset = Some(visual);
                     changed = true;
                 }
                 let _elapsed = s.resize(&self.pipeline.context, c.bucket(self.scale), c.settled)?;
@@ -476,7 +473,8 @@ impl Renderer {
                 {
                     m.resizes.push(elapsed);
                 }
-                let constants = Constants::from_cluster(frame, c, self.scale, origin, stage);
+                let raster = if c.raster_stable { visual } else { origin };
+                let constants = Constants::from_cluster(frame, c, self.scale, raster, stage);
                 let mut revisions = [0; MAX_CLUSTER_BLOBS];
                 for (slot, &j) in c.blobs().iter().enumerate() {
                     revisions[slot] = frame.blobs[j].content_revision;
@@ -496,7 +494,7 @@ impl Renderer {
                     s.members
                         .extend(c.blobs().iter().map(|&j| frame.blobs[j].id));
                 }
-                self.paint(stage, ci, i, &constants, overlay)?;
+                self.paint(stage, ci, i, &constants, origin, overlay)?;
                 self.pool[i].revisions = revisions;
                 self.pool[i].last = Some(constants);
                 self.pool[i].has_overlay = overlay.is_some();
@@ -578,11 +576,11 @@ impl Renderer {
         ci: usize,
         i: usize,
         constants: &Constants,
+        offset: (f32, f32),
         overlay: Option<(&Stats, usize)>,
     ) -> Result<()> {
         let s = &mut self.pool[i];
         let c = &stage.frame().clusters[ci];
-        let offset = s.offset.expect("cluster has a visual offset");
         let origin = (offset.0 / self.scale, offset.1 / self.scale);
         let buffers = s.prepare(
             &self.pipeline.device,

@@ -1239,14 +1239,18 @@ fn list_reorders_with_keyboard_focus_and_recovers_after_a_rejected_update() {
     stage.advance(0.025, now);
     let dy = y - stage.focus_ring().unwrap().contour.center.y;
     assert!(dy > 0. && dy < 48.);
-    let (mut rolling, mut blurring) = (false, false);
+    let (mut rolling, mut replaced) = (false, false);
     stage.draw_commands(|c| {
-        if c.path.slot == Slot::Bottom {
+        if c.path.slot == Slot::Bottom
+            && let layout::Paint::Text(run) = c.paint
+        {
+            assert_eq!(c.blur, 0.);
             rolling |= c.digit_window.is_some();
-            blurring |= c.glyph.is_none() && c.blur > 0.;
+            assert_ne!(&*run.text.content, "开始阅读");
+            replaced |= &*run.text.content == "继续阅读" && c.opacity < 1.;
         }
     });
-    assert!(rolling && blurring);
+    assert!(rolling && replaced);
     stage.handle(Input::Key(Key::Enter), now);
     assert_eq!(stage.drain_events().next(), Some(moved));
     // 迟到的旧路径仍应命中最新闭包；变为只读后，再投递同一事件则必须丢弃。

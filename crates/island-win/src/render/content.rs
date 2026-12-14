@@ -46,15 +46,6 @@ fn color(c: Color, opacity: f32) -> D2D1_COLOR_F {
     }
 }
 
-// DirectWrite 只对齐静止行的纵向基线；保留横向字距和运动中的亚像素位置。
-fn text_options(stable: bool) -> D2D1_DRAW_TEXT_OPTIONS {
-    if stable {
-        D2D1_DRAW_TEXT_OPTIONS_CLIP
-    } else {
-        D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_NO_SNAP
-    }
-}
-
 fn text_color(style: TextStyle, color: Option<Color>) -> Color {
     color.unwrap_or(match style {
         TextStyle::Subtitle => Color::TEXT_SECONDARY,
@@ -483,15 +474,14 @@ impl Painter {
         let bounds = menu.bounds;
         let scale = menu.scale;
         let panel = snapped_menu_panel(menu, dpi);
-        let transform = Matrix3x2::scale(scale, scale)
-            * Matrix3x2::translation(
-                bounds.x - origin.0 / dpi + (1. - scale) * bounds.width * 0.5,
-                bounds.y - origin.1 / dpi + (1. - scale) * bounds.height * 0.5,
-            );
+        let x = bounds.x - origin.0 / dpi + (1. - scale) * bounds.width * 0.5;
+        let y = bounds.y - origin.1 / dpi + (1. - scale) * bounds.height * 0.5;
+        let transform = Matrix3x2::scale(scale, scale);
         // SAFETY: Geometry and text share one center-scaled DIP transform. The menu
         // target is transparent and uses the context's grayscale text antialiasing.
         unsafe {
-            self.dc.SetTransform(&transform);
+            self.dc
+                .SetTransform(&(transform * Matrix3x2::translation(x, y)));
             self.dc.FillRoundedRectangle(
                 &rounded(panel, menu.radius),
                 self.ink(Color::rgba(0x1414_16F2), 1.),
@@ -507,17 +497,12 @@ impl Painter {
                     None,
                 );
             }
-            // 静止时直接用目标坐标，避免小数 DPI 下平移矩阵影响基线贴格。
-            let (x, y) = if scale == 1. {
-                self.dc.SetTransform(&Matrix3x2::identity());
-                (origin.0 / dpi, origin.1 / dpi)
-            } else {
-                (bounds.x, bounds.y)
-            };
+            // 将平移折回行原点，缩放时也让 DirectWrite 按物理像素对齐基线。
+            self.dc.SetTransform(&transform);
             for (index, label) in menu.labels.iter().enumerate() {
                 let mut row = menu.row_rect(index);
-                row.x -= x;
-                row.y -= y;
+                row.x += x / scale - bounds.x;
+                row.y += y / scale - bounds.y;
                 let pressed = menu.pressed == Some(index);
                 if pressed || menu.selected == Some(index) {
                     let fill = if pressed {
@@ -540,7 +525,7 @@ impl Painter {
                     Vector2::new(row.x + menu.padding, row.center().1 - size.height * 0.5),
                     &layout,
                     self.ink(Color::TEXT_PRIMARY, 1.),
-                    text_options(scale == 1.),
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 );
             }
         }
@@ -553,16 +538,15 @@ impl Painter {
         unsafe {
             let dc = self.dc.clone();
             dc.SetTransform(&Matrix3x2::identity());
-            // 未缩放时把实际原点交给 DirectWrite。用矩阵平移会在 125% 下多出亚像素相位。
-            let text_origin = |x, y, scale| {
-                if scale == 1. {
-                    Vector2::new(x, y)
-                } else {
-                    dc.SetTransform(
-                        &(Matrix3x2::scale(scale, scale) * Matrix3x2::translation(x, y)),
-                    );
-                    Vector2::zero()
+            // 在当前变换下直接栅格化缓存的排版，全程由 DirectWrite 对齐基线并保留小数字距。
+            // 始终直接传原点，避免 125% 下矩阵平移多出亚像素相位。
+            let text_origin = |x: f32, y: f32, scale: f32| {
+                // 字号弹簧过冲或选项被压至零时，避免反算原点除零。
+                let scale = scale.max(f32::EPSILON);
+                if scale != 1. {
+                    dc.SetTransform(&Matrix3x2::scale(scale, scale));
                 }
+                Vector2::new(x / scale, y / scale)
             };
             match c.paint {
                 Paint::Text(run) => {
@@ -632,7 +616,7 @@ impl Painter {
                         origin,
                         &entry.layout,
                         self.ink(foreground, c.opacity),
-                        text_options(c.baseline_stable),
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
                     );
                     if clip {
                         dc.PopAxisAlignedClip();
@@ -658,7 +642,7 @@ impl Painter {
                                 Vector2::new(origin.X, origin.Y + y),
                                 layout,
                                 ink,
-                                text_options(c.baseline_stable)
+                                D2D1_DRAW_TEXT_OPTIONS_CLIP
                                     | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                             );
                         }
@@ -694,18 +678,16 @@ impl Painter {
                     }
                     let glyph = c.font_size.expect("布局已确定字形尺寸") * c.scale;
                     let scale = glyph.min(r.width).min(r.height) / EM;
-                    dc.SetTransform(
-                        &(Matrix3x2::scale(scale, scale)
-                            * Matrix3x2::translation(
-                                r.center().0 - size.width * scale * 0.5,
-                                r.center().1 - size.height * scale * 0.5,
-                            )),
+                    let origin = text_origin(
+                        r.center().0 - size.width * scale * 0.5,
+                        r.center().1 - size.height * scale * 0.5,
+                        scale,
                     );
                     dc.DrawTextLayout(
-                        Vector2::zero(),
+                        origin,
                         &layout,
                         self.ink(s.color.unwrap_or(Color::TEXT_PRIMARY), c.opacity),
-                        D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
                     );
                 }
                 Paint::Image(source, fit) => {
@@ -852,12 +834,7 @@ impl Painter {
                     } else {
                         self.ink(Color::TEXT_PRIMARY, (0.72 + 0.28 * selection) * c.opacity)
                     };
-                    dc.DrawTextLayout(
-                        origin,
-                        &layout,
-                        ink,
-                        text_options(c.baseline_stable && scale == 1.),
-                    );
+                    dc.DrawTextLayout(origin, &layout, ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 }
                 Paint::Progress(p) | Paint::Slider(p) => {
                     let track = if matches!(c.paint, Paint::Slider(_)) {
@@ -1062,8 +1039,7 @@ impl Painter {
             return Ok(());
         }
         let target = layers.target(index);
-        // SAFETY: The scratch bitmap is a source only after switching back to the
-        // content target. Blur is applied before the fixed screen-space digit mask.
+        // SAFETY: 切回内容层后才读取临时位图。数字直接在固定的渐隐窗内绘制。
         unsafe {
             let effect = if c.blur > 0. {
                 let scratch = layers.scratch(&self.dc)?;
@@ -1198,7 +1174,7 @@ impl Painter {
                     Vector2::new(x, y),
                     &layout,
                     self.ink(Color::TEXT_SECONDARY, 1.),
-                    D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
                 );
                 x += width;
             }

@@ -432,7 +432,8 @@ fn dock_translation_across_the_top_bleed_only_moves_the_visual() -> Result<()> {
     let original = d.capture(None)?;
     let presents = d.gpu.presents;
     let monitor = Rect::new(0., 0., 952., 512.);
-    for top in [80., 0.] {
+    // 3 DIP 时顶边在 16.5 px，画布原点在 -55.5 px，两者须往同一侧对齐。
+    for top in [80., 3., 0.] {
         d.input(Input::Viewport(Viewport {
             monitor,
             work: Rect::new(0., top, monitor.width, monitor.height - top),
@@ -447,7 +448,10 @@ fn dock_translation_across_the_top_bleed_only_moves_the_visual() -> Result<()> {
         }
         assert!(d.stage.is_settled());
         let s = &d.gpu.pool[d.gpu.order[0]];
-        assert_eq!(s.offset.unwrap().1, (top + 8. - 48.) * d.scale);
+        assert_eq!(
+            s.offset.unwrap().1,
+            ((top + 8.) * d.scale).round() - 48. * d.scale
+        );
         assert_eq!(d.gpu.presents, presents);
     }
     assert_eq!(d.capture(None)?.bgra, original.bgra);
@@ -545,7 +549,7 @@ fn visible_chain_reports_advancing_present_and_refresh_counts() -> Result<()> {
 }
 
 #[test]
-fn blurred_replacement_keeps_title_ink_through_the_crossfade() -> Result<()> {
+fn legacy_blur_keeps_one_crisp_title_without_a_scratch_bitmap() -> Result<()> {
     use island_core::view::ContentTransition;
     let mut d = Desktop::new(1.5, false)?;
     let title = |name| ActivityViews {
@@ -567,34 +571,17 @@ fn blurred_replacement_keeps_title_ink_through_the_crossfade() -> Result<()> {
     for ms in [16, 24, 40] {
         d.advance(Duration::from_millis(ms));
         let image = d.capture(None)?;
-        let mut regions = Vec::new();
-        d.stage.draw_commands(|c| {
-            if matches!(c.paint, Paint::Text(_)) && c.blur > 0.05 && c.opacity > 0.1 {
-                regions.push(c.rect);
-            }
-        });
-        assert!(!regions.is_empty(), "expected an active blur sample");
-        let brightest = regions
-            .iter()
-            .flat_map(|r| {
-                let x = (r.x * d.scale).ceil() as i32..(r.right() * d.scale).floor() as i32;
-                let y = (r.y * d.scale).ceil() as i32..(r.bottom() * d.scale).floor() as i32;
-                x.flat_map(move |x| y.clone().map(move |y| (x, y)))
-            })
-            .map(|(x, y)| pixel(&image, x, y)[0])
-            .max()
-            .unwrap();
-        assert!(
-            brightest > 15,
-            "title disappeared during blur, brightest={brightest} at {ms} ms"
-        );
+        let buffers = d.gpu.pool[d.gpu.order[0]].buffers.as_ref().unwrap();
+        assert!(buffers.content_layers().scratch.get().is_none());
+        // 该胶囊只有标题，黑底和内描边达不到这个对比度。
+        assert!(image.bgra.as_chunks::<4>().0.iter().any(|p| p[0] > 140));
     }
     Ok(())
 }
 
 #[test]
-fn rigid_detached_translation_changes_only_the_visual_offset() -> Result<()> {
-    let mut d = Desktop::new(1., false)?;
+fn rigid_detached_translation_changes_only_the_integer_visual_offset() -> Result<()> {
+    let mut d = Desktop::new(1.25, false)?;
     let id = ActivityId::new("test", "parked");
     d.restore(vec![id.clone()], 0.25, 0.65);
     d.activity(
@@ -615,29 +602,21 @@ fn rigid_detached_translation_changes_only_the_visual_offset() -> Result<()> {
         .position(|s| s.members.contains(&blob))
         .unwrap();
     let start = d.blob(blob).contour.center;
-    d.restore(vec![id], 0.47, 0.75);
-    d.advance(Duration::from_millis(7));
-    d.gpu.draw(&d.stage, None)?;
     let baseline = d.gpu.pool[idx].presents;
     let old = d.gpu.pool[idx].offset.unwrap();
-    for _ in 0..12 {
+    d.restore(vec![id], 0.47, 0.75);
+    for _ in 0..180 {
         d.advance(Duration::from_millis(7));
         d.gpu.draw(&d.stage, None)?;
+        let (x, y) = d.gpu.pool[idx].offset.unwrap();
+        assert_eq!((x.fract(), y.fract()), (0., 0.));
+        if d.stage.is_settled() {
+            break;
+        }
     }
+    assert!(d.stage.is_settled());
     let s = &d.gpu.pool[idx];
-    assert!(
-        start.x
-            < d.stage
-                .frame()
-                .blobs
-                .iter()
-                .find(|b| matches!(&b.id, BlobId::Anchor(Anchor::Detached(_))))
-                .unwrap()
-                .contour
-                .center
-                .x
-                - 20.
-    );
+    assert!(d.blob(blob).contour.center.x > start.x + 20.);
     let new = s.offset.unwrap();
     assert!(new.0 > old.0 + 20.);
     assert_eq!(
@@ -684,7 +663,7 @@ fn digit_layer(d: &mut Desktop, which: usize, mask: bool) -> Result<(Pixels, Rec
         let selected = index == which;
         index += 1;
         if selected {
-            assert!(!c.baseline_stable, "滚动列须保留亚像素位移");
+            assert_eq!(c.blur, 0.);
             window = Some(w);
             if !mask {
                 c.digit_window = None;
@@ -696,7 +675,7 @@ fn digit_layer(d: &mut Desktop, which: usize, mask: bool) -> Result<(Pixels, Rec
 }
 
 #[test]
-fn resting_text_snaps_only_its_baseline_while_moving_text_keeps_subpixels() -> Result<()> {
+fn moving_text_snaps_only_its_baseline_even_at_a_fractional_scale() -> Result<()> {
     let mut d = Desktop::new(1.25, false)?;
     d.activity(
         "title",
@@ -708,13 +687,12 @@ fn resting_text_snaps_only_its_baseline_while_moving_text_keeps_subpixels() -> R
     );
     d.settle();
     d.capture(None)?;
-    // 在一个物理像素内平移。静止基线只有两个落点，运动和横向字距仍能表达中间位置。
-    for (vertical, moving) in [(true, false), (true, true), (false, false)] {
+    // 在一个物理像素内平移。缩放中的基线也只有两个落点，横向字距仍保留亚像素精度。
+    for (vertical, scale) in [(true, 1.), (true, 1.025), (true, 0.82), (false, 1.)] {
         let mut samples = std::collections::HashSet::new();
         for step in 0..=8 {
             let image = paint_first_layer(&mut d, |c| {
-                assert!(c.baseline_stable);
-                c.baseline_stable = !moving;
+                c.scale = scale;
                 let delta = step as f32 / (8. * 1.25);
                 if vertical {
                     c.rect.y += delta;
@@ -725,8 +703,8 @@ fn resting_text_snaps_only_its_baseline_while_moving_text_keeps_subpixels() -> R
             })?;
             samples.insert(image.bgra);
         }
-        if vertical && !moving {
-            assert_eq!(samples.len(), 2);
+        if vertical {
+            assert_eq!(samples.len(), 2, "scale={scale}");
         } else {
             assert!(samples.len() > 2);
         }
@@ -816,7 +794,6 @@ fn numeric_glyphs_fade_through_four_dip_at_both_window_edges() -> Result<()> {
     d.capture(None)?;
     d.activity("first", 1, digits("8"));
     let mut covered = [0; 3];
-    let mut lateral = [0; 2];
     for ms in [25, 20, 20, 25, 25] {
         d.advance(Duration::from_millis(ms));
         d.capture(None)?;
@@ -851,12 +828,6 @@ fn numeric_glyphs_fade_through_four_dip_at_both_window_edges() -> Result<()> {
                     }
                     if gain == 1. {
                         covered[2] += 1;
-                        let px = (x as f32 + 0.5) / d.scale;
-                        if px < w.x {
-                            lateral[0] += 1;
-                        } else if px > w.right() {
-                            lateral[1] += 1;
-                        }
                     }
                 }
             }
@@ -865,10 +836,6 @@ fn numeric_glyphs_fade_through_four_dip_at_both_window_edges() -> Result<()> {
     assert!(
         covered.into_iter().all(|n| n > 5),
         "upper/lower/middle={covered:?}"
-    );
-    assert!(
-        lateral.into_iter().all(|n| n > 2),
-        "blurred pixels outside the rolling digit's left/right edges: {lateral:?}"
     );
     Ok(())
 }
