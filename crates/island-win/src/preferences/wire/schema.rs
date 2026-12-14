@@ -502,7 +502,15 @@ variants!(
     Failed(reason)
 );
 variants!(ExpandedSize, S, M, L, Xl);
-record!(ExpandedViews, size, leading, trailing, center, bottom);
+record!(
+    ExpandedViews,
+    size,
+    leading,
+    trailing,
+    center,
+    bottom,
+    background
+);
 record!(
     ActivityViews,
     compact_leading,
@@ -566,6 +574,12 @@ variants!(
     Button {
         child,
         options,
+        generation
+    },
+    ScrollText {
+        content,
+        style,
+        color,
         generation
     }
 );

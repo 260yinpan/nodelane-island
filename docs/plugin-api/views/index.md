@@ -2,11 +2,11 @@
 
 用 `island.ui` 构建单个 View，填入 [Activity、Alert 或 Transient](../publication.md) 的 Slot。只想组合图标、标题和读数？从[呈现模板](presentation.md)开始。
 
-- [文字、图标和图像](content.md)
+- [文字、图标和图像](content.md) · [滚动正文](content.md#滚动正文)
 - [按钮、开关、滑块和选择](controls.md)
 - [分页与短列表](navigation.md)
 - [进度、仪表与采样图](progress.md)
-- [画布指令](canvas.md)
+- [画布指令](canvas.md) · [全幅背景](canvas.md#全幅背景)
 
 ## 呈现与 Slot
 
@@ -17,6 +17,8 @@
 | `expanded` | `leading`、`center`、`trailing`、`bottom`。Alert 和 Transient 至少填一个可用 Slot |
 
 Activity 的各呈现可选。`expanded.size` 取 `s`（无 `bottom`）、`m`（默认）、`l` 或 `xl`（480 × 260 DIP，`bottom` 高 140 DIP）。
+
+宿主 0.3.0 起，`expanded.background` 可在四个 Slot 下方铺满画布。它不占排版空间，也不计入有效内容。Activity 和 Transient 可在 M / L / XL 的 `bottom` 放置滚动正文。
 
 Alert 不能声明 `xl`。强提醒由宿主强制使用 XL，即使声明 `s`，此时 `bottom` 也可交互。切回 S 后，迟到的调整会被丢弃。
 

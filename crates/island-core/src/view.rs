@@ -277,6 +277,13 @@ pub enum ViewKind {
         min: f32,
     },
     Text(Text),
+    /// 由宿主管理阅读位置的只读正文，独占 Expanded 的 bottom Slot。
+    ScrollText {
+        content: Arc<str>,
+        style: TextStyle,
+        color: Option<Color>,
+        generation: u64,
+    },
     Image(Image),
     /// 等径头像按树序叠放；成员仍是可独立迁移的 View。
     AvatarGroup(Arc<[View]>),
@@ -637,6 +644,15 @@ pub struct Canvas {
     pub scroll: Option<CanvasScroll>,
 }
 
+impl Canvas {
+    /// 有限尺寸相除也可能溢出。绘制、遮挡和续帧只认同一份可逆变换。
+    pub fn scale_to(&self, rect: Rect) -> Option<(f32, f32)> {
+        let (x, y) = (rect.width / self.width, rect.height / self.height);
+        (x > 0. && y > 0. && x.is_normal() && y.is_normal() && (x * y).is_normal())
+            .then_some((x, y))
+    }
+}
+
 /// A resolved Segoe Fluent Icons glyph, shared by Views and offline plugin identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SymbolId(char);
@@ -726,6 +742,32 @@ impl SymbolId {
 }
 
 impl View {
+    /// 背景只接受整幅画布，或一层按声明顺序叠放的画布。
+    pub fn is_background(&self) -> bool {
+        let plain = |v: &View| {
+            v.common.padding == Insets::default()
+                && v.common.frame == Frame::default()
+                && v.common.layout_priority == 0.
+                && v.common.shrink
+        };
+        let canvas = |v: &View| {
+            plain(v)
+                && matches!(&v.kind, ViewKind::Canvas(c)
+                    if c.width.is_finite() && c.width > 0.
+                        && c.height.is_finite() && c.height > 0. && !c.ops.is_empty())
+        };
+        match &self.kind {
+            ViewKind::ZStack(s) => {
+                plain(self)
+                    && s.spacing == 0.
+                    && s.align == Align::Center
+                    && !s.children.is_empty()
+                    && s.children.iter().all(canvas)
+            }
+            _ => canvas(self),
+        }
+    }
+
     pub(crate) fn children(&self) -> &[View] {
         match &self.kind {
             ViewKind::HStack(s) | ViewKind::VStack(s) | ViewKind::ZStack(s) => &s.children,

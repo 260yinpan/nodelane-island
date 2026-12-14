@@ -650,9 +650,6 @@ fn pointer_messages_hit_the_right_activity_with_a_top_or_left_taskbar() -> Resul
     let _desktop = init_desktop()?;
     for (left, top) in [(0, 96), (120, 0)] {
         let mut app = App::new(true)?;
-        let (_sender, receiver) = mailbox::channel(&app.monitor_point)?;
-        // 先处理建窗时的 WM_MOVE，避免真实显示器覆盖下方的测试工作区。
-        app.messages(&receiver, Instant::now(), &mut |_| {})?;
         // 负屏幕坐标同时检查滚轮的符号扩展，以及与按键客户区坐标的区别。
         let rect = RECT {
             left: -1090,
@@ -721,16 +718,17 @@ fn pointer_messages_hit_the_right_activity_with_a_top_or_left_taskbar() -> Resul
         );
         let at = pack(screen(center("first")));
         for (delta, expected) in [(-120_i16, "fourth"), (-120, "third")] {
-            // SAFETY: 只向测试线程自己的非激活输入窗投递标量，不移动系统指针。
-            unsafe {
-                PostMessageW(
-                    Some(app.input_window.0),
-                    WM_MOUSEWHEEL,
-                    WPARAM(usize::from(delta as u16) << 16),
-                    at,
-                )?;
-            }
-            app.messages(&receiver, Instant::now() - now, &mut |_| {})?;
+            // 与下方点击一样直送指针消息，避免显示器通知将模拟工作区换回真实工作区。
+            app.pointer_message(
+                &MSG {
+                    hwnd: app.input_window.0,
+                    message: WM_MOUSEWHEEL,
+                    wParam: WPARAM(usize::from(delta as u16) << 16),
+                    lParam: at,
+                    ..Default::default()
+                },
+                now,
+            )?;
             assert_eq!(app.display.work, work);
             assert_eq!(
                 app.stage.arbiter().decision().dock,

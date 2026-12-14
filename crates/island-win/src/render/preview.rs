@@ -77,7 +77,7 @@ impl PreviewRenderer {
             ((bounds.right() * scale).ceil() - origin.0) as u32,
             (bounds.height * scale).round() as u32,
         );
-        let constants = Constants::from_cluster(frame, cluster, scale, origin);
+        let constants = Constants::from_cluster(frame, cluster, scale, origin, stage);
         // 只交还成功完成读回的设备。发生设备丢失时，重试会从同一份静止帧重建。
         let mut gpu = match self.pipeline.take() {
             Some(gpu) => gpu,
@@ -86,7 +86,7 @@ impl PreviewRenderer {
         gpu.painter.prune_caches();
         // SAFETY: 当前上下文尚未开始绘制，内容层与 SDF 使用相同的物理像素密度。
         unsafe { gpu.painter.dc.SetDpi(96. * scale, 96. * scale) };
-        let layers = Layers::new(&gpu.device, &gpu.painter.dc, size, constants.groups, scale)?;
+        let layers = Layers::new(&gpu.device, &gpu.painter.dc, size, constants.layers, scale)?;
         gpu.painter.cluster(
             stage,
             cluster,

@@ -10,6 +10,7 @@ use super::{Pixels, Stats};
 use content::{Layers, Painter};
 use island_core::{
     Stage, TextMeasurer,
+    layout::Slot,
     scene::{Anchor, BlobId, Cluster, Frame, MAX_CLUSTER_BLOBS},
 };
 use navigation::{MenuCache, Overlay};
@@ -475,7 +476,7 @@ impl Renderer {
                 {
                     m.resizes.push(elapsed);
                 }
-                let constants = Constants::from_cluster(frame, c, self.scale, origin);
+                let constants = Constants::from_cluster(frame, c, self.scale, origin, stage);
                 let mut revisions = [0; MAX_CLUSTER_BLOBS];
                 for (slot, &j) in c.blobs().iter().enumerate() {
                     revisions[slot] = frame.blobs[j].content_revision;
@@ -586,7 +587,7 @@ impl Renderer {
         let buffers = s.prepare(
             &self.pipeline.device,
             &self.pipeline.painter.dc,
-            constants.groups,
+            constants.layers,
             self.scale,
             #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
             self.capture,
@@ -615,42 +616,59 @@ impl Painter {
     ) -> Result<()> {
         // SAFETY: 同一设备上的每个内容层均在绑定为着色器输入前结束绘制并解绑。
         unsafe {
-            for group in 0..constants.groups as usize {
-                self.dc.SetTarget(layers.target(group));
-                self.dc.BeginDraw();
+            let mut target = 0;
+            self.dc.SetTarget(layers.target(target));
+            self.dc.BeginDraw();
+            for layer in 0..constants.layers as usize {
+                if layer != target {
+                    target = layer;
+                    self.dc.SetTarget(layers.target(target));
+                }
                 self.dc.Clear(None);
                 for (slot, &j) in c.blobs().iter().enumerate() {
-                    if constants.blobs[slot].group as usize == group {
+                    if constants.blobs[slot].group as usize == layer {
                         let id = &stage.frame().blobs[j].id;
                         stage.segment_surfaces(id, |rect, alpha| self.segment(rect, alpha, origin));
                     }
                 }
-                let mut result = Ok(());
-                stage.draw_cluster(c, |cmd| {
-                    if result.is_ok()
-                        && c.blobs().iter().enumerate().any(|(slot, &j)| {
-                            let id = &stage.frame().blobs[j].id;
-                            constants.blobs[slot].group as usize == group && id == cmd.blob
-                        })
-                    {
-                        result = self.command(cmd, origin, layers, group);
-                    }
-                });
-                if let Some((stats, slot)) = overlay
-                    && result.is_ok()
-                    && constants.blobs[slot].group as usize == group
-                {
-                    let mut r = stage.frame().blobs[c.blobs()[slot]].contour.rect();
-                    r.x -= origin.0;
-                    r.y -= origin.1;
-                    result = self.stats(r, stats);
-                }
-                let end = self.dc.EndDraw(None, None);
-                self.dc.SetTarget(None);
-                finish_draw(result, end)?;
             }
+            let mut result = Ok(());
+            stage.draw_cluster(c, |cmd| {
+                if result.is_err() {
+                    return;
+                }
+                let slot = c
+                    .blobs()
+                    .iter()
+                    .position(|&i| &stage.frame().blobs[i].id == cmd.blob)
+                    .expect("绘制命令属于当前簇");
+                let b = &constants.blobs[slot];
+                let layer = if cmd.path.slot == Slot::Background {
+                    debug_assert_ne!(b.background, 0);
+                    b.background
+                } else {
+                    b.group
+                } as usize;
+                if layer != target {
+                    target = layer;
+                    self.dc.SetTarget(layers.target(target));
+                }
+                result = self.command(cmd, origin, layers, target);
+            });
+            if let Some((stats, slot)) = overlay
+                && result.is_ok()
+            {
+                self.dc
+                    .SetTarget(layers.target(constants.blobs[slot].group as usize));
+                let mut r = stage.frame().blobs[c.blobs()[slot]].contour.rect();
+                r.x -= origin.0;
+                r.y -= origin.1;
+                result = self.stats(r, stats);
+            }
+            let end = self.dc.EndDraw(None, None);
+            self.dc.SetTarget(None);
+            finish_draw(result, end)
         }
-        Ok(())
     }
 }
 

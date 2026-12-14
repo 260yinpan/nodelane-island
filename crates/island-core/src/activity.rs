@@ -190,7 +190,7 @@ impl ExpandedSize {
     }
 }
 
-/// The four Expanded Slots and the height tier.
+/// The Expanded Slots and the height tier.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ExpandedViews {
     pub size: ExpandedSize,
@@ -199,6 +199,8 @@ pub struct ExpandedViews {
     pub center: Option<View>,
     /// Ignored for [`ExpandedSize::S`].
     pub bottom: Option<View>,
+    /// 仅装饰，贴合展开体实时轮廓，不参与正文排版和命中。
+    pub background: Option<View>,
 }
 
 /// One View per Slot of every Presentation. Missing Slots stay empty.

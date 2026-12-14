@@ -13,7 +13,7 @@ local chart = island.ui.canvas(120, 22, function(g)
 end)
 ```
 
-原点在左上，向右、向下为正，坐标和尺寸为有限 DIP。宽高非负，为零时仍录制但不绘制。宿主按 View 实际大小缩放整幅图并裁掉越界部分。
+原点在左上，向右、向下为正，坐标和尺寸为有限 DIP。宽高非负，为零时仍录制但不绘制。宿主按 View 实际大小缩放整幅图并裁掉越界部分。建议按预期显示尺寸绘制。极端尺寸使缩放比例无法有效表示时，宿主跳过该层绘制和续帧。
 
 ## 循环滚动
 
@@ -27,7 +27,24 @@ end, { scroll = { axis = "x", period_ms = 1800 } })
 
 - `axis = "x"` 每周期向右移动一个画布宽度，`"y"` 向下移动一个画布高度。`period_ms` 是 500–60000 的整数，单位毫秒。两项都必填。
 - 画布边界内首尾相接，每份图形单独裁剪。跨边的线条需在对边补齐。用 `ui.zstack` 将滚动画布放在静止的读数下方。
-- 只在可见时推进，隐藏或切到其他页时暂停。预览和初始降低动态效果时显示原图，运行中切换为降低动态效果时停在当前画面。
+- 只在可见时推进，隐藏、切到其他页或被上层画布中的静态不透明纯色矩形完全遮住时暂停。预览和初始降低动态效果时显示原图，运行中切换为降低动态效果时停在当前画面。
+
+## 全幅背景
+
+声明 `@min_host 0.3.0` 后，`expanded.background` 可用单幅画布或一层 `ui.zstack`。下面的星点在静止底色上向右移动。
+
+```lua
+local ui = island.ui
+local sky = ui.canvas(1, 1, function(g) g:rect(0, 0, 1, 1, { color = "#1B3150" }) end)
+local stars = ui.canvas(380, 144, function(g)
+  g:rect(45, 24, 2, 2)
+end, { scroll = { axis = "x", period_ms = 45000 } })
+local expanded = { background = ui.zstack { sky, stars }, center = ui.text("夜间观测") }
+```
+
+- 每幅画布宽高须为正有限数，至少有一条绘制指令。栈不能为空，子项只能是画布。可设 `key`、`opacity`，每幅画布可单独设 `scroll`。`frame`、`padding`、`layout_priority` 和 `shrink` 须保留默认值。栈保持 `align = "center"`、`spacing = 0`。
+- 宿主按顺序由下至上铺满各层，沿两轴缩放，按展开体实时轮廓裁剪并保留描边。开始收起时停滚并淡出。预览与降低动态效果沿用[循环滚动规则](#循环滚动)。
+- Activity、Transient 和 Alert 均可使用。背景与正文分别匹配 Key。背景不算内容、不接收动作、不迁移，也不进入待阅。
 
 ## 几何与裁剪
 

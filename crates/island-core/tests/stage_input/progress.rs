@@ -60,14 +60,21 @@ fn scrolling_canvases_keep_independent_phases_only_while_visible() {
         });
         phases.map(Option::unwrap)
     };
+    let background = |h: &Host| {
+        let mut phase = None;
+        h.stage.draw_commands(|c| {
+            if c.path.slot == Slot::Background {
+                assert_eq!(c.rect, h.blob(c.blob).contour.rect());
+                assert!(!c.interactive && !c.blocks_input && !c.migrating);
+                assert!(h.stage.has_background(c.blob) && phase.replace(c.phase).is_none());
+            }
+        });
+        phase
+    };
     let mut a = snapshot("scene", 1);
-    a.views.expanded.bottom = Some(View::zstack(
-        Align::Center,
-        vec![
-            scrolling(false, 23750).key("x"),
-            scrolling(true, 800).key("y"),
-        ],
-    ));
+    a.views.compact_leading = Some(View::symbol("Clock").key("x"));
+    a.views.expanded.background = Some(scrolling(false, 23750).key("x"));
+    a.views.expanded.bottom = Some(scrolling(true, 800).key("y"));
     let preview = preview::settled(
         &PreviewResponse {
             views: a.views.clone(),
@@ -85,7 +92,14 @@ fn scrolling_canvases_keep_independent_phases_only_while_visible() {
     h.ticks(180);
     assert_eq!(h.ticks(144), 0);
     h.click(h.center(Anchor::Dock));
-    h.ticks(180);
+    for _ in 0..180 {
+        h.tick();
+        background(&h);
+    }
+    let mut anchor = false;
+    h.stage
+        .draw_commands(|c| anchor |= c.path.slot == Slot::CompactLeading);
+    assert!(anchor);
     let mut last = phases(&h.stage);
     let mut timings = Vec::with_capacity(864);
     for tick in 0..864 {
@@ -112,11 +126,18 @@ fn scrolling_canvases_keep_independent_phases_only_while_visible() {
     h.input(Input::ReducedMotion(false));
     for close in [Input::OutsideDown, Input::Hidden(true)] {
         assert_eq!(h.ticks(144), 144);
+        let last = background(&h).unwrap();
         h.input(close);
-        h.ticks(180);
+        h.tick();
+        assert_eq!(background(&h), Some(last));
+        for _ in 0..180 {
+            h.tick();
+            assert!(background(&h).is_none_or(|p| p == last));
+        }
         assert_eq!(h.ticks(144), 0);
         assert_eq!(h.stage.next_deadline(), None);
         if !h.stage.concealed() {
+            assert!(!h.stage.has_background(&BlobId::Expanded(Anchor::Dock)));
             h.click(h.center(Anchor::Dock));
         }
     }
@@ -138,7 +159,7 @@ fn a_covered_canvas_pauses_even_with_another_cycle_in_the_same_blob() {
     };
     let mut h = Host::new(false);
     let mut a = snapshot("scene", 1);
-    let cover = View::canvas(
+    let mut cover = View::canvas(
         22.,
         22.,
         [CanvasOp::Rect {
@@ -149,7 +170,7 @@ fn a_covered_canvas_pauses_even_with_another_cycle_in_the_same_blob() {
     );
     a.views.compact_leading = Some(View::zstack(
         Align::Center,
-        vec![scrolling(false, 1200), cover],
+        vec![scrolling(false, 1200), cover.clone()],
     ));
     a.views.compact_trailing = Some(View::spinner(None, None));
     h.upsert(a.clone());
@@ -158,6 +179,28 @@ fn a_covered_canvas_pauses_even_with_another_cycle_in_the_same_blob() {
     assert_eq!(h.ticks(144), 144);
     assert_eq!(phase(&h), paused);
     a.views.compact_trailing = None;
+    h.upsert(a.clone());
+    h.ticks(180);
+    assert_eq!(h.ticks(144), 0);
+
+    h.click(h.center(Anchor::Dock));
+    let mut ink = scrolling(true, 800);
+    for (width, frames) in [(22., 0), (f32::MIN_POSITIVE, 144)] {
+        if let ViewKind::Canvas(c) = &mut cover.kind {
+            c.width = width;
+        }
+        a.views.expanded.background = Some(View::zstack(
+            Align::Center,
+            vec![ink.clone(), cover.clone()],
+        ));
+        h.upsert(a.clone());
+        h.ticks(180);
+        assert_eq!(h.ticks(144), frames);
+    }
+    if let ViewKind::Canvas(c) = &mut ink.kind {
+        c.height = f32::MIN_POSITIVE;
+    }
+    a.views.expanded.background = Some(ink);
     h.upsert(a);
     h.ticks(180);
     assert_eq!(h.ticks(144), 0);

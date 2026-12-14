@@ -494,8 +494,33 @@ mod tests {
     }
 
     #[test]
-    fn same_page_survives_refresh_but_a_new_identical_error_is_delivered() {
+    fn refresh_keeps_page_and_preview_but_delivers_new_errors() {
+        use island_core::{
+            activity::ChannelId,
+            prefs::PreviewResponse,
+            view::{CanvasOp, Color, Rect, TextStyle, View, ViewKind},
+        };
+        let mut preview = PreviewResponse {
+            views: Default::default(),
+            accent: None,
+        };
+        let tile = CanvasOp::Rect {
+            rect: Rect::new(0., 0., 48., 26.),
+            color: Color::TEXT_PRIMARY.into(),
+            corner: 0.,
+        };
+        let body = View::new(ViewKind::ScrollText {
+            content: "预览🙂\r\n\n".repeat(300).into(),
+            style: TextStyle::Caption,
+            color: Some(Color::rgba(0x12345678)),
+            generation: 42,
+        });
+        preview.views.expanded.background = Some(View::canvas(48., 26., [tile]).key("reader"));
+        preview.views.expanded.bottom = Some(body.key("reader"));
+        let previews =
+            BTreeMap::from([(ChannelId::new("fixture", "reader"), Ok(Arc::new(preview)))]);
         let mut snapshot = Snapshot {
+            previews: previews.clone(),
             error: Some("写入失败".into()),
             session: Some(Session {
                 id: 15,
@@ -516,6 +541,7 @@ mod tests {
             let Down::Data(data) = inbox.down(&mut bytes.as_slice()).unwrap() else {
                 panic!()
             };
+            assert_eq!(data.1.previews, previews);
             (data.1.session.unwrap().page.unwrap(), data.1.error.unwrap())
         };
         let (page, error) = transfer(snapshot.clone());

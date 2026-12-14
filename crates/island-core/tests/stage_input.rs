@@ -28,6 +28,8 @@ mod progress;
 mod reduced_motion;
 #[path = "stage_input/regressions.rs"]
 mod regressions;
+#[path = "stage_input/scroll.rs"]
+mod scroll;
 #[path = "stage_input/segmented.rs"]
 mod segmented;
 #[path = "stage_input/selector.rs"]

@@ -39,7 +39,7 @@ local a = island.alert { id = "low", channel = "low", view = warning(20) }
 a:update { view = warning(10) }
 ```
 
-`view` 可传表或返回表的函数。发布、更新和预览都必须同时提供有内容的 Compact 和 Expanded，用户可以更改打扰等级。空字符串、空容器、空白占位和无绘制指令的画布不算内容。
+`view` 可传表或返回表的函数。发布、更新和预览都必须同时提供有内容的 Compact 和 Expanded，用户可以更改打扰等级。空字符串、空容器、空白占位和无绘制指令的画布不算内容。[全幅背景](views/canvas.md#全幅背景)仅作装饰，不计入内容。
 
 `id` 默认自动生成。同 ID 原地更新。`a:update` 只改提供的字段，其中 `view` 整份替换。更新失败保留原快照；按钮与 `on_end` 以最新有效快照为准。`a:dismiss()` 主动撤回。
 
@@ -61,7 +61,7 @@ a:update { view = warning(10) }
 
 ## Transient
 
-在 Header 的 `==IslandPlugin==` 中加入 `@min_host 0.2.0`。用户触发操作时调用 `island.transient`，宿主将胶囊固定在当时的指针附近，按所在屏幕的工作区避边。移动指针时胶囊留在原处，Dock 保持原位。
+在 Header 的 `==IslandPlugin==` 中声明 `@min_host 0.2.0`。同时使用全幅背景或滚动正文时改为 `@min_host 0.3.0`。用户触发操作时调用 `island.transient`，宿主将胶囊固定在当时的指针附近，按所在屏幕的工作区避边。移动指针时胶囊留在原处，Dock 保持原位。
 
 ```lua
 local function detail(text)
@@ -81,7 +81,7 @@ t = island.transient {
 ```
 
 - `channel` 使用 Activity 渠道，默认 `default`。`always` 和 `on_demand` 都允许显示，`off` 抑制。全屏等[打扰限制](../design/visual-and-motion.md#33-临时岛)仍生效。预览按 Activity 返回视图。临时岛不进入 Dock、待阅或 Placement，也不触发 `presentation`。
-- `view` 是同时含有 Compact 和 Expanded 内容的表。整个 Compact 用于展开，不能绑定动作。Expanded 沿用 Activity 的档位、控件和[分页](views/navigation.md)。
+- `view` 是同时含有 Compact 和 Expanded 内容的表。整个 Compact 用于展开，不能绑定动作。Expanded 沿用 Activity 的档位、控件和[全幅背景](views/canvas.md#全幅背景)。[分页](views/navigation.md)和[滚动正文](views/content.md#滚动正文)只能选一种。
 - 用户点按胶囊时，宿主向插件投递一次展开事件。在可选的 `on_expand()` 中启动异步请求。关闭事件会取消尚未处理的展开，并优先于积压的按钮和异步结果送达。已启动的请求仍需核对发布和请求身份。
 - 用 `t:update { view = ... }` 整份替换视图，校验失败保留原快照。渠道、强调色、展开和结束回调在首发时指定。每次发布使用独立的局部句柄，关闭后的更新无效。
 - 点外部、按 Esc、切换前台窗口或被抢占、抑制时，宿主调用一次可选的 `on_end()`，可在其中取消请求、释放敏感数据。`t:dismiss()`、同插件再次发布替换和卸载均不触发它，这些路径需自行取消请求。

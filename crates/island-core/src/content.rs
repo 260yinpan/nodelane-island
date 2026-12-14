@@ -26,6 +26,8 @@ pub struct DrawCommand<'a> {
     pub rect: Rect,
     pub radius: f32,
     pub layout_size: Size,
+    /// 只读正文首行相对可视区顶部已滚过的 DIP，尚未应用 scale。
+    pub scroll_y: f32,
     pub opacity: f32,
     pub scale: f32,
     /// 符号的当前字号，或切换到降低动态效果时冻结的文本字号（DIP）。
@@ -104,18 +106,20 @@ struct Handoff {
     source_font_size: Option<f32>,
 }
 
-struct Track {
-    blob: BlobId,
-    owner: Owner,
+pub(crate) struct Track {
+    pub blob: BlobId,
+    pub owner: Owner,
     accent: Color,
-    item: Primitive,
+    pub item: Primitive,
     geom: BoxMotion,
     morph: Preset,
     alpha: Spring,
     scale: Spring,
     blur: Spring, // normalized to the 6 DIP maximum
     font: Spring,
-    progress: Spring,
+    pub progress: Spring,
+    // 正文用 progress 表示相对目标的偏移，避免长文上的绝对坐标弹簧因舍入不能停帧。
+    pub scroll_y: f32,
     scroll_phase: f64,
     samples: Vec<Spring>,
     buffer: Option<Spring>,
@@ -211,6 +215,7 @@ impl Track {
             blur: Spring::with_velocity(blur / 6., 0., 0.),
             font: Spring::new(font_size(&p.paint).unwrap_or_default()),
             progress: Spring::new(value(&p.paint)),
+            scroll_y: 0.,
             scroll_phase: 0.,
             samples: Vec::new(),
             buffer: buffer(&p.paint).map(Spring::new),
@@ -303,7 +308,11 @@ impl Track {
         } else {
             Preset::CONTENT
         };
-        self.progress.advance(dt, preset, Limits::NORMALIZED);
+        if matches!(self.item.paint, Paint::ScrollText(_)) {
+            self.progress.advance(dt, Preset::WHEEL, Limits::DIP);
+        } else {
+            self.progress.advance(dt, preset, Limits::NORMALIZED);
+        }
         if let Some(buffer) = &mut self.buffer {
             buffer.advance(dt, preset, Limits::NORMALIZED);
         }
@@ -437,6 +446,12 @@ pub(crate) struct Content {
 }
 
 impl Content {
+    pub fn scroll(&mut self) -> Option<&mut Track> {
+        self.tracks
+            .iter_mut()
+            .find(|t| t.live && matches!(t.item.paint, Paint::ScrollText(_)))
+    }
+
     /// 返回页结构是否改变，供输入层撤销旧手势。
     fn sync_pager(
         &mut self,
@@ -589,6 +604,14 @@ impl Content {
         })
     }
 
+    pub fn has_background(&self, id: &BlobId) -> bool {
+        matches!(id, BlobId::Expanded(_))
+            && self
+                .tracks
+                .iter()
+                .any(|t| &t.blob == id && t.item.path.slot == Slot::Background)
+    }
+
     pub fn cycle_visible(
         &mut self,
         body: &Body,
@@ -599,7 +622,11 @@ impl Content {
         let mut visible = false;
         for i in 0..self.tracks.len() {
             let t = &self.tracks[i];
-            if t.blob != body.id || t.owner == Owner::Inbox {
+            if t.blob != body.id
+                || t.owner == Owner::Inbox
+                || t.item.path.slot == Slot::Background
+                    && (!t.live || body.presence != Presence::Live || body.hidden.target <= 0.)
+            {
                 continue;
             }
             let period = match &t.item.paint {
@@ -609,7 +636,7 @@ impl Content {
                 {
                     None
                 }
-                Paint::Canvas(c) if c.width > 0. && c.height > 0. && !c.ops.is_empty() => {
+                Paint::Canvas(c) if !c.ops.is_empty() => {
                     let Some(scroll) = c.scroll else { continue };
                     Some(scroll.period_ms)
                 }
@@ -641,7 +668,10 @@ impl Content {
         }
         let (mut rect, scale) = self.sample(t, body, false, false);
         rect.y += page.offset_y;
-        if rect.width <= 0. || rect.height <= 0. {
+        if rect.width <= 0.
+            || rect.height <= 0.
+            || matches!(&t.item.paint, Paint::Canvas(c) if c.scale_to(rect).is_none())
+        {
             return false;
         }
         // 前景端盖可能包住整圆而没包住外接矩形；圆弧还要扣除半个最小线宽。
@@ -674,10 +704,10 @@ impl Content {
             && (t.blur.value > 0.
                 || !self.tracks[i + 1..]
                     .iter()
-                    .any(|front| self.canvas_covers(front, body, rect)))
+                    .any(|front| self.canvas_covers(front, body, rect, t.item.path.slot)))
     }
 
-    fn canvas_covers(&self, t: &Track, body: &Body, rect: Rect) -> bool {
+    fn canvas_covers(&self, t: &Track, body: &Body, rect: Rect, slot: Slot) -> bool {
         let Paint::Canvas(canvas) = &t.item.paint else {
             return false;
         };
@@ -691,14 +721,18 @@ impl Content {
         {
             return false;
         }
-        // 先检查实际裁剪框，留出抗锯齿边缘；再按绘制时的两轴缩放反算局部墨迹。
         let bounds = self.sample(t, body, false, false).0;
+        if canvas.scale_to(bounds).is_none() {
+            return false;
+        }
+        // 背景各层共用同一轮廓裁剪，且始终在正文之后。
+        if t.item.path.slot == Slot::Background {
+            return slot == Slot::Background
+                && covers(&canvas.ops, Rect::new(0., 0., canvas.width, canvas.height));
+        }
+        // 先检查实际裁剪框，留出抗锯齿边缘；再按绘制时的两轴缩放反算局部墨迹。
         let r = rect.outset(1.);
-        if !bounds.contains(r.x, r.y)
-            || !bounds.contains(r.right(), r.bottom())
-            || canvas.width <= 0.
-            || canvas.height <= 0.
-        {
+        if !bounds.contains(r.x, r.y) || !bounds.contains(r.right(), r.bottom()) {
             return false;
         }
         let sx = canvas.width / bounds.width;
@@ -886,6 +920,8 @@ impl Content {
                     !t.seen
                         && t.owner == *owner
                         && t.item.id == p.id
+                        && matches!(t.item.paint, Paint::ScrollText(_))
+                            == matches!(p.paint, Paint::ScrollText(_))
                         && (t.item.page == p.page
                             || into_page && t.item.page.is_none() && t.blob == *blob)
                         && (t.blob == *blob || matches!(owner, Owner::Activity(_)))
@@ -924,9 +960,10 @@ impl Content {
                     };
                     // 只按新文本决定是否直接换字；降低动态效果时也不退回透明度过渡。
                     let instant = changed
-                        && texts.is_some_and(|(_, b)| {
-                            b.text.transition == Some(ContentTransition::Instant)
-                        });
+                        && (matches!(p.paint, Paint::ScrollText(_))
+                            || texts.is_some_and(|(_, b)| {
+                                b.text.transition == Some(ContentTransition::Instant)
+                            }));
                     let (rolling, resize_text) = match texts {
                         Some((a, b)) if !reduced => {
                             let rolling = !a.cells.is_empty()
@@ -1287,7 +1324,7 @@ impl Content {
                 t.scale.snap(1.);
                 t.blur.snap(0.);
                 t.button_scale.snap(1.);
-                if matches!(t.item.paint, Paint::Toggle(_)) {
+                if matches!(t.item.paint, Paint::Toggle(_) | Paint::ScrollText(_)) {
                     t.progress.snap(t.progress.target);
                 }
                 if let Paint::Series(s) = &mut t.item.paint {
@@ -1512,6 +1549,9 @@ impl Content {
 
     /// 屏幕坐标下的墨迹范围和继承按钮、单元变换后的样式缩放。
     fn sample(&self, t: &Track, body: &Body, reduced: bool, hit_test: bool) -> (Rect, f32) {
+        if t.item.path.slot == Slot::Background {
+            return (body.contour(reduced).rect(), 1.);
+        }
         let center = t.center(body, reduced);
         let (_, sx, sy) = body.transform(reduced);
         let local = t.geom.rect();
@@ -1576,9 +1616,10 @@ impl Content {
         mut draw: impl FnMut(DrawCommand<'a>),
     ) {
         let sy = body.transform(reduced).2;
-        let expanding =
-            (!reduced && matches!(body.id, BlobId::Expanded(_)) && !body.geom.settled())
-                .then(|| body.contour(reduced));
+        // 降动效下中断展开会冻结轮廓，退场仍需遮住尚未容纳的文字。
+        let expanding = (matches!(body.id, BlobId::Expanded(_))
+            && (!body.geom.settled() || reduced && body.presence == Presence::Retiring))
+            .then(|| body.contour(reduced));
         // 按 Slot 预留迁移墨迹到目的地的路径；同一 Slot 的叠放仍由视图决定。
         let mut routes = [
             (Slot::Leading, None::<Rect>),
@@ -1586,7 +1627,7 @@ impl Content {
             (Slot::Trailing, None),
             (Slot::Bottom, None),
         ];
-        if expanding.is_some() {
+        if !reduced && expanding.is_some() {
             for t in self
                 .tracks
                 .iter()
@@ -1602,6 +1643,10 @@ impl Content {
             }
         }
         for t in self.tracks.iter().filter(|t| t.blob == body.id) {
+            let background = t.item.path.slot == Slot::Background;
+            if hit_test && background {
+                continue;
+            }
             let Some(page) = self.page_sample(t, body, reduced) else {
                 continue;
             };
@@ -1621,6 +1666,7 @@ impl Content {
             // 未迁移的字形随真实轮廓的内侧余量淡入淡出，底面仍按原有弹簧显现。
             let mut covered = true;
             if let Some(contour) = expanding
+                && !background
                 && !t.migrating
                 && page.clip.is_none()
             {
@@ -1637,7 +1683,10 @@ impl Content {
                         coverage = coverage.min(crate::geometry::smoothstep(4., 12., gap));
                     }
                 }
-                if matches!(t.item.paint, Paint::Text(_) | Paint::Symbol(_)) {
+                if matches!(
+                    t.item.paint,
+                    Paint::Text(_) | Paint::ScrollText(_) | Paint::Symbol(_)
+                ) {
                     alpha *= coverage;
                     if alpha <= 0. {
                         continue;
@@ -1679,6 +1728,7 @@ impl Content {
                 _ => (None, 1., scale),
             };
             let visible = page.interactive
+                && !background
                 && has_area
                 && t.live
                 && t.handoff.is_none()
@@ -1706,14 +1756,24 @@ impl Content {
                 // 只看本行，避免同岛的进度、悬停等无关动效让静止文字来回变糊。
                 baseline_stable: ink_scale == 1.
                     && !t.migrating
+                    && (!matches!(t.item.paint, Paint::ScrollText(_)) || t.progress.is_settled())
                     && page.clip.is_none()
                     && t.geom.y.is_settled()
                     && body.raster_y_stable,
                 blur: t.blur.value.clamp(0., 1.) * 6.,
                 layout_size: Size::new(
-                    t.item.rect.width * type_ratio,
+                    if matches!(t.item.paint, Paint::ScrollText(_)) {
+                        t.item.rect.width - crate::layout::SCROLL_GUTTER
+                    } else {
+                        t.item.rect.width * type_ratio
+                    },
                     t.item.rect.height * type_ratio,
                 ),
+                scroll_y: if let Paint::ScrollText(run) = &t.item.paint {
+                    (t.scroll_y + t.progress.value).clamp(0., run.max_scroll(t.item.rect.height))
+                } else {
+                    0.
+                },
                 progress: match t.item.paint {
                     Paint::PageIndicator { index: None, .. } if t.live => {
                         self.pager.as_ref().map(Pager::progress)

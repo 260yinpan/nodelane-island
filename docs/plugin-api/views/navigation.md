@@ -4,7 +4,7 @@
 
 ## 分页
 
-每个 Activity 或 Transient 最多一个分页器，直接放在 Expanded 的一个 Slot 根部。提供 1–8 个有内容的 View。S 没有 `bottom`，Alert 不支持分页。
+每个 Activity 或 Transient 最多一个分页器，直接放在 Expanded 的一个 Slot 根部。提供 1–8 个有内容的 View。S 没有 `bottom`，Alert 不支持分页。同一展开体中的分页器与[滚动正文](content.md#滚动正文)互斥。
 
 ```lua
 local ui = island.ui

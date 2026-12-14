@@ -909,7 +909,7 @@ fn decorative_arcs_stay_behind_the_expansion_and_outside_its_hits() -> Result<()
     for (depth, reveal) in [(1, 1.), (2, 0.5), (2, 1.)] {
         frame.blobs[i].stack_depth = depth;
         frame.blobs[i].stack_reveal = reveal;
-        let c = Constants::from_cluster(&frame, &frame.clusters[0], d.scale, origin);
+        let c = Constants::from_cluster(&frame, &frame.clusters[0], d.scale, origin, &d.stage);
         d.gpu.paint(&d.stage, 0, surface, &c, None)?;
         let image = d.gpu.capture(d.extent)?;
         let bottom = 6. * f32::from(depth) * reveal;
@@ -964,7 +964,7 @@ fn bridge_blends_prominent_stroke_and_opacity_with_the_same_smooth_min_weight() 
         for (&j, a) in ids.iter().zip(opacity) {
             frame.blobs[j].opacity = a;
         }
-        let constants = Constants::from_cluster(&frame, c, d.scale, origin);
+        let constants = Constants::from_cluster(&frame, c, d.scale, origin, &d.stage);
         d.gpu.paint(&d.stage, 0, index, &constants, None)?;
         let image = d.gpu.capture(d.extent)?;
         assert!(

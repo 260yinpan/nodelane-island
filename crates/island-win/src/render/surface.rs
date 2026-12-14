@@ -1,5 +1,6 @@
 use super::{Layers, created};
 use island_core::{
+    Stage, TextMeasurer,
     geometry::Contour,
     scene::{BlobId, Cluster, FocusRing, Frame, MAX_CLUSTER_BLOBS},
     view::{Color, Rect},
@@ -31,7 +32,7 @@ pub(super) struct Blob {
     bottom: f32,
     key: [f32; 3],
     contact: [f32; 3],
-    focus_width: f32,
+    pub background: u32,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -61,13 +62,22 @@ pub(super) struct Constants {
     stack_slot: u32,
     stack_depth: u32,
     stack_step: [f32; 2],
+    pub layers: u32,
+    focus_width: f32,
+    _padding: [u32; 2],
     pub blobs: [Blob; MAX_CLUSTER_BLOBS],
     edges: [Edge; MAX_CLUSTER_BLOBS - 1],
 }
-const _: () = assert!(size_of::<Constants>() == 32 + 8 * 80 + 7 * 16);
+const _: () = assert!(size_of::<Constants>() == 48 + 8 * 80 + 7 * 16);
 
 impl Constants {
-    pub fn from_cluster(frame: &Frame, c: &Cluster, scale: f32, offset: (f32, f32)) -> Self {
+    pub fn from_cluster(
+        frame: &Frame,
+        c: &Cluster,
+        scale: f32,
+        offset: (f32, f32),
+        stage: &Stage<impl TextMeasurer>,
+    ) -> Self {
         let mut result = Self {
             count: c.blobs().len() as u32,
             ..Default::default()
@@ -94,8 +104,13 @@ impl Constants {
             }
             result.groups += 1;
         }
+        result.layers = result.groups;
         for (slot, &i) in c.blobs().iter().enumerate() {
             let b = &frame.blobs[i];
+            // 前景共用液桥分量。背景逐 Blob 追加切片，0 表示没有背景。
+            let has_background = stage.has_background(&b.id);
+            let background = if has_background { result.layers } else { 0 };
+            result.layers += u32::from(has_background);
             let contour = b.contour;
             let shape = contour.blob;
             if b.stack_depth != 0 && b.stack_reveal > 0. {
@@ -126,7 +141,7 @@ impl Constants {
                 bottom: b.stroke_alpha.1,
                 key: shadow(b.shadows.key),
                 contact: shadow(b.shadows.contact),
-                focus_width: 0.,
+                background,
             };
         }
         for (slot, e) in result.edges.iter_mut().zip(c.folds()) {
@@ -146,6 +161,7 @@ impl Constants {
         let ink = Color::TEXT_PRIMARY;
         let mut result = Self {
             pass: Pass::FocusRing,
+            focus_width: ring.width * scale,
             ..Default::default()
         };
         result.blobs[0] = Blob {
@@ -154,7 +170,6 @@ impl Constants {
             radius: c.blob.radius * scale,
             exponent: c.blob.exponent,
             stroke: [ink.r, ink.g, ink.b, ink.a].map(|v| f32::from(v) / 255.),
-            focus_width: ring.width * scale,
             opacity: ring.opacity,
             ..Default::default()
         };
@@ -165,6 +180,7 @@ impl Constants {
         let mut result = Self {
             pass: Pass::Menu,
             groups: 1,
+            layers: 1,
             ..Default::default()
         };
         result.blobs[0].opacity = opacity;
@@ -344,22 +360,22 @@ impl Surface {
         &mut self,
         device: &ID3D11Device,
         dc: &ID2D1DeviceContext,
-        groups: u32,
+        layer_count: u32,
         scale: f32,
         #[cfg(any(test, debug_assertions, feature = "dev-tools"))] capture: bool,
     ) -> Result<&Buffers> {
         if self
             .buffers
             .as_ref()
-            .is_none_or(|b| b.layers.as_ref().map_or(0, |l| l.groups) < groups)
+            .is_none_or(|b| b.layers.as_ref().map_or(0, |l| l.count) < layer_count)
         {
             // SAFETY: Buffer zero and the RTV belong to the current bucket. Only
             // diagnostic renderers allocate a CPU-readable copy before each flip.
             unsafe {
                 let back: ID3D11Texture2D = self.chain.GetBuffer(0)?;
                 let output = created(|out| device.CreateRenderTargetView(&back, None, Some(out)))?;
-                let layers = (groups > 0)
-                    .then(|| Layers::new(device, dc, self.size, groups, scale))
+                let layers = (layer_count > 0)
+                    .then(|| Layers::new(device, dc, self.size, layer_count, scale))
                     .transpose()?;
                 #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
                 let readback = if capture {

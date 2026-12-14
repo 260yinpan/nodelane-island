@@ -9,7 +9,7 @@ use super::{
 use island_core::{
     DrawCommand,
     geometry::Point,
-    layout::{Paint, segmented_cell},
+    layout::{Paint, SCROLL_GUTTER, segmented_cell},
     scene::{MAX_CLUSTER_BLOBS, MenuSnapshot},
     view::{
         Color, DecodedImage, ImageFit, Rect, Ring, Series, SeriesKind, Size, TextSpan, TextStyle,
@@ -53,6 +53,14 @@ fn text_options(stable: bool) -> D2D1_DRAW_TEXT_OPTIONS {
     } else {
         D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_NO_SNAP
     }
+}
+
+fn text_color(style: TextStyle, color: Option<Color>) -> Color {
+    color.unwrap_or(match style {
+        TextStyle::Subtitle => Color::TEXT_SECONDARY,
+        TextStyle::Caption => Color::TEXT_TERTIARY,
+        _ => Color::TEXT_PRIMARY,
+    })
 }
 
 fn rect(r: Rect) -> D2D_RECT_F {
@@ -115,9 +123,9 @@ fn props(scale: f32, options: D2D1_BITMAP_OPTIONS) -> D2D1_BITMAP_PROPERTIES1 {
 
 pub(super) struct Layers {
     pub view: ID3D11ShaderResourceView,
-    pub groups: u32,
-    // 每个连通分量至少占一个 Blob，换桶时只重建 GPU 资源，不再为目标列表分配堆内存。
-    pub(super) targets: [Option<ID2D1Bitmap1>; MAX_CLUSTER_BLOBS],
+    pub count: u32,
+    // 每个分量共用一张前景，每个 Blob 至多一张背景。换桶只重建 GPU 资源。
+    pub(super) targets: [Option<ID2D1Bitmap1>; 2 * MAX_CLUSTER_BLOBS],
     pub(super) scratch: OnceCell<ID2D1Bitmap1>,
 }
 
@@ -142,10 +150,10 @@ impl Layers {
         Ok(self.scratch.get_or_init(|| bitmap))
     }
 
-    pub fn target(&self, group: usize) -> &ID2D1Bitmap1 {
-        self.targets[group]
+    pub fn target(&self, layer: usize) -> &ID2D1Bitmap1 {
+        self.targets[layer]
             .as_ref()
-            .expect("内容层已按簇的分量数创建")
+            .expect("纹理数组已包含所需的前景和背景")
     }
 
     pub fn new(
@@ -196,7 +204,7 @@ impl Layers {
                 )
             })?;
             let resource: IDXGIResource1 = texture.cast()?;
-            let mut targets = [const { None }; MAX_CLUSTER_BLOBS];
+            let mut targets = [const { None }; 2 * MAX_CLUSTER_BLOBS];
             for (i, target) in targets[..count as usize].iter_mut().enumerate() {
                 *target = Some(dc.CreateBitmapFromDxgiSurface(
                     &resource.CreateSubresourceSurface(i as u32)?,
@@ -208,7 +216,7 @@ impl Layers {
             }
             Ok(Self {
                 view,
-                groups: count,
+                count,
                 targets,
                 scratch: OnceCell::new(),
             })
@@ -584,12 +592,7 @@ impl Painter {
                     };
                     let y = r.center().1 - c.scale * entry.size.height * 0.5;
                     let origin = text_origin(x, y, c.scale);
-                    let default = match run.text.style {
-                        TextStyle::Subtitle => Color::TEXT_SECONDARY,
-                        TextStyle::Caption => Color::TEXT_TERTIARY,
-                        _ => Color::TEXT_PRIMARY,
-                    };
-                    let foreground = run.text.color.unwrap_or(default);
+                    let foreground = text_color(run.text.style, run.text.color);
                     if !run.text.spans.is_empty() && entry.ink.is_none() {
                         entry.ink = Some(Box::new(TextInk::new(
                             &dc,
@@ -633,6 +636,47 @@ impl Painter {
                     );
                     if clip {
                         dc.PopAxisAlignedClip();
+                    }
+                }
+                Paint::ScrollText(run) => {
+                    let rows = self.layouts.scroll_rows(run)?;
+                    let Size { width, height } = c.layout_size;
+                    let line = run.style.metrics().line_height;
+                    let total = line * run.lines.len() as f32;
+                    let origin = text_origin(
+                        r.center().0 - (width + SCROLL_GUTTER) * c.scale * 0.5,
+                        r.center().1 - height * c.scale * 0.5,
+                        c.scale,
+                    );
+                    let bounds = Rect::new(origin.X, origin.Y, width, height);
+                    dc.PushAxisAlignedClip(&rect(bounds), D2D1_ANTIALIAS_MODE_ALIASED);
+                    let ink = self.ink(text_color(run.style, run.color), c.opacity);
+                    for (i, layout) in rows.iter() {
+                        let y = *i as f32 * line - c.scroll_y;
+                        if y < height && y + line > 0. {
+                            dc.DrawTextLayout(
+                                Vector2::new(origin.X, origin.Y + y),
+                                layout,
+                                ink,
+                                text_options(c.baseline_stable)
+                                    | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                            );
+                        }
+                    }
+                    dc.PopAxisAlignedClip();
+                    if total > height {
+                        let h = (height * height / total).max(16.).min(height);
+                        let t = (c.scroll_y / (total - height)).clamp(0., 1.);
+                        let thumb = Rect::new(
+                            bounds.right() + SCROLL_GUTTER - 3.,
+                            bounds.y + t * (height - h),
+                            3.,
+                            h,
+                        );
+                        dc.FillRoundedRectangle(
+                            &rounded(thumb, 1.5),
+                            self.ink(Color::TEXT_TERTIARY, c.opacity),
+                        );
                     }
                 }
                 Paint::Symbol(s) => {
@@ -899,8 +943,11 @@ impl Painter {
                     self.ring(ring, c, r)?;
                 }
                 Paint::Series(s) => self.series(s, c, r),
-                Paint::Canvas(canvas) if canvas.width > 0. && canvas.height > 0. => {
-                    let scale = Matrix3x2::scale(r.width / canvas.width, r.height / canvas.height);
+                Paint::Canvas(canvas) => {
+                    let Some((sx, sy)) = canvas.scale_to(r) else {
+                        return Ok(());
+                    };
+                    let scale = Matrix3x2::scale(sx, sy);
                     let bounds = Rect::new(0., 0., canvas.width, canvas.height);
                     let mut tile = |x, y| {
                         dc.SetTransform(&(scale * Matrix3x2::translation(x, y)));
@@ -926,7 +973,6 @@ impl Painter {
                     dc.SetTransform(&Matrix3x2::identity());
                     result?;
                 }
-                Paint::Canvas(_) => {}
             }
             Ok(())
         }

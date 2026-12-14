@@ -78,6 +78,86 @@ fn pins_the_capsule_and_expansion_on_the_same_side_without_moving_the_dock() {
 }
 
 #[test]
+fn reduced_expansion_keeps_new_labels_and_actions_inside_the_moving_contour() {
+    const CARD: BlobId = BlobId::Expanded(Anchor::Dock);
+    let work = viewport().work;
+    let bottom = Point::new(work.right(), work.bottom());
+    for (point, close_at) in [
+        (work.midpoint(), 1),
+        (Point::new(work.right(), work.y), 2),
+        (bottom, 3),
+        (Point::new(work.x, work.y), 6),
+        (bottom, 32),
+    ] {
+        let (mut h, mut child) = (Host::new(true), Host::new(false));
+        let mut a = snapshot("a", 1);
+        a.views.compact_leading = Some(View::text("译", TextStyle::Label).key("mark"));
+        a.views.expanded.size = ExpandedSize::S;
+        a.views.expanded.leading = Some(View::text("译", TextStyle::Title).key("mark"));
+        a.views.expanded.trailing = Some(View::button(View::symbol("Copy")));
+        h.input(Input::Command(HostCommand::Transient(Box::new(a.clone()))));
+        assert!(sync(&mut h, &mut child, point));
+        child.ticks(140);
+        let chip = child.blob(&BlobId::Anchor(Anchor::Dock)).contour.rect();
+        child.click(chip.midpoint());
+        assert!(sync(&mut h, &mut child, point));
+        let mut shown = std::collections::HashMap::new();
+        for frame in 1..=close_at {
+            if frame == 3 && point == bottom {
+                a.views.expanded.size = ExpandedSize::Xl;
+                let update = HostCommand::UpdateTransient(Box::new(a.clone()));
+                h.input(Input::Command(update));
+                assert!(sync(&mut h, &mut child, point));
+            }
+            child.now += Duration::from_millis(16);
+            child.stage.advance(0.016, child.now);
+            let contour = child.blob(&CARD).contour;
+            let card = contour.rect().outset(0.01);
+            assert!(card.contains(chip.x, chip.y) && card.contains(chip.right(), chip.bottom()));
+            child.stage.draw_commands(|c| {
+                if *c.blob == CARD
+                    && (matches!(c.paint, Paint::Text(_) | Paint::Symbol(_))
+                        || c.interactive && matches!(c.paint, Paint::Button(_)))
+                {
+                    for x in [c.rect.x, c.rect.right()] {
+                        for y in [c.rect.y, c.rect.bottom()] {
+                            assert!(contour.sdf(Point::new(x, y)) <= 0.);
+                        }
+                    }
+                    if frame == close_at {
+                        assert!(frame != 32 || c.opacity > 0.99);
+                        shown.insert(c.node.clone(), c.rect);
+                    }
+                }
+            });
+        }
+        if close_at == 32 {
+            assert_eq!(shown.len(), 4);
+            assert_eq!(child.ticks(10), 0);
+        }
+        let rest = child.blob(&CARD).contour;
+        child.input(if close_at == 1 {
+            Input::Key(NavigationKey::Escape)
+        } else {
+            Input::OutsideDown
+        });
+        for _ in 0..120 {
+            child.tick();
+            for card in child.stage.frame().blobs.iter().filter(|b| b.id == CARD) {
+                assert_eq!(card.contour, rest);
+            }
+            child.stage.draw_commands(|c| {
+                if *c.blob == CARD && matches!(c.paint, Paint::Text(_) | Paint::Symbol(_)) {
+                    assert_eq!(shown.get(c.node), Some(&c.rect));
+                }
+            });
+        }
+        assert!(child.stage.frame().blobs.is_empty());
+        assert_eq!(child.ticks(10), 0);
+    }
+}
+
+#[test]
 fn a_short_first_view_grows_upwards_in_place_when_the_result_arrives() {
     let (mut h, mut child) = (Host::new(false), Host::new(false));
     let point = Point::new(720., viewport().work.bottom() - 170.);

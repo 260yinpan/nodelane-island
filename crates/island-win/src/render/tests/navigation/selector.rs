@@ -28,7 +28,7 @@ fn timer(name: &str) -> ActivityViews {
             leading: Some(View::ring(0.75, Some(Color::SEMANTIC_WARNING))),
             center: Some(View::text(name, TextStyle::Title).key("name")),
             trailing: Some(View::text("25:00", TextStyle::Metric).key("remaining")),
-            bottom: None,
+            ..Default::default()
         },
         ..Default::default()
     }

@@ -502,8 +502,13 @@ impl<M: TextMeasurer> Stage<M> {
                 let down = matches!(key, NavigationKey::Down | NavigationKey::PageDown);
                 if self.inbox_open() {
                     self.scroll_inbox(down);
-                } else {
+                } else if self.has_pages() {
                     self.turn_page(down);
+                } else {
+                    self.scroll_by(
+                        if down { 1. } else { -1. },
+                        matches!(key, NavigationKey::PageUp | NavigationKey::PageDown),
+                    );
                 }
             }
         }

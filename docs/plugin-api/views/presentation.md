@@ -19,6 +19,8 @@ island.activity {
 
 `p.activity` 和 `p.alert` 接收 `size, icon, color, title`，可加 `background, subtitle, compact_title, status, trailing, bottom`。`status` 放在 Compact 右侧，`trailing` 和 `bottom` 属于 Expanded。Activity 还提供 Minimal。
 
+模板参数 `background` 是图标底色。若要添加[全幅背景](canvas.md#全幅背景)，在返回视图前给模板结果赋值，例如 `views.expanded.background = sky`。
+
 任意 Slot 都能替换。也可直接使用 `p.color`、`p.gap`、`p.size` 令牌和下列构件：
 
 - `p.badge(icon, tint, key?, background?)`：带底色的符号，默认底色取 `tint` 透明度的 20%。

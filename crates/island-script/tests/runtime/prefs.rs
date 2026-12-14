@@ -677,8 +677,9 @@ fn preview_returns_real_activity_and_alert_slots_without_mounting_a_page_or_publ
                 if r.channel == "no-view" then return nil end
                 if r.channel == "bad" then error("private-preview: C++ exception") end
                 if r.channel == "empty" then return { view = {} } end
-                if r.channel == "blank" then
-                    return { view = { compact = { leading = ui.text("peek") }, expanded = { center = ui.hstack {} } } }
+                if r.channel == "blank" or r.channel == "reader" then
+                    local bottom = r.channel == "reader" and ui.scroll_text("长文", {key="body"}) or ui.hstack {}
+                    return { view = { compact = { leading = ui.text("peek") }, expanded = { bottom = bottom } } }
                 end
                 if r.channel == "invalid" then return { view = { minimal = "fake" } } end
                 if r.kind == "activity" then
@@ -731,22 +732,25 @@ fn preview_returns_real_activity_and_alert_slots_without_mounting_a_page_or_publ
     for channel in ["bad", "empty", "invalid"] {
         assert_eq!(preview(activity(channel)), unavailable);
     }
-    assert_eq!(
-        preview(PreviewRequest::Alert {
-            channel: "blank".into(),
-            level: InterruptionLevel::Peek,
-        }),
-        unavailable
-    );
+    assert!(preview(activity("reader")).is_ok());
+    for channel in ["blank", "reader"] {
+        assert_eq!(
+            preview(PreviewRequest::Alert {
+                channel: channel.into(),
+                level: InterruptionLevel::Peek,
+            }),
+            unavailable
+        );
+    }
     assert_eq!(preview(activity("now")).unwrap().accent, playing.accent);
     assert!(host.try_recv().is_none(), "预览失败不应打扰桌面");
     let info = &host.diagnostics().plugins[0];
     assert_eq!(info.health, PluginHealth::Running);
-    assert_eq!(info.recent_log.len(), 4);
+    assert_eq!(info.recent_log.len(), 5);
     for (entry, kind) in info
         .recent_log
         .iter()
-        .zip(["Activity", "Activity", "Activity", "Alert"])
+        .zip(["Activity", "Activity", "Activity", "Alert", "Alert"])
     {
         assert_eq!(entry.level, island_script::LogLevel::Warning);
         assert!(entry.message.contains(kind) && entry.message.contains("预览失败"));

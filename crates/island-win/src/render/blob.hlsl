@@ -4,13 +4,16 @@ struct Blob {
     uint layer;
     float4 stroke;               // RGB and top alpha
     float bottom, key_y, key_sigma, key_alpha;
-    float contact_y, contact_sigma, contact_alpha, focus_width;
+    float contact_y, contact_sigma, contact_alpha;
+    uint background;
 };
 struct Coupling { uint a, b; float k; uint layer; };
 cbuffer Scene : register(b0) {
     uint count, groups, links, raster_pass;
     uint stack_slot, stack_depth;
     float2 stack_step;
+    uint layers;
+    float focus_width;
     Blob blobs[8];
     Coupling edges[7];
 };
@@ -70,7 +73,7 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
     if (raster_pass == FOCUS_RING) {
         Blob ring = blobs[0];
         float d = distance_px(contour(position.xy - ring.center, ring));
-        float alpha = coverage(abs(d) - ring.focus_width * 0.5) * ring.opacity * ring.stroke.a;
+        float alpha = coverage(abs(d) - focus_width * 0.5) * ring.opacity * ring.stroke.a;
         return float4(ring.stroke.rgb, 1) * alpha;
     }
     if (raster_pass == MENU) {
@@ -83,13 +86,27 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
     [loop] for (uint group=0; group<groups; ++group) {
         float nearest=1e20, opacity=0, base=0, shade=0;
         float3 stroke=0, field=0;
+        float3 decor=0;
+        float occupied=0;
         [loop] for (uint i=0; i<count; ++i) {
             Blob b = blobs[i];
             if (b.layer != group) continue;
             float2 p = position.xy - b.center;
             float3 d = contour(p,b);
             distances[i] = d;
-            float individual = coverage(distance_px(d))*b.opacity;
+            float local_d = distance_px(d);
+            float individual = coverage(local_d)*b.opacity;
+            // 只在所属 Blob 内侧铺底，避让共用液桥的锚点和单物理像素描边。
+            [branch] if (layers > groups) {
+                if (b.background == 0) {
+                    occupied = max(occupied, individual);
+                } else {
+                    float4 bg = content.Load(int4(position.xy, b.background, 0));
+                    // 各画布已有动效透明度，多层叠加后仍不能超出底面的预乘上限。
+                    float mask = coverage(local_d + 1) * min(1, b.opacity / max(bg.a, 1e-4));
+                    decor = bg.rgb*mask + decor*(1-individual);
+                }
+            }
             base = individual + base*(1-individual);
             float key = shadow(contour(p-float2(0,b.key_y),b),b.key_sigma)*b.key_alpha;
             float contact = shadow(contour(p-float2(0,b.contact_y),b),b.contact_sigma)*b.contact_alpha;
@@ -125,7 +142,8 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
         float rim = cover-coverage(d+1);
         // 内容已带自身动效的透明度，包括锚点被吸收时的淡出。
         float ink_a = ink.a*cover;
-        float4 layer = float4(ink.rgb*cover + stroke*rim*(1-ink_a), ink_a + fill*(1-ink_a));
+        float3 surface = stroke*rim + decor*(1-occupied);
+        float4 layer = float4(ink.rgb*cover + surface*(1-ink_a), ink_a + fill*(1-ink_a));
         [branch] if (stack_depth > 0 && blobs[stack_slot].layer == group && cover < 1) {
             Blob front = blobs[stack_slot];
             float2 p = position.xy - front.center;

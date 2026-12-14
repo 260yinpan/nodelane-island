@@ -10,6 +10,7 @@ mod parking;
 mod pointer;
 mod presentations;
 pub mod preview;
+mod scroll;
 mod segments;
 mod selector;
 mod slider;
@@ -302,6 +303,9 @@ pub struct Stage<M> {
     pressed: Option<Press>,
     button_press: Option<ButtonPress>,
     slider: Option<SliderCapture>,
+    scroll_drag: Option<(f32, f32)>,
+    bookmark: Option<scroll::Bookmark>,
+    pending_scroll: Option<scroll::Pending>,
     drag: Option<Drag>,
     menu: Option<Menu>,
     inbox: inbox::Inbox,
@@ -356,6 +360,9 @@ impl<M: TextMeasurer> Stage<M> {
             pressed: None,
             button_press: None,
             slider: None,
+            scroll_drag: None,
+            bookmark: None,
+            pending_scroll: None,
             drag: None,
             menu: None,
             inbox: inbox::Inbox::default(),
@@ -423,6 +430,10 @@ impl<M: TextMeasurer> Stage<M> {
         self.pressed.is_some()
             || self.capturing()
             || self.menu.as_ref().is_some_and(Menu::pointer_pressed)
+    }
+    /// 退场中的背景仍需独立裁剪，直至最后一层淡出。
+    pub fn has_background(&self, id: &BlobId) -> bool {
+        self.content.has_background(id)
     }
     pub fn draw_commands<'a>(&'a self, mut draw: impl FnMut(DrawCommand<'a>)) {
         for b in &self.frame.blobs {
@@ -636,14 +647,17 @@ impl<M: TextMeasurer> Stage<M> {
             }
             Input::Wheel { point, delta } => {
                 self.pointer_move(point);
-                // 展开体只吞掉落在自身的滚轮。先节流再累积，避免被忽略的半格抵消下一格。
-                if now >= self.wheel_at
-                    && !self.capturing()
-                    && self.pressed.is_none()
+                let free = !self.capturing() && self.pressed.is_none();
+                // 精密滚轮按真实增量阅读，不能用切岛的节流和半格余量。
+                if free && self.scroll_at(point).is_some() {
+                    self.scroll_by(-(delta as f32) / 120. * 3., false);
+                } else if free
+                    && now >= self.wheel_at
                     && self.arbiter.allows_anchor_click()
                     && let Some(blob) = self.hover.as_ref().map(|h| h.blob)
                     && (matches!(blob, BlobId::Anchor(_)) || self.inbox_open() || self.has_pages())
                 {
+                    // 展开体只吞掉落在自身的滚轮。先节流再累积，避免被忽略的半格抵消下一格。
                     self.wheel_delta += i64::from(delta);
                     if self.wheel_delta.abs() >= 120 {
                         let reverse = self.wheel_delta < 0;
@@ -752,6 +766,7 @@ impl<M: TextMeasurer> Stage<M> {
 
     pub fn next_deadline(&self) -> Option<Duration> {
         [
+            self.pending_scroll.as_ref().map(|_| self.now),
             self.arbiter.next_deadline(),
             self.button_press.as_ref().and_then(|p| p.next),
             self.animation_start().filter(|at| *at > self.now),
@@ -801,6 +816,10 @@ impl<M: TextMeasurer> Stage<M> {
     pub fn expire(&mut self, now: Duration) {
         self.expire_scene(now);
         self.expire_button(None);
+        // 远跳只在消息泵有工作时补一段，不能让帧采样触发排版。
+        if let Some(pending) = self.pending_scroll.take() {
+            self.position_scroll(pending.target, false);
+        }
     }
 
     fn expire_scene(&mut self, now: Duration) {
@@ -947,7 +966,8 @@ impl<M: TextMeasurer> Stage<M> {
     /// Returns true exactly when the host has a frame to present. No allocation or
     /// text measurement is needed to sample a frame of an established animation.
     pub fn advance(&mut self, dt: f32, now: Duration) -> bool {
-        self.expire(now);
+        self.expire_scene(now);
+        self.expire_button(None);
         if !self.dirty && self.is_settled() {
             return false;
         }
@@ -989,6 +1009,17 @@ impl<M: TextMeasurer> Stage<M> {
                 slot.geom.hold_horizontal(waiting);
             }
             b.advance(dt, self.reduced, self.now, fading_ink);
+            // 降动效的宽高弹簧可能先触及限速，按实时尺寸贴边，避免旧胶囊从展开体后露出。
+            if self.reduced
+                && let Some((_, origin)) = self.pin
+                && matches!(b.id, BlobId::Expanded(_))
+                && !b.geom.settled()
+            {
+                let size = Size::new(b.geom.width.value, b.geom.height.value);
+                let center = transient::place(self.viewport, origin, size).midpoint();
+                b.geom.x.value = center.x;
+                b.geom.y.value = center.y;
+            }
         }
         self.content
             .advance(dt, self.now, self.reduced, &self.bodies, departure);

@@ -39,7 +39,7 @@ Header 放在入口代码前的第一个块注释里。宿主在执行 Lua 前�
 
 可选字段：
 
-- `@min_host` 指定最低宿主版本，格式同 `@version`。商店按它和 `@api` 判断兼容性。依赖[临时岛](publication.md#transient)或[画布循环滚动](views/canvas.md#循环滚动)时填 `@min_host 0.2.0`，保留 `@api 1`。
+- `@min_host` 指定最低宿主版本，格式同 `@version`。商店按它和 `@api` 判断兼容性。[临时岛](publication.md#transient)和[循环滚动](views/canvas.md#循环滚动)要求 `0.2.0`，[全幅背景](views/canvas.md#全幅背景)和[滚动正文](views/content.md#滚动正文)要求 `0.3.0`。取最高要求，保留 `@api 1`。
 - `@description`、`@author`、`@tags`：描述、署名、空格分隔的标签。
 - `@icon`：`ui.symbol` 语义名、单个 UTF-8 码位或插件内相对图片路径。
 - `@license`、`@source`：SPDX 许可表达式、HTTPS 仓库链接。

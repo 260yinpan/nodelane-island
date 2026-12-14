@@ -49,6 +49,12 @@ _Avoid_: 模式、布局、尺寸
 **Expanded**:
 **Activity** 或 **Transient** 由用户点按展开，**Alert** 按打扰等级展开。**展开体**提供 leading、trailing、center、bottom 四个 **Slot**。Activity 和 Transient 可选 S / M / L / XL，banner 可选 S / M / L，prominent 固定使用 XL。
 
+**全幅背景**
+铺满**展开体**内轮廓的一层或多层装饰画布。它位于四个 **Slot** 的下方，不占布局空间，不接收输入。
+
+**滚动正文**
+在 **Activity** 或 **Transient** 的 bottom **Slot** 内由用户纵向滚动的只读纯文本。宿主按文档 **Key** 记录本次展开期间的阅读位置。
+
 **锚点（Anchor）**:
 展开时与**展开体**以常驻**液桥**相连的胶囊 **Blob**（被单击单元所在的 Blob，或 Alert 所附着的 Dock）；仅含单单元且元素全部迁走时并入展开体，含多单元时其余单元保留在锚点内、锚点不并入。工作区上下空间均不足时 Detached 锚点可临时下移。
 _Avoid_: 标题栏、头部、把手

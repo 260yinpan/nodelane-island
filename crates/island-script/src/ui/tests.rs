@@ -1067,7 +1067,7 @@ fn slider_and_toggle_actions_expire_when_the_same_key_becomes_read_only() -> Res
 }
 
 #[test]
-fn pager_limits_and_scope_are_checked_before_publication() -> Result<()> {
+fn pager_and_scroll_text_limits_are_checked_before_publication() -> Result<()> {
     let lua = vm()?;
     lua.load(
         r#"
@@ -1084,6 +1084,15 @@ fn pager_limits_and_scope_are_checked_before_publication() -> Result<()> {
         assert(not pcall(ui.page_indicator, 1.00000001, 2))
         assert(not pcall(ui.page_indicator, 2, 3.5))
         assert(not pcall(ui.page_indicator, 1, 9))
+        for _, bad in ipairs({false, 1, {}, "\255"}) do
+            assert(not pcall(ui.scroll_text, bad, {key="body"}))
+        end
+        assert(not pcall(ui.scroll_text, "x"))
+        for _, opts in ipairs({
+            {}, {key="x", lines=1}, {key="x", truncate="head"}, {key="x", transition="none"},
+            {key="x", style="unknown"}, {key="x", color="red"}, {key="x", opacity=0/0},
+        }) do assert(not pcall(ui.scroll_text, "x", opts)) end
+        body = ui.scroll_text("正文", {key="body"})
     "#,
     )
     .exec()?;
@@ -1095,6 +1104,14 @@ fn pager_limits_and_scope_are_checked_before_publication() -> Result<()> {
         "{expanded={center=full,bottom=full}}",
         "{expanded={center=ui.pager{full}}}",
         "{expanded={bottom=ui.pager{ui.text(''),ui.text('next')}}}",
+        "{minimal=body}",
+        "{compact={trailing=body}}",
+        "{expanded={center=body}}",
+        "{expanded={size='s',bottom=body}}",
+        "{expanded={bottom=ui.hstack{body}}}",
+        "{expanded={bottom=ui.pager{body}}}",
+        "{expanded={leading=full,bottom=body}}",
+        "{expanded={trailing=ui.text('x',{key='body'}),bottom=body}}",
     ] {
         assert!(views(lua.load(bad).eval()?).is_err(), "{bad}");
     }
@@ -1128,6 +1145,7 @@ fn pager_open_from_snapshots_only_string_keys_and_values() -> Result<()> {
             for _, bad in ipairs({false, 1, {}, "", "  ", "a\0b", "\0list\0row", "\255"}) do
                 assert(not pcall(ui.pager, {open_from={[bad]="detail"}, page}))
                 assert(not pcall(ui.pager, {open_from={dial=bad}, page}))
+                assert(not pcall(ui.scroll_text, "x", {key=bad}))
             end
             local routes = {dial="detail", ["dial:pct"]="detail", other="missing"}
             local pager = ui.pager{open_from=routes, page}

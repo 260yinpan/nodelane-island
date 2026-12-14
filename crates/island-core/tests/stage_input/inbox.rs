@@ -482,6 +482,7 @@ fn more_and_pending_alerts_keep_distinct_entries_and_yield_to_a_transient() {
     }
     let mut a = message("sample", "pending");
     a.views.expanded.leading = Some(super::progress::scrolling(true, 800));
+    a.views.expanded.background = Some(super::progress::scrolling(false, 800));
     publish(&mut h, a);
     h.ticks(300);
     let more = |h: &Host| {
@@ -511,8 +512,10 @@ fn more_and_pending_alerts_keep_distinct_entries_and_yield_to_a_transient() {
     h.stage.draw_commands(|c| {
         if *c.owner == Owner::Inbox
             && *c.blob == CARD
-            && matches!(c.paint, Paint::Canvas(canvas) if canvas.scroll.is_some())
+            && let Paint::Canvas(canvas) = c.paint
+            && let Some(scroll) = canvas.scroll
         {
+            assert!(scroll.vertical, "装饰背景不能被收进待阅正文");
             frozen = true;
             assert_eq!(c.phase, 0.);
         }

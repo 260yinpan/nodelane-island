@@ -44,6 +44,65 @@ fn click(app: &mut App, point: Point, now: Duration) {
 }
 
 #[test]
+fn scroll_text_transient_accepts_precise_wheel_messages_without_activation() -> Result<(), Error> {
+    use island_core::{activity::ExpandedSize, layout::Paint, view::ViewKind};
+
+    desktop_fixture(
+        vec![],
+        |app, _| {
+            let mut now = Duration::ZERO;
+            let center = app.display.viewport().work.midpoint();
+            CURSOR.set(Some(Some(app.display.screen(center))));
+            let mut article = snapshot("reading", "");
+            article.views.expanded.size = ExpandedSize::Xl;
+            article.views.expanded.bottom = Some(View::new(ViewKind::ScrollText {
+                content: "小幅滚动\n".repeat(12).into(),
+                style: TextStyle::Subtitle,
+                color: None,
+                generation: 1,
+            }));
+            app.stage
+                .handle(Input::Command(HostCommand::Transient(article)), now);
+            app.sync_hook(now)?;
+            let point = draw(app, &mut now)?.midpoint();
+            click(app, point, now);
+            draw(app, &mut now)?;
+            let body = |w: &App| {
+                let mut result = None;
+                w.stage.draw_commands(|c| {
+                    if matches!(c.paint, Paint::ScrollText(_)) {
+                        result = Some((c.rect.midpoint(), c.scroll_y));
+                    }
+                });
+                result.unwrap()
+            };
+            let w = window(app);
+            let p = w.display.screen(body(w).0);
+            CURSOR.set(Some(Some(p)));
+            let wheel = MSG {
+                hwnd: w.input_window.0,
+                message: WM_MOUSEWHEEL,
+                wParam: WPARAM(usize::from((-15_i16) as u16) << 16),
+                lParam: LPARAM(((p.y as u16 as isize) << 16) | p.x as u16 as isize),
+                ..Default::default()
+            };
+            for _ in 0..2 {
+                app.transient_message(&wheel, now);
+            }
+            draw(app, &mut now)?;
+            let w = window(app);
+            assert_eq!(body(w).1, TextStyle::Subtitle.metrics().line_height * 0.75);
+            assert!(!w.needs_clock() && !w.stage.navigating());
+            // SAFETY: 只读取私有桌面线程的焦点，未注入系统输入。
+            assert_ne!(unsafe { GetFocus() }, wheel.hwnd);
+            app.stage.dismiss_transient(now);
+            app.sync_hook(now)
+        },
+        |_| {},
+    )
+}
+
+#[test]
 fn single_hook_ignores_capsule_clicks_and_cancels_without_activation() -> Result<(), Error> {
     desktop_fixture(
         vec![],

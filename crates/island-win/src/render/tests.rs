@@ -1188,7 +1188,7 @@ fn fifty_detach_fuse_cycles_reuse_gpu_pool_and_windows_handles() -> Result<()> {
                     s.visual.as_raw() as usize,
                     s.size,
                     desc.BufferCount,
-                    buffers.content_layers().groups,
+                    buffers.content_layers().count,
                 ))
             })
             .collect()

@@ -143,7 +143,7 @@ impl Renderer {
         let buffers = s.prepare(
             &pipeline.device,
             &pipeline.painter.dc,
-            constants.groups,
+            constants.layers,
             self.scale,
             #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
             self.capture,

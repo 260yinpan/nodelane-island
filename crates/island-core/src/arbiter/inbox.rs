@@ -53,7 +53,8 @@ impl Alert {
             }
             // 有正文时省去单一动作的文案和图标，保留含多段内容的可点击消息行。
             if p.opacity <= 0.
-                || matches!(p.paint, Paint::Button(_))
+                || p.path.slot == Slot::Background
+                || matches!(p.paint, Paint::Button(_) | Paint::ScrollText(_))
                 || p.parent_button.is_some()
                     && labels.contains_key(&None)
                     && labels.get(&p.parent_button.as_ref()).copied().unwrap_or(0) < 2

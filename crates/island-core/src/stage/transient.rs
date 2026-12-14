@@ -1,5 +1,19 @@
 use super::*;
 
+pub(super) fn place(viewport: Viewport, origin: Point, size: Size) -> Rect {
+    // 先为 XL 预留空间，异步内容从 S 换到 XL 也不能跨过指针翻面。
+    let below = viewport.work.bottom() - origin.y;
+    let above = below
+        < ExpandedSize::Xl.dimensions(viewport.monitor.width).1 + 12. + crate::TOP_MARGIN
+        && below < origin.y - viewport.work.y;
+    let y = if above {
+        origin.y - 12. - size.height
+    } else {
+        origin.y + 12.
+    };
+    viewport.fit_rect(origin.x - size.width * 0.5, y, size)
+}
+
 impl<M: TextMeasurer> Stage<M> {
     /// 主窗口提供本次发布的身份，窗口层只在身份改变时采样指针。
     pub fn transient(&self) -> Option<&ActivityId> {
@@ -126,24 +140,8 @@ impl<M: TextMeasurer> Stage<M> {
             (self.viewport.work.width - 24.).max(0.),
         );
         let compact = self.layout(&owner, form, None);
-        // 先为 XL 预留空间，异步内容从 S 换到 XL 也不能跨过指针翻面。
-        let viewport = self.viewport;
-        let below = viewport.work.bottom() - origin.y;
-        let above = below
-            < ExpandedSize::Xl.dimensions(viewport.monitor.width).1 + 12. + crate::TOP_MARGIN
-            && below < origin.y - viewport.work.y;
-        let place = |size: Size| {
-            viewport.fit_rect(
-                origin.x - size.width * 0.5,
-                if above {
-                    origin.y - 12. - size.height
-                } else {
-                    origin.y + 12.
-                },
-                size,
-            )
-        };
-        let start = place(Size::new(compact.size.width + 8., 34.));
+        let capsule = Size::new(compact.size.width + 8., 34.);
+        let start = place(self.viewport, origin, capsule);
         let (id, form, layout, rect, radius) =
             if let Some(Owner::Activity(id)) = &self.arbiter.decision().expanded {
                 let tier = self
@@ -155,7 +153,7 @@ impl<M: TextMeasurer> Stage<M> {
                     .size;
                 let form = Form::Expanded(tier);
                 let card = self.layout(&owner, form, None);
-                let (rect, radius) = (place(card.size), card.radius);
+                let (rect, radius) = (place(self.viewport, origin, card.size), card.radius);
                 (BlobId::Expanded(Anchor::Dock), form, card, rect, radius)
             } else {
                 (

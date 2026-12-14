@@ -52,11 +52,15 @@ impl<M: TextMeasurer> Stage<M> {
         let width = self.viewport.monitor.width;
         let layout = Arc::new(match form {
             // Expanded reserves 32 DIP on the monitor and 8 DIP per work-area edge.
-            Form::Expanded(tier) => layout::expanded(
+            Form::Expanded(tier) => layout::expanded_with_scroll(
                 v,
                 tier,
                 width.min(self.viewport.work.width + 16.),
                 &self.measurer,
+                self.content
+                    .scroll()
+                    .filter(|s| &s.owner == owner)
+                    .map(|s| &s.item),
             ),
             Form::Compact(kind, limit) => {
                 layout::compact(v, f32::from_bits(limit), kind, prune, &self.measurer)
@@ -515,6 +519,9 @@ impl<M: TextMeasurer> Stage<M> {
                         };
                         b.geom.target(origin, origin.height * 0.5);
                         b.exponent.target = 2.;
+                    } else if self.pin.is_some() && self.reduced && new_exit {
+                        b.geom = BoxMotion::new(b.geom.rect(), b.geom.radius.value);
+                        b.exponent.snap(b.exponent.value);
                     } else if self.pin.is_some()
                         && !self.reduced
                         && let Some(origin) = self.last_targets.first().and_then(|t| t.origin)
@@ -567,6 +574,9 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn discard_expansion(&mut self) {
+        self.scroll_drag = None;
+        self.bookmark = None;
+        self.pending_scroll = None;
         self.bodies
             .retain(|b| !matches!(b.id, BlobId::Expanded(_)) && !b.id.more());
         self.content.discard_expansion();
@@ -618,12 +628,21 @@ impl<M: TextMeasurer> Stage<M> {
             self.density_hover = None;
             self.peek_origin = None;
         }
-        self.cache.retain(|k, _| match &k.owner {
+        self.cache.retain(|k, layout| match &k.owner {
             Owner::Overflow(_) | Owner::Inbox => false,
-            Owner::Activity(id) => self.arbiter.activity(id).is_some(),
+            Owner::Activity(id) => {
+                self.arbiter.activity(id).is_some()
+                    && (!matches!(k.form, Form::Expanded(_))
+                        || self.arbiter.decision().expanded.as_ref() == Some(&k.owner)
+                        || !layout
+                            .primitives
+                            .iter()
+                            .any(|p| matches!(p.paint, Paint::ScrollText(_))))
+            }
             Owner::Alert(id) => self.arbiter.alert(id).is_some(),
         });
         if self.concealed() {
+            self.pending_scroll = None;
             self.presentations.update(&[]);
             self.departing = None;
             self.last_targets.clear();
@@ -762,6 +781,7 @@ impl<M: TextMeasurer> Stage<M> {
                 });
             }
         }
+        let reading = self.content.scroll().map(|s| s.bookmark());
         if self.content.sync(
             &plans,
             &self.bodies,
@@ -772,6 +792,7 @@ impl<M: TextMeasurer> Stage<M> {
         ) {
             self.reset_page_input();
         }
+        self.sync_scroll(reading);
         self.last_targets = targets;
         scene::bridges(&mut self.bodies, self.reduced, 0.);
         self.rebuild_frame(0.);

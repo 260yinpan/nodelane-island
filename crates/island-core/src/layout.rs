@@ -4,7 +4,7 @@ use crate::{
     geometry::{Contour, Point},
     view::*,
 };
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashSet, ops::Range, sync::Arc};
 
 /// Measures text with the target style and line limit. The renderer uses the same metrics,
 /// wrapping and ellipsis inside the resulting layout box.
@@ -15,6 +15,45 @@ pub trait TextMeasurer {
     fn measure_text(&self, text: &Text, max_width: f32, lines: u8) -> Size {
         self.measure(&text.content, text.style, max_width, lines)
     }
+
+    /// 每行的 UTF-8 起点。平台可先按显式换行建立索引，显示前再按字形补齐软换行。
+    fn scroll_lines(&self, content: &Arc<str>, style: TextStyle, width: f32) -> Arc<[usize]> {
+        let columns = ((width / style.metrics().size) as usize).max(1);
+        let mut lines = vec![0];
+        let mut column = 0;
+        let mut chars = content.char_indices().peekable();
+        while let Some((i, ch)) = chars.next() {
+            if matches!(
+                ch,
+                '\r' | '\n' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+            ) {
+                if ch == '\r' {
+                    chars.next_if(|&(_, c)| c == '\n');
+                }
+                lines.push(chars.peek().map_or(content.len(), |&(next, _)| next));
+                column = 0;
+            } else {
+                if column == columns {
+                    lines.push(i);
+                    column = 0;
+                }
+                column += 1;
+            }
+        }
+        lines.into()
+    }
+
+    /// 精排指定行，返回变化后的行表和原区间是否还有待测的部分。
+    fn refine_scroll(
+        &self,
+        _run: &ScrollRun,
+        _range: Range<usize>,
+    ) -> (Option<Arc<[usize]>>, bool) {
+        (None, false)
+    }
+
+    /// 仅在换页、重排或输入时准备可见行及弹簧行程，逐帧绘制只读。
+    fn prepare_scroll(&self, _run: &ScrollRun, _range: Range<usize>) {}
 
     /// Leading edge and advance for each character of one untrimmed line. A shaping
     /// backend can obtain these from the same text layout it uses to paint the run.
@@ -74,6 +113,7 @@ pub enum Slot {
     Center,
     Trailing,
     Bottom,
+    Background,
 }
 
 impl Slot {
@@ -81,7 +121,9 @@ impl Slot {
         match self {
             Slot::CompactLeading | Slot::CompactTrailing | Slot::Overflow => Presentation::Compact,
             Slot::Minimal => Presentation::Minimal,
-            Slot::Leading | Slot::Center | Slot::Trailing | Slot::Bottom => Presentation::Expanded,
+            Slot::Leading | Slot::Center | Slot::Trailing | Slot::Bottom | Slot::Background => {
+                Presentation::Expanded
+            }
         }
     }
 }
@@ -104,6 +146,8 @@ impl ViewPath {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Identity {
     Key(Key),
+    /// 背景在各次更新间续接，但不能迁走锚点的同名元素。
+    Background(Key),
     /// 未指定 Key 的后代按相对路径随最近的带 Key 容器迁移。
     Child(Key, Arc<[usize]>),
     /// 分段选择按组和选项的 Key 路由，不能与作者的普通按钮 Key 碰撞。
@@ -123,6 +167,23 @@ pub struct TextRun {
     pub cells: Arc<[(f32, f32)]>,
 }
 
+/// 正文右侧为滚动条和文字间距预留的 DIP。
+pub const SCROLL_GUTTER: f32 = 8.;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScrollRun {
+    pub content: Arc<str>,
+    pub style: TextStyle,
+    pub color: Option<Color>,
+    pub lines: Arc<[usize]>,
+}
+
+impl ScrollRun {
+    pub(crate) fn max_scroll(&self, height: f32) -> f32 {
+        (self.lines.len() as f32 * self.style.metrics().line_height - height).max(0.)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Toggle {
     pub value: bool,
@@ -140,6 +201,7 @@ pub struct Choice {
 #[derive(Clone, Debug)]
 pub enum Paint {
     Text(TextRun),
+    ScrollText(ScrollRun),
     Image(Arc<DecodedImage>, ImageFit),
     Symbol(Symbol),
     Progress(Progress),
@@ -168,6 +230,7 @@ impl PartialEq for Paint {
                 fit == other_fit && a.source_hash == b.source_hash
             }
             (Self::Text(a), Self::Text(b)) => a == b,
+            (Self::ScrollText(a), Self::ScrollText(b)) => a == b,
             (Self::Symbol(a), Self::Symbol(b)) => a == b,
             (Self::ProgressBar(a), Self::ProgressBar(b)) => a == b,
             (Self::Progress(a), Self::Progress(b)) | (Self::Slider(a), Self::Slider(b)) => a == b,
@@ -575,6 +638,7 @@ impl Node<'_> {
 
 struct Measure<'a> {
     text: &'a dyn TextMeasurer,
+    previous_scroll: Option<&'a Primitive>,
     tier: Option<ExpandedSize>,
     in_button: bool,
     seen: HashSet<Key>,
@@ -588,6 +652,7 @@ impl<'a> Measure<'a> {
     ) -> Self {
         Self {
             text,
+            previous_scroll: None,
             tier,
             in_button: false,
             seen: HashSet::new(),
@@ -622,7 +687,11 @@ impl<'a> Measure<'a> {
                     self.reserve_descendants(view);
                     return None;
                 }
-                Some(Identity::Key(key.clone()))
+                Some(if slot == Slot::Background {
+                    Identity::Background(key.clone())
+                } else {
+                    Identity::Key(key.clone())
+                })
             }
             Some(_) => None,
             None => {
@@ -641,6 +710,7 @@ impl<'a> Measure<'a> {
                 | ViewKind::Slider { generation, .. }
                 | ViewKind::Segmented { generation, .. }
                 | ViewKind::Pager { generation, .. }
+                | ViewKind::ScrollText { generation, .. }
                 | ViewKind::Toggle { generation, .. } => generation,
                 _ => 0,
             },
@@ -722,6 +792,13 @@ impl<'a> Measure<'a> {
                 parent_axis.size(min.max(0.), 0.)
             }
             ViewKind::Text(t) => self.text.measure_text(t, width, self.lines(t)),
+            ViewKind::ScrollText { .. } => {
+                if slot != Slot::Bottom || !path.is_empty() || top.is_none() {
+                    return None;
+                }
+                flex_y = true;
+                Size::new(width, 0.)
+            }
             ViewKind::Symbol(s) if s.badge.is_none() => square(s.size.unwrap_or(16.)),
             ViewKind::Image(Image {
                 size: Some(size), ..
@@ -846,7 +923,10 @@ impl<'a> Measure<'a> {
             return;
         }
         if let NodeId::Stable(Identity::Key(key)) = &n.id
-            && !matches!(n.view.kind, ViewKind::Pager { .. })
+            && !matches!(
+                n.view.kind,
+                ViewKind::Pager { .. } | ViewKind::ScrollText { .. }
+            )
         {
             out.keys.insert(key.clone());
         }
@@ -925,7 +1005,9 @@ impl<'a> Measure<'a> {
                 let space = StackSpace::new(&n.children, axis, length, s.spacing);
                 let mut pos = 0.;
                 for c in &n.children {
-                    let child_rect = if matches!(axis, Axis::Overlay) {
+                    let child_rect = if n.path.slot == Slot::Background {
+                        rect
+                    } else if matches!(axis, Axis::Overlay) {
                         aligned(c, rect, s.align, s.align)
                     } else {
                         let main = space.length(c);
@@ -941,6 +1023,36 @@ impl<'a> Measure<'a> {
                 return;
             }
             ViewKind::Spacer { .. } => return,
+            ViewKind::ScrollText {
+                content,
+                style,
+                color,
+                ..
+            } => {
+                let width = rect.width - SCROLL_GUTTER;
+                if width <= 0. || opacity <= 0. || out.pager.is_some() {
+                    return;
+                }
+                // 标题和按钮刷新时保留正文排版，不与另一篇同文的退场图层共享缓存。
+                let lines = if let Some(old) = self.previous_scroll
+                    && old.id == n.id
+                    && old.path == n.path
+                    && old.rect.width == rect.width
+                    && let Paint::ScrollText(run) = &old.paint
+                    && run.style == *style
+                    && run.content == *content
+                {
+                    run.lines.clone()
+                } else {
+                    self.text.scroll_lines(content, *style, width)
+                };
+                Paint::ScrollText(ScrollRun {
+                    content: content.clone(),
+                    style: *style,
+                    color: *color,
+                    lines,
+                })
+            }
             ViewKind::Text(t) => {
                 // 至少保留一行供排版；不足一行时由绘制端按实际高度裁剪富文本。
                 let capacity = (rect.height / t.style.metrics().line_height) as u8;
@@ -1466,13 +1578,29 @@ pub fn expanded(
     monitor_width: f32,
     text: &dyn TextMeasurer,
 ) -> Layout {
+    expanded_with_scroll(views, tier, monitor_width, text, None)
+}
+
+pub(crate) fn expanded_with_scroll(
+    views: &ActivityViews,
+    tier: ExpandedSize,
+    monitor_width: f32,
+    text: &dyn TextMeasurer,
+    previous_scroll: Option<&Primitive>,
+) -> Layout {
     let v = &views.expanded;
     let (w, h, r) = tier.dimensions(monitor_width);
     let spec = tier_metrics(tier);
     let x = spec.x.min(w * 0.5);
     let width = w - 2. * x;
     let mut m = Measure::new(text, Some(tier), None);
+    m.previous_scroll = previous_scroll;
     let mut out = blank(Size::new(w, h), r);
+    let background = v.background.as_ref().filter(|v| v.is_background());
+    if let Some(layer) = m.root(background, Slot::Background, w) {
+        m.draw(&layer, Rect::new(0., 0., w, h), 1., None, &mut out);
+        m.seen.clear();
+    }
     let leading = m.root(v.leading.as_ref(), Slot::Leading, spec.row);
     let gap = 12.0f32.min(width * 0.5);
     let room = width - 2. * gap;

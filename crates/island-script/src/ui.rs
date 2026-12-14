@@ -48,6 +48,10 @@ pub(crate) fn install(lua: &Lua, source_dir: &Path, generation: u64) -> Result<T
         })?,
     )?;
     ui.set("text", lua.create_function(text)?)?;
+    ui.set(
+        "scroll_text",
+        lua.create_function(move |lua, args| scroll_text(lua, args, generation))?,
+    )?;
     for (name, kind) in [
         ("waveform", SeriesKind::Waveform),
         ("equalizer", SeriesKind::Equalizer),
@@ -271,6 +275,51 @@ fn progress(lua: &Lua, (v, opts): (Finite, Options)) -> Result<AnyUserData> {
     )
 }
 
+fn text_style(opts: &Options) -> Result<TextStyle> {
+    Ok(match opts.get::<String>("style")?.as_deref() {
+        None | Some("label") => TextStyle::Label,
+        Some("metric") => TextStyle::Metric,
+        Some("title") => TextStyle::Title,
+        Some("subtitle") => TextStyle::Subtitle,
+        Some("kpi") => TextStyle::Kpi,
+        Some("caption") => TextStyle::Caption,
+        _ => return Err(Error::runtime("unknown text style")),
+    })
+}
+
+fn valid_key(s: &str) -> bool {
+    !s.trim().is_empty() && !s.contains('\0')
+}
+
+fn scroll_text(lua: &Lua, (content, args): (Value, Table), generation: u64) -> Result<AnyUserData> {
+    let Value::String(content) = content else {
+        return Err(Error::runtime("scroll_text requires a UTF-8 string"));
+    };
+    if !matches!(args.raw_get("key")?, Value::String(s) if valid_key(s.to_str()?.as_ref())) {
+        return Err(Error::runtime(
+            "scroll_text requires a nonempty string key without NUL",
+        ));
+    }
+    let opts = Options(Some(args));
+    for field in ["lines", "truncate", "transition"] {
+        if opts.get::<Value>(field)?.is_some() {
+            return Err(Error::runtime(format!(
+                "scroll_text does not support {field}"
+            )));
+        }
+    }
+    leaf(
+        lua,
+        &opts,
+        ViewKind::ScrollText {
+            content: content.to_str()?.as_ref().into(),
+            style: text_style(&opts)?,
+            color: opts.color("color")?,
+            generation,
+        },
+    )
+}
+
 fn text(lua: &Lua, (content, opts): (Value, Options)) -> Result<AnyUserData> {
     let (content, spans) = match content {
         Value::Table(parts) => text_parts(parts)?,
@@ -283,15 +332,7 @@ fn text(lua: &Lua, (content, opts): (Value, Options)) -> Result<AnyUserData> {
         Some("middle") => Truncate::Middle,
         _ => return Err(Error::runtime("truncate must be head, middle or tail")),
     };
-    let style = match opts.get::<String>("style")?.as_deref() {
-        None | Some("label") => TextStyle::Label,
-        Some("metric") => TextStyle::Metric,
-        Some("title") => TextStyle::Title,
-        Some("subtitle") => TextStyle::Subtitle,
-        Some("kpi") => TextStyle::Kpi,
-        Some("caption") => TextStyle::Caption,
-        _ => return Err(Error::runtime("unknown text style")),
-    };
+    let style = text_style(&opts)?;
     let transition = match opts.get::<String>("transition")?.as_deref() {
         None => None,
         Some("numeric") => Some(ContentTransition::Numeric),

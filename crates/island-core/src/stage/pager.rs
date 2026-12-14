@@ -74,10 +74,12 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn turning_page(&self) -> bool {
-        self.content
-            .pager
-            .as_ref()
-            .is_some_and(|p| p.drag_origin.is_some())
+        self.scroll_drag.is_some()
+            || self
+                .content
+                .pager
+                .as_ref()
+                .is_some_and(|p| p.drag_origin.is_some())
     }
 
     pub(super) fn reset_page_input(&mut self) {
@@ -125,7 +127,13 @@ impl<M: TextMeasurer> Stage<M> {
 
     pub(super) fn begin_page_drag(&mut self, origin: Point, point: Point) {
         if !self.has_pages() {
-            return;
+            let Some((offset, limit)) = self.scroll_at(origin) else {
+                return;
+            };
+            if limit == 0. {
+                return;
+            }
+            self.scroll_drag = Some((origin.y, offset));
         }
         // 横向滑块已在按下时独占指针。纵向起拖接管普通按压，松手不能误点按钮。
         self.pressed = None;
@@ -142,6 +150,10 @@ impl<M: TextMeasurer> Stage<M> {
 
     fn drag_page(&mut self, point: Point) {
         self.cursor = Some(point);
+        if let Some((origin, start)) = self.scroll_drag {
+            self.scroll_to(start + origin - point.y);
+            return;
+        }
         if let Some(page) = &mut self.content.pager
             && let Some((y, start)) = page.drag_origin
         {
@@ -155,6 +167,17 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn finish_page_drag(&mut self, release: Option<Point>) {
+        if let Some((_, start)) = self.scroll_drag {
+            if let Some(point) = release {
+                self.drag_page(point);
+            } else {
+                self.scroll_to(start);
+            }
+            self.scroll_drag = None;
+            self.resume_pointer();
+            self.feedback();
+            return;
+        }
         let Some(page) = &mut self.content.pager else {
             return;
         };
@@ -181,11 +204,14 @@ impl<M: TextMeasurer> Stage<M> {
 
     pub(super) fn page_input(&mut self, input: &Input) -> bool {
         if let Input::Reload(plugin) = input
-            && self
+            && (self
                 .content
                 .pager
                 .as_ref()
                 .is_some_and(|p| matches!(&p.owner, Owner::Activity(id) if &id.plugin == plugin))
+                || self.content.scroll().is_some_and(
+                    |s| matches!(&s.owner, Owner::Activity(id) if &id.plugin == plugin),
+                ))
         {
             self.reset_page_input();
             self.finish_page_drag(None);

@@ -83,7 +83,7 @@
 ---@class IslandViews
 ---@field compact? { leading?: IslandView, trailing?: IslandView }
 ---@field minimal? IslandView
----@field expanded? { size?: "s"|"m"|"l"|"xl", leading?: IslandView, trailing?: IslandView, center?: IslandView, bottom?: IslandView } # Activity 和 Transient 可以指定 "xl"。
+---@field expanded? { size?: "s"|"m"|"l"|"xl", leading?: IslandView, trailing?: IslandView, center?: IslandView, bottom?: IslandView, background?: IslandView } # "xl" 仅限 Activity 和 Transient。0.3.0 起 background 接受画布或单层画布栈。
 
 ---@class IslandReadoutSpec
 ---@field key string # 同一行跨呈现复用，不同行使用不同 Key。
@@ -159,6 +159,10 @@
 
 ---@class IslandColorOptions: IslandViewOptions
 ---@field color? IslandColor
+
+---@class IslandScrollTextOptions: IslandColorOptions
+---@field key string # 每篇文档独立，在 Expanded 的内容 Slot 中唯一，不能留空、全为空白或含 NUL。
+---@field style? IslandTextStyle # 默认 label。
 
 ---@class IslandStepperOptions: IslandColorOptions
 ---@field key string # Non-empty, stable and unique within the presentation. Change it when switching targets.
@@ -250,6 +254,7 @@
 ---@field list fun(spec: IslandList): IslandView # Directly in expanded.bottom or as a whole page in its pager.
 ---@field spacer fun(min?: number, opts?: IslandViewOptions): IslandView
 ---@field text fun(content: string|(string|IslandTextSpan)[], opts?: IslandTextOptions): IslandView # 1–64 个连续片段，按原样拼接为一个 View。
+---@field scroll_text fun(text: string, opts: IslandScrollTextOptions): IslandView # 0.3.0 起，仅限 Activity 和 Transient 的 M/L/XL expanded.bottom 根节点，与 pager 互斥。
 ---@field image fun(src: IslandImageSource|nil, opts?: IslandImageOptions): IslandView # nil requires a placeholder.
 ---@field avatar_group fun(items: IslandAvatar[], opts?: IslandAvatarGroupOptions): IslandView
 ---@field symbol fun(name: IslandSymbolName, opts?: IslandSymbolOptions): IslandView

@@ -355,11 +355,26 @@ fn transient_validates_before_replacement_and_stops_actions_at_end() {
         "fly",
         r##"
         local ui, t = island.ui
-        local label = ui.text("open")
+        local label = ui.text("open", {key="body"})
         local compact = {leading = label}
+        local function draw(g) g:rect(0, 0, 8, 8) end
+        local sky = ui.canvas(8, 8, draw, {key="same", scroll={axis="x",period_ms=2000}})
+        for _, bg in ipairs {
+            label, ui.button(label, function() end), ui.canvas(0, 1, draw),
+            ui.canvas(8, 8, function() end), ui.canvas(8, 8, draw, {padding=2}),
+            ui.zstack{}, ui.zstack{sky, label}, ui.zstack{ui.zstack{sky}},
+            ui.zstack{sky, spacing=2}, ui.zstack{sky, frame={w=20}},
+        } do
+            local view = {compact=compact, expanded={center=label, background=bg}}
+            assert(not pcall(island.transient, {view=view}))
+        end
         local function ready()
+            local opts = {key="body", style="subtitle", color="#11223380", padding=2}
+            local body = ui.scroll_text(("中ABC👩‍💻\r\n\n"):rep(300), opts)
+            opts.key, opts.style = "same", "title"
             t:update {view = {compact = compact, expanded = {
-                center = ui.button(ui.text("done"), function() island.activity {id = "clicked"} end)
+                center = ui.button(ui.text("done"), function() island.activity {id = "clicked"} end, {key="same"}),
+                size = "xl", bottom = body, background = ui.zstack{sky, ui.canvas(4, 6, draw, {opacity=.5})}
             }}}
         end
         t = island.transient {
@@ -368,6 +383,8 @@ fn transient_validates_before_replacement_and_stops_actions_at_end() {
             on_expand = function()
                 ready()
                 assert(not pcall(function() t:update {view = {compact = compact}} end))
+                local empty = ui.scroll_text("", {key="body"})
+                assert(not pcall(t.update, t, {view={compact=compact, expanded={background=sky, bottom=empty}}}))
             end,
             on_end = function()
                 t:dismiss()
@@ -396,6 +413,16 @@ fn transient_validates_before_replacement_and_stops_actions_at_end() {
     };
     assert_eq!(updated.id, first.id);
     assert_eq!(updated.accent, first.accent);
+    let view = &updated.views.expanded;
+    assert!(
+        matches!(&view.background.as_ref().unwrap().kind, ViewKind::ZStack(s) if s.children.len() == 2)
+    );
+    let body = view.bottom.as_ref().unwrap();
+    assert_eq!(body.common.padding.left, 2.);
+    assert!(matches!(&body.kind,
+        ViewKind::ScrollText { content, style: TextStyle::Subtitle, color: Some(c), generation }
+        if *generation != 0 && *c == Color::rgba(0x11223380)
+            && content.as_ref() == "中ABC👩‍💻\r\n\n".repeat(300)));
     let click = button(Owner::Activity(first.id.clone()), &updated.views, 0);
     assert!(host.route(expanded));
     assert!(host.route(click.clone()));

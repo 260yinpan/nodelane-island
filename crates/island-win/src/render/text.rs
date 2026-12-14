@@ -1,11 +1,16 @@
+mod scroll;
+
 use island_core::{
     TextMeasurer,
+    layout::ScrollRun,
     view::{Size, Text, TextSpan, TextStyle, Truncate},
 };
 use std::{
     cell::{Cell, RefCell, RefMut},
     collections::HashMap,
+    ops::Range,
     rc::Rc,
+    sync::Arc,
 };
 use unicode_segmentation::UnicodeSegmentation;
 use windows::{
@@ -31,6 +36,9 @@ impl Face {
 }
 
 const WIDTH_TOLERANCE: f32 = 1e-3;
+const NEWLINES: [char; 7] = [
+    '\r', '\n', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
+];
 
 fn grapheme_ends(text: &str) -> impl Iterator<Item = u32> {
     text.graphemes(true).scan(0, |end, g| {
@@ -175,6 +183,7 @@ struct Cache {
     tabular: IDWriteTypography,
     formats: RefCell<Vec<Format>>,
     runs: RefCell<HashMap<Box<str>, Vec<Entry>>>,
+    scroll: RefCell<Vec<scroll::Document>>,
     generation: Cell<u64>,
     error: RefCell<Option<windows::core::Error>>,
 }
@@ -216,6 +225,7 @@ impl TextLayouts {
                 tabular,
                 formats: RefCell::default(),
                 runs: RefCell::default(),
+                scroll: RefCell::default(),
                 generation: Cell::default(),
                 error: RefCell::default(),
             })))
@@ -236,6 +246,7 @@ impl TextLayouts {
 
     // Retain layouts used by active animations. A clock tick alone never wakes the UI.
     pub fn next_frame(&self) -> bool {
+        self.0.scroll.borrow_mut().retain(scroll::Document::active);
         let frame = self.0.generation.get() + 1;
         self.0.generation.set(frame);
         if frame.is_multiple_of(256) {
@@ -375,6 +386,43 @@ impl TextLayouts {
             entries[i].used = used;
             return Ok(RefMut::map(entries, |es| &mut es[i]));
         }
+        let layout = self.shape(text, face, width, usize::from(lines), Some(truncate))?;
+        // SAFETY: 在排版进入缓存前读取尺寸。
+        unsafe {
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut metrics)?;
+            let measured = Size::new(
+                metrics
+                    .widthIncludingTrailingWhitespace
+                    .min(width)
+                    .min(metrics.layoutWidth),
+                metrics.height.min(metrics.layoutHeight),
+            );
+            entries.push(Entry {
+                face,
+                width,
+                lines,
+                truncate,
+                spans: spans.into(),
+                layout,
+                size: measured,
+                ink: None,
+                used,
+            });
+            Ok(RefMut::map(entries, |es| {
+                es.last_mut().expect("刚插入的排版")
+            }))
+        }
+    }
+
+    fn shape(
+        &self,
+        text: &str,
+        face: Face,
+        width: f32,
+        lines: usize,
+        truncate: Option<Truncate>,
+    ) -> Result<IDWriteTextLayout1> {
         let utf16: Vec<_> = text.encode_utf16().collect();
         let range = DWRITE_TEXT_RANGE {
             startPosition: 0,
@@ -396,48 +444,29 @@ impl TextLayouts {
                     &utf16,
                     &format,
                     width + WIDTH_TOLERANCE,
-                    height * f32::from(lines),
+                    height * lines as f32,
                 )?
                 .cast()?;
             if !utf16.is_empty() {
                 if tabular {
                     layout.SetTypography(&self.0.tabular, range)?;
                 }
-                let spacing = size * tracking * 0.5;
+                let spacing = face.size() * tracking * 0.5;
                 layout.SetCharacterSpacing(spacing, spacing, 0., range)?;
-                // 多行和显式换行保留系统原生的换行及行末省略。
-                if lines == 1
+            }
+            // 普通多行文字沿用系统省略，滚动正文按实际行首分段，不省略。
+            if let Some(truncate) = truncate {
+                if !text.is_empty()
+                    && lines == 1
                     && matches!(face, Face::Text(..))
-                    && !text.contains([
-                        '\r', '\n', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
-                    ])
+                    && !text.contains(NEWLINES)
                 {
                     elide(&layout, text, range.length, width, truncate)?;
                 }
+            } else {
+                layout.SetTrimming(&DWRITE_TRIMMING::default(), None)?;
             }
-            let mut metrics = DWRITE_TEXT_METRICS::default();
-            layout.GetMetrics(&mut metrics)?;
-            let measured = Size::new(
-                metrics
-                    .widthIncludingTrailingWhitespace
-                    .min(width)
-                    .min(metrics.layoutWidth),
-                metrics.height.min(height * f32::from(lines)),
-            );
-            entries.push(Entry {
-                face,
-                width,
-                lines,
-                truncate,
-                spans: spans.into(),
-                layout,
-                size: measured,
-                ink: None,
-                used,
-            });
-            Ok(RefMut::map(entries, |es| {
-                es.last_mut().expect("刚插入的排版")
-            }))
+            Ok(layout)
         }
     }
 
@@ -471,6 +500,23 @@ impl TextLayouts {
 }
 
 impl TextMeasurer for TextLayouts {
+    fn scroll_lines(&self, content: &Arc<str>, style: TextStyle, width: f32) -> Arc<[usize]> {
+        self.index_scroll(content, style, width)
+    }
+
+    fn refine_scroll(&self, run: &ScrollRun, range: Range<usize>) -> (Option<Arc<[usize]>>, bool) {
+        self.wrap_scroll(run, range).unwrap_or_else(|e| {
+            self.0.error.replace(Some(e));
+            (None, false)
+        })
+    }
+
+    fn prepare_scroll(&self, run: &ScrollRun, range: Range<usize>) {
+        if let Err(e) = self.cache_scroll(run, range) {
+            self.0.error.replace(Some(e));
+        }
+    }
+
     fn measure_text(&self, text: &Text, max_width: f32, lines: u8) -> Size {
         self.cached(
             &text.content,

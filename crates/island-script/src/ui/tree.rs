@@ -88,7 +88,7 @@ pub(super) fn pager(lua: &Lua, args: Table, generation: u64) -> Result<AnyUserDa
     fn key(value: Value) -> Result<Key> {
         if let Value::String(s) = value {
             let s = s.to_str()?;
-            if !s.trim().is_empty() && !s.contains('\0') {
+            if super::valid_key(&s) {
                 return Ok(Key::from(s.as_ref()));
             }
         }
@@ -539,6 +539,17 @@ impl Snapshot {
         };
         let kind = match &element.kind {
             Kind::Built(kind) => {
+                if matches!(kind, ViewKind::ScrollText { .. })
+                    && (slot != Slot::Bottom
+                        || !self.path.is_empty()
+                        || self.actions.expanded_size == ExpandedSize::S
+                        || self.pager.is_some()
+                        || key.is_none())
+                {
+                    return Err(Error::runtime(
+                        "scroll_text requires a unique key and the root of expanded.bottom in M, L or XL without pager",
+                    ));
+                }
                 // 头像已在构造时解码，不经 Lua 子树；按布局的树序占用 Key，避免后续动作误接。
                 if let ViewKind::AvatarGroup(avatars) = kind {
                     self.keys
@@ -638,6 +649,13 @@ pub(crate) fn views(table: Table) -> Result<(ActivityViews, Actions)> {
     tree.keys.clear();
     let minimal = tree.slot(&Options(Some(table)), "minimal", Slot::Minimal)?;
     tree.keys.clear();
+    let background = tree.slot(&expanded, "background", Slot::Background)?;
+    if background.as_ref().is_some_and(|v| !v.is_background()) {
+        return Err(Error::runtime(
+            "expanded.background requires a nonempty positive-size canvas or a flat zstack of such canvases with default layout",
+        ));
+    }
+    tree.keys.clear();
     tree.actions.expanded_size = match expanded.get::<String>("size")?.as_deref() {
         None | Some("m") => ExpandedSize::M,
         Some("s") => ExpandedSize::S,
@@ -647,12 +665,13 @@ pub(crate) fn views(table: Table) -> Result<(ActivityViews, Actions)> {
     };
     let expanded = ExpandedViews {
         size: tree.actions.expanded_size,
+        background,
         leading: tree.slot(&expanded, "leading", Slot::Leading)?,
         center: tree.slot(&expanded, "center", Slot::Center)?,
         trailing: tree.slot(&expanded, "trailing", Slot::Trailing)?,
         bottom: tree.slot(&expanded, "bottom", Slot::Bottom)?,
     };
-    if expanded.size == ExpandedSize::S && expanded.bottom.as_ref().is_some_and(is_pager) {
+    if expanded.size == ExpandedSize::S && tree.pager == Some(Slot::Bottom) {
         return Err(Error::runtime("Expanded-S has no bottom Slot for pager"));
     }
     Ok((
@@ -666,10 +685,6 @@ pub(crate) fn views(table: Table) -> Result<(ActivityViews, Actions)> {
     ))
 }
 
-fn is_pager(view: &View) -> bool {
-    matches!(view.kind, ViewKind::Pager { .. })
-}
-
 // 只验证结构，不根据颜色、透明度或文案猜测作者意图。
 fn content(view: &View) -> bool {
     match &view.kind {
@@ -680,6 +695,7 @@ fn content(view: &View) -> bool {
         }
         ViewKind::Button { child, .. } => content(child),
         ViewKind::Text(t) => !t.content.is_empty(),
+        ViewKind::ScrollText { content, .. } => !content.is_empty(),
         ViewKind::Canvas(c) => !c.ops.is_empty(),
         _ => true,
     }
@@ -693,7 +709,7 @@ pub(crate) fn validate_alert(views: &ActivityViews) -> Result<()> {
             "Alert does not support expanded.size = 'xl'",
         ));
     }
-    if [
+    for view in [
         &expanded.leading,
         &expanded.center,
         &expanded.trailing,
@@ -701,9 +717,14 @@ pub(crate) fn validate_alert(views: &ActivityViews) -> Result<()> {
     ]
     .into_iter()
     .flatten()
-    .any(is_pager)
     {
-        return Err(Error::runtime("Alert does not support pager"));
+        match view.kind {
+            ViewKind::Pager { .. } => return Err(Error::runtime("Alert does not support pager")),
+            ViewKind::ScrollText { .. } => {
+                return Err(Error::runtime("Alert does not support scroll_text"));
+            }
+            _ => {}
+        }
     }
     validate_content(views, "Alert")
 }
