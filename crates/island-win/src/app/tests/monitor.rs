@@ -84,7 +84,8 @@ fn island_scale_keeps_dock_pixels_and_input_aligned_from_the_first_frame() -> Re
         let stride = image.width as usize * 4;
         let pixels = image.bgra.chunks_exact(stride).nth(row).unwrap();
         // Idle 宽 96 DIP。分别从 GPU 的不透明像素与输入窗的实际区域测量物理宽度。
-        let opaque = pixels.chunks_exact(4).filter(|p| p[3] == 255).count();
+        let (pixels, _) = pixels.as_chunks::<4>();
+        let opaque = pixels.iter().filter(|p| p[3] == 255).count();
         assert_eq!(opaque, width);
         let region = OwnedRegion::from_window(app.input_window.0);
         let hits = (d.work.left..d.work.right)

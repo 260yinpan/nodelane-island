@@ -747,11 +747,18 @@ fn environment() {
     click(&prefs, 80., 167.);
     shot(&prefs, "environment");
     click(&prefs, 1030., 203.);
+    keypress(&prefs, "down");
+    keypress(&prefs, "enter");
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_secs(2)),
+        Ok(Command::Scale(scale)) if scale.percent() == Some(75)
+    ));
+    click(&prefs, 1030., 268.);
     assert!(matches!(
         rx.recv_timeout(Duration::from_secs(2)),
         Ok(Command::IdleVisible(false))
     ));
-    click(&prefs, 937., 562.);
+    click(&prefs, 937., 626.);
     keypress(&prefs, "ctrl-f12");
     assert!(rx.try_recv().is_err());
     thread::sleep(Duration::from_millis(350));
@@ -759,7 +766,7 @@ fn environment() {
     keypress(&prefs, "escape");
     keypress(&prefs, "ctrl-alt-k");
     assert!(rx.try_recv().is_err());
-    click(&prefs, 937., 562.);
+    click(&prefs, 937., 626.);
     keypress(&prefs, "ctrl-alt-k");
     assert!(
         matches!(rx.recv_timeout(Duration::from_secs(2)), Ok(Command::Hotkey(config)) if config.binding == "Ctrl+Alt+K".parse().unwrap())

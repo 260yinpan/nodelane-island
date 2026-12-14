@@ -287,6 +287,7 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
             );
         }
         Command::Hotkey(value) => s.environment.hotkey = *value,
+        Command::Scale(value) => s.environment.scale = *value,
         Command::IdleVisible(value) => s.environment.idle_visible = *value,
         Command::Enable(id, enabled) => {
             let p = Arc::make_mut(&mut s.plugins)
