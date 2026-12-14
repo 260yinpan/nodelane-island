@@ -216,6 +216,7 @@ impl<M: TextMeasurer> Stage<M> {
         }
         // 单元离席即失去轮换焦点，切回常驻或重新加入原组时按当前顺序显示。
         self.focus.retain(|anchor, member| match anchor {
+            Anchor::More(_) => false,
             Anchor::Dock => self
                 .arbiter
                 .decision()

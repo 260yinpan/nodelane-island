@@ -62,7 +62,7 @@ struct KeyTarget {
     state: Arc<MenuState>,
 }
 
-// 菜单、选择器和滑块共享归属。新钩子在链首，必须把旧键交给原钩子排空；0 表示未占用。
+// 菜单、更多和滑块共享归属。新钩子在链首，必须把旧键交给原钩子排空。0 表示未占用。
 struct MenuState {
     owners: [AtomicUsize; MENU_KEYS.len()],
     shutdown: OwnedHandle,
@@ -395,7 +395,7 @@ impl HookMessages {
             // 前台切换可早于 WinEvent；此后只吞掉已接管按键的后续消息。
             post(VK_ESCAPE, false);
         }
-        // 选择器和滑块只接管 Esc；其他键放行到原钩子或前台窗口。
+        // 鼠标打开的更多和滑块只接管 Esc，其他键放行到原钩子或前台窗口。
         if target.scope == KeyScope::Escape && key != VK_ESCAPE {
             return false;
         }

@@ -20,7 +20,9 @@ impl<M: TextMeasurer> Stage<M> {
     pub fn hit_test(&self, p: Point) -> Option<Hit> {
         let b = self.frame.hit(p)?;
         // prominent 的锚点仍属于 Island，不能把它当成外部点击，也不能命中普通单元或按钮。
-        if !self.allows_input(b.id) {
+        if !self.allows_input(b.id)
+            || b.id.more() && (!self.more_ready(b.id) || b.contour.sdf(p) > 0.)
+        {
             return Some(Hit {
                 blob: b.id,
                 owner: None,
@@ -187,22 +189,26 @@ impl<M: TextMeasurer> Stage<M> {
             || self.navigating()
             || self.slider.is_some()
             || self.turning_page()
-            || self.selector_open() && self.capturing()
             || self.within_expanded(p)
             || self.at_stationary_click(p)
     }
 
     fn within_expanded(&self, p: Point) -> bool {
+        let inside = |body: &Body| {
+            body.contour(self.reduced)
+                .rect()
+                .outset(LEAVE_MARGIN)
+                .contains(p.x, p.y)
+        };
+        if self.more_open() {
+            return self.bodies.iter().any(|b| {
+                b.presence == Presence::Live && (b.id.more() || b.id.dock()) && inside(b)
+            });
+        }
         self.bodies
             .iter()
             .find(|b| matches!(b.id, BlobId::Expanded(_)) && b.presence == Presence::Live)
             .is_some_and(|b| {
-                let inside = |body: &Body| {
-                    body.contour(self.reduced)
-                        .rect()
-                        .outset(LEAVE_MARGIN)
-                        .contains(p.x, p.y)
-                };
                 inside(b)
                     || matches!(&b.id, BlobId::Expanded(a)
                     if self.body(&BlobId::Anchor(*a)).is_some_and(inside))
@@ -237,7 +243,7 @@ impl<M: TextMeasurer> Stage<M> {
         });
         self.arbiter.dock_hover(
             self.navigating()
-                || self.selector_open()
+                || self.more_open()
                 || hit.as_ref().is_some_and(|h| h.blob.dock())
                 || dock_expansion && reading,
             self.now,
@@ -284,12 +290,12 @@ impl<M: TextMeasurer> Stage<M> {
         {
             press.clickable = false;
         }
-        if self.menu_open() || self.navigating() || self.selector_open() && self.capturing() {
+        if self.menu_open() || self.navigating() {
             self.hold_reading();
             self.feedback();
             return;
         }
-        self.arbiter.dock_hover(self.selector_open(), self.now);
+        self.arbiter.dock_hover(self.more_open(), self.now);
         self.arbiter.banner_hover(false, self.now);
         if matches!(
             self.arbiter.decision().expanded,
@@ -354,7 +360,7 @@ impl<M: TextMeasurer> Stage<M> {
             return;
         }
         let whole = match source {
-            Anchor::Dock => {
+            Anchor::Dock | Anchor::More(_) => {
                 if gesture == Gesture::Right {
                     return;
                 }
@@ -432,6 +438,9 @@ impl<M: TextMeasurer> Stage<M> {
             minimal,
         });
         self.pressed = None;
+        if hit.blob.more() {
+            self.arbiter.close(self.now);
+        }
         self.update_parking();
         self.sync(None);
     }
@@ -509,6 +518,7 @@ impl<M: TextMeasurer> Stage<M> {
             self.parks.remove(&drag.id);
             match target {
                 Anchor::Dock => self.arbiter.insert_in_dock(&drag.members, before.as_ref()),
+                Anchor::More(_) => unreachable!("更多行不能接收合体"),
                 Anchor::Detached(key) => {
                     let group = self
                         .placements
@@ -555,16 +565,9 @@ impl<M: TextMeasurer> Stage<M> {
                 return;
             }
             if hit == press.hit {
-                if hit.owner == Some(Owner::Overflow(Anchor::Dock)) {
-                    if press.gesture == Gesture::Left {
-                        if !hit.blob.dock() {
-                            self.confirm_selector(p);
-                        } else if self.selector_open() {
-                            self.close();
-                        } else {
-                            self.open_selector(p);
-                        }
-                    }
+                if hit.owner == Some(Owner::Overflow(Anchor::Dock))
+                    && press.gesture != Gesture::Left
+                {
                     self.feedback();
                     return;
                 }
@@ -609,8 +612,17 @@ impl<M: TextMeasurer> Stage<M> {
             }
         } else if matches!(hit.blob, BlobId::Anchor(_)) {
             match hit.owner {
+                Some(Owner::Overflow(Anchor::Dock)) => {
+                    self.toggle_more(click_point);
+                    return;
+                }
                 Some(Owner::Activity(id)) => {
                     let before = self.arbiter.decision().expanded.clone();
+                    if hit.blob.more() {
+                        let seat = WheelSeat::Activity(id.clone());
+                        self.arbiter.show_dock_seat(&seat, self.now);
+                        self.focus_seat(Anchor::Dock, seat);
+                    }
                     self.arbiter.click_activity(&id, self.now);
                     if self.arbiter.decision().expanded != before {
                         let opened =

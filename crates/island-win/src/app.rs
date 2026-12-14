@@ -587,7 +587,7 @@ impl App {
         }
         self.stage.handle(Input::CancelInteraction, now);
         self.keyboard_focus = None;
-        // 菜单或选择器取消后可退回普通钩子；普通钩子失败后不再为同一展开体逐帧重试。
+        // 菜单或更多关闭后可退回普通钩子，普通钩子失败后不再为同一展开体逐帧重试。
         if !pointer_popup {
             self.unobserved_expansion = self.stage.arbiter().decision().expanded.clone();
         }
@@ -650,8 +650,8 @@ impl App {
     }
 
     fn user_expanded(&self) -> bool {
-        // 层叠通知与 Activity 展开体共用阅读保护区和移出到期复核。
-        self.stage.selector_open()
+        // 更多与 Activity 展开体共用阅读保护区和移出到期复核。
+        self.stage.more_open()
             || matches!(
                 self.stage.arbiter().decision().expanded,
                 Some(Owner::Activity(_))
@@ -790,7 +790,7 @@ impl App {
         if msg.message != hook::DOWN
             && let Some(owner) = hook.foreground()
         {
-            // 前台切换或 UIPI 未投递的岛外按下只收起本代菜单或选择器。
+            // 前台切换或 UIPI 未投递的岛外按下只取消本代交互。
             return (keyboard::foreground_window() != owner
                 || !inside && msg.message == hook::POINTER_INTERACTION)
                 .then_some(Input::Key(NavigationKey::Escape));

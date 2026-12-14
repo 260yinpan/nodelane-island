@@ -81,7 +81,7 @@ impl<M: TextMeasurer> Stage<M> {
     /// presenting its first frame. Interpolating from the old coordinates can cross other Blobs
     /// or leave the work area entirely. Resizing the same monitor keeps its position springs.
     pub fn move_to_monitor(&mut self, viewport: Viewport, now: Duration) {
-        if self.menu_open() || self.navigating() || self.selector_open() {
+        if self.menu_open() || self.navigating() || self.more_open() {
             self.handle(Input::EndNavigation, now);
         }
         if self.capturing() || self.pressed.is_some() {
@@ -124,7 +124,7 @@ impl<M: TextMeasurer> Stage<M> {
     fn targets(&mut self) -> Vec<Target> {
         let expanded = self.arbiter.decision().expanded.clone().and_then(|owner| {
             let (anchor, tier, stroke) = match &owner {
-                Owner::Overflow(_) => (Anchor::Dock, ExpandedSize::S, None),
+                Owner::Overflow(_) => return None,
                 Owner::Activity(id) => (
                     self.anchor_for(id)?,
                     self.arbiter.activity(id)?.views.expanded.size,
@@ -156,19 +156,8 @@ impl<M: TextMeasurer> Stage<M> {
                 .map(|(_, t, _, o)| (o, *t));
             let owners = self.owners(a);
             let (segments, size) = self.capsule(a, owners, migration);
-            let card = if matches!(attachment, Some((_, _, _, Owner::Overflow(_)))) {
-                let Some(layout) = self.selector_layout(&segments) else {
-                    // 入口或前景失效，先交回展开层，再一次性发布真实目标。
-                    self.arbiter.close(self.now);
-                    self.clear_selector();
-                    return self.targets();
-                };
-                Some(Arc::new(layout))
-            } else {
-                None
-            };
             let park = match a {
-                Anchor::Dock => None,
+                Anchor::Dock | Anchor::More(_) => None,
                 Anchor::Detached(id) => Some(&self.parks[&id]),
             };
             let dock = self.viewport.dock();
@@ -184,7 +173,7 @@ impl<M: TextMeasurer> Stage<M> {
                     [only] => !self.reduced && migration.is_some() && !only.layout.has_elements(),
                     _ => false,
                 };
-            let rank = if attachment.is_some() {
+            let rank = if attachment.is_some() || a == Anchor::Dock && self.more_open() {
                 3
             } else {
                 match park.map(|p| p.flight) {
@@ -200,18 +189,13 @@ impl<M: TextMeasurer> Stage<M> {
                 let origin =
                     local.map_or(rect, |r| crate::motion::translated(r, center.x, center.y));
                 let cx = origin.midpoint().x;
-                let layout =
-                    card.unwrap_or_else(|| self.layout(owner, Form::Expanded(*tier), None));
+                let layout = self.layout(owner, Form::Expanded(*tier), None);
                 let size = layout.size;
                 let radius = layout.radius;
-                // 背弧只参与工作区避让，前景的轮廓与液桥仍按 Expanded-S 计算。
-                let depth = self.selector.as_ref().map_or(0, Selector::depth);
-                let footprint = Size::new(size.width, size.height + 6. * f32::from(depth));
-                let mut rect = self.viewport.attached_rect(rect, cx, footprint, absorbed);
-                rect.height = size.height;
+                let rect = self.viewport.attached_rect(rect, cx, size, absorbed);
                 Target {
                     id: BlobId::Expanded(a),
-                    stack_depth: depth,
+                    stack_depth: 0,
                     radius,
                     rect,
                     origin: Some(origin),
@@ -252,6 +236,15 @@ impl<M: TextMeasurer> Stage<M> {
             });
             targets.extend(expansion);
         }
+        if self.more_open() {
+            let Some(rows) = self.more_rows(&targets[0]) else {
+                self.arbiter.close(self.now);
+                self.clear_more();
+                return self.targets();
+            };
+            self.avoid_more(&rows, &mut targets);
+            targets.extend(rows);
+        }
         targets
     }
 
@@ -276,6 +269,9 @@ impl<M: TextMeasurer> Stage<M> {
                 .or_else(|| source.map(|b| b.geom.rect()))
                 .or(target.origin)
                 .unwrap_or(target.rect),
+            BlobId::Anchor(Anchor::More(_)) if !self.reduced => {
+                target.origin.expect("更多行从三点长出")
+            }
             BlobId::Anchor(Anchor::Detached(_)) => Rect::around(
                 self.viewport.dock(),
                 Size::new(target.rect.width, target.rect.height),
@@ -292,6 +288,9 @@ impl<M: TextMeasurer> Stage<M> {
             BoxMotion::new(rect, rect.height.min(rect.width) * 0.5),
             source.map_or(0., |b| b.shadow.value),
         );
+        if target.id.more() {
+            body.opacity.snap(0.);
+        }
         if target.id.detached() {
             body.bridge.target = Some(Anchor::Dock);
             body.bridge.connected = true;
@@ -343,7 +342,7 @@ impl<M: TextMeasurer> Stage<M> {
         let count = target.segments.len();
         let shape = if flight == Some(Flight::Restoring) {
             Preset::MORPH_ELASTIC
-        } else if expanded {
+        } else if expanded || target.id.more() {
             if !existed || b.presence == Presence::Retiring {
                 Preset::MORPH_EXPAND
             } else {
@@ -415,8 +414,10 @@ impl<M: TextMeasurer> Stage<M> {
         b.exponent.target = if expanded { 3.6 } else { 2. };
         b.z = target.z;
         b.stroke = target.stroke;
-        b.drop_target =
-            !expanded && !target.anchor && matches!(flight, None | Some(Flight::Parked));
+        b.drop_target = !expanded
+            && !target.id.more()
+            && !target.anchor
+            && matches!(flight, None | Some(Flight::Parked));
         b.bridge_motion = match flight {
             Some(Flight::Restoring | Flight::Drag) => BridgeMotion::Stretching,
             _ => BridgeMotion::Resting,
@@ -450,10 +451,25 @@ impl<M: TextMeasurer> Stage<M> {
                 }
             }
             // During collapse the Expanded Blob still paints above its resting anchor.
-            b.z.0 = u8::from(matches!(b.id, BlobId::Expanded(_)));
+            if !b.id.more() {
+                b.z.0 = u8::from(matches!(b.id, BlobId::Expanded(_)));
+            }
             b.opacity.target = 0.;
             b.bridge_motion = BridgeMotion::Resting;
             match b.id {
+                BlobId::Anchor(Anchor::More(_)) => {
+                    if !self.reduced
+                        && self.selector.is_none()
+                        && let Some(origin) = self
+                            .last_targets
+                            .iter()
+                            .find(|t| t.id == b.id)
+                            .and_then(|t| t.origin)
+                    {
+                        b.geom.target(origin, origin.height * 0.5);
+                    }
+                    b.shape = Preset::MORPH_COLLAPSE;
+                }
                 BlobId::Expanded(a) => {
                     if !self.reduced {
                         b.stack_reveal.target = 0.;
@@ -524,7 +540,8 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn discard_expansion(&mut self) {
-        self.bodies.retain(|b| !matches!(b.id, BlobId::Expanded(_)));
+        self.bodies
+            .retain(|b| !matches!(b.id, BlobId::Expanded(_)) && !b.id.more());
         self.content.discard_expansion();
     }
 
@@ -549,7 +566,7 @@ impl<M: TextMeasurer> Stage<M> {
         open_at: Option<Point>,
     ) {
         if !matches!(self.arbiter.decision().expanded, Some(Owner::Overflow(_))) {
-            self.clear_selector();
+            self.clear_more();
         }
         let anchor_click = self.arbiter.allows_anchor_click();
         // 展开体可以原位换主，旧按下不能在新内容上松手开菜单，或在抢占后起拖。
@@ -577,7 +594,7 @@ impl<M: TextMeasurer> Stage<M> {
             for b in &mut self.bodies {
                 b.hidden.target = 0.;
                 b.wait_shape = None;
-                if matches!(b.id, BlobId::Expanded(_)) {
+                if matches!(b.id, BlobId::Expanded(_)) || b.id.more() {
                     b.presence = Presence::Retiring;
                 }
             }
@@ -592,7 +609,7 @@ impl<M: TextMeasurer> Stage<M> {
         // A fullscreen exception starts from its own anchor, including when two
         // prominent Alerts meet at the same deadline without a visible Hidden frame.
         if self.bodies.iter().any(|b| {
-            matches!(b.id, BlobId::Expanded(_))
+            (matches!(b.id, BlobId::Expanded(_)) || b.id.more())
                 && (b.hidden.target == 0.
                     || self.arbiter.hidden() && b.owner != self.arbiter.decision().expanded)
         }) {

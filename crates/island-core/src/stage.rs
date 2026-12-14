@@ -399,14 +399,11 @@ impl<M: TextMeasurer> Stage<M> {
         self.presentations.drain()
     }
     pub fn capturing(&self) -> bool {
-        self.drag.is_some()
-            || self.slider.is_some()
-            || self.turning_page()
-            || self.selector.as_ref().is_some_and(|s| s.scrubbing)
+        self.drag.is_some() || self.slider.is_some() || self.turning_page()
     }
     /// 鼠标操作不激活输入窗，只向前台借用 Esc 取消当前交互。
     pub fn needs_escape(&self) -> bool {
-        self.selector_open()
+        self.more_open() && !self.navigating() && !self.menu_open()
             || self.slider.is_some()
             || self.turning_page()
             || self.holding_pointer()
@@ -448,7 +445,7 @@ impl<M: TextMeasurer> Stage<M> {
             return;
         }
         if self.menu_open() && self.menu_input(&input)
-            || self.selector_open() && self.selector_input(&input)
+            || self.more_open() && self.more_input(&input)
         {
             self.collect_notices();
             return;
@@ -623,17 +620,15 @@ impl<M: TextMeasurer> Stage<M> {
                     && self.pressed.is_none()
                     && self.arbiter.allows_anchor_click()
                     && let Some(blob) = self.hover.as_ref().map(|h| h.blob)
-                    && (matches!(blob, BlobId::Anchor(_))
-                        || self.selector_open()
-                        || self.has_pages())
+                    && (matches!(blob, BlobId::Anchor(_)) || self.has_pages())
                 {
                     self.wheel_delta += i64::from(delta);
                     if self.wheel_delta.abs() >= 120 {
                         let reverse = self.wheel_delta < 0;
                         self.wheel_delta %= 120;
                         match blob {
+                            BlobId::Anchor(Anchor::More(_)) => self.scroll_more(reverse),
                             BlobId::Anchor(anchor) => self.rotate(anchor, reverse),
-                            BlobId::Expanded(_) if self.selector_open() => self.turn_card(reverse),
                             BlobId::Expanded(_) => {
                                 self.wheel_at = now.saturating_add(WHEEL_INTERVAL);
                                 self.turn_page(reverse);

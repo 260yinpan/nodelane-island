@@ -303,13 +303,6 @@ impl Arbiter {
             .unwrap_or(id)
     }
 
-    pub(crate) fn channel_label<'a>(&'a self, id: &'a ChannelId) -> &'a Arc<str> {
-        self.policies
-            .get(&id.plugin)
-            .and_then(|p| p.channel_meta.get(&id.channel)?.label.as_ref())
-            .unwrap_or(&id.channel)
-    }
-
     /// Use the same implicit Channel fallback and effective policy as arbitration.
     pub(crate) fn channel(&self, owner: &Owner) -> Option<(ChannelId, ChannelPolicy)> {
         let (id, source) = match owner {
@@ -775,8 +768,8 @@ impl Arbiter {
         }
     }
 
-    pub(crate) fn open_selector(&mut self, now: Duration) {
-        // 层叠通知与用户展开同级：banner 带剩余时长回队，prominent 抢占后不恢复。
+    pub(crate) fn open_more(&mut self, now: Duration) {
+        // 更多与用户展开同级，banner 带剩余时长回队，prominent 抢占后不恢复。
         self.user_expanded = Some(Owner::Overflow(Anchor::Dock));
         self.reconcile(now);
     }
@@ -849,7 +842,7 @@ impl Arbiter {
         }
         self.dock_order
             .retain(|id| self.activities.contains_key(id));
-        // 滚轮与层叠通知共用同一次仲裁的顺序，手动排序仅作用于可见单元。
+        // 滚轮与更多共用同一次仲裁的顺序，手动排序仅作用于可见单元。
         let mut candidates = std::mem::take(&mut self.demand_candidates);
         candidates.clear();
         let mut members = Vec::new();

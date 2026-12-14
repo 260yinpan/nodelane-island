@@ -11,6 +11,8 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Anchor {
     Dock,
+    /// Dock 更多中的临时行，不属于 Placement。
+    More(u8),
     Detached(GroupId),
 }
 
@@ -120,6 +122,9 @@ impl BlobId {
     }
     pub(crate) fn dock(&self) -> bool {
         matches!(self, Self::Anchor(Anchor::Dock))
+    }
+    pub(crate) fn more(&self) -> bool {
+        matches!(self, Self::Anchor(Anchor::More(_)))
     }
     pub(crate) fn detached(&self) -> bool {
         matches!(self, Self::Anchor(Anchor::Detached(_)))
@@ -842,20 +847,31 @@ impl Frame {
         // Reserve each attachment with its anchor before admitting transient bridges.
         // An anchor can itself be in flight when an expansion starts.
         for (i, b) in self.blobs.iter().enumerate() {
-            if let BlobId::Anchor(a) = b.id {
+            if let BlobId::Anchor(a) = b.id
+                && !b.id.more()
+            {
                 let mut cluster = Cluster::new(a);
                 cluster.push(i);
                 self.clusters.push(cluster);
             }
         }
         for (i, b) in self.blobs.iter().enumerate() {
-            let BlobId::Expanded(a) = b.id else {
-                continue;
+            let (a, above) = match b.id {
+                BlobId::Expanded(a) => (a, a),
+                BlobId::Anchor(Anchor::More(row)) => (
+                    Anchor::Dock,
+                    row.checked_sub(1).map_or(Anchor::Dock, Anchor::More),
+                ),
+                _ => continue,
             };
             if let Some(c) = self.clusters.iter_mut().find(|c| c.anchor == a) {
-                let j = c.blobs()[0];
                 c.push(i);
-                if !reduced {
+                if !reduced
+                    && let Some(&j) = c
+                        .blobs()
+                        .iter()
+                        .find(|&&j| self.blobs[j].id == BlobId::Anchor(above))
+                {
                     c.couple(
                         j,
                         i,

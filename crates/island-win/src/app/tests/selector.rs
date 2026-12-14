@@ -5,7 +5,7 @@ use windows::{
 };
 
 const DOCK: BlobId = BlobId::Anchor(Anchor::Dock);
-const CARD: BlobId = BlobId::Expanded(Anchor::Dock);
+const FIRST: BlobId = BlobId::Anchor(Anchor::More(0));
 
 #[test]
 fn selector_never_activates_and_releases_capture_and_hooks() -> Result<(), Error> {
@@ -40,7 +40,7 @@ fn click(app: &mut App, p: Point, now: Duration) -> Result<(), Error> {
     assert!(app.input_at(app.display.screen(p)) && app.hits_island(p));
     pointer(app, WM_LBUTTONDOWN, p, now)?;
     pointer(app, WM_LBUTTONUP, p, now)?;
-    // 处理 ReleaseCapture 产生的回执，不能误取消刚打开的层叠通知。
+    // 处理 ReleaseCapture 产生的回执，不能误取消刚打开的更多。
     let ack = receive(app.input_window.0, CANCEL_PRESS, CANCEL_PRESS);
     app.pointer_message(&ack, now)
 }
@@ -55,8 +55,8 @@ fn reveal_more(app: &mut App, now: &mut Duration) -> Result<Point, Error> {
     );
     app.stage
         .handle(Input::Configure("region".into(), policy), *now);
-    for i in 1..=6 {
-        app.stage.handle(activity(&i.to_string(), 7 - i), *now);
+    for i in 1..=8 {
+        app.stage.handle(activity(&i.to_string(), 9 - i), *now);
     }
     settle(&mut app.stage, now);
     app.draw(false, *now)?;
@@ -70,24 +70,6 @@ fn reveal_more(app: &mut App, now: &mut Duration) -> Result<Point, Error> {
         .unwrap()
         .rect
         .midpoint())
-}
-
-fn scrub(app: &mut App, beyond: Point, now: Duration) -> Result<(), Error> {
-    let mut track = None;
-    app.stage.draw_commands(|cmd| {
-        if *cmd.blob == CARD && cmd.progress.is_some() {
-            track = Some(cmd.rect.midpoint());
-        }
-    });
-    let bar = track.unwrap();
-    assert!(app.input_at(app.display.screen(bar)));
-    pointer(app, WM_LBUTTONDOWN, bar, now)?;
-    assert!(app.stage.capturing());
-    pointer(app, WM_MOUSEMOVE, beyond, now)?;
-    assert!(app.stage.capturing() && app.stage.collapse_deadline().is_none());
-    // SAFETY: 即使移出命中区，进度条仍由同一输入窗捕获。
-    assert_eq!(unsafe { GetCapture() }, app.input_window.0);
-    Ok(())
 }
 
 fn check_selector(name: &str) -> Result<(), Error> {
@@ -111,7 +93,7 @@ fn check_selector(name: &str) -> Result<(), Error> {
     )?;
     let source = Source::on_desktop(parent.0, Some(name))?;
     let current = |id| [Owner::Activity(ActivityId::new("region", id))];
-    // 首项在 Dock，展开先预览第二项。正向一格到第三项，扫至末端到第六项。
+    // 首项留在 Dock，第二项在首行，向下滚动一格后首行换成第三项。
     for (exit, expected) in [
         (Exit::Escape, "1"),
         (Exit::Foreground, "1"),
@@ -120,7 +102,7 @@ fn check_selector(name: &str) -> Result<(), Error> {
         (Exit::Outside, "1"),
         (Exit::CaptureLost, "1"),
         (Exit::HookFailure, "1"),
-        (Exit::Release, "6"),
+        (Exit::Release, "2"),
         (Exit::Wheel, "3"),
     ] {
         let mut app = App::new(false)?;
@@ -137,14 +119,14 @@ fn check_selector(name: &str) -> Result<(), Error> {
             tx.send(hook::tests::current_worker()).unwrap();
         })));
         click(&mut app, more, now)?;
-        assert!(app.stage.selector_open() && !app.stage.menu_open() && !app.stage.navigating());
+        assert!(app.stage.more_open() && !app.stage.menu_open() && !app.stage.navigating());
         let worker = worker.recv_timeout(Duration::from_secs(5)).unwrap();
         if !fail && !matches!(exit, Exit::DuringInstall) {
             installed(&mut app, now)?;
         }
         settle(&mut app.stage, &mut now);
         app.draw(false, now)?;
-        let card = bounds(&app, CARD);
+        let card = bounds(&app, FIRST);
         let hook = app.hook.as_ref().unwrap();
         assert_eq!(hook.key_scope(), Some(hook::KeyScope::Escape));
         assert_eq!(hook.foreground(), Some(source.window));
@@ -166,12 +148,14 @@ fn check_selector(name: &str) -> Result<(), Error> {
             );
             assert_ne!(GetFocus(), input);
         }
-        let beyond = Point::new(card.right(), app.display.viewport().work.midpoint().y);
         if matches!(
             exit,
-            Exit::Escape | Exit::Foreground | Exit::Outside | Exit::CaptureLost | Exit::Release
+            Exit::Escape | Exit::Foreground | Exit::Outside | Exit::CaptureLost
         ) {
-            scrub(&mut app, beyond, now)?;
+            pointer(&mut app, WM_LBUTTONDOWN, card.midpoint(), now)?;
+            assert!(app.stage.pointer_captured());
+            // SAFETY: 按下后仍由私有桌面的输入窗口持有捕获。
+            assert_eq!(unsafe { GetCapture() }, input);
         }
         match exit {
             Exit::Escape => {
@@ -182,7 +166,7 @@ fn check_selector(name: &str) -> Result<(), Error> {
             Exit::Foreground => {
                 let change = event(hook::WINDOW_INTERACTION);
                 app.pointer_message(&change, now)?;
-                assert!(app.stage.selector_open());
+                assert!(app.stage.more_open());
                 foreground = source.sibling;
                 keyboard::tests::FOREGROUND.set(Some(foreground));
                 app.pointer_message(&change, now)?;
@@ -203,7 +187,7 @@ fn check_selector(name: &str) -> Result<(), Error> {
                     )
                 };
                 app.pointer_message(&activate(input), now)?;
-                assert!(app.stage.selector_open());
+                assert!(app.stage.more_open());
                 foreground = parent.0;
                 let change = activate(foreground);
                 assert_eq!(change.wParam.0, activation);
@@ -214,10 +198,10 @@ fn check_selector(name: &str) -> Result<(), Error> {
                     },
                     now,
                 )?;
-                assert!(app.stage.selector_open());
+                assert!(app.stage.more_open());
                 keyboard::tests::FOREGROUND.set(Some(source.window));
                 app.pointer_message(&change, now)?;
-                assert!(app.stage.selector_open());
+                assert!(app.stage.more_open());
                 app.pointer_message(&activate(foreground), now)?;
             }
             Exit::DuringInstall => {
@@ -241,9 +225,12 @@ fn check_selector(name: &str) -> Result<(), Error> {
                 app.hook_failed(error, now)?;
             }
             Exit::Release => {
-                pointer(&mut app, WM_LBUTTONUP, beyond, now)?;
-                app.pointer_message(&receive(input, CANCEL_PRESS, CANCEL_PRESS), now)?;
-                assert!(app.stage.selector_open() && !app.stage.pointer_captured());
+                let beyond = Point::new(
+                    card.right() + 48.,
+                    app.display.viewport().work.bottom() - 40.,
+                );
+                pointer(&mut app, WM_MOUSEMOVE, beyond, now)?;
+                assert!(app.stage.more_open() && !app.stage.pointer_captured());
                 assert!(app.hook.as_ref().unwrap().reading_cursor());
                 now = app.stage.collapse_deadline().unwrap();
                 CURSOR.set(Some(Some(app.display.screen(card.midpoint()))));
@@ -255,20 +242,30 @@ fn check_selector(name: &str) -> Result<(), Error> {
                     &MSG {
                         hwnd: input,
                         message: WM_MOUSEWHEEL,
-                        wParam: WPARAM(120 << 16),
+                        wParam: WPARAM(((-120i16) as u16 as usize) << 16),
                         lParam: LPARAM(((p.y as u16 as isize) << 16) | p.x as u16 as isize),
                         ..Default::default()
                     },
                     now,
                 )?;
+                click(&mut app, card.midpoint(), now)?;
+                assert!(app.stage.more_open());
+                settle(&mut app.stage, &mut now);
+                app.draw(false, now)?;
             }
         }
         assert_eq!(app.stage.arbiter().decision().dock, current("1"));
         if matches!(exit, Exit::Wheel | Exit::Release) {
-            assert!(app.stage.selector_open() && app.stage.collapse_deadline().is_none());
+            assert!(app.stage.more_open() && app.stage.collapse_deadline().is_none());
             click(&mut app, card.midpoint(), now)?;
+            assert_eq!(
+                app.stage.arbiter().decision().expanded.as_ref(),
+                Some(&current(expected)[0])
+            );
+            app.stage.handle(Input::OutsideDown, now);
+            app.sync_hook(now)?;
         }
-        assert!(!app.stage.selector_open() && app.hook.is_none());
+        assert!(!app.stage.more_open() && app.hook.is_none());
         assert!(!app.stage.pointer_captured() && app.captured.is_none());
         // SAFETY: 取消、确认和外部捕获丢失均不得留下本线程的系统捕获。
         assert_ne!(unsafe { GetCapture() }, input);

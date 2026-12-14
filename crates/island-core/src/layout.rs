@@ -217,7 +217,7 @@ impl Paint {
         }
     }
 
-    // 滑块与层叠通知使用相同的 20 DIP 命中高度，不撑开原有进度行。
+    // 滑块命中高度至少为 20 DIP，不撑开原有进度行。
     pub(crate) fn control_bounds(&self, rect: Rect, radius: f32) -> (Rect, f32) {
         if matches!(self, Self::Slider(_)) {
             let height = rect.height.max(20.);
@@ -1405,48 +1405,35 @@ pub(crate) fn more(text: &dyn TextMeasurer) -> Layout {
     out
 }
 
-/// 轨道和定位点随实时前景内收，避免按终态宽度绘制时被收起中的轮廓裁断。
-pub(crate) fn selector_track(card: Rect) -> (Rect, f32) {
-    let y = card.y + card.height * (74. / 84.);
-    let bar = Rect::new(card.x + 36., y - 2., (card.width - 72.).max(0.), 4.);
-    // 底部留白被压尽前同步淡出轨道与定位点，不能划过副标题。
-    let row = selector_row(card.width);
-    let opacity = crate::geometry::smoothstep(row.height, row.bottom(), card.height);
-    (bar, opacity)
-}
-
-pub(crate) fn selector_row(width: f32) -> Rect {
-    let spec = tier_metrics(ExpandedSize::S);
-    Rect::new(spec.x, spec.y, (width - 2. * spec.x).max(0.), spec.row)
-}
-
-pub(crate) fn selector(
-    monitor_width: f32,
-    title: &str,
-    subtitle: &str,
-    progress: Option<f32>,
-    text: &dyn TextMeasurer,
-) -> Layout {
-    let tier = ExpandedSize::S;
-    let (w, h, r) = tier.dimensions(monitor_width);
-    let mut m = Measure::new(text, Some(tier), None);
-    let mut out = blank(Size::new(w, h), r);
-    let mut lines = vec![View::text(title, TextStyle::Title)];
-    if !subtitle.is_empty() {
-        lines.push(View::text(subtitle, TextStyle::Subtitle));
+// 只用 Compact 两侧内容之间的空白，不占插件 Slot 或扩张单元。
+pub(crate) fn more_hint(out: &mut Layout, above: bool, below: bool, text: &dyn TextMeasurer) {
+    let mut left = 12.;
+    let mut right = out.size.width - 12.;
+    for p in &out.primitives {
+        match p.path.slot {
+            Slot::CompactLeading => left = f32::max(left, p.rect.right()),
+            Slot::CompactTrailing => right = right.min(p.rect.x),
+            _ => {}
+        }
     }
-    let labels = View::vstack(2., lines);
-    let row = selector_row(w);
-    let node = m.root(Some(&labels), Slot::Center, row.width);
-    m.slot(node, row, Align::Center, &mut out);
-    if let Some(t) = progress {
-        // 宿主进度条借用空闲的 trailing 路径，不占用插件的 bottom Slot。
-        let (track, _) = selector_track(Rect::new(0., 0., w, h));
-        let bar = View::progress(t, Some(Color::TEXT_PRIMARY));
-        let node = m.root(Some(&bar), Slot::Trailing, track.width);
-        m.slot(node, track, Align::Center, &mut out);
+    if right - left < 16. {
+        return;
     }
-    out
+    let mut m = Measure::new(text, None, None);
+    let chevron = |name| View::symbol_with(name, Some(10.), Some(Color::TEXT_SECONDARY));
+    let hint = match (above, below) {
+        (true, true) => View::vstack(0., vec![chevron("ChevronUp"), chevron("ChevronDown")]),
+        (true, false) => chevron("ChevronUp"),
+        (false, true) => chevron("ChevronDown"),
+        _ => return,
+    };
+    let node = m.root(Some(&hint), Slot::Overflow, right - left);
+    m.slot(
+        node,
+        Rect::new(left, 5., right - left, 24.),
+        Align::Center,
+        out,
+    );
 }
 
 struct TierMetrics {

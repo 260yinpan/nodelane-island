@@ -51,6 +51,11 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub fn anchor_for(&self, id: &ActivityId) -> Option<Anchor> {
+        if let Some(s) = &self.selector
+            && let Some(row) = s.rows().iter().position(|v| v == id)
+        {
+            return Some(Anchor::More(row as u8));
+        }
         self.parks
             .iter()
             .find(|(_, p)| p.members.contains(id))
@@ -67,6 +72,10 @@ impl<M: TextMeasurer> Stage<M> {
     pub(super) fn owners(&self, a: Anchor) -> Vec<Owner> {
         match a {
             Anchor::Dock => self.arbiter.decision().dock.clone(),
+            Anchor::More(row) => {
+                let s = self.selector.as_ref().expect("更多行只在展开时布局");
+                vec![Owner::Activity(s.rows()[usize::from(row)].clone())]
+            }
             Anchor::Detached(id) => self
                 .parks
                 .get(&id)
@@ -130,13 +139,13 @@ impl<M: TextMeasurer> Stage<M> {
         expanded: Option<(&Owner, ExpandedSize)>,
     ) -> (Vec<SegmentPlan>, Size) {
         let budget = match anchor {
-            Anchor::Dock => self.viewport.dock_limit(),
+            Anchor::Dock | Anchor::More(_) => self.viewport.dock_limit(),
             Anchor::Detached(_) => self.viewport.detached_limit(),
         };
         // 正文展开时移除入口，让迁移与锚点吸收只看 Activity 自身。
         let selector = anchor == Anchor::Dock
             && self.arbiter.allows_anchor_click()
-            && self.arbiter.demand_candidates().len() >= 2
+            && self.arbiter.demand_candidates().len() > self.arbiter.on_demand().len()
             && self.arbiter.on_demand().last().is_some_and(
                 |id| !matches!(expanded, Some((Owner::Activity(owner), _)) if owner == id),
             );
@@ -426,7 +435,7 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn update_density(&mut self) {
-        if self.menu_open() || self.selector_open() {
+        if self.menu_open() || self.more_open() {
             return;
         }
         let new = self
@@ -497,6 +506,7 @@ impl<M: TextMeasurer> Stage<M> {
             b.nudge.target = if reverse { -6. } else { 6. };
         }
         self.focus_seat(anchor, seat);
+        self.sync(Some(anchor));
     }
 
     pub(super) fn focus_seat(&mut self, anchor: Anchor, seat: WheelSeat) {
@@ -515,7 +525,6 @@ impl<M: TextMeasurer> Stage<M> {
         if !self.placements.is_empty() {
             self.update_parking();
         }
-        self.sync(Some(anchor));
     }
 }
 
