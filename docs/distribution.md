@@ -84,8 +84,8 @@ if ($? -and $LASTEXITCODE -eq 0) { & "$target\island.exe" }
 
 ### 数据归属与移除
 
-- 初装只导入 `manifest.json` 列出的选配插件包，核对摘要、签名、兼容性、ID 和版本；已有记录（含已卸载）的 ID 跳过。正式模式只按 `%LOCALAPPDATA%\Island\packages\index.toml` 的安装记录加载受管插件。开发调试见 [`--dev-plugins DIR`](PLUGIN_API.md#目录与发现)。
-- 卸载插件后，安装记录只保留 ID 标记、代次和退役清单，升级或回退宿主不会自动复装。非敏感 Settings、Channel 策略与 Placement 按 ID 保存；[本机凭据](PLUGIN_API.md#真实业务预览与本机凭据)另按签名公钥隔离。
+- 初装只导入 `manifest.json` 列出的选配插件包，核对摘要、签名、兼容性、ID 和版本；已有记录（含已卸载）的 ID 跳过。正式模式只按 `%LOCALAPPDATA%\Island\packages\index.toml` 的安装记录加载受管插件。开发调试见 [`--dev-plugins DIR`](plugin-api/runtime.md)。
+- 卸载插件后，安装记录只保留 ID 标记、代次和退役清单，升级或回退宿主不会自动复装。非敏感 Settings、Channel 策略与 Placement 按 ID 保存；[本机凭据](plugin-api/preferences/storage.md)另按签名公钥隔离。
 - 保持原路径升级时沿用已启用的自启项。移动前在「[Island 插件与偏好 → 岛与环境](design/preferences.md#布局与导航)」关闭开机自启，退出后移动整个目录，再由新副本按需开启。关闭只移除命令完整匹配当前程序的 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 中的 `Island` 值。
 - 移除宿主时先关闭自启并退出，删除专用程序目录与不再需要的备份。默认保留[配置、受管插件、Placement、日志及本机凭据](ARCHITECTURE.md#配置与目录)。若另行清空 `%APPDATA%\Island`、`%LOCALAPPDATA%\Island`，先备份旧源码和用户数据；删除安装记录会重置初装状态。清理 Windows 凭据时逐项核对插件凭据，勿误删作者签名身份。
 

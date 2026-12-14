@@ -1,6 +1,6 @@
 # Island 插件包与发布契约
 
-一个插件用一个短 ID，每个版本发布一份包。作者维护 Lua [Header](../PLUGIN_API.md#header) 和可选展示资料，CLI 负责封装和签名。客户端行为见[商店与升级设计](updates-and-store.md)。
+一个插件用一个短 ID，每个版本发布一份包。作者维护 Lua [Header](../plugin-api/header.md) 和可选展示资料，CLI 负责封装和签名。客户端行为见[商店与升级设计](updates-and-store.md)。
 
 ## 插件包契约
 

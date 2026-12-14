@@ -14,4 +14,4 @@
 - [外部编辑器与开发热重载](0014-managed-plugin-installations.md)负责源码。非敏感覆盖写入 `config.toml`，保留注释和无关项；凭据存入 Windows CredMan，运行状态单独存放。
 - 普通设置即时生效，实体草稿显式提交，同键冲突拒绝覆盖。文件与凭据库没有共同的崩溃事务，发布失败须回滚已改凭据。实体删除由后台提供 `5 s` 撤销期，期满只清理版本未变且没有引用的槽。
 - 插件线程解码图片并用 `qrcodegen` 编码二维码；系统图片解码器不提供二维码编码，该库不引入传递依赖。偏好服务准备可绘制的图像，UI 线程只消耗快照。数据源主动取消过期请求，回执还要核对本次挂载、草稿及请求身份。
-- [独立 GPUI 窗口](0013-gpui-preferences-window.md)承接输入与焦点，桌面 Island 不抢焦点。见[插件 API](../PLUGIN_API.md#第二层偏好契约)与[偏好规范](../design/preferences.md)。
+- [独立 GPUI 窗口](0013-gpui-preferences-window.md)承接输入与焦点，桌面 Island 不抢焦点。见[自定义偏好页](../plugin-api/preferences/session.md)与[偏好规范](../design/preferences.md)。

@@ -130,19 +130,19 @@ Arbiter 是 core 中的纯函数：`(Activity 集合, Alert 队列, Channel 用�
 
 ## 插件运行时
 
-详见 [PLUGIN_API.md](PLUGIN_API.md)。架构层面的要点：
+公开接口见[插件 API 参考](plugin-api/index.md)。架构层面的要点：
 
 - **LuaJIT 动态链接与统一 CRT**：`island.exe`、`lua51.dll` 与插件 C 模块统一使用动态 UCRT（`/MD`）并共享同一份 `lua51.dll`，防止双 Lua 运行时或跨模块 `FILE*` 崩溃（[ADR-0002](adr/0002-luajit-dynamic-lua51-dll.md)）。
 - **受管加载**：正式模式仅按安装记录加载。商店、随包初装与本地导入共用[插件检查](design/updates-and-store.md#客户端插件检查)。所有已安装插件自动检查、逐项手动更新。签名公钥指纹用于隔离凭据。
 - **安装生效**：[安装记录的原子替换](adr/0014-managed-plugin-installations.md)是唯一生效点。下载、验签、解包或写入失败时明确报错，原记录有效，旧版继续运行。替换成功立即热重载，保留停用及 Safe Mode 状态。新版初始化失败仍保留新版，按运行诊断和重载流程处理。
-- **开发源码**：仅 Debug 或 `dev-tools` 构建显式传入 [`--dev-plugins DIR`](PLUGIN_API.md#目录与发现) 时加载并监听指定目录的源码。同 ID 受管插件优先。
+- **开发源码**：仅 Debug 或 `dev-tools` 构建显式传入 [`--dev-plugins DIR`](plugin-api/runtime.md) 时加载并监听指定目录的源码。同 ID 受管插件优先。
 - **无条件信任**：VM 用 `Lua::unsafe_new_with(StdLib::ALL, …)` 创建，`ffi`、`debug`、`io`、`os`、`package.loadlib` 全开；不做沙箱、不做权限弹窗（[ADR-0003](adr/0003-trusted-in-process-plugins.md)）。
-- **模块查找**：`package.cpath` 只查当前插件的本代影子目录，见[目录与发现](PLUGIN_API.md#目录与发现)。宿主直接拼接 Windows 路径，避免 LuaJIT 把目录中的 `;` 和 `\\?\` 当作搜索模板。每代插件将目录内的 DLL 按相对路径复制到 `%LOCALAPPDATA%\Island\shadow\<plugin>\<gen>\`，通过激活上下文和 `LOAD_WITH_ALTERED_SEARCH_PATH` 隔离同名依赖。`island.native()` 指向本代影子目录，原目录可随时重新编译。
+- **模块查找**：`package.cpath` 只查当前插件的本代影子目录，见[装配 DLL](plugin-api/native.md)。宿主直接拼接 Windows 路径，避免 LuaJIT 把目录中的 `;` 和 `\\?\` 当作搜索模板。每代插件将目录内的 DLL 按相对路径复制到 `%LOCALAPPDATA%\Island\shadow\<plugin>\<gen>\`，通过激活上下文和 `LOAD_WITH_ALTERED_SEARCH_PATH` 隔离同名依赖。`island.native()` 指向本代影子目录，原目录可随时重新编译。
 - **健壮性代替安全性**：
-  - 顶层加载及执行失败会停用该代。运行中普通 Lua 错误只终止当前回调，首次通过 `host` Channel 发出诊断 Alert；预览失败只在本卡反馈。预览和凭据错误使用固定摘要。Windows x64 下 LuaJIT 捕获的原生异常按解包后的完整裸错误值判定，不匹配堆栈子串；错误边界及重试见[插件 API](PLUGIN_API.md)。
+  - 顶层加载及执行失败会停用该代。运行中普通 Lua 错误只终止当前回调，首次通过 `host` Channel 发出诊断 Alert；预览失败只在本卡反馈。预览和凭据错误使用固定摘要。Windows x64 下 LuaJIT 捕获的[原生异常](plugin-api/native.md)按解包后的完整裸错误值判定，不匹配堆栈子串。
   - **无分配崩溃归因**：异常处理程序使用预先打开的状态文件句柄（零堆分配），优先用 `GetModuleHandleExW(FROM_ADDRESS)` 反查故障指令地址所属模块——若路径落在 `shadow\<plugin>\` 下则直接归因给该插件（因此**原生模块自建后台线程**上的崩溃也能准确归因），否则回退查固定容量的 `线程 ID → 插件 ID` 表。
-  - **Safe Mode**：下次启动（用户重开或开机自启）若发现残留初始化标记或崩溃归因记录，本次会话隔离对应插件并发 Alert 提示。启动健康窗和重试规则见[运行代次](PLUGIN_API.md#运行代次)。
-  - **看门狗与卡死放弃**：计时边界见[插件 API](PLUGIN_API.md)。先备齐新代影子目录，同批退役通知后共享 1 秒截止时间。正常卸载在插件线程内执行 `unload` 回调与 `lua_close`，按退出顺序交接。整批交接后再清理已退出代次的影子目录，重试不延长截止时间。超时**放弃（泄漏）卡死线程与 VM**，影子目录留到进程退出后清理。LuaJIT trace 无法从外部安全打断，不能强杀线程或跨线程调用 `lua_close`。
+  - **Safe Mode**：下次启动（用户重开或开机自启）若发现残留初始化标记或崩溃归因记录，本次会话隔离对应插件并发 Alert 提示。启动健康窗和重试规则见[失败恢复](plugin-api/runtime.md#失败后如何恢复)。
+  - **看门狗与卡死放弃**：计时边界见[加载与事件](plugin-api/runtime.md)。先备齐新代影子目录，同批退役通知后共享 1 秒截止时间。正常卸载在插件线程内执行 `unload` 回调与 `lua_close`，按退出顺序交接。整批交接后再清理已退出代次的影子目录，重试不延长截止时间。超时**放弃（泄漏）卡死线程与 VM**，影子目录留到进程退出后清理。LuaJIT trace 无法从外部安全打断，不能强杀线程或跨线程调用 `lua_close`。
 - **无闪烁热重载**：Activity 首次失去发布者时设置 1 秒宽限期，重复重载不延长。新一代在期限内发出同 `id` 快照即原地平滑过渡；超时未重发的 Activity 自动结束。
 
 ## 配置与目录
@@ -155,7 +155,7 @@ Arbiter 是 core 中的纯函数：`(Activity 集合, Alert 队列, Channel 用�
 | `%LOCALAPPDATA%\Island\logs\` | `island.log` 与上一轮 `.1`，各最多 4 MiB。写线程接收最多 512 条、每条正文最多 16 KiB；不可写时保留插件内存诊断，在「岛与环境」提示，不影响启动或 Safe Mode 归因 |
 | `%LOCALAPPDATA%\Island\state\` | Safe Mode 标记、`placement.toml`（Detached Blob 的 Placement）、`credential-cleanup.toml`（正常退出时尚待清理的凭据槽与版本）及最近自报 Priority 等运行态缓存 |
 | `%LOCALAPPDATA%\Island\shadow\` | 原生 DLL 影子拷贝 |
-| Windows 凭据库（CredMan / DPAPI） | `island.secrets` 按[来源和插件 ID](PLUGIN_API.md#真实业务预览与本机凭据)隔离，访问锁内复核代次。作者工具另存各源 API 密钥和默认 Ed25519 签名身份。凭据不写入 `config.toml` |
+| Windows 凭据库（CredMan / DPAPI） | `island.secrets` 按[来源和插件 ID](plugin-api/preferences/storage.md)隔离，访问锁内复核代次。作者工具另存各源 API 密钥和默认 Ed25519 签名身份。凭据不写入 `config.toml` |
 
 ## Island 插件与偏好
 

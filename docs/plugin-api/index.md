@@ -1,0 +1,24 @@
+# Island 插件 API
+
+Windows 11 x64 · LuaJIT 2.1（Lua 5.1 语义）· 内核 API 1 · 原生 ABI 2
+
+插件声明内容和动作，用户选择显示策略，宿主负责布局和动效。
+
+## 开始
+
+- [写一个可运行的插件](header.md) — Header、Settings 和 Channel。
+- [加载与事件](runtime.md) — 开发目录、热重载、计时器、诊断和恢复。
+- [发布 Activity 和 Alert](publication.md) — 持续状态、一次提醒和渠道预览。
+
+## 组织界面
+
+- [桌面 View](views/index.md) — Slot、布局、控件、图形和 `island.presentation`。
+- [插件偏好](preferences/index.md) — 静态设置、`island.forms`、自定义页面和凭据。
+
+## 原生模块与 SDK
+
+- [FFI、Lua C 模块和原生线程](native.md) — DLL 装配、`island.h` 和事件投递。
+
+宿主提供全局 `island` 和两个公开的按需加载模块：[island.presentation](views/presentation.md) 和 [island.forms](preferences/forms.md)。其他业务模块由插件随包提供。表单子模块和自动生成的动作名是内部实现。
+
+请使用与目标宿主构建对应的 SDK。LuaLS 从 `sdk/lua/island.d.lua` 读取全局声明，从 `sdk/lua/island/` 读取模块签名。原生接口以 `sdk/include/island.h` 为准。

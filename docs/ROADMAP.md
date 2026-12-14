@@ -35,7 +35,7 @@
 - 内核 API：`island.activity`、`island.alert`（`on_end` 结局回传）、事件回传（最新 View 按钮回调、`presentation` 变化）、定时器、`island.wait`、日志。
 - 无闪烁热重载（1 s Activity 宽限期）、Safe Mode、CPU 看门狗与卡死线程放弃策略、无分配模块地址崩溃归因。
 - 整目录 `*.dll` 影子拷贝（同时覆盖 `require` C 模块与 `island.native`）、`island.h`（ABI 2，含 `busy_begin/end`）；用本仓库测试夹具验证 FFI 与 Lua C 模块。
-- 提供 `sdk/lib/lua51.lib`；开发时[手动为 LuaLS 引入 `sdk/lua`](PLUGIN_API.md#目录与发现)。
+- 提供 `sdk/lib/lua51.lib`；开发时[为 LuaLS 引入 `sdk/lua`](plugin-api/runtime.md)。
 
 退出条件：插件夹具可独立运行；故意写死循环 / 抛错 / 原生崩溃的三个夹具插件分别被看门狗、错误恢复、Safe Mode 正确处理（无头集成测试覆盖）；Debug 或 `dev-tools` 构建显式指定 `--dev-plugins DIR` 后，保存开发源码 ≤ 300 ms 生效。
 

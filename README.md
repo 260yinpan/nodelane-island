@@ -8,7 +8,9 @@ git submodule update --init -- third_party/luajit
 
 原地更换工具链时，先清理 `target/<profile>/build/island-luajit` 下的旧构建产物。
 
-本仓库包含宿主、通用 SDK、`island.presentation`、[偏好表单 `island.forms`](docs/PLUGIN_API.md#偏好表单-sdk) 和独立的 `island-cli.exe`。插件、原生模块及可运行示例在并列的 `island-plugins` 仓库维护。只需本仓库即可构建、测试和[分发宿主](docs/distribution.md)。
+本仓库包含宿主、通用 SDK 和独立的 `island-cli.exe`，可以独立构建、测试和[分发](docs/distribution.md)。插件开发指南、随包模块和可运行示例从 `island-plugins` 仓库的 `docs/index.md` 进入。
+
+**[插件 API 参考](docs/plugin-api/index.md)** · [呈现模板](docs/plugin-api/views/presentation.md) · [偏好表单](docs/plugin-api/preferences/forms.md) · [Lua 声明](sdk/lua/island.d.lua) · [原生 ABI](sdk/include/island.h)
 
 ## 正式宿主
 
@@ -43,7 +45,7 @@ cargo test --workspace --locked
 cargo tree --locked --workspace -e normal --depth 1 --no-dedupe
 ```
 
-仅 Debug 或 `dev-tools` 构建支持 `island --dev-plugins DIR`。显式指定的[开发源码目录](docs/PLUGIN_API.md#目录与发现)支持保存热重载；同 ID 的受管插件优先。使用 LuaLS 时手动将 `sdk/lua` 加入 `workspace.library`。打包和发布使用独立的 [island-cli.exe](docs/design/plugin-publishing.md#打包与发布)。
+仅 Debug 或 `dev-tools` 构建支持 `island --dev-plugins DIR`。指定[开发目录](docs/plugin-api/runtime.md)后保存即热重载。打包与发布见 [island-cli.exe](docs/design/plugin-publishing.md#打包与发布)。
 
 默认测试在 Windows 桌面会话中直接启动 `island.exe`：`desktop` 检查真实绘制、Placement 恢复与静止零帧，`plugins` 用隔离的 AppData 检查插件加载、Presentation 回调、热重载和卸载。两项都无需另加 feature。另见 [GPUI 偏好窗口测试与截图](docs/qa-checklist.md#island-插件与偏好)。
 
