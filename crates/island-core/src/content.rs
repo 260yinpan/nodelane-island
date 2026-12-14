@@ -119,6 +119,8 @@ struct Track {
     samples: Vec<Spring>,
     buffer: Option<Spring>,
     effect: Effect,
+    // 入场也会使用 Blur 或 Fade，直切只能中断换字造成的过渡。
+    replacing_text: bool,
     start: Option<Duration>,
     digits: Digits,
     feedback: Spring,
@@ -211,6 +213,7 @@ impl Track {
             samples: Vec::new(),
             buffer: buffer(&p.paint).map(Spring::new),
             effect,
+            replacing_text: false,
             start: (delay > 0).then(|| now.saturating_add(Duration::from_millis(delay))),
             digits: digits(&p.paint, reduced),
             feedback: Spring::new(0.),
@@ -229,12 +232,20 @@ impl Track {
         self.scale.target = scale;
         self.blur.target = blur / 6.;
         self.effect = effect;
+        self.replacing_text = false;
         if reduced {
             self.geom = BoxMotion::new(self.geom.rect(), self.geom.radius.value);
         }
         self.start = None;
         self.live = false;
         self.handoff = None;
+    }
+    fn snap_appearance(&mut self) {
+        self.replacing_text = false;
+        self.start = None;
+        self.alpha.snap(self.item.opacity);
+        self.scale.snap(1.);
+        self.blur.snap(0.);
     }
     fn rebase(&mut self, old: &Body, new: &Body, reduced: bool) {
         self.geom.hold_horizontal(false);
@@ -325,6 +336,7 @@ impl Track {
         if let Some(next) = self.handoff.take() {
             self.geom = BoxMotion::new(next.local, next.item.radius);
             self.alpha.target = next.item.opacity;
+            self.replacing_text = false;
             self.font
                 .snap(font_size(&next.item.paint).unwrap_or_default());
             self.progress.snap(value(&next.item.paint));
@@ -335,6 +347,11 @@ impl Track {
             self.blob = next.blob;
             self.fixed_center = Some(next.center);
         }
+    }
+    fn appearance_settled(&self) -> bool {
+        [&self.alpha, &self.scale, &self.blur]
+            .into_iter()
+            .all(Spring::is_settled)
     }
     fn settled(&self) -> bool {
         self.handoff.is_none()
@@ -350,10 +367,7 @@ impl Track {
             ]
             .into_iter()
             .all(Spring::is_settled)
-            && (self.start.is_some()
-                || [&self.alpha, &self.scale, &self.blur]
-                    .into_iter()
-                    .all(Spring::is_settled))
+            && (self.start.is_some() || self.appearance_settled())
     }
 }
 
@@ -424,14 +438,19 @@ pub(crate) struct Content {
 
 impl Content {
     /// 返回页结构是否改变，供输入层撤销旧手势。
-    fn sync_pager(&mut self, plans: &[ContentPlan<'_>], reduced: bool) -> bool {
+    fn sync_pager(
+        &mut self,
+        plans: &[ContentPlan<'_>],
+        reduced: bool,
+        open_page: Option<u8>,
+    ) -> bool {
         let next = plans
             .iter()
             .find_map(|p| Some((p, p.layout.pager.as_ref()?)));
         if self.pager.is_none() && next.is_none() {
             return false;
         }
-        let mut index = 0;
+        let mut index = open_page.unwrap_or(0);
         if let Some(old) = &mut self.pager {
             if let Some((plan, layout)) = next
                 && plan.owner == &old.owner
@@ -776,11 +795,8 @@ impl Content {
             if !t.live {
                 return false;
             }
-            t.start = None;
             t.geom.snap_to_target();
-            t.alpha.snap(t.item.opacity);
-            t.scale.snap(1.);
-            t.blur.snap(0.);
+            t.snap_appearance();
             true
         });
     }
@@ -812,8 +828,9 @@ impl Content {
         now: Duration,
         reduced: bool,
         blur: Option<BlobId>,
+        open_page: Option<u8>,
     ) -> bool {
-        let pages_changed = self.sync_pager(plans, reduced);
+        let pages_changed = self.sync_pager(plans, reduced, open_page);
         // 隐藏页只保留最新快照，跳过入场、旧墨迹退场和数字滚动，不能为不可见的变化续帧。
         if let Some(pager) = &self.pager {
             self.tracks.retain(|t| !pager.hidden(&t.item));
@@ -840,10 +857,7 @@ impl Content {
                 );
                 if self.pager.as_ref().is_some_and(|pager| pager.hidden(p)) {
                     let mut t = Track::new(plan, p, local, Effect::Expanded, now, reduced);
-                    t.alpha.snap(p.opacity);
-                    t.scale.snap(1.);
-                    t.blur.snap(0.);
-                    t.start = None;
+                    t.snap_appearance();
                     next.push(t);
                     continue;
                 }
@@ -885,13 +899,22 @@ impl Content {
                     }
                     let moved = t.blob != *blob;
                     let changed = p.paint != t.item.paint;
-                    let (rolling, resize_text) = match (&t.item.paint, &p.paint) {
-                        (Paint::Text(a), Paint::Text(b)) if !reduced => {
+                    let texts = match (&t.item.paint, &p.paint) {
+                        (Paint::Text(a), Paint::Text(b)) => Some((a, b)),
+                        _ => None,
+                    };
+                    // 只按新文本决定是否直接换字；降低动态效果时也不退回透明度过渡。
+                    let instant = changed
+                        && texts.is_some_and(|(_, b)| {
+                            b.text.transition == Some(ContentTransition::Instant)
+                        });
+                    let (rolling, resize_text) = match texts {
+                        Some((a, b)) if !reduced => {
                             let rolling = !a.cells.is_empty()
                                 && !b.cells.is_empty()
                                 && a.text.style == b.text.style;
                             // 同一单行文字换字号时续接位置和字号弹簧，避免两层文字叠印。
-                            // 显式过渡、富文本和仅字重变化仍走原有的替换。
+                            // 其余情况按作者指定的过渡或宿主默认过渡处理。
                             let (a, b) = (&a.text, &b.text);
                             let resize = matches!(p.id, NodeId::Stable(_))
                                 && a.style.metrics().size != b.style.metrics().size
@@ -932,7 +955,8 @@ impl Content {
                         (Paint::Button(a), Paint::Button(b)) if a.accent == b.accent);
                     let replacement = minimal_switch
                         || changed
-                            && !(rolling
+                            && !(instant
+                                || rolling
                                 || resize_text
                                 || progress
                                 || series
@@ -999,11 +1023,12 @@ impl Content {
                         }
                     }
                     if replacement {
+                        let replacing_text = !minimal_switch && texts.is_some();
                         t.exit(fx, reduced);
                         t.fixed_center = None;
                         t.seen = true;
                         // A → B → A reverses the existing A layer at its live velocity.
-                        if let Some(i) = self.tracks.iter().position(|t| {
+                        let mut incoming = if let Some(i) = self.tracks.iter().position(|t| {
                             same(t) && !t.live && t.blob == *blob && t.item.paint == p.paint
                         }) {
                             let mut returning = self.tracks.swap_remove(i);
@@ -1018,10 +1043,12 @@ impl Content {
                             returning.start = None;
                             returning.effect = fx;
                             returning.live = true;
-                            next.push(returning);
+                            returning
                         } else {
-                            next.push(Track::new(plan, p, local, fx, now, reduced));
-                        }
+                            Track::new(plan, p, local, fx, now, reduced)
+                        };
+                        incoming.replacing_text = replacing_text;
+                        next.push(incoming);
                         continue;
                     } else {
                         let mut t = self.tracks.swap_remove(index);
@@ -1062,7 +1089,7 @@ impl Content {
                                 body.shape
                             };
                         }
-                        if moved || resize_text {
+                        if moved || resize_text || instant {
                             // 字号独立于徽标外框。直接续接 DIP 速度，极小目标字号不会放大弹簧行程。
                             let size = font_size(&p.paint).unwrap_or_default();
                             if reduced || size == 0. || t.font.target == 0. {
@@ -1071,7 +1098,18 @@ impl Content {
                                 t.font.target = size;
                             }
                         }
-                        if rolling
+                        if instant {
+                            t.digits.columns.clear();
+                            // 中断旧的换字过渡时，同时撤掉退场层和新字的等待时间。
+                            if t.replacing_text {
+                                self.tracks.retain(|old| {
+                                    old.live
+                                        || !same(old)
+                                        || !matches!(old.item.paint, Paint::Text(_))
+                                });
+                                t.snap_appearance();
+                            }
+                        } else if rolling
                             && changed
                             && let (Paint::Text(a), Paint::Text(b)) = (&t.item.paint, &p.paint)
                         {
@@ -1114,6 +1152,10 @@ impl Content {
                         if !t.live {
                             t.effect = fx;
                             t.start = None;
+                        }
+                        // 换字结束后，单独改透明度不再属于可中断的换字动效。
+                        if t.replacing_text && t.start.is_none() && t.appearance_settled() {
+                            t.replacing_text = false;
                         }
                         t.alpha.target = p.opacity;
                         t.scale.target = 1.;
@@ -1635,14 +1677,15 @@ impl Content {
                 interactive: visible
                     && !blocked
                     // 新动作至少淡入到自身目标的一半后才接管鼠标与键盘，不把旧画面的输入交给它。
-                    && (!t.item.paint.interactive()
+                    && (!hit_test && !t.item.paint.interactive()
                         || t.item.opacity > 0. && alpha >= t.item.opacity * 0.5),
                 migrating: t.migrating,
                 glyph: None,
                 digit_window: None,
                 page_clip: page.clip,
             };
-            if t.digits.columns.is_empty() {
+            // 数字滚动只拆绘制，不拆命中；固定宽度读数的留白仍属于整段文字。
+            if hit_test || t.digits.columns.is_empty() {
                 draw(cmd);
                 continue;
             }

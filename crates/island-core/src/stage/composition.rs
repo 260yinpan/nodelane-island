@@ -529,15 +529,25 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn sync(&mut self, wheel: Option<Anchor>) {
-        self.sync_content(wheel, None);
+        self.sync_content(wheel, None, None);
     }
 
-    pub(super) fn sync_content(&mut self, wheel: Option<Anchor>, handoff_at: Option<Duration>) {
-        self.compose(wheel, handoff_at);
+    pub(super) fn sync_content(
+        &mut self,
+        wheel: Option<Anchor>,
+        handoff_at: Option<Duration>,
+        open_at: Option<Point>,
+    ) {
+        self.compose(wheel, handoff_at, open_at);
         self.reconcile_interaction();
     }
 
-    fn compose(&mut self, wheel: Option<Anchor>, handoff_at: Option<Duration>) {
+    fn compose(
+        &mut self,
+        wheel: Option<Anchor>,
+        handoff_at: Option<Duration>,
+        open_at: Option<Point>,
+    ) {
         if !matches!(self.arbiter.decision().expanded, Some(Owner::Overflow(_))) {
             self.clear_selector();
         }
@@ -654,6 +664,8 @@ impl<M: TextMeasurer> Stage<M> {
                 })
         };
         let peek = peek(&targets) != peek(&self.last_targets);
+        // 应用目标会收窄甚至吸收锚点，须先在松手这一帧的 Compact 上命中。
+        let open_page = open_at.and_then(|point| self.opening_page(&targets, point));
         let mut plans = Vec::new();
         for target in &targets {
             let special = if self
@@ -700,6 +712,7 @@ impl<M: TextMeasurer> Stage<M> {
             handoff_at.unwrap_or(self.now),
             self.reduced,
             wheel.or(peek.then_some(Anchor::Dock)).map(BlobId::Anchor),
+            open_page,
         ) {
             self.reset_page_input();
         }

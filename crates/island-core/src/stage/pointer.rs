@@ -579,6 +579,7 @@ impl<M: TextMeasurer> Stage<M> {
         if hit.blocked || !self.allows_input(hit.blob) {
             return;
         }
+        let mut open_at = None;
         if let (Some(owner), Some((node, path))) = (&hit.owner, hit.button) {
             // 分段选择沿用按钮路由，但调整值不代表处理完 Alert。
             let choice = matches!(node, NodeId::Stable(layout::Identity::Choice(..)));
@@ -614,6 +615,9 @@ impl<M: TextMeasurer> Stage<M> {
                     if self.arbiter.decision().expanded != before {
                         let opened =
                             matches!(self.arbiter.decision().expanded, Some(Owner::Activity(_)));
+                        if opened {
+                            open_at = click_point;
+                        }
                         let multi = self.body_mut(&hit.blob).filter(|b| b.segments.len() > 1);
                         let keep_click = opened || multi.is_some();
                         if let Some(body) = multi {
@@ -649,6 +653,6 @@ impl<M: TextMeasurer> Stage<M> {
                 _ => {}
             }
         }
-        self.sync(None);
+        self.sync_content(None, None, open_at);
     }
 }

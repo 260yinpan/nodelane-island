@@ -1,5 +1,11 @@
 use super::*;
-use island_core::stage::NavigationKey;
+use island_core::{
+    stage::NavigationKey,
+    view::{
+        ContentTransition::{Instant, Numeric},
+        ViewKind,
+    },
+};
 
 fn pages(order: &[&str]) -> ActivitySnapshot {
     let mut a = snapshot("music", 1);
@@ -50,6 +56,171 @@ fn control(h: &Host, key: &str) -> Point {
         }
     });
     result.expect("current page's control")
+}
+
+fn mapped_pages(order: &[&str]) -> ActivitySnapshot {
+    let mut a = pages(order);
+    let mut dial = View::ring(0.5, None).key("dial");
+    let ViewKind::Ring(ring) = &mut dial.kind else {
+        unreachable!()
+    };
+    ring.center = Some(Box::new(View::text("A", TextStyle::Caption).key("label")));
+    a.views.compact_leading = Some(dial);
+    a.views.compact_trailing = Some(
+        View::text_with("7", TextStyle::Metric, None, Some(Numeric))
+            .frame(Some(56.), None)
+            .key("value"),
+    );
+    let ViewKind::Pager { open_from, .. } = &mut a.views.expanded.bottom.as_mut().unwrap().kind
+    else {
+        unreachable!()
+    };
+    std::sync::Arc::make_mut(open_from).extend([
+        ("dial".into(), "second".into()),
+        ("value".into(), "third".into()),
+    ]);
+    a
+}
+
+fn compact_center(h: &Host, slot: Slot) -> Point {
+    let mut point = None;
+    h.stage.draw_commands(|c| {
+        if c.path.slot == slot {
+            point = Some(c.rect.midpoint());
+        }
+    });
+    point.unwrap()
+}
+
+#[test]
+fn compact_dial_opens_directly_and_refresh_follows_the_turned_page() {
+    for reduced in [false, true] {
+        let mut h = Host::new(reduced);
+        h.upsert(mapped_pages(&["first", "second", "third"]));
+        h.ticks(180);
+        h.click(compact_center(&h, Slot::CompactLeading));
+        h.ticks(16);
+        assert_eq!(indicator(&h), Some(0.5));
+        h.ticks(180);
+        let point = control(&h, "second");
+        // 首显映射只影响下次展开，单独移除它不应重绘已打开的分页器。
+        let mut next = mapped_pages(&["first", "second", "third"]);
+        if let ViewKind::Pager { open_from, .. } =
+            &mut next.views.expanded.bottom.as_mut().unwrap().kind
+        {
+            *open_from = Default::default();
+        }
+        h.upsert(next);
+        assert_eq!(h.ticks(12), 0);
+        h.input(Input::Wheel { point, delta: -120 });
+        h.ticks(180);
+        assert_eq!(indicator(&h), Some(1.));
+        h.upsert(mapped_pages(&["first", "third", "second"]));
+        h.ticks(180);
+        assert_eq!(indicator(&h), Some(0.5));
+        control(&h, "third");
+        assert!(h.stage.drain_events().next().is_none());
+    }
+}
+
+#[test]
+fn a_wider_instant_reading_is_clickable_before_its_frame_finishes_resizing() {
+    let mut h = Host::new(false);
+    let reading = |value: &str| {
+        let mut a = mapped_pages(&["first", "second", "third"]);
+        a.views.compact_trailing =
+            Some(View::text_with(value, TextStyle::Metric, None, Some(Instant)).key("value"));
+        a
+    };
+    h.upsert(reading("1"));
+    h.ticks(180);
+    h.upsert(reading("123"));
+    let mut point = compact_center(&h, Slot::CompactTrailing);
+    h.stage.draw_commands(|c| {
+        if c.path.slot == Slot::CompactTrailing {
+            point.x += c.layout_size.width * c.scale / 3.;
+            assert!(point.x > c.rect.right());
+        }
+    });
+    h.click(point);
+    h.ticks(180);
+    control(&h, "third");
+}
+
+#[test]
+fn detached_numeric_whitespace_uses_the_scaled_run_not_the_glyph() {
+    let mut h = Host::new(false);
+    h.upsert(mapped_pages(&["first", "second", "third"]));
+    h.input(restore(id("music"), Placement::clamped(0.75, 0.5)));
+    h.ticks(180);
+    let anchor = h.anchor("music");
+    assert!(matches!(anchor, Anchor::Detached(_)));
+    let center = compact_center(&h, Slot::CompactTrailing);
+    h.input(Input::Move(center));
+    h.ticks(180);
+    // 取悬停放大后才进入行框的留白，既不在原布局内，也不在单字的绘制矩形内。
+    let point = Point::new(center.x + 29., center.y);
+    let mut scaled = false;
+    h.stage.draw_commands(|c| {
+        if c.glyph == Some('7') {
+            assert!(!c.rect.contains(point.x, point.y));
+            scaled = c.rect.midpoint().x + c.layout_size.width * c.scale * 0.5 > point.x;
+        }
+    });
+    assert!(scaled);
+    h.click(point);
+    h.ticks(180);
+    assert_eq!(indicator(&h), Some(1.));
+    control(&h, "third");
+    h.input(Input::OutsideDown);
+    h.ticks(180);
+    h.click(h.center(anchor));
+    h.ticks(180);
+    assert_eq!(indicator(&h), Some(0.));
+}
+
+#[test]
+fn compact_routes_yield_to_buttons_and_never_leak_to_other_activations() {
+    let mut h = Host::new(false);
+    let mut a = mapped_pages(&["first", "second"]);
+    a.views.compact_leading = Some(View::button(View::symbol("Play")).key("dial"));
+    h.upsert(a);
+    h.ticks(180);
+    h.click(compact_center(&h, Slot::CompactLeading));
+    assert!(matches!(
+        h.stage.drain_events().next(),
+        Some(StageEvent::Click { .. })
+    ));
+    assert!(h.stage.arbiter().decision().expanded.is_none());
+    h.upsert(mapped_pages(&["first", "second"]));
+    h.ticks(180);
+    let dial = compact_center(&h, Slot::CompactLeading);
+    h.input(left_down(dial));
+    h.input(Input::Move(Point::new(dial.x + 5., dial.y)));
+    assert!(h.stage.capturing());
+    h.input(Input::CaptureLost);
+    h.input(Input::Up(dial));
+    h.ticks(180);
+    assert!(h.stage.arbiter().decision().expanded.is_none());
+    h.input(Input::BeginNavigation);
+    h.input(Input::Key(NavigationKey::Enter));
+    h.ticks(180);
+    assert_eq!(indicator(&h), Some(0.));
+    h.input(Input::EndNavigation);
+    h.ticks(180);
+    // 数字仍声明了映射，但目标页已不在本次快照。
+    h.click(compact_center(&h, Slot::CompactTrailing));
+    h.ticks(180);
+    assert_eq!(indicator(&h), Some(0.));
+    h.input(Input::OutsideDown);
+    let mut a = mapped_pages(&["first", "second"]);
+    // 只有容器有 Key，子图元的相对路径不能代替显式 Key。
+    a.views.compact_leading = Some(View::hstack(0., vec![View::symbol("Play")]).key("dial"));
+    h.upsert(a);
+    h.ticks(180);
+    h.click(compact_center(&h, Slot::CompactLeading));
+    h.ticks(180);
+    assert_eq!(indicator(&h), Some(0.));
 }
 
 #[test]

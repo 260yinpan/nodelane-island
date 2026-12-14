@@ -205,6 +205,94 @@ fn ring_and_gauge_retarget_one_live_reading_and_return_to_idle() {
 }
 
 #[test]
+fn instant_text_interrupts_rolls_and_replacements_with_one_frame() {
+    for reduced in [false, true] {
+        for effect in [Transition::Numeric, Transition::Blur, Transition::Fade] {
+            let mut h = Host::new(reduced);
+            h.update("a", "11", effect);
+            h.settle();
+            h.update("a", "22", effect);
+            h.tick(12);
+            for value in ["33", "44"] {
+                let revision = h.stage.frame().blobs[0].content_revision;
+                h.update("a", value, Transition::Instant);
+                assert!(h.tick(0) && h.stage.frame().clusters[0].dirty);
+                assert_ne!(h.stage.frame().blobs[0].content_revision, revision);
+                let layers = h.samples("value");
+                assert_eq!(layers.len(), 1);
+                let s = &layers[0];
+                assert_eq!(s.text, value);
+                assert_eq!((s.alpha, s.scale, s.blur, s.glyph), (1., 1., 0., None));
+                assert!(h.stage.next_deadline().is_none() && !h.tick(1000));
+            }
+        }
+    }
+}
+
+#[test]
+fn instant_text_leaves_a_later_opacity_change_in_flight() {
+    let mut h = Host::new(false);
+    let text = |value: &str, effect, opacity| {
+        snapshot(
+            "a",
+            0,
+            None,
+            ActivityViews {
+                compact_leading: Some(
+                    View::text_with(value, TextStyle::Metric, None, Some(effect))
+                        .key("value")
+                        .opacity(opacity),
+                ),
+                ..Default::default()
+            },
+        )
+    };
+    for value in ["1", "2"] {
+        h.input(text(value, Transition::Blur, 0.2));
+        h.settle();
+    }
+    h.input(text("2", Transition::Blur, 1.));
+    h.tick(15);
+    let alpha = h.samples("value")[0].alpha;
+    assert!(alpha > 0.2 && alpha < 1.);
+    h.input(text("3", Transition::Instant, 1.));
+    near(h.samples("value")[0].alpha, alpha);
+}
+
+#[test]
+fn instant_text_keeps_the_entry_fade_and_live_migration() {
+    let mut h = Host::new(false);
+    let views = ActivityViews {
+        compact_trailing: Some(View::symbol("Clock")),
+        ..Default::default()
+    };
+    h.input(snapshot("a", 0, None, views));
+    h.settle();
+    // 已有 Activity 新增的文字也用 Fade 入场，换字不能跳过余下的入场过程。
+    h.update("a", "1", Transition::Numeric);
+    h.tick(15);
+    let entering = &h.samples("value")[0];
+    assert!(entering.alpha > 0. && entering.alpha < 1.);
+    h.update("a", "2", Transition::Instant);
+    let updated = &h.samples("value")[0];
+    assert_eq!(updated.text, "2");
+    near(updated.alpha, entering.alpha);
+    near(updated.scale, entering.scale);
+    h.settle();
+    h.open();
+    h.tick(75);
+    let before = &h.samples("value")[0];
+    h.update("a", "3", Transition::Instant);
+    let after = h.samples("value");
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].text, "3");
+    assert_eq!(after[0].rect, before.rect);
+    near(after[0].scale, before.scale);
+    assert!(h.tick(10));
+    assert_ne!(h.samples("value")[0].rect, before.rect);
+}
+
+#[test]
 fn keyed_plain_text_reverses_size_in_one_layer_without_remeasuring_frames() {
     let mut h = Host::new(false);
     let publish = |h: &mut Host, style| {

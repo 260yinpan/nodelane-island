@@ -362,7 +362,7 @@ fn text_parts_snapshot_unicode_ranges_and_reject_malformed_input() -> Result<()>
         assert(not pcall(ui.text, parts))
         return {compact = {leading = label, trailing = ui.text(123)},
                 minimal = ui.text({"1", {text = "2"}, {text = "", highlight = true}}),
-                expanded = {center = ui.text("文件", {truncate = "head"})}}
+                expanded = {center = ui.text("文件", {truncate = "head", transition = "none"})}}
     "##,
         )
         .eval()?,
@@ -394,7 +394,8 @@ fn text_parts_snapshot_unicode_ranges_and_reject_malformed_input() -> Result<()>
         ]
     );
     assert!(
-        matches!(views.expanded.center.unwrap().kind, ViewKind::Text(t) if t.truncate == Truncate::Head)
+        matches!(views.expanded.center.unwrap().kind, ViewKind::Text(t)
+        if t.truncate == Truncate::Head && t.transition == Some(ContentTransition::Instant))
     );
     Ok(())
 }
@@ -1064,11 +1065,44 @@ fn pager_limits_and_scope_are_checked_before_publication() -> Result<()> {
     let layout = layout::expanded(&v, ExpandedSize::M, 500., &Monospace);
     assert_eq!(layout.primitives.len(), 9);
     assert_eq!(layout.primitives[7].page, Some(7));
+    assert!(matches!(
+        v.expanded.bottom.unwrap().kind,
+        ViewKind::Pager { open_from, .. } if open_from.is_empty()
+    ));
     let (v, _) = views(
         lua.load("{expanded={trailing=ui.page_indicator(2,3)}}")
             .eval()?,
     )?;
     assert_eq!(v.expanded.trailing, Some(View::page_indicator(1, 3)));
+    Ok(())
+}
+
+#[test]
+fn pager_open_from_snapshots_only_string_keys_and_values() -> Result<()> {
+    let lua = vm()?;
+    let (v, _) = views(
+        lua.load(
+            r#"
+            local page = ui.text("42", {key="detail"})
+            assert(not pcall(ui.pager, {open_from=false, page}))
+            for _, bad in ipairs({false, 1, {}, "", "  ", "a\0b", "\0list\0row", "\255"}) do
+                assert(not pcall(ui.pager, {open_from={[bad]="detail"}, page}))
+                assert(not pcall(ui.pager, {open_from={dial=bad}, page}))
+            end
+            local routes = {dial="detail", ["dial:pct"]="detail", other="missing"}
+            local pager = ui.pager{open_from=routes, page}
+            routes.dial = nil
+            return {expanded={bottom=pager}}
+            "#,
+        )
+        .eval()?,
+    )?;
+    let ViewKind::Pager { open_from, .. } = v.expanded.bottom.unwrap().kind else {
+        unreachable!()
+    };
+    assert_eq!(open_from[&Key::from("dial")], Key::from("detail"));
+    assert_eq!(open_from[&Key::from("dial:pct")], Key::from("detail"));
+    assert_eq!(open_from[&Key::from("other")], Key::from("missing"));
     Ok(())
 }
 

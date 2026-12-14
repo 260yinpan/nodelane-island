@@ -6,7 +6,7 @@
 ---@alias AlertEndReason "timeout"|"user"|"preempted"|"suppressed"|"expired"
 ---@alias IslandHandle lightuserdata|ffi.cdata*|integer
 ---@alias IslandTextStyle "label"|"metric"|"title"|"subtitle"|"kpi"|"caption"
----@alias IslandTransition "numeric"|"blur"|"fade"
+---@alias IslandTransition "numeric"|"blur"|"fade"|"none"
 ---A semantic symbol or a single UTF-8 glyph from Segoe Fluent Icons.
 ---@alias IslandSymbolName string
 ---| "Timer"
@@ -123,6 +123,7 @@
 ---@field [integer] IslandView
 
 ---@class IslandPager: IslandViewOptions
+---@field open_from? table<string,string> # 单击 Compact 图元时，从其显式 Key 定位到指定页根 Key。仅决定首显页。
 ---@field [integer] IslandView # 1–8 pages. Give each page a stable key when reordering.
 
 ---@class IslandTextSpan
@@ -132,7 +133,7 @@
 
 ---@class IslandTextOptions: IslandViewOptions
 ---@field style? IslandTextStyle
----@field transition? IslandTransition # 带局部样式时 numeric 回退为整段 blur。
+---@field transition? IslandTransition # none 直接替换同一节点的文字；带局部样式时 numeric 回退为整段 blur。
 ---@field color? IslandColor
 ---@field lines? integer # 1–255，默认 1；Compact 和 Minimal 始终单行。
 ---@field truncate? "head"|"middle"|"tail" # 单行省略位置，默认 tail；多行或含换行符按 tail 处理。

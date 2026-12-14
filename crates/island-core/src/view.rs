@@ -4,7 +4,7 @@
 //! [`ActivitySnapshot`](crate::activity::ActivitySnapshot) or
 //! [`AlertSnapshot`](crate::activity::AlertSnapshot). Images arrive already decoded.
 
-use std::{num::NonZeroU16, sync::Arc};
+use std::{collections::BTreeMap, num::NonZeroU16, sync::Arc};
 
 /// Stable identity of a View node. Nodes with equal Keys in two consecutive trees—or across
 /// Compact and Expanded within the same Activity—are the same thing and transition or migrate
@@ -264,6 +264,8 @@ pub enum ViewKind {
     /// 同一 Expanded 内只切换这一组内容，其余 Slot 保持原位。
     Pager {
         pages: Vec<View>,
+        /// Compact 图元 Key 到页根 Key，仅单击展开时使用。
+        open_from: Arc<BTreeMap<Key, Key>>,
         generation: u64,
     },
     PageIndicator {
@@ -365,6 +367,8 @@ pub enum ContentTransition {
     Numeric,
     Blur,
     Fade,
+    /// `transition = "none"`：同一文本节点直接换字，省略参数仍使用宿主默认过渡。
+    Instant,
 }
 
 /// Type ramp roles of `ui.text`.
@@ -817,6 +821,7 @@ impl View {
     pub fn pager(pages: Vec<View>) -> Self {
         Self::new(ViewKind::Pager {
             pages,
+            open_from: Default::default(),
             generation: 0,
         })
     }

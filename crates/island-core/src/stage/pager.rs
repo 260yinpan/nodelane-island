@@ -1,7 +1,66 @@
 use super::*;
-use crate::spring::Spring;
+use crate::{layout::Slot, spring::Spring, view::ViewKind};
 
 impl<M: TextMeasurer> Stage<M> {
+    pub(super) fn opening_page(&self, targets: &[Target], point: Point) -> Option<u8> {
+        let expanded = targets
+            .iter()
+            .find(|t| matches!(t.id, BlobId::Expanded(_)))?;
+        let segment = expanded.segments.first()?;
+        let pager = segment.layout.pager.as_ref()?;
+        // 路由只在单击时读取，不放入 Layout，改映射无需唤醒绘制。
+        let Owner::Activity(id) = &segment.owner else {
+            return None;
+        };
+        let views = &self.arbiter.activity(id)?.views.expanded;
+        let root = match pager.path.slot {
+            Slot::Leading => &views.leading,
+            Slot::Center => &views.center,
+            Slot::Trailing => &views.trailing,
+            Slot::Bottom => &views.bottom,
+            _ => return None,
+        };
+        let ViewKind::Pager { open_from, .. } = &root.as_ref()?.kind else {
+            return None;
+        };
+        if open_from.is_empty() {
+            return None;
+        }
+        let body = self.body(&BlobId::Anchor(*expanded.id.anchor()))?;
+        let mut page = None;
+        // 只让已映射的显式图元按绘制顺序覆盖命中，环中心的普通文字不挡住环。
+        self.content.visit(body, self.reduced, true, |cmd| {
+            if cmd.interactive
+                && cmd.owner == &segment.owner
+                && cmd.path.slot.presentation() == Presentation::Compact
+                && let NodeId::Stable(layout::Identity::Key(key)) = cmd.node
+                && let Some(target) = open_from.get(key)
+            {
+                // 文字按新排版宽度绕实时中心绘制，直切加位时外框弹簧还停在旧宽度。
+                let rect = if matches!(cmd.paint, Paint::Text(_)) {
+                    Rect::around(
+                        cmd.rect.midpoint(),
+                        Size::new(
+                            cmd.layout_size.width * cmd.scale,
+                            cmd.layout_size.height * cmd.scale,
+                        ),
+                    )
+                } else {
+                    cmd.rect
+                };
+                if cmd.paint.control_contains(rect, cmd.radius, point) {
+                    page = Some(target);
+                }
+            }
+        });
+        let key = page?;
+        pager
+            .pages
+            .iter()
+            .position(|id| matches!(id, NodeId::Stable(layout::Identity::Key(k)) if k == key))
+            .map(|index| index as u8)
+    }
+
     pub(super) fn has_pages(&self) -> bool {
         self.content.pager.as_ref().is_some_and(|p| p.last() > 0)
     }

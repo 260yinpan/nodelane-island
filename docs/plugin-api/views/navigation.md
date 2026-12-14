@@ -19,9 +19,27 @@ local bottom = ui.pager {
 
 - 向下滚动或向上拖动进入下一页，反向回上一页，首尾不循环。滑块上起拖始终调值，普通按钮上起拖只翻页。Esc 或失去捕获取消拖动。
 - 键盘用 PageUp / PageDown，未聚焦滑块时也可用上下键。
-- 页根用独立 `key`，重排时跟随当前 Key，否则按位置。删除当前页后选原位置或末页。更换分页器 Key、重载或收起再展开从第一页开始。
+- 页根用独立 `key`，重排时跟随当前 Key，否则按位置。删除当前页后选原位置或末页。更换分页器 Key、重载或收起再展开默认从第一页开始。
 
 自行管理页码时用 `ui.page_indicator(page, count, opts?)`。两项都是整数，`1 ≤ page ≤ count ≤ 8`，单页不占空间。
+
+### 从 Compact 直达某一页
+
+可选的 `open_from` 将 Compact 图元的显式 Key 映射到页根 Key。两端均为不含 NUL 的非空白字符串。单击展开时由宿主直接定位，之后仍可正常翻页；采样刷新不会把用户带回首显页。未命中映射、找不到目标页或键盘展开时从第一页开始。按钮优先处理点击，拖动仍按原手势处理。
+
+```lua
+local compact = ui.hstack {
+  ui.ring(0.42, { key = "send" }),
+  ui.text("42%", { key = "pct", transition = "none" }),
+}
+local bottom = ui.pager {
+  key = "details", open_from = { send = "upload", pct = "upload" },
+  ui.text("概览", { key = "summary" }),
+  ui.text("上传详情", { key = "upload" }),
+}
+```
+
+把上例的 `compact` 放在 `compact.leading`、`bottom` 放在 `expanded.bottom`。给图元和页根使用不同的 Key，点击来源不需要包在按钮中。
 
 ## 短列表
 

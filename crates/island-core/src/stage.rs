@@ -676,7 +676,7 @@ impl<M: TextMeasurer> Stage<M> {
             body.content_revision = body.content_revision.wrapping_add(1);
         }
         self.dirty |= !self.frame.blobs.is_empty();
-        self.sync_content(None, Some(now));
+        self.sync_content(None, Some(now), None);
     }
 
     fn update_visibility(&mut self) {
