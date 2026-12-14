@@ -3,11 +3,11 @@ use super::{
     tree::leaf,
 };
 use island_core::view::{
-    Canvas, CanvasBrush, CanvasGradient, CanvasOp, Color, GradientKind, MAX_GRADIENT_STOPS, Rect,
-    ViewKind,
+    Canvas, CanvasBrush, CanvasGradient, CanvasOp, CanvasScroll, Color, GradientKind,
+    MAX_GRADIENT_STOPS, Rect, ViewKind,
 };
 use mlua::{AnyUserData, Error, Function, Lua, Result, Table, UserData, UserDataMethods, Value};
-use std::{mem, sync::Arc};
+use std::{mem, num::NonZeroU16, sync::Arc};
 
 #[derive(Default)]
 struct Graphics {
@@ -239,6 +239,23 @@ impl UserData for Graphics {
     }
 }
 
+fn scroll(t: Table) -> Result<CanvasScroll> {
+    let vertical = match t.get::<String>("axis")?.as_str() {
+        "x" => false,
+        "y" => true,
+        _ => return Err(Error::runtime("canvas scroll axis must be x or y")),
+    };
+    let Value::Integer(ms @ 500..=60000) = t.get("period_ms")? else {
+        return Err(Error::runtime(
+            "canvas scroll period_ms must be an integer from 500 to 60000",
+        ));
+    };
+    Ok(CanvasScroll {
+        vertical,
+        period_ms: NonZeroU16::new(ms as u16).expect("周期下限大于零"),
+    })
+}
+
 pub(super) fn canvas(
     lua: &Lua,
     (w, h, draw, opts): (Finite, Finite, Function, Options),
@@ -246,6 +263,7 @@ pub(super) fn canvas(
     if w.0 < 0. || h.0 < 0. {
         return Err(Error::runtime("canvas dimensions must be nonnegative"));
     }
+    let scroll = opts.get("scroll")?.map(scroll).transpose()?;
     let mut g = Graphics::default();
     lua.scope(|scope| draw.call::<()>(scope.create_userdata_ref_mut(&mut g)?))?;
     leaf(
@@ -255,6 +273,7 @@ pub(super) fn canvas(
             width: w.0,
             height: h.0,
             ops: g.ops.into(),
+            scroll,
         }),
     )
 }

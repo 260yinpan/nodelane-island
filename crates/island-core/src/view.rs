@@ -623,11 +623,18 @@ pub enum CanvasOp {
     Clip { rect: Rect, ops: Arc<[CanvasOp]> },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CanvasScroll {
+    pub vertical: bool,
+    pub period_ms: NonZeroU16,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Canvas {
     pub width: f32,
     pub height: f32,
     pub ops: Arc<[CanvasOp]>,
+    pub scroll: Option<CanvasScroll>,
 }
 
 /// A resolved Segoe Fluent Icons glyph, shared by Views and offline plugin identity.
@@ -864,6 +871,7 @@ impl View {
             width,
             height,
             ops: ops.into(),
+            scroll: None,
         }))
     }
 

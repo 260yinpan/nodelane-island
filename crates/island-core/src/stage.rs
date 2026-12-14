@@ -823,12 +823,12 @@ impl<M: TextMeasurer> Stage<M> {
                 body.hidden.snap(0.);
             }
             self.discard_expansion();
-            self.rebuild_frame();
+            self.rebuild_frame(0.);
             self.dirty = false;
         }
     }
 
-    fn rebuild_frame(&mut self) {
+    fn rebuild_frame(&mut self, dt: f32) {
         // A split or a disappearing Blob changes the old surface too. Carry its
         // pending paint to the surviving members before rebuilding the cluster list.
         for cluster in &self.frame.clusters {
@@ -892,6 +892,7 @@ impl<M: TextMeasurer> Stage<M> {
                         b,
                         &self.frame.blobs[top + 1..],
                         self.viewport.monitor,
+                        dt,
                     )
                 {
                     self.content.cycling = true;
@@ -980,7 +981,7 @@ impl<M: TextMeasurer> Stage<M> {
         if self.concealed() && self.bodies.iter().all(|b| b.hidden.is_settled()) {
             self.discard_expansion();
         }
-        self.rebuild_frame();
+        self.rebuild_frame(dt);
         for b in &mut self.bodies {
             b.dirty = false;
         }

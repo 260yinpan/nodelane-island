@@ -1,5 +1,5 @@
 use super::*;
-use island_core::view::{Color, Progress, ProgressBar, ViewKind};
+use island_core::view::{Canvas, CanvasOp, CanvasScroll, Color, Progress, ProgressBar, ViewKind};
 
 fn bar(value: f32, buffer: f32, indeterminate: bool) -> View {
     View::new(ViewKind::ProgressBar(ProgressBar {
@@ -25,10 +25,146 @@ fn sample(h: &Host) -> (f32, Option<f32>) {
     result.unwrap()
 }
 
+fn scrolling(vertical: bool, ms: u16) -> View {
+    View::new(ViewKind::Canvas(Canvas {
+        width: 16.,
+        height: 16.,
+        ops: [CanvasOp::Rect {
+            rect: Rect::new(2., 2., 6., 6.),
+            corner: 0.,
+            color: Color::TEXT_PRIMARY.into(),
+        }]
+        .into(),
+        scroll: Some(CanvasScroll {
+            vertical,
+            period_ms: ms.try_into().unwrap(),
+        }),
+    }))
+}
+
+#[test]
+fn scrolling_canvases_keep_independent_phases_only_while_visible() {
+    use island_core::{activity::Presentation, prefs::PreviewResponse, stage::preview};
+    let phases = |stage: &Stage<Monospace>| {
+        let mut phases = [None; 2];
+        stage.draw_commands(|cmd| {
+            if let Paint::Canvas(c) = cmd.paint
+                && let Some(scroll) = c.scroll
+            {
+                assert!(
+                    phases[usize::from(scroll.vertical)]
+                        .replace(cmd.phase)
+                        .is_none()
+                );
+            }
+        });
+        phases.map(Option::unwrap)
+    };
+    let mut a = snapshot("scene", 1);
+    a.views.expanded.bottom = Some(View::zstack(
+        Align::Center,
+        vec![
+            scrolling(false, 23750).key("x"),
+            scrolling(true, 800).key("y"),
+        ],
+    ));
+    let preview = preview::settled(
+        &PreviewResponse {
+            views: a.views.clone(),
+            accent: None,
+        },
+        Presentation::Expanded,
+        None,
+        Monospace,
+    )
+    .unwrap();
+    assert_eq!(phases(&preview), [0., 0.]);
+    assert!(preview.is_settled());
+    let mut h = Host::new(false);
+    h.upsert(a.clone());
+    h.ticks(180);
+    assert_eq!(h.ticks(144), 0);
+    h.click(h.center(Anchor::Dock));
+    h.ticks(180);
+    let mut last = phases(&h.stage);
+    let mut timings = Vec::with_capacity(864);
+    for tick in 0..864 {
+        if tick == 432 {
+            a.views.expanded.center = Some(View::text("updated", TextStyle::Title));
+            h.upsert(a.clone());
+        }
+        let start = Instant::now();
+        assert!(h.tick());
+        let now = phases(&h.stage);
+        timings.push(start.elapsed());
+        for (i, period) in [23.75, 0.8].into_iter().enumerate() {
+            let delta = (now[i] - last[i]).rem_euclid(1.);
+            assert!((delta - FRAME.as_secs_f32() / period).abs() < 1e-6);
+        }
+        last = now;
+    }
+    timings.sort_unstable();
+    let p99 = timings[(timings.len() * 99).div_ceil(100) - 1];
+    h.input(Input::ReducedMotion(true));
+    h.ticks(180);
+    assert_eq!(phases(&h.stage), last);
+    assert_eq!(h.ticks(144), 0);
+    h.input(Input::ReducedMotion(false));
+    for close in [Input::OutsideDown, Input::Hidden(true)] {
+        assert_eq!(h.ticks(144), 144);
+        h.input(close);
+        h.ticks(180);
+        assert_eq!(h.ticks(144), 0);
+        assert_eq!(h.stage.next_deadline(), None);
+        if !h.stage.concealed() {
+            h.click(h.center(Anchor::Dock));
+        }
+    }
+    eprintln!(
+        "canvas 144 Hz: 6s=864 frames, advance+commands p99={p99:?}, reduced/hidden/closed 1s=0 frames"
+    );
+}
+
+#[test]
+fn a_covered_canvas_pauses_even_with_another_cycle_in_the_same_blob() {
+    let phase = |h: &Host| {
+        let mut value = None;
+        h.stage.draw_commands(|cmd| {
+            if matches!(cmd.paint, Paint::Canvas(c) if c.scroll.is_some()) {
+                value = Some(cmd.phase);
+            }
+        });
+        value.unwrap()
+    };
+    let mut h = Host::new(false);
+    let mut a = snapshot("scene", 1);
+    let cover = View::canvas(
+        22.,
+        22.,
+        [CanvasOp::Rect {
+            rect: Rect::new(0., 0., 22., 22.),
+            corner: 0.,
+            color: Color::TEXT_PRIMARY.into(),
+        }],
+    );
+    a.views.compact_leading = Some(View::zstack(
+        Align::Center,
+        vec![scrolling(false, 1200), cover],
+    ));
+    a.views.compact_trailing = Some(View::spinner(None, None));
+    h.upsert(a.clone());
+    h.ticks(180);
+    let paused = phase(&h);
+    assert_eq!(h.ticks(144), 144);
+    assert_eq!(phase(&h), paused);
+    a.views.compact_trailing = None;
+    h.upsert(a);
+    h.ticks(180);
+    assert_eq!(h.ticks(144), 0);
+}
+
 #[test]
 fn a_held_page_drag_only_cycles_ink_inside_the_moving_page_mask() {
-    use island_core::view::CanvasOp;
-
     let cover = View::canvas(
         64.,
         38.,
@@ -42,6 +178,7 @@ fn a_held_page_drag_only_cycles_ink_inside_the_moving_page_mask() {
     for ink in [
         View::spinner(Some(16.), None).key("spin"),
         bar(0., 0., true).frame(Some(32.), Some(6.)),
+        scrolling(false, 1200).key("cloud"),
     ] {
         let mut h = Host::new(false);
         let mut a = snapshot("sync", 1);

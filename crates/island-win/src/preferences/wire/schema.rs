@@ -714,7 +714,8 @@ variants!(
     },
     Clip { rect, ops }
 );
-record!(Canvas, width, height, ops);
+record!(CanvasScroll, vertical, period_ms);
+record!(Canvas, width, height, ops, scroll);
 
 impl Wire for Key {
     fn put(&self, out: &mut Output) {

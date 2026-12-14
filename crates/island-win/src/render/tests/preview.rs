@@ -397,7 +397,7 @@ fn canvas_replays_local_curves_and_gradients_and_unwinds_failed_clips() -> Resul
         DrawCommand,
         layout::Monospace,
         stage::preview::settled,
-        view::{Canvas, CanvasBrush, CanvasGradient, GradientKind},
+        view::{Canvas, CanvasBrush, CanvasGradient, CanvasScroll, GradientKind},
     };
     use std::sync::Arc;
     use windows::Win32::Foundation::E_INVALIDARG;
@@ -451,14 +451,21 @@ fn canvas_replays_local_curves_and_gradients_and_unwinds_failed_clips() -> Resul
             ),
         )
     };
-    let canvas = |ops| {
+    let canvas = |ops, scroll| {
         Paint::Canvas(Canvas {
             width: 128.,
             height: 22.,
             ops,
+            scroll,
         })
     };
-    let bad = canvas([band(gradient(axis, Box::new([])))].into());
+    let bad = canvas(
+        [band(gradient(axis, Box::new([])))].into(),
+        Some(CanvasScroll {
+            vertical: true,
+            period_ms: 1000_u16.try_into().unwrap(),
+        }),
+    );
     let paint = canvas(
         [
             arc(12., 270.),
@@ -503,6 +510,7 @@ fn canvas_replays_local_curves_and_gradients_and_unwinds_failed_clips() -> Resul
             },
         ]
         .into(),
+        None,
     );
     // 同一快照改变 DPI 与不透明度，复用几何和画刷。直接读内容层，保留预乘 alpha。
     for (scale, opacity) in [(1., 0.5), (2.5, 1.)] {
@@ -511,6 +519,7 @@ fn canvas_replays_local_curves_and_gradients_and_unwinds_failed_clips() -> Resul
         let layers = Layers::new(&gpu.device, &dc, size, 1, scale)?;
         let draw = |paint| DrawCommand {
             paint,
+            phase: 0.5,
             rect: Rect::new(2., 2., 128., 22.),
             opacity,
             ..cmd.clone()
