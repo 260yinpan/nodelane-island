@@ -597,6 +597,14 @@ fn hotkey_reveals_on_demand_from_empty_idle_and_escape_returns_focus() -> Result
             // 获得焦点后，三点与各行都应走正常键盘导航，不能仍只接收 Esc。
             hotkey(app)?;
             send(app, WM_KEYDOWN, VK_TAB.0 as usize, 0)?;
+            assert_eq!(
+                app.stage
+                    .focused_button()
+                    .unwrap()
+                    .accessible_name
+                    .as_deref(),
+                Some("更多活动")
+            );
             send(app, WM_KEYDOWN, VK_RETURN.0 as usize, 0)?;
             assert!(app.stage.more_open() && app.stage.navigating());
             now = due;
@@ -606,6 +614,14 @@ fn hotkey_reveals_on_demand_from_empty_idle_and_escape_returns_focus() -> Result
                 app.stage.focus_ring().unwrap().outline_of,
                 Some(BlobId::Anchor(Anchor::More(1)))
             );
+            assert_eq!(
+                app.stage
+                    .focused_button()
+                    .unwrap()
+                    .accessible_name
+                    .as_deref(),
+                Some("第 2 项，region")
+            );
             send(app, WM_KEYDOWN, VK_TAB.0 as usize, 0)?;
             send(app, WM_KEYDOWN, VK_RETURN.0 as usize, 0)?;
             assert_eq!(
@@ -614,6 +630,7 @@ fn hotkey_reveals_on_demand_from_empty_idle_and_escape_returns_focus() -> Result
             );
             send(app, WM_KEYDOWN, VK_ESCAPE.0 as usize, 0)?;
             assert!(!app.stage.navigating() && !app.stage.more_open());
+            assert!(app.stage.focused_button().is_none() && app.keyboard_focus.is_none());
             assert_eq!(keyboard::foreground_window(), external.window);
             Ok(external)
         },

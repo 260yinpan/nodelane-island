@@ -312,6 +312,13 @@ impl Arbiter {
             .unwrap_or(id)
     }
 
+    pub(crate) fn channel_label<'a>(&'a self, id: &'a ChannelId) -> &'a Arc<str> {
+        self.policies
+            .get(&id.plugin)
+            .and_then(|p| p.channel_meta.get(&id.channel)?.label.as_ref())
+            .unwrap_or(&id.channel)
+    }
+
     /// Use the same implicit Channel fallback and effective policy as arbitration.
     pub(crate) fn channel(&self, owner: &Owner) -> Option<(ChannelId, ChannelPolicy)> {
         let (id, source) = match owner {

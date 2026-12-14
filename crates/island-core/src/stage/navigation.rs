@@ -3,6 +3,7 @@ use crate::{
     geometry::Contour,
     scene::FocusRing,
     spring::{Limits, Spring},
+    view::Button,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +25,7 @@ pub enum NavigationKey {
 
 pub(super) struct Navigation {
     pub(super) focus: Hit,
+    pub(super) anchor_button: Option<Button>,
     opacity: Spring,
 }
 
@@ -291,13 +293,39 @@ impl<M: TextMeasurer> Stage<M> {
             self.sync(None);
         }
         if let Some(focus) = self.initial_focus(&self.navigation_targets()) {
-            self.navigation = Some(Navigation {
-                focus,
-                opacity: Spring::with_velocity(0., 1., 0.),
-            });
+            self.focus_navigation(focus);
             self.hold_reading();
-            self.dirty = true;
         }
+    }
+
+    // 只在选取或重新解析焦点时构建读屏名称，避免逐帧格式化和朗读活动正文。
+    fn focus_navigation(&mut self, focus: Hit) {
+        let name: Option<Arc<str>> = match (focus.blob, focus.owner.as_ref(), &self.selector) {
+            (BlobId::Anchor(Anchor::Dock), Some(Owner::Overflow(_)), _) => Some("更多活动".into()),
+            (BlobId::Anchor(Anchor::More(row)), Some(owner), Some(more)) => {
+                self.arbiter.channel(owner).map(|(id, _)| {
+                    let index = more.top + usize::from(row) + 1;
+                    let name = self.arbiter.plugin_name(&id.plugin);
+                    let channel = self.arbiter.channel_label(&id);
+                    if channel == name || channel.as_ref() == DEFAULT_ACTIVITY_CHANNEL {
+                        format!("第 {index} 项，{name}").into()
+                    } else {
+                        format!("第 {index} 项，{name}，{channel}").into()
+                    }
+                })
+            }
+            _ => None,
+        };
+        let previous = self.navigation.take();
+        self.dirty |= previous.as_ref().is_none_or(|nav| nav.focus != focus);
+        self.navigation = Some(Navigation {
+            focus,
+            anchor_button: name.map(|accessible_name| Button {
+                accessible_name: Some(accessible_name),
+                ..Default::default()
+            }),
+            opacity: previous.map_or_else(|| Spring::with_velocity(0., 1., 0.), |nav| nav.opacity),
+        });
     }
 
     fn page_focus(&self, hit: &Hit) -> bool {
@@ -342,9 +370,7 @@ impl<M: TextMeasurer> Stage<M> {
                 .cloned()
                 .or_else(|| self.initial_focus(&targets));
             if let Some(next) = next {
-                let nav = self.navigation.as_mut().expect("active navigation");
-                self.dirty |= nav.focus != next;
-                nav.focus = next;
+                self.focus_navigation(next);
             } else {
                 self.exit_interaction();
             }
@@ -385,11 +411,10 @@ impl<M: TextMeasurer> Stage<M> {
             return;
         }
         if let Some(row) = self.navigate_more(key) {
-            if let Some(next) = self.navigation_targets().get(row)
-                && let Some(nav) = &mut self.navigation
+            if self.navigating()
+                && let Some(next) = self.navigation_targets().get(row)
             {
-                self.dirty |= nav.focus != *next;
-                nav.focus.clone_from(next);
+                self.focus_navigation(next.clone());
             }
             return;
         }
@@ -464,12 +489,7 @@ impl<M: TextMeasurer> Stage<M> {
                     let index = targets.iter().position(|h| h == &nav.focus);
                     let reverse = matches!(key, NavigationKey::BackTab | NavigationKey::Left);
                     let next = &targets[cycle(index, targets.len(), reverse)];
-                    self.dirty |= &nav.focus != next;
-                    self.navigation
-                        .as_mut()
-                        .expect("active navigation")
-                        .focus
-                        .clone_from(next);
+                    self.focus_navigation(next.clone());
                 }
             }
             NavigationKey::Up

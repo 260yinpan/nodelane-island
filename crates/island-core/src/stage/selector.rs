@@ -8,7 +8,7 @@ const MORE: Owner = Owner::Overflow(Anchor::Dock);
 #[derive(Default)]
 pub(super) struct Selector {
     choices: Vec<ActivityId>,
-    top: usize,
+    pub(super) top: usize,
     visible: usize,
 }
 

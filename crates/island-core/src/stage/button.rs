@@ -57,7 +57,9 @@ impl<M: TextMeasurer> Stage<M> {
         if self.menu_open() || self.turning_page() {
             return None;
         }
-        self.button_options(&self.navigation.as_ref()?.focus)
+        let nav = self.navigation.as_ref()?;
+        self.button_options(&nav.focus)
+            .or(nav.anchor_button.as_ref())
     }
 
     pub(super) fn holding_pointer(&self) -> bool {
