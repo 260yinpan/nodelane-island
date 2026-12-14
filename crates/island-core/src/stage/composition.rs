@@ -85,9 +85,8 @@ impl<M: TextMeasurer> Stage<M> {
         .unwrap_or(Color::ACCENT_DEFAULT)
     }
 
-    /// A new monitor has its own coordinate system. Reflow from the saved Placements before
-    /// presenting its first frame. Interpolating from the old coordinates can cross other Blobs
-    /// or leave the work area entirely. Resizing the same monitor keeps its position springs.
+    /// 换屏或改变缩放时，首帧就要按新坐标系恢复 Placement，从旧坐标插值会穿过其他 Blob
+    /// 甚至飞出工作区。仅调整同屏工作区大小时仍用 Input::Viewport 续接位置弹簧。
     pub fn move_to_monitor(&mut self, viewport: Viewport, now: Duration) {
         if self.menu_open() || self.navigating() || self.more_open() || self.inbox_open() {
             self.handle(Input::EndNavigation, now);
@@ -99,7 +98,10 @@ impl<M: TextMeasurer> Stage<M> {
         self.stationary_click = None;
         self.handle(Input::Leave, now);
         self.handle(Input::Viewport(viewport), now);
+        self.snap_to_viewport();
+    }
 
+    pub(super) fn snap_to_viewport(&mut self) {
         // Hidden has no visible layout, but its Blobs must also reveal on the new monitor.
         let hidden_targets = self.concealed().then(|| self.targets());
         let targets = hidden_targets.as_deref().unwrap_or(&self.last_targets);

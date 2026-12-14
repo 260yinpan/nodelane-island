@@ -396,6 +396,10 @@ fn malformed_global_configuration_reports_its_path() {
     for invalid in [
         "idle_visible = [",
         "monitor_policy = 1",
+        "scale_percent = 0",
+        "scale_percent = 300",
+        "scale_percent = 1.25",
+        "scale_percent = '125%'",
         "reduced_motion = 'auto'",
         "fullscreen_hide = 'false'",
     ] {

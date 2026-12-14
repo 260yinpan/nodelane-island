@@ -1,4 +1,5 @@
 use island_core::{
+    IslandScale,
     geometry::{Point, Viewport},
     view::Rect,
 };
@@ -281,6 +282,15 @@ impl Display {
             hz: hz.max(1),
         }
     }
+
+    // 只替换岛的 DIP 换算比例，窗口、工作区和全屏检测仍使用原始物理像素。
+    pub(crate) fn for_island(mut self, scale: IslandScale) -> Self {
+        if let Some(percent) = scale.percent() {
+            self.scale = f32::from(percent) / 100.;
+        }
+        self
+    }
+
     #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
     pub fn extent(self) -> (u32, u32) {
         (

@@ -17,7 +17,7 @@ mod native_fixture;
 mod prefs;
 
 use island_core::{
-    HotkeyConfig, MonitorPolicy, Stage,
+    HotkeyConfig, IslandScale, MonitorPolicy, Stage,
     activity::{HostCommand, InterruptionLevel, Presentation, Residency},
     geometry::Viewport,
     layout::Monospace,
@@ -554,22 +554,25 @@ fn apply_display_inputs(
     now: Duration,
 ) -> (
     Option<MonitorPolicy>,
+    Option<IslandScale>,
     Option<ReducedMotionPolicy>,
     Option<bool>,
 ) {
     let mut monitor = None;
+    let mut scale = None;
     let mut motion = None;
     let mut hide = None;
     for input in inputs {
         match input {
             Input::MonitorPolicy(policy) => monitor = Some(policy),
+            Input::Scale(value) => scale = Some(value),
             Input::ReducedMotionPolicy(policy) => motion = Some(policy),
             Input::FullscreenHide(enabled) => hide = Some(enabled),
             _ => {}
         }
         stage.handle(input, now);
     }
-    (monitor, motion, hide)
+    (monitor, scale, motion, hide)
 }
 
 #[test]
@@ -587,6 +590,8 @@ fn display_policies_reach_the_stage_on_startup_edits_and_config_removal() {
     );
     let rt = Runtime::open(&root.0);
     let mut stage = fullscreen_stage();
+    let follow = Some(IslandScale::default());
+    let fixed = IslandScale::fixed(75);
     let mut apply = |inputs: Vec<Input>, hidden: bool| {
         let policies = apply_display_inputs(&mut stage, inputs, SECOND);
         assert_eq!(stage.arbiter().hidden(), hidden);
@@ -594,29 +599,32 @@ fn display_policies_reach_the_stage_on_startup_edits_and_config_removal() {
     };
     assert_eq!(
         apply(rt.until(|i| upsert(i, "sample", 12)), true),
-        (Some(Primary), Some(System), Some(true))
+        (Some(Primary), follow, Some(System), Some(true))
     );
     let file = config.join("config.toml");
     let rescan = || rt.until(|i| matches!(i, Input::Configure(id, _) if &**id == "sample"));
     fs::write(
         &file,
-        "monitor_policy = 'cursor'\nreduced_motion = 'reduced'\nfullscreen_hide = false",
+        "monitor_policy = 'cursor'\nscale_percent = 75\nreduced_motion = 'reduced'\nfullscreen_hide = false",
     )
     .unwrap();
     assert_eq!(
         apply(rescan(), false),
-        (Some(Cursor), Some(Reduced), Some(false))
+        (Some(Cursor), fixed, Some(Reduced), Some(false))
     );
     fs::write(
         &file,
-        "monitor_policy = 'foreground'\nreduced_motion = 'full'\nfullscreen_hide = false",
+        "monitor_policy = 'foreground'\nscale_percent = 75\nreduced_motion = 'full'\nfullscreen_hide = false",
     )
     .unwrap();
-    assert_eq!(apply(rescan(), false), (Some(Foreground), Some(Full), None));
+    assert_eq!(
+        apply(rescan(), false),
+        (Some(Foreground), None, Some(Full), None)
+    );
     fs::remove_file(&file).unwrap();
     assert_eq!(
         apply(rescan(), true),
-        (Some(Primary), Some(System), Some(true))
+        (Some(Primary), follow, Some(System), Some(true))
     );
 }
 
@@ -669,7 +677,7 @@ fn check_invalid_display_edits(root: &Path) {
         "sample",
         "island.activity {priority=12}",
     );
-    let policies = "monitor_policy = 'cursor'\nreduced_motion = 'reduced'\nfullscreen_hide = false\nhotkey = 'Ctrl+Alt+Space'\nhotkey_enabled = false\n";
+    let policies = "monitor_policy = 'cursor'\nscale_percent = 125\nreduced_motion = 'reduced'\nfullscreen_hide = false\nhotkey = 'Ctrl+Alt+Space'\nhotkey_enabled = false\n";
     let settings = |priority| format!("[plugins.sample]\npriority = {priority}\n");
     let mut other = settings(40);
     fs::write(&file, format!("{policies}{other}")).unwrap();
@@ -677,11 +685,12 @@ fn check_invalid_display_edits(root: &Path) {
     let mut stage = fullscreen_stage();
     let mut now = SECOND;
     let initial = rt.until(|i| upsert(i, "sample", 12));
+    let fixed = IslandScale::fixed(125);
     assert!(initial.iter().any(|i| matches!(i, Input::Hotkey(c)
         if !c.enabled && c.binding == "Ctrl+Alt+Space".parse().unwrap())));
     assert_eq!(
         apply_display_inputs(&mut stage, initial, now),
-        (Some(Cursor), Some(Reduced), Some(false))
+        (Some(Cursor), fixed, Some(Reduced), Some(false))
     );
     assert!(!stage.arbiter().hidden());
     let dock = stage.frame().blobs[0].id;
@@ -710,6 +719,7 @@ fn check_invalid_display_edits(root: &Path) {
             42,
         ),
         ("monitor_policy = 'invalid-monitor'", "invalid-monitor", 43),
+        ("scale_percent = 130", "scale_percent", 44),
     ] {
         fs::write(&file, format!("{bad}\n{other}")).unwrap();
         receive_until(&errors, |error| {
@@ -724,7 +734,7 @@ fn check_invalid_display_edits(root: &Path) {
         assert!(!repaired.iter().any(|i| matches!(i, Input::Hotkey(_))));
         assert_eq!(
             apply_display_inputs(&mut stage, repaired, now),
-            (None, None, None)
+            (None, None, None, None)
         );
         assert!(!stage.arbiter().hidden(), "fullscreen Dock after {marker}");
         stage.advance(0.016, now);
@@ -733,16 +743,17 @@ fn check_invalid_display_edits(root: &Path) {
 
     fs::write(&file, &other).unwrap();
     let mut inputs = rt.until(|i| matches!(i, Input::FullscreenHide(true)));
-    inputs.extend(configured(43));
+    inputs.extend(configured(44));
     assert!(
         inputs
             .iter()
             .any(|i| matches!(i, Input::Hotkey(c) if *c == HotkeyConfig::default()))
     );
     now += SECOND;
+    let follow = Some(IslandScale::default());
     assert_eq!(
         apply_display_inputs(&mut stage, inputs, now),
-        (Some(Primary), Some(System), Some(true))
+        (Some(Primary), follow, Some(System), Some(true))
     );
     assert!(stage.arbiter().hidden());
     stage.handle(Input::Fullscreen(false), now);

@@ -10,7 +10,7 @@ use crate::{
     watch::{Change, Changes, Notifications, Wake, WatchSet},
 };
 use island_core::{
-    HotkeyConfig, MonitorPolicy,
+    HotkeyConfig, IslandScale, MonitorPolicy,
     stage::{Input, ReducedMotionPolicy},
 };
 use std::{
@@ -324,6 +324,7 @@ fn supervise(
         generation: 0,
         idle_visible: None,
         monitor_policy: None,
+        scale: None,
         reduced_motion: None,
         fullscreen_hide: None,
         hotkey: None,
@@ -350,6 +351,7 @@ struct Coordinator {
     generation: u64,
     idle_visible: Option<bool>,
     monitor_policy: Option<MonitorPolicy>,
+    scale: Option<IslandScale>,
     reduced_motion: Option<ReducedMotionPolicy>,
     fullscreen_hide: Option<bool>,
     hotkey: Option<HotkeyConfig>,
@@ -533,6 +535,10 @@ impl Coordinator {
                 .out
                 .control(Input::MonitorPolicy(found.monitor_policy));
             self.monitor_policy = Some(found.monitor_policy);
+        }
+        if self.scale != Some(found.scale) {
+            self.host.out.control(Input::Scale(found.scale));
+            self.scale = Some(found.scale);
         }
         if self.reduced_motion != Some(found.reduced_motion) {
             self.host

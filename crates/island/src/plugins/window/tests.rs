@@ -5,7 +5,7 @@ use crate::plugins::{
     tests::{isolated_installation, start_runtime},
 };
 use island_core::{
-    MonitorPolicy, ReducedMotionPolicy,
+    IslandScale, MonitorPolicy, ReducedMotionPolicy,
     activity::{ActivityId, ChannelId, ChannelPolicy, InterruptionLevel, Residency},
     prefs::{
         ActionId, PluginHealth, PrefsActionEvent, PrefsNode, PreviewUnavailable, SettingValue,
@@ -510,6 +510,7 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     ))?;
     window.dispatch(Command::Priorities(vec![("probe".into(), Some(42))]))?;
     window.dispatch(Command::Monitor(MonitorPolicy::Foreground))?;
+    window.dispatch(Command::Scale(IslandScale::fixed(125).unwrap()))?;
     window.dispatch(Command::Motion(ReducedMotionPolicy::Reduced))?;
     window.dispatch(Command::FullscreenHide(false))?;
     until(&mut window, |s| {
@@ -519,6 +520,7 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
             && p.overrides.get("second").and_then(|o| o.resident) == Some(Residency::OnDemand)
             && p.overrides.get("notice").and_then(|o| o.level) == Some(InterruptionLevel::Prominent)
             && s.environment.monitor_policy == MonitorPolicy::Foreground
+            && s.environment.scale.percent() == Some(125)
             && s.environment.reduced_motion == ReducedMotionPolicy::Reduced
             && !s.environment.idle_visible
             && !s.environment.fullscreen_hide
@@ -526,6 +528,11 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     // 紧凑菜单和偏好窗口连续设置两个按需渠道：从磁盘重新发现也必须同时生效。
     window.runtime.writers.config.flush()?;
     let saved = island_script::discover(&dir)?;
+    assert_eq!(saved.scale.percent(), Some(125));
+    window.dispatch(Command::Scale(IslandScale::default()))?;
+    until(&mut window, |s| s.environment.scale.percent().is_none());
+    window.runtime.writers.config.flush()?;
+    assert_eq!(island_script::discover(&dir)?.scale, IslandScale::default());
     let probe = saved.plugins.iter().find(|p| p.id == "probe").unwrap();
     for name in ["live", "second"] {
         assert_eq!(

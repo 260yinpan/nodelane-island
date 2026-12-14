@@ -12,7 +12,7 @@ use crate::{
     render::{Renderer, TextLayouts, device_loss},
 };
 use island_core::{
-    HotkeyConfig, MonitorPolicy, Stage,
+    HotkeyConfig, IslandScale, MonitorPolicy, Stage,
     arbiter::Owner,
     geometry::Point,
     scene::{BlobId, Frame},
@@ -93,6 +93,8 @@ struct App {
     render_window: Window,
     input_window: Window,
     target: HMONITOR,
+    scale: IslandScale,
+    system_scale: f32,
     display: Display,
     monitor_point: Arc<Mutex<(i32, i32)>>,
     inputs: Vec<Message>,
@@ -128,13 +130,15 @@ impl App {
         unsafe {
             let _ = ImmDisableIME(GetCurrentThreadId());
         }
-        let mut app = Self::on_monitor(test, target, Display::on(target)?)?;
+        let mut app = Self::on_monitor(test, target, IslandScale::default())?;
         app._power = Some(DisplayPower::subscribe(app.render_window.0)?);
         app.inputs.reserve(mailbox::CAPACITY);
         Ok(app)
     }
 
-    fn on_monitor(test: bool, target: HMONITOR, display: Display) -> Result<Self, Error> {
+    fn on_monitor(test: bool, target: HMONITOR, scale: IslandScale) -> Result<Self, Error> {
+        let system = Display::on(target)?;
+        let display = system.for_island(scale);
         let render_window = Window::new(
             w!("Island"),
             WS_EX_LAYERED | WS_EX_TRANSPARENT,
@@ -162,6 +166,8 @@ impl App {
             render_window,
             input_window,
             target,
+            scale,
+            system_scale: system.scale,
             display,
             monitor_point: Arc::new(Mutex::new((display.work.left, display.work.top))),
             inputs: Vec::new(),
@@ -182,19 +188,35 @@ impl App {
         })
     }
 
+    fn set_scale(&mut self, scale: IslandScale, now: Duration) -> Result<(), Error> {
+        if let Some(t) = &mut self.transient
+            && let Err(error) = t.window.set_scale(scale, now)
+        {
+            self.transient_failed(error, now);
+        }
+        self.scale = scale;
+        let mut system = self.display;
+        system.scale = self.system_scale;
+        self.apply_display(self.target, system, now)
+    }
+
     fn apply_display(
         &mut self,
         target: HMONITOR,
-        display: Display,
+        system: Display,
         now: Duration,
     ) -> Result<(), Error> {
+        // 即使固定比例下画面没变，恢复跟随时也要用该屏最新的系统 DPI。
+        self.system_scale = system.scale;
+        let display = system.for_island(self.scale);
         let moved = target != self.target;
         let old = self.display;
         if !moved && old == display {
             return Ok(());
         }
-        // Hot-unplug can force a move during a drag. The Stage settles it in the old viewport.
-        if moved && self.captured.is_some() {
+        // 换屏或缩放都切换了 DIP 坐标系。先在原工作区结束拖动，避免旧抓取偏移改变停放位置。
+        let rebase = moved || old.scale != display.scale;
+        if rebase && self.captured.is_some() {
             self.release_capture()?;
         }
         if moved && let Some(renderer) = &mut self.renderer {
@@ -219,18 +241,14 @@ impl App {
         self.display = display;
         *self.monitor_point.lock().unwrap_or_else(|e| e.into_inner()) =
             (display.work.left, display.work.top);
-        if moved {
+        if rebase {
             self.stage.move_to_monitor(display.viewport(), now);
         } else {
             self.stage.handle(Input::Viewport(display.viewport()), now);
         }
         self.burst = None;
         self.displayed = None;
-        if moved
-            || old.rect != display.rect
-            || old.work != display.work
-            || old.scale != display.scale
-        {
+        if rebase || old.rect != display.rect || old.work != display.work {
             self.region = InputRegion::default();
             self.redraw = true;
         }
@@ -358,6 +376,7 @@ impl App {
                         tracing::warn!(%error, "monitor policy subscription failed");
                     }
                 }
+                Message::Input(Input::Scale(scale)) => self.set_scale(scale, now)?,
                 Message::Input(Input::Hotkey(config)) => {
                     self.configure_hotkey(config, rx);
                 }

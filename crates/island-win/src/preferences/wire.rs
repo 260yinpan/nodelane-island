@@ -554,19 +554,19 @@ mod tests {
 
     #[test]
     fn reject_truncated_and_oversized_commands_before_dispatch() {
+        let scale = island_core::IslandScale::fixed(125).unwrap();
+        let commands = vec![Command::FullscreenHide(true), Command::Scale(scale)];
         let mut bytes = Vec::new();
         Output::default()
-            .send(
-                &mut bytes,
-                &Up::Batch(5, vec![Command::FullscreenHide(true)]),
-                MAX_COMMAND,
-                false,
-            )
+            .send(&mut bytes, &Up::Batch(5, commands), MAX_COMMAND, false)
             .unwrap();
         assert!(
             matches!(Up::read(&mut bytes.as_slice()), Ok(Up::Batch(5, commands))
-            if matches!(&commands[..], [Command::FullscreenHide(true)]))
+            if matches!(&commands[..], [Command::FullscreenHide(true), Command::Scale(s)] if *s == scale))
         );
+        // 最后一字节是手动百分比。损坏的值须在派发整批命令前拒绝。
+        *bytes.last_mut().unwrap() = 0;
+        assert!(Up::read(&mut bytes.as_slice()).is_err());
         bytes.pop();
         assert!(Up::read(&mut bytes.as_slice()).is_err());
         assert_eq!(

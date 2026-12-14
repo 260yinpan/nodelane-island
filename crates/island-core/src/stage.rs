@@ -64,6 +64,26 @@ pub enum MonitorPolicy {
     Foreground,
 }
 
+/// 缺省跟随所在显示器；手动百分比以 96 DPI 为基准，不与系统缩放相乘。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IslandScale(Option<u8>);
+
+impl IslandScale {
+    // 首项表示跟随系统，配置和进程间协议均不接受显式的 0%。
+    pub fn options() -> [Self; 9] {
+        [0, 75, 100, 125, 150, 175, 200, 225, 250].map(|p| Self((p != 0).then_some(p)))
+    }
+
+    pub fn fixed(percent: u8) -> Option<Self> {
+        let scale = Self(Some(percent));
+        Self::options().contains(&scale).then_some(scale)
+    }
+
+    pub fn percent(self) -> Option<u8> {
+        self.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ReducedMotionPolicy {
     #[default]
@@ -98,6 +118,7 @@ pub enum Input {
     PruneMembers(Vec<ActivityId>),
     /// Consumed by the window host, which sends the resulting Viewport to the Stage.
     MonitorPolicy(MonitorPolicy),
+    Scale(IslandScale),
     /// Registration is owned by the window host.
     Hotkey(crate::hotkey::HotkeyConfig),
     Viewport(Viewport),
@@ -535,7 +556,7 @@ impl<M: TextMeasurer> Stage<M> {
             Input::ReturnToDock(id) => self.return_to_dock(id),
             Input::ReturnMembers(members) => self.return_members(members),
             Input::PruneMembers(members) => self.prune_members(members),
-            Input::MonitorPolicy(_) | Input::Hotkey(_) => {}
+            Input::MonitorPolicy(_) | Input::Scale(_) | Input::Hotkey(_) => {}
             Input::Viewport(viewport) => {
                 if self.viewport.monitor.y != viewport.monitor.y {
                     // The top bleed can change even when every target stays in place.

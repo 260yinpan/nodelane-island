@@ -167,6 +167,7 @@ impl Window {
         }
         let globals = snapshot.globals;
         environment.monitor_policy = globals.monitor_policy;
+        environment.scale = globals.scale;
         environment.idle_visible = globals.idle_visible;
         environment.reduced_motion = globals.reduced_motion;
         environment.fullscreen_hide = globals.fullscreen_hide;

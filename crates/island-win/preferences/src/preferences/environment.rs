@@ -2,7 +2,7 @@ use super::{Command, panel::Panel, ui::*};
 use gpui::{prelude::*, *};
 use gpui_component::{Disableable, button::ButtonVariants};
 use island_core::{
-    Hotkey, HotkeyConfig, MonitorPolicy, ReducedMotionPolicy,
+    Hotkey, HotkeyConfig, IslandScale, MonitorPolicy, ReducedMotionPolicy,
     prefs::{
         PluginHealth,
         window::{AppUpdate, Open},
@@ -10,17 +10,18 @@ use island_core::{
 };
 
 // 选中项和写回共用同一张表，不依赖策略枚举的声明顺序。
-fn policy<T: Copy + Eq + 'static>(
+fn policy<T: Copy + Eq + 'static, const N: usize>(
     label: &'static str,
     value: T,
-    options: [(T, &'static str); 3],
+    options: [(T, impl Into<SharedString>); N],
     command: fn(T) -> Command,
     locked: bool,
     cx: &Context<Panel>,
 ) -> Div {
-    let selected = options
+    let values = options.each_ref().map(|(item, _)| *item);
+    let selected = values
         .iter()
-        .position(|&(item, _)| item == value)
+        .position(|&item| item == value)
         .expect("选项须包含当前策略");
     combo(
         key(label),
@@ -28,7 +29,7 @@ fn policy<T: Copy + Eq + 'static>(
         options.map(|(_, name)| name.into()).into(),
         selected,
         locked,
-        cx.processor(move |p, i: usize, _, cx| p.send(command(options[i].0), cx)),
+        cx.processor(move |p, i: usize, _, cx| p.send(command(values[i]), cx)),
     )
 }
 
@@ -99,6 +100,17 @@ impl Panel {
             locked,
             cx,
         );
+        let scale = policy(
+            "岛的缩放",
+            env.scale,
+            IslandScale::options().map(|s| match s.percent() {
+                Some(p) => (s, format!("{p}%")),
+                None => (s, "跟随系统".into()),
+            }),
+            Command::Scale,
+            locked,
+            cx,
+        );
         let motion = policy(
             "降低动态效果",
             env.reduced_motion,
@@ -119,6 +131,13 @@ impl Panel {
         };
         let display = group(c)
             .child(setting(c, "目标显示器", None, monitor))
+            .child(divider(c))
+            .child(setting(
+                c,
+                "岛的缩放",
+                Some("选定百分比后，岛的大小不再随系统缩放变化。"),
+                scale,
+            ))
             .child(divider(c))
             .child(switch(
                 "空闲时显示停靠区",

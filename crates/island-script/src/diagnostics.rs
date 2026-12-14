@@ -5,7 +5,7 @@ use crate::{
     mailbox::{event, signal},
 };
 use island_core::{
-    HotkeyConfig, MonitorPolicy, ReducedMotionPolicy,
+    HotkeyConfig, IslandScale, MonitorPolicy, ReducedMotionPolicy,
     activity::{DetachedGroup, HostCommand, Residency},
     prefs::{PluginHealth, window::Activity},
 };
@@ -75,6 +75,7 @@ impl From<&crate::DiscoveryError> for ConfigDiagnostic {
 pub struct GlobalPreferences {
     pub idle_visible: bool,
     pub monitor_policy: MonitorPolicy,
+    pub scale: IslandScale,
     pub reduced_motion: ReducedMotionPolicy,
     pub fullscreen_hide: bool,
     pub hotkey: HotkeyConfig,
@@ -86,6 +87,7 @@ impl Default for GlobalPreferences {
         Self {
             idle_visible: true,
             monitor_policy: MonitorPolicy::default(),
+            scale: IslandScale::default(),
             reduced_motion: ReducedMotionPolicy::default(),
             fullscreen_hide: true,
             hotkey: HotkeyConfig::default(),
@@ -336,6 +338,7 @@ impl Diagnostics {
         catalog.globals = GlobalPreferences {
             idle_visible: found.idle_visible.unwrap_or(true),
             monitor_policy: found.monitor_policy,
+            scale: found.scale,
             reduced_motion: found.reduced_motion,
             fullscreen_hide: found.fullscreen_hide,
             // 非法快捷键仅保留上一次请求，单独暴露错误，不锁住其余偏好。

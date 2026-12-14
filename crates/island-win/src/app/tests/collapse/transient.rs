@@ -217,8 +217,8 @@ fn transient_pins_dock_across_attached_displays_and_recovers_after_unplug() -> R
             for (i, target) in monitors.into_iter().enumerate() {
                 let name = i.to_string();
                 let d = Display::on(target)?;
-                let origin = d.viewport().work.midpoint();
-                CURSOR.set(Some(Some(d.screen(origin))));
+                let origin = d.screen(d.viewport().work.midpoint());
+                CURSOR.set(Some(Some(origin)));
                 publish(app, &name, now)?;
                 app.follow_monitor(now)?;
                 assert_eq!(app.target, dock);
@@ -238,6 +238,17 @@ fn transient_pins_dock_across_attached_displays_and_recovers_after_unplug() -> R
                 CURSOR.set(Some(Some(POINT::default())));
                 let update = HostCommand::UpdateTransient(snapshot(&name, "已完成"));
                 app.stage.handle(Input::Command(update.clone()), now);
+                app.sync_hook(now)?;
+                assert_eq!(draw(app, &mut now)?, before);
+                // 指针已移走，缩放首帧仍须锚定首发物理点。
+                app.set_scale(IslandScale::fixed(75).unwrap(), now)?;
+                app.sync_hook(now)?;
+                let w = window(app);
+                assert_eq!(w.display.scale, 0.75);
+                let blob = &w.stage.frame().blobs[0];
+                assert!(matches!(blob.id, BlobId::Expanded(_)));
+                assert!((w.display.screen(blob.contour.center).x - origin.x).abs() <= 1);
+                app.set_scale(IslandScale::default(), now)?;
                 app.sync_hook(now)?;
                 assert_eq!(draw(app, &mut now)?, before);
                 let w = &mut app.transient.as_mut().unwrap().window;
@@ -401,11 +412,14 @@ fn transient_readback() -> Result<(), Error> {
             app.draw(false, now)?;
             let capture = |w: &App| w.renderer.as_ref().unwrap().capture(w.display.extent());
             let dock = capture(app)?;
+            let primary = app.display;
             for (i, scale) in [1., 1.25, 1.5, 2., 2.5].into_iter().enumerate() {
                 let name = i.to_string();
                 CURSOR.set(Some(Some(POINT::default())));
+                app.set_scale(IslandScale::fixed(125).unwrap(), now)?;
                 publish(app, &name, now)?;
                 let w = &mut app.transient.as_mut().unwrap().window;
+                assert_eq!(w.display.scale, 1.25);
                 let x = [0., 1000., 0., 1000., 500.][i];
                 let y = [0., 0., 600., 600., 300.][i];
                 let rect = RECT {
@@ -427,7 +441,11 @@ fn transient_readback() -> Result<(), Error> {
                     hz: 60,
                 };
                 w.apply_display(w.target, d, now)?;
+                // 固定比例下换屏也要记住最新 DPI，恢复跟随后两个窗口分别取值。
+                assert_eq!(w.display.scale, 1.25);
+                app.set_scale(IslandScale::default(), now)?;
                 app.sync_hook(now)?;
+                assert!(app.display == primary && window(app).display == d);
                 let compact = draw(app, &mut now)?;
                 let mut frames = vec![("compact", capture(window(app))?)];
                 let mut center = compact.midpoint();

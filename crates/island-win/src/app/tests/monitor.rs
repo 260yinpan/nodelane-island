@@ -60,6 +60,51 @@ fn mailbox_switches_the_background_mouse_registration_and_drops_it_on_exit() -> 
     Ok(())
 }
 
+#[test]
+fn island_scale_keeps_dock_pixels_and_input_aligned_from_the_first_frame() -> Result<(), Error> {
+    let _desktop = init_desktop()?;
+    let mut app = App::new(true)?;
+    let system = app.display;
+    let (tx, rx) = mailbox::channel(&app.monitor_point)?;
+    let start = Instant::now();
+    let mut now = Duration::ZERO;
+    settle(&mut app.stage, &mut now);
+    app.draw(false, now)?;
+    for (percent, width) in [(75, 72), (250, 240), (125, 120)] {
+        tx.send(Input::Scale(IslandScale::fixed(percent).unwrap()))?;
+        assert!(app.messages(&rx, start, &mut |_| {})?);
+        app.advance(0., now)?;
+        app.draw(false, now)?;
+        let d = app.display;
+        assert_eq!((d.work, d.rect), (system.work, system.rect));
+        let center = d.screen(app.stage.frame().blobs[0].contour.center);
+        assert!((center.x - (d.work.left + d.work.right) / 2).abs() <= 1);
+        let image = app.renderer.as_ref().unwrap().capture(d.extent())?;
+        let row = (center.y - d.rect.top - image.top) as usize;
+        let stride = image.width as usize * 4;
+        let pixels = image.bgra.chunks_exact(stride).nth(row).unwrap();
+        // Idle 宽 96 DIP。分别从 GPU 的不透明像素与输入窗的实际区域测量物理宽度。
+        let opaque = pixels.chunks_exact(4).filter(|p| p[3] == 255).count();
+        assert_eq!(opaque, width);
+        let region = OwnedRegion::from_window(app.input_window.0);
+        let hits = (d.work.left..d.work.right)
+            .filter(|&x| region.contains(POINT { x, ..center }, d))
+            .count();
+        // 工作区为奇数宽时，两个端点都可能正好落在像素中心。
+        assert!(hits.abs_diff(width) <= 1);
+        assert!(!app.needs_clock());
+    }
+    // 手动期间收到新的系统 DPI，不重复绘制；恢复跟随时立即采用最新值。
+    let mut updated = system;
+    updated.scale = 1.75;
+    app.apply_display(app.target, updated, now)?;
+    assert_eq!(app.display.scale, 1.25);
+    assert!(!app.needs_clock());
+    app.set_scale(IslandScale::default(), now)?;
+    assert!(app.display == updated);
+    Ok(())
+}
+
 fn expand(app: &mut App, now: &mut Duration) {
     app.stage.handle(activity("monitor", 1), *now);
     settle(&mut app.stage, now);

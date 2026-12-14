@@ -247,6 +247,7 @@ impl Window {
                 runtime.writers.config.undo(id)?;
             }
             Command::Monitor(policy) => runtime.monitor(policy)?,
+            Command::Scale(scale) => runtime.scale(scale)?,
             Command::IdleVisible(visible) => runtime.idle_visible(visible)?,
             Command::Motion(policy) => runtime.motion(policy)?,
             Command::FullscreenHide(hide) => runtime.fullscreen_hide(hide)?,

@@ -17,12 +17,11 @@ impl App {
         let origin = cursor_position().ok_or(Error::Check("cursor unavailable"))?;
         // SAFETY: The anchor is a physical point sampled on this PMv2 thread.
         let target = unsafe { MonitorFromPoint(origin, MONITOR_DEFAULTTONULL) };
-        let display = Display::on(target)?;
-        let mut window = Self::on_monitor(self.testing(), target, display)?;
+        let mut window = Self::on_monitor(self.testing(), target, self.scale)?;
         if let Some(renderer) = &self.renderer {
             match renderer.sibling(
                 window.render_window.0,
-                display.scale,
+                window.display.scale,
                 window.layouts.clone(),
             ) {
                 Ok(renderer) => window.renderer = Some(renderer),

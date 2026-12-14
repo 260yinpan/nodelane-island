@@ -1,7 +1,7 @@
 # Windows PC 灵动岛（Island）：视觉与动效设计规范
 
 > **目标平台与读者**：面向 **Windows 11（Build 22000+）**（依赖 `Segoe UI Variable`、`Segoe Fluent Icons` 与合成器时钟）；面向 Rust + Win32 + DirectComposition + D3D11/Direct2D/DirectWrite 实现者，术语对齐 [GLOSSARY.md](../../GLOSSARY.md)，所有数值可直接编码。
-> **单位与坐标约定**：尺寸单位为 **DIP**（`1 DIP = 100% DPI 下 1 物理像素`，`px = dip × dpi / 96.0`，支持 `100%–250%` Per-Monitor DPI V2）；颜色采用 sRGB `#RRGGBBAA` 与 `hsla()` 双标（按 `B8G8R8A8_UNORM` / `DXGI_ALPHA_MODE_PREMULTIPLIED` 预乘合成）；时长单位为 `ms` 或 `s`。
+> **单位与坐标约定**：尺寸单位为 **DIP**（`px = dip × dpi / 96.0`）。[岛的缩放](preferences.md#布局与导航)默认取所在显示器的 DPI（`100%–250%` Per-Monitor DPI V2），手动时取 `dpi = 96 × scale_percent / 100`；颜色采用 sRGB `#RRGGBBAA` 与 `hsla()` 双标（按 `B8G8R8A8_UNORM` / `DXGI_ALPHA_MODE_PREMULTIPLIED` 预乘合成）；时长单位为 `ms` 或 `s`。
 > **来源声明**：文中提及的 Apple iPhone Dynamic Island 比例仅来自公开观察与社区测量，均标明**（参考值/估测）**，非 Apple 官方规范；本规范全部数值均已针对 PC 视距与鼠标操作校准。
 
 ---

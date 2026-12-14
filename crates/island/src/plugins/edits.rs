@@ -3,7 +3,7 @@ use super::Runtime;
 use crate::config_writer::ConfigEdit;
 use anyhow::{Context, Result, bail, ensure};
 use island_core::{
-    Hotkey, HotkeyConfig, MonitorPolicy, ReducedMotionPolicy,
+    Hotkey, HotkeyConfig, IslandScale, MonitorPolicy, ReducedMotionPolicy,
     activity::{ChannelId, ChannelPolicy, InterruptionLevel, Residency},
     prefs::{SettingKind, SettingValue, window::ChannelEdit},
 };
@@ -156,6 +156,12 @@ impl Runtime {
             MonitorPolicy::Foreground => "foreground",
         };
         self.submit(vec![edit(&["monitor_policy"], "primary", value)])
+    }
+
+    pub(super) fn scale(&self, scale: IslandScale) -> Result<()> {
+        let value = scale.percent().map(Value::from);
+        let edit = ConfigEdit::new(&["scale_percent"], None, value.as_ref());
+        self.submit(vec![edit])
     }
 
     pub(super) fn motion(&self, policy: ReducedMotionPolicy) -> Result<()> {

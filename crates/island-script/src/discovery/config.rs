@@ -4,7 +4,7 @@ use super::{
     setting_from_toml, setting_to_toml,
 };
 use island_core::{
-    HotkeyConfig, MonitorPolicy,
+    HotkeyConfig, IslandScale, MonitorPolicy,
     activity::{ChannelPolicy, HOST_ALERT_CHANNEL, InterruptionLevel, Residency},
     arbiter::ChannelOverride,
     prefs::{ChannelMeta, SettingValue, SettingValues, SettingsSchema, ValidationError},
@@ -21,6 +21,8 @@ pub(super) struct Config {
     pub idle_visible: Option<bool>,
     #[serde(default, with = "MonitorSelection")]
     pub monitor_policy: MonitorPolicy,
+    #[serde(default, rename = "scale_percent", deserialize_with = "fixed_scale")]
+    pub scale: IslandScale,
     #[serde(default, with = "MotionPolicy")]
     pub reduced_motion: ReducedMotionPolicy,
     pub fullscreen_hide: Option<bool>,
@@ -39,6 +41,11 @@ enum MonitorSelection {
     Primary,
     Cursor,
     Foreground,
+}
+
+fn fixed_scale<'de, D: serde::Deserializer<'de>>(input: D) -> Result<IslandScale, D::Error> {
+    IslandScale::fixed(u8::deserialize(input)?)
+        .ok_or_else(|| serde::de::Error::custom("scale_percent 应为 75 到 250 之间的 25 的倍数"))
 }
 
 #[derive(Deserialize)]

@@ -770,7 +770,13 @@ fn pointer_messages_hit_the_right_activity_with_a_top_or_left_taskbar() -> Resul
 fn capture_holds_region_until_release_or_cancel_then_installs_detached_placement()
 -> Result<(), Error> {
     let _desktop = init_desktop()?;
-    for cancel in [None, Some(WM_CANCELMODE), Some(WM_CAPTURECHANGED)] {
+    // 没有松手或取消消息时，切换缩放也须在原坐标系里结束捕获。
+    for release in [
+        Some(WM_LBUTTONUP),
+        Some(WM_CANCELMODE),
+        Some(WM_CAPTURECHANGED),
+        None,
+    ] {
         let mut app = App::new(true)?;
         let mut now = Duration::ZERO;
         app.stage.handle(activity("first", 1), now);
@@ -779,6 +785,7 @@ fn capture_holds_region_until_release_or_cancel_then_installs_detached_placement
         let before = OwnedRegion::from_window(app.input_window.0);
         let start = app.stage.frame().blobs[0].contour.center;
         let landing = app.display.viewport().restore(Placement::clamped(0.3, 0.6));
+        let pixel = app.display.screen(landing);
         app.pointer_message(&mouse(&app, WM_LBUTTONDOWN, start), now)?;
         app.pointer_message(&mouse(&app, WM_MOUSEMOVE, landing), now)?;
         settle(&mut app.stage, &mut now);
@@ -787,7 +794,9 @@ fn capture_holds_region_until_release_or_cancel_then_installs_detached_placement
         let during = OwnedRegion::from_window(app.input_window.0);
         // SAFETY: These two independent HRGN copies outlive the comparison.
         assert!(unsafe { EqualRgn(before.0, during.0) }.as_bool());
-        if let Some(reason) = cancel {
+        if release == Some(WM_LBUTTONUP) {
+            app.pointer_message(&mouse(&app, WM_LBUTTONUP, landing), now)?;
+        } else if let Some(reason) = release {
             let mut forwarded = MSG::default();
             // SAFETY: Dispatch synchronously to our own HWND, then retrieve the
             // posted capture-loss notification from this same thread's queue.
@@ -807,7 +816,13 @@ fn capture_holds_region_until_release_or_cancel_then_installs_detached_placement
             assert_eq!(forwarded.wParam.0, reason as usize);
             app.pointer_message(&forwarded, now)?;
         } else {
-            app.pointer_message(&mouse(&app, WM_LBUTTONUP, landing), now)?;
+            app.set_scale(IslandScale::fixed(75).unwrap(), now)?;
+            assert!(app.stage.frame().blobs.iter().any(|b| {
+                let p = app.display.screen(b.contour.center);
+                matches!(b.id, BlobId::Anchor(Anchor::Detached(_)))
+                    && (p.x - pixel.x).abs() <= 1
+                    && (p.y - pixel.y).abs() <= 1
+            }));
         }
         assert!(app.captured.is_none() && !app.stage.capturing());
         let placement = app
@@ -827,8 +842,8 @@ fn capture_holds_region_until_release_or_cancel_then_installs_detached_placement
         settle(&mut app.stage, &mut now);
         app.draw(false, now)?;
         let after = OwnedRegion::from_window(app.input_window.0);
-        assert!(after.contains(app.display.screen(landing), app.display));
-        assert!(!before.contains(app.display.screen(landing), app.display));
+        assert!(after.contains(pixel, app.display));
+        assert!(!before.contains(pixel, app.display));
     }
     Ok(())
 }

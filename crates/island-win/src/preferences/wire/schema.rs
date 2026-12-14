@@ -1,6 +1,6 @@
 use super::{Down, Input, Output, Up, Wire, put_bytes};
 use island_core::{
-    Hotkey, HotkeyConfig, MonitorPolicy, ReducedMotionPolicy,
+    Hotkey, HotkeyConfig, IslandScale, MonitorPolicy, ReducedMotionPolicy,
     activity::*,
     arbiter::{ChannelOverride, PluginPolicy},
     prefs::{
@@ -90,6 +90,7 @@ variants!(
     },
     Undo(id),
     Monitor(policy),
+    Scale(scale),
     IdleVisible(value),
     Motion(policy),
     FullscreenHide(value),
@@ -133,6 +134,7 @@ record!(Session, plugin, id, page, error);
 record!(
     Environment,
     monitor_policy,
+    scale,
     idle_visible,
     reduced_motion,
     fullscreen_hide,
@@ -764,6 +766,15 @@ impl Wire for Box<[(f32, Color)]> {
     }
     fn get(input: &mut Input<'_>) -> Option<Self> {
         Some(Vec::get(input)?.into())
+    }
+}
+
+impl Wire for IslandScale {
+    fn put(&self, out: &mut Output) {
+        self.percent().put(out);
+    }
+    fn get(input: &mut Input<'_>) -> Option<Self> {
+        Option::<u8>::get(input)?.map_or(Some(Self::default()), Self::fixed)
     }
 }
 

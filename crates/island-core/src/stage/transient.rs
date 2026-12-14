@@ -37,7 +37,7 @@ impl<M: TextMeasurer> Stage<M> {
         }
     }
 
-    /// 独立窗口只承载这一次发布。原始指针点按该窗口当前的 DPI 换算。
+    /// 独立窗口只承载这一次发布。原始指针点按岛在该屏上的当前缩放比例换算。
     /// 交互和更新在同一 UI 线程合并，返回 false 后仅需推进退场动画。
     pub fn sync_transient(&mut self, child: &mut Self, origin: Point, now: Duration) -> bool {
         self.expire_scene(now);
@@ -55,19 +55,23 @@ impl<M: TextMeasurer> Stage<M> {
             return false;
         };
         child.set_reduced_motion(self.reduced, now);
-        let changed = if let Some((_, point)) = &mut child.pin {
+        let moved = if let Some((_, point)) = &mut child.pin {
             std::mem::replace(point, origin) != origin
         } else {
             // 初次发布从指针旁长出，不能从新 Stage 的顶部 Idle 飞来。
             child.bodies.clear();
             child.last_targets.clear();
             child.pin = Some((active.id.clone(), origin));
-            true
+            false
         };
         if let Some(snapshot) = active.pending.take() {
             child.handle(Input::Command(HostCommand::Upsert(snapshot)), now);
-        } else if changed {
+        } else if moved {
             child.sync(None);
+        }
+        // 同一次发布的物理点固定，DIP 改变只表示坐标系变化，不能从旧位置飞过来。
+        if moved {
+            child.snap_to_viewport();
         }
         if !active.expanded && child.arbiter.decision().expanded.is_some() {
             active.expanded = true;
