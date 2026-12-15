@@ -34,6 +34,7 @@ use crate::{
     layout::{self, CompactKind, Layout, NodeId, Paint, TextMeasurer, ViewPath},
     motion::BoxMotion,
     placement::clamp_outside,
+    prefs::window::Target as PreferencesTarget,
     scene::{
         self, Anchor, BlobId, Body, BridgeMotion, Cluster, Frame, GroupId, Presence, Segment,
         SegmentKind, SegmentMotion,

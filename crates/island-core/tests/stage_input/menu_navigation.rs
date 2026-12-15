@@ -1,6 +1,7 @@
 use super::*;
 use island_core::{
     activity::{ChannelId, HOST_ALERT_CHANNEL},
+    prefs::window::Target,
     stage::{MenuAction, NavigationKey as Key},
 };
 
@@ -106,7 +107,7 @@ fn idle_menu_uses_the_live_rounded_input_contour_and_sleeps_after_entry() {
         assert_eq!(h.stage.next_deadline(), None);
         assert_eq!(h.ticks(144 * 600), 0);
         for (i, expected) in [
-            MenuAction::Preferences(None),
+            MenuAction::Preferences(Target::Home),
             MenuAction::ReloadAll,
             MenuAction::HideIdle,
             MenuAction::HideIsland,
@@ -153,10 +154,10 @@ fn activity_rows_use_header_name_effective_channel_and_current_residency() {
         "暂停显示",
     ];
     for (index, expected) in [
-        MenuAction::Preferences(Some(channel.clone())),
+        MenuAction::Preferences(Target::Settings("test".into())),
         MenuAction::SetResidency(channel.clone(), Residency::OnDemand),
         MenuAction::ReloadPlugin("test".into()),
-        MenuAction::Preferences(None),
+        MenuAction::Preferences(Target::Home),
         MenuAction::HideIsland,
     ]
     .into_iter()
@@ -246,7 +247,7 @@ fn peek_and_expanded_alerts_offer_their_own_channel_and_hold_banner_reading() {
     h.input(Input::KeyUp(Key::Enter));
     action(
         &mut h,
-        MenuAction::Preferences(Some(ChannelId::new("test", "alert"))),
+        MenuAction::Preferences(Target::Settings("test".into())),
     );
     assert!(!h.stage.menu_open());
     assert!(h.stage.next_deadline().is_some());
@@ -561,7 +562,7 @@ fn expanded_navigation_uses_layout_order_and_latest_button_path_through_updates(
     h.input(Input::Key(Key::Preferences));
     action(
         &mut h,
-        MenuAction::Preferences(Some(ChannelId::new("test", "default"))),
+        MenuAction::Preferences(Target::Channel(ChannelId::new("test", "default"))),
     );
     assert!(!h.stage.navigating());
 }
@@ -727,7 +728,7 @@ fn host_diagnostic_banner_anchor_and_button_offer_only_host_preferences() {
             _ => None,
         })
         .collect();
-    assert_eq!(actions, [MenuAction::Preferences(None)]);
+    assert_eq!(actions, [MenuAction::Preferences(Target::Home)]);
 
     // The reserved Channel name on an actual plugin resolves to its implicit
     // Alert Channel, which remains a valid plugin preferences target.

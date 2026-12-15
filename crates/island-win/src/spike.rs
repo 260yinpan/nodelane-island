@@ -221,8 +221,8 @@ fn click_fixture(point: POINT, expected: HWND) -> Result<(), Error> {
     Ok(())
 }
 
-fn desktop_gray(p: POINT) -> Result<u8, Error> {
-    // SAFETY: The screen DC is released on this thread. Samples refer to the white fixture only.
+pub(super) fn desktop_gray(p: POINT) -> Result<u8, Error> {
+    // SAFETY: 只采样测试窗口内的屏幕像素，在同一线程释放屏幕 DC。
     unsafe {
         let dc = GetDC(None);
         if dc.is_invalid() {

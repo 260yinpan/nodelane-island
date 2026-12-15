@@ -446,7 +446,8 @@ impl Renderer {
             if reordered {
                 self.root.RemoveAllVisuals()?;
                 for &i in &self.next {
-                    self.root.AddVisual(&self.pool[i].visual, true, None)?;
+                    // 无参照时 false 表示置于所有兄弟之上，按簇、焦点环、菜单从后往前叠放。
+                    self.root.AddVisual(&self.pool[i].visual, false, None)?;
                 }
                 for &i in &self.order {
                     if !self.next.contains(&i) {

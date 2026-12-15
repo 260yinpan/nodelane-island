@@ -325,10 +325,7 @@ impl<'a> Services<'a> {
         };
         let runtime = || self.runtime.as_deref().ok().context("插件运行时尚未启动");
         match action {
-            MenuAction::Preferences(channel) => {
-                self.window
-                    .open(channel.map_or(Target::Home, Target::Channel))?;
-            }
+            MenuAction::Preferences(target) => self.window.open(target)?,
             MenuAction::SetResidency(channel, resident) => {
                 runtime()?.channel(&channel, ChannelEdit::Resident(resident))?
             }

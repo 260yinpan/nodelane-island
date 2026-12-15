@@ -12,7 +12,7 @@ const ROW_HEIGHT: f32 = 30.;
 /// value so that applying the same request twice is harmless.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MenuAction {
-    Preferences(Option<ChannelId>),
+    Preferences(PreferencesTarget),
     SetResidency(ChannelId, Residency),
     DisableAlerts(ChannelId),
     ReloadPlugin(Arc<str>),
@@ -73,7 +73,9 @@ impl Context {
     fn rows(&self) -> (Vec<Arc<str>>, Vec<Command>) {
         use Command::Host;
         use MenuAction::*;
+        use PreferencesTarget::{Home, Settings};
         let mut rows: Vec<(Arc<str>, Command)> = Vec::with_capacity(5);
+        let home = ("打开插件与偏好".into(), Host(Preferences(Home)));
         match self {
             Self::Plugin {
                 name,
@@ -82,7 +84,7 @@ impl Context {
             } => {
                 rows.push((
                     format!("配置「{name}」…").into(),
-                    Host(Preferences(Some(channel.clone()))),
+                    Host(Preferences(Settings(channel.plugin.clone()))),
                 ));
                 if let Some(secondary) = secondary {
                     let (label, command) = secondary.row(channel);
@@ -92,10 +94,10 @@ impl Context {
                     "重载此插件".into(),
                     Host(ReloadPlugin(channel.plugin.clone())),
                 ));
-                rows.push(("打开插件与偏好".into(), Host(Preferences(None))));
+                rows.push(home);
             }
             Self::Idle | Self::Background(_) => {
-                rows.push(("打开插件与偏好".into(), Host(Preferences(None))));
+                rows.push(home);
                 if let Self::Background(Anchor::Detached(id)) = self {
                     rows.push(("归位到 Dock".into(), Command::Return(*id)));
                 }

@@ -445,13 +445,16 @@ impl<M: TextMeasurer> Stage<M> {
                 self.close();
             }
             NavigationKey::Preferences => {
-                let channel = nav
+                // Ctrl+, 和应用键定位当前渠道；菜单首项则直达插件设置。
+                let target = nav
                     .focus
                     .owner
                     .as_ref()
                     .and_then(|o| self.arbiter.channel(o))
-                    .map(|(id, _)| id);
-                self.host_action(MenuAction::Preferences(channel));
+                    .map_or(PreferencesTarget::Home, |(id, _)| {
+                        PreferencesTarget::Channel(id)
+                    });
+                self.host_action(MenuAction::Preferences(target));
             }
             NavigationKey::ContextMenu => {
                 if let Some((contour, _)) = self.focus_contour(&nav.focus, false) {

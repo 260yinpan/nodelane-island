@@ -392,6 +392,41 @@ fn assert_label(d: &Desktop, image: &Pixels, row: Rect, label: &str, bg: [u8; 4]
 }
 
 #[test]
+#[ignore = "需要无遮挡的交互桌面检查 DirectComposition 实际叠放顺序"]
+fn desktop_menu_covers_expanded_blob() -> TestResult {
+    use windows::Win32::Foundation::POINT;
+
+    let mut d = Desktop::new(1., true)?;
+    d.activity("sample", 1, ActivityViews::default());
+    d.settle();
+    d.open();
+    d.settle();
+    let center = d.blob(BlobId::Expanded(Anchor::Dock)).contour.center;
+    let origin = Point::new(center.x - 80., center.y);
+    d.input(Input::Down(origin, Gesture::Right));
+    d.input(Input::Up(origin));
+    d.settle();
+    let image = d.capture(None)?;
+    let row = d.stage.menu().unwrap().row_rect(0);
+    let p = Point::new(row.right() - 16., row.midpoint().y);
+    // 回读按逻辑顺序合成，只有桌面像素能检出合成树顺序颠倒。
+    let expected = d.pixel(&image, p);
+    assert_eq!(expected, [21, 19, 19, 255]);
+    d.window.show()?;
+    // SAFETY: 等待本线程提交的合成树在可见测试窗口上生效。
+    unsafe {
+        d.gpu.composition.WaitForCommitCompletion()?;
+        DwmFlush()?;
+    }
+    let actual = crate::spike::desktop_gray(POINT {
+        x: p.x as i32,
+        y: p.y as i32,
+    })?;
+    assert!(actual.abs_diff(expected[2]) <= 1, "菜单红通道：{actual}");
+    Ok(())
+}
+
+#[test]
 fn menu_readback_dimensions_ink_and_states() -> TestResult {
     let fill = [21, 19, 19, 242]; // #141416F2, premultiplied BGRA
     for scale in SCALES {

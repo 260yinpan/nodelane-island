@@ -18,7 +18,7 @@ use std::{
     sync::Arc,
 };
 
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Target {
     /// 已有窗口只前置，首次打开显示起始页。
     #[default]
