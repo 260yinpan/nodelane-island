@@ -56,6 +56,7 @@ pub struct Plugin {
     pub settings: SettingValues,
     /// 只投递已保存凭据的 Settings 键名，绝不回传密文或明文。
     pub secrets: BTreeSet<String>,
+    pub notification_sources: BTreeMap<String, bool>,
     pub reported_priority: Option<u8>,
     pub activities: Vec<Activity>,
     pub health: PluginHealth,
@@ -199,24 +200,19 @@ pub struct Installer {
 #[derive(Clone, Default)]
 pub enum AppUpdate {
     #[default]
+    Disabled,
     Idle,
     Checking,
     Unpublished,
     Current,
     Available(Installer, String),
-    Downloading,
-    /// 只有当前用户登记的安装副本才能原地升级。
-    Downloaded {
-        installer: Installer,
-        installed: bool,
-    },
     Installing,
     Failed(String),
 }
 
 impl AppUpdate {
     pub fn busy(&self) -> bool {
-        matches!(self, Self::Checking | Self::Downloading | Self::Installing)
+        matches!(self, Self::Checking | Self::Installing)
     }
 }
 
@@ -234,7 +230,6 @@ pub enum Open {
     Config,
     Logs,
     State,
-    Updates,
     Source(PathBuf),
 }
 
@@ -253,6 +248,7 @@ pub enum Command {
     Reload(Arc<str>),
     Retry(Arc<str>),
     Enable(Arc<str>, bool),
+    NotificationSource(u64, String, bool),
     Priorities(Vec<(Arc<str>, Option<u8>)>),
     Return(Vec<ActivityId>),
     Prune(Vec<ActivityId>),
@@ -287,6 +283,5 @@ pub enum Command {
     Accessibility,
     Open(Open),
     CheckUpdate,
-    DownloadUpdate(Installer),
     InstallUpdate(Installer),
 }

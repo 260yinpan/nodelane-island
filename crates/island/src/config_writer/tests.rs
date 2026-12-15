@@ -438,6 +438,29 @@ fn concurrent_writers_merge_from_disk_and_locked_replacement_is_retryable() -> R
 }
 
 #[test]
+fn notification_grants_never_replay_an_old_source_list() -> Result<()> {
+    let f = Fixture::new()?;
+    let path = f.config();
+    let writer = ConfigWriter::start(path.clone(), thresholds, |_, _| {}, |_| {})?;
+    let toggle = |on| writer.notification_source("p".into(), "Mail".into(), on);
+    fs::write(&path, "[notification_sources]\np=['Chat']")?;
+    // 锁定文件使授权失败；之后外部撤销 Chat，不能在下次写盘时补写旧数组。
+    let pinned = File::options().read(true).share_mode(3).open(&path)?;
+    assert!(toggle(true).is_err());
+    drop(pinned);
+    fs::write(&path, "[notification_sources]\np=['News']")?;
+    assert!(!writer.flush()?);
+    toggle(true)?;
+    toggle(false)?;
+    let saved: Table = fs::read_to_string(path)?.parse()?;
+    assert_eq!(
+        saved["notification_sources"]["p"],
+        Value::from(vec!["News"])
+    );
+    Ok(())
+}
+
+#[test]
 fn plugin_sources_check_the_original_only_at_acceptance() -> Result<()> {
     let f = Fixture::new()?;
     let path = f.config();

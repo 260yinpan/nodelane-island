@@ -134,55 +134,24 @@ impl Panel {
         let c = self.colors;
         let env = &self.snapshot.environment;
         let busy = self.update_busy();
-        let extra = matches!(
-            env.update,
-            AppUpdate::Available(..) | AppUpdate::Downloaded { .. }
-        );
-        let check = if extra {
-            icon_button("check-update", "\u{e72c}", "检查更新")
-                .on_click(cx.listener(|p, _, _, cx| p.send(Command::CheckUpdate, cx)))
-        } else {
-            self.action("check-update", "检查更新", Command::CheckUpdate, cx)
-                .primary()
-        };
-        let mut actions = row().child(check.disabled(busy));
-        let mut note = "";
+        let mut action = self.action("check-update", "检查更新", Command::CheckUpdate, cx);
         let status = match &env.update {
+            AppUpdate::Disabled => String::new(),
             AppUpdate::Idle => "尚未检查更新".into(),
             AppUpdate::Checking => "正在检查更新…".into(),
             AppUpdate::Unpublished => "尚未发布稳定版".into(),
             AppUpdate::Current => "已是最新版本".into(),
-            AppUpdate::Available(installer, notes) => {
-                let download = Command::DownloadUpdate(installer.clone());
-                actions = actions.child(
-                    self.action("download-update", "下载安装包", download, cx)
-                        .primary()
-                        .disabled(busy),
+            AppUpdate::Available(installer, _) => {
+                action = self.action(
+                    "install-update",
+                    "立即更新",
+                    Command::InstallUpdate(installer.clone()),
+                    cx,
                 );
                 let size = installer.size as f64 / 1048576.;
-                note = notes.trim();
                 format!("可更新至 {} · {size:.1} MiB", installer.version)
             }
-            AppUpdate::Downloading => "正在下载并校验安装包…".into(),
-            AppUpdate::Downloaded {
-                installer,
-                installed,
-            } => {
-                let (label, command) = if *installed {
-                    note = "已校验发布签名和文件摘要。安装后将自动重新打开 Island。";
-                    ("立即重启并安装", Command::InstallUpdate(installer.clone()))
-                } else {
-                    note = "无法确认当前副本的安装登记。请退出 Island 后手动运行安装包。";
-                    ("打开所在文件夹", Command::Open(Open::Updates))
-                };
-                actions = actions.child(
-                    self.action("install-update", label, command, cx)
-                        .primary()
-                        .disabled(busy),
-                );
-                format!("{} 安装包已就绪", installer.version)
-            }
-            AppUpdate::Installing => "正在准备安装，等待插件操作完成…".into(),
+            AppUpdate::Installing => "正在更新，请按 Windows 提示操作…".into(),
             AppUpdate::Failed(_) => "更新失败，请重新检查".into(),
         };
         let name = row().flex_wrap().child(title("NodeLane Island")).child(
@@ -196,19 +165,13 @@ impl Panel {
         );
         let state = row()
             .text_color(c.secondary)
-            .when(
-                matches!(
-                    env.update,
-                    AppUpdate::Current | AppUpdate::Downloaded { .. }
-                ),
-                |r| {
-                    r.child(
-                        Icon::new(IconName::CircleCheck)
-                            .with_size(space::LG)
-                            .text_color(c.positive),
-                    )
-                },
-            )
+            .when(matches!(env.update, AppUpdate::Current), |r| {
+                r.child(
+                    Icon::new(IconName::CircleCheck)
+                        .with_size(space::LG)
+                        .text_color(c.positive),
+                )
+            })
             .child(status);
         let brand = row()
             .gap(space::LG)
@@ -217,7 +180,14 @@ impl Panel {
             } else {
                 layout::ABOUT_LOGO
             }))
-            .child(column().gap(space::XS).child(name).child(state));
+            .child(
+                column()
+                    .gap(space::XS)
+                    .child(name)
+                    .when(!matches!(env.update, AppUpdate::Disabled), |d| {
+                        d.child(state)
+                    }),
+            );
         let mut header = group(c)
             .bg(linear_gradient(
                 110.,
@@ -233,11 +203,19 @@ impl Panel {
                     .gap(space::LG)
                     .py(if compact { space::XS } else { space::MD })
                     .child(brand)
-                    .child(actions),
-            )
-            .when(!note.is_empty(), |el| {
-                el.child(divider(c)).child(note.to_owned())
-            });
+                    .when(
+                        !matches!(env.update, AppUpdate::Disabled | AppUpdate::Installing),
+                        |r| r.child(action.primary().disabled(busy)),
+                    ),
+            );
+        if let AppUpdate::Available(_, notes) = &env.update {
+            header = header
+                .child(divider(c))
+                .when(!notes.trim().is_empty(), |el| {
+                    el.child(notes.trim().to_owned())
+                })
+                .child(caption(c, "更新后 Island 会自动重启，设置和插件会保留。"));
+        }
         if let AppUpdate::Failed(error) = &env.update {
             header = header.child(info_bar(c, Severity::Warning, error.clone()));
         }

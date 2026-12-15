@@ -4,7 +4,7 @@ Windows 11 上的灵动岛。把天气、网速、翻译和其他插件放在桌
 
 **[官网下载](https://island.nodelane.net/)** · [安装与升级](docs/distribution.md) · [插件商店](https://island.nodelane.net/#plugins)
 
-安装后点击系统托盘的黑白 **N**，在「插件 → 发现」安装插件，在「岛与环境」调整缩放。启动时发现新版会提醒一次，点击「查看更新」或进入「关于」下载，安装版可「立即重启并安装」。
+安装后点击系统托盘的黑白 **N**，在「插件 → 发现」安装插件，在「岛与环境」调整缩放。安装版启动时发现新版会提醒一次，在「关于」点击「立即更新」，完成后自动重启。
 
 ## 构建与自检
 
@@ -24,7 +24,7 @@ Dock 的[更多](docs/design/visual-and-motion.md#31-dock-按需唤出与更多)
 
 插件沿用 `@api 1`。[临时岛](docs/plugin-api/publication.md#transient)和[画布循环滚动](docs/plugin-api/views/canvas.md#循环滚动)要求 `@min_host 0.2.0`。使用[全幅背景](docs/plugin-api/views/canvas.md#全幅背景)或[滚动正文](docs/plugin-api/views/content.md#滚动正文)时声明 `@min_host 0.3.0`。
 
-自 `0.4.1` 起，插件可用 [`island.notifications.watch`](docs/plugin-api/notifications.md) 接收指定应用的 Windows 通知变化。实验性监听默认关闭，按来源启用，不拦截系统横幅。
+自 `0.4.1` 起，插件可用 [`island.notifications.watch`](docs/plugin-api/notifications.md) 接收指定应用的 Windows 通知变化。实验性监听默认关闭，在「插件 → 已安装」的插件设置中按来源启用，不拦截系统横幅。
 
 ## 正式宿主
 

@@ -39,6 +39,7 @@ unavailable = { kind = "alert" }
 ==/Channels==
 ]]
 local ui, p = island.ui, island.prefs
+island.notifications.watch({source="Island.Test.Mail"}, function() end)
 local function alert(label)
   local text = ui.text(label)
   return {view = {compact = {leading = text}, expanded = {center = text}}}
@@ -381,6 +382,20 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     assert_eq!(first.previews.len(), 1);
     assert!(Arc::ptr_eq(&first.plugins, &window.state.plugins));
     assert_eq!(window.handles().len(), 2);
+    let mail = "Island.Test.Mail";
+    let generation = first.plugins[0].generation.unwrap();
+    let toggle = |id, source: &str, on| Command::NotificationSource(id, source.into(), on);
+    assert!(!first.plugins[0].notification_sources[mail]);
+    for (id, source) in [(generation, "Other"), (0, mail)] {
+        assert!(window.dispatch(toggle(id, source, true)).is_err());
+    }
+    for enabled in [true, false] {
+        window.dispatch(toggle(generation, mail, enabled))?;
+        assert_eq!(fs::read_to_string(&config)?.contains(mail), enabled);
+        until(&mut window, |s| {
+            s.plugins[0].notification_sources.get(mail) == Some(&enabled)
+        });
+    }
     let action = |session, id: &str, payload| Command::Action {
         session,
         event: PrefsActionEvent {

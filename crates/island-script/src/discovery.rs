@@ -55,6 +55,11 @@ pub struct PluginSpec {
 }
 
 impl PluginSpec {
+    /// 换签或移动开发入口后，不能沿用同 ID 的通知来源。
+    pub fn notification_key(&self) -> String {
+        format!("{}@{}", self.id, self.origin)
+    }
+
     pub(crate) fn managed(&self) -> bool {
         self.origin.starts_with(crate::managed::ORIGIN)
     }

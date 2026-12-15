@@ -94,7 +94,7 @@ impl Panel {
                 });
             },
         );
-        let body = body
+        let mut body = body
             .child(
                 row()
                     .gap(space::MD)
@@ -122,6 +122,30 @@ impl Panel {
             );
             return body.child(self.channel_diagnostics(plugin, width, cx));
         }
+        if let Some(generation) = plugin.generation {
+            for (source, &enabled) in &plugin.notification_sources {
+                let label = format!("接收 {source} 的系统通知");
+                let source = source.clone();
+                let switch = toggle(
+                    key(("notification", generation, &source)),
+                    label.clone(),
+                    enabled,
+                    snapshot.config_error.is_some(),
+                    cx.listener(move |p, &on, _, cx| {
+                        p.send(
+                            Command::NotificationSource(generation, source.clone(), on),
+                            cx,
+                        )
+                    }),
+                );
+                body = body.child(group(c).child(setting(
+                    c,
+                    label,
+                    Some("允许插件读取新通知的标题和内容。请在应用中开启 Windows 通知。"),
+                    switch,
+                )));
+            }
+        }
         if let Some(session) = session.filter(|_| !tabs.is_empty()) {
             return body.child(self.business(plugin, session, selected, width, w, cx));
         }
@@ -133,7 +157,9 @@ impl Panel {
         {
             body.child(caption(c, "正在加载插件设置…"))
         } else if plugin.schema.is_empty() {
-            body.child(empty(c, "\u{e713}", "此插件没有可调整的设置"))
+            body.when(plugin.notification_sources.is_empty(), |d| {
+                d.child(empty(c, "\u{e713}", "此插件没有可调整的设置"))
+            })
         } else {
             body.child(self.settings(plugin, w, cx))
         }

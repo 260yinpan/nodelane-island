@@ -626,6 +626,7 @@ mod tests {
             .into(),
             schema,
             secrets: Default::default(),
+            notification_sources: Default::default(),
             reported_priority: None,
             activities: vec![],
             health: PluginHealth::Disabled,

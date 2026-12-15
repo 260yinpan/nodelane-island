@@ -832,20 +832,6 @@ fn environment() {
     });
     shot(&prefs, "about-update-dark");
     click(&prefs, 590., 115.);
-    let Ok(Command::DownloadUpdate(installer)) = rx.recv_timeout(Duration::from_secs(2)) else {
-        panic!("未收到下载请求");
-    };
-    assert_eq!(installer.version, "1.2.3");
-    drive(&prefs, move |p, _, cx| {
-        Arc::make_mut(&mut p.snapshot).environment.update =
-            island_core::prefs::window::AppUpdate::Downloaded {
-                installer,
-                installed: true,
-            };
-        cx.notify();
-    });
-    shot(&prefs, "about-ready");
-    click(&prefs, 590., 115.);
     assert!(matches!(
         rx.recv_timeout(Duration::from_secs(2)),
         Ok(Command::InstallUpdate(installer)) if installer.version == "1.2.3"

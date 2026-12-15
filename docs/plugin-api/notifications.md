@@ -4,7 +4,9 @@
 
 ## 启用来源
 
-Windows 后端为[实验性实现](../adr/0016-system-notifications.md)，默认关闭。用户在 `%APPDATA%\Island\config.toml` 中指定每个插件接收的应用标识（AUMID）。用插件的 `island.notifications.key` 完整值替换下面的示例键。开发时可临时调用 `island.log.warn(island.notifications.key)`，在插件诊断中复制。可用 PowerShell `Get-StartApps` 查看已注册应用的 `AppID`。
+Windows 后端为[实验性实现](../adr/0016-system-notifications.md)，默认关闭。插件运行并订阅具体来源后，用户在「插件 → 已安装」打开插件设置，开启「接收 … 的系统通知」。对应应用需要使用 Windows 通知中心。
+
+通用订阅在 `%APPDATA%\Island\config.toml` 中指定接收的应用标识（AUMID）。用插件的 `island.notifications.key` 完整值替换下面的示例键。开发时可临时调用 `island.log.warn(island.notifications.key)`，在插件诊断中复制。可用 PowerShell `Get-StartApps` 查看已注册应用的 `AppID`。
 
 ```toml
 [notification_sources]

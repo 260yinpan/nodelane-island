@@ -175,7 +175,8 @@ impl Worker {
         let credentials = crate::Credentials::for_plugin(&spec).map_err(mlua::Error::external)?;
         island.set("secrets", credentials.lua_table(lua, &self.state)?)?;
         native::install(lua, &island, native_dir, self.state.handle)?;
-        let subs = Subscriptions::install(lua, &island, self.state.clone(), &spec.origin)?;
+        let subs =
+            Subscriptions::install(lua, &island, self.state.clone(), spec.notification_key())?;
         island.set("ui", ui::install(lua, source_dir, self.state.handle)?)?;
         let publications = publication::install(lua, &island, &spec.id, self.out.clone())?;
         let script = spec.script.clone();

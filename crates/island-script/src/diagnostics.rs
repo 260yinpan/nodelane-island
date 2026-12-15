@@ -45,6 +45,7 @@ pub struct PluginDiagnostics {
     pub generation: Option<u64>,
     pub health: PluginHealth,
     pub listens_to_settings: bool,
+    pub notification_sources: BTreeMap<String, bool>,
     /// 仅在该代插件已处理 Settings 后递增，避免用写入请求时的旧状态生成预览。
     pub settings_revision: u64,
     pub capabilities: PrefsCapabilities,
@@ -582,6 +583,10 @@ impl PluginRouter {
                     reported_priority,
                     recent_log,
                     generation: current.map(|g| g.handle),
+                    notification_sources: active
+                        .filter(|_| detail)
+                        .map(|g| g.notifications.choices(g.handle))
+                        .unwrap_or_default(),
                     settings_revision: active.map_or(0, GenerationState::settings_revision),
                     capabilities: active.map(|g| g.inbox.capabilities()).unwrap_or_default(),
                     listens_to_settings: active

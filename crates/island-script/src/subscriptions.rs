@@ -39,7 +39,7 @@ impl Subscriptions {
         lua: &Lua,
         island: &Table,
         state: Arc<GenerationState>,
-        origin: &str,
+        key: String,
     ) -> mlua::Result<Rc<Self>> {
         let subscriptions = Rc::new(Self {
             state,
@@ -80,8 +80,6 @@ impl Subscriptions {
         )?;
         let subs = subscriptions.clone();
         let notifications = lua.create_table()?;
-        // 受管包换签或开发插件换路径后不能接管同名插件的授权。
-        let key = format!("{}@{origin}", subs.state.plugin);
         notifications.set("key", key.as_str())?;
         notifications.set(
             "watch",
@@ -107,6 +105,7 @@ impl Subscriptions {
                 subs.state
                     .notifications
                     .add(&subs.state, id, key.clone(), source);
+                subs.state.diagnostics.changed();
                 Ok(ticket)
             })?,
         )?;
@@ -166,6 +165,7 @@ impl Subscriptions {
                 {
                     if matches!(source, Source::Notifications) {
                         subs.state.notifications.remove(subs.state.handle, Some(id));
+                        subs.state.diagnostics.changed();
                     } else if settings
                         && subs
                             .state

@@ -43,11 +43,15 @@ fn only_explicit_empty_or_signed_stable_is_valid() -> Result<()> {
 }
 
 #[test]
-fn a_failed_check_wakes_preferences_and_retry_rejects_stale_downloads() -> Result<()> {
+fn a_failed_check_wakes_preferences_and_can_retry() -> Result<()> {
     use std::time::{Duration, Instant};
 
-    let service = Service::default();
     let routes = PluginRouter::default();
+    // 测试程序不在登记的安装目录内，连手动请求也不能启动更新任务。
+    let unpacked = Service::default();
+    unpacked.check(&routes, None);
+    assert!(matches!(unpacked.snapshot(), AppUpdate::Disabled));
+    let service = Service(Arc::new(Mutex::new(AppUpdate::Idle)));
     let events = routes.subscribe_diagnostics()?;
     events.try_take(None);
     let next = || {
@@ -69,12 +73,7 @@ fn a_failed_check_wakes_preferences_and_retry_rejects_stale_downloads() -> Resul
     service.start(&routes, AppUpdate::Checking, || {
         parse(SIGNED.as_bytes(), "1.9.9", KEY)
     });
-    let AppUpdate::Available(mut stale, _) = next() else {
-        panic!("重试后应可更新");
-    };
-    stale.sha256 = "0".repeat(64);
-    assert!(service.download(&routes, stale).is_err());
-    assert!(matches!(service.snapshot(), AppUpdate::Available(..)));
+    assert!(matches!(next(), AppUpdate::Available(..)));
     Ok(())
 }
 

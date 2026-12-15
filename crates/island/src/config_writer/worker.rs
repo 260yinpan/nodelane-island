@@ -38,6 +38,7 @@ enum Command {
         reply: Sender<Result<()>>,
     },
     Overrides(Sender<Result<Table>>),
+    NotificationSource(String, String, bool, Sender<Result<()>>),
     Policy(Option<String>, Sender<Result<Option<String>>>),
     Scanned,
     Commit(Box<PreferenceDraft>, Sender<Result<Table>>),
@@ -173,6 +174,12 @@ impl ConfigWriter {
     pub fn overrides(&self) -> Result<Table> {
         let (tx, rx) = mpsc::channel();
         self.send(Command::Overrides(tx))?;
+        rx.recv().context("preferences writer stopped")?
+    }
+
+    pub fn notification_source(&self, key: String, source: String, enabled: bool) -> Result<()> {
+        let (tx, rx) = mpsc::channel();
+        self.send(Command::NotificationSource(key, source, enabled, tx))?;
         rx.recv().context("preferences writer stopped")?
     }
 
@@ -1015,6 +1022,23 @@ fn run(
             }
             Some(Command::Overrides(reply)) => {
                 let _ = reply.send(pending.overrides(path, validate));
+            }
+            Some(Command::NotificationSource(key, source, enabled, reply)) => {
+                // 授权立即落盘。遇到外部保存时只在最新数组上改一项，不能恢复用户已撤销的其他来源。
+                let keys = ["notification_sources".into(), key];
+                let result = update_config(path, |table| {
+                    let mut values = match value_at(table, &keys) {
+                        None => Vec::new(),
+                        Some(v) => v.as_array().context("通知来源应为数组")?.clone(),
+                    };
+                    values.retain(|v| v.as_str() != Some(&source));
+                    if enabled {
+                        values.push(Value::String(source.clone()));
+                    }
+                    let next = (!values.is_empty()).then_some(Value::Array(values));
+                    apply(table, &keys, next.as_ref()).map(drop)
+                });
+                let _ = reply.send(result.map(drop));
             }
             Some(Command::Policy(retry, reply)) => {
                 let _ =

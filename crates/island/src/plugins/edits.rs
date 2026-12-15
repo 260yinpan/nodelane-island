@@ -93,6 +93,29 @@ impl Runtime {
         self.submit(vec![edit(&["plugins", id, "enabled"], true, enabled)])
     }
 
+    pub(super) fn notification_source(
+        &self,
+        generation: u64,
+        source: String,
+        enabled: bool,
+    ) -> Result<()> {
+        // 由宿主按用户看到的代次找回身份，迟到的点击不能给换签后的插件授权。
+        let snapshot = self.routes.diagnostics();
+        let plugin = snapshot
+            .plugins
+            .iter()
+            .find(|p| {
+                p.generation == Some(generation) && p.notification_sources.contains_key(&source)
+            })
+            .context("插件订阅已变化，请重新打开设置")?;
+        self.writable()?;
+        self.writers
+            .config
+            .notification_source(plugin.spec.notification_key(), source, enabled)?;
+        self.supervisor.refresh_preferences();
+        Ok(())
+    }
+
     pub(super) fn priorities(&self, changes: Vec<(Arc<str>, Option<u8>)>) -> Result<()> {
         let catalog = self.routes.diagnostics();
         let mut edits = Vec::with_capacity(changes.len());

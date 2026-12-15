@@ -138,6 +138,7 @@ fn plugin(
         schema,
         settings,
         secrets,
+        notification_sources: diagnostic.notification_sources,
         reported_priority: diagnostic.reported_priority,
         activities: diagnostic.activities,
         health: diagnostic.health,

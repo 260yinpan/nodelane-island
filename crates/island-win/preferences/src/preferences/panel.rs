@@ -207,8 +207,7 @@ impl Panel {
 
     pub fn post(&mut self, command: Command, cx: &mut Context<Self>) -> Option<u64> {
         let install = matches!(command, Command::InstallUpdate(_));
-        let update =
-            install || matches!(command, Command::CheckUpdate | Command::DownloadUpdate(_));
+        let update = install || matches!(command, Command::CheckUpdate);
         if update && self.update_busy() {
             return None;
         }

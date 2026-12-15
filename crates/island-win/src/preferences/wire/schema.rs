@@ -80,6 +80,7 @@ variants!(
     Reload(id),
     Retry(id),
     Enable(id, enabled),
+    NotificationSource(generation, source, enabled),
     Priorities(items),
     Return(ids),
     Prune(ids),
@@ -106,10 +107,9 @@ variants!(
     Accessibility,
     Open(location),
     CheckUpdate,
-    DownloadUpdate(installer),
     InstallUpdate(installer)
 );
-variants!(Open, Config, Logs, State, Updates, Source(path));
+variants!(Open, Config, Logs, State, Source(path));
 variants!(
     ChannelEdit,
     Resident(value),
@@ -159,16 +159,12 @@ record!(
 record!(Installer, version, size, sha256);
 variants!(
     AppUpdate,
+    Disabled,
     Idle,
     Checking,
     Unpublished,
     Current,
     Available(installer, notes),
-    Downloading,
-    Downloaded {
-        installer,
-        installed
-    },
     Installing,
     Failed(error)
 );
@@ -204,6 +200,7 @@ record!(
     schema,
     settings,
     secrets,
+    notification_sources,
     reported_priority,
     activities,
     health,

@@ -99,7 +99,6 @@ impl Backend for Unavailable {
 fn open_location(open: Open, dev_root: Option<&std::path::Path>) -> Result<()> {
     match open {
         Open::Config => tray::edit_config()?,
-        Open::Updates => open_path(&super::update::folder(false)?.0)?,
         Open::Logs | Open::State => {
             let local =
                 PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA missing")?);
@@ -178,7 +177,6 @@ impl Window {
                 runtime.store.send(action)?;
             }
             Command::CheckUpdate => runtime.updates.check(&runtime.routes, None),
-            Command::DownloadUpdate(setup) => runtime.updates.download(&runtime.routes, setup)?,
             Command::InstallUpdate(setup) => runtime.updates.install(
                 &runtime.routes,
                 setup,
@@ -196,6 +194,9 @@ impl Window {
                 if !enabled {
                     self.trial.take_if(|trial| trial.channel.plugin == id);
                 }
+            }
+            Command::NotificationSource(generation, source, enabled) => {
+                runtime.notification_source(generation, source, enabled)?;
             }
             Command::Priorities(changes) => runtime.priorities(changes)?,
             Command::Return(members) => {

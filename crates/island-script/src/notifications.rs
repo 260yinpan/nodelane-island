@@ -156,6 +156,19 @@ impl Registry {
 pub(crate) struct Hub(Mutex<Registry>);
 
 impl Hub {
+    // 偏好只展示插件主动订阅的具体来源，通用订阅不能用来枚举应用。
+    pub fn choices(&self, handle: u64) -> BTreeMap<String, bool> {
+        let r = self.0.lock().expect("通知订阅");
+        r.watches
+            .range((handle, 0)..=(handle, u64::MAX))
+            .filter_map(|(_, w)| {
+                let source = w.source.as_ref()?;
+                let enabled = r.grants.get(&w.key).is_some_and(|s| s.contains(source));
+                Some((source.clone(), enabled))
+            })
+            .collect()
+    }
+
     pub fn configure(self: &Arc<Self>, grants: Grants) {
         let mut r = self.0.lock().expect("通知订阅");
         if r.grants != grants {

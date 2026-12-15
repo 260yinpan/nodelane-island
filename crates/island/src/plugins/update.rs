@@ -1,4 +1,4 @@
-//! 宿主升级独立于插件源。启动检查只提醒；下载和重启安装分别由用户发起。
+//! 宿主升级独立于插件源。启动检查只提醒，用户点击更新后才下载安装。
 #[cfg(test)]
 mod tests;
 
@@ -47,7 +47,7 @@ fn announcement(setup: &Installer, notes: &str) -> HostCommand {
     // 岛上只展示两行摘要，保留原始换行和完整说明供「关于」查看。
     let summary = notes.split_whitespace().collect::<Vec<_>>().join(" ");
     let summary = if summary.is_empty() {
-        "前往「关于」下载新版。安装前，Island 会校验安装包。"
+        "前往「关于」更新 Island。更新时应用会暂时退出。"
     } else {
         &summary
     };
@@ -263,7 +263,7 @@ fn installation() -> Result<Option<PathBuf>> {
     let key = CurrentUserKey::new(
         r"Software\Microsoft\Windows\CurrentVersion\Uninstall\NodeLane.Island_is1",
     )?;
-    // ZIP、开发目录和旧副本不能借用本机另一份安装记录。
+    // 应用升级只适用于当前用户通过安装程序安装的 Island。
     Ok((exe
         .file_name()
         .is_some_and(|name| name.eq_ignore_ascii_case("island.exe"))
@@ -288,8 +288,17 @@ fn verified_file(path: &Path, installer: &Installer) -> Result<[fs::File; 2]> {
     Ok([file, zone])
 }
 
-#[derive(Default)]
 pub(super) struct Service(Arc<Mutex<AppUpdate>>);
+
+impl Default for Service {
+    fn default() -> Self {
+        let state = match installation() {
+            Ok(Some(_)) => AppUpdate::Idle,
+            _ => AppUpdate::Disabled,
+        };
+        Self(Arc::new(Mutex::new(state)))
+    }
+}
 
 impl Service {
     pub fn snapshot(&self) -> AppUpdate {
@@ -312,24 +321,6 @@ impl Service {
         });
     }
 
-    pub fn download(&self, routes: &PluginRouter, installer: Installer) -> Result<()> {
-        ensure!(
-            matches!(self.snapshot(), AppUpdate::Available(shown, _) if shown == installer),
-            "版本已变化，请重新检查更新"
-        );
-        self.start(routes, AppUpdate::Downloading, move || {
-            let bytes =
-                public_file(&url(&installer.version), installer.size).context("无法下载安装包")?;
-            save(&folder(true)?.0, &installer, &bytes)?;
-            Ok(AppUpdate::Downloaded {
-                installer,
-                // 无法确认安装身份时仍可打开已下载的文件夹；原地安装前另行复核。
-                installed: matches!(installation(), Ok(Some(_))),
-            })
-        });
-        Ok(())
-    }
-
     pub fn install(
         &self,
         routes: &PluginRouter,
@@ -338,22 +329,26 @@ impl Service {
         drained: mpsc::Receiver<()>,
     ) -> Result<()> {
         ensure!(
-            matches!(self.snapshot(), AppUpdate::Downloaded { installer: shown, installed: true } if shown == installer),
-            "安装包已变化，请重新检查更新"
+            matches!(self.snapshot(), AppUpdate::Available(shown, _) if shown == installer),
+            "版本已变化，请重新检查更新"
         );
         self.start(routes, AppUpdate::Installing, move || {
+            let bytes =
+                public_file(&url(&installer.version), installer.size).context("无法下载更新")?;
+            save(&folder(true)?.0, &installer, &bytes)?;
+            drop(bytes);
             // Inno 给宿主的退出时间有限，先在后台等商店空闲，再启动安装程序。
             drained.recv().context("插件商店已停止")?;
-            let dir = installation()?.context("安装记录已变化，请重新检查更新")?;
             let (updates, _locks) = folder(false)?;
             let path = updates.join(filename(&installer.version));
-            let _file = verified_file(&path, &installer).context("请重新下载安装包")?;
+            let _file = verified_file(&path, &installer).context("更新文件已改变，请重试")?;
             // 重试须有自己的握手事件，上一轮超时后的迟到信号不能令宿主退出。
             let attempt = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)?
                 .as_nanos();
             let id = format!("{}.{attempt}", std::process::id());
             let ready = Event::auto_reset(Some(&format!(r"Local\Island.Update.{id}")))?;
+            let dir = installation()?.context("找不到 Island 的安装位置")?;
             let args = format!(
                 r#"/SILENT /NORESTART /NOCLOSEAPPLICATIONS /ISLANDUPDATE={id} /DIR="{}""#,
                 dir.to_str().context("无法识别安装路径")?
@@ -373,7 +368,7 @@ impl Service {
     ) {
         // 单次工作持有快照和事件源，不持有 Runtime；关偏好不取消，宿主退出不等网络。
         let mut state = self.0.lock().expect("app update");
-        if state.busy() {
+        if matches!(*state, AppUpdate::Disabled) || state.busy() {
             return;
         }
         *state = pending;
