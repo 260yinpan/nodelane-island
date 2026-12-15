@@ -297,6 +297,7 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
             );
         }
         Command::Hotkey(value) => s.environment.hotkey = *value,
+        Command::DockPosition(value) => s.environment.dock_position = *value,
         Command::Scale(value) => s.environment.scale = *value,
         Command::IdleVisible(value) => s.environment.idle_visible = *value,
         Command::Enable(id, enabled) => {

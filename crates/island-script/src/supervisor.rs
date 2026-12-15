@@ -10,7 +10,7 @@ use crate::{
     watch::{Change, Changes, Notifications, Wake, WatchSet},
 };
 use island_core::{
-    HotkeyConfig, IslandScale, MonitorPolicy,
+    DockPosition, HotkeyConfig, IslandScale, MonitorPolicy,
     stage::{Input, ReducedMotionPolicy},
 };
 use std::{
@@ -324,6 +324,7 @@ fn supervise(
         generation: 0,
         idle_visible: None,
         monitor_policy: None,
+        dock_position: None,
         scale: None,
         reduced_motion: None,
         fullscreen_hide: None,
@@ -351,6 +352,7 @@ struct Coordinator {
     generation: u64,
     idle_visible: Option<bool>,
     monitor_policy: Option<MonitorPolicy>,
+    dock_position: Option<DockPosition>,
     scale: Option<IslandScale>,
     reduced_motion: Option<ReducedMotionPolicy>,
     fullscreen_hide: Option<bool>,
@@ -501,9 +503,8 @@ impl Coordinator {
             Ok((found, _)) => found.monitor_policy,
             Err(_) => self.monitor_policy.unwrap_or_default(),
         };
-        if self.monitor_policy != Some(monitor) {
+        if self.monitor_policy.replace(monitor) != Some(monitor) {
             self.host.out.control(Input::MonitorPolicy(monitor));
-            self.monitor_policy = Some(monitor);
         }
         let (mut found, removed) = match result {
             Ok(found) => found,
@@ -537,25 +538,22 @@ impl Coordinator {
             .copied();
         self.update_hotkey(hotkey, config_changed);
         let idle_visible = found.idle_visible.unwrap_or(true);
-        if self.idle_visible != Some(idle_visible) {
-            self.host.out.control(Input::IdleVisible(idle_visible));
-            self.idle_visible = Some(idle_visible);
+        let out = &self.host.out;
+        if self.idle_visible.replace(idle_visible) != Some(idle_visible) {
+            out.control(Input::IdleVisible(idle_visible));
         }
-        if self.scale != Some(found.scale) {
-            self.host.out.control(Input::Scale(found.scale));
-            self.scale = Some(found.scale);
+        if self.scale.replace(found.scale) != Some(found.scale) {
+            out.control(Input::Scale(found.scale));
         }
-        if self.reduced_motion != Some(found.reduced_motion) {
-            self.host
-                .out
-                .control(Input::ReducedMotionPolicy(found.reduced_motion));
-            self.reduced_motion = Some(found.reduced_motion);
+        if self.reduced_motion.replace(found.reduced_motion) != Some(found.reduced_motion) {
+            out.control(Input::ReducedMotionPolicy(found.reduced_motion));
         }
-        if self.fullscreen_hide != Some(found.fullscreen_hide) {
-            self.host
-                .out
-                .control(Input::FullscreenHide(found.fullscreen_hide));
-            self.fullscreen_hide = Some(found.fullscreen_hide);
+        if self.fullscreen_hide.replace(found.fullscreen_hide) != Some(found.fullscreen_hide) {
+            out.control(Input::FullscreenHide(found.fullscreen_hide));
+        }
+        // 同时改动多项时，用新动效和全屏隐藏策略决定 Dock 是否直接落位。
+        if self.dock_position.replace(found.dock_position) != Some(found.dock_position) {
+            out.control(Input::DockPosition(found.dock_position));
         }
         let mut batch = Batch::default();
         for id in removed {
@@ -644,9 +642,8 @@ impl Coordinator {
         let hotkey = requested.or(self.hotkey).unwrap_or_default();
         // 注册冲突时 Win32 仍持有旧键。保存配置或重载全部时重发有效请求，由 Win32 按实际绑定去重。
         let retry = config_changed && requested.is_some_and(|c| c.enabled);
-        if self.hotkey != Some(hotkey) || retry {
+        if self.hotkey.replace(hotkey) != Some(hotkey) || retry {
             self.host.out.control(Input::Hotkey(hotkey));
-            self.hotkey = Some(hotkey);
         }
     }
 

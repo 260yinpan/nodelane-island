@@ -7,7 +7,7 @@ mod schema;
 use config::Config;
 pub(crate) use config::validate_edits;
 use island_core::{
-    HotkeyConfig, IslandScale, MonitorPolicy,
+    DockPosition, HotkeyConfig, IslandScale, MonitorPolicy,
     arbiter::PluginPolicy,
     prefs::{PluginIcon, SettingValue, SettingsSchema},
     stage::ReducedMotionPolicy,
@@ -71,6 +71,7 @@ pub struct Discovery {
     pub plugins: Vec<PluginSpec>,
     pub idle_visible: Option<bool>,
     pub monitor_policy: MonitorPolicy,
+    pub dock_position: DockPosition,
     pub scale: IslandScale,
     pub reduced_motion: ReducedMotionPolicy,
     pub fullscreen_hide: bool,
@@ -279,6 +280,7 @@ pub(crate) fn discover_watching(
         plugins: plugins.into_values().collect(),
         idle_visible: config.idle_visible,
         monitor_policy: config.monitor_policy,
+        dock_position: config.dock_position,
         scale: config.scale,
         reduced_motion: config.reduced_motion,
         fullscreen_hide: config.fullscreen_hide.unwrap_or(true),

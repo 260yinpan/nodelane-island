@@ -1128,24 +1128,38 @@ fn slow_plugin() {
 #[ignore = "私有桌面检查环境配置及快捷键录制"]
 fn environment() {
     use super::panel::Page;
+    use island_core::DockPosition::*;
     use island_core::prefs::window::{AppUpdate, UpdateStage};
 
     let (prefs, rx) = window(Target::Home);
+    let next = || rx.recv_timeout(Duration::from_secs(2));
     click(&prefs, 80., 167.);
+    click(&prefs, 1030., 242.);
+    let position = || match next() {
+        Ok(Command::DockPosition(pos)) => pos,
+        _ => panic!("未收到停靠区位置"),
+    };
+    assert_eq!(position(), BottomRight);
     shot(&prefs, "environment");
-    click(&prefs, 1030., 203.);
+    keypress(&prefs, "right");
+    assert!(rx.try_recv().is_err());
+    for (key, expected) in [
+        ("up", TopRight),
+        ("left", TopCenter),
+        ("left", TopLeft),
+        ("down", BottomLeft),
+        ("right", BottomCenter),
+    ] {
+        keypress(&prefs, key);
+        assert_eq!(position(), expected);
+    }
+    click(&prefs, 1030., 304.);
     keypress(&prefs, "down");
     keypress(&prefs, "enter");
-    assert!(matches!(
-        rx.recv_timeout(Duration::from_secs(2)),
-        Ok(Command::Scale(scale)) if scale.percent() == Some(75)
-    ));
-    click(&prefs, 1030., 268.);
-    assert!(matches!(
-        rx.recv_timeout(Duration::from_secs(2)),
-        Ok(Command::IdleVisible(false))
-    ));
-    click(&prefs, 937., 626.);
+    assert!(matches!(next(), Ok(Command::Scale(scale)) if scale.percent() == Some(75)));
+    click(&prefs, 1030., 369.);
+    assert!(matches!(next(), Ok(Command::IdleVisible(false))));
+    click(&prefs, 937., 727.);
     keypress(&prefs, "ctrl-f12");
     assert!(rx.try_recv().is_err());
     thread::sleep(Duration::from_millis(350));
@@ -1153,28 +1167,24 @@ fn environment() {
     keypress(&prefs, "escape");
     keypress(&prefs, "ctrl-alt-k");
     assert!(rx.try_recv().is_err());
-    click(&prefs, 937., 626.);
+    click(&prefs, 937., 727.);
     keypress(&prefs, "ctrl-alt-k");
     assert!(
-        matches!(rx.recv_timeout(Duration::from_secs(2)), Ok(Command::Hotkey(config)) if config.binding == "Ctrl+Alt+K".parse().unwrap())
+        matches!(next(), Ok(Command::Hotkey(config)) if config.binding == "Ctrl+Alt+K".parse().unwrap())
     );
     prefs.open(Target::About).unwrap();
     shot(&prefs, "about");
-    assert_eq!(drive(&prefs, |p, _, _| p.page), super::panel::Page::About);
+    assert_eq!(drive(&prefs, |p, _, _| p.page), Page::About);
     drive(&prefs, |_, w, _| w.resize(layout::MIN));
     shot(&prefs, "about-compact");
     click(&prefs, 590., 115.);
-    assert!(matches!(
-        rx.recv_timeout(Duration::from_secs(2)),
-        Ok(Command::CheckUpdate)
-    ));
+    assert!(matches!(next(), Ok(Command::CheckUpdate)));
     drive(&prefs, |p, _, cx| {
         p.colors = Colors::new(true, None);
         p.colors.apply(cx);
         cx.notify();
     });
     shot(&prefs, "about-update-dark");
-    let next = || rx.recv_timeout(Duration::from_secs(2));
     let second_click = |x, y| {
         let mut events = [down(x, y), up(x, y)];
         if let [PlatformInput::MouseDown(d), PlatformInput::MouseUp(u)] = &mut events {
@@ -1191,6 +1201,7 @@ fn environment() {
     shot(&prefs, "about-downloading");
     second_click(590., 115.);
     click(&prefs, 30., 167.);
+    shot(&prefs, "environment-compact-dark");
     assert!(drive(&prefs, |p, _, _| !p.installing()
         && p.page == Page::Environment));
     click(&prefs, 30., 211.);
@@ -1228,19 +1239,17 @@ fn environment() {
     click(&prefs, 30., 124.);
     shot(&prefs, "about-installing");
     assert!(drive(&prefs, |p, _, _| p.installing()
-        && p.page == super::panel::Page::About
+        && p.page == Page::About
         && p.detail.is_none()));
     let path = PathBuf::from(r"C:\测试 目录\升级期间.island");
     prefs.open(Target::Import(path.clone())).unwrap();
     settle(&prefs);
     assert!(rx.try_recv().is_err());
     drive(&prefs, |p, w, cx| {
-        Arc::make_mut(&mut p.snapshot).environment.update =
-            island_core::prefs::window::AppUpdate::Failed("已取消".into());
+        Arc::make_mut(&mut p.snapshot).environment.update = AppUpdate::Failed("已取消".into());
         p.refresh(None, w, cx);
     });
-    assert!(matches!(rx.recv_timeout(Duration::from_secs(2)),
-        Ok(Command::Store(Action::Import(p))) if p == path));
+    assert!(matches!(next(), Ok(Command::Store(Action::Import(p))) if p == path));
     prefs.shutdown().unwrap();
 }
 

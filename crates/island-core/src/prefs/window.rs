@@ -4,7 +4,7 @@ use super::{
     SettingValue, SettingValues, SettingsSchema,
 };
 use crate::{
-    Hotkey, HotkeyConfig, IslandScale, MonitorPolicy, ReducedMotionPolicy,
+    DockPosition, Hotkey, HotkeyConfig, IslandScale, MonitorPolicy, ReducedMotionPolicy,
     activity::{
         ActivityId, ChannelId, ChannelPolicy, DetachedGroup, InterruptionLevel, Presentation,
         Residency,
@@ -175,6 +175,7 @@ pub struct Session {
 #[derive(Clone, Default)]
 pub struct Environment {
     pub monitor_policy: MonitorPolicy,
+    pub dock_position: DockPosition,
     pub scale: IslandScale,
     pub idle_visible: bool,
     pub reduced_motion: ReducedMotionPolicy,
@@ -300,6 +301,7 @@ pub enum Command {
     },
     Undo(u64),
     Monitor(MonitorPolicy),
+    DockPosition(DockPosition),
     Scale(IslandScale),
     IdleVisible(bool),
     Motion(ReducedMotionPolicy),

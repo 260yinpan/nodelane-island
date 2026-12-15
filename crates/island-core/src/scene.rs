@@ -126,6 +126,9 @@ impl BlobId {
     pub(crate) fn more(&self) -> bool {
         matches!(self, Self::Anchor(Anchor::More(_)))
     }
+    pub(crate) fn moves_with(&self, anchor: Anchor) -> bool {
+        *self.anchor() == anchor || anchor == Anchor::Dock && self.more()
+    }
     pub(crate) fn detached(&self) -> bool {
         matches!(self, Self::Anchor(Anchor::Detached(_)))
     }
@@ -184,7 +187,7 @@ pub struct SceneBlob {
     pub interactive: bool,
     /// 层叠通知露出的背弧数（0..=2），仅绘制，不参与 SDF 命中或簇耦合。
     pub stack_depth: u8,
-    /// 背弧相对前景露出的比例，降低动态时固定为 1。
+    /// 背弧相对前景露出的有向比例，负值向上，降低动态时绝对值固定为 1。
     pub stack_reveal: f32,
     /// Changes when local View content needs repainting, independent of Blob translation.
     pub content_revision: u64,
@@ -226,6 +229,8 @@ pub(crate) struct Body {
     pub shadow: Spring,
     pub opacity: Spring,
     pub hidden: Spring,
+    /// 从隐藏点移入的纵向位移，Dock 簇朝工作区内侧，Detached Blob 原地淡入。
+    pub reveal_dy: f32,
     pub nudge: Spring,
     pub micro: Preset,
     pub presence: Presence,
@@ -276,6 +281,7 @@ impl Body {
             shadow: Spring::new(shadow),
             opacity: Spring::new(1.),
             hidden: Spring::new(1.),
+            reveal_dy: 0.,
             nudge: Spring::new(0.),
             micro: Preset::MICRO,
             presence: Presence::Live,
@@ -298,12 +304,7 @@ impl Body {
     pub fn transform(&self, reduced: bool) -> (Point, f32, f32) {
         let mut center = self.geom.center();
         let visibility = self.hidden.value.clamp(0., 1.);
-        if !matches!(
-            self.id,
-            BlobId::Anchor(Anchor::Detached(_)) | BlobId::Expanded(Anchor::Detached(_))
-        ) {
-            center.y -= (1. - visibility) * 24.;
-        }
+        center.y -= (1. - visibility) * self.reveal_dy;
         if reduced {
             (center, 1., 1.)
         } else {
@@ -333,12 +334,7 @@ impl Body {
         } else {
             0.
         };
-        if !matches!(
-            self.id,
-            BlobId::Anchor(Anchor::Detached(_)) | BlobId::Expanded(Anchor::Detached(_))
-        ) {
-            v.y += 24. * rate;
-        }
+        v.y += self.reveal_dy * rate;
         if reduced {
             return (v, 0., 0.);
         }
@@ -395,11 +391,11 @@ impl Body {
             content_revision: self.content_revision,
             interactive: self.presence == Presence::Live && self.hidden.target != 0.,
             stack_depth: self.stack_depth,
-            stack_reveal: if reduced {
-                1.
-            } else {
-                self.stack_reveal.value.clamp(0., 1.)
-            },
+            stack_reveal: self
+                .stack_reveal
+                .value
+                .clamp(0., 1.)
+                .copysign(self.reveal_dy),
         })
     }
 

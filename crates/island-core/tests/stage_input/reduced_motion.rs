@@ -129,12 +129,16 @@ fn reduced_restore_drag_and_release_sample_their_own_position_springs() {
     h.upsert(snapshot("parked", 1));
     let anchor = h.anchor("parked");
     h.tick();
-    near(
-        h.center(anchor).y,
-        start.y + (dest.y - start.y) * fraction(0.12),
-    );
+    let flying = h.center(anchor);
+    near(flying.y, start.y + (dest.y - start.y) * fraction(0.12));
+    // 降低动态时只有 Dock 直接落位，不能提前结束独立的 Placement 恢复飞行。
+    h.input(Input::DockPosition(island_core::DockPosition::BottomRight));
+    let dock = h.blob(&BlobId::Anchor(Anchor::Dock)).contour.rect();
+    near(dock.right(), viewport().work.right() - 8.);
+    near(dock.bottom(), viewport().work.bottom() - 8.);
+    assert_eq!(h.center(anchor), flying);
     h.ticks(180);
-    near(h.center(anchor).y, dest.y);
+    near(h.center(anchor).distance(dest), 0.);
 
     let to = Point::new(dest.x + 12., dest.y);
     h.begin_drag(anchor, to);

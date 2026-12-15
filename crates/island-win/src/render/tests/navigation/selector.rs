@@ -34,16 +34,6 @@ fn timer(name: &str) -> ActivityViews {
     }
 }
 
-fn export_rows(scale: f32, frames: Vec<(&'static str, Pixels)>) -> TestResult {
-    if let Some(dir) = std::env::var_os("ISLAND_EXPORT_SELECTOR_FRAMES") {
-        crate::export_frames(
-            Path::new(&dir).join(format!("{}dpi", (96. * scale) as u32)),
-            frames,
-        )?;
-    }
-    Ok(())
-}
-
 #[test]
 fn selector_readback() -> TestResult {
     for scale in SCALES {
@@ -215,6 +205,17 @@ fn selector_readback() -> TestResult {
             assert!(d.pixel(&image, Point::new(row.right() - 2., row.y - 3.))[3] < 255);
         }
         frames.push(("twenty", image));
+        // 保持更多打开，验证换边后首行液桥的绘制和命中同步翻转。
+        d.input(Input::DockPosition(DockPosition::BottomRight));
+        d.settle();
+        let up = Point::new(entry(&d).midpoint().x, d.blob(DOCK).contour.rect().y - 3.);
+        let image = d.capture(None)?;
+        assert_eq!(d.pixel(&image, up), [0, 0, 0, 255]);
+        assert!(d.stage.frame().hit(up).is_some());
+        frames.push(("bottom-right", image));
+        assert_idle(&mut d)?;
+        d.input(Input::DockPosition(DockPosition::TopCenter));
+        d.settle();
         d.input(Input::Wheel { point, delta: -120 });
         d.advance(Duration::from_millis(80));
         frames.push(("turn", d.capture(None)?));
@@ -387,7 +388,7 @@ fn selector_readback() -> TestResult {
                 .iter()
                 .any(|b| b.owner == held && matches!(b.id, BlobId::Anchor(Anchor::Detached(_))))
         );
-        export_rows(scale, frames)?;
+        export_dpi("ISLAND_EXPORT_SELECTOR_FRAMES", scale, frames)?;
     }
     Ok(())
 }

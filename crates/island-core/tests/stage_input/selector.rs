@@ -121,6 +121,49 @@ fn more_keeps_the_dock_and_connects_only_real_compact_neighbors() {
 }
 
 #[test]
+fn mixed_width_rows_bridge_and_scroll_up_from_both_bottom_corners() {
+    use island_core::{DockPosition::*, view::Width};
+    for position in [BottomLeft, BottomRight] {
+        let mut h = timers(20, false);
+        h.input(Input::DockPosition(position));
+        for n in [1, 2] {
+            let mut a = timer(n);
+            let mut icon = View::symbol_with("Clock", Some(10.), None);
+            icon.common.frame.width = Width::Fit;
+            a.views.compact_leading = Some(icon);
+            a.views.compact_trailing = None;
+            h.upsert(a);
+        }
+        h.ticks(180);
+        let dots = entry(&h).midpoint();
+        let first = open(&mut h);
+        near(first.width, 34.);
+        let mut previous = h.blob(&DOCK).contour;
+        for i in 0..6 {
+            let current = h.blob(&BlobId::Anchor(Anchor::More(i))).contour;
+            near(current.rect().bottom(), previous.rect().y - 6.);
+            near(contour_gap(previous, current), 6.);
+            let bridge = Point::new(dots.x, previous.rect().y - 3.);
+            assert!(h.stage.frame().hit(bridge).is_some());
+            previous = current;
+        }
+        if position == BottomRight {
+            near(first.right(), viewport().work.right() - 8.);
+        }
+        h.input(Input::Wheel {
+            point: first.midpoint(),
+            delta: 120,
+        });
+        h.ticks(180);
+        assert_eq!(h.anchor("T3"), Anchor::More(0));
+        h.input(Input::BeginNavigation);
+        h.input(Input::Key(NavigationKey::Up));
+        h.input(Input::Key(NavigationKey::PageUp));
+        assert_eq!(h.anchor("T10"), Anchor::More(5));
+    }
+}
+
+#[test]
 fn scroll_is_bounded_and_partial_detents_are_throttled_without_rotating_the_dock() {
     let mut h = timers(20, false);
     let point = open(&mut h).midpoint();
@@ -190,24 +233,29 @@ fn keyboard_can_reach_the_last_hidden_member_in_a_short_work_area() {
     assert!(!h.stage.navigating());
 }
 
+fn open_with_play(h: &mut Host) -> Rect {
+    let mut a = timer(3);
+    a.views.compact_trailing = Some(View::button(View::symbol("Play")).key("play"));
+    h.upsert(a);
+    open(h)
+}
+
+fn play_button(h: &Host) -> Option<Point> {
+    let mut point = None;
+    h.stage.draw_commands(|c| {
+        if c.owner == &Owner::Activity(id("T3")) && matches!(c.paint, Paint::Button(_)) {
+            point = Some(c.rect.midpoint());
+        }
+    });
+    point
+}
+
 #[test]
 fn a_moving_button_cannot_activate_the_new_owner_of_its_old_row() {
     for reduced in [false, true] {
         let mut h = timers(10, reduced);
-        let mut a = timer(3);
-        a.views.compact_trailing = Some(View::button(View::symbol("Play")).key("play"));
-        h.upsert(a);
-        let first = open(&mut h);
-        let button = |h: &Host| {
-            let mut point = None;
-            h.stage.draw_commands(|c| {
-                if c.owner == &Owner::Activity(id("T3")) && matches!(c.paint, Paint::Button(_)) {
-                    point = Some(c.rect.midpoint());
-                }
-            });
-            point
-        };
-        let old = button(&h).unwrap();
+        let first = open_with_play(&mut h);
+        let old = play_button(&h).unwrap();
         h.input(Input::Wheel {
             point: first.midpoint(),
             delta: -120,
@@ -215,13 +263,13 @@ fn a_moving_button_cannot_activate_the_new_owner_of_its_old_row() {
         h.click(old);
         for _ in 0..6 {
             h.tick();
-            if let Some(point) = button(&h) {
+            if let Some(point) = play_button(&h) {
                 h.click(point);
             }
         }
         assert!(h.stage.more_open() && h.stage.drain_events().next().is_none());
         h.ticks(180);
-        let now = button(&h).unwrap();
+        let now = play_button(&h).unwrap();
         assert!(now.y < old.y);
         h.click(now);
         assert!(
@@ -235,17 +283,8 @@ fn a_moving_button_cannot_activate_the_new_owner_of_its_old_row() {
 #[test]
 fn row_buttons_menu_and_drag_target_the_real_activity_and_never_persist_the_list() {
     let mut h = timers(4, false);
-    let mut a = timer(3);
-    a.views.compact_trailing = Some(View::button(View::symbol("Play")).key("play"));
-    h.upsert(a);
-    open(&mut h);
-    let mut button = None;
-    h.stage.draw_commands(|c| {
-        if c.owner == &Owner::Activity(id("T3")) && matches!(c.paint, Paint::Button(_)) {
-            button = Some(c.rect.midpoint());
-        }
-    });
-    h.click(button.unwrap());
+    open_with_play(&mut h);
+    h.click(play_button(&h).unwrap());
     assert!(
         matches!(h.stage.drain_events().next(), Some(StageEvent::Click {
         owner: Owner::Activity(target), ..

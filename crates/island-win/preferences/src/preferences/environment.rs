@@ -1,11 +1,12 @@
 use super::{Command, panel::Panel, ui::*};
 use gpui::{prelude::*, *};
+use gpui_base::{Radio, RadioGroup};
 use gpui_component::{
     Disableable, Icon, IconName, Sizable, button::ButtonVariants, progress::Progress,
     tooltip::Tooltip,
 };
 use island_core::{
-    Hotkey, HotkeyConfig, IslandScale, MonitorPolicy, ReducedMotionPolicy,
+    DockPosition, Hotkey, HotkeyConfig, IslandScale, MonitorPolicy, ReducedMotionPolicy,
     prefs::{
         PluginHealth,
         window::{AppUpdate, Open, UpdateStage},
@@ -14,6 +15,13 @@ use island_core::{
 use std::sync::{Arc, LazyLock};
 
 // 选中项和写回共用同一张表，不依赖策略枚举的声明顺序。
+fn selected_index<T: Eq, L>(options: &[(T, L)], value: T) -> usize {
+    options
+        .iter()
+        .position(|(item, _)| *item == value)
+        .expect("选项须包含当前策略")
+}
+
 fn policy<T: Copy + Eq + 'static, const N: usize>(
     label: &'static str,
     value: T,
@@ -22,11 +30,8 @@ fn policy<T: Copy + Eq + 'static, const N: usize>(
     locked: bool,
     cx: &Context<Panel>,
 ) -> Div {
+    let selected = selected_index(&options, value);
     let values = options.each_ref().map(|(item, _)| *item);
-    let selected = values
-        .iter()
-        .position(|&item| item == value)
-        .expect("选项须包含当前策略");
     combo(
         key(label),
         label,
@@ -35,6 +40,111 @@ fn policy<T: Copy + Eq + 'static, const N: usize>(
         locked,
         cx.processor(move |p, i: usize, _, cx| p.send(command(values[i]), cx)),
     )
+}
+
+fn dock_position(
+    c: Colors,
+    position: DockPosition,
+    locked: bool,
+    w: &mut Window,
+    cx: &mut Context<Panel>,
+) -> Div {
+    use DockPosition::*;
+    let options = [
+        (TopLeft, "上左"),
+        (TopCenter, "上中"),
+        (TopRight, "上右"),
+        (BottomLeft, "下左"),
+        (BottomCenter, "下中"),
+        (BottomRight, "下右"),
+    ];
+    let focus = w
+        .use_keyed_state("dock-focus", cx, |_, cx| options.map(|_| cx.focus_handle()))
+        .read(cx)
+        .clone();
+    let current = selected_index(&options, position);
+    let pills = options.into_iter().enumerate().map(|(i, (value, label))| {
+        let selected = i == current;
+        let ink = if selected { c.accent } else { c.secondary };
+        let choose =
+            cx.listener(move |p, _: &ClickEvent, _, cx| p.send(Command::DockPosition(value), cx));
+        let pill = div()
+            .w(control::DOCK_PILL.width)
+            .h(control::DOCK_PILL.height)
+            .rounded_full()
+            .border(stroke::LINE)
+            .border_color(ink)
+            .when(selected, |d| d.bg(ink));
+        Radio::new(i)
+            .track_focus(&focus[i])
+            .set_position(i + 1, options.len())
+            .accessibility_label(label)
+            .checked(selected)
+            .disabled(locked)
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(control::HEIGHT)
+            .rounded(radius::ITEM)
+            .border(stroke::LINE)
+            .border_color(transparent_black())
+            .focus_visible(|s| s.border_color(c.accent))
+            .when(!locked, |el| {
+                el.cursor_pointer()
+                    .hover(|s| s.bg(tint(c.accent)))
+                    .active(|s| s.bg(c.pressed))
+                    .tooltip(move |w, cx| Tooltip::new(label).build(w, cx))
+            })
+            .child(pill)
+            .on_change(move |_, e, w, cx| choose(e, w, cx))
+    });
+    let screen = RadioGroup::new("dock-position")
+        .aria_label("停靠区位置")
+        .grid()
+        .grid_cols(3)
+        .w(control::DOCK_SCREEN)
+        .p(space::XXS)
+        .rounded(radius::CARD)
+        .bg(c.stage)
+        .border(stroke::LINE)
+        .border_color(c.secondary)
+        .children(pills);
+    // 单选组默认按一维顺序切换；方向键在示意图中按行列移动，边缘不跨行。
+    let screen = screen.capture_key_down(cx.listener(move |p, e: &KeyDownEvent, w, cx| {
+        if locked || e.keystroke.modifiers.modified() {
+            return;
+        }
+        let Some(i) = focus.iter().position(|f| f.is_focused(w)) else {
+            return;
+        };
+        let next = match e.keystroke.key.as_str() {
+            "up" if i >= 3 => i - 3,
+            "down" if i < 3 => i + 3,
+            "left" if i % 3 != 0 => i - 1,
+            "right" if i % 3 != 2 => i + 1,
+            "up" | "down" | "left" | "right" => i,
+            _ => return,
+        };
+        w.prevent_default();
+        cx.stop_propagation();
+        if next != i {
+            w.focus(&focus[next], cx);
+            p.send(Command::DockPosition(options[next].0), cx);
+        }
+    }));
+    let stand = |width, height| div().w(width).h(height).rounded_full().bg(c.secondary);
+    focus_target(row())
+        .gap(space::LG)
+        .when(locked, |r| r.opacity(0.5))
+        .child(options[current].1)
+        .child(
+            column()
+                .gap_0()
+                .items_center()
+                .child(screen)
+                .child(stand(space::XS, space::XS))
+                .child(stand(control::HEIGHT, stroke::STRONG)),
+        )
 }
 
 fn project_links(c: Colors, notify: impl Fn(&str, &mut Window, &mut App) + 'static) -> Div {
@@ -314,10 +424,11 @@ impl Panel {
         header
     }
 
-    pub(super) fn environment(&self, cx: &Context<Self>) -> Div {
+    pub(super) fn environment(&self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let c = self.colors;
         let env = &self.snapshot.environment;
         let locked = self.snapshot.config_error.is_some();
+        let position = dock_position(c, env.dock_position, locked, w, cx);
         let switch = |label: &'static str, checked, command: fn(bool) -> Command| {
             setting(
                 c,
@@ -379,6 +490,13 @@ impl Panel {
                 "目标显示器",
                 Some("只影响停靠区，拖出的插件留在放置位置。"),
                 monitor,
+            ))
+            .child(divider(c))
+            .child(setting(
+                c,
+                "停靠区位置",
+                Some("点击示意图中的胶囊选择位置。顶部向下展开，底部向上展开。"),
+                position,
             ))
             .child(divider(c))
             .child(setting(

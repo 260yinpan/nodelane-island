@@ -30,7 +30,7 @@ use crate::{
     activity::*,
     arbiter::{Arbiter, Notice, Owner, PluginPolicy, Visibility, WheelSeat},
     content::{Content, ContentPlan, DrawCommand},
-    geometry::{Point, Viewport, contour_gap},
+    geometry::{DockPosition, Point, Viewport, contour_gap},
     layout::{self, CompactKind, Layout, NodeId, Paint, TextMeasurer, ViewPath},
     motion::BoxMotion,
     placement::clamp_outside,
@@ -119,6 +119,7 @@ pub enum Input {
     PruneMembers(Vec<ActivityId>),
     /// Consumed by the window host, which sends the resulting Viewport to the Stage.
     MonitorPolicy(MonitorPolicy),
+    DockPosition(DockPosition),
     Scale(IslandScale),
     /// Registration is owned by the window host.
     Hotkey(crate::hotkey::HotkeyConfig),
@@ -309,6 +310,7 @@ struct Target {
 pub struct Stage<M> {
     measurer: M,
     viewport: Viewport,
+    dock_position: DockPosition,
     /// 主屏在首位。只有 Dock 使用 viewport；各工作区共享互不重叠的桌面 DIP 坐标。
     monitors: Vec<(u32, Viewport)>,
     arbiter: Arbiter,
@@ -371,6 +373,7 @@ impl<M: TextMeasurer> Stage<M> {
             more: Arc::new(layout::more(&measurer)),
             measurer,
             viewport,
+            dock_position: DockPosition::default(),
             monitors: Vec::new(),
             arbiter: Arbiter::default(),
             motion_policy: ReducedMotionPolicy::System,
@@ -549,20 +552,17 @@ impl<M: TextMeasurer> Stage<M> {
                 } else {
                     self.arbiter.command(command, now);
                 }
-                self.update_parking();
-                self.sync(None);
+                self.sync_parking();
             }
             Input::Configure(plugin, p) => {
                 self.wheel_delta = 0;
                 self.arbiter.apply_policy(plugin, p);
-                self.update_parking();
-                self.sync(None);
+                self.sync_parking();
             }
             Input::Unload(plugin) => {
                 self.presentations.forget(&plugin);
                 self.arbiter.unload(&plugin, now);
-                self.update_parking();
-                self.sync(None);
+                self.sync_parking();
             }
             Input::Reload(plugin) => {
                 self.arbiter.reload(&plugin, now);
@@ -570,13 +570,31 @@ impl<M: TextMeasurer> Stage<M> {
             }
             Input::Restore(group) => {
                 self.restore_group(group);
-                self.update_parking();
-                self.sync(None);
+                self.sync_parking();
             }
             Input::ReturnToDock(id) => self.return_to_dock(id),
             Input::ReturnMembers(members) => self.return_members(members),
             Input::PruneMembers(members) => self.prune_members(members),
-            Input::MonitorPolicy(_) | Input::Scale(_) | Input::Hotkey(_) => {}
+            Input::DockPosition(position) if position != self.dock_position => {
+                let pending = self.dirty;
+                self.dock_position = position;
+                self.retry_displaced();
+                self.sync_parking();
+                // 关闭空闲显示时也没有可见的 Dock 簇。只保留待呈现的改动和需要避让的簇。
+                let visible = self
+                    .frame
+                    .blobs
+                    .iter()
+                    .any(|b| b.id.moves_with(Anchor::Dock));
+                if self.reduced || self.concealed() || !visible {
+                    self.snap_to_viewport(Some(Anchor::Dock));
+                    self.dirty = pending || visible || self.frame.clusters.iter().any(|c| c.dirty);
+                }
+            }
+            Input::DockPosition(_)
+            | Input::MonitorPolicy(_)
+            | Input::Scale(_)
+            | Input::Hotkey(_) => {}
             Input::Viewport(viewport) => {
                 if self.viewport.monitor.y != viewport.monitor.y {
                     // The top bleed can change even when every target stays in place.
@@ -592,8 +610,7 @@ impl<M: TextMeasurer> Stage<M> {
                     self.dirty = true;
                 }
                 self.cache.clear();
-                self.update_parking();
-                self.sync(None);
+                self.sync_parking();
             }
             Input::ReducedMotion(reduced) => {
                 self.system_reduced = reduced;
@@ -751,8 +768,7 @@ impl<M: TextMeasurer> Stage<M> {
             if reduced {
                 body.remove_motion_effects();
             }
-            body.dirty = true;
-            body.content_revision = body.content_revision.wrapping_add(1);
+            body.invalidate_content();
         }
         self.dirty |= !self.frame.blobs.is_empty();
         self.sync_content(None, Some(now), None);
@@ -781,6 +797,10 @@ impl<M: TextMeasurer> Stage<M> {
             self.pressed = None;
         }
         self.arbiter.set_visibility(visibility, self.now);
+        // 隐藏时 Dock 没有单元，换边只能按保底吸附区避让。恢复时按实际宽度重算。
+        if visibility == Visibility::Visible && !self.placements.is_empty() {
+            self.update_parking();
+        }
         self.sync(None);
     }
     fn close(&mut self) {
@@ -870,8 +890,7 @@ impl<M: TextMeasurer> Stage<M> {
         let now = self.now;
         if self.arbiter.next_deadline().is_some_and(|at| at <= now) {
             self.arbiter.expire(now);
-            self.update_parking();
-            self.sync(None);
+            self.sync_parking();
         }
         if let Some((full, at)) = self.fullscreen_edge
             && at <= now

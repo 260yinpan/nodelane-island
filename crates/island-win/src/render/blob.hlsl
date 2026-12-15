@@ -51,7 +51,7 @@ float3 bridge(float3 a, float3 b, float k, float h) {
     return field;
 }
 
-// 背弧只在前景下沿露出，沿用底部的单物理像素描边，不扩展内容遮罩。
+// 背弧在远离 Dock 的一侧露出，沿用底部的单物理像素描边，不扩展内容遮罩。
 float4 stack_arcs(float2 p, Blob b) {
     float4 arcs = 0;
     [loop] for (uint i=0; i<stack_depth; ++i) {
@@ -148,7 +148,7 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
             Blob front = blobs[stack_slot];
             float2 p = position.xy - front.center;
             // 收起时前景会淡出，仍按完整轮廓遮掉后层，避免透出内部接缝。
-            if (p.y > 0) layer += stack_arcs(p, front)*(1-max(cover,layer.a));
+            if (p.y * stack_step.y > 0) layer += stack_arcs(p, front)*(1-max(cover,layer.a));
         }
         layer.a += shade*(1-layer.a);
         result = layer + result*(1-layer.a);

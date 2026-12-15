@@ -29,28 +29,23 @@ fn invalid_startup_toml_supplies_default_shortcut_and_monitor_until_repair() {
 fn invalid_hotkeys_report_the_field_and_leave_other_settings_and_plugins_live() {
     let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     let root = Temp::new();
-    assert_eq!(run_child(&root.0, "invalid-hotkey"), 0);
-}
-
-pub(super) fn check_invalid_hotkey(root: &Path) {
-    let errors = config_rejections();
-    let config = root.join("config");
+    let config = root.0.join("config");
     let plugins = config.join("plugins");
     write_entry(&plugins, "p.lua", "p", "island.activity {priority=8}");
     let file = config.join("config.toml");
-    let diagnostic_path = file.display().to_string();
-    let warning = |marker: &str| {
-        receive_until(&errors, |e| {
-            e.contains(&diagnostic_path) && e.contains(marker)
-        });
-    };
     let write = |fields, priority| {
         fs::write(&file, format!("{fields}\n[plugins.p]\npriority={priority}")).unwrap();
     };
     write("hotkey='oops'", 11);
-    let rt = Runtime::open(root);
-    warning("oops");
+    let rt = Runtime::open(&root.0);
+    let warning = |marker: &str, line| {
+        let error = rt.routes.diagnostics().globals.hotkey_error.unwrap();
+        assert_eq!(error.path, file);
+        assert_eq!(error.line, Some(line));
+        assert!(error.reason.contains(marker), "{error:?}");
+    };
     let initial = rt.until(|i| upsert(i, "p", 8));
+    warning("oops", 1);
     let configured = |i: &Input, priority| {
         matches!(i, Input::Configure(id, policy)
         if id.as_ref() == "p" && policy.priority == Some(priority))
@@ -78,13 +73,8 @@ pub(super) fn check_invalid_hotkey(root: &Path) {
         ),
     ] {
         write(bad, priority);
-        warning(marker);
-        let error = island_script::discover(&config)
-            .unwrap()
-            .hotkey
-            .unwrap_err();
-        assert_eq!(error.line(), Some(line));
         let inputs = rt.until(|i| configured(i, priority));
+        warning(marker, line);
         assert!(
             !inputs
                 .iter()

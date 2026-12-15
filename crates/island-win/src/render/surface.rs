@@ -114,12 +114,12 @@ impl Constants {
             result.layers += u32::from(has_background);
             let contour = b.contour;
             let shape = contour.blob;
-            if b.stack_depth != 0 && b.stack_reveal > 0. {
+            if b.stack_depth != 0 && b.stack_reveal != 0. {
                 // 仅一个宿主展开体。背弧沿用它的形变和透明度，不占用簇内的 Blob 或液桥。
                 let unit = scale * b.stack_reveal;
                 result.stack_slot = slot as u32;
                 result.stack_depth = b.stack_depth.into();
-                result.stack_step = [12. * unit, 6. * unit];
+                result.stack_step = [12. * unit.abs(), 6. * unit];
             }
             let half = [shape.width * scale * 0.5, shape.height * scale * 0.5];
             let (x, top) = raster_anchor(contour, scale, c.raster_stable);

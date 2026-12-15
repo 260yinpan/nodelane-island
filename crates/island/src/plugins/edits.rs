@@ -3,7 +3,7 @@ use super::Runtime;
 use crate::config_writer::ConfigEdit;
 use anyhow::{Context, Result, bail, ensure};
 use island_core::{
-    Hotkey, HotkeyConfig, IslandScale, MonitorPolicy, ReducedMotionPolicy,
+    DockPosition, Hotkey, HotkeyConfig, IslandScale, MonitorPolicy, ReducedMotionPolicy,
     activity::{ChannelId, ChannelPolicy, InterruptionLevel, Residency},
     prefs::{SettingKind, SettingValue, window::ChannelEdit},
 };
@@ -182,6 +182,18 @@ impl Runtime {
             MonitorPolicy::Foreground => "foreground",
         };
         self.submit(vec![edit(&["monitor_policy"], "cursor", value)])
+    }
+
+    pub(super) fn dock_position(&self, position: DockPosition) -> Result<()> {
+        let value = match position {
+            DockPosition::TopLeft => "top_left",
+            DockPosition::TopCenter => "top_center",
+            DockPosition::TopRight => "top_right",
+            DockPosition::BottomLeft => "bottom_left",
+            DockPosition::BottomCenter => "bottom_center",
+            DockPosition::BottomRight => "bottom_right",
+        };
+        self.submit(vec![edit(&["dock_position"], "top_center", value)])
     }
 
     pub(super) fn scale(&self, scale: IslandScale) -> Result<()> {

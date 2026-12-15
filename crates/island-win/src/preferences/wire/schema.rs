@@ -1,6 +1,6 @@
 use super::{Down, Input, Output, Up, Wire, put_bytes};
 use island_core::{
-    Hotkey, HotkeyConfig, IslandScale, MonitorPolicy, ReducedMotionPolicy,
+    DockPosition, Hotkey, HotkeyConfig, IslandScale, MonitorPolicy, ReducedMotionPolicy,
     activity::*,
     arbiter::{ChannelOverride, PluginPolicy},
     prefs::{
@@ -101,6 +101,7 @@ variants!(
     },
     Undo(id),
     Monitor(policy),
+    DockPosition(position),
     Scale(scale),
     IdleVisible(value),
     Motion(policy),
@@ -148,6 +149,7 @@ record!(Session, plugin, id, page, error);
 record!(
     Environment,
     monitor_policy,
+    dock_position,
     scale,
     idle_visible,
     reduced_motion,
@@ -187,6 +189,15 @@ variants!(
     OnExit
 );
 variants!(MonitorPolicy, Primary, Cursor, Foreground);
+variants!(
+    DockPosition,
+    TopLeft,
+    TopCenter,
+    TopRight,
+    BottomLeft,
+    BottomCenter,
+    BottomRight
+);
 variants!(ReducedMotionPolicy, System, Reduced, Full);
 record!(HotkeyConfig, enabled, binding);
 record!(ActivityId, plugin, id);

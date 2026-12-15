@@ -272,6 +272,7 @@ impl Window {
                 runtime.writers.config.undo(id)?;
             }
             Command::Monitor(policy) => runtime.monitor(policy)?,
+            Command::DockPosition(position) => runtime.dock_position(position)?,
             Command::Scale(scale) => runtime.scale(scale)?,
             Command::IdleVisible(visible) => runtime.idle_visible(visible)?,
             Command::Motion(policy) => runtime.motion(policy)?,

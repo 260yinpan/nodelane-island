@@ -34,6 +34,169 @@ fn keyed_snapshot(name: &str, priority: u8) -> ActivitySnapshot {
     a
 }
 
+#[test]
+fn dock_positions_keep_the_selected_edge_and_expand_inward() {
+    use island_core::DockPosition::*;
+    let work = viewport().work;
+    let dock = BlobId::Anchor(Anchor::Dock);
+    let card = BlobId::Expanded(Anchor::Dock);
+    for (position, bottom, edge) in [
+        (TopLeft, false, work.x + 144.),
+        (TopCenter, false, work.midpoint().x),
+        (TopRight, false, work.right() - 144.),
+        (BottomLeft, true, work.x + 8.),
+        (BottomCenter, true, work.midpoint().x),
+        (BottomRight, true, work.right() - 8.),
+    ] {
+        let mut h = Host::new(false);
+        h.input(Input::DockPosition(position));
+        let check_edge = |h: &Host| {
+            let r = dock_rect(h);
+            let x = match position {
+                TopLeft | BottomLeft => r.x,
+                TopCenter | BottomCenter => r.midpoint().x,
+                TopRight | BottomRight => r.right(),
+            };
+            near(x, edge);
+            let margin = if bottom {
+                work.bottom() - r.bottom()
+            } else {
+                r.y - work.y
+            };
+            near(margin, 8.);
+        };
+        h.ticks(240);
+        check_edge(&h);
+        for name in ["first", "second"] {
+            h.upsert(snapshot(name, 1));
+            h.ticks(180);
+            check_edge(&h);
+        }
+        let p = h.segment_center("first");
+        h.click(p);
+        h.ticks(12);
+        assert_eq!(h.blob(&card).contour.center.y < p.y, bottom);
+        h.ticks(180);
+        let r = h.blob(&card).contour.rect();
+        let a = dock_rect(&h);
+        assert!(r.x >= work.x + 8. && r.right() <= work.right() - 8.);
+        let gap = if bottom {
+            a.y - r.bottom()
+        } else {
+            r.y - a.bottom()
+        };
+        near(gap, 6.);
+        near(coupling(&h, &dock, &card).unwrap(), 20.);
+        assert!(h.stage.frame().hit(r.midpoint()).is_some());
+        h.input(Input::OutsideDown);
+        h.ticks(180);
+        assert_eq!(h.stage.frame().blobs.len(), 1);
+        assert_eq!(h.ticks(144), 0);
+        h.input(Input::Hidden(true));
+        h.ticks(8);
+        assert_eq!(h.center(Anchor::Dock).y > p.y, bottom);
+    }
+}
+
+#[test]
+fn interrupting_dock_travel_with_a_reversal_and_an_activity_stays_on_screen() {
+    use island_core::DockPosition::{BottomLeft, BottomRight};
+    let mut h = Host::new(false);
+    let work = viewport().work;
+    h.input(Input::DockPosition(BottomLeft));
+    h.ticks(12);
+    let moving = dock_rect(&h);
+    assert!(moving.midpoint().x < work.midpoint().x && moving.y > work.y + 8.);
+    h.input(Input::DockPosition(BottomRight));
+    assert_eq!(dock_rect(&h), moving);
+    h.upsert(snapshot("a", 1));
+    for _ in 0..240 {
+        h.tick();
+        let r = dock_rect(&h);
+        assert!(
+            r.right() <= work.right() && r.bottom() <= work.bottom(),
+            "{r:?}"
+        );
+    }
+    near(dock_rect(&h).right(), work.right() - 8.);
+    near(dock_rect(&h).bottom(), work.bottom() - 8.);
+    assert_eq!(h.ticks(144), 0);
+}
+
+#[test]
+fn hidden_dock_reveals_and_absorbs_at_the_new_bottom_edge() {
+    use island_core::DockPosition::BottomRight;
+    let mut h = Host::new(false);
+    h.upsert(keyed_snapshot("a", 1));
+    h.input(Input::Hidden(true));
+    h.ticks(180);
+    h.input(Input::DockPosition(BottomRight));
+    assert!(!h.tick());
+    h.input(Input::Hidden(false));
+    h.tick();
+    let work = viewport().work;
+    assert!(h.center(Anchor::Dock).y > work.bottom() - 25.);
+    h.ticks(180);
+    h.click(h.center(Anchor::Dock));
+    h.ticks(180);
+    let card = BlobId::Expanded(Anchor::Dock);
+    let r = h.blob(&card).contour.rect();
+    near(r.bottom(), work.bottom() - 8.);
+    near(r.right(), work.right() - 8.);
+    assert_eq!(element(&h, &id("a")).0, card);
+    assert_eq!(h.stage.frame().blobs.len(), 1);
+}
+
+#[test]
+fn a_relocated_dock_releases_the_old_placement_and_accepts_a_hidden_drop() {
+    use island_core::DockPosition::{BottomLeft, BottomRight, TopCenter};
+    let mut h = Host::new(false);
+    let work = viewport().work;
+    // 落点避开隐藏时的保底吸附区，但会与恢复后的宽 Dock 重叠。
+    let wanted = Point::new(work.x + 284., work.bottom() - 25.);
+    h.input(restore(id("a"), viewport().placement(wanted)));
+    h.upsert(snapshot("a", 1));
+    let mut wide = snapshot("wide", 1);
+    wide.views.compact_leading = None;
+    h.upsert(wide);
+    h.ticks(180);
+    let parked = h.anchor("a");
+    near(h.center(parked).distance(wanted), 0.);
+    h.input(Input::Hidden(true));
+    h.ticks(180);
+    h.input(Input::DockPosition(BottomLeft));
+    h.input(Input::Hidden(false));
+    h.ticks(180);
+    let dock = h.blob(&BlobId::Anchor(Anchor::Dock)).contour;
+    let other = h.blob(&BlobId::Anchor(parked)).contour;
+    near(dock.rect().width, 216.);
+    assert!(contour_gap(dock, other) >= 16., "{dock:?} {other:?}");
+    h.input(Input::DockPosition(TopCenter));
+    h.ticks(180);
+    near(h.center(parked).distance(wanted), 0.);
+    assert!(h.stage.drain_events().next().is_none());
+    h.input(Input::Command(HostCommand::End(id("wide"))));
+    h.input(Input::IdleVisible(false));
+    h.ticks(180);
+    // 空闲胶囊不可见，换到无冲突的位置不应启动跨屏动画。
+    h.input(Input::DockPosition(BottomRight));
+    assert!(!h.tick());
+    h.input(Input::DockPosition(BottomLeft));
+    h.ticks(180);
+    // 落在保底吸附框内、隐藏轮廓的液桥范围外。
+    let to = Point::new(work.x + 184., work.bottom() - 54.);
+    h.begin_drag(parked, to);
+    h.ticks(180);
+    h.input(Input::Up(to));
+    h.ticks(180);
+    assert_eq!(h.anchor("a"), Anchor::Dock);
+    assert_eq!(h.detached().count(), 0);
+    assert_eq!(
+        h.stage.drain_events().next(),
+        Some(StageEvent::Placements(vec![]))
+    );
+}
+
 fn element(h: &Host, owner: &ActivityId) -> (BlobId, Rect) {
     let mut elements = Vec::new();
     h.stage.draw_commands(|c| {

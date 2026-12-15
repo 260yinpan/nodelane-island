@@ -798,7 +798,7 @@ impl Content {
 
     pub fn move_to_monitor(&mut self, bodies: &[Body], moving: Option<Anchor>) {
         self.tracks.retain_mut(|track| {
-            if moving.is_some_and(|a| *track.blob.anchor() != a) {
+            if moving.is_some_and(|a| !track.blob.moves_with(a)) {
                 return true;
             }
             let source_survives = bodies.iter().any(|b| b.id == track.blob);

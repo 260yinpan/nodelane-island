@@ -475,8 +475,7 @@ impl<M: TextMeasurer> Stage<M> {
         if hit.blob.more() {
             self.arbiter.close(self.now);
         }
-        self.update_parking();
-        self.sync(None);
+        self.sync_parking();
     }
 
     fn drop_group(&mut self, drag: Drag) {

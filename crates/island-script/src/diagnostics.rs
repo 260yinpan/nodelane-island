@@ -5,7 +5,7 @@ use crate::{
     mailbox::{event, signal},
 };
 use island_core::{
-    HotkeyConfig, IslandScale, MonitorPolicy, ReducedMotionPolicy,
+    DockPosition, HotkeyConfig, IslandScale, MonitorPolicy, ReducedMotionPolicy,
     activity::{DetachedGroup, HostCommand, Residency},
     prefs::{PluginHealth, window::Activity},
 };
@@ -77,6 +77,7 @@ impl From<&crate::DiscoveryError> for ConfigDiagnostic {
 pub struct GlobalPreferences {
     pub idle_visible: bool,
     pub monitor_policy: MonitorPolicy,
+    pub dock_position: DockPosition,
     pub scale: IslandScale,
     pub reduced_motion: ReducedMotionPolicy,
     pub fullscreen_hide: bool,
@@ -91,6 +92,7 @@ impl Default for GlobalPreferences {
         Self {
             idle_visible: true,
             monitor_policy: MonitorPolicy::default(),
+            dock_position: DockPosition::default(),
             scale: IslandScale::default(),
             reduced_motion: ReducedMotionPolicy::default(),
             fullscreen_hide: true,
@@ -343,6 +345,7 @@ impl Diagnostics {
         catalog.globals = GlobalPreferences {
             idle_visible: found.idle_visible.unwrap_or(true),
             monitor_policy: found.monitor_policy,
+            dock_position: found.dock_position,
             scale: found.scale,
             reduced_motion: found.reduced_motion,
             fullscreen_hide: found.fullscreen_hide,

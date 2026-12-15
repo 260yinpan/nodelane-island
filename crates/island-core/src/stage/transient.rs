@@ -71,7 +71,7 @@ impl<M: TextMeasurer> Stage<M> {
         }
         // 同一次发布的物理点固定，DIP 改变只表示坐标系变化，不能从旧位置飞过来。
         if moved {
-            child.snap_to_viewport();
+            child.snap_to_viewport(None);
         }
         if !active.expanded && child.arbiter.decision().expanded.is_some() {
             active.expanded = true;

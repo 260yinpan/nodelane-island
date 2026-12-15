@@ -120,19 +120,11 @@ impl<M: TextMeasurer> Stage<M> {
         }
         self.stationary_click = None;
         self.handle(Input::Leave, now);
-        // Dock 离开后重试曾被挤开的原始落点；其余停放点继续占位。
         if self.viewport != viewport {
-            for park in self.parks.values_mut() {
-                if let Some((screen, saved)) = park.requested
-                    && screen == self.viewport
-                    && park.center.distance(screen.restore(saved)) > 0.01
-                {
-                    park.requested = None;
-                }
-            }
+            self.retry_displaced();
         }
         self.resize_desktop(viewport, monitors, now);
-        self.snap_to_viewport();
+        self.snap_to_viewport(None);
     }
 
     /// 任务栏等只改变工作区时，保留当前捕获和位置弹簧。
@@ -147,11 +139,15 @@ impl<M: TextMeasurer> Stage<M> {
         self.handle(Input::Viewport(viewport), now);
     }
 
-    pub(super) fn snap_to_viewport(&mut self) {
+    pub(super) fn snap_to_viewport(&mut self, moving: Option<Anchor>) {
         // Hidden has no visible layout, but its Blobs must also reveal on the new monitor.
         let hidden_targets = self.concealed().then(|| self.targets());
         let targets = hidden_targets.as_deref().unwrap_or(&self.last_targets);
         self.bodies.retain_mut(|body| {
+            // 只换停靠位置时，独立停放的胶囊继续自己的动画。
+            if moving.is_some_and(|a| !body.id.moves_with(a) && body.merge_into != Some(a)) {
+                return true;
+            }
             if let Some(target) = targets.iter().find(|t| t.id == body.id) {
                 body.geom = BoxMotion::new(target.rect, target.radius);
                 // 胶囊变窄时，同一帧就可能把单元折叠到三点入口。
@@ -167,11 +163,10 @@ impl<M: TextMeasurer> Stage<M> {
                 return false;
             }
             body.remove_motion_effects();
-            body.content_revision = body.content_revision.wrapping_add(1);
-            body.dirty = true;
+            body.invalidate_content();
             true
         });
-        self.content.move_to_monitor(&self.bodies, None);
+        self.content.move_to_monitor(&self.bodies, moving);
         scene::bridges(&mut self.bodies, self.reduced, 0.);
         self.dirty = true;
         self.rebuild_frame(0.);
@@ -221,12 +216,11 @@ impl<M: TextMeasurer> Stage<M> {
                 Anchor::Dock | Anchor::More(_) => None,
                 Anchor::Detached(id) => Some(&self.parks[&id]),
             };
-            let dock = self.viewport.dock();
-            let center = park.map_or(
-                Point::new(dock.x, self.viewport.work.y + 8. + size.height * 0.5),
-                |p| p.center,
+            let mut rect = park.map_or_else(
+                || self.dock_position.rect(viewport, size),
+                |p| Rect::around(p.center, size),
             );
-            let mut rect = Rect::around(center, size);
+            let center = rect.midpoint();
             let absorbed = attachment.is_some()
                 && !self.arbiter.hidden()
                 && match segments.as_slice() {
@@ -251,8 +245,7 @@ impl<M: TextMeasurer> Stage<M> {
                     local.map_or(rect, |r| crate::motion::translated(r, center.x, center.y));
                 let cx = origin.midpoint().x;
                 let (layout, depth) = if *owner == Owner::Inbox {
-                    let depth = self.arbiter.inbox.len().saturating_sub(1).min(2) as u8;
-                    (self.inbox_layout(), depth)
+                    self.inbox_layout()
                 } else {
                     (self.layout(owner, Form::Expanded(*tier), None), 0)
                 };
@@ -261,6 +254,10 @@ impl<M: TextMeasurer> Stage<M> {
                 // 背弧只参与工作区避让，前景的轮廓与液桥仍按正文计算。
                 let footprint = Size::new(size.width, size.height + 6. * f32::from(depth));
                 let mut rect = viewport.attached_rect(rect, cx, footprint, absorbed);
+                if depth > 0 && self.dock_position.bottom() {
+                    // 向上展开时背弧占用上沿，正文下沿仍距 Dock 6 DIP。
+                    rect.y += footprint.height - size.height;
+                }
                 rect.height = size.height;
                 Target {
                     id: BlobId::Expanded(a),
@@ -341,8 +338,8 @@ impl<M: TextMeasurer> Stage<M> {
             BlobId::Anchor(Anchor::More(_)) if !self.reduced => {
                 target.origin.expect("更多行从三点长出")
             }
-            BlobId::Anchor(a @ Anchor::Detached(_)) => Rect::around(
-                self.anchor_viewport(a).dock(),
+            BlobId::Anchor(a @ Anchor::Detached(_)) => self.dock_position.rect(
+                self.anchor_viewport(a),
                 Size::new(target.rect.width, target.rect.height),
             ),
             _ => target.rect,
@@ -406,7 +403,11 @@ impl<M: TextMeasurer> Stage<M> {
         let now = self.now;
         let reduced = self.reduced;
         let expanded = matches!(target.id, BlobId::Expanded(_));
+        let bottom = self.dock_position.bottom();
         let b = self.body_mut(&target.id).expect("target has a Body");
+        if target.id.moves_with(Anchor::Dock) {
+            b.reveal_dy = if bottom { -24. } else { 24. };
+        }
         if target.stack_depth == 0 || reduced {
             b.stack_reveal.snap(f32::from(target.stack_depth != 0));
         } else if b.stack_depth == 0 || b.presence == Presence::Retiring {
@@ -422,6 +423,12 @@ impl<M: TextMeasurer> Stage<M> {
             } else {
                 Preset::MORPH_RETARGET
             }
+        } else if target.id.dock()
+            && b.position == Preset::MORPH_RETARGET
+            && (!b.geom.x.is_settled() || !b.geom.y.is_settled())
+        {
+            // 途中增减单元仍续接定位弹簧，入场弹簧的大幅回弹会把 Dock 推出工作区。
+            Preset::MORPH_RETARGET
         } else if target.anchor && !old_attachment {
             Preset::MORPH_EXPAND
         } else if old_attachment && !target.anchor {

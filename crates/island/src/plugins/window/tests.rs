@@ -5,7 +5,7 @@ use crate::plugins::{
     tests::{isolated_installation, start_runtime},
 };
 use island_core::{
-    IslandScale, MonitorPolicy, ReducedMotionPolicy,
+    DockPosition, IslandScale, MonitorPolicy, ReducedMotionPolicy,
     activity::{ActivityId, ChannelId, ChannelPolicy, InterruptionLevel, Residency},
     prefs::{
         ActionId, PluginHealth, PrefsActionEvent, PrefsNode, PreviewUnavailable, SettingValue,
@@ -528,6 +528,7 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     ))?;
     window.dispatch(Command::Priorities(vec![("probe".into(), Some(42))]))?;
     window.dispatch(Command::Monitor(MonitorPolicy::Foreground))?;
+    window.dispatch(Command::DockPosition(DockPosition::BottomRight))?;
     window.dispatch(Command::Scale(IslandScale::fixed(125).unwrap()))?;
     window.dispatch(Command::Motion(ReducedMotionPolicy::Reduced))?;
     window.dispatch(Command::FullscreenHide(false))?;
@@ -538,6 +539,7 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
             && p.overrides.get("second").and_then(|o| o.resident) == Some(Residency::OnDemand)
             && p.overrides.get("notice").and_then(|o| o.level) == Some(InterruptionLevel::Prominent)
             && s.environment.monitor_policy == MonitorPolicy::Foreground
+            && s.environment.dock_position == DockPosition::BottomRight
             && s.environment.scale.percent() == Some(125)
             && s.environment.reduced_motion == ReducedMotionPolicy::Reduced
             && !s.environment.idle_visible
@@ -547,10 +549,17 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     window.runtime.writers.config.flush()?;
     let saved = island_script::discover(&dir)?;
     assert_eq!(saved.scale.percent(), Some(125));
+    assert_eq!(saved.dock_position, DockPosition::BottomRight);
+    window.dispatch(Command::DockPosition(DockPosition::TopCenter))?;
     window.dispatch(Command::Scale(IslandScale::default()))?;
-    until(&mut window, |s| s.environment.scale.percent().is_none());
+    until(&mut window, |s| {
+        s.environment.scale.percent().is_none()
+            && s.environment.dock_position == DockPosition::TopCenter
+    });
     window.runtime.writers.config.flush()?;
-    assert_eq!(island_script::discover(&dir)?.scale, IslandScale::default());
+    let reset = island_script::discover(&dir)?;
+    assert_eq!(reset.scale, IslandScale::default());
+    assert_eq!(reset.dock_position, DockPosition::default());
     let probe = saved.plugins.iter().find(|p| p.id == "probe").unwrap();
     for name in ["live", "second"] {
         assert_eq!(

@@ -151,13 +151,30 @@ impl<M: TextMeasurer> Stage<M> {
         changed
     }
 
+    // Dock 离开后重试曾被挤开的原始落点；其余停放点继续占位。
+    pub(super) fn retry_displaced(&mut self) {
+        for park in self.parks.values_mut() {
+            if let Some((screen, saved)) = park.requested
+                && screen == self.viewport
+                && park.center.distance(screen.restore(saved)) > 0.01
+            {
+                park.requested = None;
+            }
+        }
+    }
+
     pub(super) fn dock_zone(&self) -> Rect {
         self.body(&BlobId::Anchor(Anchor::Dock))
             .filter(|b| b.owner.is_some() && b.hidden.target > 0.)
             .map_or_else(
-                || self.viewport.dock_zone(),
+                || self.dock_position.zone(self.viewport),
                 |b| b.contour(self.reduced).rect().outset(16.),
             )
+    }
+
+    pub(super) fn sync_parking(&mut self) {
+        self.update_parking();
+        self.sync(None);
     }
 
     pub(super) fn update_parking(&mut self) {
@@ -213,10 +230,10 @@ impl<M: TextMeasurer> Stage<M> {
         self.arbiter.reconcile(self.now);
         let dock = self.owners(Anchor::Dock);
         let zone = if dock.is_empty() {
-            self.viewport.dock_zone()
+            self.dock_position.zone(self.viewport)
         } else {
             let (_, size) = self.capsule(Anchor::Dock, dock, None);
-            Rect::around(self.viewport.dock(), size).outset(16.)
+            self.dock_position.rect(self.viewport, size).outset(16.)
         };
         let mut resting = Vec::new();
         let mut changed = Vec::new();

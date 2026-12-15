@@ -135,26 +135,41 @@ fn inbox_readback() -> TestResult {
         timeout(&mut d, "日历", "设计评审", "会议室 03")?;
         timeout(&mut d, "日历", "晚间阅读", "今天 20:00")?;
         click(&mut d, "entry");
+        for (position, name) in [
+            (DockPosition::TopCenter, "many"),
+            (DockPosition::BottomLeft, "bottom-left"),
+        ] {
+            d.input(Input::DockPosition(position));
+            d.settle();
+            assert_eq!(d.blob(CARD).stack_depth, 2);
+            let card = d.blob(CARD).contour.rect();
+            let dock = d.blob(DOCK).contour.rect();
+            let (arc_y, bridge_y) = if position == DockPosition::BottomLeft {
+                assert_eq!(card.bottom() + 6., dock.y);
+                (card.y - 9., dock.y - 3.)
+            } else {
+                assert_eq!(card.y, dock.bottom() + 6.);
+                (card.bottom() + 9., dock.bottom() + 3.)
+            };
+            let image = d.capture(None)?;
+            // 背弧只绘制，液桥还要能命中。
+            for (point, hit) in [
+                (Point::new(card.midpoint().x, arc_y), false),
+                (Point::new(dock.midpoint().x, bridge_y), true),
+            ] {
+                assert_eq!(d.pixel(&image, point), [0, 0, 0, 255]);
+                assert_eq!(d.stage.frame().hit(point).is_some(), hit);
+            }
+            frames.push((name, image));
+            assert_idle(&mut d)?;
+        }
+        d.input(Input::DockPosition(DockPosition::TopCenter));
         d.settle();
-        let card = d.blob(CARD);
-        assert_eq!(card.stack_depth, 2);
-        let rect = card.contour.rect();
-        let p = Point::new(rect.midpoint().x, rect.bottom() + 9.);
-        let image = d.capture(None)?;
-        assert_eq!(d.pixel(&image, p), [0, 0, 0, 255]);
-        assert!(d.stage.frame().hit(p).is_none());
-        frames.push(("many", image));
-        assert_idle(&mut d)?;
-        d.input(Input::Wheel {
-            point: rect.midpoint(),
-            delta: -120,
-        });
+        let point = d.blob(CARD).contour.center;
+        d.input(Input::Wheel { point, delta: -120 });
         d.settle();
         frames.push(("scrolled", d.capture(None)?));
-        d.input(Input::Wheel {
-            point: rect.midpoint(),
-            delta: 120,
-        });
+        d.input(Input::Wheel { point, delta: 120 });
         d.settle();
         click(&mut d, "source:日历");
         d.settle();
@@ -265,12 +280,7 @@ fn inbox_readback() -> TestResult {
         click(&mut d, "back");
         d.settle();
         frames.push(("narrow", d.capture(None)?));
-        if let Some(dir) = std::env::var_os("ISLAND_EXPORT_INBOX_FRAMES") {
-            crate::export_frames(
-                Path::new(&dir).join(format!("{}dpi", (96. * scale) as u32)),
-                frames,
-            )?;
-        }
+        export_dpi("ISLAND_EXPORT_INBOX_FRAMES", scale, frames)?;
     }
     Ok(())
 }

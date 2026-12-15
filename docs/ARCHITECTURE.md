@@ -103,7 +103,7 @@ GPU 设备丢失（`DXGI_ERROR_DEVICE_REMOVED/RESET/HUNG`）时整条管线重�
 
 ## 窗口与输入
 
-- **Dock** 在目标显示器顶部居中，默认跟随光标，也可固定在主屏或跟随前台窗口。**Detached Blob** 留在各自的停放屏幕。**Transient** 首发时记录指针所在屏幕和物理点，按需使用同一 UI 线程上的非激活窗口对，独立核对该屏工作区、DPI 和全屏状态。
+- **Dock** 默认跟随光标，也可固定在主屏或跟随前台窗口。`DockPosition` 独立选择目标工作区顶部或底部的左、中、右位置，默认上中。**Detached Blob** 留在各自的停放屏幕。**Transient** 首发时记录指针所在屏幕和物理点，按需使用同一 UI 线程上的非激活窗口对，独立核对该屏工作区、DPI 和全屏状态。
 - [双窗口分离](adr/0006-split-render-and-input-windows.md)：渲染窗口以 `WS_EX_LAYERED | WS_EX_TRANSPARENT` 跨进程穿透，覆盖虚拟桌面，按簇使用所在屏的缩放。输入窗口覆盖[工作区的外接矩形](adr/0010-seamless-multi-segment-fusion.md)，只接收各屏工作区内可交互 Blob、它们之间的液桥和菜单上的输入。
 - 运动与静止均在物理像素中心按 SDF（`d ≤ 0`）命中，按簇缓存轮廓，像素并集不变时复用已安装的区域。退场 Blob 及其液桥只参与绘制，从收起首帧起交还外圈点击。拖动期间持有 `SetCapture`，不逐帧更新区域，`WM_CAPTURECHANGED` 视为在当前位置松手。
 - `Hidden` 态：收起弹簧静止后直接 `ShowWindow(SW_HIDE)`，唤醒前 `ShowWindow(SW_SHOWNA)`。
@@ -128,7 +128,7 @@ core 的 Arbiter 根据发布内容、待阅记录、Channel 策略、Detached �
 
 - **Channel 策略**：插件在 Header 中声明 Channel 及其默认值，用户在 `config.toml` 中覆盖。Activity Channel 的常驻程度为 `always`、`on_demand` 或 `off`；Alert Channel 有打扰等级 `peek` / `banner` / `prominent`、`enabled` 和 `break_fullscreen`。
 - **锚点层**：Dock 以[单条连续胶囊](adr/0010-seamless-multi-segment-fusion.md)承载全部未脱离的可见单元。超宽时低 Priority 单元在原位收窄为 Minimal。`peek` 占临时首单元；`on_demand` Activity 活跃时自动占位，其余时间可临时唤出。保留独立的更多与待阅入口，全空时为 Idle。
-- **展开层（全局最多一个展开体）**：抢占顺序为 `prominent` > 用户展开（含更多、待阅和 Transient）> `banner`，同级 Alert 先进先出。单击某单元时，展开体对准**该单元水平中心**以液桥附着在锚点下方；同一 Activity 内同一元素在该单元与展开体之间迁移，胶囊内其余单元留在原位照常实时更新。所有 Alert 都附着在 Dock 上。
+- **展开层（全局最多一个展开体）**：抢占顺序为 `prominent` > 用户展开（含更多、待阅和 Transient）> `banner`，同级 Alert 先进先出。单击某单元时，展开体对准**该单元水平中心**以液桥附着在锚点上方或下方；同一 Activity 内同一元素在该单元与展开体之间迁移，胶囊内其余单元留在原位照常实时更新。所有 Alert 都附着在 Dock 上。
 - **Alert 时序**：同 `id` 原地更新，停留、排队与结束原因见 [ADR-0008](adr/0008-display-model-channels-attached-expansion.md#channel)。
 - **待阅**在 Alert 结束后只保留[符合条件的只读内容](adr/0008-display-model-channels-attached-expansion.md#待阅)。宿主按插件分组，显示[叠片及计数](design/visual-and-motion.md#32-待阅)。背弧由同一 SDF 合成，不占额外 Blob 或参与命中。
 - **全桌面对等 Detached Blob**：Dock 与桌面任意位置的 Detached Blob 均可无缝容纳 `1..N` 个单元。左键拖多单元胶囊内某单元将该 Activity 单独液态撕出；左键拖单单元 Detached Blob 或右键/`Alt`+左键拖任意 Detached Blob 整条平移。拖动靠近 Dock **或桌面任意另一个静止 Detached Blob** 均拉出 `smooth-min` 液桥，松手按落点插槽无缝合为单条连续胶囊。Alert 不可拖动。几何与时序见视觉规格 2.6 节。

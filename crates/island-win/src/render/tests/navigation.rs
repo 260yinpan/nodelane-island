@@ -1,5 +1,7 @@
 use super::*;
-use island_core::{activity::ExpandedViews, arbiter::PluginPolicy, stage::NavigationKey};
+use island_core::{
+    DockPosition, activity::ExpandedViews, arbiter::PluginPolicy, stage::NavigationKey,
+};
 use std::path::Path;
 
 mod background;
@@ -10,6 +12,16 @@ mod selector;
 mod toggle;
 
 type TestResult = std::result::Result<(), crate::Error>;
+
+fn export_dpi(key: &str, scale: f32, frames: Vec<(&'static str, Pixels)>) -> TestResult {
+    if let Some(dir) = std::env::var_os(key) {
+        crate::export_frames(
+            Path::new(&dir).join(format!("{}dpi", (96. * scale) as u32)),
+            frames,
+        )?;
+    }
+    Ok(())
+}
 
 fn export(scale: f32, frames: Vec<(&'static str, Pixels)>) -> TestResult {
     if std::env::var_os("ISLAND_EXPORT_NAVIGATION_FRAMES").is_some() {

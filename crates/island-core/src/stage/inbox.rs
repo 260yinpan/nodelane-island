@@ -160,15 +160,15 @@ impl<M: TextMeasurer> Stage<M> {
         self.sync(None);
     }
 
-    pub(super) fn inbox_layout(&mut self) -> Arc<Layout> {
+    pub(super) fn inbox_layout(&mut self) -> (Arc<Layout>, u8) {
         let limits = self.expanded_limits();
         let w = ExpandedSize::Xl.dimensions(limits.width).0;
         let room = (w - 48.).max(0.);
         let items = &self.arbiter.inbox;
-        let depth = items.len().saturating_sub(1).min(2);
-        let available = (limits.height - depth as f32 * 6.).max(100.);
+        let depth = items.len().saturating_sub(1).min(2) as u8;
+        let available = (limits.height - f32::from(depth) * 6.).max(100.);
         if let Some(item) = self.inbox.selected(&self.arbiter) {
-            return Arc::new(self.inbox_detail(item, w, available));
+            return (Arc::new(self.inbox_detail(item, w, available)), depth);
         }
         self.inbox.detail = None;
         let mut groups = Vec::<(&Arc<str>, Vec<&PendingAlert>)>::new();
@@ -285,7 +285,7 @@ impl<M: TextMeasurer> Stage<M> {
         if self.inbox.last > 0 {
             add_scrollbar(&mut panel, first, len, rows.len());
         }
-        Arc::new(panel)
+        (Arc::new(panel), depth)
     }
 
     fn source_name(&self, plugin: &Arc<str>) -> String {

@@ -168,6 +168,7 @@ impl Window {
         }
         let globals = snapshot.globals;
         environment.monitor_policy = globals.monitor_policy;
+        environment.dock_position = globals.dock_position;
         environment.scale = globals.scale;
         environment.idle_visible = globals.idle_visible;
         environment.reduced_motion = globals.reduced_motion;

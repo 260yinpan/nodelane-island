@@ -623,7 +623,7 @@ impl Panel {
             Page::Channels => self.channels(width, cx),
             Page::Plugins if self.detail.is_some() => self.installed_detail(width, w, cx),
             Page::Plugins => self.plugins(width, cx),
-            Page::Environment => self.environment(cx),
+            Page::Environment => self.environment(w, cx),
             Page::About => self.about(width, cx),
         }
     }

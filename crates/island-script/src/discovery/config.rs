@@ -4,7 +4,7 @@ use super::{
     setting_from_toml, setting_to_toml,
 };
 use island_core::{
-    HotkeyConfig, IslandScale, MonitorPolicy,
+    DockPosition, HotkeyConfig, IslandScale, MonitorPolicy,
     activity::{ChannelPolicy, HOST_ALERT_CHANNEL, InterruptionLevel, Residency},
     arbiter::ChannelOverride,
     prefs::{ChannelMeta, SettingValue, SettingValues, SettingsSchema, ValidationError},
@@ -21,6 +21,8 @@ pub(super) struct Config {
     pub idle_visible: Option<bool>,
     #[serde(default, with = "MonitorSelection")]
     pub monitor_policy: MonitorPolicy,
+    #[serde(default, with = "DockSelection")]
+    pub dock_position: DockPosition,
     #[serde(default, rename = "scale_percent", deserialize_with = "fixed_scale")]
     pub scale: IslandScale,
     #[serde(default, with = "MotionPolicy")]
@@ -43,6 +45,17 @@ enum MonitorSelection {
     Primary,
     Cursor,
     Foreground,
+}
+
+#[derive(Deserialize)]
+#[serde(remote = "DockPosition", rename_all = "snake_case")]
+enum DockSelection {
+    TopLeft,
+    TopCenter,
+    TopRight,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
 }
 
 fn fixed_scale<'de, D: serde::Deserializer<'de>>(input: D) -> Result<IslandScale, D::Error> {

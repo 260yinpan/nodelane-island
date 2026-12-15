@@ -17,7 +17,7 @@ mod native_fixture;
 mod prefs;
 
 use island_core::{
-    HotkeyConfig, IslandScale, MonitorPolicy, Stage,
+    DockPosition, HotkeyConfig, IslandScale, MonitorPolicy, Stage,
     activity::{HostCommand, InterruptionLevel, Presentation, Residency},
     geometry::Viewport,
     layout::Monospace,
@@ -148,11 +148,20 @@ impl Runtime {
 
     fn wait_for_scan(&self) {
         // 新代可先发布快照，等本轮扫描完成再核对退役目录。
+        self.wait_for_diagnostics(|s| !s.scanning);
+    }
+
+    fn wait_for_diagnostics(&self, ready: impl Fn(&island_script::DiagnosticsSnapshot) -> bool) {
         let changes = self.routes.subscribe_diagnostics().unwrap();
-        while changes.try_take(None).unwrap().scanning {
-            let handle = HANDLE(changes.wake_handle().as_raw_handle());
+        let handle = HANDLE(changes.wake_handle().as_raw_handle());
+        let end = Instant::now() + 6 * SECOND;
+        while !ready(&changes.try_take(None).unwrap()) {
+            let remaining = end.saturating_duration_since(Instant::now()).as_millis() as u32;
             // SAFETY: 订阅持有事件直至等待结束。
-            assert_eq!(unsafe { WaitForSingleObject(handle, 1000) }, WAIT_OBJECT_0);
+            assert_eq!(
+                unsafe { WaitForSingleObject(handle, remaining) },
+                WAIT_OBJECT_0
+            );
         }
     }
 
@@ -534,9 +543,16 @@ fn startup_reports_an_unusable_state_directory_to_its_caller() {
     assert!(unsafe { Supervisor::start(paths, PluginRouter::default(), |_| true) }.is_err());
 }
 
-fn fullscreen_stage() -> Stage<Monospace> {
+fn display_fixture(root: &Path) -> (PathBuf, Stage<Monospace>) {
+    let config = root.join("config");
+    write_entry(
+        &config.join("plugins"),
+        "sample.lua",
+        "sample",
+        "island.activity {priority=12}",
+    );
     let monitor = Rect::new(0., 0., 1920., 1080.);
-    let mut stage = Stage::new(
+    let stage = Stage::new(
         Viewport {
             monitor,
             work: monitor,
@@ -544,154 +560,117 @@ fn fullscreen_stage() -> Stage<Monospace> {
         false,
         Monospace,
     );
-    stage.handle(Input::Fullscreen(true), Duration::ZERO);
-    stage
+    (config.join("config.toml"), stage)
 }
 
+// 保留实际派发顺序和重复项，避免只核对末值时漏掉首帧用错动效或重复热加载。
 fn apply_display_inputs(
     stage: &mut Stage<Monospace>,
     inputs: Vec<Input>,
     now: Duration,
-) -> (
-    Option<MonitorPolicy>,
-    Option<IslandScale>,
-    Option<ReducedMotionPolicy>,
-    Option<bool>,
-) {
-    let mut monitor = None;
-    let mut scale = None;
-    let mut motion = None;
-    let mut hide = None;
+) -> Vec<Input> {
+    let mut policies = Vec::new();
     for input in inputs {
-        match input {
-            Input::MonitorPolicy(policy) => monitor = Some(policy),
-            Input::Scale(value) => scale = Some(value),
-            Input::ReducedMotionPolicy(policy) => motion = Some(policy),
-            Input::FullscreenHide(enabled) => hide = Some(enabled),
-            _ => {}
+        if matches!(
+            input,
+            Input::MonitorPolicy(_)
+                | Input::Scale(_)
+                | Input::ReducedMotionPolicy(_)
+                | Input::FullscreenHide(_)
+                | Input::DockPosition(_)
+        ) {
+            policies.push(input.clone());
         }
         stage.handle(input, now);
     }
-    (monitor, scale, motion, hide)
+    policies
+}
+
+fn assert_display_defaults(inputs: &[Input]) {
+    assert!(
+        matches!(inputs, [
+            Input::MonitorPolicy(MonitorPolicy::Cursor),
+            Input::Scale(scale),
+            Input::ReducedMotionPolicy(ReducedMotionPolicy::System),
+            Input::FullscreenHide(true),
+            Input::DockPosition(DockPosition::TopCenter)
+        ] if *scale == IslandScale::default()),
+        "{inputs:?}"
+    );
+}
+
+fn assert_reduced_display(inputs: &[Input], percent: u8, position: DockPosition) {
+    assert!(
+        matches!(inputs, [
+            Input::MonitorPolicy(MonitorPolicy::Primary),
+            Input::Scale(scale),
+            Input::ReducedMotionPolicy(ReducedMotionPolicy::Reduced),
+            Input::FullscreenHide(false),
+            Input::DockPosition(dock)
+        ] if scale.percent() == Some(percent) && *dock == position),
+        "{inputs:?}"
+    );
 }
 
 #[test]
 fn display_policies_reach_the_stage_on_startup_edits_and_config_removal() {
-    use MonitorPolicy::{Cursor, Foreground, Primary};
-    use ReducedMotionPolicy::{Full, Reduced, System};
     let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     let root = Temp::new();
-    let config = root.0.join("config");
-    write_entry(
-        &config.join("plugins"),
-        "sample.lua",
-        "sample",
-        "island.activity {priority=12}",
-    );
+    let (file, mut stage) = display_fixture(&root.0);
     let rt = Runtime::open(&root.0);
-    let mut stage = fullscreen_stage();
-    let follow = Some(IslandScale::default());
-    let fixed = IslandScale::fixed(75);
+    stage.handle(Input::Fullscreen(true), Duration::ZERO);
     let mut apply = |inputs: Vec<Input>, hidden: bool| {
         let policies = apply_display_inputs(&mut stage, inputs, SECOND);
         assert_eq!(stage.arbiter().hidden(), hidden);
         policies
     };
-    assert_eq!(
-        apply(rt.until(|i| upsert(i, "sample", 12)), true),
-        (Some(Cursor), follow, Some(System), Some(true))
-    );
-    let file = config.join("config.toml");
+    assert_display_defaults(&apply(rt.until(|i| upsert(i, "sample", 12)), true));
     let rescan = || rt.until(|i| matches!(i, Input::Configure(id, _) if &**id == "sample"));
     fs::write(
         &file,
-        "monitor_policy = 'primary'\nscale_percent = 75\nreduced_motion = 'reduced'\nfullscreen_hide = false",
+        "monitor_policy = 'primary'\ndock_position = 'bottom_left'\nscale_percent = 75\nreduced_motion = 'reduced'\nfullscreen_hide = false",
     )
     .unwrap();
-    assert_eq!(
-        apply(rescan(), false),
-        (Some(Primary), fixed, Some(Reduced), Some(false))
-    );
+    assert_reduced_display(&apply(rescan(), false), 75, DockPosition::BottomLeft);
     fs::write(
         &file,
-        "monitor_policy = 'foreground'\nscale_percent = 75\nreduced_motion = 'full'\nfullscreen_hide = false",
+        "monitor_policy = 'foreground'\ndock_position = 'bottom_left'\nscale_percent = 75\nreduced_motion = 'full'\nfullscreen_hide = false",
     )
     .unwrap();
-    assert_eq!(
-        apply(rescan(), false),
-        (Some(Foreground), None, Some(Full), None)
-    );
+    assert!(matches!(
+        apply(rescan(), false).as_slice(),
+        [
+            Input::MonitorPolicy(MonitorPolicy::Foreground),
+            Input::ReducedMotionPolicy(ReducedMotionPolicy::Full)
+        ]
+    ));
     fs::remove_file(&file).unwrap();
-    assert_eq!(
-        apply(rescan(), true),
-        (Some(Cursor), follow, Some(System), Some(true))
-    );
-}
-
-// 配置热重载被拒绝时没有舞台输出，用子进程隔离全局日志订阅，等待协调线程报告诊断。
-fn config_rejections() -> mpsc::Receiver<String> {
-    use tracing::{Event, Level, Metadata, Subscriber, field::Field, span};
-    struct Rejections(mpsc::Sender<String>);
-    impl Subscriber for Rejections {
-        fn enabled(&self, m: &Metadata<'_>) -> bool {
-            m.is_event() && m.level() == &Level::WARN && m.target() == "island_script::supervisor"
-        }
-        fn event(&self, event: &Event<'_>) {
-            event.record(&mut |field: &Field, value: &dyn std::fmt::Debug| {
-                if field.name() == "error" {
-                    let _ = self.0.send(format!("{value:?}"));
-                }
-            });
-        }
-        fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
-            unreachable!()
-        }
-        fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
-        fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
-        fn enter(&self, _: &span::Id) {}
-        fn exit(&self, _: &span::Id) {}
-    }
-    let (tx, rx) = mpsc::channel();
-    tracing::subscriber::set_global_default(Rejections(tx)).unwrap();
-    rx
+    assert_display_defaults(&apply(rescan(), true));
 }
 
 #[test]
 fn invalid_display_edits_keep_the_policies_and_removing_just_the_keys_restores_defaults() {
     let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     let root = Temp::new();
-    assert_eq!(run_child(&root.0, "invalid-display-edits"), 0);
-}
-
-fn check_invalid_display_edits(root: &Path) {
-    use MonitorPolicy::{Cursor, Primary};
-    use ReducedMotionPolicy::{Reduced, System};
-    let errors = config_rejections();
-    let config = root.join("config");
-    let file = config.join("config.toml");
-    let diagnostic_path = file.display().to_string();
-    write_entry(
-        &config.join("plugins"),
-        "sample.lua",
-        "sample",
-        "island.activity {priority=12}",
-    );
-    let policies = "monitor_policy = 'primary'\nscale_percent = 125\nreduced_motion = 'reduced'\nfullscreen_hide = false\nhotkey = 'Ctrl+Alt+Space'\nhotkey_enabled = false\n";
+    let (file, mut stage) = display_fixture(&root.0);
+    let policies = "monitor_policy = 'primary'\ndock_position = 'bottom_right'\nscale_percent = 125\nreduced_motion = 'reduced'\nfullscreen_hide = false\nhotkey = 'Ctrl+Alt+Space'\nhotkey_enabled = false\n";
     let settings = |priority| format!("[plugins.sample]\npriority = {priority}\n");
     let mut other = settings(40);
     fs::write(&file, format!("{policies}{other}")).unwrap();
-    let rt = Runtime::open(root);
-    let mut stage = fullscreen_stage();
+    let rt = Runtime::open(&root.0);
     let mut now = SECOND;
     let initial = rt.until(|i| upsert(i, "sample", 12));
-    let fixed = IslandScale::fixed(125);
     assert!(initial.iter().any(|i| matches!(i, Input::Hotkey(c)
         if !c.enabled && c.binding == "Ctrl+Alt+Space".parse().unwrap())));
-    assert_eq!(
-        apply_display_inputs(&mut stage, initial, now),
-        (Some(Primary), fixed, Some(Reduced), Some(false))
+    assert_reduced_display(
+        &apply_display_inputs(&mut stage, initial, now),
+        125,
+        DockPosition::BottomRight,
     );
-    assert!(!stage.arbiter().hidden());
+    // 冷启动时系统允许动画、偏好降低动态，首帧即应位于下右。
+    let rect = stage.frame().blobs[0].contour.rect();
+    assert_eq!((rect.right(), rect.bottom()), (1912., 1072.));
+    stage.handle(Input::Fullscreen(true), now);
     let dock = stage.frame().blobs[0].id;
     stage.handle(Input::Move(stage.frame().blobs[0].contour.center), now);
     let reduced_hover = |stage: &Stage<Monospace>| {
@@ -719,22 +698,23 @@ fn check_invalid_display_edits(root: &Path) {
         ),
         ("monitor_policy = 'invalid-monitor'", "invalid-monitor", 43),
         ("scale_percent = 130", "scale_percent", 44),
+        ("dock_position = 'invalid-dock'", "invalid-dock", 45),
     ] {
         fs::write(&file, format!("{bad}\n{other}")).unwrap();
-        receive_until(&errors, |error| {
-            error.contains(&diagnostic_path) && error.contains(marker)
+        // 无效配置不向舞台发送输入，直接等偏好窗口订阅的诊断。
+        rt.wait_for_diagnostics(|s| {
+            s.config_error
+                .as_ref()
+                .is_some_and(|e| e.path == file && e.reason.contains(marker))
         });
-        // A new plugin priority acknowledges the repair after every control of
-        // the rejected scan. Reapplying a display policy would be visible here.
+        // 新顺位确认修复已生效，此前不能重发任何显示策略。
         other = settings(revision);
         fs::write(&file, format!("{policies}{other}")).unwrap();
         now += SECOND;
         let repaired = configured(revision);
+        assert!(!rt.routes.has_config_error());
         assert!(!repaired.iter().any(|i| matches!(i, Input::Hotkey(_))));
-        assert_eq!(
-            apply_display_inputs(&mut stage, repaired, now),
-            (None, None, None, None)
-        );
+        assert!(apply_display_inputs(&mut stage, repaired, now).is_empty());
         assert!(!stage.arbiter().hidden(), "fullscreen Dock after {marker}");
         stage.advance(0.016, now);
         assert!(reduced_hover(&stage), "single-Segment hover after {marker}");
@@ -742,18 +722,14 @@ fn check_invalid_display_edits(root: &Path) {
 
     fs::write(&file, &other).unwrap();
     let mut inputs = rt.until(|i| matches!(i, Input::FullscreenHide(true)));
-    inputs.extend(configured(44));
+    inputs.extend(configured(45));
     assert!(
         inputs
             .iter()
             .any(|i| matches!(i, Input::Hotkey(c) if *c == HotkeyConfig::default()))
     );
     now += SECOND;
-    let follow = Some(IslandScale::default());
-    assert_eq!(
-        apply_display_inputs(&mut stage, inputs, now),
-        (Some(Cursor), follow, Some(System), Some(true))
-    );
+    assert_display_defaults(&apply_display_inputs(&mut stage, inputs, now));
     assert!(stage.arbiter().hidden());
     stage.handle(Input::Fullscreen(false), now);
     now += SECOND;
@@ -999,12 +975,6 @@ fn child_entry() {
         return;
     };
     let root = PathBuf::from(std::env::var_os("ISLAND_SUPERVISOR_ROOT").unwrap());
-    if case == "invalid-display-edits" {
-        return check_invalid_display_edits(&root);
-    }
-    if case == "invalid-hotkey" {
-        return menu::check_invalid_hotkey(&root);
-    }
     // SAFETY: This disposable child owns its process-wide Windows error-dialog policy.
     unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
     if case == "batch" {

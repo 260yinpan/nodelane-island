@@ -85,9 +85,56 @@ pub struct Viewport {
     pub monitor: Rect,
     pub work: Rect,
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DockPosition {
+    TopLeft,
+    #[default]
+    TopCenter,
+    TopRight,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+}
+
+impl DockPosition {
+    pub(crate) fn bottom(self) -> bool {
+        matches!(
+            self,
+            Self::BottomLeft | Self::BottomCenter | Self::BottomRight
+        )
+    }
+
+    pub(crate) fn rect(self, viewport: Viewport, size: Size) -> Rect {
+        let work = viewport.work;
+        // 顶部沿用 Dock 宽度预算两侧的标题栏安全区。底部以工作区为准，避开任务栏。
+        let inset = if self.bottom() {
+            TOP_MARGIN
+        } else {
+            (work.width - viewport.dock_limit()) * 0.5
+        };
+        let x = match self {
+            Self::TopLeft | Self::BottomLeft => work.x + inset,
+            Self::TopCenter | Self::BottomCenter => work.midpoint().x - size.width * 0.5,
+            Self::TopRight | Self::BottomRight => work.right() - inset - size.width,
+        };
+        let y = if self.bottom() {
+            work.bottom() - TOP_MARGIN - size.height
+        } else {
+            work.y + TOP_MARGIN
+        };
+        viewport.fit_rect(x, y, size)
+    }
+
+    // Idle 和隐藏时仍按同一侧对齐保底吸附区。
+    pub(crate) fn zone(self, viewport: Viewport) -> Rect {
+        self.rect(viewport, Size::new(168., 34.)).outset(16.)
+    }
+}
+
 impl Viewport {
     pub fn dock(self) -> Point {
-        Point::new(self.work.midpoint().x, self.work.y + TOP_MARGIN + 17.)
+        self.dock_zone().midpoint()
     }
     pub fn dock_limit(self) -> f32 {
         (self.work.width - 288.)
@@ -101,7 +148,7 @@ impl Viewport {
     }
     /// Minimum attraction zone while the Dock is Idle or hidden.
     pub fn dock_zone(self) -> Rect {
-        Rect::around(self.dock(), Size::new(168., 34.)).outset(16.)
+        DockPosition::default().zone(self)
     }
     pub fn placement(self, p: Point) -> Placement {
         Placement::clamped(

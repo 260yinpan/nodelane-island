@@ -72,7 +72,8 @@ impl<M: TextMeasurer> Stage<M> {
             )
             .cloned()
             .collect();
-        let room = self.viewport.work.bottom() - 8. - dock.rect.bottom();
+        let bottom = self.dock_position.bottom();
+        let room = self.viewport.work.height - 2. * crate::TOP_MARGIN - dock.rect.height;
         let visible = choices.len().min(MAX_ROWS).min((room / ROW_STEP) as usize);
         if visible == 0 {
             return None;
@@ -91,21 +92,27 @@ impl<M: TextMeasurer> Stage<M> {
             self.pressed.take_if(|p| p.hit.blob.more());
             self.wheel_delta = 0;
         }
-        let above = s.top > 0;
-        let below = s.top + visible < s.choices.len();
+        // 第零行总是紧邻三点，液桥和朗读顺序不变，只镜像生长方向和翻行提示。
+        let has_prev = s.top > 0;
+        let has_next = s.top + visible < s.choices.len();
         let origin = Rect::new(
             dock.rect.midpoint().x + entry.rect.x,
-            dock.rect.bottom() - 1.,
+            if bottom {
+                dock.rect.y
+            } else {
+                dock.rect.bottom() - 1.
+            },
             entry.rect.width,
             1.,
         );
         let mut rows = Vec::with_capacity(visible);
-        let mut width = 0.0f32;
+        let step = if bottom { -ROW_STEP } else { ROW_STEP };
         for i in 0..visible {
             let anchor = Anchor::More(i as u8);
             let (mut segments, size) = self.capsule(anchor, self.owners(anchor), None);
-            let up = i == 0 && above;
-            let down = i + 1 == visible && below;
+            let prev = i == 0 && has_prev;
+            let next = i + 1 == visible && has_next;
+            let (up, down) = if bottom { (next, prev) } else { (prev, next) };
             if up || down {
                 layout::more_hint(
                     Arc::make_mut(&mut segments[0].layout),
@@ -114,17 +121,16 @@ impl<M: TextMeasurer> Stage<M> {
                     &self.measurer,
                 );
             }
-            width = width.max(size.width);
+            // 各行独立对齐三点。靠边时若按最宽行整体内移，窄行会离开入口、断开液桥。
+            let mut rect = self
+                .viewport
+                .attached_rect(dock.rect, origin.midpoint().x, size, false);
+            rect.y += step * i as f32;
             rows.push(Target {
                 id: BlobId::Anchor(anchor),
                 stack_depth: 0,
                 segments,
-                rect: Rect::new(
-                    0.,
-                    dock.rect.bottom() + 6. + ROW_STEP * i as f32,
-                    size.width,
-                    size.height,
-                ),
+                rect,
                 radius: size.height * 0.5,
                 origin: Some(origin),
                 absorbed: false,
@@ -132,15 +138,6 @@ impl<M: TextMeasurer> Stage<M> {
                 z: (3, i as u64 + 1),
                 stroke: None,
             });
-        }
-        // 整列一起避开工作区边缘，宽窄不同的行保持同一条中线。
-        let cx = self
-            .viewport
-            .attached_rect(dock.rect, origin.midpoint().x, Size::new(width, 34.), false)
-            .midpoint()
-            .x;
-        for row in &mut rows {
-            row.rect.x = cx - row.rect.width * 0.5;
         }
         Some(rows)
     }
@@ -168,7 +165,7 @@ impl<M: TextMeasurer> Stage<M> {
 
     pub(super) fn scroll_more(&mut self, down: bool) {
         let Some(s) = &mut self.selector else { return };
-        let top = if down {
+        let top = if down != self.dock_position.bottom() {
             (s.top + 1).min(s.choices.len() - s.visible)
         } else {
             s.top.saturating_sub(1)
@@ -188,12 +185,12 @@ impl<M: TextMeasurer> Stage<M> {
         };
         let current = s.top + usize::from(row);
         let last = s.choices.len() - 1;
-        let index = match key {
-            Down | Right => (current + 1).min(last),
-            Up | Left => current.saturating_sub(1),
-            PageDown => (current + s.visible).min(last),
-            PageUp => current.saturating_sub(s.visible),
-            Tab | BackTab => navigation::cycle(Some(current), s.choices.len(), key == BackTab),
+        let index = match (key, self.dock_position.bottom()) {
+            (Down, false) | (Up, true) | (Right, _) => (current + 1).min(last),
+            (Up, false) | (Down, true) | (Left, _) => current.saturating_sub(1),
+            (PageDown, false) | (PageUp, true) => (current + s.visible).min(last),
+            (PageUp, false) | (PageDown, true) => current.saturating_sub(s.visible),
+            (Tab | BackTab, _) => navigation::cycle(Some(current), s.choices.len(), key == BackTab),
             _ => return None,
         };
         let top = s.top.clamp((index + 1).saturating_sub(s.visible), index);
