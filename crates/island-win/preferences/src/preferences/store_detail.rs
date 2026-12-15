@@ -127,7 +127,7 @@ impl Panel {
                         .items_end()
                         .gap(space::XXS)
                         .child(ui::version(c, item.installed.as_deref(), v))
-                        .child(caption(c, format!("插件大小 {}", plugin_size(item.size))))
+                        .child(caption(c, format!("插件大小 {}", byte_size(item.size))))
                         .when_some(plugin_updated(item.published.as_deref()), |d, text| {
                             d.child(caption(c, text))
                         }),

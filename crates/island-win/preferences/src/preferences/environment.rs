@@ -1,13 +1,14 @@
 use super::{Command, panel::Panel, ui::*};
 use gpui::{prelude::*, *};
 use gpui_component::{
-    Disableable, Icon, IconName, Sizable, button::ButtonVariants, tooltip::Tooltip,
+    Disableable, Icon, IconName, Sizable, button::ButtonVariants, progress::Progress,
+    tooltip::Tooltip,
 };
 use island_core::{
     Hotkey, HotkeyConfig, IslandScale, MonitorPolicy, ReducedMotionPolicy,
     prefs::{
         PluginHealth,
-        window::{AppUpdate, Open},
+        window::{AppUpdate, Open, UpdateStage},
     },
 };
 use std::sync::{Arc, LazyLock};
@@ -133,26 +134,113 @@ impl Panel {
         });
         let c = self.colors;
         let env = &self.snapshot.environment;
-        let busy = self.update_busy();
-        let mut action = self.action("check-update", "检查更新", Command::CheckUpdate, cx);
+        let action = |id, label, command: Command| {
+            button(id, label)
+                .disabled(self.update_pending())
+                .on_click(cx.listener(move |panel, e: &ClickEvent, _, cx| {
+                    // 快照可能在两次点击之间换掉原位按钮，连击不得取消下载或误重启。
+                    if e.click_count() <= 1 {
+                        panel.send(command.clone(), cx);
+                    }
+                }))
+        };
+        let mut actions = row().flex_wrap();
+        if matches!(
+            env.update,
+            AppUpdate::Idle | AppUpdate::Unpublished | AppUpdate::Current | AppUpdate::Failed(_)
+        ) {
+            actions =
+                actions.child(action("check-update", "检查更新", Command::CheckUpdate).primary());
+        }
+        let mut progress = None;
+        let mut hint = None;
         let status = match &env.update {
             AppUpdate::Disabled => String::new(),
             AppUpdate::Idle => "尚未检查更新".into(),
             AppUpdate::Checking => "正在检查更新…".into(),
             AppUpdate::Unpublished => "尚未发布稳定版".into(),
             AppUpdate::Current => "已是最新版本".into(),
-            AppUpdate::Available(installer, _) => {
-                action = self.action(
-                    "install-update",
-                    "立即更新",
-                    Command::InstallUpdate(installer.clone()),
-                    cx,
-                );
-                let size = installer.size as f64 / 1048576.;
-                format!("可更新至 {} · {size:.1} MiB", installer.version)
-            }
-            AppUpdate::Installing => "正在更新，请按 Windows 提示操作…".into(),
             AppUpdate::Failed(_) => "更新失败，请重新检查".into(),
+            AppUpdate::Installing => "正在更新，请按 Windows 提示操作…".into(),
+            AppUpdate::Available(installer, _, stage) => {
+                let version = &installer.version;
+                let total = byte_size(installer.size);
+                match *stage {
+                    UpdateStage::Offered => {
+                        actions = actions.child(
+                            action(
+                                "download-update",
+                                "下载更新",
+                                Command::DownloadUpdate(installer.clone()),
+                            )
+                            .primary(),
+                        );
+                        hint = Some("下载期间可继续使用，完成后再选择安装时间。");
+                        format!("可更新至 v{version} · {total}")
+                    }
+                    UpdateStage::Downloading {
+                        id,
+                        received,
+                        bytes_per_second,
+                    } => {
+                        actions = actions.child(action(
+                            "cancel-download",
+                            "取消下载",
+                            Command::CancelDownload(id),
+                        ));
+                        let percent = received * 100 / installer.size;
+                        let size = format!("{percent}% · {} / {total}", byte_size(received));
+                        let speed = format!("{}/s", byte_size(bytes_per_second));
+                        let bar = Progress::new("download-progress")
+                            .with_size(field::METER_HEIGHT)
+                            .color(c.accent)
+                            .accessibility_label(format!("更新下载进度 {size}，{speed}"))
+                            .value(percent as f32);
+                        progress = Some(
+                            column().child(bar).child(
+                                row()
+                                    .justify_between()
+                                    .child(caption(c, size))
+                                    .child(caption(c, speed)),
+                            ),
+                        );
+                        format!("正在下载 v{version}")
+                    }
+                    UpdateStage::Verifying => format!("正在验证 v{version} 安装包…"),
+                    UpdateStage::Ready | UpdateStage::OnExit => {
+                        let scheduled = *stage == UpdateStage::OnExit;
+                        let label = if scheduled {
+                            "取消安排"
+                        } else {
+                            "退出时更新"
+                        };
+                        actions = actions
+                            .child(action(
+                                "update-on-exit",
+                                label,
+                                Command::UpdateOnExit(installer.clone(), !scheduled),
+                            ))
+                            .child(
+                                action(
+                                    "install-update",
+                                    "立即重启更新",
+                                    Command::InstallUpdate(installer.clone()),
+                                )
+                                .primary(),
+                            );
+                        hint = Some(if scheduled {
+                            "从托盘退出应用后将自动安装。关闭偏好窗口不会触发更新。"
+                        } else {
+                            "选择「退出时更新」后，从托盘退出即可安装，应用不会自动重启。"
+                        });
+                        if scheduled {
+                            format!("已安排退出时更新至 v{version}")
+                        } else {
+                            format!("v{version} 已下载并验证")
+                        }
+                    }
+                }
+            }
         };
         let name = row().flex_wrap().child(title("NodeLane Island")).child(
             div()
@@ -165,13 +253,20 @@ impl Panel {
         );
         let state = row()
             .text_color(c.secondary)
-            .when(matches!(env.update, AppUpdate::Current), |r| {
-                r.child(
-                    Icon::new(IconName::CircleCheck)
-                        .with_size(space::LG)
-                        .text_color(c.positive),
-                )
-            })
+            .when(
+                matches!(
+                    env.update,
+                    AppUpdate::Current
+                        | AppUpdate::Available(_, _, UpdateStage::Ready | UpdateStage::OnExit)
+                ),
+                |r| {
+                    r.child(
+                        Icon::new(IconName::CircleCheck)
+                            .with_size(space::LG)
+                            .text_color(c.positive),
+                    )
+                },
+            )
             .child(status);
         let brand = row()
             .gap(space::LG)
@@ -203,18 +298,15 @@ impl Panel {
                     .gap(space::LG)
                     .py(if compact { space::XS } else { space::MD })
                     .child(brand)
-                    .when(
-                        !matches!(env.update, AppUpdate::Disabled | AppUpdate::Installing),
-                        |r| r.child(action.primary().disabled(busy)),
-                    ),
-            );
-        if let AppUpdate::Available(_, notes) = &env.update {
+                    .child(actions),
+            )
+            .children(progress);
+        if let AppUpdate::Available(_, notes, _) = &env.update {
             header = header
-                .child(divider(c))
                 .when(!notes.trim().is_empty(), |el| {
-                    el.child(notes.trim().to_owned())
+                    el.child(divider(c)).child(notes.trim().to_owned())
                 })
-                .child(caption(c, "更新后应用会自动重启，设置和插件会保留。"));
+                .when_some(hint, |el, text| el.child(caption(c, text)));
         }
         if let AppUpdate::Failed(error) = &env.update {
             header = header.child(info_bar(c, Severity::Warning, error.clone()));

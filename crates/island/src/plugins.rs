@@ -16,7 +16,7 @@ use crate::{
 use anyhow::{Context, Result};
 use island_core::{
     activity::ActivityId,
-    prefs::window::{ChannelEdit, Target},
+    prefs::window::{ChannelEdit, Installer, Target},
     stage::{Input, MenuAction, StageEvent},
 };
 use island_script::{HostAction, PluginEvent, PluginRouter, Supervisor};
@@ -115,7 +115,11 @@ fn run_services(
             .map_err(|_| anyhow::anyhow!("plugin startup panicked"))?;
         let shutdown = services.and_then(Services::shutdown);
         ui?;
-        shutdown
+        // 只有整个宿主正常退出、商店和插件已停止且配置已落盘，才交给安装程序。
+        if let Some(installer) = shutdown? {
+            update::launch(&installer, false)?;
+        }
+        Ok(())
     });
     let Some(log) = log else { return result };
     if let Err(error) = &result {
@@ -175,7 +179,7 @@ struct Services<'a> {
 
 struct Runtime {
     store: store::Service,
-    updates: update::Service,
+    updates: Arc<update::Service>,
     dev_root: Option<PathBuf>,
     routes: PluginRouter,
     supervisor: Supervisor,
@@ -231,10 +235,10 @@ impl<'a> Services<'a> {
                 bootstrap,
                 normal_start,
             )?;
-            let updates = update::Service::default();
+            let updates = update::Service::new()?;
             // 双击导入、开发和自检不消费新版提醒；正常启动只检查一次。
             if normal_start {
-                updates.check(&routes, Some(out.clone()));
+                updates.check(Some(out.clone()));
             }
             Ok(Arc::new(Runtime {
                 store,
@@ -343,7 +347,7 @@ impl<'a> Services<'a> {
         Ok(())
     }
 
-    fn shutdown(self) -> Result<()> {
+    fn shutdown(self) -> Result<Option<Installer>> {
         // The Stage receiver has disconnected. Stop callbacks before retiring generations.
         let tray = self.tray.and_then(|tray| {
             if let Some((listener, icon)) = tray {
@@ -360,7 +364,8 @@ impl<'a> Services<'a> {
             drop(runtime.store);
             let stopped = runtime.supervisor.shutdown();
             runtime.writers.config.flush()?;
-            Ok(stopped?)
+            stopped?;
+            Ok(runtime.updates.deferred())
         });
         tray?;
         window?;
@@ -425,7 +430,7 @@ mod tests {
         let supervisor = Supervisor::development(routes.clone(), dir.clone(), send)?;
         Ok(Runtime {
             store: store::Service::start(&routes, &writers.config, &supervisor, Ok(()), false)?,
-            updates: update::Service::default(),
+            updates: update::Service::new()?,
             dev_root: Some(dir),
             routes,
             supervisor,

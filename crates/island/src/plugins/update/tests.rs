@@ -47,36 +47,120 @@ fn only_explicit_empty_or_signed_stable_is_valid() -> Result<()> {
 
 #[test]
 fn a_failed_check_wakes_preferences_and_can_retry() -> Result<()> {
-    use std::time::{Duration, Instant};
-
-    let routes = PluginRouter::default();
     // 测试程序不在登记的安装目录内，连手动请求也不能启动更新任务。
-    let unpacked = Service::default();
-    unpacked.check(&routes, None);
-    assert!(matches!(unpacked.snapshot(), AppUpdate::Disabled));
-    let service = Service(Arc::new(Mutex::new(AppUpdate::Idle)));
-    let events = routes.subscribe_diagnostics()?;
-    events.try_take(None);
-    let next = || {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while events.try_take(None).is_none() {
-            assert!(Instant::now() < deadline, "未通知偏好窗口");
-            thread::yield_now();
-        }
-        service.snapshot()
-    };
-    let (send, wait) = std::sync::mpsc::channel();
-    service.start(&routes, AppUpdate::Checking, move || {
+    let service = Service::new()?;
+    service.check(None);
+    assert!(matches!(service.snapshot(), AppUpdate::Disabled));
+    let cancel = Event::auto_reset(None)?;
+    let (send, wait) = mpsc::channel();
+    service.lock().update = AppUpdate::Checking;
+    service.start(&mut service.lock(), move |_| {
         wait.recv()?;
         anyhow::bail!("离线")
     });
     assert!(service.snapshot().busy());
     send.send(())?;
-    assert!(matches!(next(), AppUpdate::Failed(e) if e == "离线"));
-    service.start(&routes, AppUpdate::Checking, || {
-        parse(SIGNED.as_bytes(), "1.9.9", KEY)
+    assert!(service.changed.wait_or_cancel(&cancel)?);
+    assert!(matches!(service.snapshot(), AppUpdate::Failed(e) if e == "离线"));
+    service.start(&mut service.lock(), |service| {
+        service.lock().update = parse(SIGNED.as_bytes(), "1.9.9", KEY)?;
+        Ok(())
     });
-    assert!(matches!(next(), AppUpdate::Available(..)));
+    assert!(service.changed.wait_or_cancel(&cancel)?);
+    assert!(matches!(service.snapshot(), AppUpdate::Available(..)));
+    Ok(())
+}
+
+#[test]
+fn blocked_reads_keep_only_the_latest_retry() -> Result<()> {
+    struct Blocked(mpsc::Sender<()>, mpsc::Receiver<()>);
+    impl Read for Blocked {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            self.0.send(()).unwrap();
+            self.1.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(0)
+        }
+    }
+    let service = Service::new()?;
+    service.lock().update = parse(SIGNED.as_bytes(), "1.0.0", KEY)?;
+    let AppUpdate::Available(setup, ..) = service.snapshot() else {
+        panic!("测试清单须有新版");
+    };
+    let mut blocked = Vec::new();
+    for _ in 0..2 {
+        let (entered, reading) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let setup = setup.clone();
+        let mut state = service.lock();
+        let id = state.begin_download(&setup)?;
+        service.start(&mut state, move |s| {
+            s.receive(id, &setup, Blocked(entered, wait))
+        });
+        drop(state);
+        reading.recv_timeout(Duration::from_secs(3))?;
+        service.cancel(id);
+        blocked.push(release);
+    }
+    // 两个读取都未返回时，反复取消不得开新连接。迟到的 EOF 不能将新下载标为失败。
+    let (started, requests) = mpsc::channel();
+    let mut last = 0;
+    for _ in 0..5 {
+        service.cancel(last);
+        let mut state = service.lock();
+        last = state.begin_download(&setup)?;
+        let started = started.clone();
+        service.start(&mut state, move |_| Ok(started.send(last)?));
+        assert!(state.queued.is_some());
+    }
+    for release in blocked {
+        release.send(())?;
+    }
+    drop(started);
+    assert_eq!(requests.recv_timeout(Duration::from_secs(3))?, last);
+    assert!(matches!(
+        requests.recv_timeout(Duration::from_secs(3)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
+    assert!(service.lock().downloading(last).is_some());
+    Ok(())
+}
+
+#[test]
+fn cancelled_download_cannot_publish_or_schedule_a_retry() -> Result<()> {
+    if crate::plugins::tests::isolated_installation()?.is_none() {
+        return Ok(());
+    }
+    let service = Service::new()?;
+    service.lock().update = parse(SIGNED.as_bytes(), "1.0.0", KEY)?;
+    let AppUpdate::Available(setup, _, UpdateStage::Offered) = service.snapshot() else {
+        panic!("测试清单须有新版");
+    };
+    let path = folder(true)?.0.join(filename(&setup.version));
+    let mut changed = setup.clone();
+    changed.size += 1;
+    assert!(service.lock().begin_download(&changed).is_err());
+    let first = service.lock().begin_download(&setup)?;
+    assert!(service.lock().begin_download(&setup).is_err());
+    assert!(service.schedule(&setup, true).is_err());
+    service.cancel(first);
+    let retry = service.lock().begin_download(&setup)?;
+    // 旧读取和旧按钮回执迟到时，新任务仍可完成。
+    service.cancel(first);
+    assert!(service.receive(first, &setup, &b"abc"[..]).is_err());
+    assert!(!path.exists());
+    service.receive(retry, &setup, &b"abc"[..])?;
+    assert!(matches!(
+        service.snapshot(),
+        AppUpdate::Available(_, _, UpdateStage::Ready)
+    ));
+    assert_eq!(fs::read(&path)?, b"abc");
+    assert!(service.deferred().is_none());
+    assert!(service.schedule(&changed, true).is_err());
+    service.schedule(&setup, true)?;
+    service.check(None);
+    assert!(service.deferred().as_ref() == Some(&setup));
+    service.schedule(&setup, false)?;
+    assert!(service.deferred().is_none());
     Ok(())
 }
 
@@ -84,7 +168,7 @@ fn a_failed_check_wakes_preferences_and_can_retry() -> Result<()> {
 fn bad_or_incomplete_download_never_replaces_an_existing_file() -> Result<()> {
     let dir = std::env::current_exe()?.with_extension(format!("update-{}", std::process::id()));
     fs::create_dir(&dir)?;
-    let AppUpdate::Available(setup, _) = parse(SIGNED.as_bytes(), "1.0.0", KEY)? else {
+    let AppUpdate::Available(setup, ..) = parse(SIGNED.as_bytes(), "1.0.0", KEY)? else {
         panic!("测试清单须有新版");
     };
     let path = dir.join(filename(&setup.version));

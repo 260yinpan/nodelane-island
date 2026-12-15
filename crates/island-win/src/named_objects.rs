@@ -1,7 +1,7 @@
 //! Named kernel objects and interruptible event waits.
 
 use crate::Error;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use windows::{
     Win32::{
         Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_FAILED, WAIT_OBJECT_0},
@@ -35,6 +35,12 @@ pub fn create_named_mutex(name: &str) -> Result<Option<OwnedHandle>, Error> {
 }
 
 pub struct Event(OwnedHandle);
+
+impl AsHandle for Event {
+    fn as_handle(&self) -> BorrowedHandle<'_> {
+        self.0.as_handle()
+    }
+}
 
 impl Event {
     pub fn handle(&self) -> HANDLE {

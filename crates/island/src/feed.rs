@@ -13,7 +13,7 @@ use ureq::{
 use url::Position;
 
 use transport::{Network, address, bytes};
-pub use transport::{public_file, screenshot};
+pub use transport::{public_download, public_file, screenshot};
 
 const INDEX: &str = "/v3/index.json";
 const SEARCH: &str = "/v3/search";

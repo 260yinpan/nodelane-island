@@ -731,7 +731,7 @@ impl Panel {
         let c = self.colors;
         let symbol = item.icon.as_deref().and_then(PluginIcon::parse);
         let id = item.id.clone();
-        let size = plugin_size(item.size);
+        let size = byte_size(item.size);
         let updated = plugin_updated(item.published.as_deref());
         let mut label = format!("查看 {} 的详情，插件大小 {size}", item.name);
         if let Some(text) = &updated {

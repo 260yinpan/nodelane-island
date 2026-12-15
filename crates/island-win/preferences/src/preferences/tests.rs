@@ -1127,6 +1127,9 @@ fn slow_plugin() {
 #[test]
 #[ignore = "私有桌面检查环境配置及快捷键录制"]
 fn environment() {
+    use super::panel::Page;
+    use island_core::prefs::window::{AppUpdate, UpdateStage};
+
     let (prefs, rx) = window(Target::Home);
     click(&prefs, 80., 167.);
     shot(&prefs, "environment");
@@ -1166,23 +1169,59 @@ fn environment() {
         Ok(Command::CheckUpdate)
     ));
     drive(&prefs, |p, _, cx| {
-        use island_core::prefs::window::{AppUpdate, Installer};
         p.colors = Colors::new(true, None);
         p.colors.apply(cx);
-        Arc::make_mut(&mut p.snapshot).environment.update = AppUpdate::Available(
-            Installer {
-                version: "1.2.3".into(),
-                size: 14_000_000,
-                sha256: "ab".repeat(32),
-            },
-            "改善偏好窗口的键盘导航，修复插件更新时的显示问题。".into(),
-        );
         cx.notify();
     });
     shot(&prefs, "about-update-dark");
+    let next = || rx.recv_timeout(Duration::from_secs(2));
+    let second_click = |x, y| {
+        let mut events = [down(x, y), up(x, y)];
+        if let [PlatformInput::MouseDown(d), PlatformInput::MouseUp(u)] = &mut events {
+            d.click_count = 2;
+            u.click_count = 2;
+        }
+        mouse(&prefs, events);
+        assert!(rx.try_recv().is_err());
+    };
     click(&prefs, 590., 115.);
+    assert!(
+        matches!(next(), Ok(Command::DownloadUpdate(installer)) if installer.version == "1.2.3")
+    );
+    shot(&prefs, "about-downloading");
+    second_click(590., 115.);
+    click(&prefs, 30., 167.);
+    assert!(drive(&prefs, |p, _, _| !p.installing()
+        && p.page == Page::Environment));
+    click(&prefs, 30., 211.);
+    click(&prefs, 590., 115.);
+    assert!(matches!(next(), Ok(Command::CancelDownload(7))));
+    click(&prefs, 590., 115.);
+    assert!(matches!(next(), Ok(Command::DownloadUpdate(_))));
+    drive(&prefs, |p, _, cx| {
+        let AppUpdate::Available(_, _, stage) =
+            &mut Arc::make_mut(&mut p.snapshot).environment.update
+        else {
+            panic!("下载尚未开始");
+        };
+        *stage = UpdateStage::Ready;
+        cx.notify();
+    });
+    shot(&prefs, "about-ready-compact");
+    drive(&prefs, |_, w, _| w.resize(gpui::size(px(1100.), px(740.))));
+    shot(&prefs, "about-ready");
+    click(&prefs, 875., 164.);
+    assert!(matches!(next(), Ok(Command::UpdateOnExit(_, true))));
+    assert!(!drive(&prefs, |p, _, _| p.installing()));
+    shot(&prefs, "about-scheduled");
+    click(&prefs, 875., 164.);
+    assert!(matches!(next(), Ok(Command::UpdateOnExit(_, false))));
+    second_click(875., 164.);
+    click(&prefs, 875., 164.);
+    assert!(matches!(next(), Ok(Command::UpdateOnExit(_, true))));
+    click(&prefs, 985., 164.);
     assert!(matches!(
-        rx.recv_timeout(Duration::from_secs(2)),
+        next(),
         Ok(Command::InstallUpdate(installer)) if installer.version == "1.2.3"
     ));
     prefs.open(Target::Diagnostic("clock".into())).unwrap();

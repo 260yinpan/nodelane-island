@@ -86,7 +86,7 @@ Root: HKCU; Subkey: "Software\Classes\NodeLane.Island.Plugin\shell\open\command"
 
 [Run]
 Filename: "{app}\island.exe"; Description: "{cm:LaunchProgram,{#Product}}"; Flags: nowait postinstall skipifsilent
-Filename: "{app}\island.exe"; Flags: nowait; Check: InAppUpdate
+Filename: "{app}\island.exe"; Flags: nowait; Check: RestartAfterUpdate
 
 [Code]
 const
@@ -98,6 +98,7 @@ const
   ReparsePoint = $400;
   GenericCredential = 1;
   NotFound = 1168;
+  WaitTimeout = $102;
 
 var
   ClearData: Boolean;
@@ -163,6 +164,12 @@ begin
   Result := ExpandConstant('{param:ISLANDUPDATE|}') <> '';
 end;
 
+function RestartAfterUpdate: Boolean;
+begin
+  { 旧宿主未传参数时仍自动重启；退出时更新只安装，不再拉起应用。 }
+  Result := InAppUpdate and (ExpandConstant('{param:ISLANDRESTART|1}') = '1');
+end;
+
 function FirstInstall: Boolean;
 begin
   { 保留数据重装和 ZIP 迁移沿用本机运行状态；没有插件不等于从未启动。 }
@@ -202,7 +209,7 @@ function OpenReady(Access: Cardinal; Inherit: Integer; Name: String): Cardinal;
   external 'OpenEventW@kernel32.dll stdcall setuponly';
 function SignalReady(Handle: Cardinal): Integer;
   external 'SetEvent@kernel32.dll stdcall setuponly';
-function WaitForHost(Handle, Millis: Cardinal): Cardinal;
+function WaitForObject(Handle, Millis: Cardinal): Cardinal;
   external 'WaitForSingleObject@kernel32.dll stdcall setuponly';
 function HostExitCode(Handle: Cardinal; var Code: Cardinal): Integer;
   external 'GetExitCodeProcess@kernel32.dll stdcall setuponly';
@@ -223,10 +230,13 @@ begin
     最多等 30 秒供插件卸载与配置落盘；失败或超时均不覆盖程序。 }
   Host := OpenHost($101000, 0, StrToIntDef(Copy(Attempt, 1, Pos('.', Attempt) - 1), 0));
   if Host = 0 then Exit;
-  Ready := OpenReady(2, 0, 'Local\Island.Update.' + Attempt);
+  Ready := OpenReady($100002, 0, 'Local\Island.Update.' + Attempt);
   if Ready <> 0 then begin
-    Result := (SignalReady(Ready) <> 0) and (WaitForHost(Host, 30000) = 0)
-      and (HostExitCode(Host, Code) <> 0) and (Code = 0);
+    { 就绪事件由宿主等待后自动复位。宿主已超时、后来又正常退出时，
+      迟到的信号仍留在事件中，此次安装必须作废。 }
+    Result := (SignalReady(Ready) <> 0) and (WaitForObject(Host, 30000) = 0)
+      and (HostExitCode(Host, Code) <> 0) and (Code = 0)
+      and (WaitForObject(Ready, 0) = WaitTimeout);
     CloseObject(Ready);
   end;
   CloseObject(Host);

@@ -10,7 +10,7 @@ use island_core::{
         PrefsNode, PrefsPage, PrefsTone, PreviewResponse, SettingSpec, SettingType, SettingValue,
         SettingsSchema, Subpage, Subview, SummaryMetric,
         store::{Action, Item, Screenshot, Source, Status},
-        window::{Activity, ChannelEdit, Plugin, Session},
+        window::{Activity, AppUpdate, ChannelEdit, Installer, Plugin, Session, UpdateStage},
     },
     view::{DecodedImage, TextStyle, View},
 };
@@ -332,9 +332,33 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
             store.detail = Some(item);
         }
         Command::Store(Action::AutoUpdate(on)) => Arc::make_mut(&mut s.store).auto_update = *on,
-        Command::InstallUpdate(_) => {
-            s.environment.update = island_core::prefs::window::AppUpdate::Installing
+        Command::CheckUpdate => {
+            s.environment.update = AppUpdate::Available(
+                Installer {
+                    version: "1.2.3".into(),
+                    size: 14_000_000,
+                    sha256: "ab".repeat(32),
+                },
+                "改善偏好窗口的键盘导航，修复插件更新时的显示问题。".into(),
+                UpdateStage::Offered,
+            )
         }
+        Command::DownloadUpdate(_) | Command::CancelDownload(_) | Command::UpdateOnExit(..) => {
+            let AppUpdate::Available(_, _, stage) = &mut s.environment.update else {
+                panic!("未收到可用更新");
+            };
+            *stage = match command {
+                Command::DownloadUpdate(_) => UpdateStage::Downloading {
+                    id: 7,
+                    received: 8_400_000,
+                    bytes_per_second: 2_000_000,
+                },
+                Command::CancelDownload(_) => UpdateStage::Offered,
+                Command::UpdateOnExit(_, true) => UpdateStage::OnExit,
+                _ => UpdateStage::Ready,
+            };
+        }
+        Command::InstallUpdate(_) => s.environment.update = AppUpdate::Installing,
         Command::Store(Action::CloseDetail) => Arc::make_mut(&mut s.store).detail = None,
         Command::Store(Action::SaveSource { source, .. }) => {
             let store = Arc::make_mut(&mut s.store);
@@ -448,7 +472,7 @@ pub fn catalog() -> Snapshot {
     s.environment.autostart = true;
     s.environment.fullscreen_hide = true;
     s.environment.version = env!("CARGO_PKG_VERSION").into();
-    s.environment.update = island_core::prefs::window::AppUpdate::Current;
+    s.environment.update = AppUpdate::Current;
     s.environment.luajit = "LuaJIT 2.1".into();
     s.environment.active_hotkey = Some(s.environment.hotkey.binding);
     s.placements = vec![DetachedGroup {

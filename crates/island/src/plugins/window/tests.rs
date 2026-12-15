@@ -721,7 +721,8 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     );
     assert_eq!(fs::read_to_string(config)?, "# broken\nbad = ]\n");
     drop(window);
-    services.shutdown()
+    assert!(services.shutdown()?.is_none());
+    Ok(())
 }
 
 #[test]

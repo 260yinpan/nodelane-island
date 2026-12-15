@@ -110,6 +110,9 @@ variants!(
     Accessibility,
     Open(location),
     CheckUpdate,
+    DownloadUpdate(installer),
+    CancelDownload(id),
+    UpdateOnExit(installer, enabled),
     InstallUpdate(installer)
 );
 variants!(Open, Config, Logs, State, Source(path));
@@ -167,9 +170,21 @@ variants!(
     Checking,
     Unpublished,
     Current,
-    Available(installer, notes),
+    Available(installer, notes, stage),
     Installing,
     Failed(error)
+);
+variants!(
+    UpdateStage,
+    Offered,
+    Downloading {
+        id,
+        received,
+        bytes_per_second
+    },
+    Verifying,
+    Ready,
+    OnExit
 );
 variants!(MonitorPolicy, Primary, Cursor, Foreground);
 variants!(ReducedMotionPolicy, System, Reduced, Full);

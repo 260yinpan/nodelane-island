@@ -18,7 +18,11 @@ use island_win::{
     open_path, open_text_file,
     preferences::{Backend, Preferences},
 };
-use std::{os::windows::io::BorrowedHandle, path::PathBuf, sync::Arc};
+use std::{
+    os::windows::io::{AsHandle, BorrowedHandle},
+    path::PathBuf,
+    sync::Arc,
+};
 
 pub(super) fn installed(
     controls: Arc<tray::Tray>,
@@ -178,9 +182,13 @@ impl Window {
                 );
                 runtime.store.send(action)?;
             }
-            Command::CheckUpdate => runtime.updates.check(&runtime.routes, None),
+            Command::CheckUpdate => runtime.updates.check(None),
+            Command::DownloadUpdate(setup) => {
+                runtime.updates.download(setup, self.controls.ui.clone())?
+            }
+            Command::CancelDownload(id) => runtime.updates.cancel(id),
+            Command::UpdateOnExit(setup, enabled) => runtime.updates.schedule(&setup, enabled)?,
             Command::InstallUpdate(setup) => runtime.updates.install(
-                &runtime.routes,
                 setup,
                 self.controls.ui.clone(),
                 runtime.store.drained()?,
@@ -317,6 +325,10 @@ impl Backend for Window {
 
     fn handles(&self) -> Vec<BorrowedHandle<'_>> {
         let mut handles = vec![self.diagnostics.wake_handle()];
+        // 以上一次下发的快照为准，快照之后才到达的完成信号也要接收。
+        if self.state.environment.update.busy() {
+            handles.push(self.runtime.updates.changed.as_handle());
+        }
         if let Some(session) = &self.session {
             handles.push(session.wake_handle());
         }

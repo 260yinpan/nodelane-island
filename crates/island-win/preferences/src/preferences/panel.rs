@@ -217,8 +217,19 @@ impl Panel {
 
     pub fn post(&mut self, command: Command, cx: &mut Context<Self>) -> Option<u64> {
         let install = matches!(command, Command::InstallUpdate(_));
-        let update = install || matches!(command, Command::CheckUpdate);
-        if update && self.update_busy() {
+        let update = install
+            || matches!(
+                command,
+                Command::CheckUpdate
+                    | Command::DownloadUpdate(_)
+                    | Command::CancelDownload(_)
+                    | Command::UpdateOnExit(..)
+            );
+        if update
+            && (self.update_pending()
+                || self.snapshot.environment.update.busy()
+                    && !matches!(command, Command::CancelDownload(_)))
+        {
             return None;
         }
         // 按钮按会话和动作去重；连续编辑经表单单独投递，不丢后一次输入。
@@ -281,9 +292,9 @@ impl Panel {
         self.store_request.is_some() || self.snapshot.store.busy
     }
 
-    pub fn update_busy(&self) -> bool {
-        // 宿主接收命令前也要拦住连击，回执后以后台任务状态为准。
-        self.update_serial > self.received || self.snapshot.environment.update.busy()
+    pub fn update_pending(&self) -> bool {
+        // 只拦截回执前的连击；收到下载快照后即可取消。
+        self.update_serial > self.received
     }
 
     pub fn installing(&self) -> bool {

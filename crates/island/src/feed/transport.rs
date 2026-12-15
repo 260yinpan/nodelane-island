@@ -3,7 +3,7 @@ use anyhow::{Result, ensure};
 use island_script::package;
 use std::time::Duration;
 use ureq::{
-    Agent, Body,
+    Agent, Body, BodyWithConfig,
     config::Config,
     http::{Response, StatusCode, Uri},
     tls::{RootCerts, TlsConfig, TlsProvider},
@@ -96,7 +96,7 @@ impl Resolver for FeedResolver {
     }
 }
 
-pub(super) fn bytes(response: Response<Body>, limit: u64) -> Result<Vec<u8>> {
+fn limited(response: Response<Body>, limit: u64) -> Result<BodyWithConfig<'static>> {
     let status = response.status();
     ensure!(status == StatusCode::OK, "请求失败：HTTP {status}");
     let body = response.into_body();
@@ -105,21 +105,31 @@ pub(super) fn bytes(response: Response<Body>, limit: u64) -> Result<Vec<u8>> {
         "响应超过 {limit} 字节"
     );
     // 分块传输或没有 Content-Length 时仍以读到的字节数为准。
-    Ok(body.into_with_config().limit(limit).read_to_vec()?)
+    Ok(body.into_with_config().limit(limit))
 }
 
-/// 截图和宿主更新只走匿名公开 HTTPS 直链，与插件源隔离连接池。
+pub(super) fn bytes(response: Response<Body>, limit: u64) -> Result<Vec<u8>> {
+    Ok(limited(response, limit)?.read_to_vec()?)
+}
+
+/// 截图和更新清单只走匿名公开 HTTPS 直链，与插件源隔离连接池。
 pub fn public_file(url: &str, limit: u64) -> Result<Vec<u8>> {
     let url = package::public_https_url(url)?;
-    let mut request = Network::Public.agent().get(url.as_str());
-    // 超过截图上限的安装包给慢速连接最多 10 分钟；DNS、建连及日常后台检查仍用短时限。
-    if limit > 8 * MIB {
-        request = request
-            .config()
-            .timeout_global(Some(Duration::from_secs(600)))
-            .build();
-    }
-    bytes(request.call()?, limit)
+    bytes(Network::Public.agent().get(url.as_str()).call()?, limit)
+}
+
+/// 安装包允许慢速下载；单次读取另设上限，取消后不必等完整的下载时限。
+pub fn public_download(url: &str, limit: u64) -> Result<impl std::io::Read> {
+    let url = package::public_https_url(url)?;
+    let response = Network::Public
+        .agent()
+        .get(url.as_str())
+        .config()
+        .timeout_per_read(Some(Duration::from_secs(15)))
+        .timeout_global(Some(Duration::from_secs(600)))
+        .build()
+        .call()?;
+    Ok(limited(response, limit)?.reader())
 }
 
 pub fn screenshot(url: &str) -> Result<Vec<u8>> {

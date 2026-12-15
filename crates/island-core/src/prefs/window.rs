@@ -207,14 +207,36 @@ pub enum AppUpdate {
     Checking,
     Unpublished,
     Current,
-    Available(Installer, String),
+    Available(Installer, Arc<str>, UpdateStage),
     Installing,
     Failed(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum UpdateStage {
+    Offered,
+    Downloading {
+        id: u64,
+        received: u64,
+        bytes_per_second: u64,
+    },
+    Verifying,
+    Ready,
+    OnExit,
+}
+
 impl AppUpdate {
     pub fn busy(&self) -> bool {
-        matches!(self, Self::Checking | Self::Installing)
+        matches!(
+            self,
+            Self::Checking
+                | Self::Installing
+                | Self::Available(
+                    _,
+                    _,
+                    UpdateStage::Downloading { .. } | UpdateStage::Verifying
+                )
+        )
     }
 }
 
@@ -287,5 +309,8 @@ pub enum Command {
     Accessibility,
     Open(Open),
     CheckUpdate,
+    DownloadUpdate(Installer),
+    CancelDownload(u64),
+    UpdateOnExit(Installer, bool),
     InstallUpdate(Installer),
 }

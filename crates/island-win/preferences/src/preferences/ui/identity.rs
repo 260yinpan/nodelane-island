@@ -34,7 +34,7 @@ pub fn tile_icon(
     )
 }
 
-pub fn plugin_size(bytes: u64) -> String {
+pub fn byte_size(bytes: u64) -> String {
     match bytes {
         0..1024 => format!("{bytes} B"),
         1024..1_048_576 => format!("{:.1} KiB", bytes as f64 / 1024.),
