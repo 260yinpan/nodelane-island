@@ -99,7 +99,7 @@ fn host_receives_one_receipt_only_after_visible_ink() {
 #[test]
 fn only_presented_unhandled_timeouts_are_collected_and_outcomes_are_unchanged() {
     let mut h = Host::new(false);
-    h.input(Input::IdleVisible(false));
+    h.input(Input::AutoHideDock(true));
     let mut policy = PluginPolicy::default();
     for (channel, level) in [
         ("brief", InterruptionLevel::Peek),
@@ -344,7 +344,8 @@ fn closing_resumes_the_temporary_seat_after_the_reading_delay() {
         );
         h.input(Input::Configure("test".into(), policy));
         h.upsert(snapshot("temporary", 5));
-        h.input(Input::IdleVisible(false));
+        h.input(Input::AutoHideDock(true));
+        h.ticks(900);
         h.input(Input::BeginNavigation);
         assert!(h.stage.arbiter().decision().dock.is_empty());
         h.input(Input::Key(NavigationKey::Enter));

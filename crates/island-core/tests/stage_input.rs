@@ -658,9 +658,16 @@ fn a_parked_group_keeps_its_screen_and_yields_only_while_the_dock_is_there() {
     h.stage.set_desktop(a, screens, h.now);
     near(h.center(parked).distance(b.dock()), 0.);
     assert!(h.stage.drain_events().next().is_none());
+    h.input(Input::AutoHideDock(true));
+    h.ticks(900);
+    near(
+        h.blob(&BlobId::Anchor(Anchor::Dock)).contour.blob.height,
+        8.,
+    );
     h.input(Input::ReturnMembers(vec![id("a")]));
     h.ticks(180);
     assert_eq!(h.anchor("a"), Anchor::Dock);
+    assert!(h.stage.presentation(&id("a")).is_some());
     assert_eq!(h.ticks(10), 0);
 }
 

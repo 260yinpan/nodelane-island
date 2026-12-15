@@ -70,7 +70,12 @@ fn idle_menu_uses_the_live_rounded_input_contour_and_sleeps_after_entry() {
         assert!(h.stage.focus_ring().is_none());
         assert_eq!(
             labels(&h),
-            ["打开插件与偏好", "重载全部插件", "隐藏空闲胶囊", "暂停显示"]
+            [
+                "打开插件与偏好",
+                "重载全部插件",
+                "自动隐藏停靠区",
+                "暂停显示"
+            ]
         );
         let menu = h.stage.menu().unwrap();
         assert_eq!(menu.bounds, Rect::new(p.x, p.y + 6., 168., 128.));
@@ -109,7 +114,7 @@ fn idle_menu_uses_the_live_rounded_input_contour_and_sleeps_after_entry() {
         for (i, expected) in [
             MenuAction::Preferences(Target::Home),
             MenuAction::ReloadAll,
-            MenuAction::HideIdle,
+            MenuAction::AutoHideDock(true),
             MenuAction::HideIsland,
         ]
         .into_iter()
@@ -125,6 +130,13 @@ fn idle_menu_uses_the_live_rounded_input_contour_and_sleeps_after_entry() {
         h.ticks(180);
         assert_eq!(h.ticks(144), 0);
         assert_eq!(h.stage.next_deadline(), None);
+        h.input(Input::AutoHideDock(true));
+        open_at(&mut h, p);
+        h.input(Input::Leave);
+        assert_eq!(h.stage.next_deadline(), None);
+        assert_eq!(labels(&h)[2], "关闭自动隐藏");
+        click_row(&mut h, 2);
+        action(&mut h, MenuAction::AutoHideDock(false));
     }
 }
 
@@ -608,10 +620,6 @@ fn an_existing_expansion_starts_at_its_first_button_and_idle_activation_reveals_
     assert!(!h.stage.navigating() && !h.stage.menu_open());
     assert!(h.stage.arbiter().decision().expanded.is_none());
     h.input(Input::Command(HostCommand::End(id("manual"))));
-    h.input(Input::IdleVisible(false));
-    h.input(Input::BeginNavigation);
-    assert!(!h.stage.navigating());
-    h.input(Input::IdleVisible(true));
     h.input(Input::Hidden(true));
     h.input(Input::BeginNavigation);
     assert!(!h.stage.navigating() && h.stage.focus_ring().is_none());
@@ -772,8 +780,12 @@ fn navigation_preflight_requires_a_visible_target_and_an_available_pointer() {
     let mut h = Host::new(true);
     h.ticks(180);
     assert!(h.stage.can_navigate());
-    h.input(Input::IdleVisible(false));
-    assert!(!h.stage.can_navigate());
+    h.input(Input::AutoHideDock(true));
+    h.ticks(900);
+    assert!(h.stage.can_navigate());
+    h.input(Input::BeginNavigation);
+    assert!(h.stage.navigating());
+    h.input(Input::EndNavigation);
     h.upsert(snapshot("held", 1));
     h.ticks(180);
     let p = h.center(Anchor::Dock);

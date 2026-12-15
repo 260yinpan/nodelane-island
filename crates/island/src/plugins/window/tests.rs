@@ -521,7 +521,7 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
         ChannelId::new("probe", "second"),
         ChannelEdit::Resident(Residency::OnDemand),
     ))?;
-    services.dispatch(Request::Menu(MenuAction::HideIdle))?;
+    services.dispatch(Request::Menu(MenuAction::AutoHideDock(true)))?;
     window.dispatch(Command::Channel(
         notice.clone(),
         ChannelEdit::Level(InterruptionLevel::Prominent),
@@ -544,7 +544,7 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
             && s.environment.scale.percent() == Some(125)
             && s.environment.expand_on_hover
             && s.environment.reduced_motion == ReducedMotionPolicy::Reduced
-            && !s.environment.idle_visible
+            && s.environment.auto_hide_dock
             && !s.environment.fullscreen_hide
     });
     // 紧凑菜单和偏好窗口连续设置两个按需渠道：从磁盘重新发现也必须同时生效。
@@ -553,19 +553,23 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     assert_eq!(saved.scale.percent(), Some(125));
     assert_eq!(saved.dock_position, DockPosition::BottomRight);
     assert!(saved.expand_on_hover);
+    assert!(saved.auto_hide_dock);
     window.dispatch(Command::DockPosition(DockPosition::TopCenter))?;
     window.dispatch(Command::Scale(IslandScale::default()))?;
     window.dispatch(Command::ExpandOnHover(false))?;
+    window.dispatch(Command::AutoHideDock(false))?;
     until(&mut window, |s| {
         s.environment.scale.percent().is_none()
             && s.environment.dock_position == DockPosition::TopCenter
             && !s.environment.expand_on_hover
+            && !s.environment.auto_hide_dock
     });
     window.runtime.writers.config.flush()?;
     let reset = island_script::discover(&dir)?;
     assert_eq!(reset.scale, IslandScale::default());
     assert_eq!(reset.dock_position, DockPosition::default());
     assert!(!reset.expand_on_hover);
+    assert!(!reset.auto_hide_dock);
     let probe = saved.plugins.iter().find(|p| p.id == "probe").unwrap();
     for name in ["live", "second"] {
         assert_eq!(
@@ -731,7 +735,7 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     assert!(window.dispatch(setting(6)).is_err());
     assert!(
         services
-            .dispatch(Request::Menu(MenuAction::HideIdle))
+            .dispatch(Request::Menu(MenuAction::AutoHideDock(true)))
             .is_err()
     );
     assert_eq!(fs::read_to_string(config)?, "# broken\nbad = ]\n");
@@ -989,12 +993,12 @@ fn source_commands_preserve_manual_edits_and_an_explicit_empty_list() -> Result<
         let url = snapshot.store.sources[0].url.clone();
         assert_eq!(url, "http://127.0.0.1:1/v3/index.json");
         update_file(&config, |_| {
-            Ok(Some("# 手写字段\nidle_visible = false\nplugin_sources = [{name='重命名', url='http://127.0.0.1:1', enabled=false}]".into()))
+            Ok(Some("# 手写字段\nauto_hide_dock = true\nplugin_sources = [{name='重命名', url='http://127.0.0.1:1', enabled=false}]".into()))
         })?;
         window.dispatch(Command::Store(Action::RemoveSource(url)))?;
         until(&mut window, |s| s.store.sources.is_empty() && !s.store.busy);
         let saved = fs::read_to_string(&config)?;
-        assert!(saved.starts_with("# 手写字段\nidle_visible = false"));
+        assert!(saved.starts_with("# 手写字段\nauto_hide_dock = true"));
         assert!(
             saved.parse::<toml::Table>()?["plugin_sources"]
                 .as_array()

@@ -28,6 +28,8 @@ git submodule update --init -- third_party/luajit
 
 Dock 的[更多](docs/design/visual-and-motion.md#31-dock-按需唤出与更多)逐行展示隐藏的 Activity。[待阅](docs/design/visual-and-motion.md#32-待阅)单独收纳本次运行内未操作便超时的提醒。
 
+「岛与环境 → 显示 → 自动隐藏停靠区」默认关闭。开启后，鼠标移出 5 秒，Dock 缩成小黑条；在黑条上悬停 0.2 秒即可恢复。提醒会自动唤出 Dock，显示期间保持可见。
+
 插件沿用 `@api 1`。[临时岛](docs/plugin-api/publication.md#transient)和[画布循环滚动](docs/plugin-api/views/canvas.md#循环滚动)要求 `@min_host 0.2.0`。使用[全幅背景](docs/plugin-api/views/canvas.md#全幅背景)或[滚动正文](docs/plugin-api/views/content.md#滚动正文)时声明 `@min_host 0.3.0`。
 
 插件可用 [`island.notifications.watch`](docs/plugin-api/notifications.md) 接收指定应用的 Windows 通知变化。实验性监听可由插件为具体来源默认开启，在「插件 → 已安装」的插件设置中可按来源开关，不拦截系统横幅。

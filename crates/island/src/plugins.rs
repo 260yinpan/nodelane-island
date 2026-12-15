@@ -338,7 +338,7 @@ impl<'a> Services<'a> {
             }
             MenuAction::ReloadPlugin(plugin) => runtime()?.supervisor.reload_plugin(plugin),
             MenuAction::ReloadAll => runtime()?.supervisor.reload_all(),
-            MenuAction::HideIdle => runtime()?.idle_visible(false)?,
+            MenuAction::AutoHideDock(enabled) => runtime()?.auto_hide_dock(enabled)?,
             MenuAction::HideIsland => {
                 self.controls.set_paused(true)?;
                 self.window.refresh();

@@ -316,7 +316,6 @@ fn read_first_layer(d: &Desktop) -> Result<Pixels> {
 #[test]
 fn sdf_discards_stats_ink_painted_outside_the_idle_blob() -> Result<()> {
     let mut d = Desktop::new(1., false)?;
-    d.input(Input::IdleVisible(true));
     d.settle();
     let stats = Stats {
         frame: 123456789,
@@ -428,7 +427,6 @@ fn attached_expansion_couples_its_anchor_and_reduced_motion_paints_in_z_order() 
 #[test]
 fn dock_translation_across_the_top_bleed_only_moves_the_visual() -> Result<()> {
     let mut d = Desktop::new(1.5, false)?;
-    d.input(Input::IdleVisible(true));
     d.settle();
     let original = d.capture(None)?;
     let presents = d.gpu.presents;

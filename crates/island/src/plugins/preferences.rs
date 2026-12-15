@@ -410,10 +410,10 @@ mod tests {
         writers.config.submit(vec![
             ConfigEdit::new(&["plugins", "first", "enabled"], None, Some(&false.into())),
             ConfigEdit::new(&["plugins", "first", "priority"], None, Some(&42.into())),
-            ConfigEdit::new(&["idle_visible"], None, Some(&false.into())),
+            ConfigEdit::new(&["auto_hide_dock"], None, Some(&true.into())),
         ])?;
         supervisor.refresh_preferences();
-        wait_input(&rx, |input| matches!(input, Input::IdleVisible(false)))?;
+        wait_input(&rx, |input| matches!(input, Input::AutoHideDock(true)))?;
         // 全局策略先到，直接核对随后发往舞台的插件策略，避免读到重扫中的旧目录。
         wait_input(&rx, |input| {
             matches!(input, Input::Configure(id, p)
@@ -421,7 +421,7 @@ mod tests {
         })?;
         assert_eq!(fs::read_to_string(&path)?, source);
         assert!(router.generation("first").is_none());
-        assert!(!supervisor.diagnostics().globals.idle_visible);
+        assert!(supervisor.diagnostics().globals.auto_hide_dock);
         assert_eq!(
             writers.config.overrides()?["plugins"]["first"]["priority"].as_integer(),
             Some(42)
@@ -452,7 +452,7 @@ mod tests {
         // 此处开发目录与配置目录重叠。写盘失败时只有临时文件变化。
         let replace = || {
             crate::config_writer::update_file(&path, |_| {
-                Ok(Some(format!("{source}idle_visible = false\n")))
+                Ok(Some(format!("{source}auto_hide_dock = true\n")))
             })
         };
         let pinned = fs::File::options().read(true).share_mode(1).open(&path)?;
@@ -464,7 +464,7 @@ mod tests {
         drop(pinned);
         assert!(replace()?);
         scans.recv_timeout(Duration::from_secs(5))?;
-        assert!(!supervisor.diagnostics().globals.idle_visible);
+        assert!(supervisor.diagnostics().globals.auto_hide_dock);
         supervisor.shutdown()?;
         Ok(())
     }
@@ -503,20 +503,20 @@ mod tests {
         supervisor.refresh_preferences();
         disabled()?;
         writers.config.submit(vec![
-            off(&["idle_visible"]),
+            ConfigEdit::new(&["auto_hide_dock"], None, Some(&true.into())),
             off(&["plugins", "b", "channels", "alert", "enabled"]),
         ])?;
         let conflict = "plugins.b.channels=0 # 外部修改\n";
         fs::write(&path, conflict)?;
         disabled()?;
         let diag = router.diagnostics();
-        assert!(diag.globals.idle_visible, "冲突事务不能只生效一半");
+        assert!(!diag.globals.auto_hide_dock, "冲突事务不能只生效一半");
         assert!(diag.rejected.iter().any(|e| e.path == path));
         assert!(diag.writer_error.is_some_and(|e| e.contains("channels")));
         assert_eq!(fs::read_to_string(&path)?, conflict);
         let pending = writers.config.overrides()?;
         assert_eq!(pending["plugins"]["a"]["enabled"], false.into());
-        assert!(!pending.contains_key("idle_visible"));
+        assert!(!pending.contains_key("auto_hide_dock"));
         assert!(writers.config.flush().unwrap_err().is::<std::io::Error>());
         fs::write(&path, "# repaired\n")?;
         drop(pinned);
@@ -529,7 +529,7 @@ mod tests {
             saved["plugins"]["b"]["channels"]["alert"]["enabled"],
             false.into()
         );
-        assert_eq!(saved["idle_visible"], false.into());
+        assert_eq!(saved["auto_hide_dock"], true.into());
         assert!(router.diagnostics().writer_error.is_none());
         supervisor.shutdown()?;
         Ok(())

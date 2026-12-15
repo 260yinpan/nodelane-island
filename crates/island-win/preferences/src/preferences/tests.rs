@@ -1158,7 +1158,7 @@ fn environment() {
     keypress(&prefs, "enter");
     assert!(matches!(next(), Ok(Command::Scale(scale)) if scale.percent() == Some(75)));
     click(&prefs, 1030., 369.);
-    assert!(matches!(next(), Ok(Command::IdleVisible(false))));
+    assert!(matches!(next(), Ok(Command::AutoHideDock(true))));
     click(&prefs, 1030., 431.);
     assert!(matches!(next(), Ok(Command::ExpandOnHover(true))));
     drive(&prefs, |p, _, cx| {
@@ -1303,7 +1303,7 @@ impl Sample {
         );
         let switch = toggle(
             "enabled",
-            "空闲时显示停靠区",
+            "自动隐藏停靠区",
             self.enabled,
             false,
             cx.listener(|panel, &enabled, _, cx| {
@@ -1328,8 +1328,8 @@ impl Sample {
                     .child(divider(c))
                     .child(setting(
                         c,
-                        "空闲时显示停靠区",
-                        Some("没有活动时仍然显示停靠区。"),
+                        "自动隐藏停靠区",
+                        Some("鼠标移出 5 秒后缩成小黑条，悬停 0.2 秒后恢复。显示提醒时不会隐藏。"),
                         switch,
                     ))
                     .child(divider(c))

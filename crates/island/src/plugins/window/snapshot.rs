@@ -170,7 +170,7 @@ impl Window {
         environment.monitor_policy = globals.monitor_policy;
         environment.dock_position = globals.dock_position;
         environment.scale = globals.scale;
-        environment.idle_visible = globals.idle_visible;
+        environment.auto_hide_dock = globals.auto_hide_dock;
         environment.expand_on_hover = globals.expand_on_hover;
         environment.reduced_motion = globals.reduced_motion;
         environment.fullscreen_hide = globals.fullscreen_hide;

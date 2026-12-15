@@ -429,11 +429,11 @@ impl Panel {
         let env = &self.snapshot.environment;
         let locked = self.snapshot.config_error.is_some();
         let position = dock_position(c, env.dock_position, locked, w, cx);
-        let switch = |label: &'static str, checked, command: fn(bool) -> Command| {
+        let switch = |label: &'static str, description, checked, command: fn(bool) -> Command| {
             setting(
                 c,
                 label,
-                None,
+                description,
                 toggle(
                     label,
                     label,
@@ -507,19 +507,22 @@ impl Panel {
             ))
             .child(divider(c))
             .child(switch(
-                "空闲时显示停靠区",
-                env.idle_visible,
-                Command::IdleVisible,
+                "自动隐藏停靠区",
+                Some("鼠标移出 5 秒后缩成小黑条，悬停 0.2 秒后恢复。显示提醒时不会隐藏。"),
+                env.auto_hide_dock,
+                Command::AutoHideDock,
             ))
             .child(divider(c))
             .child(switch(
                 "鼠标移入时展开",
+                None,
                 env.expand_on_hover,
                 Command::ExpandOnHover,
             ))
             .child(divider(c))
             .child(switch(
                 "全屏时隐藏 NodeLane Island",
+                None,
                 env.fullscreen_hide,
                 Command::FullscreenHide,
             ))
@@ -565,7 +568,12 @@ impl Panel {
                     .disabled(locked || hotkey.binding == Hotkey::default()),
             );
         let startup = group(c)
-            .child(switch("登录时启动", env.autostart, Command::Autostart))
+            .child(switch(
+                "登录时启动",
+                None,
+                env.autostart,
+                Command::Autostart,
+            ))
             .child(divider(c))
             .child(setting(c, focus_label, Some(&active), enabled))
             .child(divider(c))

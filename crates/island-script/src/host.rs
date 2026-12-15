@@ -124,7 +124,6 @@ pub struct PluginHost {
     pub(crate) session: Option<Arc<crate::supervisor::Session>>,
     watchdog: Arc<Watchdog>,
     pub(crate) notifications: Arc<crate::notifications::Hub>,
-    idle_visible: Option<bool>,
 }
 
 impl PluginHost {
@@ -141,7 +140,6 @@ impl PluginHost {
             session: None,
             watchdog: Watchdog::start()?,
             notifications: Arc::default(),
-            idle_visible: None,
         })
     }
 
@@ -152,7 +150,6 @@ impl PluginHost {
     pub unsafe fn open(config_dir: &Path) -> Result<Self, HostError> {
         let mut discovery = discover(config_dir)?;
         let mut host = Self::new()?;
-        host.idle_visible = discovery.idle_visible;
         host.router.diagnostics.scanned(&mut discovery);
         host.notifications.configure(discovery.notification_sources);
         for spec in discovery.plugins {
@@ -362,9 +359,6 @@ impl PluginHost {
 
     pub fn router(&self) -> PluginRouter {
         self.router.clone()
-    }
-    pub fn idle_visible(&self) -> Option<bool> {
-        self.idle_visible
     }
     pub fn generation(&self, plugin: &str) -> Option<Arc<GenerationState>> {
         self.running.get(plugin).map(|g| g.state.clone())

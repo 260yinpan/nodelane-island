@@ -17,7 +17,7 @@ pub enum MenuAction {
     DisableAlerts(ChannelId),
     ReloadPlugin(Arc<str>),
     ReloadAll,
-    HideIdle,
+    AutoHideDock(bool),
     HideIsland,
 }
 
@@ -65,7 +65,9 @@ enum Context {
         channel: ChannelId,
         secondary: Option<Secondary>,
     },
-    Idle,
+    Idle {
+        auto_hide: bool,
+    },
     Background(Anchor),
 }
 
@@ -96,14 +98,19 @@ impl Context {
                 ));
                 rows.push(home);
             }
-            Self::Idle | Self::Background(_) => {
+            Self::Idle { .. } | Self::Background(_) => {
                 rows.push(home);
                 if let Self::Background(Anchor::Detached(id)) = self {
                     rows.push(("归位到 Dock".into(), Command::Return(*id)));
                 }
                 rows.push(("重载全部插件".into(), Host(ReloadAll)));
-                if matches!(self, Self::Idle) {
-                    rows.push(("隐藏空闲胶囊".into(), Host(HideIdle)));
+                if let Self::Idle { auto_hide } = self {
+                    let label = if *auto_hide {
+                        "关闭自动隐藏"
+                    } else {
+                        "自动隐藏停靠区"
+                    };
+                    rows.push((label.into(), Host(AutoHideDock(!auto_hide))));
                 }
             }
         }
@@ -261,7 +268,9 @@ impl<M: TextMeasurer> Stage<M> {
         }
         Some(
             if hit.blob.dock() && target.segments.is_empty() && !target.anchor {
-                Context::Idle
+                Context::Idle {
+                    auto_hide: self.auto_hide_dock,
+                }
             } else {
                 Context::Background(anchor)
             },

@@ -439,6 +439,46 @@ fn desktop_menu_covers_expanded_blob() -> TestResult {
 }
 
 #[test]
+fn auto_hide_draws_only_a_black_bar_until_hover() -> TestResult {
+    for scale in SCALES {
+        let mut d = Desktop::new(scale, false)?;
+        d.activity(
+            "music",
+            1,
+            ActivityViews {
+                compact_leading: Some(View::symbol("Music")),
+                compact_trailing: Some(View::text("正在播放", TextStyle::Caption)),
+                ..Default::default()
+            },
+        );
+        d.settle();
+        let before = d.capture(None)?;
+        d.input(Input::AutoHideDock(true));
+        d.advance(Duration::from_secs(5));
+        d.settle();
+        let bar = d.capture(None)?;
+        let center = d.blob(BlobId::Anchor(Anchor::Dock)).contour.center;
+        for dx in [-27., 0., 27.] {
+            assert_eq!(
+                d.pixel(&bar, Point::new(center.x + dx, center.y)),
+                [0, 0, 0, 255]
+            );
+        }
+        assert_idle(&mut d)?;
+        d.input(Input::Move(center));
+        d.settle();
+        let restored = d.capture(None)?;
+        assert!(d.blob(BlobId::Anchor(Anchor::Dock)).contour.blob.height >= 34.);
+        export_dpi(
+            "ISLAND_DOCK_SHOTS",
+            scale,
+            vec![("before", before), ("bar", bar), ("restored", restored)],
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
 fn menu_readback_dimensions_ink_and_states() -> TestResult {
     let fill = [21, 19, 19, 242]; // #141416F2, premultiplied BGRA
     for scale in SCALES {
@@ -518,7 +558,7 @@ fn menu_readback_dimensions_ink_and_states() -> TestResult {
             &d,
             &pressed,
             d.stage.menu().unwrap().row_rect(2),
-            "隐藏空闲胶囊",
+            "自动隐藏停靠区",
             fill,
         );
         assert_idle(&mut d)?;

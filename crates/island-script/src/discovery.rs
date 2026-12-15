@@ -69,7 +69,7 @@ impl PluginSpec {
 pub struct Discovery {
     /// Includes disabled plugins so their Settings and Channel policies remain available.
     pub plugins: Vec<PluginSpec>,
-    pub idle_visible: Option<bool>,
+    pub auto_hide_dock: bool,
     pub expand_on_hover: bool,
     pub monitor_policy: MonitorPolicy,
     pub dock_position: DockPosition,
@@ -279,7 +279,7 @@ pub(crate) fn discover_watching(
     let (notification_sources, notification_error_line) = config.notification_sources();
     let found = Discovery {
         plugins: plugins.into_values().collect(),
-        idle_visible: config.idle_visible,
+        auto_hide_dock: config.auto_hide_dock,
         expand_on_hover: config.expand_on_hover,
         monitor_policy: config.monitor_policy,
         dock_position: config.dock_position,
@@ -508,15 +508,15 @@ mod tests {
         let result = (|| {
             let path = dir.join("config.toml");
             let replacement = dir.join("saving.toml");
-            fs::write(&path, "idle_visible = false")?;
-            fs::write(&replacement, "idle_visible = true")?;
+            fs::write(&path, "auto_hide_dock = false")?;
+            fs::write(&replacement, "auto_hide_dock = true")?;
             let mut previous = open_source(&path)?;
             assert!(fs::File::options().write(true).open(&path).is_err());
             fs::rename(&replacement, &path)?;
             let mut text = String::new();
             previous.read_to_string(&mut text)?;
-            assert_eq!(text, "idle_visible = false");
-            assert_eq!(read_source(&path)?, "idle_visible = true");
+            assert_eq!(text, "auto_hide_dock = false");
+            assert_eq!(read_source(&path)?, "auto_hide_dock = true");
             Ok(())
         })();
         fs::remove_dir_all(dir)?;

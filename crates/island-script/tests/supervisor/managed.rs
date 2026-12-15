@@ -555,8 +555,8 @@ fn installed_uses_records_only_and_development_watches_the_requested_directory()
     assert_eq!(snapshot.plugins.len(), 1);
     assert!(snapshot.rejected.is_empty());
     assert!(!default.join(".island").exists() && !default.join(".luarc.json").exists());
-    fs::write(&file, "plugin_dirs = 7\nidle_visible=false").unwrap();
-    rt.until(|i| matches!(i, Input::IdleVisible(false)));
+    fs::write(&file, "plugin_dirs = 7\nauto_hide_dock=true").unwrap();
+    rt.until(|i| matches!(i, Input::AutoHideDock(true)));
     let b = release("demo", 2);
     install(&root, &b, Mode::Manual, "island.activity {priority=32}");
     let refresh = rt.host.as_ref().unwrap().refresher();

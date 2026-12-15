@@ -909,7 +909,7 @@ fn settings_and_policies_follow_configuration_events() {
     let old = rt.routes.generation("sample").unwrap().handle;
     let file = config.join("config.toml");
     let update = r#"
-        idle_visible = false
+        auto_hide_dock = true
         [plugins.sample]
         priority = 89
         [plugins.sample.channels.default]
@@ -923,7 +923,7 @@ fn settings_and_policies_follow_configuration_events() {
     "#;
     fs::write(&file, update).unwrap();
     let seen = rt.until(|i| upsert(i, "sample", 22));
-    assert!(seen.iter().any(|i| matches!(i, Input::IdleVisible(false))));
+    assert!(seen.iter().any(|i| matches!(i, Input::AutoHideDock(true))));
     assert!(seen.iter().any(|i| matches!(i, Input::Configure(id,p) if id.as_ref()=="sample" &&
         p.priority==Some(89) && p.overrides["default"].resident==Some(Residency::OnDemand) &&
         p.overrides["alert"].level==Some(InterruptionLevel::Prominent) &&
@@ -1195,8 +1195,8 @@ fn check_recovery(case: &str) {
         "fault",
         "island.activity {priority=49}",
     );
-    fs::write(root.join("config/config.toml"), "idle_visible=false").unwrap();
-    rt.until(|i| matches!(i, Input::IdleVisible(false)));
+    fs::write(root.join("config/config.toml"), "auto_hide_dock=true").unwrap();
+    rt.until(|i| matches!(i, Input::AutoHideDock(true)));
     assert!(
         rt.routes.generation("fault").is_none(),
         "Safe Mode lasts for this session"

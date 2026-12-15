@@ -210,8 +210,12 @@ impl<M: TextMeasurer> Stage<M> {
             let migration = attachment
                 .filter(|(.., o)| matches!(o, Owner::Activity(_)))
                 .map(|(_, t, _, o)| (o, *t));
-            let owners = self.owners(a);
-            let (segments, size) = self.capsule(a, owners, migration);
+            // 黑条沿用 Dock 的轮廓和命中区。只撤下单元，不改变仲裁、停放位置或提醒队列。
+            let (segments, size) = if a == Anchor::Dock && self.dock_bar {
+                (Vec::new(), Size::new(64., 8.))
+            } else {
+                self.capsule(a, self.owners(a), migration)
+            };
             let park = match a {
                 Anchor::Dock | Anchor::More(_) => None,
                 Anchor::Detached(id) => Some(&self.parks[&id]),
@@ -224,7 +228,7 @@ impl<M: TextMeasurer> Stage<M> {
             let absorbed = attachment.is_some()
                 && !self.arbiter.hidden()
                 && match segments.as_slice() {
-                    [] => !self.reduced || !self.idle_visible,
+                    [] => !self.reduced,
                     [only] => !self.reduced && migration.is_some() && !only.layout.has_elements(),
                     _ => false,
                 };
@@ -381,12 +385,8 @@ impl<M: TextMeasurer> Stage<M> {
 
     fn apply_target(&mut self, target: &Target, special: Option<Preset>) {
         let hidden = self.arbiter.hidden();
-        let shown = (!hidden
-            || self.arbiter.decision().expanded.is_some() && target.id.fullscreen_visible())
-            && (!target.id.dock()
-                || hidden && target.anchor
-                || !target.segments.is_empty()
-                || self.idle_visible);
+        let shown =
+            !hidden || self.arbiter.decision().expanded.is_some() && target.id.fullscreen_visible();
         let flight = match target.id {
             BlobId::Anchor(Anchor::Detached(id)) => self.parks.get(&id).map(|p| p.flight),
             _ => None,
@@ -648,8 +648,13 @@ impl<M: TextMeasurer> Stage<M> {
         handoff_at: Option<Duration>,
         open_at: Option<Point>,
     ) {
+        // 在同一次布局里还原提醒锚点，避免提醒先附着到黑条再跳到完整 Dock。
+        if self.dock_bar && (!self.auto_hide_dock || self.dock_required()) {
+            self.dock_bar = false;
+        }
         self.compose(wheel, handoff_at, open_at);
         self.reconcile_interaction();
+        self.schedule_dock();
     }
 
     fn compose(

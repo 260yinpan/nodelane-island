@@ -68,7 +68,7 @@ _Avoid_: 面板、弹窗、卡片、抽屉
 _Avoid_: 复制、飞入、Hero
 
 **Idle（空闲态）**:
-**Dock** 无可见单元和待阅入口时的形态（极小胶囊或完全隐藏，由用户配置）。
+**Dock** 无可见单元和待阅入口时的待命胶囊。开启自动隐藏后，Idle 和有单元的 Dock 都能缩成小黑条。
 
 **Hidden（隐藏态）**:
 全屏应用或用户手动隐藏时 **Island** 完全不可见且不可交互的状态，与无 **Activity** 的 **Idle** 不同（唯一例外：用户开启 `break_fullscreen` 的 prominent **Alert** 及其 Dock **锚点**）。

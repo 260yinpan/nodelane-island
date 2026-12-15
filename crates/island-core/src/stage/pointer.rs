@@ -12,8 +12,50 @@ impl Press {
 }
 
 impl<M: TextMeasurer> Stage<M> {
+    // peek 占首单元，banner、prominent、更多和待阅占展开位；脱离 Blob 的展开不占用 Dock。
+    pub(super) fn dock_required(&self) -> bool {
+        let decision = self.arbiter.decision();
+        self.arbiter.hidden()
+            || self.is_transient()
+            || matches!(decision.dock.first(), Some(Owner::Alert(_)))
+            || decision.expanded.as_ref().is_some_and(|owner| {
+                !matches!(owner, Owner::Activity(_)) || decision.dock.contains(owner)
+            })
+            || self.drag.is_some()
+    }
+
+    pub(super) fn schedule_dock(&mut self) {
+        let over_dock = self.hover.as_ref().is_some_and(|h| h.blob.dock());
+        // 窄单元恢复后可能让静止指针落在轮廓外。保留该点跨过系统离开消息，
+        // 防止黑条再次扫到同一像素时循环唤出；移动到黑条内其他位置即可恢复。
+        if self.auto_hide_dock && !self.dock_bar && self.cursor.is_some() {
+            self.dock_exit_point = self.cursor.filter(|_| !over_dock);
+        }
+        if !self.auto_hide_dock
+            || self.dock_bar != over_dock
+            || self.dock_bar && self.cursor == self.dock_exit_point
+            || self.menu_open()
+            || self.navigating()
+            || self.pointer_captured()
+            || self.dock_required()
+        {
+            self.dock_switch_at = None;
+            return;
+        }
+        // 只在移出 Dock 或移入黑条时设一次截止时间，连续移动和插件刷新不延后。
+        let delay = if self.dock_bar {
+            self.dock_exit_point = None;
+            DOCK_REVEAL_DELAY
+        } else {
+            DOCK_HIDE_DELAY
+        };
+        self.dock_switch_at
+            .get_or_insert(self.now.saturating_add(delay));
+    }
+
     pub(super) fn allows_input(&self, blob: BlobId) -> bool {
-        matches!(blob, BlobId::Expanded(_)) || self.arbiter.allows_anchor_click()
+        matches!(blob, BlobId::Expanded(_))
+            || self.arbiter.allows_anchor_click() && !(self.dock_bar && blob.dock())
     }
 
     /// 用同一帧的轮廓与可见控件命中，后绘制的控件优先。
@@ -99,6 +141,7 @@ impl<M: TextMeasurer> Stage<M> {
         }
         let hovered = self.hover.as_ref().filter(|h| {
             self.hover_at.is_none()
+                && !(self.dock_bar && h.blob.dock())
                 && self.drag.is_none()
                 && self.stationary_click.is_none_or(|(id, _)| id != h.blob)
         });
@@ -298,7 +341,9 @@ impl<M: TextMeasurer> Stage<M> {
                     // 滚轮不足一格的余量只属于本次进入的 Blob。
                     self.wheel_delta = 0;
                     self.stationary_wheel = false;
-                    Some(self.now.saturating_add(HOVER_DELAY))
+                    // 黑条只等待恢复，不触发普通胶囊的悬停反馈。
+                    (!(self.dock_bar && h.blob.dock()))
+                        .then(|| self.now.saturating_add(HOVER_DELAY))
                 }
             });
             self.hover = hit;
@@ -308,6 +353,9 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn leave(&mut self) {
+        if self.hover.is_some() {
+            self.dock_exit_point = None;
+        }
         self.cursor = None;
         self.hover = None;
         self.hover_at = None;

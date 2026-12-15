@@ -563,7 +563,7 @@ impl Demo {
                 return Ok(self.publish(out)?);
             }
             MenuAction::Preferences(_) => return Ok(window.open(Target::Home)?),
-            MenuAction::HideIdle => return controls.hide_idle(),
+            MenuAction::AutoHideDock(enabled) => return Ok(out.send(Input::AutoHideDock(enabled))?),
             MenuAction::HideIsland => {
                 controls.set_paused(true)?;
                 window.refresh();

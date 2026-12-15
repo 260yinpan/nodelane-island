@@ -67,6 +67,11 @@ fn dock_positions_keep_the_selected_edge_and_expand_inward() {
         };
         h.ticks(240);
         check_edge(&h);
+        h.input(Input::AutoHideDock(true));
+        h.ticks(900);
+        near(dock_rect(&h).height, 8.);
+        check_edge(&h);
+        h.input(Input::AutoHideDock(false));
         for name in ["first", "second"] {
             h.upsert(snapshot(name, 1));
             h.ticks(180);
@@ -148,7 +153,7 @@ fn hidden_dock_reveals_and_absorbs_at_the_new_bottom_edge() {
 }
 
 #[test]
-fn a_relocated_dock_releases_the_old_placement_and_accepts_a_hidden_drop() {
+fn a_relocated_dock_releases_the_old_placement_and_accepts_a_drop_after_auto_hide() {
     use island_core::DockPosition::{BottomLeft, BottomRight, TopCenter};
     let mut h = Host::new(false);
     let work = viewport().work;
@@ -176,17 +181,19 @@ fn a_relocated_dock_releases_the_old_placement_and_accepts_a_hidden_drop() {
     near(h.center(parked).distance(wanted), 0.);
     assert!(h.stage.drain_events().next().is_none());
     h.input(Input::Command(HostCommand::End(id("wide"))));
-    h.input(Input::IdleVisible(false));
-    h.ticks(180);
-    // 空闲胶囊不可见，换到无冲突的位置不应启动跨屏动画。
+    h.input(Input::AutoHideDock(true));
+    h.ticks(900);
     h.input(Input::DockPosition(BottomRight));
-    assert!(!h.tick());
+    assert!(h.tick());
     h.input(Input::DockPosition(BottomLeft));
     h.ticks(180);
-    // 落在保底吸附框内、隐藏轮廓的液桥范围外。
+    near(dock_rect(&h).height, 8.);
+    // 起拖即还原 Idle，落点在保底吸附框内、液桥范围外。
     let to = Point::new(work.x + 184., work.bottom() - 54.);
     h.begin_drag(parked, to);
     h.ticks(180);
+    near(dock_rect(&h).height, 24.);
+    assert_eq!(h.stage.next_deadline(), None);
     h.input(Input::Up(to));
     h.ticks(180);
     assert_eq!(h.anchor("a"), Anchor::Dock);
@@ -294,7 +301,7 @@ fn returning_hidden_on_demand_members_only_removes_the_placement() {
 fn manual_pause_suppresses_even_an_active_and_queued_fullscreen_exception() {
     let mut h = Host::new(false);
     enable_prominent(&mut h);
-    h.input(Input::IdleVisible(false));
+    h.input(Input::AutoHideDock(true));
     h.input(Input::Fullscreen(true));
     h.ticks(180);
     h.input(alert("active", "urgent"));
@@ -1163,12 +1170,21 @@ fn on_demand_wheel_discards_partial_notches_from_cooldown_leave_and_other_blobs(
     h.input(Input::Configure("test".into(), manual_policy()));
     scroll(&mut h, dock, 60);
     assert!(h.stage.arbiter().decision().dock.is_empty());
+    // 进入黑条时也要丢弃上次半格；黑条上的整格不能唤出按需项。
+    h.input(Input::AutoHideDock(true));
+    h.input(Input::Leave);
+    h.ticks(900);
+    let bar = h.center(Anchor::Dock);
+    scroll(&mut h, bar, 120);
+    h.ticks(180);
+    scroll(&mut h, dock, 60);
+    assert!(h.stage.arbiter().decision().dock.is_empty());
     scroll(&mut h, dock, 60);
     assert_eq!(owners(&h, Anchor::Dock), [Owner::Activity(id("a"))]);
 }
 
 #[test]
-fn on_demand_navigation_with_idle_off_focuses_the_first_available_dock_member() {
+fn navigation_from_the_bar_focuses_the_first_available_on_demand_member() {
     use island_core::stage::NavigationKey;
 
     for (reduced, parked, expected) in [(false, false, "a"), (true, true, "b")] {
@@ -1176,8 +1192,8 @@ fn on_demand_navigation_with_idle_off_focuses_the_first_available_dock_member() 
         if parked {
             h.input(restore(id("a"), Placement::clamped(0.25, 0.7)));
         }
-        h.input(Input::IdleVisible(false));
-        h.ticks(240);
+        h.input(Input::AutoHideDock(true));
+        h.ticks(900);
         assert!(h.stage.can_navigate());
         assert!(h.stage.arbiter().decision().dock.is_empty());
         h.input(Input::BeginNavigation);
@@ -1228,7 +1244,7 @@ fn on_demand_navigation_with_idle_off_focuses_the_first_available_dock_member() 
 #[test]
 fn on_demand_navigation_respects_hidden_off_and_existing_targets() {
     let mut h = two_on_demand(false);
-    h.input(Input::IdleVisible(false));
+    h.input(Input::AutoHideDock(true));
     let denied = |h: &mut Host| {
         h.ticks(180);
         assert!(!h.stage.can_navigate());
@@ -1252,7 +1268,14 @@ fn on_demand_navigation_respects_hidden_off_and_existing_targets() {
         },
     );
     h.input(Input::Configure("test".into(), off));
-    denied(&mut h);
+    let focus_idle = |h: &mut Host| {
+        h.ticks(900);
+        h.input(Input::BeginNavigation);
+        assert!(h.stage.navigating());
+        assert!(h.stage.arbiter().decision().dock.is_empty());
+        h.input(Input::EndNavigation);
+    };
+    focus_idle(&mut h);
     h.input(Input::Configure("test".into(), manual_policy()));
     h.upsert(snapshot("resident", 1));
     h.input(Input::BeginNavigation);
@@ -1269,7 +1292,7 @@ fn on_demand_navigation_respects_hidden_off_and_existing_targets() {
     assert!(h.stage.arbiter().decision().dock.is_empty());
     h.input(Input::EndNavigation);
     h.input(Input::Unload("test".into()));
-    denied(&mut h);
+    focus_idle(&mut h);
 }
 
 #[test]
@@ -1483,6 +1506,139 @@ fn reaching_the_drag_threshold_on_an_ineligible_target_cancels_the_click() {
 }
 
 #[test]
+fn auto_hide_waits_for_continuous_leave_and_hover_and_keeps_detached_content() {
+    for reduced in [false, true] {
+        let mut h = Host::new(reduced);
+        h.input(restore(id("parked"), Placement::clamped(0.25, 0.5)));
+        h.upsert(snapshot("parked", 1));
+        h.upsert(snapshot("live", 2));
+        h.ticks(900);
+        let dock = dock_rect(&h);
+        let parked = h.center(h.anchor("parked"));
+        assert_eq!(h.stage.next_deadline(), None);
+        h.input(Input::AutoHideDock(true));
+        h.input(Input::Move(dock.midpoint()));
+        h.ticks(900);
+        assert!(h.stage.presentation(&id("live")).is_some());
+        h.input(Input::Leave);
+        let due = h.now + Duration::from_secs(5);
+        h.ticks(180);
+        h.upsert(snapshot("live", 3));
+        assert_eq!(h.stage.next_deadline(), Some(due));
+        h.now = due - Duration::from_millis(1);
+        h.stage.expire(h.now);
+        assert!(h.stage.presentation(&id("live")).is_some());
+        advance_by(&mut h, Duration::from_millis(1));
+        assert_eq!(h.stage.presentation(&id("live")), None);
+        h.ticks(180);
+        let bar = dock_rect(&h);
+        near(bar.width, 64.);
+        near(bar.height, 8.);
+        near(bar.y, dock.y);
+        assert!(h.stage.hit_test(dock.midpoint()).is_none());
+        assert_eq!(h.center(h.anchor("parked")), parked);
+        assert!(h.stage.presentation(&id("parked")).is_some());
+        h.upsert(snapshot("new", 4));
+        assert_eq!(h.ticks(144), 0);
+        assert_eq!(h.stage.next_deadline(), None);
+
+        h.input(Input::ExpandOnHover(true));
+        let p = bar.midpoint();
+        h.input(Input::Move(p));
+        advance_by(&mut h, Duration::from_millis(199));
+        assert!(owners(&h, Anchor::Dock).is_empty());
+        // 帧时钟已过 200 ms，但队列中还有移出消息。
+        h.stage.set_input_through(h.now);
+        advance_by(&mut h, Duration::from_millis(10));
+        h.input(Input::Leave);
+        h.stage.set_input_through(Duration::MAX);
+        assert_eq!(h.ticks(36), 0);
+        h.input(Input::Move(p));
+        advance_by(&mut h, Duration::from_millis(150));
+        h.input(Input::Move(Point::new(p.x + 2., p.y)));
+        advance_by(&mut h, Duration::from_millis(50));
+        assert_eq!(
+            owners(&h, Anchor::Dock),
+            ["new", "live"].map(|n| Owner::Activity(id(n)))
+        );
+        h.ticks(180);
+        assert!(h.stage.arbiter().decision().expanded.is_none());
+        assert_eq!(h.stage.next_deadline(), None);
+        h.input(Input::Leave);
+        h.ticks(900);
+        assert_eq!(dock_rect(&h), bar);
+        h.input(Input::AutoHideDock(false));
+        h.ticks(900);
+        near(dock_rect(&h).height, 34.);
+        assert_eq!(h.stage.next_deadline(), None);
+    }
+}
+
+#[test]
+fn alerts_reveal_the_dock_and_restart_auto_hide_only_after_timeout() {
+    for level in [
+        InterruptionLevel::Peek,
+        InterruptionLevel::Banner,
+        InterruptionLevel::Prominent,
+    ] {
+        let mut h = Host::new(false);
+        let mut policy = PluginPolicy::default();
+        policy.channels.insert(
+            "notice".into(),
+            ChannelPolicy::Alert {
+                level,
+                enabled: true,
+            },
+        );
+        h.input(Input::Configure("test".into(), policy));
+        h.upsert(snapshot("live", 1));
+        h.input(Input::AutoHideDock(true));
+        h.ticks(900);
+        let bar = dock_rect(&h);
+        near(bar.height, 8.);
+        h.input(Input::Move(bar.midpoint()));
+        let mut notice = AlertSnapshot::new(id("notice"), snapshot("notice", 1).views);
+        notice.channel = "notice".into();
+        notice.duration = Some(Duration::from_secs(8));
+        h.input(Input::Command(HostCommand::Alert(Box::new(notice))));
+        h.input(Input::Leave);
+        let until = h.now
+            + if level == InterruptionLevel::Peek {
+                Duration::from_millis(1500)
+            } else {
+                Duration::from_secs(8)
+            };
+        h.ticks(180);
+        let owner = Owner::Alert(id("notice"));
+        if level == InterruptionLevel::Peek {
+            assert_eq!(owners(&h, Anchor::Dock)[0], owner);
+        } else {
+            assert_eq!(
+                h.blob(&BlobId::Expanded(Anchor::Dock)).owner.as_ref(),
+                Some(&owner)
+            );
+        }
+        assert_eq!(h.stage.next_deadline(), Some(until));
+        h.now = until;
+        h.stage.expire(until);
+        assert!(
+            h.stage
+                .drain_events()
+                .any(|e| e == StageEvent::AlertEnded(id("notice"), 0, AlertEndReason::Timeout))
+        );
+        h.ticks(180);
+        near(dock_rect(&h).height, 34.);
+        assert_eq!(
+            h.stage.next_deadline(),
+            Some(until + Duration::from_secs(5))
+        );
+        h.ticks(720);
+        assert_eq!(dock_rect(&h), bar);
+        assert_eq!(h.stage.next_deadline(), None);
+    }
+}
+
+#[test]
 fn hover_expansion_waits_for_one_segment_and_never_toggles_it_closed() {
     for reduced in [false, true] {
         let mut h = Host::new(reduced);
@@ -1620,18 +1776,23 @@ fn leave_resumes_banner_stay_and_starts_exact_user_collapse_only_once() {
     let mut h = Host::new(true);
     h.upsert(snapshot("live", 1));
     h.ticks(180);
+    h.input(Input::AutoHideDock(true));
+    // 即将收起时收到横幅，阅读保护和提醒余时仍由原有仲裁处理。
+    h.now += Duration::from_millis(4999);
     let start = h.now;
     h.input(alert("banner", "alert"));
     h.ticks(150);
     let expanded = h.blob(&BlobId::Expanded(Anchor::Dock)).contour.center;
     let remaining = start + Duration::from_secs(3) - h.now;
     h.input(Input::Move(expanded));
-    h.ticks(500);
-    assert_eq!(h.stage.arbiter().next_deadline(), None);
+    h.ticks(900);
+    assert_eq!(h.stage.next_deadline(), None);
     h.input(Input::Leave);
     assert_eq!(h.stage.next_deadline(), Some(h.now + remaining));
     h.input(Input::Command(HostCommand::Dismiss(id("banner"))));
+    let hide_at = h.now + Duration::from_secs(5);
     h.ticks(180);
+    assert_eq!(h.stage.next_deadline(), Some(hide_at));
     h.click(h.center(Anchor::Dock));
     h.ticks(180);
     let expanded = h.blob(&BlobId::Expanded(Anchor::Dock)).contour.center;

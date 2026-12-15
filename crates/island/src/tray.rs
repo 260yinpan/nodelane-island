@@ -117,11 +117,6 @@ impl Tray {
         Ok(())
     }
 
-    #[cfg(any(debug_assertions, feature = "dev-tools"))]
-    pub(crate) fn hide_idle(&self) -> Result<()> {
-        Ok(self.ui.send(Input::IdleVisible(false))?)
-    }
-
     pub(crate) fn banner(&self, id: &str, message: &str) -> Result<()> {
         Ok(self
             .ui
@@ -287,7 +282,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("Island tray config {}", std::process::id()));
         let path = ensure_config(&dir)?;
         assert!(fs::read(&path)?.is_empty());
-        let original = "# 用户注释\r\nidle_visible = false\r\n";
+        let original = "# 用户注释\r\nauto_hide_dock = true\r\n";
         fs::write(&path, original)?;
         assert_eq!(fs::read_to_string(ensure_config(&dir)?)?, original);
         fs::remove_file(path)?;

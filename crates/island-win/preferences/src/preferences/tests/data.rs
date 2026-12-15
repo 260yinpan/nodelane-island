@@ -299,7 +299,7 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
         Command::Hotkey(value) => s.environment.hotkey = *value,
         Command::DockPosition(value) => s.environment.dock_position = *value,
         Command::Scale(value) => s.environment.scale = *value,
-        Command::IdleVisible(value) => s.environment.idle_visible = *value,
+        Command::AutoHideDock(value) => s.environment.auto_hide_dock = *value,
         Command::ExpandOnHover(value) => s.environment.expand_on_hover = *value,
         Command::Enable(id, enabled) => {
             let p = Arc::make_mut(&mut s.plugins)
@@ -470,7 +470,6 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
 
 pub fn catalog() -> Snapshot {
     let mut s = Snapshot::default();
-    s.environment.idle_visible = true;
     s.environment.autostart = true;
     s.environment.fullscreen_hide = true;
     s.environment.version = env!("CARGO_PKG_VERSION").into();

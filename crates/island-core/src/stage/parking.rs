@@ -80,6 +80,11 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn merge_group(&mut self, id: GroupId, target: Anchor) {
+        // 归位即唤出并重新计时。异屏归位没有合体飞行，按需单元也要在归还前可见。
+        if target == Anchor::Dock {
+            self.dock_bar = false;
+            self.dock_switch_at = None;
+        }
         let Some(body) = self.bodies.iter_mut().find(|b| {
             b.id == BlobId::Anchor(Anchor::Detached(id)) && b.presence != Presence::Retiring
         }) else {

@@ -167,8 +167,8 @@ impl Runtime {
         Ok(())
     }
 
-    pub(super) fn idle_visible(&self, visible: bool) -> Result<()> {
-        self.submit(vec![edit(&["idle_visible"], true, visible)])
+    pub(super) fn auto_hide_dock(&self, enabled: bool) -> Result<()> {
+        self.submit(vec![edit(&["auto_hide_dock"], false, enabled)])
     }
 
     pub(super) fn expand_on_hover(&self, enabled: bool) -> Result<()> {

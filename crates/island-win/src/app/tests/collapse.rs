@@ -507,7 +507,7 @@ fn failed_hook_install_during_navigation_keeps_prominent_until_timeout() -> Resu
 }
 
 #[test]
-fn hotkey_reveals_on_demand_from_empty_idle_and_escape_returns_focus() -> Result<(), Error> {
+fn hotkey_reveals_on_demand_from_the_bar_and_escape_returns_focus() -> Result<(), Error> {
     desktop_fixture(
         vec![],
         |app, name| {
@@ -525,7 +525,7 @@ fn hotkey_reveals_on_demand_from_empty_idle_and_escape_returns_focus() -> Result
                 Some(HotkeyStatus::Registered(config.binding))
             );
             let mut now = Duration::ZERO;
-            app.stage.handle(Input::IdleVisible(false), now);
+            app.stage.handle(Input::AutoHideDock(true), now);
             let mut policy = PluginPolicy::default();
             policy.channels.insert(
                 "default".into(),
@@ -535,7 +535,10 @@ fn hotkey_reveals_on_demand_from_empty_idle_and_escape_returns_focus() -> Result
             );
             app.stage
                 .handle(Input::Configure("region".into(), policy), now);
+            now += Duration::from_secs(5);
             settle(&mut app.stage, &mut now);
+            app.draw(false, now)?;
+            assert_eq!(app.stage.frame().blobs[0].contour.blob.height, 8.);
             let start = Instant::now() - now;
             let send = |app: &mut App, message, w, l| -> Result<(), Error> {
                 // SAFETY: 仅向私有桌面的自有输入窗投递按键标量，走正常消息泵。
@@ -552,8 +555,6 @@ fn hotkey_reveals_on_demand_from_empty_idle_and_escape_returns_focus() -> Result
                     ((key.vk() << 16) | key.modifiers()) as isize,
                 )
             };
-            hotkey(app)?;
-            assert!(!app.windows_visible && app.keyboard_focus.is_none());
             for (name, priority) in [("first", 4), ("second", 3), ("third", 2), ("fourth", 1)] {
                 app.stage.handle(activity(name, priority), start.elapsed());
             }
@@ -563,7 +564,7 @@ fn hotkey_reveals_on_demand_from_empty_idle_and_escape_returns_focus() -> Result
             assert!(app.stage.arbiter().decision().dock.is_empty());
             assert!(app.keyboard_focus.is_none());
             app.draw(false, start.elapsed())?;
-            assert!(!app.windows_visible);
+            assert_eq!(app.stage.frame().blobs[0].contour.blob.height, 8.);
             hotkey(app)?;
             assert!(app.windows_visible && app.stage.navigating() && app.keyboard_focus.is_some());
             assert!(app.stage.focus_ring().is_some());
@@ -593,6 +594,10 @@ fn hotkey_reveals_on_demand_from_empty_idle_and_escape_returns_focus() -> Result
             let due = app.stage.arbiter().next_deadline().unwrap();
             app.stage.expire(due);
             assert!(app.stage.arbiter().decision().dock.is_empty());
+            // 此处快进到再次收起，没有尚待分发的鼠标消息。
+            now = due + Duration::from_secs(5);
+            app.stage.set_input_through(now);
+            settle(&mut app.stage, &mut now);
 
             // 获得焦点后，三点与各行都应走正常键盘导航，不能仍只接收 Esc。
             hotkey(app)?;
@@ -607,7 +612,6 @@ fn hotkey_reveals_on_demand_from_empty_idle_and_escape_returns_focus() -> Result
             );
             send(app, WM_KEYDOWN, VK_RETURN.0 as usize, 0)?;
             assert!(app.stage.more_open() && app.stage.navigating());
-            now = due;
             settle(&mut app.stage, &mut now);
             send(app, WM_KEYDOWN, VK_DOWN.0 as usize, 0)?;
             assert_eq!(
@@ -1439,6 +1443,90 @@ fn check_background_window_locations(desktop: &Desktop) {
         "background window movement woke the UI"
     );
     assert_eq!(after.queue_wakes, before.queue_wakes + 1);
+}
+
+#[test]
+fn auto_hide_does_not_reopen_a_narrow_dock_under_a_stationary_pointer() -> Result<(), Error> {
+    desktop_fixture(
+        vec![],
+        |app, _| {
+            let Input::Command(HostCommand::Upsert(mut item)) = activity("fit", 1) else {
+                unreachable!()
+            };
+            let leading = item.views.compact_leading.as_mut().unwrap();
+            leading.common.frame.width = island_core::view::Width::Fit;
+            app.stage
+                .handle(Input::Command(HostCommand::Upsert(item)), Duration::ZERO);
+            app.stage.handle(Input::AutoHideDock(true), Duration::ZERO);
+            let mut now = Duration::from_secs(5);
+            settle(&mut app.stage, &mut now);
+            app.draw(false, now)?;
+            let center = app.stage.frame().blobs[0].contour.center;
+            let edge = Point::new(center.x + 24., center.y);
+            let screen = app.display.screen(edge);
+            CURSOR.set(Some(Some(screen)));
+            let moved = mouse(app, WM_MOUSEMOVE, edge);
+            app.pointer_message(&moved, now)?;
+            assert_eq!(
+                app.stage.next_deadline(),
+                Some(now + Duration::from_millis(200))
+            );
+            for _ in 0..180 {
+                now += Duration::from_millis(7);
+                app.stage.advance(0.007, now);
+            }
+            app.draw(false, now)?;
+            assert!(app.stage.frame().blobs[0].contour.blob.width < 48.);
+            assert!(!app.input_at(screen));
+            now += Duration::from_secs(5);
+            settle(&mut app.stage, &mut now);
+            app.draw(false, now)?;
+            assert!(app.input_at(screen));
+            // SetWindowRgn 可能产生同坐标移动消息；真正移动后才允许再次唤出。
+            app.pointer_message(&moved, now)?;
+            assert_eq!(app.stage.next_deadline(), None);
+            CURSOR.set(Some(Some(app.display.screen(center))));
+            app.pointer_message(&mouse(app, WM_MOUSEMOVE, center), now)?;
+            CURSOR.set(Some(Some(screen)));
+            app.pointer_message(&moved, now)?;
+            assert_eq!(
+                app.stage.next_deadline(),
+                Some(now + Duration::from_millis(200))
+            );
+            Ok(())
+        },
+        |_| {},
+    )
+}
+
+#[test]
+fn auto_hide_and_hover_use_the_visible_region_and_sleep_when_settled() -> Result<(), Error> {
+    on_desktop(
+        vec![activity("first", 1), Input::AutoHideDock(true)],
+        |desktop| {
+            let dock = desktop.until(|s| {
+                (s.stage.is_settled() && s.stage.next_deadline().is_some() && s.presents() > 0)
+                    .then(|| contour(s, BlobId::Anchor(Anchor::Dock)))
+            });
+            let (frames, presents) = idle_second(desktop, false);
+            desktop.read(move |s| {
+                let bar = contour(s, BlobId::Anchor(Anchor::Dock));
+                assert_eq!((bar.width, bar.height), (64., 8.));
+                assert!(!in_region(s, dock.midpoint()));
+                assert!(in_region(s, bar.midpoint()));
+                mouse_message(s, WM_MOUSEMOVE, bar.midpoint());
+            });
+            let (restored, submitted) = idle_second(desktop, false);
+            assert!(restored > frames && submitted > presents);
+            desktop.read(move |s| {
+                assert!(in_region(s, dock.midpoint()));
+                assert_eq!(
+                    s.stage.hit_test(dock.midpoint()).unwrap().owner,
+                    Some(Owner::Activity(ActivityId::new("region", "first")))
+                );
+            });
+        },
+    )
 }
 
 #[test]

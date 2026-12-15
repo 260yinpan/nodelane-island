@@ -193,7 +193,7 @@ fn diagnostics_coalesce_changes_and_route_faults_after_the_generation_exits() {
     f.install_fault_module();
     fs::write(
         f.dir.join("config.toml"),
-        "idle_visible = false\nhotkey = 'Win+L'",
+        "auto_hide_dock = true\nhotkey = 'Win+L'",
     )
     .unwrap();
     plugin(
@@ -219,7 +219,7 @@ fn diagnostics_coalesce_changes_and_route_faults_after_the_generation_exits() {
         changes.try_take(Some("test")).unwrap()
     };
     let first = next_snapshot();
-    assert!(!first.scanning && !first.globals.idle_visible);
+    assert!(!first.scanning && first.globals.auto_hide_dock);
     assert_eq!(first.globals.hotkey_error.unwrap().line, Some(2));
     assert!(first.plugins[0].capabilities.preview);
     assert!(first.plugins[0].listens_to_settings);

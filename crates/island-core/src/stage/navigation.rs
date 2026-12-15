@@ -275,23 +275,21 @@ impl<M: TextMeasurer> Stage<M> {
         self.navigating() || self.concealed() || self.capturing() || self.pressed.is_some()
     }
 
-    fn summon_on_entry(&self) -> bool {
-        !self.idle_visible && self.arbiter.can_summon_on_demand()
-    }
-
     /// Whether the window host can start a new navigation session in the current scene.
     pub fn can_navigate(&self) -> bool {
-        !self.navigation_blocked()
-            && (self.summon_on_entry() || !self.navigation_targets().is_empty())
+        !self.navigation_blocked() && !self.navigation_targets().is_empty()
     }
 
     pub(super) fn begin_navigation(&mut self) {
         if self.navigation_blocked() {
             return;
         }
-        // 前台授权前只预检；授权后按单击 Idle 的顺序唤出，再从新布局解析焦点。
-        if self.summon_on_entry() {
-            self.arbiter.click_idle(self.now);
+        // 授权后先还原黑条背后的 Dock，再从实际单元解析焦点。
+        if self.dock_bar {
+            self.dock_bar = false;
+            if self.arbiter.can_summon_on_demand() {
+                self.arbiter.click_idle(self.now);
+            }
             self.sync(None);
         }
         if let Some(focus) = self.initial_focus(&self.navigation_targets()) {

@@ -322,7 +322,7 @@ fn supervise(
         reload_all: false,
         reload_plugins: BTreeSet::new(),
         generation: 0,
-        idle_visible: None,
+        auto_hide_dock: None,
         expand_on_hover: None,
         monitor_policy: None,
         dock_position: None,
@@ -351,7 +351,7 @@ struct Coordinator {
     reload_all: bool,
     reload_plugins: BTreeSet<Arc<str>>,
     generation: u64,
-    idle_visible: Option<bool>,
+    auto_hide_dock: Option<bool>,
     expand_on_hover: Option<bool>,
     monitor_policy: Option<MonitorPolicy>,
     dock_position: Option<DockPosition>,
@@ -539,10 +539,9 @@ impl Coordinator {
             .ok()
             .copied();
         self.update_hotkey(hotkey, config_changed);
-        let idle_visible = found.idle_visible.unwrap_or(true);
         let out = &self.host.out;
-        if self.idle_visible.replace(idle_visible) != Some(idle_visible) {
-            out.control(Input::IdleVisible(idle_visible));
+        if self.auto_hide_dock.replace(found.auto_hide_dock) != Some(found.auto_hide_dock) {
+            out.control(Input::AutoHideDock(found.auto_hide_dock));
         }
         if self.expand_on_hover.replace(found.expand_on_hover) != Some(found.expand_on_hover) {
             out.control(Input::ExpandOnHover(found.expand_on_hover));

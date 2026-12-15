@@ -37,25 +37,24 @@ fn reduced_morph_and_hidden_sample_the_critical_shape_spring_without_scale() {
 }
 
 #[test]
-fn a_banner_on_hidden_idle_has_no_anchor_even_during_its_first_frames() {
+fn a_banner_replaces_the_auto_hidden_bar_with_its_normal_idle_anchor() {
     for reduced in [false, true] {
         let mut h = Host::new(reduced);
-        h.input(Input::IdleVisible(false));
-        h.ticks(180);
-        assert!(h.stage.frame().blobs.is_empty());
+        h.input(Input::AutoHideDock(true));
+        h.ticks(900);
+        let dock = BlobId::Anchor(Anchor::Dock);
+        near(h.blob(&dock).contour.blob.height, 8.);
         h.input(alert("banner", "alert"));
-        for _ in 0..120 {
-            h.tick();
-            assert!(
-                h.stage
-                    .frame()
-                    .blobs
-                    .iter()
-                    .all(|b| b.id != BlobId::Anchor(Anchor::Dock))
-            );
-        }
+        h.ticks(180);
         let expanded = h.blob(&BlobId::Expanded(Anchor::Dock));
-        near(expanded.contour.rect().y, viewport().work.y + 8.);
+        let y = viewport().work.y + 8.;
+        if reduced {
+            near(h.blob(&dock).contour.blob.height, 24.);
+            near(expanded.contour.rect().y, y + 24. + 6.);
+        } else {
+            assert_eq!(h.stage.frame().blobs.len(), 1);
+            near(expanded.contour.rect().y, y);
+        }
         assert_eq!(expanded.opacity, 1.);
     }
 }

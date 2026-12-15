@@ -115,7 +115,7 @@ fn host_plugin_channel_and_priority_batch_uses_literal_keys_and_header_defaults(
     let original = "[plugins.left]\r\npriority = 90 # keep\r\n[plugins.right]\r\npriority = 70\r\n";
     fs::write(&path, original)?;
     let edits = [
-        ConfigEdit::new(&["idle_visible"], Some(&true.into()), Some(&false.into())),
+        ConfigEdit::new(&["auto_hide_dock"], Some(&false.into()), Some(&true.into())),
         ConfigEdit::new(
             &["plugins", "moved", "priority"],
             Some(&int(50)),
@@ -152,7 +152,7 @@ fn host_plugin_channel_and_priority_batch_uses_literal_keys_and_header_defaults(
     assert_eq!(moved["priority"], int(80));
     assert_eq!(moved["enabled"], false.into());
     assert_eq!(moved["channels"]["bat.\"low"]["level"], "prominent".into());
-    assert_eq!(data["idle_visible"], false.into());
+    assert_eq!(data["auto_hide_dock"], true.into());
     assert!(!write_config(&path, &edits)?);
     let resets: Vec<_> = edits
         .into_iter()
@@ -195,7 +195,7 @@ fn syntax_and_shape_errors_protect_whole_file_and_unlock_after_repair() -> Resul
         write_config(
             &path,
             &[
-                ConfigEdit::new(&["idle_visible"], Some(&true.into()), Some(&false.into())),
+                ConfigEdit::new(&["auto_hide_dock"], Some(&false.into()), Some(&true.into())),
                 set_number("low", 15)
             ]
         )
@@ -724,7 +724,7 @@ fn stale_header_retires_the_whole_submission_and_other_transactions_reach_disk()
         changed.store(true, Ordering::SeqCst);
         writer.submit(vec![
             ConfigEdit::setting("b", "independent", &int(0), Some(&int(7))),
-            ConfigEdit::new(&["idle_visible"], None, Some(&false.into())),
+            ConfigEdit::new(&["auto_hide_dock"], None, Some(&true.into())),
         ])?;
         let error = reported.recv_timeout(Duration::from_secs(5))?;
         let Some(TransactionError::SchemaChanged { paths, .. }) = error.downcast_ref() else {
@@ -757,7 +757,7 @@ fn stale_header_retires_the_whole_submission_and_other_transactions_reach_disk()
         assert!(saved.contains("limit=12 # manual\nunrelated='keep'"));
         let saved: Table = saved.parse()?;
         assert!(!saved.contains_key("host_coupled"));
-        assert_eq!(saved["idle_visible"], false.into());
+        assert_eq!(saved["auto_hide_dock"], true.into());
         assert_eq!(
             saved["plugins"]["b"]["settings"].as_table().unwrap(),
             &Table::from_iter([("confirmed".into(), int(3)), ("independent".into(), int(7))])
@@ -846,7 +846,7 @@ fn external_conflict_preserves_cross_plugin_transaction_while_independent_edits_
     fs::write(&path, "[plugins.a.settings]\nlow=11\n")?;
     writer.submit(vec![
         ConfigEdit::setting("b", "free", &int(0), Some(&int(9))),
-        ConfigEdit::new(&["idle_visible"], None, Some(&false.into())),
+        ConfigEdit::new(&["auto_hide_dock"], None, Some(&true.into())),
     ])?;
     let error = writer.flush().unwrap_err();
     assert!(matches!(
@@ -856,7 +856,7 @@ fn external_conflict_preserves_cross_plugin_transaction_while_independent_edits_
     assert!(error.to_string().contains("low < critical"));
     let saved: Table = fs::read_to_string(&path)?.parse()?;
     assert_eq!(saved["plugins"]["b"]["settings"]["free"], int(9));
-    assert_eq!(saved["idle_visible"], false.into());
+    assert_eq!(saved["auto_hide_dock"], true.into());
     assert!(!saved.contains_key("host_coupled"));
     assert!(saved["plugins"]["b"]["settings"].get("coupled").is_none());
     assert_eq!(writer.settings_overrides("a")?["critical"], int(18));

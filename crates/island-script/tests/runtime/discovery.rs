@@ -146,7 +146,7 @@ island.activity { id = "original" }
     fs::write(
         f.dir.join("config.toml"),
         r#"
-idle_visible = false
+auto_hide_dock = true
 monitor_policy = "primary"
 reduced_motion = "system"
 [plugins.p--2]
@@ -168,7 +168,7 @@ unknown = "private"
     .unwrap();
 
     let mut found = discover(&f.dir).unwrap();
-    assert_eq!(found.idle_visible, Some(false));
+    assert!(found.auto_hide_dock);
     assert_eq!(found.monitor_policy, island_core::MonitorPolicy::Primary);
     assert_eq!(
         found.reduced_motion,
@@ -394,7 +394,7 @@ fn malformed_global_configuration_reports_its_path() {
     let f = Fixture::new();
     let path = f.dir.join("config.toml");
     for invalid in [
-        "idle_visible = [",
+        "auto_hide_dock = 'true'",
         "expand_on_hover = 'true'",
         "monitor_policy = 1",
         "scale_percent = 0",

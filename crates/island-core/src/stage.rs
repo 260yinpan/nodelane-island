@@ -48,6 +48,8 @@ use std::{
 };
 
 const WHEEL_INTERVAL: Duration = Duration::from_millis(140);
+const DOCK_HIDE_DELAY: Duration = Duration::from_secs(5);
+const DOCK_REVEAL_DELAY: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gesture {
@@ -132,7 +134,7 @@ pub enum Input {
     /// Unconfirmed fullscreen edge. Opposite edges inside 150 ms cancel.
     Fullscreen(bool),
     FullscreenHide(bool),
-    IdleVisible(bool),
+    AutoHideDock(bool),
     ExpandOnHover(bool),
     BeginNavigation,
     EndNavigation,
@@ -318,7 +320,10 @@ pub struct Stage<M> {
     motion_policy: ReducedMotionPolicy,
     system_reduced: bool,
     reduced: bool,
-    idle_visible: bool,
+    auto_hide_dock: bool,
+    dock_bar: bool,
+    dock_switch_at: Option<Duration>,
+    dock_exit_point: Option<Point>,
     /// 偏好窗口指定静态预览；桌面单元仍按可用宽度决定呈现。
     preview: Option<Presentation>,
     /// 临时窗口以首发指针为锚点，保持独立的工作区和 DPI。
@@ -383,7 +388,10 @@ impl<M: TextMeasurer> Stage<M> {
             motion_policy: ReducedMotionPolicy::System,
             system_reduced: reduced_motion,
             reduced: reduced_motion,
-            idle_visible: true,
+            auto_hide_dock: false,
+            dock_bar: false,
+            dock_switch_at: None,
+            dock_exit_point: None,
             preview: None,
             pin: None,
             cache: HashMap::new(),
@@ -503,6 +511,12 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub fn handle(&mut self, input: Input, at: Duration) {
+        self.handle_input(input, at);
+        // 菜单、捕获和键盘导航可能提前消费输入，退出时也要重新计时。
+        self.schedule_dock();
+    }
+
+    fn handle_input(&mut self, input: Input, at: Duration) {
         // 同一批次中先应用松手、抢占和换代，再由宿主的 expire 处理仍有效的长按。
         self.expire_scene(at);
         let now = self.now;
@@ -587,7 +601,7 @@ impl<M: TextMeasurer> Stage<M> {
                 self.dock_position = position;
                 self.retry_displaced();
                 self.sync_parking();
-                // 关闭空闲显示时也没有可见的 Dock 簇。只保留待呈现的改动和需要避让的簇。
+                // 只保留待呈现的改动和需要避让的簇。
                 let visible = self
                     .frame
                     .blobs
@@ -644,12 +658,12 @@ impl<M: TextMeasurer> Stage<M> {
                 self.fullscreen_hide_enabled = enabled;
                 self.update_visibility();
             }
-            Input::IdleVisible(visible) => {
-                if self.idle_visible != visible {
-                    self.last_targets.clear();
+            Input::AutoHideDock(enabled) => {
+                self.auto_hide_dock = enabled;
+                self.dock_exit_point = None;
+                if self.dock_bar || self.menu_open() {
+                    self.sync(None);
                 }
-                self.idle_visible = visible;
-                self.sync(None);
             }
             Input::ExpandOnHover(enabled) => {
                 self.expand_on_hover = enabled;
@@ -736,6 +750,7 @@ impl<M: TextMeasurer> Stage<M> {
                     && now >= self.wheel_at
                     && self.arbiter.allows_anchor_click()
                     && let Some(blob) = self.hover.as_ref().map(|h| h.blob)
+                    && !(self.dock_bar && blob.dock())
                     && (matches!(blob, BlobId::Anchor(_)) || self.inbox_open() || self.has_pages())
                 {
                     // 展开体只吞掉落在自身的滚轮。先节流再累积，避免被忽略的半格抵消下一格。
@@ -864,6 +879,7 @@ impl<M: TextMeasurer> Stage<M> {
             }),
             self.expand_at,
             self.collapse_at,
+            self.dock_switch_at,
             self.fullscreen_edge
                 .filter(|_| self.fullscreen_hide_enabled)
                 .map(|(_, at)| at),
@@ -921,6 +937,10 @@ impl<M: TextMeasurer> Stage<M> {
             && let Some(hit) = self.hover_expansion()
         {
             self.activate_hit(hit.clone(), self.cursor);
+        }
+        if self.dock_switch_at.take_if(|at| *at <= through).is_some() {
+            self.dock_bar = !self.dock_bar;
+            self.sync(None);
         }
     }
 
@@ -1146,8 +1166,8 @@ impl<M: TextMeasurer> Stage<M> {
             && let Some(p) = self.cursor
         {
             self.scrub_slider(p);
-        } else {
-            self.track_pointer();
+        } else if self.track_pointer() {
+            self.schedule_dock();
         }
         true
     }

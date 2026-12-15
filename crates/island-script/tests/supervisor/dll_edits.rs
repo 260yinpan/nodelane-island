@@ -62,7 +62,7 @@ fn dll_rebuilt_during_invalid_configuration_is_reloaded_on_recovery() {
         "untouched",
         "island.activity {priority=15}",
     );
-    let valid = "idle_visible = true";
+    let valid = "auto_hide_dock = false";
     fs::write(&config, valid).unwrap();
     let rt = Runtime::open(&root.0);
     rt.until_upserts(&[("native", 1), ("untouched", 15)]);
@@ -96,8 +96,8 @@ fn dll_rebuilt_during_invalid_configuration_is_reloaded_on_recovery() {
     assert_eq!(generation("untouched"), untouched);
 
     // 未换代的策略按发现顺序发出；若重复消费 DLL 编辑，native 会推迟到批量交接时才配置。
-    fs::write(&config, "idle_visible = false").unwrap();
-    rt.until(|i| matches!(i, Input::IdleVisible(false)));
+    fs::write(&config, "auto_hide_dock = true").unwrap();
+    rt.until(|i| matches!(i, Input::AutoHideDock(true)));
     let seen = rt.until(|i| matches!(i, Input::Configure(id, _) if &**id == "untouched"));
     assert!(
         seen.iter()

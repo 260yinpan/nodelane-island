@@ -208,10 +208,11 @@ fn transient_pins_dock_across_attached_displays_and_recovers_after_unplug() -> R
         |app, _| {
             let monitors = crate::native::Desktop::attached_monitors()?;
             assert!(!monitors.is_empty());
-            let mut now = Duration::ZERO;
-            app.stage.handle(Input::IdleVisible(false), now);
+            app.stage.handle(Input::AutoHideDock(true), Duration::ZERO);
+            let mut now = Duration::from_secs(5);
             settle(&mut app.stage, &mut now);
-            assert!(!app.needs_windows());
+            app.draw(false, now)?;
+            assert!(!app.needs_clock());
             let dock = app.target;
             app.tracker
                 .set_policy(MonitorPolicy::Cursor, app.render_window.0)?;
@@ -289,15 +290,16 @@ fn transient_pins_dock_across_attached_displays_and_recovers_after_unplug() -> R
 }
 
 #[test]
-fn transient_only_pump_renders_and_retires_while_the_dock_is_empty() -> Result<(), Error> {
+fn transient_renders_and_retires_without_redrawing_the_dock_bar() -> Result<(), Error> {
     desktop_fixture(
         vec![Input::Command(HostCommand::Transient(snapshot(
             "only", "查询",
         )))],
         |app, _| {
-            let mut now = Duration::ZERO;
-            app.stage.handle(Input::IdleVisible(false), now);
+            app.stage.handle(Input::AutoHideDock(true), Duration::ZERO);
+            let mut now = Duration::from_secs(5);
             settle(&mut app.stage, &mut now);
+            app.draw(false, now)?;
             CURSOR.set(Some(Some(
                 app.display.screen(app.display.viewport().work.midpoint()),
             )));
@@ -322,8 +324,8 @@ fn transient_only_pump_renders_and_retires_while_the_dock_is_empty() -> Result<(
                 // SAFETY: USER32 tests the opaque handle even after its owner destroys it.
                 let gone = !unsafe { IsWindow(Some(HWND(input as *mut _))) }.as_bool();
                 (gone && s.stage.transient().is_none() && s.stage.is_settled()).then(|| {
-                    assert!(s.stage.frame().blobs.is_empty());
-                    assert_eq!(s.presents(), 0);
+                    assert_eq!(s.stage.frame().blobs[0].contour.blob.height, 8.);
+                    assert_eq!(s.presents(), 1);
                 })
             });
         },

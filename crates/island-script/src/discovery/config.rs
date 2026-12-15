@@ -18,7 +18,8 @@ use tracing::warn;
 
 #[derive(Default, Deserialize)]
 pub(super) struct Config {
-    pub idle_visible: Option<bool>,
+    #[serde(default)]
+    pub auto_hide_dock: bool,
     #[serde(default)]
     pub expand_on_hover: bool,
     #[serde(default, with = "MonitorSelection")]
