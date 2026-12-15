@@ -374,15 +374,14 @@ impl Publications {
             }),
             Owner::Overflow(_) | Owner::Inbox => None,
         };
-        if let Some(callback) = callback {
-            // 翻页仅通知宿主已切换的目标，不能凭滚轮事件打开设置或激活系统通知。
-            if action == Action::PageChanged {
-                callback.call::<()>(args)?;
-            } else {
-                self.invoke(callback, args)?;
-            }
+        let Some(callback) = callback else {
+            return Ok(());
+        };
+        // 翻页只通知目标页，不授予打开设置或激活系统通知的权限。
+        if action == Action::PageChanged {
+            return callback.call(args);
         }
-        Ok(())
+        self.invoke(callback, args)
     }
 
     fn invoke(&self, callback: Function, args: impl mlua::IntoLuaMulti) -> Result<()> {

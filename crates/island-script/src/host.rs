@@ -540,26 +540,27 @@ impl PluginRouter {
             }
             return sent;
         }
-        let sender = self
-            .routes
-            .read()
-            .expect("plugin routes")
-            .get(plugin)
-            .and_then(|r| r.sender.clone());
-        sender.is_some_and(|s| s.post(event))
+        self.sender(plugin).is_some_and(|s| s.post(event))
     }
 
-    pub fn generation(&self, plugin: &str) -> Option<Arc<GenerationState>> {
+    fn sender(&self, plugin: &str) -> Option<Sender> {
         self.routes
             .read()
             .expect("plugin routes")
             .get(plugin)
-            .and_then(|r| r.sender.as_ref())
-            .map(Sender::state)
+            .and_then(|r| r.sender.clone())
+    }
+
+    pub fn generation(&self, plugin: &str) -> Option<Arc<GenerationState>> {
+        self.sender(plugin).map(|sender| sender.state)
     }
 
     pub fn route(&self, event: StageEvent) -> bool {
-        match event {
+        let control = |owner: &Owner| match owner {
+            Owner::Activity(id) | Owner::Alert(id) => self.sender(&id.plugin),
+            Owner::Overflow(_) | Owner::Inbox => None,
+        };
+        let (sender, event) = match event {
             // 看门狗的 Alert id 只含代次和序号；按钮 Key 固定指向出错插件，换代后仍可定位。
             StageEvent::Click {
                 owner: Owner::Alert(id),
@@ -570,96 +571,76 @@ impl PluginRouter {
                     return false;
                 };
                 open(HostAction::Alert(key.0));
-                true
+                return true;
             }
             StageEvent::Click {
                 owner,
                 node,
                 path,
                 toggle,
-            } => {
-                let plugin = match &owner {
-                    Owner::Activity(id) | Owner::Alert(id) => id.plugin.clone(),
-                    Owner::Overflow(_) | Owner::Inbox => return false,
-                };
-                self.send(
-                    &plugin,
-                    PluginEvent::Click {
-                        owner,
-                        node,
-                        path,
-                        toggle,
-                    },
-                )
-            }
+            } => (
+                control(&owner),
+                PluginEvent::Click {
+                    owner,
+                    node,
+                    path,
+                    toggle,
+                },
+            ),
             StageEvent::ButtonHold {
                 owner,
                 node,
                 path,
                 hold,
                 repeat,
-            } => {
-                let plugin = match &owner {
-                    Owner::Activity(id) | Owner::Alert(id) => id.plugin.clone(),
-                    Owner::Overflow(_) | Owner::Inbox => return false,
-                };
-                self.send(
-                    &plugin,
-                    PluginEvent::ButtonHold {
-                        owner,
-                        node,
-                        path,
-                        hold,
-                        repeat,
-                    },
-                )
-            }
+            } => (
+                control(&owner),
+                PluginEvent::ButtonHold {
+                    owner,
+                    node,
+                    path,
+                    hold,
+                    repeat,
+                },
+            ),
             StageEvent::SliderCommit {
                 owner,
                 node,
                 path,
                 value,
-            } => {
-                let plugin = match &owner {
-                    Owner::Activity(id) | Owner::Alert(id) => id.plugin.clone(),
-                    Owner::Overflow(_) | Owner::Inbox => return false,
-                };
-                self.send(
-                    &plugin,
-                    PluginEvent::SliderCommit {
-                        owner,
-                        node,
-                        path,
-                        value,
-                    },
-                )
+            } => (
+                control(&owner),
+                PluginEvent::SliderCommit {
+                    owner,
+                    node,
+                    path,
+                    value,
+                },
+            ),
+            StageEvent::PageChanged(page) => {
+                (self.sender(&page.id.plugin), PluginEvent::PageChanged(page))
             }
-            StageEvent::PageChanged(change) => {
-                let plugin = change.id.plugin.clone();
-                self.send(&plugin, PluginEvent::PageChanged(change))
-            }
-            StageEvent::AlertEnded(id, revision, reason) => {
-                let plugin = id.plugin.clone();
-                self.send(&plugin, PluginEvent::AlertEnded(id, revision, reason))
-            }
+            StageEvent::AlertEnded(id, revision, reason) => (
+                self.sender(&id.plugin),
+                PluginEvent::AlertEnded(id, revision, reason),
+            ),
             StageEvent::TransientExpanded(id) => {
-                let plugin = id.plugin.clone();
-                self.send(&plugin, PluginEvent::TransientExpanded(id))
+                (self.sender(&id.plugin), PluginEvent::TransientExpanded(id))
             }
             StageEvent::TransientEnded(id) => {
-                let plugin = id.plugin.clone();
-                self.send(&plugin, PluginEvent::TransientEnded(id))
+                (self.sender(&id.plugin), PluginEvent::TransientEnded(id))
             }
             StageEvent::UndeclaredChannel(id) => {
                 tracing::warn!(plugin = %id.plugin, channel = %id.channel, "undeclared Channel");
-                false
+                return false;
             }
             StageEvent::Placements(groups) => {
                 self.set_placements(&groups);
-                true
+                return true;
             }
-            StageEvent::Menu(_) | StageEvent::HostAlertShown(_) => false,
-        }
+            StageEvent::Menu(_) | StageEvent::HostAlertShown(_) => return false,
+        };
+        sender.is_some_and(|s| s.post(event))
     }
 }
 

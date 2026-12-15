@@ -1,4 +1,4 @@
-use super::support::{Fixture, Gate, next};
+use super::support::{Fixture, Gate, next, send_event, stage_event, test_stage};
 use island_core::{
     activity::{ActivityId, AlertSnapshot, HOST_ALERT_CHANNEL, HostCommand, Presentation},
     view::ViewKind,
@@ -139,11 +139,8 @@ fn transient_coalesces_its_first_snapshot_and_ignores_work_after_close() {
 #[test]
 fn transient_pager_coalesces_pending_turns_before_the_plugin_resumes() {
     use island_core::{
-        Stage,
-        geometry::{Point, Viewport},
-        layout::Monospace,
+        geometry::Point,
         stage::{Gesture, Input},
-        view::Rect,
     };
     let f = Fixture::new();
     let resume = Gate::new();
@@ -162,13 +159,7 @@ fn transient_pager_coalesces_pending_turns_before_the_plugin_resumes() {
         .replace("RESUME", &resume.raw().to_string()),
     );
     let host = f.start();
-    let work = Rect::new(0., 0., 1280., 720.);
-    let viewport = Viewport {
-        monitor: work,
-        work,
-    };
-    let mut main = Stage::new(viewport, false, Monospace);
-    let mut child = Stage::new(viewport, false, Monospace);
+    let (mut main, mut child) = (test_stage(false), test_stage(false));
     let origin = Point::new(300., 300.);
     let mut now = Duration::ZERO;
     main.handle(Input::Command(next(&host)), now);
@@ -187,9 +178,7 @@ fn transient_pager_coalesces_pending_turns_before_the_plugin_resumes() {
             child.handle(Input::Wheel { point, delta: -120 }, now);
         }
         assert!(main.sync_transient(&mut child, origin, now));
-        let mut events = main.drain_events();
-        assert!(host.route(events.next().unwrap()));
-        assert!(events.next().is_none());
+        assert!(host.route(stage_event(&mut main)));
     }
     assert!(custom(&host, "report", None));
     resume.open();
@@ -1052,13 +1041,7 @@ fn a_fatal_callback_after_a_lua_error_reports_and_retires_only_its_generation() 
             "{fatal}"
         );
         assert!(!fatal.contains("secondary cleanup"), "{fatal}");
-        assert!(host.send(
-            "healthy",
-            PluginEvent::Custom {
-                name: "ping".into(),
-                payload: None
-            }
-        ));
+        send_event(&host, "healthy", "ping");
         assert!(matches!(next(&host), HostCommand::Upsert(s) if &*s.id.plugin == "healthy"));
         assert_eq!(host.unload("healthy"), UnloadResult::Exited);
     }

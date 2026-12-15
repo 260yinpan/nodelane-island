@@ -1,7 +1,10 @@
 #[path = "../../src/fs_retry.rs"]
 mod fs_retry;
-use island_core::activity::HostCommand;
-use island_script::PluginHost;
+use island_core::{
+    Stage, activity::HostCommand, geometry::Viewport, layout::Monospace, stage::StageEvent,
+    view::Rect,
+};
+use island_script::{PluginEvent, PluginHost};
 use std::{
     fs, io,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -100,6 +103,37 @@ impl Drop for Fixture {
 pub fn next(host: &PluginHost) -> HostCommand {
     host.recv_timeout(Duration::from_secs(5))
         .expect("expected plugin output within five seconds")
+}
+
+#[track_caller]
+pub fn send_event(host: &PluginHost, plugin: &str, name: &str) {
+    assert!(host.send(
+        plugin,
+        PluginEvent::Custom {
+            name: name.into(),
+            payload: None,
+        }
+    ));
+}
+
+pub fn test_stage(reduced: bool) -> Stage<Monospace> {
+    let work = Rect::new(0., 0., 1280., 720.);
+    Stage::new(
+        Viewport {
+            monitor: work,
+            work,
+        },
+        reduced,
+        Monospace,
+    )
+}
+
+#[track_caller]
+pub fn stage_event(stage: &mut Stage<Monospace>) -> StageEvent {
+    let mut events = stage.drain_events();
+    let event = events.next().expect("缺少 Stage 事件");
+    assert!(events.next().is_none(), "应只收到一条 Stage 事件");
+    event
 }
 
 fn build_fault_module(dir: &Path) {

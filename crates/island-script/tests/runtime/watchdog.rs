@@ -1,9 +1,9 @@
-use super::support::{Fixture, next};
+use super::support::{Fixture, next, send_event};
 use island_core::{
     activity::{ActivityId, HOST_ALERT_CHANNEL, HostCommand},
     view::ViewKind,
 };
-use island_script::{PluginEvent, PluginHost, UnloadResult, discover};
+use island_script::{PluginHost, UnloadResult, discover};
 use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     process::{Command, Stdio},
@@ -97,16 +97,6 @@ const BUSY_API: &str = r#"
     local api, h = ffi.cast("const Api*", island.native_api()), island.native_handle()
 "#;
 
-fn event(host: &PluginHost, plugin: &str, name: &str) {
-    assert!(host.send(
-        plugin,
-        PluginEvent::Custom {
-            name: name.into(),
-            payload: None
-        }
-    ));
-}
-
 fn activity(host: &PluginHost) -> ActivityId {
     match next(host) {
         HostCommand::Upsert(a) => a.id,
@@ -161,12 +151,12 @@ fn lua_spin_does_not_starve_another_plugins_callbacks_or_repeat_its_banner() {
             );
             let host = f.start();
             assert_eq!(activity(&host), ActivityId::new("spin", "entered"));
-            event(&host, "fast", "ping");
+            send_event(&host, "fast", "ping");
             let first = activity(&host);
             banner(&host, "spin");
             let g = host.generation("spin").unwrap();
             assert!(g.is_active() && g.busy_for().unwrap() >= Duration::from_secs(2));
-            event(&host, "fast", "ping");
+            send_event(&host, "fast", "ping");
             let second = activity(&host);
             assert_eq!((&*first.plugin, &*second.plugin), ("fast", "fast"));
             assert!(second.id.parse::<u32>().unwrap() > first.id.parse().unwrap());
@@ -229,7 +219,7 @@ fn busy_end_restarts_two_seconds_and_a_second_stall_in_the_same_vm_reports_again
             assert!(end.elapsed() >= Duration::from_secs(2));
             gate.signal();
 
-            event(&host, "slow", "again");
+            send_event(&host, "slow", "again");
             again_entered.wait();
             thread::sleep(Duration::from_millis(2250));
             let first = banner(&host, "slow");
@@ -262,7 +252,7 @@ fn short_callbacks_in_one_dispatch_share_the_two_second_deadline() {
             );
             let mut host = f.start();
             assert_eq!(activity(&host), ActivityId::new("batch", "ready"));
-            event(&host, "batch", "batch");
+            send_event(&host, "batch", "batch");
             banner(&host, "batch");
             assert_eq!(activity(&host), ActivityId::new("batch", "done"));
             assert!(host.try_recv().is_none());
@@ -297,7 +287,7 @@ fn unmatched_busy_after_a_lua_error_expires_at_the_pump_boundary() {
             let mut host = f.start();
             assert_eq!(activity(&host), ActivityId::new("unpaired", "ready"));
             let g = host.generation("unpaired").unwrap();
-            event(&host, "unpaired", "fail");
+            send_event(&host, "unpaired", "fail");
             assert!(matches!(next(&host), HostCommand::Alert(a)
                 if a.id == ActivityId::new(HOST_ALERT_CHANNEL, "unpaired")));
             entered.wait();
@@ -305,7 +295,7 @@ fn unmatched_busy_after_a_lua_error_expires_at_the_pump_boundary() {
             assert!(g.busy_for().is_none());
 
             // The first event is already dispatching. This post belongs to the next batch.
-            event(&host, "unpaired", "next");
+            send_event(&host, "unpaired", "next");
             release.signal();
             entered.wait();
             assert_eq!(g.busy_depth.load(Ordering::Acquire), 0);

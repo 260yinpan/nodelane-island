@@ -128,13 +128,7 @@ fn wic_file_and_bytes_share_pixels_and_hash_the_encoded_source_before_scaling() 
     let weak = Arc::downgrade(&natural.source);
     drop(before);
     drop(after);
-    assert!(host.send(
-        "covers",
-        PluginEvent::Custom {
-            name: "collect".into(),
-            payload: None
-        }
-    ));
+    send_event(&host, "covers", "collect");
     assert_eq!(published(&host), ActivityViews::default());
     assert!(
         weak.upgrade().is_none(),

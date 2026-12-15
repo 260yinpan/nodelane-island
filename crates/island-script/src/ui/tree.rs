@@ -475,8 +475,19 @@ impl Snapshot {
             Kind::Built(ViewKind::Slider { generation, .. }) if room.is_some() => {
                 register(*generation, Action::Slider, 2)?;
             }
-            Kind::Pager(generation, _, true) if room.is_some() => {
-                register(*generation, Action::PageChanged, 2)?;
+            Kind::Pager(generation, _, notify) => {
+                if self.pager.is_some()
+                    || !self.path.is_empty()
+                    || slot.presentation() != Presentation::Expanded
+                {
+                    return Err(Error::runtime(
+                        "pager must be the root of one Expanded Slot",
+                    ));
+                }
+                self.pager = Some(slot);
+                if *notify && room.is_some() {
+                    register(*generation, Action::PageChanged, 2)?;
+                }
             }
             Kind::Built(ViewKind::Toggle {
                 value, generation, ..
@@ -508,17 +519,6 @@ impl Snapshot {
                 }
             }
             _ => {}
-        }
-        if matches!(element.kind, Kind::Pager(..)) {
-            if self.pager.is_some()
-                || !self.path.is_empty()
-                || slot.presentation() != Presentation::Expanded
-            {
-                return Err(Error::runtime(
-                    "pager must be the root of one Expanded Slot",
-                ));
-            }
-            self.pager = Some(slot);
         }
         if matches!(element.kind, Kind::List) {
             // 列表必须占满 bottom 或其中一整页；嵌套到栈内会压扁行高和命中区。

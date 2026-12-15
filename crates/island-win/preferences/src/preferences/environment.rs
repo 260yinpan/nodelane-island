@@ -15,6 +15,9 @@ use island_core::{
 };
 use std::sync::{Arc, LazyLock};
 
+pub(super) const AUTO_HIDE_HINT: &str =
+    "鼠标移出 3 秒后缩成小黑条，悬停 0.2 秒后恢复。显示提醒时不会隐藏。";
+
 // 选中项和写回共用同一张表，不依赖策略枚举的声明顺序。
 fn selected_index<T: Eq, L>(options: &[(T, L)], value: T) -> usize {
     options
@@ -527,7 +530,7 @@ impl Panel {
             .child(divider(c))
             .child(switch(
                 "自动隐藏停靠区",
-                Some("鼠标移出 3 秒后缩成小黑条，悬停 0.2 秒后恢复。显示提醒时不会隐藏。"),
+                Some(AUTO_HIDE_HINT),
                 env.auto_hide_dock,
                 Command::AutoHideDock,
             ))

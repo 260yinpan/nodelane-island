@@ -6,13 +6,21 @@ use island_core::{
         DEFAULT_ALERT_CHANNEL, DEFAULT_ALERT_TTL, HOST_ALERT_CHANNEL, HostCommand, Presentation,
     },
     arbiter::Owner,
-    geometry::Viewport,
     layout::{self, Monospace},
-    stage::{Gesture, Input, StageEvent},
+    stage::{Gesture, Input, NavigationKey, StageEvent},
     view::{Color, ContentTransition, Rect, TextStyle, View, ViewKind},
 };
-use island_script::{PluginEvent, PluginHost, UnloadResult};
-use std::time::Duration;
+use island_script::{HostAction, PluginEvent, PluginHost, UnloadResult};
+use std::{sync::mpsc, time::Duration};
+
+fn host_actions(host: &PluginHost) -> mpsc::Receiver<HostAction> {
+    let (tx, rx) = mpsc::channel();
+    assert!(
+        host.router()
+            .set_host_action_handler(move |action| tx.send(action).unwrap())
+    );
+    rx
+}
 
 fn activity(host: &PluginHost) -> ActivitySnapshot {
     match next(host) {
@@ -76,11 +84,7 @@ fn open_settings_is_scoped_to_one_control_action_even_after_a_callback_error() {
     );
     let host = f.start();
     let a = activity(&host);
-    let (tx, rx) = std::sync::mpsc::channel();
-    assert!(
-        host.router()
-            .set_host_action_handler(move |action| tx.send(action).unwrap())
-    );
+    let rx = host_actions(&host);
     let click = button(Owner::Activity(a.id.clone()), &a.views, 0);
     assert!(host.route(click.clone()));
     assert!(text(&alert(&host).views.expanded.center).contains("retry"));
@@ -89,9 +93,7 @@ fn open_settings_is_scoped_to_one_control_action_even_after_a_callback_error() {
     assert!(rx.try_recv().is_err());
     assert!(host.route(click));
     assert_eq!(activity(&host).id, ActivityId::new("guide", "done"));
-    assert!(
-        matches!(rx.try_recv().unwrap(), island_script::HostAction::Settings(id) if &*id == "guide")
-    );
+    assert!(matches!(rx.try_recv().unwrap(), HostAction::Settings(id) if &*id == "guide"));
     assert!(rx.try_recv().is_err());
 }
 
@@ -411,16 +413,17 @@ fn alert_view_tables_publish_and_update_in_place_and_replacement_retires_old_han
 }
 
 fn hidden_stage() -> Stage<Monospace> {
-    let screen = Rect::new(0., 0., 1280., 720.);
-    let mut stage = Stage::new(
-        Viewport {
-            monitor: screen,
-            work: screen,
-        },
-        true,
-        Monospace,
-    );
+    let mut stage = test_stage(true);
     stage.handle(Input::Hidden(true), Duration::ZERO);
+    stage
+}
+
+fn expanded_stage(command: HostCommand, reduced: bool) -> Stage<Monospace> {
+    let mut stage = test_stage(reduced);
+    stage.handle(Input::Command(command), Duration::ZERO);
+    stage.handle(Input::BeginNavigation, Duration::ZERO);
+    stage.handle(Input::Key(NavigationKey::Enter), Duration::ZERO);
+    assert!(stage.drain_events().next().is_none());
     stage
 }
 
@@ -508,13 +511,7 @@ fn transient_validates_before_replacement_and_stops_actions_at_end() {
     assert_eq!(&*activity(&host).id.id, "ended");
     assert!(host.route(click));
     assert!(host.route(ended));
-    assert!(host.send(
-        "fly",
-        PluginEvent::Custom {
-            name: "late".into(),
-            payload: None
-        }
-    ));
+    send_event(&host, "fly", "late");
     assert_eq!(&*activity(&host).id.id, "ack");
     assert!(host.try_recv().is_none());
 }
@@ -549,13 +546,7 @@ fn transient_end_revokes_queued_actions_and_async_results_before_the_vm_resumes(
     assert!(host.route(StageEvent::TransientExpanded(first.id.clone())));
     entered.wait();
     assert!(host.route(button(Owner::Activity(first.id.clone()), &first.views, 0)));
-    assert!(host.send(
-        "fly",
-        PluginEvent::Custom {
-            name: "ready".into(),
-            payload: None
-        }
-    ));
+    send_event(&host, "fly", "ready");
     assert!(host.route(StageEvent::TransientEnded(first.id)));
     resume.open();
     assert_eq!(&*activity(&host).id.id, "discarded");
@@ -584,26 +575,17 @@ fn transient_replacement_dismiss_and_reload_revoke_old_callbacks() {
     "#,
     );
     let mut host = f.start();
-    let send = |host: &PluginHost, name: &str| {
-        assert!(host.send(
-            "fly",
-            PluginEvent::Custom {
-                name: name.into(),
-                payload: None
-            }
-        ));
-    };
     let first = transient(&host).id;
-    send(&host, "replace");
+    send_event(&host, "fly", "replace");
     assert_eq!(next(&host), HostCommand::End(first.clone()));
     let second = transient(&host).id;
     assert_ne!(first, second);
     assert!(host.route(StageEvent::TransientExpanded(first.clone())));
     assert!(host.route(StageEvent::TransientEnded(first)));
-    send(&host, "dismiss");
+    send_event(&host, "fly", "dismiss");
     assert_eq!(next(&host), HostCommand::End(second.clone()));
     assert!(host.route(StageEvent::TransientEnded(second)));
-    send(&host, "replace");
+    send_event(&host, "fly", "replace");
     let third = transient(&host).id;
     let spec = host.plugins()[0].clone();
     // SAFETY: The same trusted fixture is loaded in both generations.
@@ -663,13 +645,7 @@ fn transient_channel_off_cleans_up_before_a_failing_end_callback() {
     );
     assert!(host.route(StageEvent::TransientEnded(id.clone())));
     assert!(text(&alert(&host).views.expanded.center).contains("failed on_end"));
-    assert!(host.send(
-        "fly",
-        PluginEvent::Custom {
-            name: "retry".into(),
-            payload: None
-        }
-    ));
+    send_event(&host, "fly", "retry");
     assert_ne!(transient(&host).id, id);
 }
 
@@ -716,13 +692,7 @@ fn a_stalled_plugin_releases_every_suppressed_alert_beyond_inbox_capacity() {
     }
     resume.open();
     let count = activity(&host).id;
-    assert!(host.send(
-        "burst",
-        PluginEvent::Custom {
-            name: "probe".into(),
-            payload: None,
-        }
-    ));
+    send_event(&host, "burst", "probe");
     let mut revived = 0;
     let refs = loop {
         match next(&host) {
@@ -736,13 +706,6 @@ fn a_stalled_plugin_releases_every_suppressed_alert_beyond_inbox_capacity() {
 
 #[test]
 fn named_alert_survives_an_end_already_in_the_inbox() {
-    fn stage_event(stage: &mut Stage<Monospace>) -> StageEvent {
-        let mut events = stage.drain_events();
-        let event = events.next().expect("Stage ended the Alert");
-        assert!(events.next().is_none(), "one end per Alert");
-        event
-    }
-
     let f = Fixture::new();
     let resume = Gate::new();
     f.plugin(
@@ -772,15 +735,6 @@ fn named_alert_survives_an_end_already_in_the_inbox() {
         .replace("GATE", &resume.raw().to_string()),
     );
     let host = f.start();
-    let send = |name: &str| {
-        assert!(host.send(
-            "messages",
-            PluginEvent::Custom {
-                name: name.into(),
-                payload: None,
-            }
-        ))
-    };
     let mut stage = hidden_stage();
     let now = Duration::ZERO;
     let first = alert(&host);
@@ -802,7 +756,7 @@ fn named_alert_survives_an_end_already_in_the_inbox() {
     assert!(host.route(click));
     assert_eq!(activity(&host).id, ActivityId::new("messages", "clicked"));
 
-    send("refresh");
+    send_event(&host, "messages", "refresh");
     let updated = alert(&host);
     let revision = updated.revision;
     stage.handle(Input::Command(HostCommand::Alert(Box::new(updated))), now);
@@ -815,10 +769,10 @@ fn named_alert_survives_an_end_already_in_the_inbox() {
     assert!(host.route(timeout.clone()));
     assert_eq!(activity(&host).id, ActivityId::new("messages", "timeout"));
 
-    send("publish");
+    send_event(&host, "messages", "publish");
     assert_eq!(alert(&host).id, id);
     assert!(host.route(timeout));
-    send("dismiss");
+    send_event(&host, "messages", "dismiss");
     assert_eq!(next(&host), HostCommand::Dismiss(id));
     assert!(host.try_recv().is_none());
 }
@@ -1116,13 +1070,7 @@ fn toggle_requests_use_the_latest_callback_and_drop_stale_or_mismatched_actions(
     assert!(host.route(slider.clone()));
     // 重放原先 trailing 的点击。若不可见的同 Key 接管了它，回调会在 ready 前报错。
     for mode in ["small", "gap"] {
-        assert!(host.send(
-            "focus",
-            PluginEvent::Custom {
-                name: mode.into(),
-                payload: None
-            }
-        ));
+        send_event(&host, "focus", mode);
         let current = activity(&host);
         assert!(
             layout::expanded(
@@ -1226,25 +1174,16 @@ fn alert_bottom_toggle_and_slider_follow_the_effective_channel_on_delivery() {
         ),
         "{events:?}"
     );
-    let send = |name: &str| {
-        assert!(host.send(
-            "notice",
-            PluginEvent::Custom {
-                name: name.into(),
-                payload: None
-            }
-        ));
-    };
     // 同一组 XL 实际输入延迟到普通 S 再送达，只有再次提升为强提醒后才可接管。
     for (channel, counts) in [("urgent", "1:1"), ("normal", "1:1"), ("forced", "2:2")] {
         if channel != "urgent" {
-            send(channel);
+            send_event(&host, "notice", channel);
             assert_eq!(alert(&host).channel.as_ref(), channel);
         }
         for event in &events {
             assert!(host.route(event.clone()));
         }
-        send("report");
+        send_event(&host, "notice", "report");
         assert_eq!(activity(&host).id.id.as_ref(), counts, "{channel}");
     }
 }
@@ -1284,21 +1223,7 @@ fn list_reorders_with_keyboard_focus_and_recovers_after_a_rejected_update() {
     let initial = activity(&host);
     let owner = Owner::Activity(initial.id.clone());
     let read = button(owner.clone(), &initial.views, 1);
-    let screen = Rect::new(0., 0., 1280., 720.);
-    let mut stage = Stage::new(
-        Viewport {
-            monitor: screen,
-            work: screen,
-        },
-        false,
-        Monospace,
-    );
-    stage.handle(
-        Input::Command(HostCommand::Upsert(Box::new(initial))),
-        Duration::ZERO,
-    );
-    stage.handle(Input::BeginNavigation, Duration::ZERO);
-    stage.handle(Input::Key(Key::Enter), Duration::ZERO);
+    let mut stage = expanded_stage(HostCommand::Upsert(Box::new(initial)), false);
     stage.handle(Input::Key(Key::Tab), Duration::ZERO);
     for i in 1..=100 {
         stage.advance(0.02, Duration::from_millis(i * 20));
@@ -1530,13 +1455,7 @@ fn a_stalled_vm_keeps_first_holds_but_only_the_latest_live_repeat() {
             stage.handle(Input::Up(p), now);
         }
     }
-    assert!(host.send(
-        "repeat",
-        PluginEvent::Custom {
-            name: "probe".into(),
-            payload: None
-        }
-    ));
+    send_event(&host, "repeat", "probe");
     resume.open();
     assert_eq!(&*activity(&host).id.id, "3");
 }
@@ -1712,7 +1631,7 @@ fn pager_recovers_invalid_pages_and_resolves_the_latest_action_after_reorder() {
 
 #[test]
 fn pager_reports_lua_page_numbers_recovers_and_drops_retired_callbacks() {
-    use island_core::stage::NavigationKey::{Enter, PageDown, PageUp};
+    use NavigationKey::{PageDown, PageUp};
 
     let f = Fixture::new();
     f.plugin(
@@ -1738,24 +1657,12 @@ fn pager_reports_lua_page_numbers_recovers_and_drops_retired_callbacks() {
         "#,
     );
     let host = f.start();
-    let (tx, rx) = std::sync::mpsc::channel();
-    assert!(
-        host.router()
-            .set_host_action_handler(move |a| tx.send(a).unwrap())
-    );
-    let mut stage = hidden_stage();
+    let rx = host_actions(&host);
+    let mut stage = expanded_stage(next(&host), true);
     let now = Duration::ZERO;
-    stage.handle(Input::Hidden(false), now);
-    stage.handle(Input::Command(next(&host)), now);
-    stage.handle(Input::BeginNavigation, now);
-    stage.handle(Input::Key(Enter), now);
-    assert!(stage.drain_events().next().is_none());
     let turn = |stage: &mut Stage<Monospace>, key| {
         stage.handle(Input::Key(key), now);
-        let mut events = stage.drain_events();
-        let event = events.next().unwrap();
-        assert!(events.next().is_none());
-        event
+        stage_event(stage)
     };
     let first = turn(&mut stage, PageDown);
     assert!(host.route(first.clone()));
@@ -1776,13 +1683,7 @@ fn pager_reports_lua_page_numbers_recovers_and_drops_retired_callbacks() {
     }
     stage.handle(Input::Key(PageUp), now);
     assert!(stage.drain_events().next().is_none());
-    assert!(host.send(
-        "pages",
-        PluginEvent::Custom {
-            name: "report".into(),
-            payload: None
-        }
-    ));
+    send_event(&host, "pages", "report");
     assert_eq!(activity(&host).id, ActivityId::new("pages", "calls3"));
     assert!(rx.try_recv().is_err());
 }
@@ -1902,7 +1803,7 @@ fn timeline_hours_do_not_overflow_luajit_integers() {
 
 #[test]
 fn stepper_keys_skip_disabled_sides_and_late_clicks_use_the_latest_value() {
-    use island_core::stage::NavigationKey::{Enter, Space, Tab};
+    use NavigationKey::{Space, Tab};
 
     let f = Fixture::new();
     f.plugin("gain", r#"
@@ -1921,14 +1822,8 @@ fn stepper_keys_skip_disabled_sides_and_late_clicks_use_the_latest_value() {
         }
     "#);
     let host = f.start();
-    let mut stage = hidden_stage();
-    let now = Duration::ZERO;
-    stage.handle(Input::Hidden(false), now);
-    stage.handle(Input::Command(next(&host)), now);
-    stage.handle(Input::BeginNavigation, now);
-    stage.handle(Input::Key(Enter), now);
-    assert!(stage.drain_events().next().is_none());
-    let mut now = now;
+    let mut stage = expanded_stage(next(&host), true);
+    let mut now = Duration::ZERO;
     let activate = |stage: &mut Stage<Monospace>, now: &mut Duration| {
         // 先让新按钮淡入，旧轮廓和未到位的控件不能接受键盘激活。
         for _ in 0..40 {
@@ -1938,10 +1833,7 @@ fn stepper_keys_skip_disabled_sides_and_late_clicks_use_the_latest_value() {
         stage.handle(Input::Key(Tab), *now);
         stage.handle(Input::Key(Space), *now);
         stage.handle(Input::KeyUp(Space), *now);
-        let mut events = stage.drain_events();
-        let click = events.next().unwrap();
-        assert!(events.next().is_none());
-        click
+        stage_event(stage)
     };
     let plus = activate(&mut stage, &mut now);
     assert!(host.route(plus.clone()));
@@ -2064,21 +1956,12 @@ fn segmented_late_click_follows_the_effective_alert_tier_and_inner_height() {
     let host = f.start();
     let initial = alert(&host);
     let old = button(Owner::Alert(initial.id), &initial.views, 1);
-    let send = |name: &str| {
-        assert!(host.send(
-            "notice",
-            PluginEvent::Custom {
-                name: name.into(),
-                payload: None,
-            }
-        ));
-    };
     // 同一条旧点击只有强提醒的 XL 排版留出了可见选项。
     for (mode, count) in [("small", "0"), ("xl", "1"), ("tiny", "1")] {
-        send(mode);
+        send_event(&host, "notice", mode);
         alert(&host);
         assert!(host.route(old.clone()));
-        send("report");
+        send_event(&host, "notice", "report");
         assert_eq!(activity(&host).id.id.as_ref(), count, "{mode}");
     }
 }

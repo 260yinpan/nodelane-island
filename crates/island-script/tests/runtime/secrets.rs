@@ -1,6 +1,6 @@
-use super::support::{Fixture, Gate, next};
+use super::support::{Fixture, Gate, next, send_event};
 use island_core::activity::HostCommand;
-use island_script::{Credentials, PluginEvent, PluginHost, UnloadResult, discover};
+use island_script::{Credentials, PluginHost, UnloadResult, discover};
 use std::{fs, sync::Mutex, time::Duration};
 
 // 真实 CredMan 对同一用户可见，独立前缀的写入测试也串行执行。
@@ -135,13 +135,7 @@ island.activity {{id="stored"}}
         );
     }
     for id in ["first", "second"] {
-        host.send(
-            id,
-            PluginEvent::Custom {
-                name: "check".into(),
-                payload: None,
-            },
-        );
+        send_event(&host, id, "check");
         assert!(
             matches!(next(&host), HostCommand::Upsert(a) if a.id.plugin.as_ref() == id && a.id.id.as_ref() == "deleted")
         );

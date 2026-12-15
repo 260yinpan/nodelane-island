@@ -35,6 +35,25 @@ fn open(reduced: bool, order: &[&str]) -> (Host, Point) {
     (h, center)
 }
 
+fn observing(mut a: ActivitySnapshot) -> ActivitySnapshot {
+    let ViewKind::Pager { notify, .. } = &mut a.views.expanded.bottom.as_mut().unwrap().kind else {
+        unreachable!()
+    };
+    *notify = true;
+    a
+}
+
+fn assert_turn(h: &mut Host, index: u8, key: &str) {
+    let mut events = h.stage.drain_events();
+    let Some(StageEvent::PageChanged(page)) = events.next() else {
+        panic!("缺少翻页通知")
+    };
+    assert_eq!(page.id, id("music"));
+    assert_eq!(page.index, index);
+    assert_eq!(page.key, Some(key.into()));
+    assert!(events.next().is_none());
+}
+
 fn indicator(h: &Host) -> Option<f32> {
     let mut result = None;
     h.stage.draw_commands(|c| {
@@ -96,7 +115,8 @@ fn compact_center(h: &Host, slot: Slot) -> Point {
 fn compact_dial_opens_directly_and_refresh_follows_the_turned_page() {
     for reduced in [false, true] {
         let mut h = Host::new(reduced);
-        h.upsert(mapped_pages(&["first", "second", "third"]));
+        let mut next = observing(mapped_pages(&["first", "second", "third"]));
+        h.upsert(next.clone());
         h.ticks(180);
         h.click(compact_center(&h, Slot::CompactLeading));
         h.ticks(16);
@@ -104,7 +124,6 @@ fn compact_dial_opens_directly_and_refresh_follows_the_turned_page() {
         h.ticks(180);
         let point = control(&h, "second");
         // 首显映射只影响下次展开，单独移除它不应重绘已打开的分页器。
-        let mut next = mapped_pages(&["first", "second", "third"]);
         if let ViewKind::Pager { open_from, .. } =
             &mut next.views.expanded.bottom.as_mut().unwrap().kind
         {
@@ -112,13 +131,29 @@ fn compact_dial_opens_directly_and_refresh_follows_the_turned_page() {
         }
         h.upsert(next);
         assert_eq!(h.ticks(12), 0);
+        assert!(h.stage.drain_events().next().is_none());
         h.input(Input::Wheel { point, delta: -120 });
+        assert_turn(&mut h, 2, "third");
         h.ticks(180);
         assert_eq!(indicator(&h), Some(1.));
-        h.upsert(mapped_pages(&["first", "third", "second"]));
+        // 触边和重排都不产生新的目标页通知。
+        h.input(Input::Wheel { point, delta: -120 });
+        let reordered = mapped_pages(&["first", "third", "second"]);
+        h.upsert(observing(reordered.clone()));
         h.ticks(180);
         assert_eq!(indicator(&h), Some(0.5));
         control(&h, "third");
+        assert!(h.stage.drain_events().next().is_none());
+        h.input(Input::BeginNavigation);
+        h.input(Input::Key(NavigationKey::PageUp));
+        assert_turn(&mut h, 0, "first");
+        h.ticks(180);
+        // 仅移除回调不重绘，旧写法仍可翻页。
+        h.upsert(reordered);
+        assert_eq!(h.ticks(12), 0);
+        h.input(Input::Key(NavigationKey::PageDown));
+        h.ticks(180);
+        assert_eq!(indicator(&h), Some(0.5));
         assert!(h.stage.drain_events().next().is_none());
     }
 }
@@ -299,78 +334,23 @@ fn wheel_accumulates_inside_expanded_and_retargets_without_wrapping() {
 }
 
 #[test]
-fn only_committed_turns_notify_an_observing_pager() {
-    let mut h = Host::new(false);
-    let mut a = mapped_pages(&["first", "second", "third"]);
-    let legacy = a.clone();
-    let ViewKind::Pager { notify, .. } = &mut a.views.expanded.bottom.as_mut().unwrap().kind else {
-        unreachable!()
-    };
-    *notify = true;
-    h.upsert(a);
-    h.ticks(180);
-    h.click(compact_center(&h, Slot::CompactLeading));
-    h.ticks(180);
-    assert_eq!(indicator(&h), Some(0.5));
-    assert!(h.stage.drain_events().next().is_none());
-
-    let changed = |h: &mut Host, index, key: &str| {
-        let mut events = h.stage.drain_events();
-        let Some(StageEvent::PageChanged(page)) = events.next() else {
-            panic!("缺少翻页通知")
-        };
-        assert_eq!(page.id, id("music"));
-        assert_eq!(page.index, index);
-        assert_eq!(page.key, Some(key.into()));
-        assert!(events.next().is_none());
-    };
-    let point = h.blob(&BlobId::Expanded(Anchor::Dock)).contour.center;
-    let down = Point::new(point.x, point.y + 32.);
-    let wheel = Input::Wheel { point, delta: -120 };
-    h.input(wheel.clone());
-    changed(&mut h, 2, "third");
-    // 翻页刚开始就起拖再取消，沿用原手势吸附到抓住的第二页，不另发通知。
-    h.ticks(2);
-    h.input(left_down(point));
-    h.input(Input::Move(down));
-    assert!(h.stage.capturing());
-    h.input(Input::CaptureLost);
-    h.ticks(180);
-    assert_eq!(indicator(&h), Some(0.5));
-    assert!(h.stage.drain_events().next().is_none());
-    h.input(wheel.clone());
-    changed(&mut h, 2, "third");
-    h.ticks(180);
-    h.input(wheel);
-    h.ticks(180);
-    assert!(h.stage.drain_events().next().is_none());
-    h.input(Input::BeginNavigation);
-    h.input(Input::Key(NavigationKey::PageUp));
-    changed(&mut h, 1, "second");
-    h.ticks(180);
-    for release in [Input::CaptureLost, Input::Up(point), Input::Up(down)] {
-        h.input(left_down(point));
-        h.input(Input::Move(down));
-        assert!(h.stage.drain_events().next().is_none());
-        h.input(release);
-        h.ticks(180);
-    }
-    changed(&mut h, 0, "first");
-
-    // 撤销订阅不改布局，下一次翻页仍生效但不再投递。
-    h.upsert(legacy);
-    assert_eq!(h.ticks(12), 0);
-    h.input(Input::Key(NavigationKey::PageDown));
-    h.ticks(180);
-    assert_eq!(indicator(&h), Some(0.5));
-    assert!(h.stage.drain_events().next().is_none());
-}
-
-#[test]
 fn drag_captures_from_a_button_cancels_cleanly_and_never_steals_a_slider() {
-    let (mut h, _) = open(false, &["play", "seek"]);
+    let order = ["first", "play", "seek"];
+    let (mut h, point) = open(false, &order);
+    h.upsert(observing(pages(&order)));
+    let up = Point::new(point.x, point.y - 38.);
+    h.input(left_down(point));
+    h.input(Input::Move(up));
+    assert!(h.stage.drain_events().next().is_none());
+    h.input(Input::Up(up));
+    assert_turn(&mut h, 1, "play");
+    h.ticks(180);
     let start = control(&h, "play");
     let up = Point::new(start.x, start.y - 38.);
+    // 打断翻页后失去捕获，应吸附到抓住的第二页，不回首页或补发通知。
+    h.input(Input::Wheel { point, delta: -120 });
+    assert_turn(&mut h, 2, "seek");
+    h.ticks(2);
     for cancel in [
         Input::CaptureLost,
         Input::Key(NavigationKey::Escape),
@@ -382,16 +362,18 @@ fn drag_captures_from_a_button_cancels_cleanly_and_never_steals_a_slider() {
         h.ticks(180);
         assert!(h.stage.needs_escape() && h.stage.pointer_captured());
         assert!(h.stage.collapse_deadline().is_none());
-        assert!(indicator(&h).unwrap() > 0.5);
+        assert!(indicator(&h).unwrap() > 0.75);
+        assert!(h.stage.drain_events().next().is_none());
         h.input(cancel);
         h.input(Input::Up(start));
         h.ticks(180);
         assert!(!h.stage.pointer_captured());
-        assert_eq!(indicator(&h), Some(0.));
+        assert_eq!(indicator(&h), Some(0.5));
         assert!(h.stage.drain_events().next().is_none());
     }
     h.input(left_down(start));
     h.input(Input::Up(up));
+    assert_turn(&mut h, 2, "seek");
     h.ticks(180);
     assert!(!h.stage.pointer_captured());
     let seek = control(&h, "seek");

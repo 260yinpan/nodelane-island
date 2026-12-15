@@ -1,4 +1,5 @@
 use super::*;
+use crate::support::send_event;
 
 fn start(f: &Fixture, router: PluginRouter) -> (PluginHost, PrefsSession) {
     let mut host = PluginHost::with_router(router).unwrap();
@@ -423,13 +424,7 @@ fn replacing_the_parent_cancels_the_previous_request_and_rejects_late_results() 
     page(&s);
     assert!(format!("{:?}", send(&s, "edit:view", None)).contains("正在加载"));
     send(&s, "draft:1:select:room", Some(SettingValue::Integer(2)));
-    assert!(host.send(
-        "home",
-        PluginEvent::Custom {
-            name: "resolve".into(),
-            payload: None
-        }
-    ));
+    send_event(&host, "home", "resolve");
     let result = format!("{:?}", page(&s));
     assert!(result.contains("客厅灯") && !result.contains("旧设备"));
     assert!(send(&s, "draft:1:cancel", None).subview.is_none());
