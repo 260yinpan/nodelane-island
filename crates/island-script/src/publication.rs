@@ -375,7 +375,12 @@ impl Publications {
             Owner::Overflow(_) | Owner::Inbox => None,
         };
         if let Some(callback) = callback {
-            self.invoke(callback, args)?;
+            // 翻页仅通知宿主已切换的目标，不能凭滚轮事件打开设置或激活系统通知。
+            if action == Action::PageChanged {
+                callback.call::<()>(args)?;
+            } else {
+                self.invoke(callback, args)?;
+            }
         }
         Ok(())
     }

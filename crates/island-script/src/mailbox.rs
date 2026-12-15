@@ -385,6 +385,11 @@ impl Inbox {
             PluginEvent::ButtonHold { repeat: Some(token), .. } => queue.iter().position(|(_, e)| {
                 matches!(e, PluginEvent::ButtonHold { repeat: Some(other), .. } if other == token)
             }),
+            // 快速翻页只保留同一发布、同一代分页器的最新目标页。
+            PluginEvent::PageChanged(page) => queue.iter().position(|(_, e)| {
+                matches!(e, PluginEvent::PageChanged(old)
+                    if old.id == page.id && old.node == page.node && old.path == page.path)
+            }),
             PluginEvent::Presentation(id, _) => queue
                 .iter()
                 .position(|(_, e)| matches!(e, PluginEvent::Presentation(other, _) if other == id)),

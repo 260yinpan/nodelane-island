@@ -10,7 +10,10 @@ use crate::{
     subscriptions::Subscriptions,
     trusted_vm, ui,
 };
-use island_core::layout::{Identity, NodeId};
+use island_core::{
+    arbiter::Owner,
+    layout::{Identity, NodeId},
+};
 use mlua::{Function, IntoLuaMulti, Lua, MultiValue, Table};
 use std::{
     cell::Cell,
@@ -531,6 +534,15 @@ impl Pump<'_> {
             } => self.worker.call(|| {
                 self.publications
                     .action(&owner, &node, &path, ui::Action::Slider, value)
+            }),
+            PluginEvent::PageChanged(page) => self.worker.call(|| {
+                self.publications.action(
+                    &Owner::Activity(page.id),
+                    &page.node,
+                    &page.path,
+                    ui::Action::PageChanged,
+                    (page.index + 1, page.key.as_ref().map(|key| key.0.as_ref())),
+                )
             }),
             PluginEvent::AlertEnded(id, revision, reason) => self
                 .worker

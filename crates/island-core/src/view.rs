@@ -266,6 +266,8 @@ pub enum ViewKind {
         pages: Vec<View>,
         /// Compact 图元 Key 到页根 Key，仅单击展开时使用。
         open_from: Arc<BTreeMap<Key, Key>>,
+        /// 仅声明回调的分页器需要向插件投递翻页通知。
+        notify: bool,
         generation: u64,
     },
     PageIndicator {
@@ -874,6 +876,7 @@ impl View {
         Self::new(ViewKind::Pager {
             pages,
             open_from: Default::default(),
+            notify: false,
             generation: 0,
         })
     }

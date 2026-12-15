@@ -22,6 +22,7 @@ use menu::Menu;
 pub use menu::MenuAction;
 use navigation::Navigation;
 pub use navigation::NavigationKey;
+pub use pager::PageChange;
 use presentations::Presentations;
 use selector::Selector;
 
@@ -48,7 +49,7 @@ use std::{
 };
 
 const WHEEL_INTERVAL: Duration = Duration::from_millis(140);
-const DOCK_HIDE_DELAY: Duration = Duration::from_secs(5);
+const DOCK_HIDE_DELAY: Duration = Duration::from_secs(3);
 const DOCK_REVEAL_DELAY: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,6 +204,7 @@ pub enum StageEvent {
         path: ViewPath,
         value: f32,
     },
+    PageChanged(PageChange),
     Placements(Vec<DetachedGroup>),
     Menu(MenuAction),
 }

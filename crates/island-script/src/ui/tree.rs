@@ -38,7 +38,7 @@ enum Kind {
         gaps: f32,
         align: Align,
     },
-    Pager(u64, Arc<BTreeMap<Key, Key>>),
+    Pager(u64, Arc<BTreeMap<Key, Key>>, bool),
     Ring(Ring),
     Button(Button, u64),
 }
@@ -107,12 +107,16 @@ pub(super) fn pager(lua: &Lua, args: Table, generation: u64) -> Result<AnyUserDa
             Ok(())
         })?;
     }
+    let change: Option<Function> = args.raw_get("on_change")?;
     let element = lua.create_any_userdata(Element {
         common: Options(Some(args)).common()?,
-        kind: Kind::Pager(generation, Arc::new(open_from)),
+        kind: Kind::Pager(generation, Arc::new(open_from), change.is_some()),
         placed,
     })?;
     element.set_user_value(pages)?;
+    if let Some(change) = change {
+        element.set_nth_user_value(2, change)?;
+    }
     Ok(element)
 }
 
@@ -332,6 +336,7 @@ pub(super) fn segmented(
 pub(crate) enum Action {
     Button,
     Choice,
+    PageChanged,
     Hold(ButtonHold),
     /// 当前快照允许请求的目标值。
     Toggle(bool),
@@ -369,7 +374,11 @@ impl Actions {
                     }
                 }
         })?;
-        // 同 Key 可换 Slot，以新快照为准。强提醒实际按 XL 排版，即使声明 S 也有 bottom。
+        // 分页器换 Slot 会重置页坐标，同 Key 也不能接收原位置积压的翻页通知。
+        if action == Action::PageChanged && &callback.path != path {
+            return None;
+        }
+        // 其他控件同 Key 可换 Slot。强提醒实际按 XL 排版，即使声明 S 也有 bottom。
         if !matches!(action, Action::Button | Action::Hold(_))
             && callback.path.slot == Slot::Bottom
             && self.expanded_size == ExpandedSize::S
@@ -466,6 +475,9 @@ impl Snapshot {
             Kind::Built(ViewKind::Slider { generation, .. }) if room.is_some() => {
                 register(*generation, Action::Slider, 2)?;
             }
+            Kind::Pager(generation, _, true) if room.is_some() => {
+                register(*generation, Action::PageChanged, 2)?;
+            }
             Kind::Built(ViewKind::Toggle {
                 value, generation, ..
             }) if room.is_some() => register(*generation, Action::Toggle(!value), 2)?,
@@ -557,7 +569,7 @@ impl Snapshot {
                 }
                 kind.clone()
             }
-            Kind::Pager(generation, open_from) => {
+            Kind::Pager(generation, open_from, notify) => {
                 let pages = children(available)?;
                 if !pages.iter().all(content) {
                     return Err(Error::runtime("pager pages require content"));
@@ -565,6 +577,7 @@ impl Snapshot {
                 ViewKind::Pager {
                     pages,
                     open_from: open_from.clone(),
+                    notify: *notify,
                     generation: *generation,
                 }
             }

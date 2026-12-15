@@ -609,7 +609,8 @@ variants!(
     Pager {
         pages,
         open_from,
-        generation
+        generation,
+        notify
     },
     PageIndicator { index, count },
     Spacer { min },

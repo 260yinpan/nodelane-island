@@ -15,13 +15,32 @@ local bottom = ui.pager {
 }
 ```
 
-宿主预排所有页，右侧显示页码。仅当前页可交互。翻页不调用 Lua，也不改变 Presentation。迁移元素放在固定 Slot，分页内容不迁移。
+宿主预排所有页，右侧显示页码。仅当前页可交互。翻页不改变 Presentation，默认不调用 Lua。迁移元素放在固定 Slot，分页内容不迁移。
 
 - 向下滚动或向上拖动进入下一页，反向回上一页，首尾不循环。滑块上起拖始终调值，普通按钮上起拖只翻页。Esc 或失去捕获取消拖动。
 - Activity 键盘导航用 PageUp / PageDown，未聚焦滑块时也可用上下键。临时岛不接管键盘，使用滚轮或拖动翻页，按 Esc 会关闭临时岛。
 - 页根用独立 `key`，重排时跟随当前 Key，否则按位置。删除当前页后选原位置或末页。更换分页器 Key、重载或收起再展开默认从第一页开始。
 
 自行管理页码时用 `ui.page_indicator(page, count, opts?)`。两项都是整数，`1 ≤ page ≤ count ≤ 8`，单页不占空间。
+
+### 翻页通知
+
+需要知道用户切到哪一页时，在 Header 声明 `@min_host 0.4.4`，保留 `@api 1`。Activity 和 Transient 都可在 `ui.pager` 中提供 `on_change(page, key)`。省略时沿用原行为。
+
+```lua
+local bottom = island.ui.pager {
+  key = "transfer",
+  on_change = function(page, key)
+    island.log.debug("切到第 " .. page .. " 页", key)
+  end,
+  island.ui.text("概览", { key = "summary" }),
+  island.ui.text("上传详情", { key = "upload" }),
+}
+```
+
+- `page` 是切换时的目标页码，从 1 开始。`key` 是该页根节点的稳定 Key，没有时为 `nil`。上例翻到第二页收到 `2, "upload"`。
+- 滚轮、键盘或拖动松手确定了不同的目标页时，宿主异步通知插件，无需回写页码。首次展开（含 `open_from`）、刷新或重排、触边回弹、拖回原页和取消拖动都不触发。
+- 同一分页器积压的通知只保留最新一条。宿主按同一代次的最新快照查找回调，移除回调、更换分页器 Key 或移到其他 Slot 后旧通知失效。通知不能用来打开设置或激活系统通知。
 
 ### 从 Compact 直达某一页
 

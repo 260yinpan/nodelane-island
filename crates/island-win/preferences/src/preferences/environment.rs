@@ -527,7 +527,7 @@ impl Panel {
             .child(divider(c))
             .child(switch(
                 "自动隐藏停靠区",
-                Some("鼠标移出 5 秒后缩成小黑条，悬停 0.2 秒后恢复。显示提醒时不会隐藏。"),
+                Some("鼠标移出 3 秒后缩成小黑条，悬停 0.2 秒后恢复。显示提醒时不会隐藏。"),
                 env.auto_hide_dock,
                 Command::AutoHideDock,
             ))

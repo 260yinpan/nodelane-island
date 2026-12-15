@@ -15,7 +15,7 @@ use island_core::{
     arbiter::Owner,
     layout::{Identity, NodeId, ViewPath},
     prefs::{PrefsActionEvent, PreviewRequest},
-    stage::{ButtonRepeat, Input, StageEvent},
+    stage::{ButtonRepeat, Input, PageChange, StageEvent},
     view::ButtonHold,
 };
 use std::{
@@ -72,6 +72,7 @@ pub enum PluginEvent {
         path: ViewPath,
         value: f32,
     },
+    PageChanged(PageChange),
     AlertEnded(AlertId, u64, AlertEndReason),
     TransientExpanded(ActivityId),
     TransientEnded(ActivityId),
@@ -632,6 +633,10 @@ impl PluginRouter {
                         value,
                     },
                 )
+            }
+            StageEvent::PageChanged(change) => {
+                let plugin = change.id.plugin.clone();
+                self.send(&plugin, PluginEvent::PageChanged(change))
             }
             StageEvent::AlertEnded(id, revision, reason) => {
                 let plugin = id.plugin.clone();

@@ -1,5 +1,32 @@
 use super::*;
-use crate::{layout::Slot, spring::Spring, view::ViewKind};
+use crate::{
+    layout::Slot,
+    spring::Spring,
+    view::{Key, ViewKind},
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageChange {
+    pub id: ActivityId,
+    pub node: NodeId,
+    pub path: ViewPath,
+    /// 宿主从 0 计数，交给 Lua 时换算为从 1 开始的页码。
+    pub index: u8,
+    pub key: Option<Key>,
+}
+
+// 首显映射和回调只在输入时读取，单独修改它们无需重绘或重置页坐标。
+fn pager_view<'a>(arbiter: &'a Arbiter, id: &ActivityId, slot: Slot) -> Option<&'a ViewKind> {
+    let views = &arbiter.activity(id)?.views.expanded;
+    let root = match slot {
+        Slot::Leading => &views.leading,
+        Slot::Center => &views.center,
+        Slot::Trailing => &views.trailing,
+        Slot::Bottom => &views.bottom,
+        _ => return None,
+    };
+    Some(&root.as_ref()?.kind)
+}
 
 impl<M: TextMeasurer> Stage<M> {
     pub(super) fn opening_page(&self, targets: &[Target], point: Point) -> Option<u8> {
@@ -8,19 +35,11 @@ impl<M: TextMeasurer> Stage<M> {
             .find(|t| matches!(t.id, BlobId::Expanded(_)))?;
         let segment = expanded.segments.first()?;
         let pager = segment.layout.pager.as_ref()?;
-        // 路由只在指针触发展开时读取，不放入 Layout，改映射无需唤醒绘制。
         let Owner::Activity(id) = &segment.owner else {
             return None;
         };
-        let views = &self.arbiter.activity(id)?.views.expanded;
-        let root = match pager.path.slot {
-            Slot::Leading => &views.leading,
-            Slot::Center => &views.center,
-            Slot::Trailing => &views.trailing,
-            Slot::Bottom => &views.bottom,
-            _ => return None,
-        };
-        let ViewKind::Pager { open_from, .. } = &root.as_ref()?.kind else {
+        let ViewKind::Pager { open_from, .. } = pager_view(&self.arbiter, id, pager.path.slot)?
+        else {
             return None;
         };
         if open_from.is_empty() {
@@ -102,6 +121,33 @@ impl<M: TextMeasurer> Stage<M> {
         }
     }
 
+    fn select_page(&mut self, index: u8, committed: bool) {
+        let page = self.content.pager.as_mut().expect("翻页时分页器存在");
+        // 同页松手也要吸附回原位；只在用户改变目标页时通知，不跟随动画或快照刷新。
+        page.position.target = f32::from(index);
+        let previous = std::mem::replace(&mut page.index, index);
+        if !committed || previous == index {
+            return;
+        }
+        let layout = &page.layout;
+        if let Owner::Activity(id) = &page.owner
+            && let Some(ViewKind::Pager { notify: true, .. }) =
+                pager_view(&self.arbiter, id, layout.path.slot)
+        {
+            let key = match &layout.pages[usize::from(index)] {
+                NodeId::Stable(layout::Identity::Key(key)) => Some(key.clone()),
+                _ => None,
+            };
+            self.events.push(StageEvent::PageChanged(PageChange {
+                id: id.clone(),
+                node: layout.node.clone(),
+                path: layout.path.clone(),
+                index,
+                key,
+            }));
+        }
+    }
+
     pub(super) fn turn_page(&mut self, forward: bool) {
         let Some(page) = &mut self.content.pager else {
             return;
@@ -119,8 +165,7 @@ impl<M: TextMeasurer> Stage<M> {
             let speed = if forward { 3. } else { -3. };
             page.position = Spring::with_velocity(page.position.value, page.position.target, speed);
         }
-        page.index = next;
-        page.position.target = f32::from(next);
+        self.select_page(next, true);
         self.cancel_button();
         self.reconcile_interaction();
     }
@@ -193,8 +238,9 @@ impl<M: TextMeasurer> Stage<M> {
                 index += dy.signum();
             }
         }
-        page.index = index.clamp(0., f32::from(page.last())) as u8;
-        page.position.target = f32::from(page.index);
+        // 取消仍吸附到起拖时最近的页，不提交新通知。
+        let next = index.clamp(0., f32::from(page.last())) as u8;
+        self.select_page(next, release.is_some());
         // 拖回原位时弹簧可能已静止，仍需重绘刚恢复的焦点环。
         self.dirty |= self.navigating();
         self.reconcile_interaction();

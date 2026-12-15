@@ -87,6 +87,7 @@ impl<M: TextMeasurer> Stage<M> {
                 StageEvent::Click { .. }
                     | StageEvent::ButtonHold { .. }
                     | StageEvent::SliderCommit { .. }
+                    | StageEvent::PageChanged(_)
             )
         }));
         true

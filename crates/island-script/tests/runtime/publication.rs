@@ -1711,6 +1711,83 @@ fn pager_recovers_invalid_pages_and_resolves_the_latest_action_after_reorder() {
 }
 
 #[test]
+fn pager_reports_lua_page_numbers_recovers_and_drops_retired_callbacks() {
+    use island_core::stage::NavigationKey::{Enter, PageDown, PageUp};
+
+    let f = Fixture::new();
+    f.plugin(
+        "pages",
+        r#"
+        local ui, act, calls = island.ui, nil, 0
+        act = island.activity {state={n=0}, view=function(s)
+            local function changed(page, key)
+                calls = calls + 1
+                island.open_settings()
+                if calls == 1 then error("page failed") end
+                act:set {n=s.n+1, title=page..":"..tostring(key)}
+            end
+            local pages = ui.pager {
+                key="details", on_change=s.n < 2 and changed or nil,
+                ui.text("one"), ui.text("two", {key="second"}),
+            }
+            local expanded = {trailing=ui.text(s.title or "start")}
+            expanded[s.n == 0 and "bottom" or "center"] = pages
+            return {compact={leading=ui.text("open")}, expanded=expanded}
+        end}
+        island.on("report", function() island.activity {id="calls"..calls} end)
+        "#,
+    );
+    let host = f.start();
+    let (tx, rx) = std::sync::mpsc::channel();
+    assert!(
+        host.router()
+            .set_host_action_handler(move |a| tx.send(a).unwrap())
+    );
+    let mut stage = hidden_stage();
+    let now = Duration::ZERO;
+    stage.handle(Input::Hidden(false), now);
+    stage.handle(Input::Command(next(&host)), now);
+    stage.handle(Input::BeginNavigation, now);
+    stage.handle(Input::Key(Enter), now);
+    assert!(stage.drain_events().next().is_none());
+    let turn = |stage: &mut Stage<Monospace>, key| {
+        stage.handle(Input::Key(key), now);
+        let mut events = stage.drain_events();
+        let event = events.next().unwrap();
+        assert!(events.next().is_none());
+        event
+    };
+    let first = turn(&mut stage, PageDown);
+    assert!(host.route(first.clone()));
+    assert!(text(&alert(&host).views.expanded.center).contains("page failed"));
+    let mut stale = first;
+    if let StageEvent::PageChanged(page) = &mut stale {
+        page.path.generation += 1;
+    }
+    assert!(host.route(stale));
+    for (key, expected) in [(PageUp, "1:nil"), (PageDown, "2:second")] {
+        let event = turn(&mut stage, key);
+        assert!(host.route(event.clone()));
+        let updated = activity(&host);
+        assert_eq!(text(&updated.views.expanded.trailing), expected);
+        stage.handle(Input::Command(HostCommand::Upsert(Box::new(updated))), now);
+        // 首次更新把同 Key 分页器换到另一个 Slot，第二次移除回调；旧通知均应失效。
+        assert!(host.route(event));
+    }
+    stage.handle(Input::Key(PageUp), now);
+    assert!(stage.drain_events().next().is_none());
+    assert!(host.send(
+        "pages",
+        PluginEvent::Custom {
+            name: "report".into(),
+            payload: None
+        }
+    ));
+    assert_eq!(activity(&host).id, ActivityId::new("pages", "calls3"));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
 fn timeline_seeks_in_seconds_and_rejects_commits_for_the_previous_target() {
     use island_core::{
         layout::Paint,

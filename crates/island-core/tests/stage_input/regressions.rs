@@ -1521,7 +1521,7 @@ fn auto_hide_waits_for_continuous_leave_and_hover_and_keeps_detached_content() {
         h.ticks(900);
         assert!(h.stage.presentation(&id("live")).is_some());
         h.input(Input::Leave);
-        let due = h.now + Duration::from_secs(5);
+        let due = h.now + Duration::from_secs(3);
         h.ticks(180);
         h.upsert(snapshot("live", 3));
         assert_eq!(h.stage.next_deadline(), Some(due));
@@ -1630,7 +1630,7 @@ fn alerts_reveal_the_dock_and_restart_auto_hide_only_after_timeout() {
         near(dock_rect(&h).height, 34.);
         assert_eq!(
             h.stage.next_deadline(),
-            Some(until + Duration::from_secs(5))
+            Some(until + Duration::from_secs(3))
         );
         h.ticks(720);
         assert_eq!(dock_rect(&h), bar);
@@ -1778,7 +1778,7 @@ fn leave_resumes_banner_stay_and_starts_exact_user_collapse_only_once() {
     h.ticks(180);
     h.input(Input::AutoHideDock(true));
     // 即将收起时收到横幅，阅读保护和提醒余时仍由原有仲裁处理。
-    h.now += Duration::from_millis(4999);
+    h.now += Duration::from_millis(2999);
     let start = h.now;
     h.input(alert("banner", "alert"));
     h.ticks(150);
@@ -1790,7 +1790,7 @@ fn leave_resumes_banner_stay_and_starts_exact_user_collapse_only_once() {
     h.input(Input::Leave);
     assert_eq!(h.stage.next_deadline(), Some(h.now + remaining));
     h.input(Input::Command(HostCommand::Dismiss(id("banner"))));
-    let hide_at = h.now + Duration::from_secs(5);
+    let hide_at = h.now + Duration::from_secs(3);
     h.ticks(180);
     assert_eq!(h.stage.next_deadline(), Some(hide_at));
     h.click(h.center(Anchor::Dock));

@@ -1458,7 +1458,7 @@ fn auto_hide_does_not_reopen_a_narrow_dock_under_a_stationary_pointer() -> Resul
             app.stage
                 .handle(Input::Command(HostCommand::Upsert(item)), Duration::ZERO);
             app.stage.handle(Input::AutoHideDock(true), Duration::ZERO);
-            let mut now = Duration::from_secs(5);
+            let mut now = Duration::from_secs(3);
             settle(&mut app.stage, &mut now);
             app.draw(false, now)?;
             let center = app.stage.frame().blobs[0].contour.center;
@@ -1478,7 +1478,7 @@ fn auto_hide_does_not_reopen_a_narrow_dock_under_a_stationary_pointer() -> Resul
             app.draw(false, now)?;
             assert!(app.stage.frame().blobs[0].contour.blob.width < 48.);
             assert!(!app.input_at(screen));
-            now += Duration::from_secs(5);
+            now += Duration::from_secs(3);
             settle(&mut app.stage, &mut now);
             app.draw(false, now)?;
             assert!(app.input_at(screen));

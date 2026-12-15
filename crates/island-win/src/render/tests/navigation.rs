@@ -513,7 +513,7 @@ fn auto_hide_draws_only_a_black_bar_until_hover() -> TestResult {
         d.settle();
         let before = d.capture(None)?;
         d.input(Input::AutoHideDock(true));
-        d.advance(Duration::from_secs(5));
+        d.advance(Duration::from_secs(3));
         d.settle();
         let bar = d.capture(None)?;
         let center = d.blob(BlobId::Anchor(Anchor::Dock)).contour.center;

@@ -137,6 +137,66 @@ fn transient_coalesces_its_first_snapshot_and_ignores_work_after_close() {
 }
 
 #[test]
+fn transient_pager_coalesces_pending_turns_before_the_plugin_resumes() {
+    use island_core::{
+        Stage,
+        geometry::{Point, Viewport},
+        layout::Monospace,
+        stage::{Gesture, Input},
+        view::Rect,
+    };
+    let f = Fixture::new();
+    let resume = Gate::new();
+    plugin(
+        &f,
+        &r#"
+        local ui, pages = island.ui, {}
+        local bottom = ui.pager {
+            ui.text("a"), ui.text("b"), ui.text("c", {key="end"}),
+            on_change = function(n, key) table.insert(pages, n..":"..tostring(key)) end,
+        }
+        island.transient {view={compact={leading=ui.text("open")}, expanded={bottom=bottom}}}
+        island.on("report", function() publish(table.concat(pages, ",")) end)
+        wait(RESUME)
+        "#
+        .replace("RESUME", &resume.raw().to_string()),
+    );
+    let host = f.start();
+    let work = Rect::new(0., 0., 1280., 720.);
+    let viewport = Viewport {
+        monitor: work,
+        work,
+    };
+    let mut main = Stage::new(viewport, false, Monospace);
+    let mut child = Stage::new(viewport, false, Monospace);
+    let origin = Point::new(300., 300.);
+    let mut now = Duration::ZERO;
+    main.handle(Input::Command(next(&host)), now);
+    assert!(main.sync_transient(&mut child, origin, now));
+    // 主窗口转投临时岛上的真实滚轮输入，插件尚未消费展开和翻页通知。
+    for i in 0..3 {
+        for _ in 0..60 {
+            now += Duration::from_millis(20);
+            child.advance(0.02, now);
+        }
+        let point = child.frame().blobs[0].contour.center;
+        if i == 0 {
+            child.handle(Input::Down(point, Gesture::Left), now);
+            child.handle(Input::Up(point), now);
+        } else {
+            child.handle(Input::Wheel { point, delta: -120 }, now);
+        }
+        assert!(main.sync_transient(&mut child, origin, now));
+        let mut events = main.drain_events();
+        assert!(host.route(events.next().unwrap()));
+        assert!(events.next().is_none());
+    }
+    assert!(custom(&host, "report", None));
+    resume.open();
+    assert_eq!(text(&host), "3:end");
+}
+
+#[test]
 fn diagnostics_resolve_activity_channels_before_reporting_detached_members() {
     use island_core::activity::{DetachedGroup, Placement};
     let f = Fixture::new();
