@@ -401,6 +401,9 @@ fn malformed_global_configuration_reports_its_path() {
         "scale_percent = 300",
         "scale_percent = 1.25",
         "scale_percent = '125%'",
+        "minimal_threshold_percent = 0",
+        "minimal_threshold_percent = 100",
+        "minimal_threshold_percent = 0.3",
         "reduced_motion = 'auto'",
         "fullscreen_hide = 'false'",
     ] {

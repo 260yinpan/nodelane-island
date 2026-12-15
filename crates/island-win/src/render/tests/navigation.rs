@@ -439,6 +439,65 @@ fn desktop_menu_covers_expanded_blob() -> TestResult {
 }
 
 #[test]
+fn minimal_threshold_keeps_visible_icons_and_returns_to_full_width() -> TestResult {
+    use island_core::{MinimalThreshold, scene::SegmentKind};
+    let dock = BlobId::Anchor(Anchor::Dock);
+    for scale in SCALES {
+        let mut d = Desktop::new(scale, false)?;
+        for (priority, icon, label, color) in [
+            (90, "Music", "正在播放", Color::TEXT_PRIMARY),
+            (70, "Clock", "专注计时", Color::SEMANTIC_WARNING),
+            (50, "Cloud", "多云 18°", Color::ACCENT_DEFAULT),
+            (30, "Headphones", "耳机 86%", Color::SEMANTIC_POSITIVE),
+        ] {
+            let icon = View::symbol_with(icon, None, Some(color)).key("icon");
+            d.activity(
+                label,
+                priority,
+                ActivityViews {
+                    compact_leading: Some(icon.clone()),
+                    compact_trailing: Some(
+                        View::text(label, TextStyle::Label).frame(Some(64.), None),
+                    ),
+                    minimal: Some(icon),
+                    ..Default::default()
+                },
+            );
+        }
+        d.settle();
+        let mut frames = vec![("full", d.capture(None)?)];
+        for (percent, count, name) in [(40, 1, "one"), (30, 2, "two")] {
+            d.input(Input::MinimalThreshold(
+                MinimalThreshold::fixed(percent).unwrap(),
+            ));
+            d.settle();
+            let image = d.capture(None)?;
+            let icons: Vec<_> = d
+                .stage
+                .segments(&dock)
+                .filter(|s| s.kind == SegmentKind::Minimal)
+                .map(|s| s.rect.midpoint())
+                .collect();
+            assert_eq!(icons.len(), count);
+            for center in icons {
+                // 直接检查精简单元内部有实际绘制的图标，不能只有黑色热区。
+                assert!((-10..=10).any(|x| (-10..=10).any(|y| {
+                    let p = Point::new(center.x + x as f32, center.y + y as f32);
+                    d.pixel(&image, p)[..3].iter().any(|&v| v > 100)
+                })));
+            }
+            frames.push((name, image));
+            assert_idle(&mut d)?;
+        }
+        d.input(Input::MinimalThreshold(MinimalThreshold::default()));
+        d.settle();
+        assert!(d.capture(None)?.bgra == frames[0].1.bgra);
+        export_dpi("ISLAND_DOCK_SHOTS", scale, frames)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn auto_hide_draws_only_a_black_bar_until_hover() -> TestResult {
     for scale in SCALES {
         let mut d = Desktop::new(scale, false)?;

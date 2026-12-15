@@ -1,5 +1,5 @@
 use island_core::{
-    Stage,
+    MinimalThreshold, Stage,
     activity::{
         ActivityId, ActivitySnapshot, ActivityViews, ChannelPolicy, DetachedGroup, ExpandedViews,
         HostCommand, Placement, Presentation, Residency,
@@ -185,6 +185,94 @@ fn budgets_use_work_area_and_switch_to_density_only_when_full_width_exceeds_the_
     h.settle();
     assert_eq!(h.member(2).kind, SegmentKind::Minimal);
     assert_eq!(h.member(1).kind, SegmentKind::Compact);
+}
+
+#[test]
+fn custom_threshold_shrinks_only_as_many_low_priority_segments_as_needed() {
+    use SegmentKind::{Compact, Minimal};
+    let mut h = Host::new(1210.);
+    h.input(Input::MinimalThreshold(
+        MinimalThreshold::fixed(40).unwrap(),
+    ));
+    for rank in 1..=4 {
+        h.publish(rank, 100.);
+    }
+    h.settle();
+    // 4 × (116 + 4) + 4 刚好占工作区的 40%，没有越过阈值。
+    assert_eq!(h.dock().width, 484.);
+    assert_eq!(h.kinds(), [Compact; 4]);
+    h.input(Input::Viewport(viewport(1209.)));
+    h.settle();
+    assert_eq!(h.kinds(), [Compact, Compact, Compact, Minimal]);
+    assert_eq!(h.member(1).kind, Minimal);
+    h.publish(5, 100.);
+    h.settle();
+    assert_eq!(h.kinds(), [Compact, Compact, Compact, Minimal, Minimal]);
+    assert_eq!(h.dock().width, 424.);
+    h.input(Input::Move(h.member(1).rect.midpoint()));
+    h.settle();
+    assert_eq!(h.member(1).kind, Compact);
+    assert_eq!(h.member(3).kind, Minimal);
+    h.input(Input::Leave);
+    h.input(Input::MinimalThreshold(MinimalThreshold::fixed(5).unwrap()));
+    h.settle();
+    // 选定比例连焦点都放不下时，保留全部单元，不提前折叠或截断焦点。
+    assert_eq!(h.kinds(), [Compact, Minimal, Minimal, Minimal, Minimal]);
+    assert_eq!(h.member(5).rect.width, 116.);
+    h.input(Input::MinimalThreshold(MinimalThreshold::default()));
+    h.settle();
+    assert_eq!(h.kinds(), [Compact; 5]);
+}
+
+#[test]
+fn detached_threshold_uses_local_work_area_and_skips_missing_minimal() {
+    use SegmentKind::{Compact, Minimal};
+    let mut h = Host::new(1920.);
+    let mut other = viewport(1060.);
+    other.work.x = 1920.;
+    other.monitor = other.work;
+    h.stage
+        .set_desktop(viewport(1920.), [(1, viewport(1920.)), (2, other)], h.now);
+    h.input(Input::MinimalThreshold(
+        MinimalThreshold::fixed(30).unwrap(),
+    ));
+    h.input(Input::Restore(DetachedGroup {
+        members: vec![id(1), id(3), id(2)],
+        placement: Placement {
+            monitor: Some(2),
+            fx: 0.5,
+            fy: 0.5,
+        },
+    }));
+    let mut no_minimal = full_width(116.);
+    no_minimal.minimal = None;
+    h.publish_views(1, no_minimal);
+    for rank in 2..=6 {
+        h.publish(rank, 100.);
+    }
+    h.settle();
+    assert_eq!(h.kinds(), [Compact; 3]);
+    let blob = BlobId::Anchor(h.stage.anchor_for(&id(1)).unwrap());
+    assert_eq!(
+        h.stage.segments(&blob).map(|s| s.kind).collect::<Vec<_>>(),
+        [Compact, Compact, Minimal]
+    );
+}
+
+#[test]
+fn an_empty_canvas_cannot_replace_compact_but_can_still_fold_at_the_hard_limit() {
+    let mut h = Host::new(1920.);
+    h.input(Input::MinimalThreshold(MinimalThreshold::fixed(5).unwrap()));
+    let mut empty = full_width(116.);
+    empty.minimal = Some(View::canvas(22., 22., []));
+    h.publish_views(1, empty);
+    h.publish(2, 100.);
+    h.settle();
+    assert_eq!(h.kinds(), [SegmentKind::Compact; 2]);
+    h.input(Input::Viewport(viewport(232.)));
+    h.settle();
+    assert_eq!(h.kinds(), [SegmentKind::Compact, SegmentKind::Overflow(1)]);
+    assert_eq!(h.member(2).kind, SegmentKind::Compact);
 }
 
 #[test]

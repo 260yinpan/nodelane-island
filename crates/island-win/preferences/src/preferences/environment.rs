@@ -6,7 +6,8 @@ use gpui_component::{
     tooltip::Tooltip,
 };
 use island_core::{
-    DockPosition, Hotkey, HotkeyConfig, IslandScale, MonitorPolicy, ReducedMotionPolicy,
+    DockPosition, Hotkey, HotkeyConfig, IslandScale, MinimalThreshold, MonitorPolicy,
+    ReducedMotionPolicy,
     prefs::{
         PluginHealth,
         window::{AppUpdate, Open, UpdateStage},
@@ -466,6 +467,17 @@ impl Panel {
             locked,
             cx,
         );
+        let threshold = policy(
+            "精简触发宽度",
+            env.minimal_threshold,
+            MinimalThreshold::options().map(|t| match t.percent() {
+                Some(p) => (t, format!("工作区的 {p}%")),
+                None => (t, "可用宽度上限".into()),
+            }),
+            Command::MinimalThreshold,
+            locked,
+            cx,
+        );
         let motion = policy(
             "降低动态效果",
             env.reduced_motion,
@@ -504,6 +516,13 @@ impl Panel {
                 "岛的缩放",
                 Some("选定百分比后，岛的大小不再随系统缩放变化。"),
                 scale,
+            ))
+            .child(divider(c))
+            .child(setting(
+                c,
+                "精简触发宽度",
+                Some("超宽时逐个精简低优先级活动，悬停可查看完整内容。"),
+                threshold,
             ))
             .child(divider(c))
             .child(switch(

@@ -274,6 +274,7 @@ impl Window {
             Command::Monitor(policy) => runtime.monitor(policy)?,
             Command::DockPosition(position) => runtime.dock_position(position)?,
             Command::Scale(scale) => runtime.scale(scale)?,
+            Command::MinimalThreshold(threshold) => runtime.minimal_threshold(threshold)?,
             Command::AutoHideDock(enabled) => runtime.auto_hide_dock(enabled)?,
             Command::ExpandOnHover(enabled) => runtime.expand_on_hover(enabled)?,
             Command::Motion(policy) => runtime.motion(policy)?,

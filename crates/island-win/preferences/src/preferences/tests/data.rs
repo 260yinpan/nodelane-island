@@ -299,6 +299,7 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
         Command::Hotkey(value) => s.environment.hotkey = *value,
         Command::DockPosition(value) => s.environment.dock_position = *value,
         Command::Scale(value) => s.environment.scale = *value,
+        Command::MinimalThreshold(value) => s.environment.minimal_threshold = *value,
         Command::AutoHideDock(value) => s.environment.auto_hide_dock = *value,
         Command::ExpandOnHover(value) => s.environment.expand_on_hover = *value,
         Command::Enable(id, enabled) => {

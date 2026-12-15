@@ -6,6 +6,7 @@
 
 - [ ] 100% / 125% / 150% / 200% / 250% DPI 下尺寸、字体、抗锯齿正确
 - [ ] 「岛的缩放」默认跟随系统，运行中修改 Windows 缩放比例，Island 在 1 秒内按新 DPI 重排
+- [ ] 在「岛与环境 → 显示」把「精简触发宽度」从可用宽度上限改到工作区的 40%、30%，核对 Dock 与多单元 Detached Blob 按各自所在屏逐项精简低优先级活动，悬停恢复，过低的阈值不会提前折叠。重启后保留，切回默认恢复完整显示
 - [ ] 系统 150% 时选 125%，Idle 宽 120 物理像素；重启、换屏或调整系统 DPI 后仍为 125%。恢复跟随后，Dock、Detached Blob 和临时岛立即按各自所在屏的最新 DPI 重排
 - [ ] 在「岛与环境 → 显示 → 停靠区位置」点击示意图或用方向键切换六个位置，确认选中项、读屏名称、Dock 对齐及重启恢复一致。顶部向下、底部向上展开，核对液桥、更多翻行、待阅背弧、隐藏恢复方向和空闲吸附区
 - [ ] 在 75% / 250% 间切换，核对 Dock 对齐、临时岛锚点、菜单、滚轮与点击命中、拖出融合和 Placement 恢复；偏好窗口仍按系统比例显示
@@ -31,7 +32,7 @@
 
 ## 显示模型
 
-在 Windows 桌面将 `ISLAND_DOCK_SHOTS`、`ISLAND_EXPORT_SELECTOR_FRAMES`、`ISLAND_EXPORT_INBOX_FRAMES` 分别设为截图目录，运行 `cargo test --locked -p island-win --lib -- auto_hide_draws selector_readback inbox_readback --test-threads=1`。按下列项目复核多种 DPI 下的自动隐藏、更多和待阅。
+在 Windows 桌面将 `ISLAND_DOCK_SHOTS`、`ISLAND_EXPORT_SELECTOR_FRAMES`、`ISLAND_EXPORT_INBOX_FRAMES` 分别设为截图目录，运行 `cargo test --locked -p island-win --lib -- minimal_threshold_keeps auto_hide_draws selector_readback inbox_readback --test-threads=1`。按下列项目复核多种 DPI 下的精简显示、自动隐藏、更多和待阅。
 
 - [ ] Channel 策略：常驻 Channel 设为 `off` 后不显示，同插件的 banner Alert 照常附着在 Dock 上弹出；关闭已脱离的 Channel 保留 Placement，诊断不再计为活跃
 - [ ] 「自动隐藏停靠区」默认关闭，开启并重启后，移出 5 秒缩成小黑条，悬停 200 ms 恢复，快速划过取消。六个位置对齐，拖出的插件留在原位，黑条静止零帧。关闭开关立即恢复

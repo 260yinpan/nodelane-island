@@ -5,7 +5,7 @@ use crate::plugins::{
     tests::{isolated_installation, start_runtime},
 };
 use island_core::{
-    DockPosition, IslandScale, MonitorPolicy, ReducedMotionPolicy,
+    DockPosition, IslandScale, MinimalThreshold, MonitorPolicy, ReducedMotionPolicy,
     activity::{ActivityId, ChannelId, ChannelPolicy, InterruptionLevel, Residency},
     prefs::{
         ActionId, PluginHealth, PrefsActionEvent, PrefsNode, PreviewUnavailable, SettingValue,
@@ -530,6 +530,9 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     window.dispatch(Command::Monitor(MonitorPolicy::Foreground))?;
     window.dispatch(Command::DockPosition(DockPosition::BottomRight))?;
     window.dispatch(Command::Scale(IslandScale::fixed(125).unwrap()))?;
+    window.dispatch(Command::MinimalThreshold(
+        MinimalThreshold::fixed(35).unwrap(),
+    ))?;
     window.dispatch(Command::ExpandOnHover(true))?;
     window.dispatch(Command::Motion(ReducedMotionPolicy::Reduced))?;
     window.dispatch(Command::FullscreenHide(false))?;
@@ -542,6 +545,7 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
             && s.environment.monitor_policy == MonitorPolicy::Foreground
             && s.environment.dock_position == DockPosition::BottomRight
             && s.environment.scale.percent() == Some(125)
+            && s.environment.minimal_threshold.percent() == Some(35)
             && s.environment.expand_on_hover
             && s.environment.reduced_motion == ReducedMotionPolicy::Reduced
             && s.environment.auto_hide_dock
@@ -551,15 +555,18 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     window.runtime.writers.config.flush()?;
     let saved = island_script::discover(&dir)?;
     assert_eq!(saved.scale.percent(), Some(125));
+    assert_eq!(saved.minimal_threshold.percent(), Some(35));
     assert_eq!(saved.dock_position, DockPosition::BottomRight);
     assert!(saved.expand_on_hover);
     assert!(saved.auto_hide_dock);
     window.dispatch(Command::DockPosition(DockPosition::TopCenter))?;
     window.dispatch(Command::Scale(IslandScale::default()))?;
+    window.dispatch(Command::MinimalThreshold(MinimalThreshold::default()))?;
     window.dispatch(Command::ExpandOnHover(false))?;
     window.dispatch(Command::AutoHideDock(false))?;
     until(&mut window, |s| {
         s.environment.scale.percent().is_none()
+            && s.environment.minimal_threshold.percent().is_none()
             && s.environment.dock_position == DockPosition::TopCenter
             && !s.environment.expand_on_hover
             && !s.environment.auto_hide_dock
@@ -567,6 +574,7 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     window.runtime.writers.config.flush()?;
     let reset = island_script::discover(&dir)?;
     assert_eq!(reset.scale, IslandScale::default());
+    assert_eq!(reset.minimal_threshold, MinimalThreshold::default());
     assert_eq!(reset.dock_position, DockPosition::default());
     assert!(!reset.expand_on_hover);
     assert!(!reset.auto_hide_dock);

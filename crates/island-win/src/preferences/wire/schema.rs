@@ -1,6 +1,7 @@
 use super::{Down, Input, Output, Up, Wire, put_bytes};
 use island_core::{
-    DockPosition, Hotkey, HotkeyConfig, IslandScale, MonitorPolicy, ReducedMotionPolicy,
+    DockPosition, Hotkey, HotkeyConfig, IslandScale, MinimalThreshold, MonitorPolicy,
+    ReducedMotionPolicy,
     activity::*,
     arbiter::{ChannelOverride, PluginPolicy},
     prefs::{
@@ -115,7 +116,8 @@ variants!(
     DownloadUpdate(installer),
     CancelDownload(id),
     UpdateOnExit(installer, enabled),
-    InstallUpdate(installer)
+    InstallUpdate(installer),
+    MinimalThreshold(threshold)
 );
 variants!(Open, Config, Logs, State, Source(path));
 variants!(
@@ -152,6 +154,7 @@ record!(
     monitor_policy,
     dock_position,
     scale,
+    minimal_threshold,
     auto_hide_dock,
     expand_on_hover,
     reduced_motion,
@@ -817,6 +820,15 @@ impl Wire for Box<[(f32, Color)]> {
 }
 
 impl Wire for IslandScale {
+    fn put(&self, out: &mut Output) {
+        self.percent().put(out);
+    }
+    fn get(input: &mut Input<'_>) -> Option<Self> {
+        Option::<u8>::get(input)?.map_or(Some(Self::default()), Self::fixed)
+    }
+}
+
+impl Wire for MinimalThreshold {
     fn put(&self, out: &mut Output) {
         self.percent().put(out);
     }

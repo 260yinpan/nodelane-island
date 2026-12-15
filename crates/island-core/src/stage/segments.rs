@@ -1,5 +1,10 @@
 use super::*;
 
+struct CapsuleBudget {
+    threshold: f32,
+    limit: f32,
+}
+
 impl<M: TextMeasurer> Stage<M> {
     /// Live screen-space interaction frames in left-to-right order. The SDF stays on the Blob.
     pub fn segments(&self, blob: &BlobId) -> impl Iterator<Item = Segment<'_>> {
@@ -138,17 +143,26 @@ impl<M: TextMeasurer> Stage<M> {
         owners: Vec<Owner>,
         expanded: Option<(&Owner, ExpandedSize)>,
     ) -> (Vec<SegmentPlan>, Size) {
-        let budget = match anchor {
-            Anchor::Dock | Anchor::More(_) => self.viewport.dock_limit(),
-            Anchor::Detached(_) => self.anchor_viewport(anchor).detached_limit(),
+        let viewport = self.anchor_viewport(anchor);
+        let limit = match anchor {
+            Anchor::Dock | Anchor::More(_) => viewport.dock_limit(),
+            Anchor::Detached(_) => viewport.detached_limit(),
         };
-        // 待阅既不参与轮换也不折入三点，先单独预留尾部宽度。
-        let Some(entry) = self.inbox_entry(anchor) else {
-            return self.capsule_body(anchor, owners, expanded, budget);
+        // 精简阈值按所在屏工作区计算。待阅不参与轮换或折叠，两种预算都要给它留位。
+        let entry = self.inbox_entry(anchor);
+        let extra = entry.as_ref().map_or(0., |e| e.size.width + 4.);
+        let threshold = self.minimal_threshold.percent().map_or(limit, |percent| {
+            limit.min(viewport.work.width * f32::from(percent) / 100.)
+        });
+        let budget = CapsuleBudget {
+            threshold: threshold - extra,
+            limit: limit - extra,
+        };
+        let (mut plans, size) = self.capsule_body(anchor, owners, expanded, budget);
+        let Some(entry) = entry else {
+            return (plans, size);
         };
         let w = entry.size.width;
-        let extra = w + 4.;
-        let (mut plans, size) = self.capsule_body(anchor, owners, expanded, budget - extra);
         if let [only] = &mut plans[..] {
             only.rect = Rect::around(Point::default(), Size::new((size.width - 8.).max(0.), 26.));
         }
@@ -175,8 +189,9 @@ impl<M: TextMeasurer> Stage<M> {
         anchor: Anchor,
         mut owners: Vec<Owner>,
         expanded: Option<(&Owner, ExpandedSize)>,
-        budget: f32,
+        widths: CapsuleBudget,
     ) -> (Vec<SegmentPlan>, Size) {
+        let budget = widths.limit;
         // 正文展开时移除入口，让迁移与锚点吸收只看 Activity 自身。
         let selector = anchor == Anchor::Dock
             && self.arbiter.allows_anchor_click()
@@ -256,7 +271,7 @@ impl<M: TextMeasurer> Stage<M> {
             anchor,
             &mut plans,
             focus,
-            budget,
+            widths,
             peek.is_some(),
             expanded.map(|(o, _)| o),
         );
@@ -314,7 +329,7 @@ impl<M: TextMeasurer> Stage<M> {
                 } else if last == Some(i) {
                     slack
                 } else {
-                    (origin.slot.midpoint().x - w * 0.5 - x).clamp(0., slack)
+                    (origin.center_x - w * 0.5 - x).clamp(0., slack)
                 };
                 p.rect = Rect::new(x + left, -13., w, 26.);
                 x += slack + w;
@@ -333,17 +348,39 @@ impl<M: TextMeasurer> Stage<M> {
         }
     }
 
+    fn shrink_segment(&mut self, plan: &mut SegmentPlan) -> f32 {
+        if plan.layout.size.width <= 26. {
+            return 0.;
+        }
+        let minimal = self.layout(&plan.owner, Form::Minimal, None);
+        // 空画布和定宽空文本也会生成图元，不能把 Compact 换成空白热区。
+        if !minimal.primitives.iter().any(|p| {
+            p.opacity > 0.
+                && match &p.paint {
+                    Paint::Canvas(c) => !c.ops.is_empty(),
+                    Paint::Text(t) => !t.text.content.trim().is_empty(),
+                    _ => true,
+                }
+        }) {
+            return 0.;
+        }
+        let saved = plan.layout.size.width - minimal.size.width;
+        plan.layout = minimal;
+        plan.form = Form::Minimal;
+        saved
+    }
+
     fn fit_segments(
         &mut self,
         anchor: Anchor,
         plans: &mut Vec<SegmentPlan>,
         focus: usize,
-        budget: f32,
+        budget: CapsuleBudget,
         peeking: bool,
         expanded: Option<&Owner>,
     ) {
         let mut width = capsule_width(plans);
-        if width <= budget {
+        if width <= budget.threshold {
             return;
         }
         let mut order: Vec<_> = (0..plans.len())
@@ -360,24 +397,19 @@ impl<M: TextMeasurer> Stage<M> {
                         .iter()
                         .any(|s| s.owner == p.owner && s.kind == SegmentKind::Minimal)
                 }) {
-                    width -= p.layout.size.width - 26.;
-                    self.change_form(p, Form::Minimal);
+                    width -= self.shrink_segment(p);
                 }
             }
         }
         for i in order {
-            if width <= budget {
+            if width <= budget.threshold {
                 break;
             }
-            let p = &mut plans[i];
-            let saved = p.layout.size.width - 26.;
-            if saved > 0. {
-                self.change_form(p, Form::Minimal);
-                width -= saved;
-            }
+            width -= self.shrink_segment(&mut plans[i]);
         }
-        if width > budget {
-            self.fold_tail(anchor, plans, focus, width, budget, expanded);
+        // 用户只指定何时开始精简，真正超出可用宽度才把队尾移入更多。
+        if width > budget.limit {
+            self.fold_tail(anchor, plans, focus, width, budget.limit, expanded);
         }
     }
 
@@ -494,9 +526,15 @@ impl<M: TextMeasurer> Stage<M> {
                     .segments
                     .iter()
                     .find(|s| s.owner == *owner && s.kind == SegmentKind::Minimal)?;
+                // 悬停按正文中心定位，先撤销 capsule 追加待阅入口时的扩宽和左移。
+                let extra = b
+                    .segments
+                    .last()
+                    .filter(|s| s.owner == Owner::Inbox)
+                    .map_or(0., |s| s.geom.width.value + 4.);
                 Some(PeekOrigin {
-                    width: b.geom.width.value,
-                    slot: s.geom.rect(),
+                    width: b.geom.width.value - extra,
+                    center_x: s.geom.x.value + extra * 0.5,
                 })
             });
             self.density_hover = new;

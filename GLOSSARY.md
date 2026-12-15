@@ -44,7 +44,7 @@ _Avoid_: 模式、布局、尺寸
 胶囊 **Blob** 中的完整呈现，包含 leading 与 trailing 两个 **Slot**。单单元胶囊保留中部留白，多单元胶囊内紧凑并排。**更多**让每项单独占一行。`peek` 级 **Alert** 可作为临时单元滑入，**Transient** 使用单个紧凑单元。
 
 **Minimal**:
-同一胶囊 **Blob** 内 **Activity** 数量多到总宽超出上限时，低 **Priority** 单元在**同一条黑胶囊内部**自动收窄成的 `22 × 22` 精简呈现（悬停时原地舒展回 Compact），不再拆分为外部独立圆形 Blob。
+同一胶囊 **Blob** 总宽超过精简触发宽度时，低 **Priority** 单元在**同一条黑胶囊内部**逐个收窄成的 `22 × 22` 精简呈现。悬停时原地舒展回 Compact。
 
 **Expanded**:
 **Activity** 默认点按展开，可开启鼠标移入时展开。**Transient** 由用户点按展开，**Alert** 按打扰等级展开。**展开体**提供 leading、trailing、center、bottom 四个 **Slot**。Activity 和 Transient 可选 S / M / L / XL，banner 可选 S / M / L，prominent 固定使用 XL。

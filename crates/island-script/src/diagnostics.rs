@@ -5,7 +5,7 @@ use crate::{
     mailbox::{event, signal},
 };
 use island_core::{
-    DockPosition, HotkeyConfig, IslandScale, MonitorPolicy, ReducedMotionPolicy,
+    DockPosition, HotkeyConfig, IslandScale, MinimalThreshold, MonitorPolicy, ReducedMotionPolicy,
     activity::{DetachedGroup, HostCommand, Residency},
     prefs::{PluginHealth, window::Activity},
 };
@@ -80,6 +80,7 @@ pub struct GlobalPreferences {
     pub monitor_policy: MonitorPolicy,
     pub dock_position: DockPosition,
     pub scale: IslandScale,
+    pub minimal_threshold: MinimalThreshold,
     pub reduced_motion: ReducedMotionPolicy,
     pub fullscreen_hide: bool,
     pub hotkey: HotkeyConfig,
@@ -96,6 +97,7 @@ impl Default for GlobalPreferences {
             monitor_policy: MonitorPolicy::default(),
             dock_position: DockPosition::default(),
             scale: IslandScale::default(),
+            minimal_threshold: MinimalThreshold::default(),
             reduced_motion: ReducedMotionPolicy::default(),
             fullscreen_hide: true,
             hotkey: HotkeyConfig::default(),
@@ -350,6 +352,7 @@ impl Diagnostics {
             monitor_policy: found.monitor_policy,
             dock_position: found.dock_position,
             scale: found.scale,
+            minimal_threshold: found.minimal_threshold,
             reduced_motion: found.reduced_motion,
             fullscreen_hide: found.fullscreen_hide,
             // 非法快捷键仅保留上一次请求，单独暴露错误，不锁住其余偏好。

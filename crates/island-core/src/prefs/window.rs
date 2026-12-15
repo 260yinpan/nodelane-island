@@ -4,7 +4,8 @@ use super::{
     SettingValue, SettingValues, SettingsSchema,
 };
 use crate::{
-    DockPosition, Hotkey, HotkeyConfig, IslandScale, MonitorPolicy, ReducedMotionPolicy,
+    DockPosition, Hotkey, HotkeyConfig, IslandScale, MinimalThreshold, MonitorPolicy,
+    ReducedMotionPolicy,
     activity::{
         ActivityId, ChannelId, ChannelPolicy, DetachedGroup, InterruptionLevel, Presentation,
         Residency,
@@ -177,6 +178,7 @@ pub struct Environment {
     pub monitor_policy: MonitorPolicy,
     pub dock_position: DockPosition,
     pub scale: IslandScale,
+    pub minimal_threshold: MinimalThreshold,
     pub auto_hide_dock: bool,
     pub expand_on_hover: bool,
     pub reduced_motion: ReducedMotionPolicy,
@@ -304,6 +306,7 @@ pub enum Command {
     Monitor(MonitorPolicy),
     DockPosition(DockPosition),
     Scale(IslandScale),
+    MinimalThreshold(MinimalThreshold),
     AutoHideDock(bool),
     ExpandOnHover(bool),
     Motion(ReducedMotionPolicy),

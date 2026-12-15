@@ -10,7 +10,7 @@ use crate::{
     watch::{Change, Changes, Notifications, Wake, WatchSet},
 };
 use island_core::{
-    DockPosition, HotkeyConfig, IslandScale, MonitorPolicy,
+    DockPosition, HotkeyConfig, IslandScale, MinimalThreshold, MonitorPolicy,
     stage::{Input, ReducedMotionPolicy},
 };
 use std::{
@@ -327,6 +327,7 @@ fn supervise(
         monitor_policy: None,
         dock_position: None,
         scale: None,
+        minimal_threshold: None,
         reduced_motion: None,
         fullscreen_hide: None,
         hotkey: None,
@@ -356,6 +357,7 @@ struct Coordinator {
     monitor_policy: Option<MonitorPolicy>,
     dock_position: Option<DockPosition>,
     scale: Option<IslandScale>,
+    minimal_threshold: Option<MinimalThreshold>,
     reduced_motion: Option<ReducedMotionPolicy>,
     fullscreen_hide: Option<bool>,
     hotkey: Option<HotkeyConfig>,
@@ -558,6 +560,10 @@ impl Coordinator {
         // 同时改动多项时，用新动效和全屏隐藏策略决定 Dock 是否直接落位。
         if self.dock_position.replace(found.dock_position) != Some(found.dock_position) {
             out.control(Input::DockPosition(found.dock_position));
+        }
+        if self.minimal_threshold.replace(found.minimal_threshold) != Some(found.minimal_threshold)
+        {
+            out.control(Input::MinimalThreshold(found.minimal_threshold));
         }
         let mut batch = Batch::default();
         for id in removed {

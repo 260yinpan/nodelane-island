@@ -1158,11 +1158,17 @@ fn environment() {
     keypress(&prefs, "enter");
     assert!(matches!(next(), Ok(Command::Scale(scale)) if scale.percent() == Some(75)));
     click(&prefs, 1030., 369.);
+    for _ in 0..6 {
+        keypress(&prefs, "down");
+    }
+    keypress(&prefs, "enter");
+    assert!(matches!(next(), Ok(Command::MinimalThreshold(t)) if t.percent() == Some(30)));
+    click(&prefs, 1030., 434.);
     assert!(matches!(next(), Ok(Command::AutoHideDock(true))));
-    click(&prefs, 1030., 431.);
+    click(&prefs, 1030., 496.);
     assert!(matches!(next(), Ok(Command::ExpandOnHover(true))));
     drive(&prefs, |p, _, cx| {
-        p.scroll.set_offset(point(px(0.), px(-60.)));
+        p.scroll.set_offset(point(px(0.), px(-125.)));
         cx.notify();
     });
     settle(&prefs);

@@ -495,6 +495,38 @@ fn held_clear_never_deletes_another_row_after_removal_or_preemption() {
 }
 
 #[test]
+fn hovering_minimal_counts_the_inbox_entry_only_once() {
+    let mut h = Host::new(false);
+    let mut v = viewport();
+    v.work.width = 1280.;
+    h.input(Input::Viewport(v));
+    h.input(Input::MinimalThreshold(
+        island_core::MinimalThreshold::fixed(10).unwrap(),
+    ));
+    for (name, priority) in [("high", 2), ("low", 1)] {
+        let mut a = snapshot(name, priority);
+        a.views.compact_leading = Some(View::symbol("Music"));
+        h.upsert(a);
+    }
+    h.ticks(180);
+    assert_eq!(h.segment("low").kind, SegmentKind::Compact);
+    timeout(&mut h, "sample", "pending");
+    assert_eq!(h.segment("low").kind, SegmentKind::Minimal);
+    let point = h.segment_center("low");
+    let badge = entry(&h).unwrap();
+    h.input(Input::Move(point));
+    h.ticks(180);
+    // 两个等宽单元互换形态，原指针和待阅入口都应留在原位。
+    assert_eq!(h.segment("low").kind, SegmentKind::Compact);
+    assert_eq!(h.segment("high").kind, SegmentKind::Minimal);
+    assert_eq!(entry(&h), Some(badge));
+    assert_eq!(
+        h.stage.hit_test(point).unwrap().owner,
+        Some(Owner::Activity(id("low")))
+    );
+}
+
+#[test]
 fn more_and_pending_alerts_keep_distinct_entries_and_yield_to_a_transient() {
     let mut h = Host::new(false);
     let work = Rect::new(0., 0., 320., 520.);

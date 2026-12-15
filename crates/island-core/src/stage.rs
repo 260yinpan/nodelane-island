@@ -87,6 +87,25 @@ impl IslandScale {
     }
 }
 
+/// 多单元胶囊开始精简的工作区宽度占比。缺省只在超出可用宽度时精简。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MinimalThreshold(Option<u8>);
+
+impl MinimalThreshold {
+    pub fn options() -> [Self; 20] {
+        std::array::from_fn(|i| Self((i != 0).then_some(i as u8 * 5)))
+    }
+
+    pub fn fixed(percent: u8) -> Option<Self> {
+        let threshold = Self(Some(percent));
+        Self::options().contains(&threshold).then_some(threshold)
+    }
+
+    pub fn percent(self) -> Option<u8> {
+        self.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ReducedMotionPolicy {
     #[default]
@@ -123,6 +142,7 @@ pub enum Input {
     MonitorPolicy(MonitorPolicy),
     DockPosition(DockPosition),
     Scale(IslandScale),
+    MinimalThreshold(MinimalThreshold),
     /// Registration is owned by the window host.
     Hotkey(crate::hotkey::HotkeyConfig),
     Viewport(Viewport),
@@ -266,7 +286,7 @@ impl PartialEq for Hit {
 #[derive(Clone, Copy)]
 struct PeekOrigin {
     width: f32,
-    slot: Rect,
+    center_x: f32,
 }
 
 struct Press {
@@ -314,6 +334,7 @@ pub struct Stage<M> {
     measurer: M,
     viewport: Viewport,
     dock_position: DockPosition,
+    minimal_threshold: MinimalThreshold,
     /// 主屏在首位。只有 Dock 使用 viewport；各工作区共享互不重叠的桌面 DIP 坐标。
     monitors: Vec<(u32, Viewport)>,
     arbiter: Arbiter,
@@ -383,6 +404,7 @@ impl<M: TextMeasurer> Stage<M> {
             measurer,
             viewport,
             dock_position: DockPosition::default(),
+            minimal_threshold: MinimalThreshold::default(),
             monitors: Vec::new(),
             arbiter: Arbiter::default(),
             motion_policy: ReducedMotionPolicy::System,
@@ -610,6 +632,13 @@ impl<M: TextMeasurer> Stage<M> {
                 if self.reduced || self.concealed() || !visible {
                     self.snap_to_viewport(Some(Anchor::Dock));
                     self.dirty = pending || visible || self.frame.clusters.iter().any(|c| c.dirty);
+                }
+            }
+            Input::MinimalThreshold(threshold) => {
+                if threshold != self.minimal_threshold {
+                    self.minimal_threshold = threshold;
+                    self.retry_displaced();
+                    self.sync_parking();
                 }
             }
             Input::DockPosition(_)

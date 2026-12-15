@@ -3,7 +3,8 @@ use super::Runtime;
 use crate::config_writer::ConfigEdit;
 use anyhow::{Context, Result, bail, ensure};
 use island_core::{
-    DockPosition, Hotkey, HotkeyConfig, IslandScale, MonitorPolicy, ReducedMotionPolicy,
+    DockPosition, Hotkey, HotkeyConfig, IslandScale, MinimalThreshold, MonitorPolicy,
+    ReducedMotionPolicy,
     activity::{ChannelId, ChannelPolicy, InterruptionLevel, Residency},
     prefs::{SettingKind, SettingValue, window::ChannelEdit},
 };
@@ -203,6 +204,12 @@ impl Runtime {
     pub(super) fn scale(&self, scale: IslandScale) -> Result<()> {
         let value = scale.percent().map(Value::from);
         let edit = ConfigEdit::new(&["scale_percent"], None, value.as_ref());
+        self.submit(vec![edit])
+    }
+
+    pub(super) fn minimal_threshold(&self, threshold: MinimalThreshold) -> Result<()> {
+        let value = threshold.percent().map(Value::from);
+        let edit = ConfigEdit::new(&["minimal_threshold_percent"], None, value.as_ref());
         self.submit(vec![edit])
     }
 

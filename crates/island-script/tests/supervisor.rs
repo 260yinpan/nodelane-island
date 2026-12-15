@@ -578,6 +578,7 @@ fn apply_display_inputs(
                 | Input::ReducedMotionPolicy(_)
                 | Input::FullscreenHide(_)
                 | Input::DockPosition(_)
+                | Input::MinimalThreshold(_)
         ) {
             policies.push(input.clone());
         }
@@ -593,8 +594,9 @@ fn assert_display_defaults(inputs: &[Input]) {
             Input::Scale(scale),
             Input::ReducedMotionPolicy(ReducedMotionPolicy::System),
             Input::FullscreenHide(true),
-            Input::DockPosition(DockPosition::TopCenter)
-        ] if *scale == IslandScale::default()),
+            Input::DockPosition(DockPosition::TopCenter),
+            Input::MinimalThreshold(threshold)
+        ] if *scale == IslandScale::default() && threshold.percent().is_none()),
         "{inputs:?}"
     );
 }
@@ -606,8 +608,9 @@ fn assert_reduced_display(inputs: &[Input], percent: u8, position: DockPosition)
             Input::Scale(scale),
             Input::ReducedMotionPolicy(ReducedMotionPolicy::Reduced),
             Input::FullscreenHide(false),
-            Input::DockPosition(dock)
-        ] if scale.percent() == Some(percent) && *dock == position),
+            Input::DockPosition(dock),
+            Input::MinimalThreshold(threshold)
+        ] if scale.percent() == Some(percent) && *dock == position && threshold.percent() == Some(30)),
         "{inputs:?}"
     );
 }
@@ -628,13 +631,13 @@ fn display_policies_reach_the_stage_on_startup_edits_and_config_removal() {
     let rescan = || rt.until(|i| matches!(i, Input::Configure(id, _) if &**id == "sample"));
     fs::write(
         &file,
-        "monitor_policy = 'primary'\ndock_position = 'bottom_left'\nscale_percent = 75\nreduced_motion = 'reduced'\nfullscreen_hide = false",
+        "monitor_policy = 'primary'\ndock_position = 'bottom_left'\nscale_percent = 75\nminimal_threshold_percent = 30\nreduced_motion = 'reduced'\nfullscreen_hide = false",
     )
     .unwrap();
     assert_reduced_display(&apply(rescan(), false), 75, DockPosition::BottomLeft);
     fs::write(
         &file,
-        "monitor_policy = 'foreground'\ndock_position = 'bottom_left'\nscale_percent = 75\nreduced_motion = 'full'\nfullscreen_hide = false",
+        "monitor_policy = 'foreground'\ndock_position = 'bottom_left'\nscale_percent = 75\nminimal_threshold_percent = 30\nreduced_motion = 'full'\nfullscreen_hide = false",
     )
     .unwrap();
     assert!(matches!(
@@ -653,7 +656,7 @@ fn invalid_display_edits_keep_the_policies_and_removing_just_the_keys_restores_d
     let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     let root = Temp::new();
     let (file, mut stage) = display_fixture(&root.0);
-    let policies = "monitor_policy = 'primary'\ndock_position = 'bottom_right'\nscale_percent = 125\nreduced_motion = 'reduced'\nfullscreen_hide = false\nhotkey = 'Ctrl+Alt+Space'\nhotkey_enabled = false\n";
+    let policies = "monitor_policy = 'primary'\ndock_position = 'bottom_right'\nscale_percent = 125\nminimal_threshold_percent = 30\nreduced_motion = 'reduced'\nfullscreen_hide = false\nhotkey = 'Ctrl+Alt+Space'\nhotkey_enabled = false\n";
     let settings = |priority| format!("[plugins.sample]\npriority = {priority}\n");
     let mut other = settings(40);
     fs::write(&file, format!("{policies}{other}")).unwrap();
@@ -699,6 +702,11 @@ fn invalid_display_edits_keep_the_policies_and_removing_just_the_keys_restores_d
         ("monitor_policy = 'invalid-monitor'", "invalid-monitor", 43),
         ("scale_percent = 130", "scale_percent", 44),
         ("dock_position = 'invalid-dock'", "invalid-dock", 45),
+        (
+            "minimal_threshold_percent = 33",
+            "minimal_threshold_percent",
+            46,
+        ),
     ] {
         fs::write(&file, format!("{bad}\n{other}")).unwrap();
         // 无效配置不向舞台发送输入，直接等偏好窗口订阅的诊断。
@@ -722,7 +730,7 @@ fn invalid_display_edits_keep_the_policies_and_removing_just_the_keys_restores_d
 
     fs::write(&file, &other).unwrap();
     let mut inputs = rt.until(|i| matches!(i, Input::FullscreenHide(true)));
-    inputs.extend(configured(45));
+    inputs.extend(configured(46));
     assert!(
         inputs
             .iter()
