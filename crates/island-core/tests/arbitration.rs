@@ -35,6 +35,7 @@ fn alert(id: ActivityId, channel: &str) -> HostCommand {
     HostCommand::Alert(Box::new(AlertSnapshot {
         id,
         revision: 0,
+        clickable: false,
         channel: channel.into(),
         duration: None,
         ttl: DEFAULT_ALERT_TTL,

@@ -229,6 +229,8 @@ pub struct AlertSnapshot {
     pub id: AlertId,
     /// Echoed when this publication ends so a later use of the same id stays live.
     pub revision: u64,
+    /// 点击提醒本体触发主操作；子控件仍独立命中。
+    pub clickable: bool,
     /// Channel name within the plugin (defaults to `"alert"`). The Channel decides the level.
     pub channel: Arc<str>,
     /// `None` uses the default of the effective level (`peek` is always fixed at 1.5 s).
@@ -247,6 +249,7 @@ impl AlertSnapshot {
         Self {
             id,
             revision: 0,
+            clickable: false,
             channel: DEFAULT_ALERT_CHANNEL.into(),
             duration: None,
             ttl: DEFAULT_ALERT_TTL,
@@ -264,6 +267,8 @@ pub enum AlertEndReason {
     Timeout,
     /// Clicked outside, clicked the anchor, or pressed a button inside the Alert.
     User,
+    /// 明确激活提醒本体，不能用点外部或 Esc 的关闭回执代替。
+    Activated,
     /// A `peek` Alert was replaced in place by a new `peek` on the same Channel with a different `id`.
     Preempted,
     /// Dropped because the Channel is disabled, display is paused, fullscreen suppresses the Alert,

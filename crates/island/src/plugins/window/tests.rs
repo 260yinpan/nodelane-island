@@ -39,7 +39,7 @@ unavailable = { kind = "alert" }
 ==/Channels==
 ]]
 local ui, p = island.ui, island.prefs
-island.notifications.watch({source="Island.Test.Mail"}, function() end)
+island.notifications.watch({source="Island.Test.Mail", default_enabled=true}, function() end)
 local function alert(label)
   local text = ui.text(label)
   return {view = {compact = {leading = text}, expanded = {center = text}}}
@@ -375,6 +375,9 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
             .is_err()
     );
     window.dispatch(Command::VisibleChannels(vec![live.clone()]))?;
+    window.dispatch(Command::Inspect("probe".into()))?;
+    let diagnostics = until(&mut window, |s| s.detail.as_deref() == Some("probe"));
+    assert!(diagnostics.session.is_none() && window.session.is_none());
     window.dispatch(select.clone())?;
     let first = until(&mut window, |s| {
         title(s) == Some("草稿0") && accent(s) == Some(Color::rgb(0x123456))
@@ -385,11 +388,11 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     let mail = "Island.Test.Mail";
     let generation = first.plugins[0].generation.unwrap();
     let toggle = |id, source: &str, on| Command::NotificationSource(id, source.into(), on);
-    assert!(!first.plugins[0].notification_sources[mail]);
+    assert!(first.plugins[0].notification_sources[mail]);
     for (id, source) in [(generation, "Other"), (0, mail)] {
         assert!(window.dispatch(toggle(id, source, true)).is_err());
     }
-    for enabled in [true, false] {
+    for enabled in [false, true, false] {
         window.dispatch(toggle(generation, mail, enabled))?;
         assert_eq!(fs::read_to_string(&config)?.contains(mail), enabled);
         until(&mut window, |s| {

@@ -15,7 +15,7 @@ Windows 11 x64 · LuaJIT 2.1（Lua 5.1 语义）· 内核 API 1 · 原生 ABI 2
 
 - [桌面 View](views/index.md) — Slot、布局、控件、[采样图](views/progress.md#采样图)、[滚动正文](views/content.md#滚动正文)和 `island.presentation`。
 - [画布指令](views/canvas.md) — 静态图形、[循环滚动](views/canvas.md#循环滚动)与[全幅背景](views/canvas.md#全幅背景)。
-- [插件偏好](preferences/index.md) — 静态设置、`island.forms`、自定义页面和凭据。
+- [插件偏好](preferences/index.md) — [从岛上打开设置](preferences/index.md#从岛上打开设置)、静态设置、`island.forms`、自定义页面和凭据。
 
 ## 原生模块与 SDK
 

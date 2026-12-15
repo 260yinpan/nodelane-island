@@ -8,7 +8,7 @@ use std::{
     io::{self, Cursor},
     path::Path,
 };
-use url::Host;
+use url::{Host, Url};
 
 const MAX_SCREENSHOTS: usize = 16;
 const MAX_SCREENSHOT: u64 = 8 * MIB;
@@ -17,10 +17,15 @@ fn screenshot(url: &str, alt: &str) -> Result<(), Error> {
     if alt.trim().is_empty() || alt.chars().any(char::is_control) {
         return Err(Error::Invalid("截图缺少有效替代文本"));
     }
-    let invalid = || Error::Invalid("截图须使用公开、无凭据的 HTTPS 直链");
-    let url = https(url).ok_or_else(invalid)?;
+    public_https_url(url)?;
+    Ok(())
+}
+
+/// 清单和下载共用直链校验，保留 CDN 查询参数。仅检查 URL 中明写的主机。
+pub fn public_https_url(value: &str) -> Result<Url, Error> {
+    let invalid = || Error::Invalid("请使用无凭据、无片段的公开 HTTPS 直链");
+    let url = https(value).ok_or_else(invalid)?;
     // URL 解析后再检查，覆盖短写、十六进制 IPv4 和 IPv4 映射地址。
-    // 域名的实际解析结果与跳转必须由握有连接的调用方检查。
     let public = match url.host().ok_or_else(invalid)? {
         Host::Domain(name) => {
             let name = name.trim_end_matches('.');
@@ -48,7 +53,7 @@ fn screenshot(url: &str, alt: &str) -> Result<(), Error> {
     if !public {
         return Err(invalid());
     }
-    Ok(())
+    Ok(url)
 }
 
 fn image(bytes: &[u8], icon: bool) -> Result<(), Error> {

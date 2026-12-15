@@ -27,7 +27,7 @@ island.preferences {
 }
 ```
 
-入口顶层只登记回调。用户选中插件后，宿主在原插件线程调用 `mount`，接收 `{ state?, view, actions?, close? }`。`view(state, session)` 返回 `p.page`。[预览](../publication.md)可独立发生，不依赖本会话。
+入口顶层只登记回调。进入插件设置时，宿主在原插件线程调用 `mount`，接收 `{ state?, view, actions?, close? }`。直接打开「渠道与诊断」不会挂载设置，从设置切过去则保留当前会话。`view(state, session)` 返回 `p.page`。[预览](../publication.md)可独立发生，不依赖本会话。
 
 ## 读写与刷新
 

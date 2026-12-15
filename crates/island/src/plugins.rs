@@ -19,7 +19,7 @@ use island_core::{
     prefs::window::{ChannelEdit, Target},
     stage::{Input, MenuAction, StageEvent},
 };
-use island_script::{PluginEvent, PluginRouter, Supervisor};
+use island_script::{HostAction, PluginEvent, PluginRouter, Supervisor};
 use island_win::{InputSender, NotificationIcon, Options, preferences::Preferences};
 #[cfg(any(debug_assertions, feature = "dev-tools"))]
 use std::path::Path;
@@ -78,7 +78,7 @@ struct StageConnection {
 
 enum Request {
     Menu(MenuAction),
-    HostAction(Arc<str>),
+    HostAction(HostAction),
     HostAlertShown(Arc<str>),
 }
 
@@ -89,7 +89,7 @@ fn run_services(
     stage: impl FnOnce(StageConnection) -> Result<(), island_win::Error>,
 ) -> Result<()> {
     let (ready, input) = mpsc::sync_channel::<(InputSender, mpsc::Receiver<()>)>(1);
-    // 仅接收用户菜单、宿主按钮和呈现回执；反向 UI 输入队列已满时 Stage 也不等待。
+    // 仅接收用户操作和呈现回执；反向 UI 输入队列已满时 Stage 也不等待。
     let (menu, actions) = mpsc::channel();
     // The writer outlives both the UI and its startup thread, including failed connections.
     let mut log = None;
@@ -134,9 +134,9 @@ fn run_stage(
     let menu = Arc::new(connect.menu);
     // 路由由运行时共享，只有 Stage 持有发送端。否则退出时启动线程将等不到断开。
     let requests = Arc::downgrade(&menu);
-    if !routes.set_host_action_handler(move |id| {
+    if !routes.set_host_action_handler(move |action| {
         if let Some(requests) = requests.upgrade() {
-            let _ = requests.send(Request::HostAction(id));
+            let _ = requests.send(Request::HostAction(action));
         }
     }) {
         return Err(island_win::Error::Check(
@@ -182,6 +182,27 @@ struct Runtime {
     writers: preferences::Writers,
 }
 
+const WELCOME_MARKER: &str = ".island-welcome";
+
+fn startup_target(import: Option<PathBuf>, installation: Option<PathBuf>) -> Option<Target> {
+    if let Some(path) = import {
+        return Some(Target::Import(path));
+    }
+    installation?
+        .join(WELCOME_MARKER)
+        .is_dir()
+        .then_some(Target::Welcome)
+}
+
+fn consume_welcome(installation: PathBuf) {
+    // 只在偏好窗口确认激活后消费，离线、跳过或直接关窗也不再提示。
+    if let Err(error) = std::fs::remove_dir(installation.join(WELCOME_MARKER))
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(%error, "无法删除首启标记");
+    }
+}
+
 impl<'a> Services<'a> {
     fn start(
         primary: Option<&'a mut Primary>,
@@ -190,6 +211,8 @@ impl<'a> Services<'a> {
         loaded: mpsc::Receiver<()>,
         development: Option<PathBuf>,
     ) -> Self {
+        let normal_start =
+            development.is_none() && primary.as_ref().is_some_and(|p| p.import.is_none());
         let runtime = (|| -> Result<_> {
             loaded.recv()?;
             let (routes, writers) = preferences::connect(plugins)?;
@@ -201,8 +224,6 @@ impl<'a> Services<'a> {
                 Some(dir) => Supervisor::development(routes.clone(), dir, send)?,
                 None => Supervisor::installed(routes.clone(), send)?,
             };
-            let normal_start =
-                development.is_none() && primary.as_ref().is_some_and(|p| p.import.is_none());
             let store = store::Service::start(
                 &routes,
                 &writers.config,
@@ -252,8 +273,13 @@ impl<'a> Services<'a> {
                         Ok(())
                     },
                 )?;
-                if let Some(path) = primary.import.take() {
-                    window.open(Target::Import(path))?;
+                let installation = if normal_start && runtime.is_ok() {
+                    update::installation().ok().flatten()
+                } else {
+                    None
+                };
+                if let Some(target) = startup_target(primary.import.take(), installation) {
+                    window.open(target)?;
                 }
                 let activate = icon.activation();
                 let listener = primary.listen(move || {
@@ -284,11 +310,14 @@ impl<'a> Services<'a> {
                 }
                 return Ok(());
             }
-            Request::HostAction(id) => {
-                let target = match &*id {
-                    update::ACTION => Target::About,
-                    "" => Target::Home,
-                    _ => Target::Diagnostic(id),
+            Request::HostAction(action) => {
+                let target = match action {
+                    HostAction::Settings(id) => Target::Settings(id),
+                    HostAction::Alert(id) => match &*id {
+                        update::ACTION => Target::About,
+                        "" => Target::Home,
+                        _ => Target::Diagnostic(id),
+                    },
                 };
                 return Ok(self.window.open(target)?);
             }
@@ -405,6 +434,29 @@ mod tests {
             supervisor,
             writers,
         })
+    }
+
+    #[test]
+    fn welcome_waits_for_a_normal_launch_and_only_opens_once() -> Result<()> {
+        let Some(app) = isolated_installation()? else {
+            return Ok(());
+        };
+        let launch = || startup_target(None, Some(app.clone()));
+        assert!(launch().is_none());
+        let marker = app.join(".island-welcome");
+        fs::create_dir(&marker)?;
+        let file = app.join("测试.island");
+        assert!(
+            startup_target(Some(file.clone()), Some(app.clone())) == Some(Target::Import(file))
+        );
+        assert!(startup_target(None, None).is_none());
+        assert!(launch() == Some(Target::Welcome));
+        // 偏好进程缺失或初始化失败时没有激活回执，下次正常启动必须仍能重试。
+        assert!(marker.is_dir(), "尚未激活选择页就消费了首启标记");
+        assert!(launch() == Some(Target::Welcome));
+        consume_welcome(app.clone());
+        assert!(!marker.exists() && launch().is_none());
+        Ok(())
     }
 
     #[test]

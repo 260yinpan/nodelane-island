@@ -1154,12 +1154,8 @@ mod tests {
         use gpui::EntityInputHandler;
         use island_core::prefs::window::Target;
 
-        let (prefs, rx) = window(Target::Diagnostic("clock".into()));
+        let (prefs, rx) = window(Target::Settings("clock".into()));
         action(&prefs, "grid");
-        drive(&prefs, |p, _, cx| {
-            p.detail.as_mut().unwrap().diagnostics = false;
-            cx.notify();
-        });
         settle(&prefs);
         let id = drive(&prefs, |p, w, cx| {
             let e = p.fields.edits.values().find(|e| e.original == "1").unwrap();
@@ -1196,7 +1192,7 @@ mod tests {
         use island_core::prefs::window::Target;
         use std::time::Duration;
 
-        let (prefs, rx) = window(Target::Diagnostic("clock".into()));
+        let (prefs, rx) = window(Target::Settings("clock".into()));
         action(&prefs, "choices");
         let tab = |x| click(&prefs, x, 110.);
         let pick = |y, expected: &[&str]| {
@@ -1264,7 +1260,7 @@ mod tests {
         use gpui::EntityInputHandler;
         use island_core::prefs::window::Target;
 
-        let (prefs, rx) = window(Target::Diagnostic("clock".into()));
+        let (prefs, rx) = window(Target::Settings("clock".into()));
         action(&prefs, "notes");
         let id = drive(&prefs, |p, w, cx| {
             let area = p.fields.areas.values().next().unwrap();

@@ -209,6 +209,8 @@ impl Panel {
             self.leave_when_ready(Leave::Back, w, cx);
         } else if self.channel_target.take().is_some() {
             cx.notify();
+        } else if self.detail.is_none() && self.market.welcome.is_some() {
+            self.skip_welcome(w, cx);
         }
     }
 
@@ -250,7 +252,7 @@ impl Panel {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.post(Command::Select(Some(id.clone())), cx).is_none() {
+        if !self.select_plugin(id.clone(), diagnostics, cx) {
             return;
         }
         self.plugin_focus = (!diagnostics).then(|| (id.clone(), cx.focus_handle()));
@@ -264,6 +266,28 @@ impl Panel {
         self.page = Page::Plugins;
         self.focus.focus(w, cx);
         cx.notify();
+    }
+
+    fn select_plugin(&mut self, id: Arc<str>, diagnostics: bool, cx: &mut Context<Self>) -> bool {
+        let command = if diagnostics {
+            Command::Inspect(id)
+        } else {
+            Command::Select(Some(id))
+        };
+        self.post(command, cx).is_some()
+    }
+
+    pub(super) fn set_diagnostics(&mut self, diagnostics: bool, cx: &mut Context<Self>) -> bool {
+        let Some(detail) = &self.detail else {
+            return false;
+        };
+        if detail.diagnostics != diagnostics {
+            if !self.select_plugin(detail.id.clone(), diagnostics, cx) {
+                return false;
+            }
+            self.detail.as_mut().unwrap().diagnostics = diagnostics;
+        }
+        true
     }
 
     pub fn go_channel(&mut self, id: ChannelId, w: &mut Window, cx: &mut Context<Self>) {
@@ -286,6 +310,7 @@ impl Panel {
     fn switch_page(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
         self.close_drawer(w, cx);
         self.leave_detail(w, cx);
+        self.market.welcome = None;
         self.target = None;
         self.channel_target = None;
         self.page = page;
@@ -310,6 +335,21 @@ impl Panel {
             self.completed("请先完成当前编辑，再打开目标页面。".into(), cx);
             return;
         }
+        // 同一插件只切分段，重新挂载会丢失搜索词等会话状态。
+        if let Target::Settings(id) | Target::Diagnostic(id) = &target
+            && let Some(detail) = &self.detail
+            && detail.id == *id
+        {
+            let diagnostics = matches!(target, Target::Diagnostic(_));
+            if detail.diagnostics != diagnostics
+                && self.commit_fields(w, cx)
+                && self.set_diagnostics(diagnostics, cx)
+            {
+                self.scroll.set_offset(Default::default());
+                cx.notify();
+            }
+            return;
+        }
         if self.detail.is_some() {
             if !self.commit_fields(w, cx) {
                 return;
@@ -322,6 +362,13 @@ impl Panel {
         }
         let id = match &target {
             Target::Home => return,
+            Target::Welcome => {
+                if self.market.welcome.is_none() {
+                    self.switch_page(Page::Plugins, w, cx);
+                    self.welcome(cx);
+                }
+                return;
+            }
             Target::About => return self.switch_page(Page::About, w, cx),
             Target::Import(path) => {
                 // 已在确认的操作先收到回执；多次唤起只保留最近一次。
@@ -333,7 +380,7 @@ impl Panel {
                 }
                 return;
             }
-            Target::Diagnostic(id) => id,
+            Target::Diagnostic(id) | Target::Settings(id) => id,
             Target::Channel(channel) => &channel.plugin,
         };
         let Some(plugin) = self.snapshot.plugins.iter().find(|p| p.id == *id) else {
@@ -350,8 +397,16 @@ impl Panel {
         {
             self.go_channel(channel.clone(), w, cx);
         } else {
-            self.navigate(Page::Plugins, w, cx);
-            self.open_plugin(id.clone(), true, w, cx);
+            // 从发现直达设置只收起商店浮层，原列表的滚动位置交给详情保存。
+            if self.page == Page::Plugins
+                && self.detail.is_none()
+                && matches!(target, Target::Settings(_))
+            {
+                self.close_drawer(w, cx);
+            } else {
+                self.navigate(Page::Plugins, w, cx);
+            }
+            self.open_plugin(id.clone(), !matches!(target, Target::Settings(_)), w, cx);
             if let Target::Channel(channel) = target {
                 self.channel_target = Some(channel);
             }

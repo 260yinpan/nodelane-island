@@ -27,6 +27,8 @@ pub enum Target {
     Import(PathBuf),
     Channel(ChannelId),
     Diagnostic(Arc<str>),
+    Settings(Arc<str>),
+    Welcome,
 }
 
 #[derive(Clone, Debug)]
@@ -255,6 +257,8 @@ pub enum Command {
     Channel(ChannelId, ChannelEdit),
     VisibleChannels(Vec<ChannelId>),
     TestAlert(ChannelId),
+    // 只看渠道与诊断时，读取详情但不启动插件偏好会话。
+    Inspect(Arc<str>),
     Select(Option<Arc<str>>),
     // UI 仍在显示旧页时，迟到的动作不能改写新会话。
     Action {

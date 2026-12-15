@@ -257,13 +257,13 @@ fn save(dir: &Path, installer: &Installer, bytes: &[u8]) -> Result<()> {
     })
 }
 
-fn installation() -> Result<Option<PathBuf>> {
+pub(super) fn installation() -> Result<Option<PathBuf>> {
     let exe = std::env::current_exe()?;
     let dir = exe.parent().context("找不到程序目录")?;
     let key = CurrentUserKey::new(
         r"Software\Microsoft\Windows\CurrentVersion\Uninstall\NodeLane.Island_is1",
     )?;
-    // 应用升级只适用于当前用户通过安装程序安装的 Island。
+    // 首启和应用升级只适用于当前用户通过安装程序安装的 Island。
     Ok((exe
         .file_name()
         .is_some_and(|name| name.eq_ignore_ascii_case("island.exe"))

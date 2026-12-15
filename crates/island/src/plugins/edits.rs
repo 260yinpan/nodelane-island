@@ -103,15 +103,18 @@ impl Runtime {
         let snapshot = self.routes.diagnostics();
         let plugin = snapshot
             .plugins
-            .iter()
+            .into_iter()
             .find(|p| {
                 p.generation == Some(generation) && p.notification_sources.contains_key(&source)
             })
             .context("插件订阅已变化，请重新打开设置")?;
         self.writable()?;
-        self.writers
-            .config
-            .notification_source(plugin.spec.notification_key(), source, enabled)?;
+        self.writers.config.notification_source(
+            plugin.spec.notification_key(),
+            source,
+            enabled,
+            plugin.notification_defaults,
+        )?;
         self.supervisor.refresh_preferences();
         Ok(())
     }

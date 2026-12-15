@@ -7,6 +7,18 @@
 - [构件速查](components.md) — 布局、输入、图表、列表和对话框。
 - [保存与凭据](storage.md) — 多项提交、删除撤销、秘密值的读写。
 
+## 从岛上打开设置
+
+声明 `@min_host 0.4.2`，在岛上控件的操作回调或 [Alert 的 `on_click`](../publication.md#alert) 中调用 `island.open_settings()`。例如放在 `expanded.trailing`：
+
+```lua
+local ui = island.ui
+local settings = ui.button(ui.text("打开设置"), island.open_settings,
+  { key = "settings", frame = { w = 88, h = 36 } })
+```
+
+调用无参数，立即返回。宿主按调用插件的身份打开它自己的设置页。同一次操作只处理首次打开设置或激活原通知的请求，回调外调用无效。偏好窗口已打开时会复用，正在编辑的草稿不会被丢弃。
+
 ## 静态设置
 
 在 [Header](../header.md) 的 `==Settings==` 中写 TOML。每项必填 `type`、`label`、`default`，可附 `description` 和 `group`。停用插件后仍可编辑托管项。

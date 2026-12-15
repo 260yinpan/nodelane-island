@@ -263,6 +263,7 @@ fn alert(name: &str, channel: &str) -> Input {
     Input::Command(HostCommand::Alert(Box::new(AlertSnapshot {
         id: id(name),
         revision: 0,
+        clickable: false,
         channel: channel.into(),
         duration: None,
         ttl: DEFAULT_ALERT_TTL,
@@ -879,6 +880,7 @@ fn alert_and_expanded_anchor_cannot_be_dragged_and_clicking_a_banner_button_ends
     let banner = AlertSnapshot {
         id: id("banner"),
         revision: 9,
+        clickable: false,
         channel: "alert".into(),
         duration: Some(Duration::from_secs(8)),
         ttl: DEFAULT_ALERT_TTL,

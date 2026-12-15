@@ -73,6 +73,14 @@ impl Candidate {
     pub fn install(&self, root: &Path, bytes: &[u8], mode: Mode) -> Result<bool> {
         ensure!(self.incompatible.is_none(), "插件与当前宿主不兼容");
         Ok(managed::install(root, self.release(), mode, |dest| {
+            // 商店只用 Manual 新装或重装。写锁内复核，不能把下载期间出现的版本覆盖掉。
+            if mode == Mode::Manual
+                && managed::scan(root)?
+                    .iter()
+                    .any(|r| r.id == self.package.release.id && r.current.is_some())
+            {
+                return Err(io::Error::other("安装记录已变化，请刷新"));
+            }
             fs::create_dir(dest)?;
             package::extract(bytes, &self.package, dest).map_err(io::Error::other)
         })?)

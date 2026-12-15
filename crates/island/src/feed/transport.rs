@@ -1,6 +1,7 @@
 use super::MIB;
 use anyhow::{Result, ensure};
-use std::{net::IpAddr, time::Duration};
+use island_script::package;
+use std::time::Duration;
 use ureq::{
     Agent, Body,
     config::Config,
@@ -39,7 +40,6 @@ pub(super) fn address(input: &str) -> Result<Url> {
     Ok(url)
 }
 
-#[derive(Debug)]
 pub(super) enum Network {
     Feed,
     Public,
@@ -47,9 +47,8 @@ pub(super) enum Network {
 
 impl Network {
     pub(super) fn agent(self) -> Agent {
-        // 不继承环境代理和凭据，不跟随跳转。总时限从 DNS 覆盖到读完响应体。
+        // 不跟随跳转。总时限从 DNS 覆盖到读完响应体。
         let config = Agent::config_builder()
-            .proxy(None)
             .max_redirects(0)
             .http_status_as_error(false)
             .timeout_resolve(Some(Duration::from_secs(5)))
@@ -60,58 +59,39 @@ impl Network {
                     .provider(TlsProvider::NativeTls)
                     .root_certs(RootCerts::PlatformVerifier)
                     .build(),
-            )
-            .build();
-        Agent::with_parts(config, DefaultConnector::default(), self)
+            );
+        match self {
+            // 匿名下载沿用 ureq 的环境代理和 NO_PROXY，代理地址不受开发源回环限制。
+            Self::Public => Agent::new_with_config(config.build()),
+            // 插件源可能携带发布凭据，始终直连。
+            Self::Feed => Agent::with_parts(
+                config.proxy(None).build(),
+                DefaultConnector::default(),
+                FeedResolver,
+            ),
+        }
     }
 }
 
-impl Resolver for Network {
+#[derive(Debug)]
+struct FeedResolver;
+
+impl Resolver for FeedResolver {
     fn resolve(
         &self,
         uri: &Uri,
         config: &Config,
         timeout: NextTimeout,
     ) -> Result<ResolvedSocketAddrs, ureq::Error> {
-        // 检查传给连接器的同一批地址，避免预检后再次解析被 DNS 重绑定绕过。
-        let addresses = DefaultResolver::default().resolve(uri, config, timeout)?;
-        if addresses.iter().all(|addr| match self {
-            Self::Feed => {
-                uri.scheme_str() == Some("https") || addr.ip().to_canonical().is_loopback()
-            }
-            Self::Public => public_ip(addr.ip()),
-        }) {
-            Ok(addresses)
+        // HTTPS 由系统按原主机名验证证书，不能因代理的 Fake-IP 或混合 DNS 结果拒绝整站。
+        // 仅明文开发源须在连接前确认所有地址都是回环，防止凭据外发。
+        let addrs = DefaultResolver::default().resolve(uri, config, timeout)?;
+        if uri.scheme_str() == Some("https")
+            || addrs.iter().all(|a| a.ip().to_canonical().is_loopback())
+        {
+            Ok(addrs)
         } else {
-            Err(ureq::Error::Other("目标 IP 不符合地址限制".into()))
-        }
-    }
-}
-
-fn public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            // 私网、回环、链路本地、共享地址、文档/基准测试、组播和保留地址。
-            !v4.is_private()
-                && !v4.is_loopback()
-                && !v4.is_link_local()
-                && !v4.is_documentation()
-                && !matches!(
-                    v4.octets(),
-                    [0 | 224..=255, ..]
-                        | [100, 64..=127, ..]
-                        | [192, 0, 0, _]
-                        | [192, 88, 99, _]
-                        | [198, 18..=19, ..]
-                )
-        }
-        IpAddr::V6(v6) => {
-            // 仅接受全球单播，另排除协议专用、文档与 6to4；映射 IPv4 和 NAT64 也不可用。
-            matches!(v6.segments()[0], 0x2000..=0x3fff)
-                && !matches!(
-                    v6.segments(),
-                    [0x2001, 0..=0x1ff | 0xdb8, ..] | [0x2002, ..] | [0x3fff, 0..=0xfff, ..]
-                )
+            Err(ureq::Error::Other("HTTP 插件源仅支持回环地址".into()))
         }
     }
 }
@@ -130,8 +110,7 @@ pub(super) fn bytes(response: Response<Body>, limit: u64) -> Result<Vec<u8>> {
 
 /// 截图和宿主更新只走匿名公开 HTTPS 直链，与插件源隔离连接池。
 pub fn public_file(url: &str, limit: u64) -> Result<Vec<u8>> {
-    let url = address(url)?;
-    ensure!(url.scheme() == "https", "必须使用 HTTPS 直链");
+    let url = package::public_https_url(url)?;
     let mut request = Network::Public.agent().get(url.as_str());
     // 超过截图上限的安装包给慢速连接最多 10 分钟；DNS、建连及日常后台检查仍用短时限。
     if limit > 8 * MIB {
@@ -148,31 +127,10 @@ pub fn screenshot(url: &str) -> Result<Vec<u8>> {
 }
 
 #[test]
-fn screenshot_ip_policy_covers_special_ranges_and_embedded_ipv4() {
-    for ip in [
-        "0.0.0.0",
-        "10.1.2.3",
-        "100.64.0.1",
-        "127.0.0.2",
-        "169.254.169.254",
-        "172.31.1.1",
-        "192.168.0.1",
-        "198.18.0.1",
-        "224.0.0.1",
-        "255.255.255.255",
-        "::",
-        "::1",
-        "::ffff:10.1.2.3",
-        "64:ff9b::a01:203",
-        "2001:db8::1",
-        "2002:7f00:1::",
-        "fc00::1",
-        "fe80::1",
-        "ff02::1",
-    ] {
-        assert!(!public_ip(ip.parse().unwrap()), "{ip}");
-    }
-    for ip in ["1.1.1.1", "2606:4700:4700::1111"] {
-        assert!(public_ip(ip.parse().unwrap()), "{ip}");
-    }
+fn only_plain_http_restricts_resolved_addresses() -> Result<()> {
+    // 用字面量固定解析结果，只走解析器，不发起网络连接。
+    let resolve = |uri: Uri| FeedResolver.resolve(&uri, &Config::default(), NextTimeout::default());
+    assert!(resolve("https://198.18.0.1".parse()?).is_ok());
+    assert!(resolve("http://198.18.0.1".parse()?).is_err());
+    Ok(())
 }

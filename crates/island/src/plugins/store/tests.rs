@@ -135,7 +135,11 @@ fn versions_across_sources_use_one_candidate_and_only_its_download_count() -> Re
     assert_eq!(newer.item(records.first()).status, Status::Update);
     assert!(
         newer
-            .install(&managed::root()?, &old, Mode::Manual)
+            .install(
+                &managed::root()?,
+                &old,
+                Mode::Update(records[0].current.as_ref().unwrap())
+            )
             .is_err()
     );
     assert_eq!(managed::scan(&managed::root()?)?, records);
@@ -336,6 +340,95 @@ fn startup_updates_continue_after_failure_and_leave_changed_keys_and_stale_cache
 }
 
 #[test]
+fn selected_installs_reject_swapped_packages_continue_and_retry_only_the_failed_item() -> Result<()>
+{
+    use test_server::{index, reply, server};
+    let Some(dir) = isolated_installation()? else {
+        return Ok(());
+    };
+    let root = managed::root()?;
+    install_probe(&dir, &root)?;
+    let mut packages = BTreeMap::new();
+    let mut entries = vec![];
+    let mut hits = vec![];
+    for id in ["a", "b", "c", "probe"] {
+        let bytes = package_at(&dir, id, "1.0.0", 2, "")?;
+        entries.push(serde_json::json!({"token":package::verify_package(&bytes)?.token}));
+        hits.push(serde_json::json!({"id":id,"version":"1.0.0"}));
+        packages.insert(id, bytes);
+    }
+    // a 的下载被替换成同 ID 同版本的另一份签名包；b 仍须安装。c 未选，probe 只能更新。
+    let swapped = package_at(&dir, "a", "1.0.0", 3, "")?;
+    let (base, requests) = server(|url| {
+        let page = serde_json::json!({"totalHits":hits.len(),"data":hits});
+        let mut replies = vec![reply(200, &index(url)), reply(200, &page.to_string())];
+        let versions =
+            r#"{"items":[{"items":[{"catalogEntry":{"version":"1.0.0","listed":true}}]}]}"#;
+        replies.extend(vec![reply(200, versions); hits.len()]);
+        replies.extend([
+            reply(200, &swapped),
+            reply(200, &packages["b"]),
+            reply(200, &packages["a"]),
+        ]);
+        replies
+    });
+    let cache = root.with_file_name("store-cache");
+    fs::create_dir_all(&cache)?;
+    fs::write(
+        cache.join(package::sha256(feed::normalize(&base)?.as_bytes())),
+        serde_json::to_vec(&entries)?,
+    )?;
+    fs::write(
+        dir.join("config.toml"),
+        format!("plugin_sources=[{{name='QA',url='{base}'}}]\n[plugins.b]\nenabled=false\n"),
+    )?;
+    let rt = crate::plugins::tests::start_runtime(|_| true)?;
+    let view = send(&rt.store, Action::Discover(String::new()))?;
+    let [a, b, c, update] = view.items.as_slice() else {
+        panic!("发现结果不全")
+    };
+    assert_eq!(update.status, Status::Update);
+    assert_eq!(requests.try_iter().count(), 6);
+    let batch = Action::InstallSelected(vec![a.ticket.clone(), a.ticket.clone(), b.ticket.clone()]);
+    let first = send(&rt.store, batch)?;
+    assert!(first.error.is_none());
+    assert!(
+        first.items[0]
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("签名清单不符")
+    );
+    assert_eq!(first.items[0].status, Status::Install);
+    assert_eq!(first.items[1].status, Status::Installed);
+    assert!(!first.managed.contains(&c.id));
+    assert_eq!(requests.try_iter().count(), 2);
+    assert!(!rt.writers.config.overrides()?.contains_key("plugins"));
+    // 已安装、可更新及其他版本的票据都失效，但不阻止有效票据重试。
+    let old = Candidate::new(
+        package::verify_package(&package_at(&dir, "c", "0.9.0", 2, "")?)?,
+        view.sources[0].clone(),
+        None,
+    )?;
+    let retry = Action::InstallSelected(vec![
+        a.ticket.clone(),
+        b.ticket.clone(),
+        update.ticket.clone(),
+        old.ticket,
+    ]);
+    let done = send(&rt.store, retry)?;
+    assert!(done.error.is_some());
+    assert_eq!(done.items[0].status, Status::Installed);
+    assert!(done.items[0].error.is_none());
+    assert!(!done.managed.contains(&c.id));
+    assert_eq!(done.updates[0].installed.as_deref(), Some("0.0.9"));
+    assert_eq!(requests.try_iter().count(), 1);
+    assert_eq!(managed::scan(&root)?.len(), 3);
+    rt.supervisor.shutdown()?;
+    Ok(())
+}
+
+#[test]
 fn invalid_auto_update_does_not_block_uninstall() -> Result<()> {
     let Some(dir) = isolated_installation()? else {
         return Ok(());
@@ -386,7 +479,7 @@ fn batch_rejects_detail_choices_local_tickets_and_uninstalled_plugins() -> Resul
             .is_err()
     );
     assert!(state.install_errors.is_empty());
-    state.filter = Some(url);
+    state.filter = Some(url.clone());
     let file = dir.join("local.island");
     fs::write(&file, &update)?;
     state.handle(Action::Import(file))?;
@@ -405,9 +498,42 @@ fn batch_rejects_detail_choices_local_tickets_and_uninstalled_plugins() -> Resul
     managed::uninstall(&state.root, "probe")?;
     let (candidate, _) = state.selected("probe", None).unwrap();
     assert!(state.apply_package(candidate, &update).is_err());
-    assert!(state.handle(Action::UpdateAll(vec![online])).is_err());
+    assert!(
+        state
+            .handle(Action::UpdateAll(vec![online.clone()]))
+            .is_err()
+    );
     assert!(state.install_errors.is_empty());
     assert!(managed::scan(&state.root)?[0].current.is_none());
+
+    // 卸载后同一票据可用于新装，但不能拿详情选源绕过发现列表中的冲突。
+    state.filter = None;
+    state.details("probe".into(), Some(url.clone()))?;
+    state.publish(false, None);
+    assert!(
+        state
+            .handle(Action::InstallSelected(vec![online.clone()]))
+            .is_err()
+    );
+    assert!(state.install_errors.is_empty());
+    state.filter = Some(url);
+    state.publish(false, None);
+    let (candidate, item) = state.selected("probe", None).unwrap();
+    assert_eq!(item.status, Status::Install);
+    // 另一份安装在排队或下载时生效，原先的新装动作不能升级它。
+    let old = package_at(&dir, "probe", "0.0.9", 1, "")?;
+    Candidate::local(&old, "QA")?.install(&state.root, &old, Mode::Manual)?;
+    assert!(state.apply_package(candidate, &update).is_err());
+    assert!(state.handle(Action::InstallSelected(vec![online])).is_err());
+    assert!(state.install_errors.is_empty());
+    assert_eq!(
+        managed::scan(&state.root)?[0]
+            .current
+            .as_ref()
+            .unwrap()
+            .version,
+        "0.0.9"
+    );
     Ok(())
 }
 

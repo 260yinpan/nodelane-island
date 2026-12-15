@@ -33,14 +33,14 @@
 - 单击其他单元或其他 Blob：banner 带剩余停留时长回到队列，被单击的单元展开。
 - 单击 banner 的锚点（无单元命中或再次单击触发收起区）：banner 结束，原因 `user`。
 
-同 `id` 的 Alert 原地更新。同 Channel、同等级更新只重置正在显示的 `peek` 的停留时间。Alert 结束后不转为 Activity，符合条件的内容进入[待阅](#待阅)。
+Alert 可声明整条提醒的主操作 `on_click`，无需额外按钮。点击本体或键盘激活时，主操作和 `on_end("user")` 共用同一份带发布版本的回执；点子控件或关闭不触发主操作。同 `id` 的 Alert 原地更新。同 Channel、同等级更新只重置正在显示的 `peek` 的停留时间。Alert 结束后不转为 Activity，符合条件的内容进入[待阅](#待阅)。
 
 **结局回传 `on_end(reason)`：**
 
 | reason | 何时 |
 |---|---|
 | `timeout` | 停留到期（含 prominent 的 `30 s` 上限） |
-| `user` | 单击外部、单击锚点或单击其中按钮 |
+| `user` | 用户关闭、激活提醒本体或单击其中按钮 |
 | `preempted` | peek 被同 Channel、不同 `id` 的新 peek 替换 |
 | `suppressed` | 到达或排队期间所属 Channel 被关闭；到达时处于 Hidden（未开启 `break_fullscreen`）；peek 到达时已有展开体 |
 | `expired` | 排队超过 `ttl` |

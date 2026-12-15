@@ -501,7 +501,7 @@ impl Coordinator {
             Err(error) => {
                 tracing::warn!(error = %error.reason, "keeping last plugin configuration");
                 // 配置无效时不能沿用可能已被用户撤销的通知授权。
-                self.host.notifications.configure(Default::default());
+                self.host.notifications.configure(None);
                 self.host.router.report_config_error(error);
                 self.host.router.diagnostics.scan_complete(true);
                 self.update_hotkey(None, false);

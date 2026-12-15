@@ -206,6 +206,7 @@ impl PluginHost {
                 state.clone(),
                 out.clone(),
                 self.router.config_writer.clone(),
+                self.router.host_action_handler.clone(),
             );
             let spec = spec.clone();
             let id = spec.id.clone();
@@ -379,7 +380,12 @@ impl PluginHost {
     }
 }
 
-type HostActionHandler = dyn Fn(Arc<str>) + Send + Sync;
+pub enum HostAction {
+    Alert(Arc<str>),
+    Settings(Arc<str>),
+}
+
+pub(crate) type HostActions = Arc<OnceLock<Box<dyn Fn(HostAction) + Send + Sync>>>;
 type PolicySource = dyn Fn(Option<&str>) -> Result<Option<String>, ConfigDiagnostic> + Send + Sync;
 
 /// UI-thread routes. The lifecycle coordinator only holds this lock to replace
@@ -388,7 +394,7 @@ type PolicySource = dyn Fn(Option<&str>) -> Result<Option<String>, ConfigDiagnos
 pub struct PluginRouter {
     routes: Arc<RwLock<HashMap<String, Route>>>,
     pub(crate) diagnostics: Arc<crate::diagnostics::Diagnostics>,
-    host_action_handler: Arc<OnceLock<Box<HostActionHandler>>>,
+    host_action_handler: HostActions,
     config_writer: ConfigWriter,
     pub(crate) policy_source: Option<Arc<PolicySource>>,
     pub(crate) after_scan: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -402,10 +408,10 @@ struct Route {
 }
 
 impl PluginRouter {
-    /// 供所有路由副本共用；回调在 Island UI 线程执行，只能投递打开请求。
+    /// 供所有路由副本共用；在 Island UI 或插件线程调用，只能投递打开请求。
     pub fn set_host_action_handler(
         &self,
-        handler: impl Fn(Arc<str>) + Send + Sync + 'static,
+        handler: impl Fn(HostAction) + Send + Sync + 'static,
     ) -> bool {
         self.host_action_handler.set(Box::new(handler)).is_ok()
     }
@@ -566,7 +572,7 @@ impl PluginRouter {
                 let Some(open) = self.host_action_handler.get() else {
                     return false;
                 };
-                open(key.0);
+                open(HostAction::Alert(key.0));
                 true
             }
             StageEvent::Click {

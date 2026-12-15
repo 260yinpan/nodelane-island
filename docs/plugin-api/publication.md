@@ -43,6 +43,8 @@ a:update { view = warning(10) }
 
 `id` 默认自动生成。同 ID 原地更新。`a:update` 只改提供的字段，其中 `view` 整份替换。更新失败保留原快照；按钮与 `on_end` 以最新有效快照为准。`a:dismiss()` 主动撤回。
 
+`@min_host 0.4.2` 起，可在 `island.alert` 顶层传 `on_click = function() ... end`。点击整条提醒，或聚焦提醒本体后按 Enter / 空格，会执行一次主操作，随后回传 `on_end("user")`。点击子控件、点外部、按 Esc 或超时不会执行主操作。无需另放按钮。见[原通知点击](notifications.md#点击原通知min_host-042)。
+
 ### 打扰等级
 
 `channel` 默认 `alert`，单次调用不能改等级。`duration` 指定 banner 或 prominent 的停留秒数，`ttl` 指定 banner 的排队期限（秒）。

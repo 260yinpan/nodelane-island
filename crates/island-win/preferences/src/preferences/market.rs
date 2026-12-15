@@ -1,9 +1,11 @@
-use super::{Command, Panel, panel::Page, sources::Sources, ui::*};
+use super::{Command, Panel, Target, panel::Page, sources::Sources, ui::*};
 use gpui::{prelude::*, *};
 use gpui_component::{
     Disableable,
-    button::{Button, ButtonVariants},
+    button::ButtonVariants,
+    checkbox::Checkbox,
     input::{InputEvent, InputState},
+    live_region::LiveRegion,
 };
 use island_core::prefs::{
     PluginHealth, PluginIcon,
@@ -34,6 +36,8 @@ enum Layer {
 
 pub(super) struct Market {
     pub tab: usize,
+    // 仅首装时保留用户勾选的发行票据，不能用插件 ID 跨版本或跨源续选。
+    pub welcome: Option<Vec<String>>,
     search: [Entity<InputState>; 3],
     pub query: Option<String>,
     queued: Option<String>,
@@ -75,6 +79,7 @@ impl Market {
         });
         Self {
             tab: INSTALLED,
+            welcome: None,
             search,
             query: None,
             queued: None,
@@ -90,6 +95,12 @@ impl Market {
         self.layer.is_some()
     }
 
+    fn checked(&self, item: &Item) -> bool {
+        self.welcome
+            .as_ref()
+            .is_some_and(|s| s.contains(&item.ticket))
+    }
+
     pub fn reset_gallery(&mut self) {
         self.shot = 0;
         self.requested = None;
@@ -97,6 +108,88 @@ impl Market {
 }
 
 impl Panel {
+    pub fn welcome(&mut self, cx: &mut Context<Self>) {
+        self.market.welcome = Some(Vec::new());
+        self.market.tab = DISCOVER;
+        self.discover(self.market.search[DISCOVER].read(cx).text().to_string(), cx);
+    }
+
+    pub fn skip_welcome(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.store_request, Some((_, Action::InstallSelected(_))))
+            && self.market.welcome.take().is_some()
+        {
+            if !self.market.open() && self.detail.is_none() {
+                self.focus.focus(w, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn install_selected(&mut self, cx: &mut Context<Self>) {
+        // 连续输入或快照可能先于下一帧，不能提交绘制时捕获的旧选择。
+        let items = &self.snapshot.store.items;
+        if let Some(tickets) = &self.market.welcome
+            && !tickets.is_empty()
+            && !self.market.search[DISCOVER].read(cx).is_composing()
+            && self.snapshot.config_error.is_none()
+            && tickets
+                .iter()
+                .all(|t| items.iter().any(|i| i.ticket == *t && selectable(i)))
+        {
+            self.send(Command::Store(Action::InstallSelected(tickets.clone())), cx);
+        }
+    }
+
+    pub fn welcome_bar(&self, pad: Pixels, cx: &Context<Self>) -> Option<Div> {
+        let selected = self.market.welcome.as_ref()?;
+        if self.page != Page::Plugins || self.detail.is_some() {
+            return None;
+        }
+        let installing = matches!(self.store_request, Some((_, Action::InstallSelected(_))));
+        let count = selected.len();
+        let label = if installing {
+            "正在安装…".into()
+        } else {
+            format!("安装所选（{count}）")
+        };
+        let failed = self
+            .snapshot
+            .store
+            .items
+            .iter()
+            .any(|i| i.error.is_some() && self.market.checked(i));
+        let hint = if failed && !installing {
+            "已保留安装失败的选项，可重试"
+        } else {
+            "选择想用的插件，稍后也可以安装"
+        };
+        Some(
+            row()
+                .flex_shrink_0()
+                .border_t(stroke::LINE)
+                .border_color(self.colors.line)
+                .px(pad)
+                .py(space::LG)
+                .child(LiveRegion::new("welcome-hint", hint).flex_1().min_w_0())
+                .child(
+                    button("skip", "跳过")
+                        .disabled(installing)
+                        .on_click(cx.listener(|p, _, w, cx| p.skip_welcome(w, cx))),
+                )
+                .child(
+                    button("install-selected", label)
+                        .primary()
+                        .disabled(
+                            count == 0
+                                || self.store_busy()
+                                || self.snapshot.config_error.is_some()
+                                || self.market.search[DISCOVER].read(cx).is_composing(),
+                        )
+                        .on_click(cx.listener(|p, _, _, cx| p.install_selected(cx))),
+                ),
+        )
+    }
+
     fn discover(&mut self, query: String, cx: &mut Context<Self>) {
         // 启动检查或上一轮查询未结束时，只保留最后一次明确提交的搜索。
         if self.store_busy() {
@@ -119,6 +212,9 @@ impl Panel {
     }
 
     fn browse(&mut self, tab: usize, cx: &mut Context<Self>) {
+        if tab != DISCOVER {
+            self.market.welcome = None;
+        }
         self.market.tab = tab;
         self.scroll.set_offset(Default::default());
         if tab == DISCOVER {
@@ -284,6 +380,8 @@ impl Panel {
             state,
             width,
             move |_, w, cx| {
+                // Sheet 的 Cancel 默认继续冒泡，同一次 Esc 不能再跳过首装。
+                cx.stop_propagation();
                 let _ = weak.update(cx, |p, cx| p.close_drawer(w, cx));
             },
             cx,
@@ -339,6 +437,22 @@ impl Panel {
         let catalog = &snapshot.store;
         let busy = self.store_busy();
         let locked = busy || snapshot.config_error.is_some();
+        let input = self.market.search[tab].read(cx);
+        let composing = self.market.welcome.is_some() && input.is_composing();
+        let query = input.text().to_string();
+        let (label, refresh) = if self.market.welcome.is_some() {
+            let label = if catalog.error.is_some()
+                || !catalog.offline.is_empty()
+                || !catalog.check_errors.is_empty()
+            {
+                "重试"
+            } else {
+                "刷新"
+            };
+            (label, Command::Store(Action::Discover(query.clone())))
+        } else {
+            ("检查更新", self.check_sources(tab == INSTALLED))
+        };
         let mut header = row()
             .child(title("插件").flex_1())
             .when(tab == UPDATES, |r| {
@@ -366,11 +480,11 @@ impl Panel {
             .child(
                 self.action(
                     "refresh-store",
-                    if busy { "处理中…" } else { "检查更新" },
-                    self.check_sources(tab == INSTALLED),
+                    if busy { "处理中…" } else { label },
+                    refresh,
                     cx,
                 )
-                .disabled(busy),
+                .disabled(busy || composing),
             );
         let weak = cx.weak_entity();
         let tabs = selector(
@@ -427,12 +541,7 @@ impl Panel {
         } else {
             filters = filters.child(search);
         }
-        let query = self.market.search[tab]
-            .read(cx)
-            .text()
-            .to_string()
-            .trim()
-            .to_lowercase();
+        let query = query.trim().to_lowercase();
         let matches = |id: &str, name: &str, author: Option<&str>, description: Option<&str>| {
             query.is_empty()
                 || [
@@ -479,7 +588,9 @@ impl Panel {
                 cards = cards.child(self.store_card(item, cx));
                 ids.push(Some((item.id.clone(), item.ticket.clone())));
                 // 批量动作只携带当前筛选可见的确定版本；冲突项仍需单独选源。
-                if tab == UPDATES && item.status == Status::Update {
+                if tab == UPDATES && item.status == Status::Update
+                    || self.market.checked(item) && selectable(item)
+                {
                     tickets.push(item.ticket.clone());
                 }
             }
@@ -501,6 +612,12 @@ impl Panel {
                 .primary()
                 .disabled(disabled),
             );
+        } else if !busy
+            && !composing
+            && let Some(selected) = &mut self.market.welcome
+        {
+            // 预编辑拼音和处理中的 Busy 都是临时状态，等选词或最终回执再裁剪。
+            *selected = tickets;
         }
         let mut body = column().gap(space::SECTION).child(header).child(filters);
         if !self.market.open()
@@ -650,6 +767,7 @@ impl Panel {
             .child(caption(c, item.source.clone()).truncate());
         group(c)
             .min_h(tile::STORE_HEIGHT)
+            .when(self.market.checked(item), |d| d.border_color(c.accent))
             .child(link)
             .when_some(
                 item.error.clone().filter(|_| {
@@ -660,12 +778,35 @@ impl Panel {
                 }),
                 |d, e| d.child(caption(c, e).px(space::CARD_X).text_color(c.danger)),
             )
-            .child(footer().child(count).child(self.install_button(item, cx)))
+            .child(footer().child(count).child(self.store_action(item, cx)))
             .id(key(("store", &item.id)))
     }
 
-    pub fn install_button(&self, item: &Item, cx: &Context<Self>) -> Button {
+    pub fn store_action(&self, item: &Item, cx: &Context<Self>) -> AnyElement {
         let busy = self.store_busy();
+        if let Some(selected) = &self.market.welcome
+            && item.status == Status::Install
+            && item.selected_url.is_none()
+        {
+            let ticket = item.ticket.clone();
+            return focus_target(Checkbox::new("select-install"))
+                .label("选择")
+                .accessibility_label(format!("选择 {}", item.name))
+                .checked(selected.contains(&ticket))
+                .disabled(busy || !selectable(item) || self.snapshot.config_error.is_some())
+                .on_change(cx.listener(move |p, &checked, _, cx| {
+                    if !p.store_busy()
+                        && let Some(selected) = &mut p.market.welcome
+                    {
+                        selected.retain(|t| *t != ticket);
+                        if checked {
+                            selected.push(ticket.clone());
+                        }
+                        cx.notify();
+                    }
+                }))
+                .into_any_element();
+        }
         let install = |label| {
             self.action(
                 "install",
@@ -689,9 +830,34 @@ impl Panel {
             }
             Status::Busy => button("installing", "处理中…").disabled(true),
             Status::Incompatible => button("incompatible", "不兼容").disabled(true),
+            Status::Installed if self.market.tab == DISCOVER => {
+                let target = Target::Settings(item.id.as_str().into());
+                let trigger = self
+                    .plugin_focus
+                    .as_ref()
+                    .filter(|(plugin, _)| !self.market.open() && **plugin == item.id);
+                button("open-settings", "打开")
+                    .accessibility_label(format!("打开 {} 的设置", item.name))
+                    // 商店可能先报告已安装，运行时清单到达后即可打开，停用也可编辑。
+                    .disabled(!self.snapshot.plugins.iter().any(|p| *p.id == item.id))
+                    .when_some(trigger, |b, (_, f)| b.track_focus(f))
+                    .on_click(cx.listener(move |p, _, w, cx| {
+                        cx.stop_propagation();
+                        p.target = Some(target.clone());
+                        p.route_target(w, cx);
+                    }))
+            }
             Status::Installed => button("installed", "已安装").disabled(true),
         }
+        .into_any_element()
     }
+}
+
+fn selectable(item: &Item) -> bool {
+    item.status == Status::Install
+        && item.installed.is_none()
+        && item.selected_url.is_none()
+        && !item.ticket.is_empty()
 }
 
 fn identity(c: Colors, icon: Div, name: &str, author: Option<&str>, version: Div) -> Div {

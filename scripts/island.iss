@@ -58,6 +58,13 @@ en.ClearData=Also delete all Island user data
 zh.DataFailed=未能清空全部数据。请检查 Island 数据目录是否有链接、占用或权限限制，并检查 Windows 凭据管理器中的插件凭据。
 en.DataFailed=Some data could not be removed. Check the Island data folders for links, open files or access restrictions, and review plugin credentials in Windows Credential Manager.
 
+[InstallDelete]
+; 覆盖安装也丢弃旧版尚未消费的首启标记，只删除空目录。
+Type: dirifempty; Name: "{app}\.island-welcome"
+
+[Dirs]
+Name: "{app}\.island-welcome"; Check: FirstInstall
+
 [Files]
 Source: "{#Payload}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
 
@@ -148,6 +155,15 @@ end;
 function InAppUpdate: Boolean;
 begin
   Result := ExpandConstant('{param:ISLANDUPDATE|}') <> '';
+end;
+
+function FirstInstall: Boolean;
+begin
+  { 保留数据重装和 ZIP 迁移沿用本机运行状态；没有插件不等于从未启动。 }
+  Result := not InAppUpdate and not RegKeyExists(HKCU, AppKey)
+    and not FileExists(ExpandConstant(Roaming + '\config.toml'))
+    and not DirExists(ExpandConstant(LocalData + '\state'))
+    and not FileExists(ExpandConstant(LocalData + '\packages\index.toml'));
 end;
 
 function ValidDestination(Dir: String): Boolean;

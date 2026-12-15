@@ -443,6 +443,52 @@ mod tests {
     };
 
     #[test]
+    fn welcome_and_selected_tickets_round_trip_before_settings_activation() -> io::Result<()> {
+        use island_core::prefs::{store::Action, window::Target};
+        let mut out = Output::default();
+        let mut bytes = Vec::new();
+        out.down(
+            &mut bytes,
+            &Down::Start("test".into(), Target::Home, None, None),
+        )?;
+        out.down(&mut bytes, &Down::Activate(1, Target::Welcome))?;
+        out.down(
+            &mut bytes,
+            &Down::Activate(2, Target::Settings("test".into())),
+        )?;
+        let mut inbox = Inbox::default();
+        let mut pipe = bytes.as_slice();
+        assert!(matches!(
+            inbox.down(&mut pipe)?,
+            Down::Start(_, Target::Home, _, _)
+        ));
+        assert!(matches!(
+            inbox.down(&mut pipe)?,
+            Down::Activate(1, Target::Welcome)
+        ));
+        assert!(
+            matches!(inbox.down(&mut pipe)?, Down::Activate(2, Target::Settings(id)) if &*id == "test")
+        );
+        bytes.clear();
+        out.send(&mut bytes, &Up::Activated(1), MAX_COMMAND, false)?;
+        assert!(matches!(Up::read(&mut bytes.as_slice())?, Up::Activated(1)));
+        bytes.clear();
+        let tickets = vec!["a".repeat(64), "b".repeat(64)];
+        let action = Action::InstallSelected(tickets.clone());
+        out.send(
+            &mut bytes,
+            &Up::Batch(1, vec![Command::Store(action)]),
+            MAX_COMMAND,
+            false,
+        )?;
+        assert!(
+            matches!(Up::read(&mut bytes.as_slice())?, Up::Batch(1, commands)
+            if matches!(&commands[..], [Command::Store(Action::InstallSelected(got))] if got == &tickets))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn large_preview_keeps_its_aspect_and_shares_one_thumbnail() {
         use island_core::view::{DecodedImage, Image, ImageFit};
         let image = Image {

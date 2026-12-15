@@ -18,6 +18,15 @@
 
 Activity 的各呈现可选。`expanded.size` 取 `s`（无 `bottom`）、`m`（默认）、`l` 或 `xl`（480 × 260 DIP，`bottom` 高 140 DIP）。
 
+宿主 0.4.2 起，`compact` 只填一侧时，在该 Slot 的根 View 上设 `frame = { w = "fit" }`，单单元胶囊就按内容宽度（最多 132 DIP）加两端边距收拢，最小宽度从 168 降到 34 DIP。`p.chip` 已自带 `fit`。只给子项设 `fit` 或同时填两侧时，胶囊沿用默认宽度规则。
+
+```lua
+local ui = island.ui
+local compact = { leading = ui.hstack {
+  frame = { w = "fit" }, spacing = 6, ui.ring(0.4), ui.ring(0.7),
+} }
+```
+
 宿主 0.3.0 起，`expanded.background` 可在四个 Slot 下方铺满画布。它不占排版空间，也不计入有效内容。Activity 和 Transient 可在 M / L / XL 的 `bottom` 放置滚动正文。
 
 Alert 不能声明 `xl`。强提醒由宿主强制使用 XL，即使声明 `s`，此时 `bottom` 也可交互。切回 S 后，迟到的调整会被丢弃。

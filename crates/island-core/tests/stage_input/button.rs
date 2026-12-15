@@ -5,6 +5,51 @@ use island_core::{
 };
 use std::num::NonZeroU16;
 
+#[test]
+fn only_explicit_activation_of_the_current_alert_runs_its_main_action() {
+    let mut h = Host::new(true);
+    let show = |h: &mut Host, revision| {
+        let mut alert = AlertSnapshot::new(id("mail"), snapshot("mail", 0).views);
+        alert.clickable = true;
+        alert.revision = revision;
+        alert.views.expanded.bottom = Some(View::slider(0.5, None));
+        h.input(Input::Command(HostCommand::Alert(Box::new(alert))));
+    };
+    show(&mut h, 1);
+    h.ticks(80);
+    let p = h.blob(&BlobId::Expanded(Anchor::Dock)).contour.center;
+    h.input(left_down(p));
+    show(&mut h, 2);
+    h.input(Input::Up(p));
+    assert!(h.stage.drain_events().next().is_none());
+    h.input(Input::OutsideDown);
+    assert!(h.stage.drain_events().eq([StageEvent::AlertEnded(
+        id("mail"),
+        2,
+        AlertEndReason::User
+    )]));
+    h.ticks(80);
+    show(&mut h, 3);
+    h.input(Input::BeginNavigation);
+    h.input(Input::Key(Key::Tab));
+    // 焦点可以先到位，首帧的不可见提醒还不能打开。
+    assert!(h.stage.focused_button().is_some());
+    h.input(Input::Key(Key::Enter));
+    assert!(h.stage.drain_events().next().is_none());
+    h.ticks(80);
+    h.input(Input::Key(Key::Tab));
+    h.input(Input::Key(Key::Enter));
+    assert!(h.stage.drain_events().next().is_none());
+    h.input(Input::Key(Key::Tab));
+    assert!(h.stage.focused_button().is_some());
+    h.input(Input::Key(Key::Enter));
+    assert!(h.stage.drain_events().eq([StageEvent::AlertEnded(
+        id("mail"),
+        3,
+        AlertEndReason::Activated
+    )]));
+}
+
 fn action(name: &str, options: Button) -> View {
     View::new(ViewKind::Button {
         child: Box::new(View::text(name, TextStyle::Label)),
@@ -48,6 +93,53 @@ fn center(h: &Host) -> Point {
         }
     });
     at.unwrap()
+}
+
+#[test]
+fn replacing_an_alert_button_never_passes_the_click_to_the_alert() {
+    for reduced in [false, true] {
+        let mut h = Host::new(reduced);
+        let show = |name| {
+            let mut a = AlertSnapshot::new(id("mail"), snapshot("mail", 0).views);
+            a.clickable = true;
+            a.views.expanded.trailing =
+                Some(action(name, Button::default()).frame(Some(64.), Some(36.)));
+            Input::Command(HostCommand::Alert(Box::new(a)))
+        };
+        h.input(show("旧"));
+        // 展开轮廓可能先容纳标题，再容纳按钮。按钮能接管前，中心也不能落到提醒本体。
+        for _ in 0..144 {
+            h.tick();
+            h.stage.draw_commands(|cmd| {
+                if matches!(cmd.paint, Paint::Button(_))
+                    && let Some(hit) = h.stage.hit_test(cmd.rect.midpoint())
+                    && hit.owner.as_ref() == Some(cmd.owner)
+                {
+                    assert!(hit.blocked || hit.button.is_some(), "展开时穿透：{cmd:?}");
+                }
+            });
+        }
+        let p = center(&h);
+        let edge = Point::new(p.x + 30., p.y);
+        h.input(show("新"));
+        // 标题已可交互，但新按钮尚未接管，原热区的中心和边缘都不能穿透。
+        h.click(p);
+        h.tick();
+        h.click(edge);
+        assert!(h.stage.drain_events().next().is_none());
+        for frame in 2..=100 {
+            h.tick();
+            let hit = h.stage.hit_test(edge).unwrap();
+            assert!(hit.blocked || hit.button.is_some(), "换入第 {frame} 帧穿透");
+        }
+        h.click(p);
+        let mut events = h.stage.drain_events();
+        assert!(matches!(events.next(), Some(StageEvent::Click { .. })));
+        assert!(matches!(
+            events.next(),
+            Some(StageEvent::AlertEnded(_, _, AlertEndReason::User))
+        ));
+    }
 }
 
 fn expire(h: &mut Host, ms: u64) -> Vec<StageEvent> {

@@ -224,13 +224,21 @@ pub struct Hit {
     pub button: Option<(NodeId, ViewPath)>,
     pub toggle: Option<bool>,
     pub slider: Option<(NodeId, ViewPath)>,
-    /// 不可用按钮挡住其下的单击，仍允许宿主的拖动和右键手势。
+    /// 不可用控件和换入中的提醒控件挡住下层单击，仍允许宿主的拖动和右键手势。
     pub blocked: bool,
 }
 impl Hit {
     fn control(&self) -> Option<&(NodeId, ViewPath)> {
         self.button.as_ref().or(self.slider.as_ref())
     }
+
+    fn alert_action(&self, arbiter: &Arbiter) -> Option<&AlertId> {
+        let Owner::Alert(id) = self.owner.as_ref()? else {
+            return None;
+        };
+        (self.control().is_none() && arbiter.alert(id)?.0.clickable).then_some(id)
+    }
+
     fn same_target(&self, other: &Self) -> bool {
         self.blob == other.blob
             && self.owner == other.owner
@@ -521,6 +529,12 @@ impl<M: TextMeasurer> Stage<M> {
                     HostCommand::Dismiss(id) => Owner::Alert(id.clone()),
                 };
                 self.cache.retain(|k, _| k.owner != owner);
+                // 按下和松手之间替换的整条提醒可能已指向另一个会话。
+                if matches!(owner, Owner::Alert(_)) {
+                    self.pressed.take_if(|p| {
+                        p.hit.owner.as_ref() == Some(&owner) && p.hit.control().is_none()
+                    });
+                }
                 // 拒绝提交时插件可以原值回传；即使布局完全相同也要恢复权威值。
                 self.content.restore_sliders(&owner);
                 if self.concealed() {
@@ -646,7 +660,8 @@ impl<M: TextMeasurer> Stage<M> {
                         self.begin_button_press(&hit, None, at);
                     }
                     self.pressed = Some(Press {
-                        clickable: !hit.blocked || gesture == Gesture::Right,
+                        clickable: gesture == Gesture::Right
+                            || !hit.blocked && self.alert_ready(&hit),
                         hit,
                         origin: p,
                         gesture,

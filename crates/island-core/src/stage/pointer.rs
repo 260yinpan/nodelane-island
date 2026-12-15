@@ -70,8 +70,8 @@ impl<M: TextMeasurer> Stage<M> {
                     && cmd.paint.control_contains(cmd.rect, cmd.radius, p)
                 {
                     owner = Some(cmd.owner.clone());
-                    toggle = cmd.paint.toggle_request();
                     blocked = cmd.blocks_input;
+                    toggle = cmd.paint.toggle_request().filter(|_| !blocked);
                     let action = (!blocked).then(|| (cmd.node.clone(), cmd.path.clone()));
                     (button, slider) = if matches!(cmd.paint, Paint::Slider(_)) {
                         (None, action)
@@ -584,6 +584,20 @@ impl<M: TextMeasurer> Stage<M> {
         self.feedback();
     }
 
+    // 本体没有按钮墨迹，按下时须有本条提醒的内容达到与控件相同的可交互阈值。
+    pub(super) fn alert_ready(&self, hit: &Hit) -> bool {
+        if hit.alert_action(&self.arbiter).is_none() {
+            return true;
+        }
+        let mut ready = false;
+        if let Some(body) = self.body(&hit.blob) {
+            self.content.visit(body, self.reduced, true, |cmd| {
+                ready |= cmd.interactive && Some(cmd.owner) == hit.owner.as_ref();
+            });
+        }
+        ready
+    }
+
     pub(super) fn activate_hit(&mut self, hit: Hit, click_point: Option<Point>) {
         if hit.blocked || !self.allows_input(hit.blob) {
             return;
@@ -593,7 +607,10 @@ impl<M: TextMeasurer> Stage<M> {
             return;
         }
         let mut open_at = None;
-        if let (Some(owner), Some((node, path))) = (&hit.owner, hit.button) {
+        if let Some(id) = hit.alert_action(&self.arbiter) {
+            // 借用带版本的结束回执，避免同 ID 更新后旧点击打开新的目标。
+            self.arbiter.finish(id, AlertEndReason::Activated, self.now);
+        } else if let (Some(owner), Some((node, path))) = (&hit.owner, hit.button) {
             // 分段选择沿用按钮路由，但调整值不代表处理完 Alert。
             let choice = matches!(node, NodeId::Stable(layout::Identity::Choice(..)));
             if choice && !self.content.can_select(owner, &node) {

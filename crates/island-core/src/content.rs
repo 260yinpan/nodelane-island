@@ -49,7 +49,7 @@ pub struct DrawCommand<'a> {
     /// 按钮底从禁用（-1）经常态（0）到选中（1），与悬停和按下独立。
     pub button_state: f32,
     pub interactive: bool,
-    /// 不可用按钮和分段选项仍遮挡下层动作，尤其不能把点击交给锚点。
+    /// 不可用控件和换入中的提醒控件仍遮挡下层动作。
     pub blocks_input: bool,
     /// This element is being handed between its anchor and attached expansion.
     pub migrating: bool,
@@ -187,6 +187,10 @@ fn digits(p: &Paint, reduced: bool) -> Digits {
 }
 
 impl Track {
+    fn alert_control(&self) -> bool {
+        matches!(self.owner, Owner::Alert(_)) && self.item.paint.interactive()
+    }
+
     fn opacity(&self, body: &Body) -> f32 {
         // 迁移墨迹跨越液桥，不随被吸收的锚点一起淡出。
         let fill = if self.migrating {
@@ -1604,14 +1608,13 @@ impl Content {
             local.width * sx,
             local.height * sy,
         );
-        if hit_test && (matches!(t.item.paint, Paint::Button(_)) || t.item.paint.blocks_input()) {
+        if hit_test && (t.item.paint.blocks_input() || t.alert_control()) {
+            // 遮挡和接管使用同一块热区，入场缩放不能让边缘点击穿透到提醒本体。
+            return (rect, sy);
+        }
+        if hit_test && matches!(t.item.paint, Paint::Button(_)) {
             // 沿用实时布局，但按钮和所在单元的按压收缩不能把静止指针挤出热区。
-            // 不可用按钮自换入起就遮挡整块热区，不随入场墨迹缩小。
-            let scale = if t.item.paint.blocks_input() {
-                1.
-            } else {
-                t.scale.value
-            };
+            let scale = t.scale.value;
             return (scaled(rect, rect.midpoint(), scale), scale * sy);
         }
         let mut ancestor = t.item.parent_button.as_ref();
@@ -1697,9 +1700,10 @@ impl Content {
                 // 液桥共用整簇裁剪，行高不足时先收回文字，避免墨迹穿入相邻单元。
                 alpha *= crate::geometry::smoothstep(22., 32., body.geom.height.value);
             }
-            let blocked = t.item.paint.blocks_input();
+            let disabled = t.item.paint.blocks_input();
+            let reserved = disabled || hit_test && t.alert_control();
             // 新轨道的首帧透明度为零，只有命中遍历需要按原 Z 序保留遮挡。
-            if alpha <= 0. && !(hit_test && blocked && t.live && t.item.opacity > 0.) {
+            if alpha <= 0. && !(hit_test && reserved && t.live && t.item.opacity > 0.) {
                 continue;
             }
             let mut thumb_radius = 0.;
@@ -1776,6 +1780,12 @@ impl Content {
                 && t.handoff.is_none()
                 && body.presence == Presence::Live
                 && body.hidden.target > 0.;
+            // 轮廓已容纳且淡入到目标的一半才接管，之前由控件遮挡提醒主操作。
+            let interactive = visible
+                && covered
+                && !disabled
+                && (!hit_test && !t.item.paint.interactive()
+                    || t.item.opacity > 0. && alpha >= t.item.opacity * 0.5);
             let cmd = DrawCommand {
                 blob: &body.id,
                 owner: &t.owner,
@@ -1857,13 +1867,8 @@ impl Content {
                 } else {
                     0.
                 },
-                blocks_input: visible && blocked && t.item.opacity > 0.,
-                interactive: visible
-                    && covered
-                    && !blocked
-                    // 新动作至少淡入到自身目标的一半后才接管鼠标与键盘，不把旧画面的输入交给它。
-                    && (!hit_test && !t.item.paint.interactive()
-                        || t.item.opacity > 0. && alpha >= t.item.opacity * 0.5),
+                blocks_input: visible && !interactive && reserved && t.item.opacity > 0.,
+                interactive,
                 migrating: t.migrating,
                 glyph: None,
                 digit_window: None,

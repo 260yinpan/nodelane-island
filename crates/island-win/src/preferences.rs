@@ -39,6 +39,7 @@ pub trait Backend: Send {
     fn snapshot(&mut self) -> Snapshot;
     fn command(&mut self, command: Command) -> Result<(), String>;
     fn handles(&self) -> Vec<BorrowedHandle<'_>>;
+    fn welcome_activated(&self) {}
     fn monitor_point(&self) -> Option<(i32, i32)> {
         None
     }
@@ -72,6 +73,16 @@ struct State {
     bounds: Option<Bounds>,
 }
 
+impl State {
+    fn activate(&mut self, target: Target) {
+        // 普通唤起不能覆盖尚未确认的直达目标，也不能换号让原回执失效。
+        if self.request.is_none() || target != Target::Home {
+            self.request = Some(target);
+            self.serial += 1;
+        }
+    }
+}
+
 #[derive(Default)]
 struct Shared(Mutex<State>);
 
@@ -100,12 +111,10 @@ impl Preferences {
             return Err(Error::Check("偏好窗口正在关闭"));
         }
         if state.wake.is_some() {
-            if state.request.is_none() || target != Target::Home {
-                state.request = Some(target);
-            }
-            state.serial += 1;
+            state.activate(target);
             return state.wake.as_ref().expect("active worker").signal();
         }
+        let welcome = target == Target::Welcome;
         let wake = Arc::new(Event::auto_reset(None)?);
         let shared = self.shared.clone();
         let factory = self.factory.clone();
@@ -114,15 +123,16 @@ impl Preferences {
             thread::Builder::new()
                 .name("Island preferences".into())
                 .spawn(move || {
-                    let mut target = target;
+                    let mut target = if welcome { Target::Home } else { target };
                     loop {
                         if let Err(error) = serve(&shared, &event, &*factory, target) {
                             tracing::error!(%error, "偏好进程已停止");
                         }
-                        // 只有 GPUI 已经消费的直达请求才会清除；关窗途中收到的请求交给下一代。
+                        // 关窗途中的直达交给下一代。首启未确认则保留标记，下次正常启动再试。
                         let mut state = shared.lock();
                         if !state.stopped
                             && let Some(next) = state.request.take()
+                            && next != Target::Welcome
                         {
                             target = next;
                             continue;
@@ -133,6 +143,10 @@ impl Preferences {
                     }
                 })?,
         );
+        // Start 没有回执。首启也走同一个 Activate 槽，直到 GPUI 确认。
+        if welcome {
+            state.activate(Target::Welcome);
+        }
         state.wake = Some(wake);
         Ok(())
     }
@@ -238,6 +252,7 @@ fn serve(
         }
         out.down(&mut pipe, &start)?;
         let mut activated = 0;
+        let mut welcome = None;
         let mut stopping = false;
         let mut through = 0;
         let mut failure = None;
@@ -246,6 +261,10 @@ fn serve(
             while let Ok(message) = receive.try_recv() {
                 match message? {
                     Up::Activated(id) => {
+                        if welcome == Some(id) {
+                            welcome = None;
+                            backend.welcome_activated();
+                        }
                         let mut state = shared.lock();
                         if state.serial == id {
                             state.request = None;
@@ -301,6 +320,9 @@ fn serve(
                 && let Some(request) = request
             {
                 activated = serial;
+                if request == Target::Welcome {
+                    welcome = Some(serial);
+                }
                 // SAFETY: 二次启动者已把前台权转交托盘，子进程仍由当前服务持有。
                 unsafe {
                     let _ = AllowSetForegroundWindow(pid);
@@ -405,4 +427,17 @@ pub fn allow_activation(ready: &Event, import: Option<&Path>) -> Result<(), Erro
         }
     }
     Ok(())
+}
+
+#[test]
+fn pending_welcome_keeps_its_serial_on_home_but_yields_to_import() {
+    let mut state = State::default();
+    state.activate(Target::Welcome);
+    let sent = state.serial;
+    state.activate(Target::Home);
+    assert!(state.request == Some(Target::Welcome));
+    assert_eq!(state.serial, sent);
+    state.activate(Target::Import("example.island".into()));
+    assert!(matches!(state.request, Some(Target::Import(_))));
+    assert_ne!(state.serial, sent);
 }

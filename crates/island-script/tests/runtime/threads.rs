@@ -53,11 +53,15 @@ fn notification_grants_are_origin_bound_and_callback_failures_are_private() {
         r#"
         local n = island.notifications
         assert(n.key:match("^test@Island%-file%-"))
-        for _, opts in ipairs({{}, {source="*"}, {source="App",fallback=true}}) do
+        for _, opts in ipairs({{}, {source="*"}, {source="App",fallback=true},
+                              {fallback=true,default_enabled=true}, {source="App",default_enabled="no"},
+                              {fallback=true,activation_keys={"type"}}, {source="App",activation_keys={"*"}},
+                              {fallback=true,activation_origins={}}, {source="App",activation_origins={"https://open"}},
+                              {source="App",activation_origins={"c://open"}}, {source="App",activation_origins={"app://open/path"}}}) do
             assert(not pcall(n.watch, opts, function() end))
         end
         local first, sibling
-        first = n.watch({source="App"}, function(batch)
+        first = n.watch({source="App",activation_keys={"chatType"},activation_origins={"App://Open"}}, function(batch)
             first:cancel()
             sibling:cancel()
             error("sensitive text")
@@ -251,7 +255,7 @@ fn diagnostics_coalesce_changes_and_route_faults_after_the_generation_exits() {
     assert_eq!(host.unload("test"), UnloadResult::Exited);
     assert!(next_snapshot().plugins[0].generation.is_none());
     let (tx, rx) = std::sync::mpsc::channel();
-    assert!(router.set_host_action_handler(move |plugin| tx.send(plugin).unwrap()));
+    assert!(router.set_host_action_handler(move |action| tx.send(action).unwrap()));
     let button = banner.views.expanded.bottom.unwrap();
     assert!(matches!(button.kind, ViewKind::Button { .. }));
     assert!(host.route(StageEvent::Click {
@@ -264,7 +268,9 @@ fn diagnostics_coalesce_changes_and_route_faults_after_the_generation_exits() {
             children: Default::default()
         },
     }));
-    assert_eq!(&*rx.try_recv().unwrap(), "test");
+    assert!(
+        matches!(rx.try_recv().unwrap(), island_script::HostAction::Alert(id) if &*id == "test")
+    );
 }
 
 fn custom(host: &PluginHost, name: &str, payload: Option<Vec<u8>>) -> bool {

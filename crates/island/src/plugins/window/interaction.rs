@@ -98,7 +98,8 @@ impl Preview {
 }
 
 impl Window {
-    pub(super) fn select(&mut self, plugin: Option<Arc<str>>) {
+    pub(super) fn select(&mut self, plugin: Option<Arc<str>>, inspecting: bool) {
+        self.inspecting = inspecting;
         if self.selected != plugin {
             self.revoke();
             self.selected = plugin;
@@ -128,7 +129,9 @@ impl Window {
             self.revoke();
             self.generation = generation;
         }
-        if self.state.session.is_none()
+        // 直达诊断不触发 mount；从设置切来时保留已有会话，继续接收在途编辑回执。
+        if !self.inspecting
+            && self.state.session.is_none()
             && self
                 .runtime
                 .routes

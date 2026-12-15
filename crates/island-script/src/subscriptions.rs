@@ -100,11 +100,44 @@ impl Subscriptions {
                         ));
                     }
                 };
+                let default_enabled = crate::ui::flag(&options, "default_enabled")?;
+                if source.is_none()
+                    && (default_enabled.is_some()
+                        || options.contains_key("activation_keys")?
+                        || options.contains_key("activation_origins")?)
+                {
+                    return Err(mlua::Error::runtime(
+                        "default_enabled、activation_keys 和 activation_origins 仅用于具体来源",
+                    ));
+                }
+                let list = |key: &str, valid: fn(&str) -> bool| {
+                    let Some(array) = options.raw_get::<Option<Table>>(key)? else {
+                        return Ok(Vec::new());
+                    };
+                    crate::ui::read_array(array, |v: Value| {
+                        if let Value::String(s) = v {
+                            let value = s.to_str()?.to_ascii_lowercase();
+                            if valid(&value) {
+                                return Ok(value);
+                            }
+                        }
+                        Err(mlua::Error::runtime(format!("{key} 含无效条目")))
+                    })
+                };
+                let activation = crate::notifications::Activation {
+                    keys: list("activation_keys", crate::notifications::marker)?,
+                    origins: list("activation_origins", crate::notifications::valid_origin)?,
+                };
                 let id = subs.next.get();
                 let ticket = subs.add(lua, Source::Notifications, f)?;
-                subs.state
-                    .notifications
-                    .add(&subs.state, id, key.clone(), source);
+                subs.state.notifications.add(
+                    &subs.state,
+                    id,
+                    key.clone(),
+                    source,
+                    default_enabled.unwrap_or(false),
+                    activation,
+                );
                 subs.state.diagnostics.changed();
                 Ok(ticket)
             })?,

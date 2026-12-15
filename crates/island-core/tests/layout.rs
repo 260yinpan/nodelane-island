@@ -151,6 +151,46 @@ fn compact_caps_slots_and_uses_the_single_or_shared_spacing_budget() {
 }
 
 #[test]
+fn compact_fit_centers_only_the_sole_root_and_respects_both_width_limits() {
+    let mut mark = canvas(4., 8.);
+    mark.common.frame.width = Width::Fit;
+    let mut views = ActivityViews {
+        compact_trailing: Some(mark.clone()),
+        ..Default::default()
+    };
+    let single = |v: &ActivityViews, limit| compact(v, limit, Single, None, &Monospace);
+    let l = single(&views, 320.);
+    assert_eq!(l.size, Size::new(34., 34.));
+    assert_eq!(l.primitives[0].rect, Rect::new(15., 13., 4., 8.));
+
+    views.expanded.leading = Some(mark.clone().key("move"));
+    let destination = expanded(&views, ExpandedSize::S, 800., &Monospace);
+    let anchor = |v: &ActivityViews| compact(v, 320., Single, Some(&destination), &Monospace);
+    assert_eq!(anchor(&views).primitives[0].rect, l.primitives[0].rect);
+
+    views.compact_leading = views.expanded.leading.clone();
+    let l = single(&views, 320.);
+    assert_eq!(l.size.width, 168.);
+    assert_eq!(l.primitives[0].rect.x, 12.);
+    assert_eq!(l.primitives[1].rect.x, 152.);
+    // 双 Slot 迁走左侧后，右侧仍靠端盖，不能变成单 Slot 居中。
+    assert_eq!(slot(&anchor(&views), Slot::CompactTrailing).rect.x, 18.);
+    views.compact_trailing = None;
+    views.compact_leading = Some(View::hstack(0., vec![mark]));
+    let l = single(&views, 320.);
+    assert_eq!((l.size.width, l.primitives[0].rect.x), (168., 12.));
+
+    let mut wide = canvas(200., 16.);
+    wide.common.frame.width = Width::Fit;
+    views.compact_leading = Some(wide);
+    for (limit, width) in [(320., 156.), (50., 50.)] {
+        let l = single(&views, limit);
+        assert_eq!(l.size.width, width);
+        assert_eq!(l.primitives[0].rect, Rect::new(12., 9., width - 24., 16.));
+    }
+}
+
+#[test]
 fn minimal_and_compact_use_concentric_insets_for_edge_circles() {
     let views = ActivityViews {
         compact_leading: Some(View::hstack(

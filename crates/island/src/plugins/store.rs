@@ -508,18 +508,53 @@ impl State {
             if !confirmed {
                 continue;
             }
-            let candidate = candidate.clone();
-            self.install_errors.remove(&item.ticket);
-            self.publish(true, Some(&item.ticket));
-            if let Err(e) = self.download(&candidate) {
-                self.install_errors.insert(item.ticket, format!("{e:#}"));
-            }
-            self.sync()?;
+            self.install_batch_item(candidate.clone())?;
         }
         ensure!(
             tickets.is_none_or(|pending| pending.is_empty()),
             "部分更新已变化，请刷新后重试"
         );
+        Ok(())
+    }
+
+    fn install_selected(&mut self, tickets: Vec<String>) -> Result<()> {
+        let mut pending = BTreeSet::from_iter(tickets);
+        // 只认发现列表里可新装的原票据。配置或记录可能在排队、下载期间变化，逐项重新选版。
+        let shown = self
+            .shared
+            .published
+            .lock()
+            .expect("store snapshot")
+            .catalog
+            .clone();
+        self.sync()?;
+        for item in &shown.items {
+            if self.shared.stopping.load(Ordering::Acquire) {
+                break;
+            }
+            if item.status == Status::Install
+                && pending.contains(&item.ticket)
+                && self.filtered().any(|o| o.visible.contains(&item.id))
+                && let Some((candidate, current)) = self.selected(&item.id, None)
+                && current.status == Status::Install
+                && current.ticket == item.ticket
+            {
+                pending.remove(&item.ticket);
+                self.install_batch_item(candidate.clone())?;
+            }
+        }
+        ensure!(pending.is_empty(), "部分插件已变化，请刷新后重试");
+        Ok(())
+    }
+
+    fn install_batch_item(&mut self, candidate: Candidate) -> Result<()> {
+        self.install_errors.remove(&candidate.ticket);
+        self.publish(true, Some(&candidate.ticket));
+        if let Err(e) = self.download(&candidate) {
+            self.install_errors
+                .insert(candidate.ticket, format!("{e:#}"));
+        }
+        self.sync()?;
         Ok(())
     }
 
@@ -716,6 +751,7 @@ impl State {
                 self.open(candidate, item, Some(bytes));
             }
             Action::Install(ticket) => self.install(&ticket)?,
+            Action::InstallSelected(tickets) => self.install_selected(tickets)?,
             Action::UpdateAll(tickets) => self.update_all(Some(tickets.into_iter().collect()))?,
             Action::AutoUpdate(enabled) => {
                 self.config.submit(vec![ConfigEdit::new(

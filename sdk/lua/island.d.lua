@@ -102,7 +102,7 @@
 ---@field value number # 0..1，自动显示整数百分比。
 
 ---@class IslandFrame
----@field w? number|"fill"|"fit" # "fill" shares remaining width. "fit" stops flexible children from stretching the container.
+---@field w? number|"fill"|"fit" # "fill" shares remaining width. "fit" stops flexible children from stretching the container. On the sole Compact Slot root, it also shrinks the capsule to content (0.4.2+).
 ---@field h? number
 ---@field min_w? number # 含 padding 的外框下限，非负 DIP；空间不足时以 Slot 为准。
 ---@field max_w? number # 非负 DIP，不得小于 min_w。
@@ -315,6 +315,7 @@
 ---@field ttl? number # Banner queue deadline in seconds from the first enqueue.
 ---@field accent? IslandColor
 ---@field view? IslandViews|fun(): IslandViews # Replaces the complete view; supply both compact and expanded.
+---@field on_click? fun() # 0.4.2；点击提醒本体或键盘激活时执行，不由子控件、关闭或超时触发。
 ---@field on_end? fun(reason: AlertEndReason) # Dismiss and unload do not invoke this callback.
 
 ---@class IslandFeedbackSpec
@@ -353,6 +354,10 @@
 ---@field group string # 未分组时为空串
 ---@field tag string # 无标签时为空串
 ---@field texts string[] # 按 Windows 提供的顺序，可能为空
+---@field avatar? string # 0.4.2；通知头像的本地图片字节，可用于 ui.image({bytes = item.avatar}, opts)
+---@field has_inline_image boolean # 0.4.2；是否含非头像的正文图片。
+---@field activation? table<string, string> # 0.4.2；指定的协议分类标记，键为小写，值保留大小写。
+---@field activate? fun(): true|nil # 0.4.2；在岛上控件或提醒本体的操作回调内请求原通知的主操作。Windows 接受请求时返回 true。
 
 ---@class IslandNotificationBatch
 ---@field sources table<string, IslandNotificationStatus> # 当前匹配的来源；空表表示未配置或已撤销。
@@ -360,7 +365,7 @@
 ---@field updated IslandNotification[]
 ---@field removed string[] # 已退出本订阅的 id，不含正文。
 
----@alias IslandNotificationFilter {source: string}|{fallback: true}
+---@alias IslandNotificationFilter {source: string, default_enabled?: boolean, activation_keys?: string[], activation_origins?: string[]}|{fallback: true}
 
 ---@class IslandNotifications
 ---@field key string # 配置 notification_sources 用的插件身份键
@@ -586,6 +591,10 @@ island = {}
 ---Registers callbacks on the plugin thread. Mount runs only while its preference page is selected.
 ---@param spec IslandPreferences
 function island.preferences(spec) end
+
+---Open this plugin's settings from a control action or Alert on_click (host 0.4.2+).
+---Shares one request per user action with notification activation. Returns immediately.
+function island.open_settings() end
 
 ---Returns real Activity/Alert views without publishing them. Return nil for an unsupported Channel.
 ---@param callback IslandPreviewCallback

@@ -106,6 +106,8 @@ pub enum Action {
     /// 只确认本次列表中的更新票据，服务端逐项复核。
     UpdateAll(Vec<String>),
     AutoUpdate(bool),
+    /// 仅确认当前发现结果中的新装票据，不能用于更新或选源。
+    InstallSelected(Vec<String>),
 }
 
 impl Action {

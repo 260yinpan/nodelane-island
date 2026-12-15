@@ -71,7 +71,9 @@ variants!(
     About,
     Import(path),
     Channel(id),
-    Diagnostic(id)
+    Diagnostic(id),
+    Settings(id),
+    Welcome
 );
 variants!(
     Command,
@@ -87,6 +89,7 @@ variants!(
     Channel(id, edit),
     VisibleChannels(ids),
     TestAlert(id),
+    Inspect(id),
     Select(id),
     Action { session, event },
     Setting { plugin, key, value },
@@ -309,7 +312,8 @@ variants!(
     Install(ticket),
     Uninstall(id),
     UpdateAll(tickets),
-    AutoUpdate(enabled)
+    AutoUpdate(enabled),
+    InstallSelected(tickets)
 );
 
 variants!(

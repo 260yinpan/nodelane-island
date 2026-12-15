@@ -4,6 +4,7 @@ $id = "IslandSetupTest$([guid]::NewGuid().ToString('N'))"
 $root = Join-Path ([IO.Path]::GetTempPath()) $id
 $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
 $source = [IO.File]::ReadAllText("$PSScriptRoot\island.iss")
+$source = $source.Replace('{userappdata}\Island', '{src}\Roaming').Replace('{localappdata}\Island', '{src}\Local')
 $links = 'link', 'Local\packages\link'
 
 # 只复用脚本函数，初始化时测试后立即退出。路径均相对临时 EXE，凭据只测目标名，不访问凭据库。
@@ -27,7 +28,12 @@ begin
     and not PluginTarget(Origin + ':demo:', 'Test-key-')
     and not PluginTarget('Test-publisher:cli:ed25519', 'Test-key-')
     and not PluginTarget('Test-key-neighbor:cli:slot', 'Test-key-')
-    and ClearFolder('{src}\Roaming', False) and ClearFolder('{src}\Local', True)
+    and ClearFolder('{src}\Roaming', False) and not FirstInstall
+    and ClearFolder('{src}\Local', True) and FirstInstall
+    and CreateDir(ExpandConstant('{src}\Local\state')) and not FirstInstall
+    and ClearFolder('{src}\Local', True) and FirstInstall
+    and SaveStringToFile(ExpandConstant('{src}\Roaming\config.toml'), 'test', False)
+    and not FirstInstall and ClearFolder('{src}\Roaming', False)
     and not ClearFolder('{src}\Ambiguous', True)
     and not PlainDirectory(ExpandConstant('{src}\link\shadow'))
     and not ClearFolder('{src}\link', True) then

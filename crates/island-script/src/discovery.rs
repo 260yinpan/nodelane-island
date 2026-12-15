@@ -74,7 +74,7 @@ pub struct Discovery {
     pub scale: IslandScale,
     pub reduced_motion: ReducedMotionPolicy,
     pub fullscreen_hide: bool,
-    pub(crate) notification_sources: crate::notifications::Grants,
+    pub(crate) notification_sources: Option<crate::notifications::Grants>,
     pub(crate) notification_error_line: Option<usize>,
     /// 快捷键单独校验，错误不阻断其他偏好和插件发现。
     pub hotkey: Result<HotkeyConfig, DiscoveryError>,

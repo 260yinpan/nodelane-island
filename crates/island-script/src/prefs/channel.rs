@@ -226,9 +226,13 @@ pub(crate) struct PreviewSlot {
 }
 
 impl PreviewSlot {
-    fn timer_signaled(&self) -> bool {
-        // SAFETY: Observing the owned manual-reset timer with a zero wait never consumes it.
-        unsafe { WaitForSingleObject(HANDLE(self.timer.as_raw_handle()), 0) == WAIT_OBJECT_0 }
+    fn expired(&self) -> bool {
+        // Windows 计时器可能略早于 Instant 到点；调用方已判超时的排队预览不能再进入 Lua。
+        // SAFETY: 零等待只检查本槽持有的手动复位计时器，不消耗信号。
+        Instant::now() >= self.deadline
+            || unsafe {
+                WaitForSingleObject(HANDLE(self.timer.as_raw_handle()), 0) == WAIT_OBJECT_0
+            }
     }
 
     fn running(&self) -> bool {
@@ -261,7 +265,7 @@ impl PreviewSlot {
 
     pub(crate) fn complete(&self, result: PreviewOutcome) {
         let mut outcome = self.outcome.lock().expect("preview reply lock");
-        if outcome.is_none() && Instant::now() < self.deadline {
+        if outcome.is_none() && !self.expired() {
             *outcome = Some(if self.running() {
                 result
             } else {
@@ -336,7 +340,7 @@ impl PendingPreview {
             Err(PreviewUnavailable::NotRunning)
         } else if let Some(result) = outcome.take() {
             result
-        } else if Instant::now() >= self.slot.deadline || self.slot.timer_signaled() {
+        } else if self.slot.expired() {
             Err(PreviewUnavailable::TimedOut)
         } else {
             return None;
@@ -376,7 +380,7 @@ impl PreviewJob {
             return false;
         };
         if slot.running() {
-            return Instant::now() < slot.deadline;
+            return !slot.expired();
         }
         // Retirement can revoke the generation just after pop and before the inbox drains.
         slot.complete(Err(PreviewUnavailable::NotRunning));

@@ -134,22 +134,24 @@ impl Config {
     }
 
     // 通知路由独立校验。无效项不继承旧授权，也不阻断其他来源和插件的装卸。
-    pub(super) fn notification_sources(&self) -> (crate::notifications::Grants, Option<usize>) {
+    pub(super) fn notification_sources(
+        &self,
+    ) -> (Option<crate::notifications::Grants>, Option<usize>) {
         let mut grants = crate::notifications::Grants::new();
         let Some(item) = &self.notification_sources else {
-            return (grants, None);
+            return (Some(grants), None);
         };
         let line = |v: &Item| line_at(&self.source, 1, v.span().map_or(0, |s| s.start));
         let Some(table) = item.as_table_like() else {
-            return (grants, Some(line(item)));
+            return (None, Some(line(item)));
         };
         let mut first_error = None;
         for (key, value) in table.iter() {
+            let sources = grants.entry(key.into()).or_default();
             let Some(names) = value.as_array() else {
                 first_error.get_or_insert_with(|| line(value));
                 continue;
             };
-            let sources = grants.entry(key.into()).or_default();
             for name in names {
                 if let Some(s) = name
                     .as_str()
@@ -161,7 +163,7 @@ impl Config {
                 }
             }
         }
-        (grants, first_error)
+        (Some(grants), first_error)
     }
 
     pub(super) fn explicitly_disabled(&self, id: &str) -> bool {

@@ -123,7 +123,7 @@ pub fn lock_file(path: &Path) -> Result<Option<(File, u64)>, Error> {
     Ok(Some((file, meta.len())))
 }
 
-pub(super) fn read_file(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, Error> {
+pub(crate) fn read_file(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, Error> {
     let Some((file, size)) = lock_file(path)? else {
         return Ok(None);
     };

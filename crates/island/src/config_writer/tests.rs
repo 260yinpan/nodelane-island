@@ -442,7 +442,20 @@ fn notification_grants_never_replay_an_old_source_list() -> Result<()> {
     let f = Fixture::new()?;
     let path = f.config();
     let writer = ConfigWriter::start(path.clone(), thresholds, |_, _| {}, |_| {})?;
-    let toggle = |on| writer.notification_source("p".into(), "Mail".into(), on);
+    let toggle = |on| {
+        writer.notification_source(
+            "p".into(),
+            "Mail".into(),
+            on,
+            vec!["Mail".into(), "Chat".into()],
+        )
+    };
+    toggle(false)?;
+    let saved: Table = fs::read_to_string(&path)?.parse()?;
+    assert_eq!(
+        saved["notification_sources"]["p"],
+        Value::from(vec!["Chat"])
+    );
     fs::write(&path, "[notification_sources]\np=['Chat']")?;
     // 锁定文件使授权失败；之后外部撤销 Chat，不能在下次写盘时补写旧数组。
     let pinned = File::options().read(true).share_mode(3).open(&path)?;

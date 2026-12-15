@@ -5,8 +5,10 @@ mod files;
 mod manifest;
 mod store;
 
+pub(crate) use files::read_file as read_limited;
 pub use files::{lock_directory, lock_file};
 pub use manifest::{verify_manifest, verify_token};
+pub use store::public_https_url;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use island_core::{activity::HOST_ALERT_CHANNEL, prefs::PluginIcon};
@@ -358,7 +360,7 @@ pub fn extract(bytes: &[u8], expected: &Verified, dest: &Path) -> Result<(), Err
     files::install(plugin, dest)
 }
 
-/// `fetch` 负责匿名 HTTPS 请求、解析后的公网地址检查、禁用跳转和下载限额。
+/// `fetch` 负责匿名 HTTPS 请求、禁用跳转和下载限额。
 pub fn pack(
     input: &Path,
     seed: &[u8; 32],

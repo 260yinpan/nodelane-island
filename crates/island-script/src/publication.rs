@@ -1,5 +1,6 @@
 //! Publication state owned by a single plugin thread.
 use crate::{
+    host::{HostAction, HostActions},
     mailbox::{Sender, TRANSIENT_PREFIX, next_revision},
     ui::{self, Action, Actions},
 };
@@ -239,6 +240,7 @@ struct Alert {
     ttl: Duration,
     accent: Option<Color>,
     view: Option<AlertView>,
+    on_click: Option<Function>,
     on_end: Option<Function>,
 }
 
@@ -251,6 +253,7 @@ impl Default for Alert {
             ttl: DEFAULT_ALERT_TTL,
             accent: None,
             view: None,
+            on_click: None,
             on_end: None,
         }
     }
@@ -274,6 +277,7 @@ impl Alert {
                 ));
             }
         };
+        self.on_click = spec.get::<Option<Function>>("on_click")?.or(self.on_click);
         self.on_end = spec.get::<Option<Function>>("on_end")?.or(self.on_end);
         Ok(self)
     }
@@ -289,6 +293,7 @@ impl Alert {
         let snapshot = AlertSnapshot {
             id: id.clone(),
             revision: self.revision,
+            clickable: self.on_click.is_some(),
             channel: self.channel.clone(),
             duration: self.duration,
             ttl: self.ttl,
@@ -320,6 +325,7 @@ pub(crate) struct Publications {
     activities: Rc<Registry<Activity>>,
     transients: Rc<Registry<Transient>>,
     alerts: Rc<Registry<Alert>>,
+    pub(crate) user_action: Rc<Cell<bool>>,
 }
 
 impl Publications {
@@ -362,9 +368,17 @@ impl Publications {
             Owner::Overflow(_) | Owner::Inbox => None,
         };
         if let Some(callback) = callback {
-            callback.call::<()>(args)?;
+            self.invoke(callback, args)?;
         }
         Ok(())
+    }
+
+    fn invoke(&self, callback: Function, args: impl mlua::IntoLuaMulti) -> Result<()> {
+        // 仅限岛上用户操作，回调报错也要收回，避免后台唤起窗口。
+        self.user_action.set(true);
+        let result = callback.call(args);
+        self.user_action.set(false);
+        result
     }
 
     pub(crate) fn transient_expanded(&self, id: &ActivityId) -> Result<()> {
@@ -389,7 +403,7 @@ impl Publications {
     }
 
     pub(crate) fn ended(&self, id: &AlertId, revision: u64, reason: AlertEndReason) -> Result<()> {
-        let on_end = {
+        let (on_click, on_end) = {
             let mut alerts = self.alerts.live.borrow_mut();
             let Entry::Occupied(entry) = alerts.entry(id.clone()) else {
                 return Ok(());
@@ -397,32 +411,55 @@ impl Publications {
             if entry.get().borrow().spec.revision != revision {
                 return Ok(());
             }
-            entry.remove().borrow().spec.on_end.clone()
+            let alert = entry.remove();
+            let spec = &mut alert.borrow_mut().spec;
+            (spec.on_click.take(), spec.on_end.take())
         };
+        // 普通错误仍回传结束；原生异常必须立即停代，不能再调用 Lua。
+        let result = on_click
+            .filter(|_| reason == AlertEndReason::Activated)
+            .map_or(Ok(()), |click| self.invoke(click, ()));
+        if result.as_ref().is_err_and(crate::pump::native_exception) {
+            return result;
+        }
         if let Some(on_end) = on_end {
             on_end.call::<()>(match reason {
                 AlertEndReason::Timeout => "timeout",
-                AlertEndReason::User => "user",
+                AlertEndReason::User | AlertEndReason::Activated => "user",
                 AlertEndReason::Preempted => "preempted",
                 AlertEndReason::Suppressed => "suppressed",
                 AlertEndReason::Expired => "expired",
             })?;
         }
-        Ok(())
+        result
     }
 }
 
 pub(crate) fn install(
     lua: &Lua,
     island: &Table,
-    plugin: &str,
     out: Sender,
+    host_actions: HostActions,
 ) -> Result<Publications> {
+    let user_action = Rc::new(Cell::new(false));
+    let allowed = user_action.clone();
+    let state = out.state();
+    island.set(
+        "open_settings",
+        lua.create_function(move |_, ()| {
+            if allowed.replace(false)
+                && state.is_active()
+                && let Some(open) = host_actions.get()
+            {
+                open(HostAction::Settings(state.plugin.as_str().into()));
+            }
+            Ok(())
+        })?,
+    )?;
     let activities = Registry::new(out.clone());
     let transients = Registry::new(out.clone());
     let alerts = Registry::new(out);
     let registry = Rc::downgrade(&activities);
-    let activity_plugin = plugin.to_owned();
     island.set(
         "activity",
         lua.create_function(move |lua, spec: Table| {
@@ -430,7 +467,7 @@ pub(crate) fn install(
                 .upgrade()
                 .ok_or_else(|| Error::runtime("plugin unloaded"))?;
             let id = ActivityId::new(
-                &activity_plugin,
+                &registry.out.state.plugin,
                 spec.get::<Option<String>>("id")?
                     .as_deref()
                     .unwrap_or("main"),
@@ -447,7 +484,6 @@ pub(crate) fn install(
     )?;
 
     let registry = Rc::downgrade(&transients);
-    let transient_plugin = plugin.to_owned();
     island.set(
         "transient",
         lua.create_function(move |_, spec: Table| {
@@ -455,7 +491,7 @@ pub(crate) fn install(
                 .upgrade()
                 .ok_or_else(|| Error::runtime("plugin unloaded"))?;
             let id = ActivityId::new(
-                &transient_plugin,
+                &registry.out.state.plugin,
                 &format!("{TRANSIENT_PREFIX}{}", next_revision()),
             );
             let transient = Transient {
@@ -478,7 +514,6 @@ pub(crate) fn install(
     )?;
 
     let registry = Rc::downgrade(&alerts);
-    let alert_plugin = plugin.to_owned();
     let sequence = Cell::new(0_u64);
     island.set(
         "alert",
@@ -486,12 +521,13 @@ pub(crate) fn install(
             let registry = registry
                 .upgrade()
                 .ok_or_else(|| Error::runtime("plugin unloaded"))?;
+            let plugin = &registry.out.state.plugin;
             let id = match spec.get::<Option<String>>("id")? {
-                Some(id) => AlertId::new(&alert_plugin, &id),
+                Some(id) => AlertId::new(plugin, &id),
                 None => loop {
                     let n = sequence.get() + 1;
                     sequence.set(n);
-                    let id = AlertId::new(&alert_plugin, &format!("alert-{n}"));
+                    let id = AlertId::new(plugin, &format!("alert-{n}"));
                     if !registry.live.borrow().contains_key(&id) {
                         break id;
                     }
@@ -506,5 +542,6 @@ pub(crate) fn install(
         activities,
         transients,
         alerts,
+        user_action,
     })
 }

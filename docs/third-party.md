@@ -20,7 +20,7 @@
 - `spdx 0.13.8` 随附 Apache-2.0 和[标识符、例外表的来源](https://github.com/EmbarkStudios/spdx/blob/40df589f5cab505d1efa4fd07649ce283fdbc8e6/src/identifiers.rs#L1-L13)（SPDX License List 3.29.0）。仅启用默认特性；启用 `text` 或 `detection` 时脚本要求重新审计，避免依赖图不变却多带许可全文或检测代码。
 - `zip 9.9.0`（MIT）使用 `deflate-flate2-zlib-rs`。保留 `zlib-rs` 的 Zlib 原文和 AVX2 实现的来源说明；`constant_time_eq` 随附 CC0 与 MIT-0 原文。
 - `ring 0.17.14` 的 `git.dirty` 为 `true`，按[锁定发布包](https://crates.io/api/v1/crates/ring/0.17.14/download)核对 Apache-2.0 **及** ISC。除根目录三份许可外，另收录 `once_cell`、`slice.rs`、`third_party/fiat` 的声明及 Rust、C、头文件和汇编生成器署名。`untrusted` 的源码署名年份也不同于根许可。
-- `ureq 3.6.0` 启用 `native-tls-no-default`，Windows 使用 `native-tls` → `schannel` 和系统根证书。发行图含 `rustls-pki-types`，不含 `rustls`、`webpki-roots` 或 OpenSSL 包。另收录 `schannel` 的 Microsoft、`der` 的 humantime 和 `base64ct` 的 Sc00bz 声明。
+- `ureq 3.6.0` 启用 `native-tls-no-default` 和内置 `socks-proxy`，Windows 使用 `native-tls` → `schannel` 和系统根证书。发行图含 `rustls-pki-types`，不含 `rustls`、`webpki-roots` 或 OpenSSL 包。另收录 `schannel` 的 Microsoft、`der` 的 humantime 和 `base64ct` 的 Sc00bz 声明。
 - `native-tls 0.2.18` 清单声明 `MIT OR Apache-2.0`；[README](https://github.com/rust-native-tls/rust-native-tls/blob/3cf1877ee86814168255db6d73fbefc127211c1c/README.md#L101-L107) 另提 BSD-like 部分，但发布包未标明对应文件或给出独立 BSD 条款。保留这段原文和两份随附许可，具体适用范围待上游确认。
 
 脚本校验已审计输入的 SHA-256，缺件或变化会在写入前失败。先排除缓存不全和子模块版本错误；升级时复核变更包的许可、源码内声明、资源与源码交付要求，再更新脚本中的输入指纹。发行文件或内嵌资源变化也须复核，依赖图无法发现手工复制的文件。

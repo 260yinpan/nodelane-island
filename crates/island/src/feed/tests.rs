@@ -245,6 +245,32 @@ fn https_starts_with_tls_on_loopback_too() -> Result<()> {
 }
 
 #[test]
+fn only_anonymous_downloads_follow_the_environment_proxy() -> Result<()> {
+    const CHILD: &str = "ISLAND_TEST_ENV_PROXY";
+    if std::env::var_os(CHILD).is_some() {
+        let (base, _requests) = server(|base| vec![reply(200, &index(base)), reply(201, "")]);
+        Feed::connect(&base)?.publish(b"pkg", "publisher")?;
+        assert!(screenshot("https://img.example.invalid/1.png?v=2").is_err());
+        return Ok(());
+    }
+    // 只在子进程设置代理。拒绝隧道即可验证目标，不必安装测试证书或访问外网。
+    let (proxy, requests) = server(|_| vec![reply(502, "")]);
+    let child = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", thread::current().name().unwrap()])
+        .env(CHILD, "1")
+        .env_remove("ALL_PROXY")
+        .env_remove("HTTP_PROXY")
+        .env_remove("NO_PROXY")
+        .env("HTTPS_PROXY", proxy)
+        .output()?;
+    assert!(child.status.success());
+    let (headers, _) = requests.try_recv()?;
+    assert!(headers.starts_with("CONNECT img.example.invalid:443 HTTP/1.1\r\n"));
+    assert!(!headers.to_ascii_lowercase().contains("x-nuget-apikey"));
+    Ok(())
+}
+
+#[test]
 fn screenshot_never_connects_to_loopback() -> Result<()> {
     let trap = TcpListener::bind("127.0.0.1:0")?;
     let port = trap.local_addr()?.port();

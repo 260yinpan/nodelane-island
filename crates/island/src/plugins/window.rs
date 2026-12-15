@@ -78,7 +78,7 @@ impl Backend for Unavailable {
     fn command(&mut self, command: Command) -> Result<(), String> {
         match command {
             Command::Resume => self.controls.set_paused(false),
-            Command::Select(_) => Ok(()),
+            Command::Inspect(_) | Command::Select(_) => Ok(()),
             Command::Open(open) if matches!(self.mode, tray::Mode::Installed) => {
                 open_location(open, None)
             }
@@ -131,6 +131,7 @@ struct Window {
     _hotkey: Box<dyn Send>,
     state: Snapshot,
     selected: Option<Arc<str>>,
+    inspecting: bool,
     generation: Option<u64>,
     session: Option<PrefsSession>,
     sequence: u64,
@@ -156,6 +157,7 @@ impl Window {
             diagnostics,
             _hotkey: Box::new(hotkey),
             selected: None,
+            inspecting: false,
             generation: None,
             session: None,
             sequence: 0,
@@ -229,7 +231,8 @@ impl Window {
                 // 配置落盘和路由更新之间有间隔；已受理的策略变更立即撤销该渠道旧试发。
                 self.trial.take_if(|trial| trial.channel == id);
             }
-            Command::Select(plugin) => self.select(plugin),
+            Command::Inspect(id) => self.select(Some(id), true),
+            Command::Select(plugin) => self.select(plugin, false),
             Command::Action { session, event } => {
                 runtime.writable()?;
                 ensure!(
@@ -289,6 +292,12 @@ impl Drop for Window {
 }
 
 impl Backend for Window {
+    fn welcome_activated(&self) {
+        if let Ok(Some(dir)) = super::update::installation() {
+            super::consume_welcome(dir);
+        }
+    }
+
     fn snapshot(&mut self) -> Snapshot {
         if let Some(snapshot) = self.diagnostics.try_take(self.selected.as_deref()) {
             self.update(snapshot);

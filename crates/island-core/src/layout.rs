@@ -1428,6 +1428,11 @@ pub fn compact(
     let mut m = Measure::new(text, None, anchor);
     let leading = m.root(views.compact_leading.as_ref(), Slot::CompactLeading, 132.);
     let trailing = m.root(views.compact_trailing.as_ref(), Slot::CompactTrailing, 132.);
+    // 单 Slot 按迁移前的声明判断，展开时只检查该根是否还有内容。
+    let fit = (views.compact_leading.is_none() || views.compact_trailing.is_none())
+        && leading.as_ref().or(trailing.as_ref()).is_some_and(|n| {
+            n.view.common.frame.width == Width::Fit && n.max.width > 0. && n.max.height > 0.
+        });
     let slot_width = |n: Option<&Node<'_>>| n.map_or(0., |n| n.max.width.min(132.));
     let lw = slot_width(leading.as_ref());
     let rw = slot_width(trailing.as_ref());
@@ -1441,7 +1446,7 @@ pub fn compact(
         .map_or(12., |n| edge_padding(n, false));
     let (left, right, gap, min, max, height) = match kind {
         CompactKind::Single => {
-            let min = if anchor.is_some() {
+            let min = if anchor.is_some() || fit {
                 34.
             } else if leading.is_none() && trailing.is_none() {
                 216.
@@ -1466,18 +1471,24 @@ pub fn compact(
     };
     let width = (left + lw + gap + rw + right).max(min).min(max);
     let room = (width - left - gap - right).max(0.);
+    // 遇到胶囊或单元的宽度下限，只平分多出的空白，保留两端各自的光学边距。
+    let inset = if fit {
+        (room - lw - rw).max(0.) * 0.5
+    } else {
+        0.
+    };
     let slot_w = |w: f32, other: f32| w.min((room - other.min(room * 0.5)).max(0.));
     let mut out = blank(Size::new(width, height), height * 0.5);
     let tw = slot_w(rw, lw);
     m.slot(
         leading,
-        Rect::new(left, (height - 24.) * 0.5, slot_w(lw, rw), 24.),
+        Rect::new(left + inset, (height - 24.) * 0.5, slot_w(lw, rw), 24.),
         Align::Start,
         &mut out,
     );
     m.slot(
         trailing,
-        Rect::new(width - right - tw, (height - 24.) * 0.5, tw, 24.),
+        Rect::new(width - right - tw - inset, (height - 24.) * 0.5, tw, 24.),
         Align::End,
         &mut out,
     );

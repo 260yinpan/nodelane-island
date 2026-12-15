@@ -1,6 +1,7 @@
 use crate::{
     GenerationState, PluginEvent, PluginSpec,
     discovery::settings_table,
+    host::HostActions,
     mailbox::{Sender, diagnostic_banner},
     native,
     prefs::{ConfigWriter, Preferences},
@@ -72,6 +73,7 @@ pub(crate) struct Worker {
     out: Sender,
     callback_alerted: Cell<bool>,
     config_writer: ConfigWriter,
+    host_actions: HostActions,
 }
 
 impl Worker {
@@ -81,12 +83,18 @@ impl Worker {
         ));
     }
 
-    pub fn new(state: Arc<GenerationState>, out: Sender, config_writer: ConfigWriter) -> Self {
+    pub fn new(
+        state: Arc<GenerationState>,
+        out: Sender,
+        config_writer: ConfigWriter,
+        host_actions: HostActions,
+    ) -> Self {
         Self {
             state,
             out,
             callback_alerted: Cell::new(false),
             config_writer,
+            host_actions,
         }
     }
 
@@ -178,7 +186,8 @@ impl Worker {
         let subs =
             Subscriptions::install(lua, &island, self.state.clone(), spec.notification_key())?;
         island.set("ui", ui::install(lua, source_dir, self.state.handle)?)?;
-        let publications = publication::install(lua, &island, &spec.id, self.out.clone())?;
+        let publications =
+            publication::install(lua, &island, self.out.clone(), self.host_actions.clone())?;
         let script = spec.script.clone();
         let name = format!("@{}", spec.source.display());
         let prefs = Preferences::install(
@@ -406,11 +415,13 @@ impl Pump<'_> {
                 && let Some(batch) = state.notifications.take((state.handle, id))
             {
                 // 插件可能用通知正文抛错；原生异常仍走停代路径。
-                self.worker.call(|| match f.call(batch.table(self.lua)?) {
-                    Err(e) if !native_exception(&e) => {
-                        Err(mlua::Error::runtime("系统通知回调失败"))
+                self.worker.call(|| {
+                    match f.call(batch.table(self.lua, &self.publications.user_action)?) {
+                        Err(e) if !native_exception(&e) => {
+                            Err(mlua::Error::runtime("系统通知回调失败"))
+                        }
+                        result => result,
                     }
-                    result => result,
                 })?;
             }
         }

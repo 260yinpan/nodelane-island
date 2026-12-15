@@ -1,8 +1,10 @@
 //! 实验性 Windows 后端：WNF 只唤醒工作线程，内容来自指定 AUMID 的 WinRT 快照。
-use super::{Items, Toast, snapshot};
+use super::{Activation, Items, Toast, snapshot};
 use std::{
     collections::BTreeMap,
     ffi::c_void,
+    os::windows::fs::MetadataExt,
+    path::{Component, Path, Prefix},
     sync::{
         Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -10,12 +12,20 @@ use std::{
     },
 };
 use windows::{
+    Data::Xml::Dom::XmlDocument,
     UI::Notifications::{
         Management::{UserNotificationListener, UserNotificationListenerAccessStatus},
         ToastNotificationManager,
     },
-    Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress},
-    core::{HSTRING, s, w},
+    Win32::{
+        Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, GetDriveTypeW},
+        System::LibraryLoader::{GetModuleHandleW, GetProcAddress},
+        UI::{
+            Shell::{SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW, ShellExecuteExW},
+            WindowsAndMessaging::SW_SHOWNORMAL,
+        },
+    },
+    core::{HSTRING, PCWSTR, s, w},
 };
 
 // 普通 EXE 在无包身份时可能无法注册 NotificationChanged。按需解析，缺少导出不影响宿主启动。
@@ -106,29 +116,159 @@ impl Drop for Signal {
     }
 }
 
-fn history(source: &str) -> windows::core::Result<Vec<Toast>> {
+fn avatar_source(xml: &XmlDocument) -> Option<String> {
+    // 只取头像位或圆形图，不把消息中的插图、横幅或操作图标当成联系人。
+    [
+        "/toast/visual/binding/image[@placement='appLogoOverride']/@src",
+        "/toast/visual/binding/image[@hint-crop='circle' or starts-with(../@template,'ToastImageAndText')]/@src",
+    ].iter().find_map(|xpath| {
+        let node = xml.SelectSingleNode(&HSTRING::from(*xpath)).ok()?;
+        Some(node.InnerText().ok()?.to_string_lossy())
+    })
+}
+
+pub(super) fn avatar(src: &str) -> Option<Vec<u8>> {
+    let path = if Path::new(src).is_absolute() {
+        Path::new(src).to_owned()
+    } else {
+        let uri = url::Url::parse(src).ok()?;
+        if uri.scheme() != "file" {
+            return None;
+        }
+        uri.to_file_path().ok()?
+    };
+    // 通知里的路径不可信。拒绝 UNC、设备路径、映射网络盘和经目录联接的间接访问。
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return None;
+    };
+    let Prefix::Disk(drive) = prefix.kind() else {
+        return None;
+    };
+    let root = HSTRING::from(format!("{}:\\", drive as char));
+    // SAFETY: 盘符构成的绝对根目录在调用期间有效，3 为 DRIVE_FIXED。
+    if unsafe { GetDriveTypeW(&root) } != 3 {
+        return None;
+    }
+    for dir in path
+        .ancestors()
+        .skip(1)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        if dir.symlink_metadata().ok()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return None;
+        }
+    }
+    let bytes = crate::package::read_limited(&path, 1024 * 1024).ok()??;
+    image::guess_format(&bytes).ok()?;
+    Some(bytes)
+}
+
+pub(super) fn activate(uri: &str) -> bool {
+    let uri = HSTRING::from(uri);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_FLAG_NO_UI,
+        lpVerb: w!("open"),
+        lpFile: PCWSTR(uri.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    // SAFETY: 已匹配订阅入口的原始 URI 在调用期间有效，独立传给 Shell，不拼接命令行。
+    unsafe { ShellExecuteExW(&mut info).is_ok() }
+}
+
+fn activation(
+    xml: &XmlDocument,
+    filter: &Activation,
+) -> (BTreeMap<String, String>, Option<String>) {
+    let mut fields = BTreeMap::new();
+    // 只取整条通知的协议动作。附属按钮可能执行完全不同的操作。
+    if filter.keys.is_empty() && filter.origins.is_empty() {
+        return (fields, None);
+    }
+    let Ok(raw) = xml
+        .SelectSingleNode(&HSTRING::from("/toast[@activationType='protocol']/@launch"))
+        .and_then(|node| node.InnerText())
+    else {
+        return (fields, None);
+    };
+    let raw = raw.to_string_lossy();
+    if !filter.keys.is_empty()
+        && let Ok(uri) = url::Url::parse(&raw)
+        && let Some(query) = uri.query()
+    {
+        for pair in query.split(['&', ';']) {
+            if let Some((k, v)) = pair.split_once('=')
+                && super::marker(v)
+                && let Some(key) = filter.keys.iter().find(|name| name.eq_ignore_ascii_case(k))
+            {
+                fields.insert(key.clone(), v.to_owned());
+            }
+        }
+    }
+    // 直接匹配原文，防止路径规范化改变目标。查询串按原样交给注册的协议处理程序。
+    let base = raw.split(['?', '#']).next().unwrap_or_default();
+    let origin = base.strip_suffix('/').unwrap_or(base);
+    // 指定了目标包的通知不能交给默认处理程序。
+    let allowed = filter
+        .origins
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(origin))
+        && xml
+            .SelectSingleNode(&HSTRING::from(
+                "/toast/@protocolActivationTargetApplicationPfn",
+            ))
+            .is_err()
+        && !raw.contains(['"', '\\'])
+        && !raw.chars().any(|c| c.is_control() || c.is_whitespace());
+    (fields, allowed.then_some(raw))
+}
+
+pub(super) fn toast(
+    source: &str,
+    group: String,
+    tag: String,
+    xml: &XmlDocument,
+    filter: &Activation,
+) -> windows::core::Result<Toast> {
+    let nodes = xml.GetElementsByTagName(&HSTRING::from("text"))?;
+    let mut texts = Vec::new();
+    for j in 0..nodes.Length()? {
+        texts.push(nodes.Item(j)?.InnerText()?.to_string_lossy());
+    }
+    let inline = "/toast/visual/binding[not(starts-with(@template,'ToastImageAndText'))]/image[not(@placement) and not(@hint-crop='circle')]";
+    let (activation, launch) = activation(xml, filter);
+    Ok(Toast {
+        source: source.into(),
+        group,
+        tag,
+        texts,
+        avatar: avatar_source(xml),
+        has_inline_image: xml.SelectSingleNode(&HSTRING::from(inline)).is_ok(),
+        activation,
+        launch,
+    })
+}
+
+fn history(source: &str, filter: &Activation) -> windows::core::Result<Vec<Toast>> {
     let history = ToastNotificationManager::History()?.GetHistoryWithId(&HSTRING::from(source))?;
     let mut rows = Vec::new();
     for i in 0..history.Size()? {
-        let toast = history.GetAt(i)?;
-        let nodes = toast
-            .Content()?
-            .GetElementsByTagName(&HSTRING::from("text"))?;
-        let mut texts = Vec::new();
-        for j in 0..nodes.Length()? {
-            texts.push(nodes.Item(j)?.InnerText()?.to_string_lossy());
-        }
-        rows.push(Toast {
-            source: source.into(),
-            group: toast.Group()?.to_string_lossy(),
-            tag: toast.Tag()?.to_string_lossy(),
-            texts,
-        });
+        let entry = history.GetAt(i)?;
+        rows.push(toast(
+            source,
+            entry.Group()?.to_string_lossy(),
+            entry.Tag()?.to_string_lossy(),
+            &entry.Content()?,
+            filter,
+        )?);
     }
     Ok(rows)
 }
 
-pub(super) fn read(source: &str) -> Result<Items, &'static str> {
+pub(super) fn read(source: &str, filter: &Activation) -> Result<Items, &'static str> {
     let listener = UserNotificationListener::Current().map_err(|_| "unavailable")?;
     let allowed = || match listener.GetAccessStatus() {
         Ok(UserNotificationListenerAccessStatus::Allowed) => Ok(()),
@@ -136,7 +276,7 @@ pub(super) fn read(source: &str) -> Result<Items, &'static str> {
         Err(_) => Err("unavailable"),
     };
     allowed()?;
-    let rows = history(source);
+    let rows = history(source, filter);
     // 读取失败也复核：若用户刚撤销系统权限，其他来源的待发内容也应清空。
     allowed()?;
     rows.map(snapshot).map_err(|_| "unavailable")

@@ -110,7 +110,7 @@ fn directory_metadata_assets_and_native_modules_round_trip() {
     fs::write(
         sidecar.join("screenshots.json"),
         r#"[
-        {"url":"https://img.example.org/1.png","alt":"第一张"},
+        {"url":"https://img.example.org/1.png?v=2&fit=cover","alt":"第一张"},
         {"url":"https://img.example.org/2.png","alt":"第二张"}
     ]"#,
     )
@@ -124,7 +124,7 @@ fn directory_metadata_assets_and_native_modules_round_trip() {
     assert_eq!(
         calls,
         [
-            "https://img.example.org/1.png",
+            "https://img.example.org/1.png?v=2&fit=cover",
             "https://img.example.org/2.png"
         ]
     );
@@ -149,6 +149,7 @@ fn directory_metadata_assets_and_native_modules_round_trip() {
     assert_eq!(r.icon.as_deref(), Some("Timer"));
     assert_eq!(r.min_host.as_deref(), Some("0.1.0"));
     assert_eq!(r.sha256, sha256(&member(&bytes, PLUGIN)));
+    assert_eq!(r.store.screenshots[0].url, calls[0]);
     assert_eq!(r.store.screenshots[0].alt, "第一张");
     assert_eq!(r.store.screenshots[1].sha256, sha256(&png(2)));
     let archive = ZipArchive::new(Cursor::new(&bytes)).unwrap();
@@ -296,6 +297,8 @@ fn rejects_local_or_invalid_screenshots_before_publication() {
     for url in [
         "http://img.example.org/1.png",
         "https://user:pass@img.example.org/",
+        "https://img.example.org/1.png?v=2#preview",
+        "https://img.example.org:0/1.png",
         "https://localhost./",
         "https://127.1/",
         "https://0x7f000001/",

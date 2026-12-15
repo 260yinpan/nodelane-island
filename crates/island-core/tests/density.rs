@@ -9,7 +9,7 @@ use island_core::{
     layout::{Monospace, Paint, Slot},
     scene::{Anchor, BlobId, Segment, SegmentKind},
     stage::{Gesture, Input},
-    view::{CanvasOp, Color, Rect, TextStyle, View},
+    view::{CanvasOp, Color, Rect, TextStyle, View, Width},
 };
 use std::time::Duration;
 
@@ -184,6 +184,51 @@ fn budgets_use_work_area_and_switch_to_density_only_when_full_width_exceeds_the_
     h.settle();
     assert_eq!(h.member(2).kind, SegmentKind::Minimal);
     assert_eq!(h.member(1).kind, SegmentKind::Compact);
+}
+
+#[test]
+fn fit_single_slots_keep_their_measured_contours_and_hits_when_grouped_and_detached() {
+    let mut h = Host::new(232.);
+    let fitted = |mut root: View| {
+        root.common.frame.width = Width::Fit;
+        ActivityViews {
+            compact_leading: Some(root),
+            ..Default::default()
+        }
+    };
+    let rings = View::hstack(6., vec![View::ring(0.5, None), View::ring(0.8, None)]);
+    h.publish_views(1, fitted(rings));
+    h.settle();
+    let dock = h.dock();
+    assert_eq!(dock.width, 62.);
+    assert_eq!(h.member(1).rect, dock);
+    let outside = Point::new(dock.x - 1., dock.midpoint().y);
+    assert!(h.stage.hit_test(outside).is_none());
+
+    // 等宽测量下每行 5 × 13 DIP，弹性子项不能把单元撑到 Slot 上限。
+    let row = |s| View::hstack(0., vec![View::text(s, TextStyle::Metric), View::spacer(0.)]);
+    let rates = View::vstack(0., vec![row("12K/s"), row("34K/s")]);
+    h.publish_views(2, fitted(rates));
+    h.settle();
+    assert_eq!(h.kinds(), [SegmentKind::Compact; 2]);
+    assert_eq!(h.dock().width, 153.);
+    let hit = |h: &Host, r: Rect| h.stage.hit_test(r.midpoint()).unwrap().owner;
+    for (rank, width) in [(1, 60.), (2, 81.)] {
+        let rect = h.member(rank).rect;
+        assert_eq!(rect.width, width);
+        assert_eq!(hit(&h, rect), Some(Owner::Activity(id(rank))));
+    }
+
+    h.input(Input::Restore(DetachedGroup {
+        members: vec![id(1)],
+        placement: Placement::clamped(0.5, 0.6),
+    }));
+    h.settle();
+    assert_eq!(h.dock().width, 89.);
+    let blobs = &h.stage.frame().blobs;
+    let rect = blobs.iter().find(|b| b.id != DOCK).unwrap().contour.rect();
+    assert_eq!(rect.width, 62.);
+    assert_eq!(hit(&h, rect), Some(Owner::Activity(id(1))));
 }
 
 #[test]

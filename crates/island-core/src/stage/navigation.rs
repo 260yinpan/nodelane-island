@@ -206,8 +206,10 @@ impl<M: TextMeasurer> Stage<M> {
                         ..hit.clone()
                     }),
             );
-            if slot.layout.pager.is_some() && !targets.iter().any(|h| self.page_focus(h)) {
-                // 只读页用展开体承接焦点，翻页键仍可用，回车不会误触固定 Slot 的动作。
+            // 只读翻页区和有主操作的提醒本体也能承接焦点。
+            if slot.layout.pager.is_some() && !targets.iter().any(|h| self.page_focus(h))
+                || hit.alert_action(&self.arbiter).is_some()
+            {
                 targets.push(hit);
                 return targets;
             }
@@ -301,6 +303,9 @@ impl<M: TextMeasurer> Stage<M> {
     // 只在选取或重新解析焦点时构建读屏名称，避免逐帧格式化和朗读活动正文。
     fn focus_navigation(&mut self, focus: Hit) {
         let name: Option<Arc<str>> = match (focus.blob, focus.owner.as_ref(), &self.selector) {
+            (_, Some(Owner::Alert(id)), _) if focus.alert_action(&self.arbiter).is_some() => {
+                Some(format!("打开{}提醒", self.arbiter.plugin_name(&id.plugin)).into())
+            }
             (BlobId::Anchor(Anchor::Dock), Some(Owner::Overflow(_)), _) => Some("更多活动".into()),
             (BlobId::Anchor(Anchor::Dock), Some(Owner::Inbox), _) => {
                 Some(format!("待阅提醒，{} 条", self.arbiter.inbox.len()).into())
@@ -458,7 +463,7 @@ impl<M: TextMeasurer> Stage<M> {
                 }
             }
             NavigationKey::Enter | NavigationKey::Space => {
-                if !ready() {
+                if !ready() || !self.alert_ready(&nav.focus) {
                     return;
                 }
                 let hit = nav.focus.clone();

@@ -54,6 +54,48 @@ fn button(owner: Owner, views: &ActivityViews, index: usize) -> StageEvent {
 }
 
 #[test]
+fn open_settings_is_scoped_to_one_control_action_even_after_a_callback_error() {
+    let f = Fixture::new();
+    f.plugin(
+        "guide",
+        r#"
+        local ui, fail = island.ui, true
+        island.on("presentation", function()
+            island.open_settings()
+            island.activity {id="ack"}
+        end)
+        island.activity {view=function()
+            return {expanded={trailing=ui.button(ui.text("设置"), function()
+                if fail then fail=false; error("retry") end
+                island.open_settings("other")
+                island.open_settings()
+                island.activity {id="done"}
+            end)}}
+        end}
+        "#,
+    );
+    let host = f.start();
+    let a = activity(&host);
+    let (tx, rx) = std::sync::mpsc::channel();
+    assert!(
+        host.router()
+            .set_host_action_handler(move |action| tx.send(action).unwrap())
+    );
+    let click = button(Owner::Activity(a.id.clone()), &a.views, 0);
+    assert!(host.route(click.clone()));
+    assert!(text(&alert(&host).views.expanded.center).contains("retry"));
+    assert!(host.send("guide", PluginEvent::Presentation(a.id.id, None)));
+    assert_eq!(activity(&host).id, ActivityId::new("guide", "ack"));
+    assert!(rx.try_recv().is_err());
+    assert!(host.route(click));
+    assert_eq!(activity(&host).id, ActivityId::new("guide", "done"));
+    assert!(
+        matches!(rx.try_recv().unwrap(), island_script::HostAction::Settings(id) if &*id == "guide")
+    );
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
 fn activity_shallow_merges_state_and_dispatches_only_to_live_buttons_and_handles() {
     let f = Fixture::new();
     f.plugin("pages", r#"
@@ -825,10 +867,11 @@ fn each_alert_reports_its_end_reason_once_to_the_latest_callback() {
     f.plugin(
         "reasons",
         r#"
-        for i = 1, 5 do
+        for i = 1, 6 do
             local label = island.ui.text(tostring(i))
             local a = island.alert {
                 view = {compact = {leading = label}, expanded = {center = label}},
+                on_click = function() island.activity {id = "clicked"} end,
                 duration = -1, ttl = -2, on_end = function() error("replaced callback") end,
             }
             a:update {on_end = function(reason)
@@ -854,17 +897,21 @@ fn each_alert_reports_its_end_reason_once_to_the_latest_callback() {
             other => panic!("unexpected startup command {other:?}"),
         }
     }
-    assert_eq!(published.len(), 5, "anonymous Alert ids must be distinct");
+    assert_eq!(published.len(), 6, "anonymous Alert ids must be distinct");
     let reasons = [
         (AlertEndReason::Timeout, "timeout"),
         (AlertEndReason::User, "user"),
         (AlertEndReason::Preempted, "preempted"),
         (AlertEndReason::Suppressed, "suppressed"),
         (AlertEndReason::Expired, "expired"),
+        (AlertEndReason::Activated, "user"),
     ];
     for ((id, revision), (reason, expected)) in published.into_iter().zip(reasons) {
         let ended = StageEvent::AlertEnded(id, revision, reason);
         assert!(host.route(ended.clone()));
+        if reason == AlertEndReason::Activated {
+            assert_eq!(activity(&host).id, ActivityId::new("reasons", "clicked"));
+        }
         assert_eq!(activity(&host).id, ActivityId::new("reasons", expected));
         host.route(ended);
     }

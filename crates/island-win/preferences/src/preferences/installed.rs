@@ -79,11 +79,10 @@ impl Panel {
                     return;
                 }
                 let _ = panel.update(cx, |p, cx| {
-                    if !p.commit_fields(w, cx) {
+                    if !p.commit_fields(w, cx) || !p.set_diagnostics(i == diagnostics, cx) {
                         return;
                     }
                     if let Some(detail) = &mut p.detail {
-                        detail.diagnostics = i == diagnostics;
                         detail.tab = rendered
                             .as_ref()
                             .and_then(|page| page.tabs.get(i))

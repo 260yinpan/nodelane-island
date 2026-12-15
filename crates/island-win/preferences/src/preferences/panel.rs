@@ -15,7 +15,7 @@ use gpui_component::{
 use island_core::{
     activity::ChannelId,
     prefs::{
-        store::Action,
+        store::{Action, Status},
         window::{AppUpdate, Open},
     },
 };
@@ -87,6 +87,16 @@ impl Panel {
     ) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        // 慢源可能在返回前后移除原按钮。焦点路径消失后，仅接管仍指向它的焦点。
+        cx.on_focus_lost(window, |p, w, cx| {
+            if p.plugin_focus
+                .as_ref()
+                .is_some_and(|(_, f)| f.is_focused(w))
+            {
+                p.focus.focus(w, cx);
+            }
+        })
+        .detach();
         cx.observe_keystrokes(|_, event, w, cx| {
             if event.keystroke.key == "tab" {
                 w.dispatch_action(Box::<Reveal>::default(), cx);
@@ -253,7 +263,10 @@ impl Panel {
             cx.notify();
         }
         if let Some(action) = request {
-            if matches!(action, Action::Install(_) | Action::UpdateAll(_)) {
+            if matches!(
+                action,
+                Action::Install(_) | Action::InstallSelected(_) | Action::UpdateAll(_)
+            ) {
                 // 全局提示只跟随本次安装；其他票据的错误仍由各自的卡片展示。
                 self.install_error = None;
             }
@@ -423,11 +436,14 @@ impl Panel {
             if !self.pending_actions() {
                 self.submitted.clear();
             }
-            if self.leaving.is_some()
+            if let Some(leave) = self.leaving
                 && !self.pending_actions()
-                && let Some(leave) = self.leaving.take()
             {
-                self.finish_leave(leave, w, cx);
+                self.leaving = None;
+                // 直达借用返回态等回执。留到末尾按最新目标和草稿重新路由，不能先撤销会话。
+                if self.target.is_none() || !matches!(leave, Leave::Back) {
+                    self.finish_leave(leave, w, cx);
+                }
             }
             if let Some((_, action)) = delivered
                 && accepted
@@ -474,6 +490,17 @@ impl Panel {
                         None
                     }
                     Action::RemoveSource(_) => Some("已移除插件源".into()),
+                    // 部分失败时保留底栏和卡片错误，不能用完成通知盖过重试提示。
+                    Action::InstallSelected(tickets)
+                        if tickets.iter().all(|t| {
+                            catalog.items.iter().any(|i| {
+                                i.ticket == *t && i.status == Status::Installed && i.error.is_none()
+                            })
+                        }) =>
+                    {
+                        self.skip_welcome(w, cx);
+                        Some(format!("已安装 {} 个插件", tickets.len()))
+                    }
                     Action::UpdateAll(tickets)
                         if tickets
                             .iter()
@@ -695,7 +722,8 @@ impl Render for Panel {
             .child(viewport("page", &self.scroll, body))
             .when_some(notification, |d, bar| {
                 d.child(row().justify_center().pb(space::LG).child(bar))
-            });
+            })
+            .children(self.welcome_bar(pad, cx));
         row()
             .size_full()
             .gap_0()

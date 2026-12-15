@@ -1,4 +1,4 @@
-//! 宿主只同步用户逐项授权的 Windows 通知。业务解析、Channel 和发布留给插件。
+//! 宿主按生效的来源同步 Windows 通知。业务解析、Channel 和发布留给插件。
 #[cfg(test)]
 mod tests;
 mod windows;
@@ -6,7 +6,9 @@ mod windows;
 use crate::{GenerationState, PluginEvent, package::sha256, pump::Apartment};
 use mlua::{Lua, Table};
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
+    rc::Rc,
     sync::{
         Arc, Mutex, Weak,
         mpsc::{self, SyncSender},
@@ -23,11 +25,44 @@ pub(crate) fn valid_source(name: &str) -> bool {
     !name.is_empty() && name.trim() == name && !name.contains(['*', '\0'])
 }
 
+pub(crate) fn marker(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+#[derive(Default)]
+pub(crate) struct Activation {
+    pub keys: Vec<String>,
+    pub origins: Vec<String>,
+}
+
+pub(crate) fn valid_origin(s: &str) -> bool {
+    // 只允许明确的应用协议和主机名；不能把盘符、文件、网页或任意路径当入口。
+    let Some((scheme, host)) = s.split_once("://") else {
+        return false;
+    };
+    scheme.len() > 1
+        && !matches!(
+            scheme,
+            "file" | "http" | "https" | "ftp" | "shell" | "ws" | "wss"
+        )
+        && !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        && url::Url::parse(s).is_ok_and(|uri| uri.scheme() == scheme)
+}
+
 struct Toast {
     source: String,
     group: String,
     tag: String,
     texts: Vec<String>,
+    avatar: Option<String>,
+    has_inline_image: bool,
+    activation: BTreeMap<String, String>,
+    launch: Option<String>,
 }
 
 // 首次读取只保留指纹；同组同标签是原位替换。无标签项用内容和重数区分，不能依赖返回顺序。
@@ -37,7 +72,14 @@ fn snapshot(rows: Vec<Toast>) -> Items {
     let mut items = Items::new();
     let mut counts = BTreeMap::new();
     for row in rows {
-        let digest = sha256(&serde_json::to_vec(&row.texts).expect("字符串数组"));
+        let content = (
+            &row.texts,
+            &row.avatar,
+            row.has_inline_image,
+            &row.activation,
+            &row.launch,
+        );
+        let digest = sha256(&serde_json::to_vec(&content).expect("通知内容"));
         let anonymous = row.tag.is_empty().then_some(&digest);
         let key = sha256(
             &serde_json::to_vec(&(&row.source, &row.group, &row.tag, anonymous)).expect("字符串键"),
@@ -77,41 +119,54 @@ impl Feed {
         self.baseline
             .retain(|id, hash| items.get(id).is_some_and(|(h, _)| h == hash));
         items.retain(|id, _| !self.baseline.contains_key(id));
-        if items.len() == self.live.len()
-            && items
-                .iter()
-                .all(|(id, (hash, _))| self.live.get(id).is_some_and(|(h, _)| h == hash))
-        {
-            return false;
+        // 复用未变项的实例。撤回再出现即使内容相同也属于新实例，旧动作不应复活。
+        let mut changed = items.len() != self.live.len();
+        for (id, (hash, row)) in &mut items {
+            if let Some((old, previous)) = self.live.get(id)
+                && old == hash
+            {
+                *row = previous.clone();
+            } else {
+                changed = true;
+            }
         }
         self.live = items;
-        true
+        changed
     }
 }
 
-#[derive(PartialEq)]
 struct Seen {
     sources: Statuses,
-    items: Digests,
+    items: BTreeMap<String, Weak<Toast>>,
 }
 
 struct Watch {
     generation: Weak<GenerationState>,
     key: String,
     source: Option<String>,
+    default_enabled: bool,
+    activation: Arc<Activation>,
     seen: Option<Seen>,
 }
 
 impl Watch {
-    fn sources<'a>(&'a self, grants: &'a Grants) -> impl Iterator<Item = &'a String> {
-        grants
-            .get(&self.key)
+    fn sources<'a>(&'a self, grants: Option<&'a Grants>) -> impl Iterator<Item = &'a String> {
+        // 未配置才用插件声明的默认值。显式空数组表示全关，配置不可读时也不接收。
+        let selected = grants.and_then(|g| g.get(&self.key));
+        let default = self.default_enabled && grants.is_some() && selected.is_none();
+        selected
             .into_iter()
             .flatten()
             .filter(|s| self.source.as_ref().is_none_or(|wanted| wanted == *s))
+            .chain(self.source.iter().filter(move |_| default))
     }
 
-    fn statuses(&self, id: Id, grants: &Grants, feeds: &BTreeMap<String, Feed>) -> Statuses {
+    fn statuses(
+        &self,
+        id: Id,
+        grants: Option<&Grants>,
+        feeds: &BTreeMap<String, Feed>,
+    ) -> Statuses {
         self.sources(grants)
             .map(|s| {
                 let feed = &feeds[s];
@@ -134,7 +189,7 @@ impl Watch {
 
 #[derive(Default)]
 struct Registry {
-    grants: Grants,
+    grants: Option<Grants>,
     watches: BTreeMap<Id, Watch>,
     feeds: BTreeMap<String, Feed>,
     revision: u64,
@@ -157,19 +212,23 @@ pub(crate) struct Hub(Mutex<Registry>);
 
 impl Hub {
     // 偏好只展示插件主动订阅的具体来源，通用订阅不能用来枚举应用。
-    pub fn choices(&self, handle: u64) -> BTreeMap<String, bool> {
+    pub fn choices(&self, handle: u64) -> (BTreeMap<String, bool>, Vec<String>) {
         let r = self.0.lock().expect("通知订阅");
-        r.watches
-            .range((handle, 0)..=(handle, u64::MAX))
-            .filter_map(|(_, w)| {
-                let source = w.source.as_ref()?;
-                let enabled = r.grants.get(&w.key).is_some_and(|s| s.contains(source));
-                Some((source.clone(), enabled))
-            })
-            .collect()
+        let mut choices = BTreeMap::new();
+        let mut defaults = BTreeSet::new();
+        for (_, w) in r.watches.range((handle, 0)..=(handle, u64::MAX)) {
+            if let Some(source) = &w.source {
+                let enabled = w.sources(r.grants.as_ref()).next().is_some();
+                *choices.entry(source.clone()).or_default() |= enabled;
+                if w.default_enabled {
+                    defaults.insert(source.clone());
+                }
+            }
+        }
+        (choices, defaults.into_iter().collect())
     }
 
-    pub fn configure(self: &Arc<Self>, grants: Grants) {
+    pub fn configure(self: &Arc<Self>, grants: Option<Grants>) {
         let mut r = self.0.lock().expect("通知订阅");
         if r.grants != grants {
             r.grants = grants;
@@ -183,6 +242,8 @@ impl Hub {
         id: u64,
         key: String,
         source: Option<String>,
+        default_enabled: bool,
+        activation: Activation,
     ) {
         let mut r = self.0.lock().expect("通知订阅");
         if state.is_active() {
@@ -192,6 +253,8 @@ impl Hub {
                     generation: Arc::downgrade(state),
                     key,
                     source,
+                    default_enabled,
+                    activation: Arc::new(activation),
                     seen: None,
                 },
             );
@@ -216,7 +279,7 @@ impl Hub {
         let mut feeds = BTreeMap::new();
         let mut changed = false;
         for (&id, watch) in order {
-            for source in watch.sources(&r.grants) {
+            for source in watch.sources(r.grants.as_ref()) {
                 feeds.entry(source.clone()).or_insert_with(|| {
                     if let Some(feed) = r.feeds.remove(source).filter(|f| f.owner == id) {
                         return feed;
@@ -233,7 +296,7 @@ impl Hub {
             if watch
                 .seen
                 .as_ref()
-                .is_none_or(|seen| seen.sources != watch.statuses(id, &r.grants, &feeds))
+                .is_none_or(|seen| seen.sources != watch.statuses(id, r.grants.as_ref(), &feeds))
             {
                 watch.notify();
             }
@@ -277,7 +340,7 @@ impl Hub {
         }
     }
 
-    fn scan(&self, read: impl Fn(&str) -> Result<Items, &'static str>) -> bool {
+    fn scan(&self, read: impl Fn(&str, &Activation) -> Result<Items, &'static str>) -> bool {
         let mut r = self.0.lock().expect("通知订阅");
         if r.feeds.is_empty() {
             r.wake = None;
@@ -285,9 +348,10 @@ impl Hub {
         }
         let revision = r.revision;
         for source in r.feeds.keys().cloned().collect::<Vec<_>>() {
+            let activation = r.watches[&r.feeds[&source].owner].activation.clone();
             // WinRT 调用期间不持锁。重配或换代时废弃在途结果，由合并信号再读。
             drop(r);
-            let result = read(&source);
+            let result = read(&source, &activation);
             r = self.0.lock().expect("通知订阅");
             if let Err("denied") = result {
                 r.invalidate("denied");
@@ -316,25 +380,32 @@ impl Hub {
         } = &mut *registry;
         let watch = watches.get_mut(&id)?;
         let mut next = Seen {
-            sources: watch.statuses(id, grants, feeds),
-            items: Digests::new(),
+            sources: watch.statuses(id, grants.as_ref(), feeds),
+            items: BTreeMap::new(),
         };
         let mut batch = Batch::default();
         for (source, &status) in &next.sources {
             if status != "ready" {
                 continue;
             }
-            for (key, (hash, row)) in &feeds[source].live {
-                next.items.insert(key.clone(), hash.clone());
+            for (key, (_, row)) in &feeds[source].live {
+                let current = Arc::downgrade(row);
                 match watch.seen.as_ref().and_then(|s| s.items.get(key)) {
                     None => batch.added.push((key.clone(), row.clone())),
-                    Some(old) if old != hash => batch.updated.push((key.clone(), row.clone())),
+                    Some(old) if !old.ptr_eq(&current) => {
+                        batch.updated.push((key.clone(), row.clone()))
+                    }
                     _ => (),
                 }
+                next.items.insert(key.clone(), current);
             }
         }
         if let Some(last) = &watch.seen {
-            if last == &next {
+            if last.sources == next.sources
+                && last.items.len() == next.items.len()
+                && batch.added.is_empty()
+                && batch.updated.is_empty()
+            {
                 return None;
             }
             batch.removed.extend(
@@ -359,7 +430,7 @@ pub(crate) struct Batch {
 }
 
 impl Batch {
-    pub fn table(self, lua: &Lua) -> mlua::Result<Table> {
+    pub fn table(self, lua: &Lua, user_action: &Rc<Cell<bool>>) -> mlua::Result<Table> {
         let batch = lua.create_table()?;
         batch.set("sources", self.sources)?;
         batch.set("removed", self.removed)?;
@@ -371,6 +442,33 @@ impl Batch {
                 item.set("source", row.source.as_str())?;
                 item.set("tag", row.tag.as_str())?;
                 item.set("group", row.group.as_str())?;
+                item.set("has_inline_image", row.has_inline_image)?;
+                if !row.activation.is_empty() {
+                    let markers = row.activation.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+                    item.set("activation", lua.create_table_from(markers)?)?;
+                }
+                if row.launch.is_some() {
+                    // 闭包不延长通知的寿命；失去来源、替换或撤回后无法取得原 URI。
+                    let target = Arc::downgrade(&row);
+                    let allowed = user_action.clone();
+                    item.set(
+                        "activate",
+                        lua.create_function(move |_, ()| {
+                            if allowed.replace(false)
+                                && let Some(row) = target.upgrade()
+                                && let Some(uri) = &row.launch
+                                && windows::activate(uri)
+                            {
+                                return Ok(Some(true));
+                            }
+                            Ok(None)
+                        })?,
+                    )?;
+                }
+                // 只在插件消费新增或替换时加载头像，建基线、重复唤醒和撤回不读图。
+                if let Some(bytes) = row.avatar.as_deref().and_then(windows::avatar) {
+                    item.set("avatar", lua.create_string(bytes)?)?;
+                }
                 item.set(
                     "texts",
                     lua.create_sequence_from(row.texts.iter().map(String::as_str))?,

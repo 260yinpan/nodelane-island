@@ -80,7 +80,17 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
         Arc::make_mut(&mut s.store).error = None;
     }
     match command {
+        Command::Inspect(id) => {
+            if s.detail.as_ref() != Some(id) {
+                s.detail = Some(id.clone());
+                s.session = None;
+                s.actions_pending = false;
+            }
+        }
         Command::Select(id) => {
+            if s.detail == *id && s.session.is_some() {
+                return;
+            }
             s.actions_pending = false;
             s.detail.clone_from(id);
             s.session = id
@@ -333,10 +343,58 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
                 store.sources.push(source.clone());
             }
         }
+        Command::Store(Action::Discover(_)) if s.plugins.is_empty() && s.store.items.is_empty() => {
+            let store = Arc::make_mut(&mut s.store);
+            if store.sources.is_empty() {
+                let url = "https://example.org/v3/index.json".to_owned();
+                store.offline.insert(url.clone(), "无法连接插件源".into());
+                store.sources.push(Source {
+                    name: "主站".into(),
+                    url,
+                    enabled: true,
+                });
+                return;
+            }
+            store.offline.clear();
+            store.items = catalog().store.items.clone();
+            for item in &mut store.items {
+                item.installed = None;
+                item.status = Status::Install;
+            }
+        }
         Command::Store(Action::Discover(query)) if !query.is_empty() => {
             Arc::make_mut(&mut s.store)
                 .items
                 .retain(|i| i.name.contains(query));
+        }
+        Command::Store(Action::InstallSelected(tickets)) => {
+            let store = Arc::make_mut(&mut s.store);
+            for item in &mut store.items {
+                if !tickets.contains(&item.ticket) {
+                    continue;
+                }
+                // 专注时钟首次下载失败，重试才能成功。
+                if item.id == "clock" && item.error.is_none() {
+                    item.error = Some("下载失败，请稍后重试".into());
+                } else {
+                    item.error = None;
+                    item.installed = Some(item.version.clone());
+                    item.status = Status::Installed;
+                    store.managed.insert(item.id.clone());
+                }
+            }
+            s.plugins = catalog()
+                .plugins
+                .iter()
+                .filter_map(|p| {
+                    let item = store.items.iter().find(|i| i.id == p.id.as_ref())?;
+                    let version = item.installed.clone()?;
+                    Some(Plugin {
+                        version,
+                        ..p.clone()
+                    })
+                })
+                .collect();
         }
         Command::Store(Action::Install(ticket)) => {
             let store = Arc::make_mut(&mut s.store);

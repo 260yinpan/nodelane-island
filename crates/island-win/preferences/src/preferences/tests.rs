@@ -103,8 +103,8 @@ fn type_input(prefs: &Preferences, text: &'static str) {
 }
 
 pub(super) fn action(prefs: &Preferences, name: &'static str) {
-    let receipt = drive(prefs, move |p, _, cx| {
-        let serial = p.post(
+    receipt(prefs, move |p, cx| {
+        p.post(
             Command::Action {
                 session: p.snapshot.session.as_ref().unwrap().id,
                 event: PrefsActionEvent {
@@ -113,7 +113,16 @@ pub(super) fn action(prefs: &Preferences, name: &'static str) {
                 },
             },
             cx,
-        )?;
+        )
+    });
+}
+
+fn receipt(
+    prefs: &Preferences,
+    serial: impl FnOnce(&mut Panel, &mut Context<Panel>) -> Option<u64> + Send + 'static,
+) {
+    let receipt = drive(prefs, move |p, _, cx| {
+        let serial = serial(p, cx)?;
         // 连续两帧可能都早于后台回执。先等对应快照，再按新布局点击或截图。
         let (tx, rx) = mpsc::channel();
         let mut done = Some(tx);
@@ -131,6 +140,12 @@ pub(super) fn action(prefs: &Preferences, name: &'static str) {
         rx.recv_timeout(Duration::from_secs(5)).expect("动作未回执");
     }
     settle(prefs);
+}
+
+fn store_receipt(prefs: &Preferences) {
+    receipt(prefs, |p, _| {
+        p.store_request.as_ref().map(|(serial, _)| *serial)
+    });
 }
 
 fn down(x: f32, y: f32) -> PlatformInput {
@@ -232,8 +247,15 @@ pub(super) fn window(target: Target) -> (Preferences, mpsc::Receiver<Command>) {
 
 fn gated_window(target: Target, gate: Arc<Mutex<()>>) -> (Preferences, mpsc::Receiver<Command>) {
     let (tx, rx) = mpsc::channel();
-    let prefs =
-        Preferences::new(move || Box::new(Fixture(data::catalog(), tx.clone(), gate.clone())));
+    let welcome = target == Target::Welcome;
+    let prefs = Preferences::new(move || {
+        let snapshot = if welcome {
+            Snapshot::default()
+        } else {
+            data::catalog()
+        };
+        Box::new(Fixture(snapshot, tx.clone(), gate.clone()))
+    });
     prefs.open(target).unwrap();
     drive(&prefs, |p, w, cx| {
         w.resize(gpui::size(px(1100.), px(740.)));
@@ -364,6 +386,24 @@ fn plugins() {
         .detail
         .as_ref()
         .is_some_and(|d| d.diagnostics)));
+    rx.try_iter().for_each(drop);
+    for _ in 0..2 {
+        prefs.open(Target::Settings("timer".into())).unwrap();
+        settle(&prefs);
+        assert!(drive(&prefs, |p, _, _| p
+            .detail
+            .as_ref()
+            .is_some_and(|d| !d.diagnostics && &*d.id == "timer")));
+    }
+    prefs.open(Target::Diagnostic("timer".into())).unwrap();
+    settle(&prefs);
+    let commands: Vec<_> = rx
+        .try_iter()
+        .filter(|c| matches!(c, Command::Select(_) | Command::Inspect(_)))
+        .collect();
+    assert!(
+        matches!(&commands[..], [Command::Select(Some(a)), Command::Inspect(b)] if &**a == "timer" && a == b)
+    );
     keypress(&prefs, "escape");
     click(&prefs, 400., 102.);
     shot(&prefs, "discover");
@@ -496,6 +536,296 @@ fn plugins() {
 }
 
 #[test]
+#[ignore = "私有桌面检查发现卡片与商店详情直达插件设置"]
+fn discover_open() {
+    use island_core::prefs::{SettingSpec, SettingType, SettingsSchema};
+
+    let (tx, rx) = mpsc::channel();
+    let prefs = Preferences::new(move || {
+        let mut snapshot = data::catalog();
+        let music = Arc::make_mut(&mut snapshot.plugins)
+            .iter_mut()
+            .find(|p| &*p.id == "music")
+            .unwrap();
+        music.schema = SettingsSchema::new(vec![(
+            "show_album_art".into(),
+            SettingSpec {
+                label: "显示专辑封面".into(),
+                default: SettingValue::Bool(true),
+                kind: SettingType::Toggle,
+                description: None,
+                group: None,
+            },
+        )])
+        .unwrap();
+        music.settings = music.schema.defaults();
+        Box::new(Fixture(snapshot, tx.clone(), Arc::default()))
+    });
+    prefs.open(Target::Home).unwrap();
+    drive(&prefs, |p, w, cx| {
+        w.resize(layout::DEFAULT);
+        p.colors = Colors::new(false, None);
+        p.colors.apply(cx);
+        cx.notify();
+    });
+    settle(&prefs);
+    click(&prefs, 86., 124.);
+    click(&prefs, 400., 102.);
+    shot(&prefs, "discover-after");
+    let on_card = |p: &mut Panel, w: &mut Window, _: &mut Context<Panel>| {
+        p.detail.is_none()
+            && !p.market.open()
+            && p.plugin_focus
+                .as_ref()
+                .is_some_and(|(_, f)| f.is_focused(w) && f.is_rendered(w))
+    };
+    for drawer in [false, true] {
+        if drawer {
+            click(&prefs, 885., 188.);
+            shot(&prefs, "discover-detail");
+            assert!(drive(&prefs, |p, _, _| p.market.open()));
+        }
+        rx.try_iter().for_each(drop);
+        if drawer {
+            click(&prefs, 1045., 704.);
+        } else {
+            click(&prefs, 1025., 301.);
+        }
+        assert!(drive(&prefs, |p, _, _| !p.market.open()
+            && p.detail
+                .as_ref()
+                .is_some_and(|d| !d.diagnostics && &*d.id == "music")));
+        let commands: Vec<_> = rx
+            .try_iter()
+            .filter(|c| !matches!(c, Command::Store(Action::Visible(_))))
+            .collect();
+        assert!(
+            matches!(commands.as_slice(), [Command::Select(Some(id))] if !drawer && &**id == "music")
+                || matches!(commands.as_slice(), [Command::Store(Action::CloseDetail), Command::Select(Some(id))] if drawer && &**id == "music")
+        );
+        if drawer {
+            shot(&prefs, "discover-settings");
+            click(&prefs, 1032., 180.);
+            assert!(matches!(
+                rx.recv_timeout(Duration::from_secs(2)),
+                Ok(Command::Setting { plugin, key, value: Some(SettingValue::Bool(false)) })
+                    if &*plugin == "music" && key == "show_album_art"
+            ));
+        }
+        keypress(&prefs, "escape");
+        assert!(drive(&prefs, on_card));
+    }
+    drive(&prefs, |p, w, cx| {
+        w.resize(layout::MIN);
+        p.scroll.set_offset(point(px(0.), px(-10000.)));
+        cx.notify();
+    });
+    shot(&prefs, "discover-open-compact");
+    let offset = drive(&prefs, |p, _, _| p.scroll.offset());
+    click(&prefs, 314., 430.);
+    assert!(drive(&prefs, |p, _, _| p
+        .detail
+        .as_ref()
+        .is_some_and(|d| &*d.id == "calendar")));
+    keypress(&prefs, "escape");
+    assert_eq!(drive(&prefs, |p, _, _| p.scroll.offset()), offset);
+    drive(&prefs, |_, w, _| w.resize(layout::DEFAULT));
+    settle(&prefs);
+    click(&prefs, 783., 102.);
+    keypress(&prefs, "down");
+    keypress(&prefs, "enter");
+    store_receipt(&prefs);
+    click(&prefs, 942., 102.);
+    type_input(&prefs, "正在播放");
+    keypress(&prefs, "enter");
+    store_receipt(&prefs);
+    click(&prefs, 450., 300.);
+    assert!(drive(&prefs, |p, _, _| p
+        .detail
+        .as_ref()
+        .is_some_and(|d| &*d.id == "music")));
+    click(&prefs, 243., 55.);
+    shot(&prefs, "discover-return");
+    assert!(drive(&prefs, |p, _, _| p.detail.is_none()
+        && p.market.query.as_deref() == Some("正在播放")
+        && p.snapshot.store.filter.is_some()));
+    prefs.shutdown().unwrap();
+
+    // 本地能按 ID 命中，慢源只返回名称匹配项。两种回执顺序都不能让焦点留在消失的按钮上。
+    for back_first in [false, true] {
+        let gate = Arc::<Mutex<()>>::default();
+        let (prefs, _rx) = gated_window(Target::Home, gate.clone());
+        click(&prefs, 86., 124.);
+        click(&prefs, 400., 102.);
+        store_receipt(&prefs);
+        receipt(&prefs, |p, cx| {
+            p.post(Command::Enable("music".into(), false), cx)
+        });
+        click(&prefs, 942., 102.);
+        type_input(&prefs, "music");
+        let hold = gate.lock().unwrap();
+        keypress(&prefs, "enter");
+        click(&prefs, 450., 300.);
+        let opened = drive(&prefs, |p, _, _| {
+            p.store_busy() && p.detail.as_ref().is_some_and(|d| &*d.id == "music")
+        });
+        if back_first {
+            keypress(&prefs, "escape");
+        }
+        let restored = !back_first || drive(&prefs, on_card);
+        drop(hold);
+        assert!(opened && restored);
+        store_receipt(&prefs);
+        if !back_first {
+            keypress(&prefs, "escape");
+        }
+        assert!(drive(&prefs, |p, w, _| p.detail.is_none()
+            && p.snapshot.store.items.is_empty()
+            && p.focus.is_focused(w)));
+        keypress(&prefs, "tab");
+        assert!(drive(&prefs, |p, w, cx| w
+            .focused(cx)
+            .is_some_and(|f| f.is_rendered(w) && f != p.focus)));
+        prefs.shutdown().unwrap();
+    }
+}
+
+fn checked_tickets(prefs: &Preferences) -> Vec<String> {
+    drive(prefs, |p, _, _| p.market.welcome.clone()).expect("仍应处于首次选择")
+}
+
+#[test]
+#[ignore = "私有桌面检查离线跳过、搜索移除和票据失效"]
+fn welcome_skip() {
+    let (prefs, rx) = window(Target::Welcome);
+    store_receipt(&prefs);
+    click(&prefs, 910., 708.);
+    prefs.open(Target::Home).unwrap();
+    settle(&prefs);
+    assert!(drive(&prefs, |p, _, _| p.market.welcome.is_none()));
+    prefs.open(Target::Welcome).unwrap();
+    settle(&prefs);
+    store_receipt(&prefs);
+    click(&prefs, 450., 300.);
+    click(&prefs, 740., 300.);
+    click(&prefs, 946., 99.);
+    drive(&prefs, |_, w, cx| {
+        let input = w.focused_input(cx).unwrap().as_input().unwrap().clone();
+        input.update(cx, |s, cx| {
+            s.replace_and_mark_text_in_range(None, "zhuan", None, w, cx);
+        });
+    });
+    settle(&prefs);
+    assert_eq!(checked_tickets(&prefs), ["timer:1.2.0", "clock:1.2.0"]);
+    click(&prefs, 1010., 708.);
+    type_input(&prefs, "专注");
+    assert_eq!(checked_tickets(&prefs), ["clock:1.2.0"]);
+    // 同一个插件的发行票据已换，新版本不能自动续选。
+    drive(&prefs, |p, _, cx| {
+        let store = Arc::make_mut(&mut Arc::make_mut(&mut p.snapshot).store);
+        store.items[1].ticket = "clock:1.2.1".into();
+        cx.notify();
+    });
+    settle(&prefs);
+    click(&prefs, 1010., 708.);
+    assert!(checked_tickets(&prefs).is_empty());
+    click(&prefs, 946., 99.);
+    type_input(&prefs, "不存在");
+    shot(&prefs, "welcome-empty");
+    keypress(&prefs, "escape");
+    assert!(drive(&prefs, |p, _, _| p.market.welcome.is_none()));
+    prefs.shutdown().unwrap();
+    assert!(!rx.try_iter().any(|c| matches!(
+        c,
+        Command::Store(Action::Install(_) | Action::InstallSelected(_))
+    )));
+}
+
+#[test]
+#[ignore = "私有桌面检查首装多选、连击和部分失败重试"]
+fn welcome_install() {
+    let gate = Arc::<Mutex<()>>::default();
+    let hold = gate.lock().unwrap();
+    let (prefs, rx) = gated_window(Target::Welcome, gate.clone());
+    shot(&prefs, "welcome-loading");
+    drop(hold);
+    store_receipt(&prefs);
+    shot(&prefs, "welcome-offline");
+    assert!(matches!(rx.try_recv(), Ok(Command::Store(Action::Discover(q))) if q.is_empty()));
+    click(&prefs, 1040., 47.);
+    store_receipt(&prefs);
+    shot(&prefs, "welcome-unselected");
+    click(&prefs, 1010., 708.);
+    assert!(checked_tickets(&prefs).is_empty());
+    click(&prefs, 450., 300.);
+    click(&prefs, 640., 188.);
+    shot(&prefs, "welcome-detail");
+    assert!(drive(&prefs, |p, _, _| p.market.open()));
+    keypress(&prefs, "tab");
+    keypress(&prefs, "tab");
+    keypress(&prefs, "space");
+    keypress(&prefs, "escape");
+    shot(&prefs, "welcome-selected");
+    assert!(!drive(&prefs, |p, _, _| p.market.open()));
+    assert_eq!(checked_tickets(&prefs), ["timer:1.2.0", "clock:1.2.0"]);
+    assert!(!rx.try_iter().any(|c| matches!(
+        c,
+        Command::Store(Action::Install(_) | Action::InstallSelected(_))
+            | Command::Inspect(_)
+            | Command::Select(_)
+    )));
+    drive(&prefs, |_, w, _| w.resize(layout::MIN));
+    shot(&prefs, "welcome-compact");
+    let hold = gate.lock().unwrap();
+    click(&prefs, 595., 447.);
+    click(&prefs, 595., 447.);
+    drive(&prefs, |p, _, cx| {
+        let store = Arc::make_mut(&mut Arc::make_mut(&mut p.snapshot).store);
+        store.busy = true;
+        store.items[0].status = island_core::prefs::store::Status::Busy;
+        cx.notify();
+    });
+    shot(&prefs, "welcome-installing");
+    drop(hold);
+    store_receipt(&prefs);
+    drive(&prefs, |_, w, _| w.resize(layout::DEFAULT));
+    shot(&prefs, "welcome-partial");
+    // 商店安装回执先于运行时插件清单到达。
+    drive(&prefs, |p, _, cx| {
+        let snapshot = Arc::make_mut(&mut p.snapshot);
+        assert!(!snapshot.scanning);
+        snapshot.plugins = Arc::default();
+        cx.notify();
+    });
+    settle(&prefs);
+    click(&prefs, 450., 300.);
+    assert!(drive(&prefs, |p, _, _| p.error.is_none() && p.detail.is_none()));
+    assert_eq!(checked_tickets(&prefs), ["clock:1.2.0"]);
+    click(&prefs, 1010., 708.);
+    store_receipt(&prefs);
+    shot(&prefs, "welcome-complete");
+    assert!(drive(&prefs, |p, _, _| p.market.welcome.is_none()
+        && p.snapshot.store.managed.len() == 2));
+    let mut batches = rx.try_iter().filter_map(|c| match c {
+        Command::Store(Action::InstallSelected(t)) => Some(t),
+        _ => None,
+    });
+    assert_eq!(batches.next().unwrap(), ["timer:1.2.0", "clock:1.2.0"]);
+    assert_eq!(batches.next().unwrap(), ["clock:1.2.0"]);
+    assert!(batches.next().is_none());
+    click(&prefs, 717., 700.);
+    click(&prefs, 740., 300.);
+    idle(&prefs);
+    shot(&prefs, "welcome-settings");
+    assert!(drive(&prefs, |p, _, _| p
+        .snapshot
+        .session
+        .as_ref()
+        .is_some_and(|s| &*s.plugin == "clock")));
+    prefs.shutdown().unwrap();
+}
+
+#[test]
 #[ignore = "私有桌面检查双击插件包、筛选后更新与自动更新设置"]
 fn package_updates() {
     let path = PathBuf::from(r"C:\测试 目录\随手记.island");
@@ -530,12 +860,15 @@ fn package_updates() {
 #[test]
 #[ignore = "私有桌面检查放弃确认是否泄露输入"]
 fn draft() {
-    let (prefs, rx) = window(Target::Diagnostic("clock".into()));
+    let (prefs, rx) = window(Target::Settings("clock".into()));
     action(&prefs, "new");
     click(&prefs, 1035., 108.);
     shot(&prefs, "draft");
     click(&prefs, 400., 155.);
     type_input(&prefs, "draft");
+    prefs.open(Target::Settings("timer".into())).unwrap();
+    settle(&prefs);
+    assert!(drive(&prefs, |p, _, _| p.draft().is_some()));
     click(&prefs, 50., 37.);
     assert!(drive(&prefs, |_, w, cx| w.has_active_dialog(cx)));
     keypress(&prefs, "escape");
@@ -563,7 +896,7 @@ fn draft() {
         rx.recv_timeout(Duration::from_secs(2)),
         Ok(Command::Select(None))
     ));
-    prefs.open(Target::Diagnostic("clock".into())).unwrap();
+    prefs.open(Target::Settings("clock".into())).unwrap();
     settle(&prefs);
     action(&prefs, "broken");
     click(&prefs, 50., 37.);
@@ -580,7 +913,7 @@ fn draft() {
         rx.recv_timeout(Duration::from_secs(2)),
         Ok(Command::Select(None))
     ));
-    prefs.open(Target::Diagnostic("clock".into())).unwrap();
+    prefs.open(Target::Settings("clock".into())).unwrap();
     settle(&prefs);
     action(&prefs, "new");
     action(&prefs, "lock");
@@ -600,7 +933,7 @@ fn draft() {
 #[test]
 #[ignore = "私有桌面核对放弃确认期间的草稿重建"]
 fn discard_uses_the_current_close_action_only_for_the_confirmed_draft() {
-    let (prefs, rx) = window(Target::Diagnostic("clock".into()));
+    let (prefs, rx) = window(Target::Settings("clock".into()));
     for change in ["switch-account", "rename"] {
         action(&prefs, "notes");
         click(&prefs, 50., 37.);
@@ -623,10 +956,10 @@ fn discard_uses_the_current_close_action_only_for_the_confirmed_draft() {
 #[test]
 #[ignore = "私有桌面检查关窗等待中的二次唤起"]
 fn activation_during_close_waits_for_the_edit_and_opens_the_target() {
-    let (prefs, rx) = window(Target::Diagnostic("clock".into()));
+    let (prefs, rx) = window(Target::Settings("clock".into()));
     action(&prefs, "pending");
     assert!(!drive(&prefs, |p, w, cx| p.should_close(w, cx)));
-    prefs.open(Target::Diagnostic("timer".into())).unwrap();
+    prefs.open(Target::Settings("timer".into())).unwrap();
     settle(&prefs);
     assert!(drive(&prefs, |p, _, _| p.pending_actions()
         && p.detail.as_ref().is_some_and(|d| &*d.id == "clock")));
@@ -639,14 +972,30 @@ fn activation_during_close_waits_for_the_edit_and_opens_the_target() {
     assert!(drive(&prefs, |p, _, _| p
         .detail
         .as_ref()
-        .is_some_and(|d| d.diagnostics && &*d.id == "timer")));
+        .is_some_and(|d| !d.diagnostics && &*d.id == "timer")));
+}
+
+#[test]
+#[ignore = "私有桌面检查直达等待期间生成的草稿"]
+fn settings_request_preserves_a_draft_created_by_the_pending_action() {
+    let (prefs, rx) = window(Target::Settings("clock".into()));
+    action(&prefs, "pending");
+    prefs.open(Target::Settings("timer".into())).unwrap();
+    settle(&prefs);
+    rx.try_iter().for_each(drop);
+    action(&prefs, "notes");
+    action(&prefs, "done");
+    assert!(drive(&prefs, |p, _, _| p.draft().is_some()
+        && p.target.is_none()
+        && p.leaving.is_none()));
+    assert!(!rx.try_iter().any(|c| matches!(c, Command::Select(_))));
 }
 
 #[test]
 #[ignore = "私有桌面检查等待时的返回、关窗和外部直达"]
 fn slow_plugin() {
     let gate = Arc::<Mutex<()>>::default();
-    let (prefs, rx) = gated_window(Target::Diagnostic("clock".into()), gate.clone());
+    let (prefs, rx) = gated_window(Target::Settings("clock".into()), gate.clone());
     action(&prefs, "pending");
     action(&prefs, "pending");
     assert_eq!(

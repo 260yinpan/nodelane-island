@@ -68,14 +68,18 @@ impl Panel {
             ))
             .child(div().truncate().child(name.to_owned()))
         });
-        let install = self.install_button(item, cx).when(unresolved, |b| {
+        let install = if unresolved {
             let label = if item.installed.is_some() {
                 "更新"
             } else {
                 "安装"
             };
-            b.label(label).disabled(true)
-        });
+            ui::button("choose-source", label)
+                .disabled(true)
+                .into_any_element()
+        } else {
+            self.store_action(item, cx)
+        };
         let footer = column()
             .when_some(
                 item.error

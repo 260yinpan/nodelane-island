@@ -21,6 +21,9 @@ fn only_explicit_empty_or_signed_stable_is_valid() -> Result<()> {
     assert!(check(r#"{"schema":1,"channel":"stable"}"#).is_err());
     assert!(matches!(check(SIGNED)?, AppUpdate::Current));
     assert!(parse(SIGNED.as_bytes(), "1.0.0", PUBLIC_KEY).is_err());
+    // 截图允许 CDN 查询参数，安装包仍须在验签前逐字匹配规范地址。
+    let query = SIGNED.replace("-setup.exe", "-setup.exe?v=2");
+    assert!(matches!(check(&query), Err(e) if e.to_string().contains("安装包地址")));
     for (old, new) in [
         ("schema\":1", "schema\":2"),
         ("stable", "beta"),
