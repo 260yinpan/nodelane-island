@@ -513,6 +513,12 @@ impl Panel {
             ))
             .child(divider(c))
             .child(switch(
+                "鼠标移入时展开",
+                env.expand_on_hover,
+                Command::ExpandOnHover,
+            ))
+            .child(divider(c))
+            .child(switch(
                 "全屏时隐藏 NodeLane Island",
                 env.fullscreen_hide,
                 Command::FullscreenHide,

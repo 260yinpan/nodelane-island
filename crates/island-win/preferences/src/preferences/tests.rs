@@ -1159,6 +1159,13 @@ fn environment() {
     assert!(matches!(next(), Ok(Command::Scale(scale)) if scale.percent() == Some(75)));
     click(&prefs, 1030., 369.);
     assert!(matches!(next(), Ok(Command::IdleVisible(false))));
+    click(&prefs, 1030., 431.);
+    assert!(matches!(next(), Ok(Command::ExpandOnHover(true))));
+    drive(&prefs, |p, _, cx| {
+        p.scroll.set_offset(point(px(0.), px(-60.)));
+        cx.notify();
+    });
+    settle(&prefs);
     click(&prefs, 937., 727.);
     keypress(&prefs, "ctrl-f12");
     assert!(rx.try_recv().is_err());

@@ -275,6 +275,7 @@ impl Window {
             Command::DockPosition(position) => runtime.dock_position(position)?,
             Command::Scale(scale) => runtime.scale(scale)?,
             Command::IdleVisible(visible) => runtime.idle_visible(visible)?,
+            Command::ExpandOnHover(enabled) => runtime.expand_on_hover(enabled)?,
             Command::Motion(policy) => runtime.motion(policy)?,
             Command::FullscreenHide(hide) => runtime.fullscreen_hide(hide)?,
             Command::Autostart(enabled) => {

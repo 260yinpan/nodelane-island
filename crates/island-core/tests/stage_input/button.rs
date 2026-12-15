@@ -149,6 +149,29 @@ fn expire(h: &mut Host, ms: u64) -> Vec<StageEvent> {
 }
 
 #[test]
+fn cancelling_a_compact_hold_does_not_start_hover_expansion() {
+    let mut h = Host::new(false);
+    let mut a = snapshot("music", 1);
+    a.views.compact_leading = Some(action("+", repeat()).frame(Some(40.), Some(22.)));
+    h.upsert(a);
+    h.ticks(180);
+    h.input(Input::ExpandOnHover(true));
+    let c = center(&h);
+    let edge = Point::new(c.x + 19., c.y);
+    let outside = Point::new(c.x + 21., c.y);
+    assert!(h.stage.hit_test(edge).unwrap().button.is_some());
+    assert_eq!(
+        h.stage.hit_test(outside).unwrap().owner,
+        Some(Owner::Activity(id("music")))
+    );
+    h.input(left_down(edge));
+    h.input(Input::Move(outside));
+    assert!(!h.stage.pointer_captured());
+    assert!(expire(&mut h, 500).is_empty());
+    assert!(h.stage.arbiter().decision().expanded.is_none());
+}
+
+#[test]
 fn a_stationary_edge_press_survives_the_visual_shrink() {
     let mut h = open(false, action("+", repeat()).frame(Some(106.), Some(38.)));
     let c = center(&h);
@@ -369,11 +392,11 @@ fn a_queued_short_release_stays_short_when_other_input_has_advanced_the_clock() 
         let released_at = h.now + Duration::from_millis(499);
         h.now += Duration::from_millis(650);
         h.input(Input::Move(p));
-        h.stage.set_button_input_through(Duration::ZERO);
+        h.stage.set_input_through(Duration::ZERO);
         h.tick();
         assert!(h.stage.drain_events().next().is_none());
         h.stage.handle(up, released_at);
-        h.stage.set_button_input_through(h.now);
+        h.stage.set_input_through(h.now);
         assert!(matches!(
             expire(&mut h, 0).as_slice(),
             [StageEvent::Click { .. }]
@@ -387,7 +410,7 @@ fn drawing_after_the_message_pump_was_preempted_does_not_steal_a_short_press() {
     let p = center(&h);
     h.input(left_down(p));
     h.stage
-        .set_button_input_through(h.now + Duration::from_millis(440));
+        .set_input_through(h.now + Duration::from_millis(440));
     let up = h.now + Duration::from_millis(450);
     h.now += Duration::from_millis(500);
     h.tick();

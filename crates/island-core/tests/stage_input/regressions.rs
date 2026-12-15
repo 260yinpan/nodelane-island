@@ -829,6 +829,13 @@ fn clicking_another_blob_queues_the_banner_with_remaining_stay_then_its_anchor_d
     h.input(alert("first", "alert"));
     h.input(alert("other", "alert"));
     h.ticks(100);
+    h.input(Input::ExpandOnHover(true));
+    h.input(Input::Move(h.segment_center("second")));
+    h.ticks(20);
+    assert_eq!(
+        h.stage.arbiter().decision().expanded,
+        Some(Owner::Alert(id("first")))
+    );
     let remaining = h.stage.arbiter().next_deadline().unwrap() - h.now;
     h.click(h.segment_center("second"));
     assert_eq!(
@@ -1473,6 +1480,104 @@ fn reaching_the_drag_threshold_on_an_ineligible_target_cancels_the_click() {
         h.stage.arbiter().decision().dock.first(),
         Some(&Owner::Alert(id("peek")))
     );
+}
+
+#[test]
+fn hover_expansion_waits_for_one_segment_and_never_toggles_it_closed() {
+    for reduced in [false, true] {
+        let mut h = Host::new(reduced);
+        h.upsert(snapshot("first", 2));
+        h.upsert(snapshot("second", 1));
+        h.ticks(180);
+        let first = h.segment_center("first");
+        let second = h.segment_center("second");
+        h.input(Input::Move(first));
+        h.ticks(180);
+        assert!(h.stage.arbiter().decision().expanded.is_none());
+
+        h.input(Input::ExpandOnHover(true));
+        h.input(Input::Move(second));
+        advance_by(&mut h, Duration::from_millis(60));
+        h.input(Input::Move(first));
+        advance_by(&mut h, Duration::from_millis(79));
+        assert!(h.stage.arbiter().decision().expanded.is_none());
+        advance_by(&mut h, Duration::from_millis(1));
+        assert_eq!(
+            h.stage.arbiter().decision().expanded,
+            Some(Owner::Activity(id("first")))
+        );
+        h.ticks(180);
+        h.input(Input::Move(h.segment_center("second")));
+        h.ticks(180);
+        let expanded = Some(Owner::Activity(id("second")));
+        assert_eq!(h.stage.arbiter().decision().expanded, expanded);
+        h.input(Input::Move(
+            h.blob(&BlobId::Expanded(Anchor::Dock)).contour.center,
+        ));
+        let point = h.segment_center("second");
+        h.input(Input::Move(point));
+        h.ticks(180);
+        assert_eq!(h.stage.arbiter().decision().expanded, expanded);
+        h.click(point);
+        h.ticks(180);
+        assert!(h.stage.arbiter().decision().expanded.is_none());
+        assert_eq!(h.stage.next_deadline(), None);
+    }
+}
+
+#[test]
+fn a_queued_leave_cancels_hover_expansion_even_if_the_frame_clock_is_ahead() {
+    let mut h = Host::new(false);
+    h.upsert(snapshot("live", 1));
+    h.ticks(180);
+    h.input(Input::ExpandOnHover(true));
+    h.input(Input::Move(h.center(Anchor::Dock)));
+    let left_at = h.now + Duration::from_millis(70);
+    h.stage.set_input_through(Duration::ZERO);
+    advance_by(&mut h, Duration::from_millis(100));
+    h.stage.handle(Input::Leave, left_at);
+    h.stage.set_input_through(h.now);
+    h.stage.expire(h.now);
+    assert!(h.stage.arbiter().decision().expanded.is_none());
+}
+
+#[test]
+fn hover_expansion_cancels_on_leave_disable_and_drag_then_works_when_parked() {
+    let mut h = Host::new(false);
+    h.upsert(snapshot("live", 1));
+    h.ticks(180);
+    let p = h.center(Anchor::Dock);
+    h.input(Input::ExpandOnHover(true));
+    h.input(Input::Move(p));
+    h.input(Input::Leave);
+    assert_eq!(h.stage.next_deadline(), None);
+    h.input(Input::Move(p));
+    h.input(Input::ExpandOnHover(false));
+    h.ticks(180);
+    assert!(h.stage.arbiter().decision().expanded.is_none());
+
+    h.input(Input::Leave);
+    h.input(Input::ExpandOnHover(true));
+    h.input(Input::Move(p));
+    h.input(left_down(p));
+    h.ticks(60);
+    let drop = Point::new(700., 400.);
+    h.input(Input::Move(drop));
+    assert!(h.stage.capturing());
+    h.ticks(180);
+    h.input(Input::Up(drop));
+    h.ticks(180);
+    assert!(h.stage.arbiter().decision().expanded.is_none());
+    h.input(Input::Leave);
+    h.input(Input::Move(h.center(h.anchor("live"))));
+    h.ticks(180);
+    assert_eq!(
+        h.stage.arbiter().decision().expanded,
+        Some(Owner::Activity(id("live")))
+    );
+    h.input(Input::Leave);
+    advance_by(&mut h, Duration::from_millis(450));
+    assert!(h.stage.arbiter().decision().expanded.is_none());
 }
 
 #[test]
@@ -2149,6 +2254,11 @@ fn compact_button_click_and_group_drag_share_the_displacement_threshold() {
         let group = h.anchor("a");
         let p = h.segment_center("a");
         assert!(h.stage.hit_test(p).unwrap().button.is_some());
+        h.input(Input::ExpandOnHover(true));
+        h.input(Input::Move(p));
+        h.ticks(180);
+        assert!(h.stage.arbiter().decision().expanded.is_none());
+        assert!(h.stage.drain_events().next().is_none());
         h.click(p);
         assert!(
             matches!(h.stage.drain_events().next(),Some(StageEvent::Click{owner:Owner::Activity(i),..}) if i==id("a"))

@@ -171,6 +171,10 @@ impl Runtime {
         self.submit(vec![edit(&["idle_visible"], true, visible)])
     }
 
+    pub(super) fn expand_on_hover(&self, enabled: bool) -> Result<()> {
+        self.submit(vec![edit(&["expand_on_hover"], false, enabled)])
+    }
+
     pub(super) fn fullscreen_hide(&self, hide: bool) -> Result<()> {
         self.submit(vec![edit(&["fullscreen_hide"], true, hide)])
     }

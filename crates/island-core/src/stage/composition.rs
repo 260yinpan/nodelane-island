@@ -795,7 +795,7 @@ impl<M: TextMeasurer> Stage<M> {
                 })
         };
         let peek = peek(&targets) != peek(&self.last_targets);
-        // 应用目标会收窄甚至吸收锚点，须先在松手这一帧的 Compact 上命中。
+        // 应用目标会收窄甚至吸收锚点，须先在触发展开的这一帧命中 Compact。
         let open_page = open_at.and_then(|point| self.opening_page(&targets, point));
         let mut plans = Vec::new();
         for target in &targets {

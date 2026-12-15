@@ -47,7 +47,7 @@ _Avoid_: 模式、布局、尺寸
 同一胶囊 **Blob** 内 **Activity** 数量多到总宽超出上限时，低 **Priority** 单元在**同一条黑胶囊内部**自动收窄成的 `22 × 22` 精简呈现（悬停时原地舒展回 Compact），不再拆分为外部独立圆形 Blob。
 
 **Expanded**:
-**Activity** 或 **Transient** 由用户点按展开，**Alert** 按打扰等级展开。**展开体**提供 leading、trailing、center、bottom 四个 **Slot**。Activity 和 Transient 可选 S / M / L / XL，banner 可选 S / M / L，prominent 固定使用 XL。
+**Activity** 默认点按展开，可开启鼠标移入时展开。**Transient** 由用户点按展开，**Alert** 按打扰等级展开。**展开体**提供 leading、trailing、center、bottom 四个 **Slot**。Activity 和 Transient 可选 S / M / L / XL，banner 可选 S / M / L，prominent 固定使用 XL。
 
 **全幅背景**
 铺满**展开体**内轮廓的一层或多层装饰画布。它位于四个 **Slot** 的下方，不占布局空间，不接收输入。

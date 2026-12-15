@@ -96,22 +96,35 @@ fn invalid_hotkeys_report_the_field_and_leave_other_settings_and_plugins_live() 
 }
 
 #[test]
-fn hidden_idle_survives_unrelated_edits_until_the_override_is_reset() {
+fn idle_and_hover_preferences_survive_unrelated_edits_until_reset() {
     let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     let root = Temp::new();
     let config = root.0.join("config");
     write_entry(&config.join("plugins"), "p.lua", "p", "");
     let rt = Runtime::open(&root.0);
-    rt.until(|i| matches!(i, Input::IdleVisible(true)));
+    let applied = |idle, hover| {
+        let inputs = rt.until(|i| matches!(i, Input::ExpandOnHover(v) if *v == hover));
+        assert!(
+            inputs
+                .iter()
+                .any(|i| matches!(i, Input::IdleVisible(v) if *v == idle))
+        );
+    };
+    applied(true, false);
     let file = config.join("config.toml");
-    fs::write(&file, "idle_visible=false").unwrap();
-    rt.until(|i| matches!(i, Input::IdleVisible(false)));
-    fs::write(&file, "idle_visible=false\n[plugins.p]\npriority=32").unwrap();
+    let overrides = "idle_visible=false\nexpand_on_hover=true";
+    fs::write(&file, overrides).unwrap();
+    applied(false, true);
+    fs::write(&file, format!("{overrides}\n[plugins.p]\npriority=32")).unwrap();
     let edit = rt
         .until(|i| matches!(i, Input::Configure(id, p) if &**id == "p" && p.priority == Some(32)));
-    assert!(!edit.iter().any(|i| matches!(i, Input::IdleVisible(_))));
+    assert!(
+        !edit
+            .iter()
+            .any(|i| matches!(i, Input::IdleVisible(_) | Input::ExpandOnHover(_)))
+    );
     fs::write(&file, "[plugins.p]\npriority=32").unwrap();
-    rt.until(|i| matches!(i, Input::IdleVisible(true)));
+    applied(true, false);
 }
 
 #[test]

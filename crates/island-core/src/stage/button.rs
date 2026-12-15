@@ -26,7 +26,6 @@ pub(super) struct ButtonPress {
     pub next: Option<Duration>,
     hold: ButtonHold,
     fired: bool,
-    input_through: Duration,
     lifetime: Option<Arc<()>>,
 }
 
@@ -82,7 +81,6 @@ impl<M: TextMeasurer> Stage<M> {
             next: Some(at.saturating_add(HOLD_DELAY)),
             hold,
             fired: false,
-            input_through: Duration::MAX,
             lifetime: hold.repeat_ms.map(|_| Arc::new(())),
         });
         true
@@ -121,13 +119,6 @@ impl<M: TextMeasurer> Stage<M> {
         hit.filter(|h| *h == press.hit)
     }
 
-    /// 只自动触发已确认没有更早松手或取消的时段，绘制时钟不能越过消息泵。
-    pub fn set_button_input_through(&mut self, at: Duration) {
-        if let Some(press) = &mut self.button_press {
-            press.input_through = at;
-        }
-    }
-
     pub(super) fn expire_button(&mut self, released_at: Option<Duration>) {
         let Some(press) = &self.button_press else {
             return;
@@ -136,7 +127,7 @@ impl<M: TextMeasurer> Stage<M> {
         let through = match released_at {
             Some(_) if press.fired => return,
             Some(at) => at,
-            None => self.now.min(press.input_through),
+            None => self.now.min(self.input_through),
         };
         if press.next.is_none_or(|at| at > through) {
             return;

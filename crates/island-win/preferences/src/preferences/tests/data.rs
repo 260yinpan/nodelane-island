@@ -300,6 +300,7 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
         Command::DockPosition(value) => s.environment.dock_position = *value,
         Command::Scale(value) => s.environment.scale = *value,
         Command::IdleVisible(value) => s.environment.idle_visible = *value,
+        Command::ExpandOnHover(value) => s.environment.expand_on_hover = *value,
         Command::Enable(id, enabled) => {
             let p = Arc::make_mut(&mut s.plugins)
                 .iter_mut()

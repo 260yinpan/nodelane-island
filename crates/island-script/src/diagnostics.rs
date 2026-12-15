@@ -76,6 +76,7 @@ impl From<&crate::DiscoveryError> for ConfigDiagnostic {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GlobalPreferences {
     pub idle_visible: bool,
+    pub expand_on_hover: bool,
     pub monitor_policy: MonitorPolicy,
     pub dock_position: DockPosition,
     pub scale: IslandScale,
@@ -91,6 +92,7 @@ impl Default for GlobalPreferences {
     fn default() -> Self {
         Self {
             idle_visible: true,
+            expand_on_hover: false,
             monitor_policy: MonitorPolicy::default(),
             dock_position: DockPosition::default(),
             scale: IslandScale::default(),
@@ -344,6 +346,7 @@ impl Diagnostics {
         let mut catalog = self.catalog.write().expect("plugin catalog");
         catalog.globals = GlobalPreferences {
             idle_visible: found.idle_visible.unwrap_or(true),
+            expand_on_hover: found.expand_on_hover,
             monitor_policy: found.monitor_policy,
             dock_position: found.dock_position,
             scale: found.scale,

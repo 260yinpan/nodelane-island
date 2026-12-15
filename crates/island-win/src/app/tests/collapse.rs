@@ -1442,6 +1442,32 @@ fn check_background_window_locations(desktop: &Desktop) {
 }
 
 #[test]
+fn hover_expansion_and_leave_settle_without_idle_frames() -> Result<(), Error> {
+    on_desktop(
+        vec![Input::ExpandOnHover(true), activity("first", 1)],
+        |desktop| {
+            desktop.until(|s| {
+                settled(s).then(|| {
+                    let p = contour(s, BlobId::Anchor(Anchor::Dock)).midpoint();
+                    mouse_message(s, WM_MOUSEMOVE, p);
+                })
+            });
+            idle_second(desktop, true);
+            desktop.read(|s| {
+                assert!(is_open(s));
+                let rect = contour(s, BlobId::Expanded(Anchor::Dock));
+                mouse_message(
+                    s,
+                    WM_MOUSELEAVE,
+                    Point::new(rect.midpoint().x, rect.bottom() + 13.),
+                );
+            });
+            idle_second(desktop, false);
+        },
+    )
+}
+
+#[test]
 fn cursor_monitor_winevent_in_the_reading_margin_cancels_reentry_and_has_zero_idle_wakes()
 -> Result<(), Error> {
     let _device = super::monitor::raw_mouse();

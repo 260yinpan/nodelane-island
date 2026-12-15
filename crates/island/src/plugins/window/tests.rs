@@ -530,6 +530,7 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     window.dispatch(Command::Monitor(MonitorPolicy::Foreground))?;
     window.dispatch(Command::DockPosition(DockPosition::BottomRight))?;
     window.dispatch(Command::Scale(IslandScale::fixed(125).unwrap()))?;
+    window.dispatch(Command::ExpandOnHover(true))?;
     window.dispatch(Command::Motion(ReducedMotionPolicy::Reduced))?;
     window.dispatch(Command::FullscreenHide(false))?;
     until(&mut window, |s| {
@@ -541,6 +542,7 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
             && s.environment.monitor_policy == MonitorPolicy::Foreground
             && s.environment.dock_position == DockPosition::BottomRight
             && s.environment.scale.percent() == Some(125)
+            && s.environment.expand_on_hover
             && s.environment.reduced_motion == ReducedMotionPolicy::Reduced
             && !s.environment.idle_visible
             && !s.environment.fullscreen_hide
@@ -550,16 +552,20 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     let saved = island_script::discover(&dir)?;
     assert_eq!(saved.scale.percent(), Some(125));
     assert_eq!(saved.dock_position, DockPosition::BottomRight);
+    assert!(saved.expand_on_hover);
     window.dispatch(Command::DockPosition(DockPosition::TopCenter))?;
     window.dispatch(Command::Scale(IslandScale::default()))?;
+    window.dispatch(Command::ExpandOnHover(false))?;
     until(&mut window, |s| {
         s.environment.scale.percent().is_none()
             && s.environment.dock_position == DockPosition::TopCenter
+            && !s.environment.expand_on_hover
     });
     window.runtime.writers.config.flush()?;
     let reset = island_script::discover(&dir)?;
     assert_eq!(reset.scale, IslandScale::default());
     assert_eq!(reset.dock_position, DockPosition::default());
+    assert!(!reset.expand_on_hover);
     let probe = saved.plugins.iter().find(|p| p.id == "probe").unwrap();
     for name in ["live", "second"] {
         assert_eq!(

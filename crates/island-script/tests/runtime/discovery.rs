@@ -395,6 +395,7 @@ fn malformed_global_configuration_reports_its_path() {
     let path = f.dir.join("config.toml");
     for invalid in [
         "idle_visible = [",
+        "expand_on_hover = 'true'",
         "monitor_policy = 1",
         "scale_percent = 0",
         "scale_percent = 300",

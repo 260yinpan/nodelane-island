@@ -479,19 +479,19 @@ impl App {
             }
             // 满批只再取 WM_QUIT，避免持续投递拖住退出；余下消息由 MWMO_INPUTAVAILABLE 唤醒。
             let filter = if i == WINDOW_BATCH { WM_QUIT } else { 0 };
-            // 查空后线程可能被抢占，期间入队的松手必须先于下一次长按判定。
+            // 查空后线程可能被抢占，期间入队的取消操作须先于下一次长按或悬停展开判定。
             let checked_at = start.elapsed();
             // SAFETY: 只移除本线程即将处理的消息，MSG 在分发期间有效。
             if !unsafe { PeekMessageW(&mut msg, None, filter, filter, PM_REMOVE) }.as_bool() {
-                // 满批仅查询了 WM_QUIT，下一批可能还有更早的松手。
+                // 满批仅查询了 WM_QUIT，下一批可能还有更早的指针或键盘消息。
                 let through = if i == WINDOW_BATCH {
                     Duration::ZERO
                 } else {
                     checked_at
                 };
-                self.stage.set_button_input_through(through);
+                self.stage.set_input_through(through);
                 if let Some(t) = self.transient.as_mut() {
-                    t.window.stage.set_button_input_through(through);
+                    t.window.stage.set_input_through(through);
                 }
                 break;
             }

@@ -323,6 +323,7 @@ fn supervise(
         reload_plugins: BTreeSet::new(),
         generation: 0,
         idle_visible: None,
+        expand_on_hover: None,
         monitor_policy: None,
         dock_position: None,
         scale: None,
@@ -351,6 +352,7 @@ struct Coordinator {
     reload_plugins: BTreeSet<Arc<str>>,
     generation: u64,
     idle_visible: Option<bool>,
+    expand_on_hover: Option<bool>,
     monitor_policy: Option<MonitorPolicy>,
     dock_position: Option<DockPosition>,
     scale: Option<IslandScale>,
@@ -541,6 +543,9 @@ impl Coordinator {
         let out = &self.host.out;
         if self.idle_visible.replace(idle_visible) != Some(idle_visible) {
             out.control(Input::IdleVisible(idle_visible));
+        }
+        if self.expand_on_hover.replace(found.expand_on_hover) != Some(found.expand_on_hover) {
+            out.control(Input::ExpandOnHover(found.expand_on_hover));
         }
         if self.scale.replace(found.scale) != Some(found.scale) {
             out.control(Input::Scale(found.scale));

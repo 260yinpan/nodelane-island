@@ -133,6 +133,7 @@ pub enum Input {
     Fullscreen(bool),
     FullscreenHide(bool),
     IdleVisible(bool),
+    ExpandOnHover(bool),
     BeginNavigation,
     EndNavigation,
     /// 宿主无法继续接收输入时只撤销菜单与导航，不代替用户关闭展开体。
@@ -335,6 +336,8 @@ pub struct Stage<M> {
     cursor: Option<Point>,
     hover: Option<Hit>,
     hover_at: Option<Duration>,
+    expand_on_hover: bool,
+    expand_at: Option<Duration>,
     pressed: Option<Press>,
     button_press: Option<ButtonPress>,
     slider: Option<SliderCapture>,
@@ -364,6 +367,7 @@ pub struct Stage<M> {
     departing: Option<Anchor>,
     density_hover: Option<(BlobId, Owner)>,
     peek_origin: Option<PeekOrigin>,
+    input_through: Duration,
     now: Duration,
 }
 
@@ -395,6 +399,8 @@ impl<M: TextMeasurer> Stage<M> {
             cursor: None,
             hover: None,
             hover_at: None,
+            expand_on_hover: false,
+            expand_at: None,
             pressed: None,
             button_press: None,
             slider: None,
@@ -421,6 +427,7 @@ impl<M: TextMeasurer> Stage<M> {
             departing: None,
             density_hover: None,
             peek_origin: None,
+            input_through: Duration::MAX,
             now: Duration::ZERO,
         };
         s.sync(None);
@@ -644,7 +651,14 @@ impl<M: TextMeasurer> Stage<M> {
                 self.idle_visible = visible;
                 self.sync(None);
             }
-            Input::BeginNavigation => self.begin_navigation(),
+            Input::ExpandOnHover(enabled) => {
+                self.expand_on_hover = enabled;
+                self.expand_at = None;
+            }
+            Input::BeginNavigation => {
+                self.expand_at = None;
+                self.begin_navigation();
+            }
             Input::EndNavigation => {
                 if self.navigating() || self.menu_open() || self.inbox_open() {
                     self.exit_interaction();
@@ -658,9 +672,15 @@ impl<M: TextMeasurer> Stage<M> {
             Input::CancelInteraction => self.exit_interaction(),
             Input::Key(key) => self.navigation_key(key, at),
             Input::KeyUp(_) => {}
-            Input::Move(p) => self.pointer_move(p),
+            Input::Move(p) => {
+                // 浅底按胶囊防抖，展开按单元防抖，快速横穿时只展开最后停留的单元。
+                if self.pointer_move(p) && self.hover_expansion().is_some() {
+                    self.expand_at = Some(now.saturating_add(HOVER_DELAY));
+                }
+            }
             Input::Leave => self.leave(),
             Input::Down(p, gesture) => {
+                self.expand_at = None;
                 self.wheel_delta = 0;
                 self.pointer_move(p);
                 if self.hover.is_none() {
@@ -706,6 +726,7 @@ impl<M: TextMeasurer> Stage<M> {
                 self.close();
             }
             Input::Wheel { point, delta } => {
+                self.expand_at = None;
                 self.pointer_move(point);
                 let free = !self.capturing() && self.pressed.is_none();
                 // 精密滚轮按真实增量阅读，不能用切岛的节流和半格余量。
@@ -793,6 +814,7 @@ impl<M: TextMeasurer> Stage<M> {
             self.stationary_click = None;
             self.hover = None;
             self.hover_at = None;
+            self.expand_at = None;
             self.collapse_at = None;
             self.pressed = None;
         }
@@ -840,6 +862,7 @@ impl<M: TextMeasurer> Stage<M> {
                     h.control().is_some() || !matches!(h.blob, BlobId::Expanded(_))
                 })
             }),
+            self.expand_at,
             self.collapse_at,
             self.fullscreen_edge
                 .filter(|_| self.fullscreen_hide_enabled)
@@ -876,12 +899,28 @@ impl<M: TextMeasurer> Stage<M> {
         }
     }
 
+    /// 消息泵已处理到此时刻，绘制时钟不能抢在移出、按下或松手前触发动作。
+    pub fn set_input_through(&mut self, at: Duration) {
+        self.input_through = at;
+    }
+
     pub fn expire(&mut self, now: Duration) {
-        self.expire_scene(now);
-        self.expire_button(None);
+        self.expire_input(now);
         // 远跳只在消息泵有工作时补一段，不能让帧采样触发排版。
         if let Some(pending) = self.pending_scroll.take() {
             self.position_scroll(pending.target, false);
+        }
+    }
+
+    fn expire_input(&mut self, now: Duration) {
+        self.expire_scene(now);
+        self.expire_button(None);
+        // 先处理同批次的移出、按下和设置变更，再复核单元；展开沿用点击的迁移和阅读保护。
+        let through = self.now.min(self.input_through);
+        if self.expand_at.take_if(|at| *at <= through).is_some()
+            && let Some(hit) = self.hover_expansion()
+        {
+            self.activate_hit(hit.clone(), self.cursor);
         }
     }
 
@@ -1029,8 +1068,7 @@ impl<M: TextMeasurer> Stage<M> {
     /// Returns true exactly when the host has a frame to present. No allocation or
     /// text measurement is needed to sample a frame of an established animation.
     pub fn advance(&mut self, dt: f32, now: Duration) -> bool {
-        self.expire_scene(now);
-        self.expire_button(None);
+        self.expire_input(now);
         if !self.dirty && self.is_settled() {
             return false;
         }

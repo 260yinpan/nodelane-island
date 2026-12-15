@@ -216,12 +216,32 @@ impl<M: TextMeasurer> Stage<M> {
             })
     }
 
-    pub(super) fn track_pointer(&mut self) {
+    // 只展开可单击的活动正文，不代点控件，也不抢占提醒、更多、待阅或临时岛。
+    pub(super) fn hover_expansion(&self) -> Option<&Hit> {
+        let hit = self.hover.as_ref()?;
+        let expanded = &self.arbiter.decision().expanded;
+        (self.expand_on_hover
+            && !self.pointer_captured()
+            && !self.navigating()
+            && !self.menu_open()
+            && self.transient().is_none()
+            && matches!(expanded, None | Some(Owner::Activity(_)))
+            && matches!(hit.blob, BlobId::Anchor(Anchor::Dock | Anchor::Detached(_)))
+            && matches!(hit.owner, Some(Owner::Activity(_)))
+            && hit.owner != *expanded
+            && !hit.blocked
+            && hit.control().is_none()
+            && self.stationary_click.is_none_or(|(id, _)| id != hit.blob))
+        .then_some(hit)
+    }
+
+    /// 用当前帧复核指针，返回命中目标是否改变。
+    pub(super) fn track_pointer(&mut self) -> bool {
         if self.menu_open() || self.slider.is_some() || self.turning_page() {
-            return;
+            return false;
         }
         let Some(p) = self.cursor else {
-            return;
+            return false;
         };
         let hit = self.hit_test(p);
         if let Some(press) = &mut self.pressed
@@ -266,7 +286,10 @@ impl<M: TextMeasurer> Stage<M> {
                     .get_or_insert(self.now.saturating_add(COLLAPSE_DELAY));
             }
         }
-        if hit != self.hover {
+        let changed = hit != self.hover;
+        if changed {
+            // 动画或重排也会改变命中，只撤销旧目标，不能替静止的指针触发展开。
+            self.expand_at = None;
             // Entry debounce belongs to the Blob, including when crossing Segments or Buttons.
             self.hover_at = hit.as_ref().and_then(|h| {
                 if self.hover.as_ref().is_some_and(|old| old.blob == h.blob) {
@@ -281,12 +304,14 @@ impl<M: TextMeasurer> Stage<M> {
             self.hover = hit;
             self.feedback();
         }
+        changed
     }
 
     pub(super) fn leave(&mut self) {
         self.cursor = None;
         self.hover = None;
         self.hover_at = None;
+        self.expand_at = None;
         if let Some(press) = &mut self.pressed
             && press.gesture != Gesture::Right
         {
@@ -317,7 +342,8 @@ impl<M: TextMeasurer> Stage<M> {
             .is_some_and(|(_, origin)| origin.distance(p) < 2.)
     }
 
-    pub(super) fn pointer_move(&mut self, p: Point) {
+    /// 只有无按压时坐标和目标都改变才算移入，忽略窗口区域更新产生的同坐标消息。
+    pub(super) fn pointer_move(&mut self, p: Point) -> bool {
         if self.cursor != Some(p) {
             self.stationary_wheel = false;
         }
@@ -325,6 +351,8 @@ impl<M: TextMeasurer> Stage<M> {
             self.stationary_click = None;
         }
         let previous = self.cursor.replace(p);
+        // 滑出长按按钮会在本次命中复核中释放捕获，但这次移动仍属于按压。
+        let free_move = previous != Some(p) && !self.pointer_captured();
         if self.drag.is_none()
             && self
                 .pressed
@@ -370,8 +398,9 @@ impl<M: TextMeasurer> Stage<M> {
                 self.sync_content(None, Some(self.now), None);
             }
         }
-        self.track_pointer();
+        let changed = self.track_pointer();
         self.feedback();
+        changed && free_move
     }
 
     fn lift(&mut self, p: Point) {

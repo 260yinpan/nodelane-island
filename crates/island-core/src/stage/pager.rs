@@ -8,7 +8,7 @@ impl<M: TextMeasurer> Stage<M> {
             .find(|t| matches!(t.id, BlobId::Expanded(_)))?;
         let segment = expanded.segments.first()?;
         let pager = segment.layout.pager.as_ref()?;
-        // 路由只在单击时读取，不放入 Layout，改映射无需唤醒绘制。
+        // 路由只在指针触发展开时读取，不放入 Layout，改映射无需唤醒绘制。
         let Owner::Activity(id) = &segment.owner else {
             return None;
         };

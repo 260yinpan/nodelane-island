@@ -171,6 +171,7 @@ impl Window {
         environment.dock_position = globals.dock_position;
         environment.scale = globals.scale;
         environment.idle_visible = globals.idle_visible;
+        environment.expand_on_hover = globals.expand_on_hover;
         environment.reduced_motion = globals.reduced_motion;
         environment.fullscreen_hide = globals.fullscreen_hide;
         environment.log_failed = crate::logging::Log::failed();
