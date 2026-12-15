@@ -26,6 +26,8 @@ tracing = "0.1"
 url = "2"
 zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 windows = { version = "=0.62.2", features = [
+    "Data_Xml_Dom",
+    "UI_Notifications_Management",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Gdi",

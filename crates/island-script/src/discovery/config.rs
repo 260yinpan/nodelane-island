@@ -26,6 +26,8 @@ pub(super) struct Config {
     #[serde(default, with = "MotionPolicy")]
     pub reduced_motion: ReducedMotionPolicy,
     pub fullscreen_hide: Option<bool>,
+    #[serde(skip)]
+    notification_sources: Option<Item>,
     hotkey_enabled: Option<Spanned<Value>>,
     hotkey: Option<Spanned<Value>>,
     #[serde(skip)]
@@ -109,6 +111,7 @@ impl Config {
             )
         })?;
         let mut globals = doc.into_table();
+        let notification_sources = globals.remove("notification_sources");
         let plugins = globals.remove("plugins");
         if let Some(item) = &plugins
             && item.as_table_like().is_none()
@@ -125,8 +128,40 @@ impl Config {
             )
         })?;
         config.plugins = plugins;
+        config.notification_sources = notification_sources;
         config.source = source;
         Ok(config)
+    }
+
+    // 通知路由独立校验。无效项不继承旧授权，也不阻断其他来源和插件的装卸。
+    pub(super) fn notification_sources(&self) -> (crate::notifications::Grants, Option<usize>) {
+        let mut grants = crate::notifications::Grants::new();
+        let Some(item) = &self.notification_sources else {
+            return (grants, None);
+        };
+        let line = |v: &Item| line_at(&self.source, 1, v.span().map_or(0, |s| s.start));
+        let Some(table) = item.as_table_like() else {
+            return (grants, Some(line(item)));
+        };
+        let mut first_error = None;
+        for (key, value) in table.iter() {
+            let Some(names) = value.as_array() else {
+                first_error.get_or_insert_with(|| line(value));
+                continue;
+            };
+            let sources = grants.entry(key.into()).or_default();
+            for name in names {
+                if let Some(s) = name
+                    .as_str()
+                    .filter(|s| crate::notifications::valid_source(s))
+                {
+                    sources.insert(s.into());
+                } else {
+                    first_error.get_or_insert_with(|| line(value));
+                }
+            }
+        }
+        (grants, first_error)
     }
 
     pub(super) fn explicitly_disabled(&self, id: &str) -> bool {

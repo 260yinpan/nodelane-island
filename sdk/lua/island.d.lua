@@ -345,6 +345,27 @@
 ---@class IslandSubscription
 ---@field cancel fun(self: IslandSubscription)
 
+---@alias IslandNotificationStatus "starting"|"ready"|"standby"|"denied"|"unavailable"
+
+---@class IslandNotification
+---@field id string # 不透明标识；同来源、同组、同标签替换时保持不变。
+---@field source string # 应用 AUMID
+---@field group string # 未分组时为空串
+---@field tag string # 无标签时为空串
+---@field texts string[] # 按 Windows 提供的顺序，可能为空
+
+---@class IslandNotificationBatch
+---@field sources table<string, IslandNotificationStatus> # 当前匹配的来源；空表表示未配置或已撤销。
+---@field added IslandNotification[]
+---@field updated IslandNotification[]
+---@field removed string[] # 已退出本订阅的 id，不含正文。
+
+---@alias IslandNotificationFilter {source: string}|{fallback: true}
+
+---@class IslandNotifications
+---@field key string # 配置 notification_sources 用的插件身份键
+---@field watch fun(filter: IslandNotificationFilter, fn: fun(batch: IslandNotificationBatch)): IslandSubscription # 0.4.1；首份快照只建基线。
+
 ---@class IslandLog
 ---@field debug fun(...: any)
 ---@field info fun(...: any)
@@ -557,6 +578,7 @@
 ---@field ui IslandUI
 ---@field prefs IslandPrefs
 ---@field secrets IslandSecrets
+---@field notifications IslandNotifications
 ---@field log IslandLog
 ---@field settings table<string, any> # Only declared keys, with validated overrides applied to Header defaults.
 island = {}

@@ -175,7 +175,7 @@ impl Worker {
         let credentials = crate::Credentials::for_plugin(&spec).map_err(mlua::Error::external)?;
         island.set("secrets", credentials.lua_table(lua, &self.state)?)?;
         native::install(lua, &island, native_dir, self.state.handle)?;
-        let subs = Subscriptions::install(lua, &island, self.state.clone())?;
+        let subs = Subscriptions::install(lua, &island, self.state.clone(), &spec.origin)?;
         island.set("ui", ui::install(lua, source_dir, self.state.handle)?)?;
         let publications = publication::install(lua, &island, &spec.id, self.out.clone())?;
         let script = spec.script.clone();
@@ -395,6 +395,27 @@ impl Pump<'_> {
         Flow::Continue(())
     }
 
+    fn notifications(&self) -> Flow {
+        let state = &self.worker.state;
+        for id in self.subs.notifications() {
+            if !state.is_active() {
+                return Flow::Break(());
+            }
+            if let Some(f) = self.subs.callback(id)
+                && let Some(batch) = state.notifications.take((state.handle, id))
+            {
+                // 插件可能用通知正文抛错；原生异常仍走停代路径。
+                self.worker.call(|| match f.call(batch.table(self.lua)?) {
+                    Err(e) if !native_exception(&e) => {
+                        Err(mlua::Error::runtime("系统通知回调失败"))
+                    }
+                    result => result,
+                })?;
+            }
+        }
+        Flow::Continue(())
+    }
+
     fn dispatch(&self, event: PluginEvent) -> mlua::Result<Flow> {
         Ok(match event {
             PluginEvent::Custom { name, payload } => {
@@ -407,6 +428,7 @@ impl Pump<'_> {
             PluginEvent::Presentation(id, p) => {
                 self.emit("presentation", (&*id, p.map(|p| p.as_str())))
             }
+            PluginEvent::Notifications => self.notifications(),
             PluginEvent::Settings(settings) => {
                 let t = self.worker.state.executing(|| -> mlua::Result<Table> {
                     let t = settings_table(self.lua, &settings)?;

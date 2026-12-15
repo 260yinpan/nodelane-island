@@ -295,10 +295,14 @@ impl Panel {
     }
 
     pub fn route_target(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        // 等待重启时保留最新直达请求；若取消或安装失败，下一份快照会继续处理。
+        if self.installing() {
+            return;
+        }
         let Some(target) = self.target.take() else {
             return;
         };
-        if matches!(target, Target::Home) || self.installing() {
+        if matches!(target, Target::Home) {
             return;
         }
         // 外部直达不能越过用户正在处理的确认或草稿。

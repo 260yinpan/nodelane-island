@@ -106,7 +106,7 @@ pub fn lock_directory(path: &Path, publishing: bool) -> Result<File, Error> {
 }
 
 /// 打包和应用更新共用只读锁；按句柄验证，路径上的链接不能冒充普通文件。
-pub fn lock_file(path: &Path) -> Result<Option<File>, Error> {
+pub fn lock_file(path: &Path) -> Result<Option<(File, u64)>, Error> {
     let file = File::options()
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
@@ -120,20 +120,19 @@ pub fn lock_file(path: &Path) -> Result<Option<File>, Error> {
     if reparse(&meta) || !meta.is_file() || info.nNumberOfLinks != 1 {
         return Ok(None);
     }
-    Ok(Some(file))
+    Ok(Some((file, meta.len())))
 }
 
 pub(super) fn read_file(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, Error> {
-    let Some(file) = lock_file(path)? else {
+    let Some((file, size)) = lock_file(path)? else {
         return Ok(None);
     };
-    let meta = file.metadata()?;
-    if meta.len() > limit {
+    if size > limit {
         return Err(Error::Invalid("插件文件超过大小限制"));
     }
     let mut bytes = Vec::new();
     file.take(limit + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 != meta.len() {
+    if bytes.len() as u64 != size {
         return Err(Error::Invalid("打包期间插件文件大小变化"));
     }
     Ok(Some(bytes))

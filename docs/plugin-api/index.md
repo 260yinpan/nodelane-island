@@ -8,6 +8,7 @@ Windows 11 x64 · LuaJIT 2.1（Lua 5.1 语义）· 内核 API 1 · 原生 ABI 2
 
 - [写一个可运行的插件](header.md) — Header、Settings 和 Channel。
 - [加载与事件](runtime.md) — 开发目录、热重载、计时器、诊断和恢复。
+- [Windows 系统通知](notifications.md) — 按来源订阅、专属与通用适配、替换与撤回。
 - [发布与预览](publication.md) — 持续状态、一次提醒和[指针旁的临时岛](publication.md#transient)。
 
 ## 组织界面

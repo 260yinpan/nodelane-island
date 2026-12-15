@@ -856,6 +856,17 @@ fn environment() {
     assert!(drive(&prefs, |p, _, _| p.installing()
         && p.page == super::panel::Page::About
         && p.detail.is_none()));
+    let path = PathBuf::from(r"C:\测试 目录\升级期间.island");
+    prefs.open(Target::Import(path.clone())).unwrap();
+    settle(&prefs);
+    assert!(rx.try_recv().is_err());
+    drive(&prefs, |p, w, cx| {
+        Arc::make_mut(&mut p.snapshot).environment.update =
+            island_core::prefs::window::AppUpdate::Failed("已取消".into());
+        p.refresh(None, w, cx);
+    });
+    assert!(matches!(rx.recv_timeout(Duration::from_secs(2)),
+        Ok(Command::Store(Action::Import(p))) if p == path));
     prefs.shutdown().unwrap();
 }
 

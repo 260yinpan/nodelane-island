@@ -99,7 +99,7 @@ impl Service {
                     }
                     bootstrap?;
                     // 开发目录、隔离自检和双击导入也会启动商店，只有正常启动才自动更新。
-                    if normal_start && state.auto_update {
+                    if normal_start && state.auto_update == Some(true) {
                         state.update_all(None)?;
                     }
                     Ok(())
@@ -230,7 +230,7 @@ struct State {
     root: PathBuf,
     cache: PathBuf,
     sources: Vec<Source>,
-    auto_update: bool,
+    auto_update: Option<bool>,
     origins: BTreeMap<String, Origin>,
     records: BTreeMap<String, Record>,
     query: Option<String>,
@@ -257,7 +257,7 @@ impl State {
             cache: root.with_file_name("store-cache"),
             root,
             sources: vec![],
-            auto_update: false,
+            auto_update: Some(false),
             origins: BTreeMap::new(),
             records: BTreeMap::new(),
             query: None,
@@ -291,8 +291,9 @@ impl State {
     }
 
     fn sync(&mut self) -> Result<bool> {
+        let records_changed = self.records()?;
         let (sources, auto_update) = source::load(&self.config)?;
-        let changed = self.records()? || self.auto_update != auto_update;
+        let changed = records_changed || self.auto_update != auto_update;
         self.auto_update = auto_update;
         if sources == self.sources {
             return Ok(changed);
@@ -335,7 +336,9 @@ impl State {
 
     fn selected(&self, id: &str, chosen: Option<&str>) -> Option<(&Candidate, Item)> {
         let candidates = self.filtered().filter_map(|o| o.candidates(id)).flatten();
-        select(candidates, self.records.get(id), chosen)
+        select(candidates, self.records.get(id), chosen, |c| {
+            self.origins[&c.source.url].checked(id)
+        })
     }
 
     fn publish(&self, busy: bool, ticket: Option<&str>) {
@@ -382,11 +385,16 @@ impl State {
             check_errors: self
                 .filtered()
                 .flat_map(|o| o.lookup_errors.values().cloned())
+                .chain(
+                    self.auto_update
+                        .is_none()
+                        .then(|| "plugin_auto_update 应为布尔值，已关闭自动更新".into()),
+                )
                 .collect(),
             filter: self.filter.clone(),
             items,
             updates,
-            auto_update: self.auto_update,
+            auto_update: self.auto_update == Some(true),
             managed,
             detail: self.detail.as_ref().map(|d| decorate(d.item.clone())),
             last_install: self.last_install.clone(),
@@ -492,10 +500,8 @@ impl State {
             } else {
                 // 离线缓存、查询失败、旧清单失效或换签都留给用户手动确认。
                 let origin = &self.origins[&candidate.source.url];
-                self.auto_update
-                    && origin.feed.is_some()
-                    && origin.error.is_none()
-                    && !origin.lookup_errors.contains_key(&id)
+                self.auto_update == Some(true)
+                    && origin.checked(&id)
                     && old.key == candidate.package.key
                     && Candidate::saved(old).is_ok()
             };
@@ -718,7 +724,7 @@ impl State {
                     Some(&enabled.into()),
                 )])?;
                 self.config.flush()?;
-                self.auto_update = enabled;
+                self.auto_update = Some(enabled);
             }
             Action::Uninstall(id) => {
                 ensure!(

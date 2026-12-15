@@ -107,7 +107,8 @@ fn versions_across_sources_use_one_candidate_and_only_its_download_count() -> Re
     let mut conflict = make("d", "1.10.0", 3, 200)?;
     // 两个来源可以同名，选择必须依据 URL 并绑定到对应票据。
     conflict.source.name.clone_from(&newer.source.name);
-    let choose = |list: Vec<&Candidate>, url| select(list.into_iter(), None, url).unwrap().1;
+    let choose =
+        |list: Vec<&Candidate>, url| select(list.into_iter(), None, url, |_| true).unwrap().1;
     let same = choose(vec![&a, &mirror], None);
     assert_eq!(
         (same.status, same.sources.len(), same.downloads),
@@ -186,7 +187,7 @@ fn cached_and_local_candidates_share_compatibility_and_signature_checks() -> Res
     )?;
     let cache = Origin::new(&dir, &source);
     assert_eq!(cache.items["future"].len(), 2);
-    let (_, item) = select(cache.items["future"].iter(), None, None).unwrap();
+    let (_, item) = select(cache.items["future"].iter(), None, None, |_| false).unwrap();
     assert_eq!(
         (item.status, item.downloads),
         (Status::Incompatible, Some(109))
@@ -292,15 +293,23 @@ fn startup_updates_continue_after_failure_and_leave_changed_keys_and_stale_cache
         cache.join(package::sha256(feed::normalize(&base)?.as_bytes())),
         serde_json::to_vec(&entries)?,
     )?;
+    // 同清单的首选镜像只有离线缓存，不能挡住在线源，也不能替换成其他签名。
+    let (offline, checks) = server(|_| vec![reply(503, "")]);
+    fs::write(
+        cache.join(package::sha256(feed::normalize(&offline)?.as_bytes())),
+        serde_json::to_vec(&entries)?,
+    )?;
     let config = dir.join("config.toml");
     fs::write(
         &config,
-        format!("plugin_sources=[{{name='QA',url='{base}'}}]\n[plugins.b]\nenabled=false\n"),
+        format!(
+            "plugin_sources=[{{name='旧镜像',url='{offline}'}},{{name='QA',url='{base}'}}]\n[plugins.b]\nenabled=false\n"
+        ),
     )?;
     let (routes, writers) = crate::plugins::preferences::connect(PluginRouter::default())?;
     let mut state = State::new(&routes, &writers.config, || {})?;
     state.sync()?;
-    assert!(!state.auto_update);
+    assert_eq!(state.auto_update, Some(false));
     state.handle(Action::AutoUpdate(true))?;
     let saved = || -> Result<_> { Ok(fs::read_to_string(&config)?.parse::<toml::Table>()?) };
     assert_eq!(saved()?["plugin_auto_update"].as_bool(), Some(true));
@@ -308,6 +317,8 @@ fn startup_updates_continue_after_failure_and_leave_changed_keys_and_stale_cache
     let store = Service::start(&routes, &writers.config, &supervisor, Ok(()), true)?;
     let view = send(&store, Action::UpdateAll(vec![]))?;
     assert!(view.auto_update && view.error.is_none());
+    assert_eq!(checks.try_iter().count(), 1);
+    assert_eq!(view.updates[0].source, "QA");
     let pending = view.updates.iter().map(|i| i.id.as_str());
     assert!(pending.eq(["a", "c", "d"]));
     assert!(view.updates[0].error.as_ref().unwrap().contains("502"));
@@ -321,6 +332,28 @@ fn startup_updates_continue_after_failure_and_leave_changed_keys_and_stale_cache
     assert!(!saved()?.contains_key("plugin_auto_update"));
     drop(store);
     supervisor.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn invalid_auto_update_does_not_block_uninstall() -> Result<()> {
+    let Some(dir) = isolated_installation()? else {
+        return Ok(());
+    };
+    fs::write(
+        dir.join("config.toml"),
+        "plugin_auto_update='false'\nplugin_sources=[]",
+    )?;
+    let (routes, writers) = crate::plugins::preferences::connect(PluginRouter::default())?;
+    let mut state = State::new(&routes, &writers.config, || {})?;
+    install_probe(&dir, &state.root)?;
+    state.sync()?;
+    state.publish(false, None);
+    let catalog = state.shared.published.lock().unwrap().catalog.clone();
+    assert!(!catalog.auto_update && catalog.managed.contains("probe"));
+    assert!(catalog.check_errors[0].contains("plugin_auto_update"));
+    state.handle(Action::Uninstall("probe".into()))?;
+    assert!(state.records["probe"].current.is_none());
     Ok(())
 }
 

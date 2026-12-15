@@ -181,6 +181,7 @@ pub struct Environment {
     /// Windows 实际注册的聚焦快捷键；改绑冲突时可能仍是旧键。
     pub active_hotkey: Option<Hotkey>,
     pub hotkey_error: Option<String>,
+    pub notification_error: Option<String>,
     pub log_failed: bool,
     pub version: String,
     pub luajit: String,

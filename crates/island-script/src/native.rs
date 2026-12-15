@@ -53,6 +53,7 @@ pub struct GenerationState {
     pub(crate) history: Arc<History>,
     pub(crate) observations: Observations,
     pub(crate) diagnostics: Arc<Diagnostics>,
+    pub(crate) notifications: Arc<crate::notifications::Hub>,
     pub handle: u64,
     pub thread_id: AtomicU32,
     pub lua_busy_since_ms: AtomicU64,
@@ -75,6 +76,7 @@ impl GenerationState {
         watchdog: &Arc<Watchdog>,
         history: Arc<History>,
         diagnostics: Arc<Diagnostics>,
+        notifications: Arc<crate::notifications::Hub>,
     ) -> Result<Arc<Self>, crate::HostError> {
         let inbox = Inbox::new()?;
         let handle = NEXT
@@ -86,6 +88,7 @@ impl GenerationState {
             schema,
             history,
             diagnostics,
+            notifications,
             observations: Observations::default(),
             handle,
             plugin: plugin.to_owned(),
@@ -182,6 +185,7 @@ impl GenerationState {
                 watchdog.remove(self.handle);
             }
             self.inbox.unload();
+            self.notifications.remove(self.handle, None);
             self.diagnostics.changed();
             ACTIVE
                 .write()

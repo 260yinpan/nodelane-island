@@ -150,6 +150,7 @@ record!(
     hotkey,
     active_hotkey,
     hotkey_error,
+    notification_error,
     log_failed,
     version,
     luajit,

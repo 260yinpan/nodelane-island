@@ -6,7 +6,7 @@
 
 - 宿主只提供通用机制：Island 外形、弹簧与液态融合，Placement、View 布局与 Transition，Arbiter、Channel 策略与系统上下文，输入、事件、偏好、安装与插件运行时。内核不依赖业务 WinRT 命名空间，不推断业务意图或改写作者选色。
 - 作者在 Slot 内自由组织 View。[内核 API](../plugin-api/index.md) 按 Header `@api` 版本化；可选的 [island.presentation](../../sdk/lua/island/presentation.lua) 只用公开 `island.ui` 组合普通 View，不参与仲裁。
-- 插件及其原生模块负责事件订阅、数据聚合、状态判断和动作执行。每个插件将所需 DLL 一并打包，保留相对路径。`package.cpath` 只查该插件本代影子目录，`island.native` 返回其中的 DLL 路径。Lua C 模块动态链接[同一份 `lua51.dll`](0002-luajit-dynamic-lua51-dll.md)。
+- 插件及其原生模块负责业务事件订阅、数据聚合、状态判断和动作执行。[Windows 系统通知](0016-system-notifications.md)由宿主按来源统一订阅和分发。每个插件将所需 DLL 一并打包，保留相对路径。`package.cpath` 只查该插件本代影子目录，`island.native` 返回其中的 DLL 路径。Lua C 模块动态链接[同一份 `lua51.dll`](0002-luajit-dynamic-lua51-dll.md)。
 - 所有插件使用相同的[验签、选版与更新规则](../design/updates-and-store.md#客户端插件检查)。签名校验发行内容，公钥指纹隔离凭据。宿主自动检查，用户逐项更新。[安装记录](0014-managed-plugin-installations.md)决定生效版本。
 
 ## 原生模块契约

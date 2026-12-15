@@ -78,6 +78,8 @@ pub enum PluginEvent {
     Presentation(Arc<str>, Option<Presentation>),
     /// 只投递按目标代次 Header 合并并校验过的完整 Settings，不能直接传入配置覆盖表。
     Settings(toml::Table),
+    /// 仅置脏；内容在插件线程取出时按当前授权和代次计算。
+    Notifications,
     PrefsOpen(PrefsSessionId),
     PrefsAction(PrefsSessionId, PrefsActionEvent),
     PrefsClose(PrefsSessionId),
@@ -119,6 +121,7 @@ pub struct PluginHost {
     pub(crate) router: PluginRouter,
     pub(crate) session: Option<Arc<crate::supervisor::Session>>,
     watchdog: Arc<Watchdog>,
+    pub(crate) notifications: Arc<crate::notifications::Hub>,
     idle_visible: Option<bool>,
 }
 
@@ -135,6 +138,7 @@ impl PluginHost {
             router,
             session: None,
             watchdog: Watchdog::start()?,
+            notifications: Arc::default(),
             idle_visible: None,
         })
     }
@@ -148,6 +152,7 @@ impl PluginHost {
         let mut host = Self::new()?;
         host.idle_visible = discovery.idle_visible;
         host.router.diagnostics.scanned(&mut discovery);
+        host.notifications.configure(discovery.notification_sources);
         for spec in discovery.plugins {
             // SAFETY: open's caller trusts every discovered plugin.
             unsafe { host.load(spec, None)? };
@@ -192,6 +197,7 @@ impl PluginHost {
                 &self.watchdog,
                 diagnostics.remember(&spec),
                 diagnostics.clone(),
+                self.notifications.clone(),
             )?;
             diagnostics.launch_error(&spec.id, None);
             let out = self.out.sender(state.clone());

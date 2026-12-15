@@ -69,6 +69,8 @@ pub struct Discovery {
     pub scale: IslandScale,
     pub reduced_motion: ReducedMotionPolicy,
     pub fullscreen_hide: bool,
+    pub(crate) notification_sources: crate::notifications::Grants,
+    pub(crate) notification_error_line: Option<usize>,
     /// 快捷键单独校验，错误不阻断其他偏好和插件发现。
     pub hotkey: Result<HotkeyConfig, DiscoveryError>,
     pub rejected: Vec<RejectedEntry>,
@@ -267,6 +269,7 @@ pub(crate) fn discover_watching(
             plugins.insert(disabled.id.clone(), disabled);
         }
     }
+    let (notification_sources, notification_error_line) = config.notification_sources();
     let found = Discovery {
         plugins: plugins.into_values().collect(),
         idle_visible: config.idle_visible,
@@ -277,6 +280,8 @@ pub(crate) fn discover_watching(
         hotkey: config
             .hotkey()
             .map_err(|error| DiscoveryError::at(&path, error)),
+        notification_sources,
+        notification_error_line,
         rejected,
     };
     Ok((found, removed))

@@ -63,6 +63,7 @@ flowchart LR
     winrt["系统事件订阅"]
   end
   S -- "IslandApi::post" --> P1
+  notices["Windows 通知后台线程（按需）"] -- "PluginEvent（通知变化）" --> P1
   P1 -- "HostCommand（按发布标识合并）" --> UI
   UI -- "PluginEvent（点击/展开/结束回执）" --> P1
   prefs["偏好进程（按需）"] -- "匿名管道：命令" --> service["宿主偏好后台服务（按需）"]
@@ -78,7 +79,7 @@ flowchart LR
 
 1. **UI 线程从不执行 Lua、从不做文件/图像解码等阻塞工作**。`ui.image` 和 `ui.avatar_group` 的图像（文件、字节流、`HICON`）与备用源均在插件线程经 WIC 解码并预缩放到不可变的预乘 BGRA 缓冲 `Arc<DecodedImage>`（按缩放前源数据哈希和纹理尺寸去重），UI 线程只上传 GPU 纹理并按实时内容框采样。商店网络请求、验签、解包和图片解码在后台完成。
 2. **一个插件 = 一个 VM = 一个带消息泵的线程**。插件线程阻塞在 `MsgWaitForMultipleObjectsEx` 上，同时等待有界合并 `PluginEvent` 通道、`island.wait(handle, fn)` 注册的内核句柄以及 `QS_ALLINPUT`（分发 Win32 消息），使 FFI 下的 `SetWinEventHook(OUTOFCONTEXT)`、隐藏消息窗口、`RegNotifyChangeKeyValue` 等均无需轮询即可工作。插件写同步阻塞代码只会卡住它自己。
-3. **双向有界合并邮箱**：快照按标识合并，不能跨越撤回、重载等控制消息。插件普通队列上限 256，保护 Settings、偏好会话切换和已接收的偏好动作。偏好动作自身积压到上限时拒绝新动作并撤销会话，防止用旧输入保存。合并的 Settings 和 Presentation 按末次投递排序。每个在途 Alert 只接受当前代次及版本的首个结束回执，发布线程预留空间，插件按投递顺序与普通事件合并消费。回执不会挤出点击或彼此覆盖。
+3. **双向有界合并邮箱**：快照按标识合并，不能跨越撤回、重载等控制消息。插件普通队列上限 256，保护 Settings、[系统通知变化](adr/0016-system-notifications.md)、偏好会话切换和已接收的偏好动作。偏好动作自身积压到上限时拒绝新动作并撤销会话，防止用旧输入保存。合并的 Settings 和 Presentation 按末次投递排序。每个在途 Alert 只接受当前代次及版本的首个结束回执，发布线程预留空间，插件按投递顺序与普通事件合并消费。回执不会挤出点击或彼此覆盖。
 4. **跨线程进入 Lua 只有一条路**：向插件线程的通道投递 `PluginEvent`。原生代码通过 `island.h` 的 `IslandApi::post` 投递；LuaJIT FFI 回调绝不能在其他线程被调用。
 
 ## 帧循环
@@ -155,7 +156,7 @@ core 的 Arbiter 根据发布内容、待阅记录、Channel 策略、Detached �
 
 | 路径 | 内容 |
 |---|---|
-| `%APPDATA%\Island\config.toml` | 全局设置、顶层 [plugin_sources](design/updates-and-store.md#插件商店)（缺省预填官方源，接受空数组）、`[plugins.<id>]`（`enabled`/`priority`）、`[plugins.<id>.channels.<channel>]` Channel 策略覆盖与 `[plugins.<id>.settings]` 设置覆盖 |
+| `%APPDATA%\Island\config.toml` | 全局设置、顶层 [plugin_sources](design/updates-and-store.md#插件商店)（缺省预填官方源，接受空数组）、[notification_sources](plugin-api/notifications.md)（默认关闭）、`[plugins.<id>]`（`enabled`/`priority`）、`[plugins.<id>.channels.<channel>]` Channel 策略覆盖与 `[plugins.<id>.settings]` 设置覆盖 |
 | `island.exe` 同级 `plugins\` | 发行方通过 `-Plugins` 选配的 `.island`，只用于初次导入 |
 | `%LOCALAPPDATA%\Island\packages\` | 受管插件文件与安装记录 `index.toml`。仅 `current` 保存签名公钥；卸载后记录只保留 ID 标记、代次和退役清单 |
 | `%LOCALAPPDATA%\Island\updates\` | 用户主动下载并校验的[宿主安装包](design/updates-and-store.md#应用升级)，安装后可删除 |

@@ -80,6 +80,8 @@ pub struct GlobalPreferences {
     pub fullscreen_hide: bool,
     pub hotkey: HotkeyConfig,
     pub hotkey_error: Option<ConfigDiagnostic>,
+    /// 路由错误不代表插件加载失败，不应阻止清理失效的 Placement。
+    pub notification_error_line: Option<usize>,
 }
 
 impl Default for GlobalPreferences {
@@ -92,6 +94,7 @@ impl Default for GlobalPreferences {
             fullscreen_hide: true,
             hotkey: HotkeyConfig::default(),
             hotkey_error: None,
+            notification_error_line: None,
         }
     }
 }
@@ -348,6 +351,7 @@ impl Diagnostics {
                 .copied()
                 .unwrap_or(catalog.globals.hotkey),
             hotkey_error: found.hotkey.as_ref().err().map(Into::into),
+            notification_error_line: found.notification_error_line,
         };
         catalog.rejected = std::mem::take(&mut found.rejected);
         catalog.config_error = None;
@@ -693,9 +697,15 @@ mod tests {
         )])
         .unwrap();
         let watchdog = Watchdog::start().unwrap();
-        let generation =
-            GenerationState::register("clock", schema, &watchdog, Arc::default(), Arc::default())
-                .unwrap();
+        let generation = GenerationState::register(
+            "clock",
+            schema,
+            &watchdog,
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+        )
+        .unwrap();
         let values = |n: i64| {
             crate::discovery::validate_edits(&generation.schema, &toml::toml! { n = n }, ["n"])
                 .unwrap()
@@ -735,6 +745,7 @@ mod tests {
                 &watchdog,
                 Arc::default(),
                 router.diagnostics.clone(),
+                Arc::default(),
             )
             .unwrap()
         };

@@ -172,7 +172,7 @@ impl Panel {
                     note = "已校验发布签名和文件摘要。安装后将自动重新打开 Island。";
                     ("立即重启并安装", Command::InstallUpdate(installer.clone()))
                 } else {
-                    note = "当前副本未登记安装。请退出 Island 后手动运行安装包。";
+                    note = "无法确认当前副本的安装登记。请退出 Island 后手动运行安装包。";
                     ("打开所在文件夹", Command::Open(Open::Updates))
                 };
                 actions = actions.child(
@@ -401,6 +401,9 @@ impl Panel {
             files,
         );
         let mut diagnostics = section("诊断与文件", group(c).child(tools));
+        if let Some(error) = &env.notification_error {
+            diagnostics = diagnostics.child(info_bar(c, Severity::Warning, error.clone()));
+        }
         if env.log_failed {
             diagnostics = diagnostics.child(info_bar(
                 c,

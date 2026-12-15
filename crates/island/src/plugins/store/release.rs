@@ -129,18 +129,25 @@ impl Candidate {
     }
 }
 
-/// 先选兼容版本，再按数字版本选择。并列时保持配置顺序，绝不合计下载量。
+/// 先选兼容版本，再按数字版本选择。相同清单优先本次查到的源，其次按配置顺序。
 pub(super) fn select<'a>(
     candidates: impl Iterator<Item = &'a Candidate>,
     record: Option<&Record>,
     chosen: Option<&str>,
+    checked: impl Fn(&Candidate) -> bool,
 ) -> Option<(&'a Candidate, Item)> {
     let mut entries: Vec<_> = candidates.collect();
     let rank = |c: &Candidate| (c.incompatible.is_none(), c.number);
     let best = entries.iter().map(|c| rank(c)).max()?;
     entries.retain(|c| rank(c) == best);
     let pick = chosen.and_then(|url| entries.iter().find(|c| c.source.url == url).copied());
-    let selected = pick.unwrap_or(entries[0]);
+    let selected = pick.unwrap_or_else(|| {
+        entries
+            .iter()
+            .copied()
+            .find(|c| c.package.token == entries[0].package.token && checked(c))
+            .unwrap_or(entries[0])
+    });
     let mut item = selected.item(record);
     if matches!(item.status, Status::Install | Status::Update)
         && entries

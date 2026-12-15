@@ -272,13 +272,13 @@ fn installation() -> Result<Option<PathBuf>> {
 }
 
 fn verified_file(path: &Path, installer: &Installer) -> Result<[fs::File; 2]> {
-    let mut file = package::lock_file(path)?.context("安装包路径无效")?;
-    ensure!(file.metadata()?.len() == installer.size, "安装包大小不符");
+    let (mut file, size) = package::lock_file(path)?.context("安装包路径无效")?;
+    ensure!(size == installer.size, "安装包大小不符");
     let mut bytes = Vec::with_capacity(installer.size as usize);
     file.read_to_end(&mut bytes)?;
     verify(installer, &bytes)?;
     // 来源标记是独立数据流，需要单独锁到 Shell 完成检查。
-    let mut zone =
+    let (mut zone, _) =
         package::lock_file(&path.with_extension("exe:Zone.Identifier"))?.context("来源标记无效")?;
     bytes.clear();
     (&mut zone)
@@ -323,7 +323,8 @@ impl Service {
             save(&folder(true)?.0, &installer, &bytes)?;
             Ok(AppUpdate::Downloaded {
                 installer,
-                installed: installation()?.is_some(),
+                // 无法确认安装身份时仍可打开已下载的文件夹；原地安装前另行复核。
+                installed: matches!(installation(), Ok(Some(_))),
             })
         });
         Ok(())

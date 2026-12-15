@@ -303,9 +303,9 @@ impl Inbox {
         action: island_core::prefs::PrefsActionEvent,
     ) -> bool {
         let mut inbox = self.pending.lock().expect("inbox lock");
-        // 分别给 Settings、会话切换和一个可替换的普通事件留位。
+        // 分别给 Settings、通知变化、会话切换和一个可替换的普通事件留位。
         // 连偏好动作本身也积压到上限时撤销整份草稿，禁止保存越过被拒绝的输入。
-        const MAX_ACTIONS: usize = CAPACITY - 3;
+        const MAX_ACTIONS: usize = CAPACITY - 4;
         if inbox.queue.len() >= MAX_ACTIONS
             && inbox
                 .queue
@@ -391,6 +391,9 @@ impl Inbox {
             PluginEvent::Settings(_) => queue
                 .iter()
                 .position(|(_, e)| matches!(e, PluginEvent::Settings(_))),
+            PluginEvent::Notifications => queue
+                .iter()
+                .position(|(_, e)| matches!(e, PluginEvent::Notifications)),
             _ => None,
         };
         if let Some(index) = previous {
@@ -403,6 +406,7 @@ impl Inbox {
                     !matches!(
                         e,
                         PluginEvent::Settings(_)
+                            | PluginEvent::Notifications
                             | PluginEvent::PrefsOpen(_)
                             | PluginEvent::PrefsClose(_)
                             | PluginEvent::PrefsAction(..)
@@ -965,6 +969,19 @@ impl Sender {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notification_wake_survives_overflow_once() {
+        let inbox = Inbox::new().unwrap();
+        for _ in 0..10 {
+            inbox.push(PluginEvent::Notifications);
+        }
+        for i in 0..=CAPACITY {
+            inbox.push(PluginEvent::Presentation(i.to_string().into(), None));
+        }
+        assert!(matches!(inbox.pop(), Some(PluginEvent::Notifications)));
+        assert!(matches!(inbox.pop(), Some(PluginEvent::Presentation(..))));
+    }
 
     #[test]
     fn transient_lifecycle_survives_overflow_but_not_replacement() {

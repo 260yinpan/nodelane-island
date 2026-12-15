@@ -9,6 +9,7 @@ mod host;
 mod mailbox;
 pub mod managed;
 mod native;
+mod notifications;
 pub mod package;
 mod prefs;
 mod publication;

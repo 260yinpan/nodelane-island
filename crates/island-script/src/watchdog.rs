@@ -217,6 +217,7 @@ mod tests {
             &watchdog,
             Arc::default(),
             Arc::default(),
+            Arc::default(),
         )
         .unwrap();
         // SAFETY: GetCurrentThreadId takes no arguments and identifies this fixture's owner.

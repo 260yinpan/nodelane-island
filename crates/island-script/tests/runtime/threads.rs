@@ -46,6 +46,48 @@ fn text(host: &PluginHost) -> String {
 }
 
 #[test]
+fn notification_grants_are_origin_bound_and_callback_failures_are_private() {
+    let f = Fixture::new();
+    plugin(
+        &f,
+        r#"
+        local n = island.notifications
+        assert(n.key:match("^test@Island%-file%-"))
+        for _, opts in ipairs({{}, {source="*"}, {source="App",fallback=true}}) do
+            assert(not pcall(n.watch, opts, function() end))
+        end
+        local first, sibling
+        first = n.watch({source="App"}, function(batch)
+            first:cancel()
+            sibling:cancel()
+            error("sensitive text")
+        end)
+        sibling = n.watch({source="App"}, function() publish("late") end)
+        n.watch({fallback=true}, function(batch)
+            assert(next(batch.sources) == nil)
+            assert(#batch.added + #batch.updated + #batch.removed == 0)
+            publish("recovered")
+        end)
+    "#,
+    );
+    fs::write(
+        f.dir.join("config.toml"),
+        "[notification_sources]\n\"test@Island-file-other\"=['App']\nwrong='App'\nother=[1,'*','OK']",
+    )
+    .unwrap();
+    let host = f.start();
+    let diagnostics = host.diagnostics();
+    assert_eq!(diagnostics.globals.notification_error_line, Some(3));
+    assert!(diagnostics.rejected.is_empty() && diagnostics.config_error.is_none());
+    assert!(matches!(next(&host), HostCommand::Alert(_)));
+    assert_eq!(text(&host), "recovered");
+    let info = &host.diagnostics().plugins[0];
+    assert_eq!(info.recent_log.len(), 1);
+    assert!(info.recent_log[0].message.contains("系统通知回调失败"));
+    assert!(!info.recent_log[0].message.contains("sensitive text"));
+}
+
+#[test]
 fn transient_coalesces_its_first_snapshot_and_ignores_work_after_close() {
     let f = Fixture::new();
     let published = Gate::new();

@@ -62,12 +62,10 @@ pub(super) fn configured(value: Option<&Value>) -> Result<Vec<Source>> {
         .collect()
 }
 
-pub(super) fn load(config: &ConfigWriter) -> Result<(Vec<Source>, bool)> {
+pub(super) fn load(config: &ConfigWriter) -> Result<(Vec<Source>, Option<bool>)> {
     let values = config.overrides()?;
-    let auto_update = match values.get(AUTO_UPDATE) {
-        Some(v) => v.as_bool().context("plugin_auto_update 应为布尔值")?,
-        None => false,
-    };
+    // 缺省关闭；类型错误单独提示，不能阻断手动检查和本地管理。
+    let auto_update = values.get(AUTO_UPDATE).map_or(Some(false), Value::as_bool);
     Ok((configured(values.get(SOURCES))?, auto_update))
 }
 
@@ -121,6 +119,10 @@ struct Cached {
 }
 
 impl Origin {
+    pub fn checked(&self, id: &str) -> bool {
+        self.feed.is_some() && self.error.is_none() && !self.lookup_errors.contains_key(id)
+    }
+
     pub fn new(cache: &Path, source: &Source) -> Self {
         let mut origin = Self {
             cache: cache.join(package::sha256(source.url.as_bytes())),

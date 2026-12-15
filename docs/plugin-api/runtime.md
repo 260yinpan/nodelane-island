@@ -43,6 +43,7 @@ island.on("unload", function() check:cancel() end)
 | `island.on(event, fn)` | 接收插件自带模块的[自定义事件](native.md) |
 | `island.after(ms, fn)` / `island.every(ms, fn)` | 延迟一次或周期执行。动效由宿主驱动 |
 | `island.wait(handle, fn)` | 在插件消息泵等待 Win32 内核句柄，如注册表变更事件 |
+| `island.notifications.watch(filter, fn)` | 订阅[指定来源的 Windows 系统通知](notifications.md)，接收状态和合并后的变化 |
 | `island.log.debug/info/warn/error(...)` | 写带插件 ID 的宿主日志。`print` 等同 `info` |
 
 ## 卸载与交接
@@ -58,7 +59,7 @@ island.on("unload", function() check:cancel() end)
 
 **入口失败**：编译或顶层执行（含 `require`）失败时，本代停用，仍执行已注册的 `unload`。修复后从插件详情点「重载插件」或保存开发入口。仅改 Settings 不会重启。
 
-**回调失败**：普通 Lua 错误只终止本次回调，首次通过 `host` Channel 报告。预览和凭据错误使用固定摘要。传到宿主的[原生异常](native.md)会停代，首次致命错误有独立的诊断 Alert。
+**回调失败**：普通 Lua 错误只终止本次回调，首次通过 `host` Channel 报告。预览、系统通知回调和凭据错误使用固定摘要。传到宿主的[原生异常](native.md)会停代，首次致命错误有独立的诊断 Alert。
 
 **线程繁忙**：连续 2 秒未返回消息泵时，看门狗通过 `host` 发出一次 banner。宿主等待通道和写配置时暂停计时；原生阻塞等待使用 `busy_begin` / `busy_end`。
 

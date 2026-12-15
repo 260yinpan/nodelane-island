@@ -20,6 +20,7 @@ use windows::Win32::{
 
 enum Source {
     Event(String),
+    Notifications,
     Timer {
         at: Instant,
         period: Option<Duration>,
@@ -38,6 +39,7 @@ impl Subscriptions {
         lua: &Lua,
         island: &Table,
         state: Arc<GenerationState>,
+        origin: &str,
     ) -> mlua::Result<Rc<Self>> {
         let subscriptions = Rc::new(Self {
             state,
@@ -76,6 +78,39 @@ impl Subscriptions {
                 subs.add(lua, Source::Event(name), f)
             })?,
         )?;
+        let subs = subscriptions.clone();
+        let notifications = lua.create_table()?;
+        // 受管包换签或开发插件换路径后不能接管同名插件的授权。
+        let key = format!("{}@{origin}", subs.state.plugin);
+        notifications.set("key", key.as_str())?;
+        notifications.set(
+            "watch",
+            lua.create_function(move |lua, (options, f): (Table, Function)| {
+                let source = match (
+                    options.raw_get::<Value>("source")?,
+                    options.raw_get::<Value>("fallback")?,
+                ) {
+                    (Value::String(name), Value::Nil | Value::Boolean(false))
+                        if crate::notifications::valid_source(&name.to_str()?) =>
+                    {
+                        Some(name.to_str()?.to_string())
+                    }
+                    (Value::Nil, Value::Boolean(true)) => None,
+                    _ => {
+                        return Err(mlua::Error::runtime(
+                            "notifications.watch 需要指定 source 或 fallback=true",
+                        ));
+                    }
+                };
+                let id = subs.next.get();
+                let ticket = subs.add(lua, Source::Notifications, f)?;
+                subs.state
+                    .notifications
+                    .add(&subs.state, id, key.clone(), source);
+                Ok(ticket)
+            })?,
+        )?;
+        island.set("notifications", notifications)?;
         let subs = subscriptions.clone();
         island.set(
             "wait",
@@ -127,15 +162,19 @@ impl Subscriptions {
             "cancel",
             lua.create_function(move |_, _: Table| {
                 if let Some(subs) = weak.upgrade()
-                    && subs.entries.borrow_mut().remove(&id).is_some()
-                    && settings
-                    && subs
-                        .state
-                        .settings_listeners
-                        .fetch_sub(1, Ordering::Release)
-                        == 1
+                    && let Some((source, _)) = subs.entries.borrow_mut().remove(&id)
                 {
-                    subs.state.diagnostics.changed();
+                    if matches!(source, Source::Notifications) {
+                        subs.state.notifications.remove(subs.state.handle, Some(id));
+                    } else if settings
+                        && subs
+                            .state
+                            .settings_listeners
+                            .fetch_sub(1, Ordering::Release)
+                            == 1
+                    {
+                        subs.state.diagnostics.changed();
+                    }
                 }
                 Ok(())
             })?,
@@ -158,6 +197,14 @@ impl Subscriptions {
             .borrow()
             .iter()
             .filter_map(|(&id, (s, _))| matches!(s, Source::Event(n) if n == name).then_some(id))
+            .collect()
+    }
+
+    pub fn notifications(&self) -> Vec<u64> {
+        self.entries
+            .borrow()
+            .iter()
+            .filter_map(|(&id, (s, _))| matches!(s, Source::Notifications).then_some(id))
             .collect()
     }
 
@@ -204,7 +251,7 @@ impl Subscriptions {
                 Source::Timer { at, .. } => {
                     deadline = Some(deadline.map_or(*at, |old| old.min(*at)))
                 }
-                Source::Event(_) => (),
+                Source::Event(_) | Source::Notifications => (),
             }
         }
         // The kernel selects the first signaled handle. Rotate external registrations so that

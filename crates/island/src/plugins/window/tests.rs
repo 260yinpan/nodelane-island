@@ -836,7 +836,7 @@ fn imported_package_hot_reloads_after_install_and_unloads_on_uninstall() -> Resu
         // 已卸载插件可能留下停用覆盖；再次主动安装要启用，但仍保留用户的排序。
         fs::write(
             dir.join("config.toml"),
-            "plugin_sources=[]\n[plugins.probe]\nenabled=false\npriority=42\n",
+            "plugin_sources=[]\n[plugins.probe]\nenabled=false\npriority=42\n[notification_sources]\nwrong='App'\n",
         )?;
         let input = dir.join("probe.lua");
         let path = dir.join("probe.island");
@@ -918,9 +918,13 @@ fn imported_package_hot_reloads_after_install_and_unloads_on_uninstall() -> Resu
         });
         assert_eq!(stopped.store.detail.as_ref().unwrap().error, None);
         window.dispatch(Command::Store(Action::Uninstall("probe".into())))?;
-        until(&mut window, |s| {
-            s.store.managed.is_empty() && s.plugins.is_empty()
+        let removed = until(&mut window, |s| {
+            !s.scanning && s.store.managed.is_empty() && s.plugins.is_empty()
         });
+        // 单条通知配置写错不代表插件加载失败，不能挡住卸载或清理失效位置。
+        assert!(removed.environment.notification_error.is_some());
+        assert!(removed.rejected.is_empty() && removed.config_error.is_none());
+        window.dispatch(Command::Prune(Vec::new()))?;
         assert!(input.exists() && path.exists());
         let config = runtime.writers.config.overrides()?;
         assert_eq!(
