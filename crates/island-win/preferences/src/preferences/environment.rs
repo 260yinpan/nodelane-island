@@ -282,7 +282,12 @@ impl Panel {
             "完整动效"
         };
         let display = group(c)
-            .child(setting(c, "目标显示器", None, monitor))
+            .child(setting(
+                c,
+                "目标显示器",
+                Some("只影响停靠区，拖出的插件留在放置位置。"),
+                monitor,
+            ))
             .child(divider(c))
             .child(setting(
                 c,

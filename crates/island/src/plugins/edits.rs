@@ -181,7 +181,7 @@ impl Runtime {
             MonitorPolicy::Cursor => "cursor",
             MonitorPolicy::Foreground => "foreground",
         };
-        self.submit(vec![edit(&["monitor_policy"], "primary", value)])
+        self.submit(vec![edit(&["monitor_policy"], "cursor", value)])
     }
 
     pub(super) fn scale(&self, scale: IslandScale) -> Result<()> {

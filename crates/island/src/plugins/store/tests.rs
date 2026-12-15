@@ -84,7 +84,7 @@ fn first_install_accepts_any_author_and_respects_uninstall_markers() -> Result<(
 }
 
 #[test]
-fn versions_across_sources_use_one_candidate_and_only_its_download_count() -> Result<()> {
+fn versions_across_sources_use_only_the_chosen_download_count_and_publish_time() -> Result<()> {
     let Some(dir) = isolated_installation()? else {
         return Ok(());
     };
@@ -105,6 +105,7 @@ fn versions_across_sources_use_one_candidate_and_only_its_download_count() -> Re
     let mirror = make("b", "1.2.0", 1, 45)?;
     let newer = make("c", "1.10.0", 2, 12)?;
     let mut conflict = make("d", "1.10.0", 3, 200)?;
+    conflict.published = Some("2026-10-20T04:15:00Z".into());
     // 两个来源可以同名，选择必须依据 URL 并绑定到对应票据。
     conflict.source.name.clone_from(&newer.source.name);
     let choose =
@@ -122,6 +123,8 @@ fn versions_across_sources_use_one_candidate_and_only_its_download_count() -> Re
     let chosen = choose(vec![&newer, &conflict], Some("d"));
     assert_eq!(chosen.selected_url.as_deref(), Some("d"));
     assert_eq!(chosen.ticket, conflict.ticket);
+    assert_eq!(chosen.published, conflict.published);
+    assert_eq!(choose(vec![&newer, &conflict], Some("c")).published, None);
     assert_ne!(chosen.size, newer.package.release.size);
     assert_eq!(chosen.size, conflict.package.release.size);
     assert_eq!(
@@ -594,7 +597,7 @@ fn failed_lookups_keep_their_cache_and_do_not_block_other_updates() -> Result<()
             reply(503, ""),
             reply(
                 200,
-                r#"{"items":[{"items":[{"catalogEntry":{"version":"0.1.0","listed":true}}]}]}"#,
+                r#"{"items":[{"items":[{"catalogEntry":{"version":"0.1.0","listed":true,"published":"2026-12-15T08:00:00Z"}}]}]}"#,
             ),
         ]
     });
@@ -632,6 +635,11 @@ fn failed_lookups_keep_their_cache_and_do_not_block_other_updates() -> Result<()
     }
     assert_eq!(saved.items["probe"][0].downloads, Some(17));
     assert_eq!(view.updates[0].id, "probe");
+    assert_eq!(
+        view.updates[0].published.as_deref(),
+        Some("2026-12-15T08:00:00Z")
+    );
+    assert_eq!(saved.items["probe"][0].published, view.updates[0].published);
     assert_eq!(
         state.records["probe"].current.as_ref().unwrap().version,
         "0.0.9"

@@ -206,7 +206,7 @@ fn transient_pins_dock_across_attached_displays_and_recovers_after_unplug() -> R
     desktop_fixture(
         vec![],
         |app, _| {
-            let monitors = attached_monitors()?;
+            let monitors = crate::native::Desktop::attached_monitors()?;
             assert!(!monitors.is_empty());
             let mut now = Duration::ZERO;
             app.stage.handle(Input::IdleVisible(false), now);

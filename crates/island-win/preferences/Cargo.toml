@@ -16,6 +16,8 @@ gpui-kit-assets = "=0.13.0"
 image = { version = "0.25", default-features = false }
 island-core = { path = "../../island-core" }
 island-win = { path = ".." }
+# 复用 GPUI 已引入的时间库解析插件源的带时区时间，按本地日期展示。
+jiff = "0.2"
 tracing = "0.1"
 windows = { version = "=0.62.2", features = [
     "UI_ViewManagement",

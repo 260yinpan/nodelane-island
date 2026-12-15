@@ -796,8 +796,11 @@ impl Content {
         covers(&canvas.ops, ink)
     }
 
-    pub fn move_to_monitor(&mut self, bodies: &[Body]) {
+    pub fn move_to_monitor(&mut self, bodies: &[Body], moving: Option<Anchor>) {
         self.tracks.retain_mut(|track| {
+            if moving.is_some_and(|a| *track.blob.anchor() != a) {
+                return true;
+            }
             let source_survives = bodies.iter().any(|b| b.id == track.blob);
             if let Some(next) = &mut track.handoff {
                 let Some(dest) = bodies.iter().find(|b| b.id == next.blob) else {

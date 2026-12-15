@@ -1,3 +1,5 @@
+mod desktop;
+pub(crate) use desktop::{Desktop, Projection};
 use island_core::{
     IslandScale,
     geometry::{Point, Viewport},

@@ -414,13 +414,14 @@ mod tests {
         ])?;
         supervisor.refresh_preferences();
         wait_input(&rx, |input| matches!(input, Input::IdleVisible(false)))?;
+        // 全局策略先到，直接核对随后发往舞台的插件策略，避免读到重扫中的旧目录。
+        wait_input(&rx, |input| {
+            matches!(input, Input::Configure(id, p)
+                if id.as_ref() == "first" && !p.enabled && p.priority == Some(42))
+        })?;
         assert_eq!(fs::read_to_string(&path)?, source);
         assert!(router.generation("first").is_none());
         assert!(!supervisor.diagnostics().globals.idle_visible);
-        assert_eq!(
-            router.plugin_spec("first").unwrap().policy.priority,
-            Some(42)
-        );
         assert_eq!(
             writers.config.overrides()?["plugins"]["first"]["priority"].as_integer(),
             Some(42)

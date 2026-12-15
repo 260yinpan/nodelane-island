@@ -119,7 +119,7 @@ enum RowPress {
 pub(super) struct Menu {
     target: Hit,
     context: Context,
-    origin: Point,
+    pub(super) origin: Point,
     width: f32,
     bounds: Rect,
     labels: Vec<Arc<str>>,
@@ -305,7 +305,7 @@ impl<M: TextMeasurer> Stage<M> {
             scale: Spring::with_velocity(if self.reduced { 1. } else { 0.94 }, 1., 0.),
             opacity: Spring::with_velocity(0., 1., 0.),
         };
-        menu.place(self.viewport.work, Some(origin));
+        menu.place(self.monitor_at(origin).1.work, Some(origin));
         self.menu = Some(menu);
         self.hover = None;
         self.hover_at = None;

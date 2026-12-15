@@ -13,9 +13,15 @@ fn at_attachment_edge(mut slot: Rect, expansion: Rect, anchor: Point) -> Rect {
 impl<M: TextMeasurer> Stage<M> {
     pub(super) fn expanded_limits(&self) -> Size {
         // 宽度交给档位扣除屏幕留白；工作区四边各留 8，非临时岛还要给锚点及净距留 34 + 6。
-        let work = self.viewport.work;
+        let viewport = match &self.arbiter.decision().expanded {
+            Some(Owner::Activity(id)) => self
+                .anchor_for(id)
+                .map_or(self.viewport, |a| self.anchor_viewport(a)),
+            _ => self.viewport,
+        };
+        let work = viewport.work;
         Size::new(
-            self.viewport.monitor.width.min(work.width + 16.),
+            viewport.monitor.width.min(work.width + 16.),
             work.height - if self.is_transient() { 16. } else { 56. },
         )
     }
@@ -95,6 +101,16 @@ impl<M: TextMeasurer> Stage<M> {
     /// 换屏或改变缩放时，首帧就要按新坐标系恢复 Placement，从旧坐标插值会穿过其他 Blob
     /// 甚至飞出工作区。仅调整同屏工作区大小时仍用 Input::Viewport 续接位置弹簧。
     pub fn move_to_monitor(&mut self, viewport: Viewport, now: Duration) {
+        self.set_desktop(viewport, [], now);
+    }
+
+    /// 传入完整桌面（主屏在前）和 Dock 的目标工作区。先用原坐标系完成未松手的拖动。
+    pub fn set_desktop(
+        &mut self,
+        viewport: Viewport,
+        monitors: impl IntoIterator<Item = (u32, Viewport)>,
+        now: Duration,
+    ) {
         if self.menu_open() || self.navigating() || self.more_open() || self.inbox_open() {
             self.handle(Input::EndNavigation, now);
         }
@@ -104,8 +120,31 @@ impl<M: TextMeasurer> Stage<M> {
         }
         self.stationary_click = None;
         self.handle(Input::Leave, now);
-        self.handle(Input::Viewport(viewport), now);
+        // Dock 离开后重试曾被挤开的原始落点；其余停放点继续占位。
+        if self.viewport != viewport {
+            for park in self.parks.values_mut() {
+                if let Some((screen, saved)) = park.requested
+                    && screen == self.viewport
+                    && park.center.distance(screen.restore(saved)) > 0.01
+                {
+                    park.requested = None;
+                }
+            }
+        }
+        self.resize_desktop(viewport, monitors, now);
         self.snap_to_viewport();
+    }
+
+    /// 任务栏等只改变工作区时，保留当前捕获和位置弹簧。
+    pub fn resize_desktop(
+        &mut self,
+        viewport: Viewport,
+        monitors: impl IntoIterator<Item = (u32, Viewport)>,
+        now: Duration,
+    ) {
+        self.monitors.clear();
+        self.monitors.extend(monitors);
+        self.handle(Input::Viewport(viewport), now);
     }
 
     pub(super) fn snap_to_viewport(&mut self) {
@@ -132,7 +171,7 @@ impl<M: TextMeasurer> Stage<M> {
             body.dirty = true;
             true
         });
-        self.content.move_to_monitor(&self.bodies);
+        self.content.move_to_monitor(&self.bodies, None);
         scene::bridges(&mut self.bodies, self.reduced, 0.);
         self.dirty = true;
         self.rebuild_frame(0.);
@@ -171,6 +210,7 @@ impl<M: TextMeasurer> Stage<M> {
         );
         let mut targets = Vec::with_capacity(anchors.len() + usize::from(expanded.is_some()));
         for a in anchors {
+            let viewport = self.anchor_viewport(a);
             let attachment = expanded.as_ref().filter(|(anchor, ..)| *anchor == a);
             let migration = attachment
                 .filter(|(.., o)| matches!(o, Owner::Activity(_)))
@@ -220,7 +260,7 @@ impl<M: TextMeasurer> Stage<M> {
                 let radius = layout.radius;
                 // 背弧只参与工作区避让，前景的轮廓与液桥仍按正文计算。
                 let footprint = Size::new(size.width, size.height + 6. * f32::from(depth));
-                let mut rect = self.viewport.attached_rect(rect, cx, footprint, absorbed);
+                let mut rect = viewport.attached_rect(rect, cx, footprint, absorbed);
                 rect.height = size.height;
                 Target {
                     id: BlobId::Expanded(a),
@@ -248,7 +288,7 @@ impl<M: TextMeasurer> Stage<M> {
                 && let Some(card) = &expansion
                 && card.rect.y < rect.y
             {
-                let limit = self.viewport.work.bottom() - 8. - rect.height;
+                let limit = viewport.work.bottom() - 8. - rect.height;
                 rect.y = rect.y.max((card.rect.bottom() + 6.).min(limit));
             }
             targets.push(Target {
@@ -301,8 +341,8 @@ impl<M: TextMeasurer> Stage<M> {
             BlobId::Anchor(Anchor::More(_)) if !self.reduced => {
                 target.origin.expect("更多行从三点长出")
             }
-            BlobId::Anchor(Anchor::Detached(_)) => Rect::around(
-                self.viewport.dock(),
+            BlobId::Anchor(a @ Anchor::Detached(_)) => Rect::around(
+                self.anchor_viewport(a).dock(),
                 Size::new(target.rect.width, target.rect.height),
             ),
             _ => target.rect,
@@ -325,7 +365,7 @@ impl<M: TextMeasurer> Stage<M> {
         } else if target.id.more() {
             body.opacity.snap(0.);
         }
-        if target.id.detached() {
+        if target.id.detached() && self.anchor_viewport(*target.id.anchor()) == self.viewport {
             body.bridge.target = Some(Anchor::Dock);
             body.bridge.connected = true;
         }

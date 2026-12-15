@@ -116,6 +116,7 @@ pub(super) struct Origin {
 struct Cached {
     token: String,
     downloads: Option<u64>,
+    published: Option<String>,
 }
 
 impl Origin {
@@ -134,8 +135,10 @@ impl Origin {
         {
             for entry in saved {
                 if let Ok(package) = package::verify_token(&entry.token)
-                    && let Ok(candidate) = Candidate::new(package, source.clone(), entry.downloads)
+                    && let Ok(mut candidate) =
+                        Candidate::new(package, source.clone(), entry.downloads)
                 {
+                    candidate.published = entry.published;
                     origin
                         .items
                         .entry(candidate.package.release.id.clone())
@@ -164,6 +167,7 @@ impl Origin {
             .map(|c| Cached {
                 token: c.package.token.clone(),
                 downloads: c.downloads,
+                published: c.published.clone(),
             })
             .collect::<Vec<_>>();
         if let Ok(json) = serde_json::to_vec(&entries) {
@@ -313,14 +317,16 @@ fn lookup(
     let mut versions: Vec<_> = feed
         .versions(id)?
         .into_iter()
-        .filter_map(|v| Some((version(&v).ok()?, v)))
+        .filter_map(|v| Some((version(&v.version).ok()?, v)))
         .collect();
     versions.sort_unstable_by_key(|v| std::cmp::Reverse(v.0));
     let mut candidates = Vec::new();
-    for (_, v) in versions {
+    for (_, release) in versions {
         ensure!(keep_going(), "商店已关闭");
+        let v = release.version;
         // NuShelf 版本不可覆盖，本次注册页列出的已有版本可复用验签结果。
-        let candidate = if let Some(c) = cached.iter().find(|c| c.package.release.version == v) {
+        let mut candidate = if let Some(c) = cached.iter().find(|c| c.package.release.version == v)
+        {
             Candidate {
                 downloads,
                 ..c.clone()
@@ -335,6 +341,8 @@ fn lookup(
             }
             Candidate::new(p, source.clone(), downloads)?
         };
+        // 搜索命中的最新版未必兼容，只取当前候选版本的发布时间。
+        candidate.published = release.published;
         // 降序遍历，首个兼容版本即为本源最高可用版本。
         let found = candidate.incompatible.is_none();
         candidates.push(candidate);

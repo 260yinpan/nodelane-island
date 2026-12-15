@@ -324,23 +324,51 @@ impl<M: TextMeasurer> Stage<M> {
         if !self.at_stationary_click(p) {
             self.stationary_click = None;
         }
-        self.cursor = Some(p);
+        let previous = self.cursor.replace(p);
+        if self.drag.is_none()
+            && self
+                .pressed
+                .as_ref()
+                .is_some_and(|press| press.reached_drag_threshold(p))
+        {
+            self.lift(p);
+        }
         if let Some(d) = &self.drag {
             let id = d.id;
             let center = Point::new(p.x - d.grab.x, p.y - d.grab.y);
+            let crossed = self.monitors.len() > 1
+                && previous.is_some_and(|old| self.monitor_at(old).0 != self.monitor_at(p).0);
             if let Some(park) = self.parks.get_mut(&id) {
                 park.center = center;
             }
             if let Some(b) = self.body_mut(&BlobId::Anchor(Anchor::Detached(id))) {
-                b.geom.x.target = center.x;
-                b.geom.y.target = center.y;
+                if crossed {
+                    // 混合 DPI 屏幕之间的逻辑坐标可能不连续，不能让液桥和位置弹簧跨屏插值。
+                    b.bridge = Default::default();
+                    b.geom.x.snap(center.x);
+                    b.geom.y.snap(center.y);
+                    b.invalidate_content();
+                } else {
+                    b.geom.x.target = center.x;
+                    b.geom.y.target = center.y;
+                }
             }
-        } else if self
-            .pressed
-            .as_ref()
-            .is_some_and(|press| press.reached_drag_threshold(p))
-        {
-            self.lift(p);
+            if crossed {
+                // 锚点已可拖动时，展开体可能仍在收起。结束旧屏的附着和合体，
+                // 否则同簇画布会横跨两个逻辑工作区，裁掉新屏上的锚点。
+                let anchor = Anchor::Detached(id);
+                self.bodies.retain_mut(|b| {
+                    if b.bridge.target == Some(anchor) {
+                        b.bridge = Default::default();
+                        b.dirty = true;
+                    }
+                    b.id != BlobId::Expanded(anchor) && b.merge_into != Some(anchor)
+                });
+                self.content.move_to_monitor(&self.bodies, Some(anchor));
+                self.dirty = true;
+                // 即使布局未变，也要立即把被中断的合体墨迹交回目标单元。
+                self.sync_content(None, Some(self.now), None);
+            }
         }
         self.track_pointer();
         self.feedback();
@@ -492,18 +520,22 @@ impl<M: TextMeasurer> Stage<M> {
             .filter(|(k, _)| **k != drag.id)
             .map(|(_, p)| Rect::around(p.center, p.size))
             .collect();
+        let (monitor, viewport) = self.monitor_at(self.cursor.unwrap_or(center));
         let landing = if target.is_none() {
-            clamp_outside(self.viewport, self.dock_zone(), center, size, &others)
+            clamp_outside(viewport, self.dock_zone(), center, size, &others)
         } else {
             None
         };
         self.remove_saved_members(&drag.members);
         if let Some(center) = landing {
-            let placement = self.viewport.placement(center);
+            let placement = Placement {
+                monitor,
+                ..viewport.placement(center)
+            };
             let park = self.parks.get_mut(&drag.id).expect("drag has a Park");
             park.center = center;
             park.size = size;
-            park.requested = Some((self.viewport, placement));
+            park.requested = Some((viewport, placement));
             park.flight = Flight::Release;
             self.placements.insert(
                 drag.id,
@@ -536,15 +568,23 @@ impl<M: TextMeasurer> Stage<M> {
                     group.members.splice(at..at, drag.members);
                 }
             }
-            self.body_mut(&moving).expect("drag has a Body").merge_into = Some(target);
+            self.merge_group(drag.id, target);
+        }
+        // 跨屏拖动或融合后，展开体的可用宽高可能已改变。
+        if self.monitors.len() > 1 {
+            self.cache
+                .retain(|key, _| !matches!(key.form, Form::Expanded(_)) && key.omit.is_none());
         }
         self.update_parking();
         if let Some(Anchor::Detached(key)) = target
             && let Some(park) = self.parks.get_mut(&key)
             && let Some(saved) = self.placements.get_mut(&key)
         {
-            saved.placement = self.viewport.placement(park.center);
-            park.requested = Some((self.viewport, saved.placement));
+            saved.placement = Placement {
+                monitor,
+                ..viewport.placement(park.center)
+            };
+            park.requested = Some((viewport, saved.placement));
         }
         self.publish_placements();
         self.sync(None);

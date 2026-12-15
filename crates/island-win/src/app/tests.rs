@@ -16,12 +16,8 @@ use island_core::{
     view::{TextStyle, View},
 };
 use std::cell::Cell;
-use windows::{
-    Win32::Graphics::Gdi::{
-        CreateRectRgn, DeleteObject, EnumDisplayMonitors, EqualRgn, GetWindowRgn, HDC, HRGN,
-        PtInRegion, RGN_ERROR,
-    },
-    core::BOOL,
+use windows::Win32::Graphics::Gdi::{
+    CreateRectRgn, DeleteObject, EqualRgn, GetWindowRgn, HRGN, PtInRegion, RGN_ERROR,
 };
 
 #[test]
@@ -633,9 +629,13 @@ fn moving_contours_pass_through_blank_pixels_and_retiring_expansions_release_the
 }
 
 fn mouse(app: &App, message: u32, p: Point) -> MSG {
-    let pos = app.display.screen(p);
-    let x = (pos.x - app.display.work.left) as u16;
-    let y = (pos.y - app.display.work.top) as u16;
+    mouse_screen(app, message, app.display.screen(p))
+}
+
+fn mouse_screen(app: &App, message: u32, pos: POINT) -> MSG {
+    let work = app.window_bounds().1;
+    let x = (pos.x - work.left) as u16;
+    let y = (pos.y - work.top) as u16;
     MSG {
         hwnd: app.input_window.0,
         message,
@@ -1265,41 +1265,16 @@ fn work_area_change_keeps_the_renderer_and_moves_the_input_window() -> Result<()
     Ok(())
 }
 
-fn attached_monitors() -> Result<Vec<HMONITOR>, Error> {
-    unsafe extern "system" fn collect(
-        monitor: HMONITOR,
-        _: HDC,
-        _: *mut RECT,
-        data: LPARAM,
-    ) -> BOOL {
-        // SAFETY: EnumDisplayMonitors invokes this callback synchronously with the
-        // test's exclusive vector for the duration of the enumeration.
-        unsafe {
-            (*(data.0 as *mut Vec<HMONITOR>)).push(monitor);
-        }
-        true.into()
-    }
-    let mut monitors = Vec::<HMONITOR>::new();
-    // SAFETY: The callback appends only to our vector before the call returns.
-    unsafe {
-        EnumDisplayMonitors(
-            None,
-            None,
-            Some(collect),
-            LPARAM((&raw mut monitors) as isize),
-        )
-        .ok()?;
-    }
-    Ok(monitors)
-}
-
 #[test]
 #[ignore = "requires two attached monitors"]
-fn dpi_monitor_change_moves_full_monitor_render_and_work_area_input() -> Result<(), Error> {
+fn dpi_monitor_change_keeps_both_desktop_windows_and_moves_only_the_dock() -> Result<(), Error> {
     let _desktop = init_desktop()?;
-    let monitors = attached_monitors()?;
+    let monitors = Desktop::attached_monitors()?;
     let _raw_mouse = monitor::raw_mouse();
     let mut app = App::new(true)?;
+    let desktop = Desktop::load(app.target, app.display, app.scale)?;
+    let bounds = (desktop.rect, desktop.work);
+    app.apply_layout(app.target, app.display, Some(desktop), Duration::ZERO)?;
     let (sender, receiver) = mailbox::channel(&app.monitor_point)?;
     assert!(monitors.len() >= 2);
     let mut now = Duration::ZERO;
@@ -1323,9 +1298,10 @@ fn dpi_monitor_change_moves_full_monitor_render_and_work_area_input() -> Result<
             GetWindowRect(app.render_window.0, &mut render)?;
             GetWindowRect(app.input_window.0, &mut input)?;
         }
-        assert_eq!(render, display.rect);
-        assert_eq!(input, display.work);
+        assert_eq!((render, input), bounds);
         assert!(app.display == display);
+        let dock = app.desktop.as_ref().unwrap().dock(display).dock();
+        assert!(app.stage.frame().hit(dock).is_some());
         assert_eq!(app.renderer.as_ref().unwrap().presents, presents);
     }
     CURSOR.set(None);

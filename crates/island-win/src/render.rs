@@ -7,6 +7,7 @@ mod tests;
 mod text;
 
 use super::{Pixels, Stats};
+use crate::native::{Desktop, Projection};
 use content::{Layers, Painter};
 use island_core::{
     Stage, TextMeasurer,
@@ -292,7 +293,12 @@ impl Renderer {
         unsafe { self.composition.CheckDeviceState().map(|v| v.as_bool()) }
     }
 
-    fn assign(&mut self, frame: &Frame, overlays: &[Option<Overlay<'_>>; 2]) -> Result<()> {
+    fn assign(
+        &mut self,
+        frame: &Frame,
+        overlays: &[Option<Overlay<'_>>; 2],
+        project: impl Fn(f32) -> Projection,
+    ) -> Result<()> {
         self.next.clear();
         let count = frame.clusters.len() + overlays.iter().flatten().count();
         if self.order.len() == count
@@ -350,8 +356,13 @@ impl Renderer {
         let sizes = frame
             .clusters
             .iter()
-            .map(|c| c.bucket(self.scale))
-            .chain(overlays.iter().flatten().map(|o| o.bucket(self.scale)));
+            .map(|c| c.bucket(project(c.bounds.midpoint().x).scale))
+            .chain(
+                overlays
+                    .iter()
+                    .flatten()
+                    .map(|o| o.bucket(project(o.bounds().midpoint().x).scale)),
+            );
         for (ci, size) in sizes.enumerate() {
             if self.next[ci] != usize::MAX {
                 continue;
@@ -386,7 +397,19 @@ impl Renderer {
         Ok(())
     }
 
+    #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
     pub fn draw<M: TextMeasurer>(&mut self, stage: &Stage<M>, stats: Option<&Stats>) -> Result<()> {
+        self.draw_desktop(stage, stats, None)
+    }
+
+    pub fn draw_desktop<M: TextMeasurer>(
+        &mut self,
+        stage: &Stage<M>,
+        stats: Option<&Stats>,
+        desktop: Option<&Desktop>,
+    ) -> Result<()> {
+        let local = Projection::local(self.scale);
+        let project = |x| desktop.map_or(local, |d| d.project(x, false));
         let frame = stage.frame();
         self.layouts.check()?;
         if self.layouts.next_frame() {
@@ -396,10 +419,10 @@ impl Renderer {
         let overlays = [
             stage
                 .focus_ring()
-                .map(|ring| Overlay::focus(ring, frame, self.scale)),
+                .map(|ring| Overlay::focus(ring, frame, project(ring.contour.center.x).scale)),
             stage.menu().map(Overlay::Menu),
         ];
-        self.assign(frame, &overlays)?;
+        self.assign(frame, &overlays, project)?;
         let reordered = self.next != self.order;
         let overlay_blob = stats.and_then(|_| {
             frame
@@ -448,25 +471,29 @@ impl Renderer {
                 let overlay =
                     stats.zip(overlay_blob.and_then(|j| c.blobs().binary_search(&j).ok()));
                 let overlay_changed = s.has_overlay != overlay.is_some();
-                if same && !overlay_changed && s.last.is_some() && !c.dirty && c.settled {
+                let projection = project(c.bounds.midpoint().x);
+                let scale = projection.scale;
+                if same
+                    && s.projection == projection
+                    && !overlay_changed
+                    && s.last.is_some()
+                    && !c.dirty
+                    && c.settled
+                {
                     continue;
                 }
                 // 只按整像素提交画布，防止合成器再次插值整簇文字。局部绘制仍相对浮点原点。
-                let (origin, visual) =
-                    offset(c.bounds, frame.blobs[c.blobs()[0]].contour, self.scale);
-                if s.offset != Some(visual) {
-                    #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
-                    let t = self.measurements.as_ref().map(|_| Instant::now());
-                    s.visual.SetOffsetX2(visual.0)?;
-                    s.visual.SetOffsetY2(visual.1)?;
+                let (origin, visual) = offset(c.bounds, frame.blobs[c.blobs()[0]].contour, scale);
+                #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
+                let t = self.measurements.as_ref().map(|_| Instant::now());
+                if s.place(projection, visual)? {
                     #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
                     if let Some(t) = t {
                         offset_time += t.elapsed();
                     }
-                    s.offset = Some(visual);
                     changed = true;
                 }
-                let _elapsed = s.resize(&self.pipeline.context, c.bucket(self.scale), c.settled)?;
+                let _elapsed = s.resize(&self.pipeline.context, c.bucket(scale), c.settled)?;
                 #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
                 if let Some(elapsed) = _elapsed
                     && let Some(m) = &mut self.measurements
@@ -474,7 +501,7 @@ impl Renderer {
                     m.resizes.push(elapsed);
                 }
                 let raster = if c.raster_stable { visual } else { origin };
-                let constants = Constants::from_cluster(frame, c, self.scale, raster, stage);
+                let constants = Constants::from_cluster(frame, c, scale, raster, stage);
                 let mut revisions = [0; MAX_CLUSTER_BLOBS];
                 for (slot, &j) in c.blobs().iter().enumerate() {
                     revisions[slot] = frame.blobs[j].content_revision;
@@ -504,7 +531,12 @@ impl Renderer {
             }
             for (slot, overlay) in overlays.iter().flatten().enumerate() {
                 let i = self.next[frame.clusters.len() + slot];
-                let (moved, presented) = self.draw_overlay(i, overlay, stage.is_settled())?;
+                let (moved, presented) = self.draw_overlay(
+                    i,
+                    overlay,
+                    project(overlay.bounds().midpoint().x),
+                    stage.is_settled(),
+                )?;
                 changed |= moved;
                 if presented && (submitted.is_none() || self.stats_chain == Some(i)) {
                     submitted = Some(i);
@@ -581,12 +613,13 @@ impl Renderer {
     ) -> Result<()> {
         let s = &mut self.pool[i];
         let c = &stage.frame().clusters[ci];
-        let origin = (offset.0 / self.scale, offset.1 / self.scale);
+        let scale = s.projection.scale;
+        let origin = (offset.0 / scale, offset.1 / scale);
         let buffers = s.prepare(
             &self.pipeline.device,
             &self.pipeline.painter.dc,
             constants.layers,
-            self.scale,
+            scale,
             #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
             self.capture,
         )?;

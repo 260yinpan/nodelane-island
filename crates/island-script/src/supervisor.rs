@@ -496,6 +496,15 @@ impl Coordinator {
                 )
                 .map_err(|error| (&error).into())
             });
+        // 冷启动时即使配置损坏也要订阅默认的光标跟随；后续读取失败则保留上次有效选择。
+        let monitor = match &result {
+            Ok((found, _)) => found.monitor_policy,
+            Err(_) => self.monitor_policy.unwrap_or_default(),
+        };
+        if self.monitor_policy != Some(monitor) {
+            self.host.out.control(Input::MonitorPolicy(monitor));
+            self.monitor_policy = Some(monitor);
+        }
         let (mut found, removed) = match result {
             Ok(found) => found,
             Err(error) => {
@@ -531,12 +540,6 @@ impl Coordinator {
         if self.idle_visible != Some(idle_visible) {
             self.host.out.control(Input::IdleVisible(idle_visible));
             self.idle_visible = Some(idle_visible);
-        }
-        if self.monitor_policy != Some(found.monitor_policy) {
-            self.host
-                .out
-                .control(Input::MonitorPolicy(found.monitor_policy));
-            self.monitor_policy = Some(found.monitor_policy);
         }
         if self.scale != Some(found.scale) {
             self.host.out.control(Input::Scale(found.scale));

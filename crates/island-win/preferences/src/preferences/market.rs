@@ -732,7 +732,12 @@ impl Panel {
         let symbol = item.icon.as_deref().and_then(PluginIcon::parse);
         let id = item.id.clone();
         let size = plugin_size(item.size);
-        let label = format!("查看 {} 的详情，插件大小 {size}", item.name);
+        let updated = plugin_updated(item.published.as_deref());
+        let mut label = format!("查看 {} 的详情，插件大小 {size}", item.name);
+        if let Some(text) = &updated {
+            label.push('，');
+            label.push_str(text);
+        }
         let link = tile_link(c, "details", label)
             .disabled(self.store_busy())
             .child(identity(
@@ -757,7 +762,6 @@ impl Panel {
                 cx.listener(move |p, _, w, cx| p.show_store(Action::Detail(id.clone()), w, cx)),
             );
         let count = row()
-            .flex_1()
             .gap(space::XS)
             .text_color(c.secondary)
             .when_some(item.downloads, |r, n| {
@@ -778,7 +782,17 @@ impl Panel {
                 }),
                 |d, e| d.child(caption(c, e).px(space::CARD_X).text_color(c.danger)),
             )
-            .child(footer().child(count).child(self.store_action(item, cx)))
+            .child(
+                footer()
+                    .child(
+                        column()
+                            .flex_1()
+                            .gap_0()
+                            .child(count)
+                            .when_some(updated, |d, text| d.child(caption(c, text))),
+                    )
+                    .child(self.store_action(item, cx)),
+            )
             .id(key(("store", &item.id)))
     }
 

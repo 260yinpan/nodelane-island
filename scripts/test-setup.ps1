@@ -5,6 +5,8 @@ $root = Join-Path ([IO.Path]::GetTempPath()) $id
 $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
 $source = [IO.File]::ReadAllText("$PSScriptRoot\island.iss")
 $source = $source.Replace('{userappdata}\Island', '{src}\Roaming').Replace('{localappdata}\Island', '{src}\Local')
+# 初始化阶段还没有选择安装目录；用临时目录检查首次安装和保留数据重装的自启策略。
+$source = $source.Replace('"{app}\island.exe"', '"{src}\island.exe"')
 $links = 'link', 'Local\packages\link'
 
 # 只复用脚本函数，初始化时测试后立即退出。路径均相对临时 EXE，凭据只测目标名，不访问凭据库。
@@ -29,8 +31,8 @@ begin
     and not PluginTarget('Test-publisher:cli:ed25519', 'Test-key-')
     and not PluginTarget('Test-key-neighbor:cli:slot', 'Test-key-')
     and ClearFolder('{src}\Roaming', False) and not FirstInstall
-    and ClearFolder('{src}\Local', True) and FirstInstall
-    and CreateDir(ExpandConstant('{src}\Local\state')) and not FirstInstall
+    and ClearFolder('{src}\Local', True) and FirstInstall and DefaultAutostart
+    and CreateDir(ExpandConstant('{src}\Local\state')) and not FirstInstall and not DefaultAutostart
     and ClearFolder('{src}\Local', True) and FirstInstall
     and SaveStringToFile(ExpandConstant('{src}\Roaming\config.toml'), 'test', False)
     and not FirstInstall and ClearFolder('{src}\Roaming', False)

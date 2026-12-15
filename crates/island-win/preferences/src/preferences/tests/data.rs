@@ -328,6 +328,7 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
             item.source = path.file_name().unwrap().to_string_lossy().into_owned();
             item.sources.clear();
             item.downloads = None;
+            item.published = None;
             store.detail = Some(item);
         }
         Command::Store(Action::AutoUpdate(on)) => Arc::make_mut(&mut s.store).auto_update = *on,
@@ -444,6 +445,7 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
 pub fn catalog() -> Snapshot {
     let mut s = Snapshot::default();
     s.environment.idle_visible = true;
+    s.environment.autostart = true;
     s.environment.fullscreen_hide = true;
     s.environment.version = env!("CARGO_PKG_VERSION").into();
     s.environment.update = island_core::prefs::window::AppUpdate::Current;
@@ -537,6 +539,11 @@ pub fn catalog() -> Snapshot {
             ticket: format!("{id}:1.2.0"),
             status,
             downloads: Some(count),
+            published: Some(
+                (jiff::Timestamp::now()
+                    - jiff::SignedDuration::from_hours([3, 48, 240, 0, 23, 72][i]))
+                .to_string(),
+            ),
             size: 254_112 * (i as u64 + 1),
             license: Some("MIT".into()),
             repository: Some("https://example.org/".into()),

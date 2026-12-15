@@ -11,6 +11,32 @@ fn restored_pair(parked: Point, moving: Point) -> Host {
 }
 
 #[test]
+fn dragging_a_merging_group_across_screens_keeps_both_members_visible() {
+    let (a, b) = (viewport(), small_monitor());
+    let at = Point::new(700., 400.);
+    let mut h = restored_pair(at, Point::new(900., 650.));
+    h.stage.set_desktop(a, [(1, a), (2, b)], h.now);
+    h.begin_drag(h.anchor("moving"), at);
+    h.ticks(180);
+    h.input(Input::Up(at));
+    h.ticks(3);
+    assert_eq!(h.detached().count(), 2);
+    h.input(Input::Down(h.segment_center("parked"), Gesture::Right));
+    h.input(Input::Move(b.work.midpoint()));
+    h.ticks(180);
+    let mut visible = Vec::new();
+    h.stage.draw_commands(|cmd| {
+        if cmd.opacity > 0. && cmd.rect.x >= b.work.x {
+            visible.push(cmd.owner.clone());
+        }
+    });
+    assert_eq!(
+        visible,
+        ["parked", "moving"].map(|s| Owner::Activity(id(s)))
+    );
+}
+
+#[test]
 fn a_merge_into_the_first_folded_slot_keeps_the_dots_on_the_target_capsule() {
     for detached in [false, true] {
         let mut h = Host::new(false);

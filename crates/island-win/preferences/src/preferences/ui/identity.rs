@@ -42,6 +42,29 @@ pub fn plugin_size(bytes: u64) -> String {
     }
 }
 
+pub fn plugin_updated(published: Option<&str>) -> Option<String> {
+    let timestamp = published?.parse::<jiff::Timestamp>().ok()?;
+    updated_at(timestamp, &jiff::Zoned::now())
+}
+
+fn updated_at(timestamp: jiff::Timestamp, now: &jiff::Zoned) -> Option<String> {
+    // 相对时间按实际经过的时长计算；满一周按本地时区显示日期，不为文案单独唤醒窗口。
+    if timestamp > now.timestamp() {
+        return None;
+    }
+    let seconds = now.timestamp().duration_since(timestamp).as_secs();
+    Some(match seconds {
+        ..60 => "刚刚更新".into(),
+        60..3600 => format!("{} 分钟前更新", seconds / 60),
+        3600..86400 => format!("{} 小时前更新", seconds / 3600),
+        86400..604800 => format!("{} 天前更新", seconds / 86400),
+        _ => {
+            let date = timestamp.to_zoned(now.time_zone().clone()).date();
+            format!("{}年{}月{}日更新", date.year(), date.month(), date.day())
+        }
+    })
+}
+
 pub fn version(c: Colors, installed: Option<&str>, target: &str) -> Div {
     let from = installed.filter(|v| !v.is_empty() && *v != target);
     row()
@@ -79,4 +102,26 @@ pub fn tile_link(
         .p(tile::link_inset())
         .gap(space::MD)
         .line_height(typography::BODY_LINE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{plugin_updated, updated_at};
+
+    #[test]
+    fn update_time_uses_elapsed_hours_and_local_calendar_dates() {
+        let now = "2026-12-15T01:00:00+08:00[+08:00]".parse().unwrap();
+        for (time, label) in [
+            ("2026-12-14T17:00:00.1Z", None),
+            ("2026-12-14T17:00:00Z", Some("刚刚更新")),
+            ("2026-12-14T16:00:00.123456Z", Some("59 分钟前更新")),
+            ("2026-12-14T16:00:00Z", Some("1 小时前更新")),
+            ("2026-12-13T17:00:00Z", Some("1 天前更新")),
+            ("2026-12-07T17:00:01Z", Some("6 天前更新")),
+            ("2026-12-07T17:00:00Z", Some("2026年12月8日更新")),
+        ] {
+            assert_eq!(updated_at(time.parse().unwrap(), &now).as_deref(), label);
+        }
+        assert_eq!(plugin_updated(Some("不是时间")), None);
+    }
 }

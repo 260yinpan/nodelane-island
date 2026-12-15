@@ -55,11 +55,11 @@ pub enum Gesture {
     Right,
 }
 
-/// Selects the single display hosting the Island.
+/// 只选择 Dock 的目标显示器，脱离 Blob 按各自的 Placement 停放。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MonitorPolicy {
-    #[default]
     Primary,
+    #[default]
     Cursor,
     Foreground,
 }
@@ -308,6 +308,8 @@ struct Target {
 pub struct Stage<M> {
     measurer: M,
     viewport: Viewport,
+    /// 主屏在首位。只有 Dock 使用 viewport；各工作区共享互不重叠的桌面 DIP 坐标。
+    monitors: Vec<(u32, Viewport)>,
     arbiter: Arbiter,
     motion_policy: ReducedMotionPolicy,
     system_reduced: bool,
@@ -368,6 +370,7 @@ impl<M: TextMeasurer> Stage<M> {
             more: Arc::new(layout::more(&measurer)),
             measurer,
             viewport,
+            monitors: Vec::new(),
             arbiter: Arbiter::default(),
             motion_policy: ReducedMotionPolicy::System,
             system_reduced: reduced_motion,
@@ -582,8 +585,9 @@ impl<M: TextMeasurer> Stage<M> {
                     self.dirty = true;
                 }
                 self.viewport = viewport;
-                if let Some(menu) = &mut self.menu {
-                    menu.place(viewport.work, self.cursor);
+                if let Some(mut menu) = self.menu.take() {
+                    menu.place(self.monitor_at(menu.origin).1.work, self.cursor);
+                    self.menu = Some(menu);
                     self.dirty = true;
                 }
                 self.cache.clear();
@@ -964,7 +968,13 @@ impl<M: TextMeasurer> Stage<M> {
                     && self.content.cycle_visible(
                         b,
                         &self.frame.blobs[top + 1..],
-                        self.viewport.monitor,
+                        self.monitors
+                            .iter()
+                            .find(|(_, v)| {
+                                let p = self.frame.blobs[i].contour.center;
+                                v.monitor.contains(p.x, p.y)
+                            })
+                            .map_or(self.viewport.monitor, |(_, v)| v.monitor),
                         dt,
                     )
                 {

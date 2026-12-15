@@ -1,4 +1,5 @@
 use super::{Layers, created};
+use crate::native::Projection;
 use island_core::{
     Stage, TextMeasurer,
     geometry::Contour,
@@ -10,7 +11,7 @@ use windows::{
     Win32::{
         Foundation::E_INVALIDARG,
         Graphics::{
-            Direct2D::ID2D1DeviceContext,
+            Direct2D::{Common::D2D_RECT_F, ID2D1DeviceContext},
             Direct3D11::*,
             DirectComposition::*,
             Dxgi::{Common::*, *},
@@ -236,6 +237,7 @@ pub(super) struct Surface {
     pub chain: IDXGISwapChain1,
     pub size: (u32, u32),
     pub offset: Option<(f32, f32)>,
+    pub projection: Projection,
     pub members: Vec<BlobId>,
     pub revisions: [u64; MAX_CLUSTER_BLOBS],
     pub last: Option<Constants>,
@@ -308,6 +310,7 @@ impl Surface {
                 chain,
                 size,
                 offset: None,
+                projection: Projection::local(1.),
                 members: Vec::with_capacity(MAX_CLUSTER_BLOBS),
                 revisions: [0; MAX_CLUSTER_BLOBS],
                 last: None,
@@ -317,6 +320,36 @@ impl Surface {
                 presents: 0,
             })
         }
+    }
+
+    pub fn place(&mut self, p: Projection, origin: (f32, f32)) -> Result<bool> {
+        let offset = (origin.0 + p.x as f32, origin.1 + p.y as f32);
+        if self.projection == p && self.offset == Some(offset) {
+            return Ok(false);
+        }
+        // 只有本簇的位图带旧 DPI；其他屏的缓存与交换链继续复用。
+        if self.projection.scale != p.scale {
+            self.buffers = None;
+            self.last = None;
+        }
+        // SAFETY: visual 属于当前 UI 线程。裁切用画布内的坐标，防止阴影透到相邻屏。
+        unsafe {
+            self.visual.SetOffsetX2(offset.0)?;
+            self.visual.SetOffsetY2(offset.1)?;
+            if let Some(r) = p.clip {
+                self.visual.SetClip2(&D2D_RECT_F {
+                    left: r.left as f32 - offset.0,
+                    top: r.top as f32 - offset.1,
+                    right: r.right as f32 - offset.0,
+                    bottom: r.bottom as f32 - offset.1,
+                })?;
+            } else if self.projection.clip.is_some() {
+                self.visual.SetClip(None)?;
+            }
+        }
+        self.projection = p;
+        self.offset = Some(offset);
+        Ok(true)
     }
 
     pub fn resize(
@@ -361,6 +394,8 @@ impl Surface {
         scale: f32,
         #[cfg(any(test, debug_assertions, feature = "dev-tools"))] capture: bool,
     ) -> Result<&Buffers> {
+        // SAFETY: 各簇串行绘制，切换目标前没有进行中的 BeginDraw。
+        unsafe { dc.SetDpi(96. * scale, 96. * scale) };
         if self
             .buffers
             .as_ref()

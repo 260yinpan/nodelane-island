@@ -599,18 +599,18 @@ fn display_policies_reach_the_stage_on_startup_edits_and_config_removal() {
     };
     assert_eq!(
         apply(rt.until(|i| upsert(i, "sample", 12)), true),
-        (Some(Primary), follow, Some(System), Some(true))
+        (Some(Cursor), follow, Some(System), Some(true))
     );
     let file = config.join("config.toml");
     let rescan = || rt.until(|i| matches!(i, Input::Configure(id, _) if &**id == "sample"));
     fs::write(
         &file,
-        "monitor_policy = 'cursor'\nscale_percent = 75\nreduced_motion = 'reduced'\nfullscreen_hide = false",
+        "monitor_policy = 'primary'\nscale_percent = 75\nreduced_motion = 'reduced'\nfullscreen_hide = false",
     )
     .unwrap();
     assert_eq!(
         apply(rescan(), false),
-        (Some(Cursor), fixed, Some(Reduced), Some(false))
+        (Some(Primary), fixed, Some(Reduced), Some(false))
     );
     fs::write(
         &file,
@@ -624,12 +624,11 @@ fn display_policies_reach_the_stage_on_startup_edits_and_config_removal() {
     fs::remove_file(&file).unwrap();
     assert_eq!(
         apply(rescan(), true),
-        (Some(Primary), follow, Some(System), Some(true))
+        (Some(Cursor), follow, Some(System), Some(true))
     );
 }
 
-// Rejected discovery has no Stage output. Observe its diagnostic on the
-// coordinator thread; the global tracing subscriber is isolated in the child.
+// 配置热重载被拒绝时没有舞台输出，用子进程隔离全局日志订阅，等待协调线程报告诊断。
 fn config_rejections() -> mpsc::Receiver<String> {
     use tracing::{Event, Level, Metadata, Subscriber, field::Field, span};
     struct Rejections(mpsc::Sender<String>);
@@ -677,7 +676,7 @@ fn check_invalid_display_edits(root: &Path) {
         "sample",
         "island.activity {priority=12}",
     );
-    let policies = "monitor_policy = 'cursor'\nscale_percent = 125\nreduced_motion = 'reduced'\nfullscreen_hide = false\nhotkey = 'Ctrl+Alt+Space'\nhotkey_enabled = false\n";
+    let policies = "monitor_policy = 'primary'\nscale_percent = 125\nreduced_motion = 'reduced'\nfullscreen_hide = false\nhotkey = 'Ctrl+Alt+Space'\nhotkey_enabled = false\n";
     let settings = |priority| format!("[plugins.sample]\npriority = {priority}\n");
     let mut other = settings(40);
     fs::write(&file, format!("{policies}{other}")).unwrap();
@@ -690,7 +689,7 @@ fn check_invalid_display_edits(root: &Path) {
         if !c.enabled && c.binding == "Ctrl+Alt+Space".parse().unwrap())));
     assert_eq!(
         apply_display_inputs(&mut stage, initial, now),
-        (Some(Cursor), fixed, Some(Reduced), Some(false))
+        (Some(Primary), fixed, Some(Reduced), Some(false))
     );
     assert!(!stage.arbiter().hidden());
     let dock = stage.frame().blobs[0].id;
@@ -753,7 +752,7 @@ fn check_invalid_display_edits(root: &Path) {
     let follow = Some(IslandScale::default());
     assert_eq!(
         apply_display_inputs(&mut stage, inputs, now),
-        (Some(Primary), follow, Some(System), Some(true))
+        (Some(Cursor), follow, Some(System), Some(true))
     );
     assert!(stage.arbiter().hidden());
     stage.handle(Input::Fullscreen(false), now);

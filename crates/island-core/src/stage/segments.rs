@@ -140,7 +140,7 @@ impl<M: TextMeasurer> Stage<M> {
     ) -> (Vec<SegmentPlan>, Size) {
         let budget = match anchor {
             Anchor::Dock | Anchor::More(_) => self.viewport.dock_limit(),
-            Anchor::Detached(_) => self.viewport.detached_limit(),
+            Anchor::Detached(_) => self.anchor_viewport(anchor).detached_limit(),
         };
         // 待阅既不参与轮换也不折入三点，先单独预留尾部宽度。
         let Some(entry) = self.inbox_entry(anchor) else {

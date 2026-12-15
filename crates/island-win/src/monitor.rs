@@ -1,4 +1,4 @@
-//! Event sources for choosing the Island's single target monitor.
+//! Dock 目标显示器的事件源。
 use crate::{Error, native::primary_monitor};
 use island_core::MonitorPolicy;
 use std::{

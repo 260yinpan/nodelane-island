@@ -1,6 +1,31 @@
 use super::*;
 
 impl<M: TextMeasurer> Stage<M> {
+    pub(super) fn monitor_at(&self, p: Point) -> (Option<u32>, Viewport) {
+        self.monitors
+            .iter()
+            .find(|(_, v)| v.monitor.contains(p.x, p.y))
+            .map_or((None, self.viewport), |&(id, v)| (Some(id), v))
+    }
+
+    pub(super) fn anchor_viewport(&self, anchor: Anchor) -> Viewport {
+        let Anchor::Detached(id) = anchor else {
+            return self.viewport;
+        };
+        if let Some(park) = self.parks.get(&id)
+            && park.flight == Flight::Drag
+        {
+            return self.monitor_at(self.cursor.unwrap_or(park.center)).1;
+        }
+        // 暂时拔屏只改变实际停放点，保留原屏标识，接回后自动恢复。
+        let monitor = self.placements.get(&id).and_then(|g| g.placement.monitor);
+        self.monitors
+            .iter()
+            .find(|(id, _)| Some(*id) == monitor)
+            .or_else(|| self.monitors.first())
+            .map_or(self.viewport, |&(_, v)| v)
+    }
+
     pub(super) fn return_to_dock(&mut self, group: GroupId) {
         self.return_groups(|id, _| id == group);
     }
@@ -40,18 +65,40 @@ impl<M: TextMeasurer> Stage<M> {
         {
             groups.push(drag.id);
         }
-        // 统一更新 Dock 和 Placement；每个活跃 Blob 沿自身的合体弹簧续飞。
         self.arbiter.insert_in_dock(&members, None);
         for id in groups {
-            if let Some(body) = self.body_mut(&BlobId::Anchor(Anchor::Detached(id)))
-                && body.presence != Presence::Retiring
-            {
-                body.merge_into = Some(Anchor::Dock);
-            }
+            self.merge_group(id, Anchor::Dock);
+        }
+        if self.monitors.len() > 1 {
+            self.cache.retain(
+                |key, _| !matches!(&key.owner, Owner::Activity(id) if members.contains(id)),
+            );
         }
         self.update_parking();
         self.publish_placements();
         self.sync(None);
+    }
+
+    pub(super) fn merge_group(&mut self, id: GroupId, target: Anchor) {
+        let Some(body) = self.bodies.iter_mut().find(|b| {
+            b.id == BlobId::Anchor(Anchor::Detached(id)) && b.presence != Presence::Retiring
+        }) else {
+            return;
+        };
+        // 异屏归位（含目标屏无处停放）时在原地退场；同 Key 的墨迹也不能跨屏飞行。
+        if target == Anchor::Dock
+            && self.monitors.len() > 1
+            && !self
+                .viewport
+                .monitor
+                .contains(body.geom.x.value, body.geom.y.value)
+        {
+            for segment in &body.segments {
+                self.content.forget_owner(&segment.owner);
+            }
+        } else {
+            body.merge_into = Some(target);
+        }
     }
 
     pub(super) fn prune_members(&mut self, mut members: Vec<ActivityId>) {
@@ -176,12 +223,12 @@ impl<M: TextMeasurer> Stage<M> {
         for (key, placement, members) in groups {
             let owners = members.iter().cloned().map(Owner::Activity).collect();
             let (_, size) = self.capsule(Anchor::Detached(key), owners, None);
-            let request = (self.viewport, placement);
+            let viewport = self.anchor_viewport(Anchor::Detached(key));
+            let request = (viewport, placement);
             if let Some(park) = self.parks.get_mut(&key)
                 && park.requested == Some(request)
                 && park.size == size
-                && clamp_outside(self.viewport, zone, park.center, size, &resting)
-                    == Some(park.center)
+                && clamp_outside(viewport, zone, park.center, size, &resting) == Some(park.center)
             {
                 park.members = members;
                 resting.push(Rect::around(park.center, size));
@@ -190,8 +237,8 @@ impl<M: TextMeasurer> Stage<M> {
             }
         }
         for (key, request, members, size) in changed {
-            let wanted = self.viewport.restore(request.1);
-            if let Some(center) = clamp_outside(self.viewport, zone, wanted, size, &resting) {
+            let wanted = request.0.restore(request.1);
+            if let Some(center) = clamp_outside(request.0, zone, wanted, size, &resting) {
                 resting.push(Rect::around(center, size));
                 self.order += 1;
                 let park = self.parks.entry(key).or_insert_with(|| Park {

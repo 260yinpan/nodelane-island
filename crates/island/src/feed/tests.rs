@@ -54,7 +54,7 @@ fn root_and_named_feeds_use_the_same_scoped_protocol() -> Result<()> {
                     200,
                     r##"{"items":[
                     {"@id":"#page/1.0.0/1.1.0","items":[
-                        {"catalogEntry":{"listed":true,"version":"1.0.0"}},
+                        {"catalogEntry":{"listed":true,"version":"1.0.0","published":false}},
                         {"catalogEntry":{"listed":false,"version":"1.1.0"}}]},
                     {"@id":"#page/1.2.0/1.2.0","items":[
                         {"catalogEntry":{"listed":true,"version":"1.2.0"}}]}]}"##,
@@ -81,7 +81,11 @@ fn root_and_named_feeds_use_the_same_scoped_protocol() -> Result<()> {
         assert_eq!(hit.version, "1.2.0");
         assert_eq!(hit.downloads, Some(92));
         assert_eq!(page.items[1].downloads, None);
-        assert_eq!(feed.versions("timer")?, ["1.0.0", "1.2.0"]);
+        let versions = feed.versions("timer")?;
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0].version, "1.0.0");
+        assert_eq!(versions[1].version, "1.2.0");
+        assert!(versions.iter().all(|v| v.published.is_none()));
         assert!(feed.versions("missing")?.is_empty());
         assert_eq!(feed.manifest("timer", "1.2.0")?, b"<package/>");
         assert_eq!(feed.download("timer", "1.2.0")?, b"PK\0package");

@@ -60,6 +60,92 @@ fn mailbox_switches_the_background_mouse_registration_and_drops_it_on_exit() -> 
     Ok(())
 }
 
+// 在同一物理扫描行核对 GPU 与输入窗口的中心和宽度。
+fn check_widths(app: &App, expected: &[(POINT, usize)]) -> Result<(), Error> {
+    let (rect, work) = app.window_bounds();
+    let d = Display {
+        rect,
+        work,
+        ..app.display
+    };
+    let image = app.renderer.as_ref().unwrap().capture(d.extent())?;
+    let region = OwnedRegion::from_window(app.input_window.0);
+    let (pixels, _) = image.bgra.as_chunks::<4>();
+    for &(center, width) in expected {
+        let row = (center.y - rect.top - image.top) as usize;
+        let line = pixels.chunks_exact(image.width as usize).nth(row).unwrap();
+        assert_eq!(line[(center.x - rect.left - image.left) as usize][3], 255);
+        assert_eq!(line.iter().filter(|p| p[3] == 255).count(), width);
+        assert!(region.contains(center, d));
+        let hits = (work.left..work.right)
+            .filter(|&x| region.contains(POINT { x, ..center }, d))
+            .count();
+        // 工作区为奇数宽时，两个端点都可能正好落在像素中心。
+        assert!(hits.abs_diff(width) <= 1);
+    }
+    assert!(!app.needs_clock());
+    Ok(())
+}
+
+#[test]
+fn mixed_dpi_parking_keeps_gpu_and_hwnd_hits_on_the_drop_screen() -> Result<(), Error> {
+    let _desktop = init_desktop()?;
+    let mut app = App::new(true)?;
+    let mut now = Duration::ZERO;
+    let screen = |left, top, scale| Display {
+        rect: RECT {
+            left,
+            top,
+            right: left + 1200,
+            bottom: top + 900,
+        },
+        work: RECT {
+            left: left + 48,
+            top: top + 45,
+            right: left + 1200,
+            bottom: top + 900,
+        },
+        scale,
+        hz: 60,
+    };
+    let (primary, other) = (screen(0, 0, 1.), screen(-1200, -135, 1.5));
+    let desktop = Desktop::new(vec![(1, primary), (2, other)]);
+    let main = app.target;
+    app.apply_layout(main, primary, Some(desktop), now)?;
+    app.stage.handle(activity("park", 1), now);
+    settle(&mut app.stage, &mut now);
+    let down = primary.screen(app.stage.frame().blobs[0].contour.center);
+    let drop = POINT { x: -450, y: 390 };
+    for (msg, point) in [
+        (WM_LBUTTONDOWN, down),
+        (WM_MOUSEMOVE, drop),
+        (WM_LBUTTONUP, drop),
+    ] {
+        app.pointer_message(&mouse_screen(&app, msg, point), now)?;
+    }
+    settle(&mut app.stage, &mut now);
+    let secondary = HMONITOR(std::ptr::without_provenance_mut(1));
+    // 换屏请求与枚举之间拔线，保留完整旧布局，后续仍能换屏。
+    let bounds = app.window_bounds();
+    app.apply_display(secondary, other, now)?;
+    assert_eq!(app.target, main);
+    assert_eq!(app.window_bounds(), bounds);
+    for (target, display) in [(secondary, other), (main, primary)] {
+        app.apply_layout(target, display, None, now)?;
+        settle(&mut app.stage, &mut now);
+        app.draw(false, now)?;
+        // 单元停在 150% 屏（168 DIP），只有 Idle（96 DIP）随 Dock 换屏。
+        let area = display.viewport().work;
+        let dock = display.screen(Point::new(area.midpoint().x, area.y + 8. + 12.));
+        check_widths(&app, &[(drop, 252), (dock, (96. * display.scale) as usize)])?;
+    }
+    for message in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+        app.pointer_message(&mouse_screen(&app, message, drop), now)?;
+    }
+    assert!(app.user_expanded());
+    Ok(())
+}
+
 #[test]
 fn island_scale_keeps_dock_pixels_and_input_aligned_from_the_first_frame() -> Result<(), Error> {
     let _desktop = init_desktop()?;
@@ -79,21 +165,7 @@ fn island_scale_keeps_dock_pixels_and_input_aligned_from_the_first_frame() -> Re
         assert_eq!((d.work, d.rect), (system.work, system.rect));
         let center = d.screen(app.stage.frame().blobs[0].contour.center);
         assert!((center.x - (d.work.left + d.work.right) / 2).abs() <= 1);
-        let image = app.renderer.as_ref().unwrap().capture(d.extent())?;
-        let row = (center.y - d.rect.top - image.top) as usize;
-        let stride = image.width as usize * 4;
-        let pixels = image.bgra.chunks_exact(stride).nth(row).unwrap();
-        // Idle 宽 96 DIP。分别从 GPU 的不透明像素与输入窗的实际区域测量物理宽度。
-        let (pixels, _) = pixels.as_chunks::<4>();
-        let opaque = pixels.iter().filter(|p| p[3] == 255).count();
-        assert_eq!(opaque, width);
-        let region = OwnedRegion::from_window(app.input_window.0);
-        let hits = (d.work.left..d.work.right)
-            .filter(|&x| region.contains(POINT { x, ..center }, d))
-            .count();
-        // 工作区为奇数宽时，两个端点都可能正好落在像素中心。
-        assert!(hits.abs_diff(width) <= 1);
-        assert!(!app.needs_clock());
+        check_widths(&app, &[(center, width)])?;
     }
     // 手动期间收到新的系统 DPI，不重复绘制；恢复跟随时立即采用最新值。
     let mut updated = system;

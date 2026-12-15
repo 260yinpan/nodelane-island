@@ -625,9 +625,90 @@ fn saved_placement_restores_after_end_fullscreen_and_work_area_change() {
 }
 
 fn small_monitor() -> Viewport {
+    // 与 viewport() 的逻辑区间分开，也能用于同一桌面的双屏测试。
     Viewport {
-        monitor: Rect::new(0., 0., 640., 400.),
-        work: Rect::new(48., 0., 592., 360.),
+        monitor: Rect::new(3600., 0., 640., 400.),
+        work: Rect::new(3648., 0., 592., 360.),
+    }
+}
+
+#[test]
+fn a_parked_group_keeps_its_screen_and_yields_only_while_the_dock_is_there() {
+    let (a, b) = (viewport(), small_monitor());
+    let screens = [(1, a), (2, b)];
+    let mut h = Host::new(false);
+    h.stage.set_desktop(a, screens, h.now);
+    h.upsert(snapshot("a", 1));
+    h.ticks(180);
+    // 移动消息合并到松手，落点正好是另一屏的 Dock 位置。
+    h.input(left_down(h.center(Anchor::Dock)));
+    h.input(Input::Up(b.dock()));
+    let Some(StageEvent::Placements(mut groups)) = h.stage.drain_events().next() else {
+        panic!("松手应保存新的停放屏");
+    };
+    let mut h = Host::new(false);
+    h.stage.set_desktop(a, screens, h.now);
+    h.input(Input::Restore(groups.pop().unwrap()));
+    h.upsert(snapshot("a", 1));
+    h.ticks(180);
+    let parked = h.anchor("a");
+    near(h.center(parked).distance(b.dock()), 0.);
+    h.stage.set_desktop(b, screens, h.now);
+    assert!(h.center(parked).distance(b.dock()) >= 34.);
+    h.stage.set_desktop(a, screens, h.now);
+    near(h.center(parked).distance(b.dock()), 0.);
+    assert!(h.stage.drain_events().next().is_none());
+    h.input(Input::ReturnMembers(vec![id("a")]));
+    h.ticks(180);
+    assert_eq!(h.anchor("a"), Anchor::Dock);
+    assert_eq!(h.ticks(10), 0);
+}
+
+#[test]
+fn a_drop_without_room_on_the_other_screen_returns_without_crossing_the_desktop() {
+    let (a, mut b) = (viewport(), small_monitor());
+    b.work.height = 40.;
+    let mut h = Host::new(false);
+    h.stage.set_desktop(a, [(1, a), (2, b)], h.now);
+    h.upsert(snapshot("a", 1));
+    h.ticks(180);
+    h.input(left_down(h.center(Anchor::Dock)));
+    h.input(Input::Up(b.work.midpoint()));
+    for _ in 0..180 {
+        h.tick();
+        assert!(h.detached().all(|p| p.contour.center.x >= b.monitor.x));
+    }
+    assert_eq!(h.anchor("a"), Anchor::Dock);
+}
+
+#[test]
+fn dragging_across_displays_interrupts_an_attachments_exit_on_the_old_screen() {
+    for reduced in [false, true] {
+        let (a, b) = (viewport(), small_monitor());
+        let mut h = Host::new(reduced);
+        h.stage.set_desktop(b, [(1, a), (2, b)], h.now);
+        h.input(restore(id("a"), Placement::clamped(0.05, 0.3)));
+        h.upsert(snapshot("a", 1));
+        h.ticks(180);
+        let anchor = h.anchor("a");
+        let at = h.center(anchor);
+        h.input(Input::Down(at, Gesture::Right));
+        h.input(Input::Up(at));
+        assert!(h.stage.menu().unwrap().bounds.right() <= a.work.right());
+        h.input(Input::OutsideDown);
+        h.ticks(180);
+        h.click(at);
+        h.ticks(180);
+        let card = BlobId::Expanded(anchor);
+        assert!(h.blob(&card).contour.rect().right() <= a.work.right());
+        h.input(Input::OutsideDown);
+        h.ticks(4);
+        h.blob(&card);
+        let point = b.work.midpoint();
+        h.begin_drag(anchor, point);
+        h.tick();
+        assert!(!h.stage.frame().blobs.iter().any(|p| p.id == card));
+        assert!(h.stage.frame().hit(point).is_some());
     }
 }
 
@@ -819,19 +900,20 @@ fn switching_monitors_updates_segment_hit_rects_before_the_first_frame() {
 #[test]
 fn a_monitor_disconnect_ends_capture_in_the_original_coordinate_system() {
     let mut h = Host::new(true);
+    let (primary, other) = (small_monitor(), viewport());
+    let screens = [(1, primary), (2, other)];
+    h.stage.set_desktop(other, screens, h.now);
     h.upsert(snapshot("a", 1));
     h.ticks(180);
     let destination = Point::new(1250., 750.);
     h.begin_drag(Anchor::Dock, destination);
     h.ticks(240);
 
-    let work = Rect::new(0., 0., 640., 400.);
-    let next = Viewport {
-        monitor: work,
-        work,
+    let saved = Placement {
+        monitor: Some(2),
+        ..other.placement(destination)
     };
-    let saved = viewport().placement(destination);
-    h.stage.move_to_monitor(next, h.now);
+    h.stage.set_desktop(primary, [screens[0]], h.now);
     assert!(!h.stage.capturing());
     assert_eq!(
         h.stage.drain_events().collect::<Vec<_>>(),
@@ -840,8 +922,10 @@ fn a_monitor_disconnect_ends_capture_in_the_original_coordinate_system() {
             placement: saved
         }])]
     );
-    near(h.center(h.anchor("a")).distance(next.restore(saved)), 0.);
-    h.input(Input::Up(next.dock()));
+    near(h.center(h.anchor("a")).distance(primary.restore(saved)), 0.);
+    h.input(Input::Up(primary.dock()));
+    h.stage.set_desktop(primary, screens, h.now);
+    assert_eq!(h.center(h.anchor("a")), destination);
     assert!(h.stage.drain_events().next().is_none());
 }
 

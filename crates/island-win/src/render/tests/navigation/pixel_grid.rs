@@ -47,7 +47,13 @@ fn sharp_edges_match_input(d: &Desktop, image: &Pixels) -> Result<()> {
         Default::default(),
         display.work,
     )?;
-    InputRegion::default().update_with_menu(&input, display, d.stage.frame(), Some(contour))?;
+    InputRegion::default().update_with_menu(
+        &input,
+        display,
+        None,
+        d.stage.frame(),
+        Some(contour),
+    )?;
     // SAFETY: USER32 copies the window region into our temporary HRGN. All
     // membership queries are in client pixels and the copy is released here.
     let edges = unsafe {

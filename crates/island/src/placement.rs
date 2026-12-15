@@ -22,6 +22,7 @@ struct FileState {
 #[derive(Serialize, Deserialize)]
 struct Entry {
     members: Vec<Member>,
+    monitor: Option<u32>,
     fx: f32,
     fy: f32,
 }
@@ -43,13 +44,14 @@ fn load(path: &Path) -> io::Result<Vec<DetachedGroup>> {
     state
         .placement
         .into_iter()
-        .map(|Entry { members, fx, fy }| {
-            let members: Vec<_> = members
+        .map(|entry| {
+            let members: Vec<_> = entry
+                .members
                 .into_iter()
                 .map(|m| ActivityId::new(&m.plugin, &m.id))
                 .collect();
-            if !fx.is_finite()
-                || !fy.is_finite()
+            if !entry.fx.is_finite()
+                || !entry.fy.is_finite()
                 || members.is_empty()
                 || members.iter().any(|id| !seen.insert(id.clone()))
             {
@@ -60,7 +62,10 @@ fn load(path: &Path) -> io::Result<Vec<DetachedGroup>> {
             }
             Ok(DetachedGroup {
                 members,
-                placement: Placement::clamped(fx, fy),
+                placement: Placement {
+                    monitor: entry.monitor,
+                    ..Placement::clamped(entry.fx, entry.fy)
+                },
             })
         })
         .collect()
@@ -83,6 +88,7 @@ fn save(path: &Path, groups: &[DetachedGroup]) -> io::Result<()> {
                         id: id.id.to_string(),
                     })
                     .collect(),
+                monitor: g.placement.monitor,
                 fx: g.placement.fx,
                 fy: g.placement.fy,
             })
@@ -205,7 +211,10 @@ mod tests {
                     ActivityId::new("a.b", "引号 \""),
                     ActivityId::new("another", "one"),
                 ],
-                placement: Placement::clamped(0.73, 0.51),
+                placement: Placement {
+                    monitor: Some(42),
+                    ..Placement::clamped(0.73, 0.51)
+                },
             },
             DetachedGroup {
                 members: vec![ActivityId::new("a.b", "one")],

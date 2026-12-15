@@ -1,4 +1,4 @@
-//! 所有入口共享同一份已验签发行信息。源只影响取包位置和下载量。
+//! 所有入口共享同一份已验签发行信息。源提供取包位置、下载量和发布时间。
 use anyhow::{Context, Result, ensure};
 use island_core::prefs::store::{Item, Screenshot, Source, Status};
 use island_script::{
@@ -12,6 +12,7 @@ pub(super) struct Candidate {
     pub package: Arc<Verified>,
     pub source: Source,
     pub downloads: Option<u64>,
+    pub published: Option<String>,
     pub number: [u32; 3],
     pub incompatible: Option<String>,
     pub ticket: String,
@@ -27,6 +28,7 @@ impl Candidate {
             package: Arc::new(package),
             source,
             downloads,
+            published: None,
             ticket,
         })
     }
@@ -118,6 +120,7 @@ impl Candidate {
             license: release.license.clone(),
             repository: release.source.clone(),
             downloads: self.downloads,
+            published: self.published.clone(),
             size: release.size,
             source: self.source.name.clone(),
             status,

@@ -1,4 +1,4 @@
-use crate::native::{Display, Window};
+use crate::native::{Desktop, Display, Projection, Window};
 use island_core::{
     geometry::{Contour, Point},
     scene::{Cluster, Frame, MAX_CLUSTER_BLOBS},
@@ -37,8 +37,8 @@ struct Shape {
     links: [Option<(u8, u8, f32)>; MAX_CLUSTER_BLOBS - 1],
 }
 
-fn client_rect(d: Display, r: Rect) -> RECT {
-    let (x, y) = (d.rect.left - d.work.left, d.rect.top - d.work.top);
+fn client_rect(d: Projection, r: Rect) -> RECT {
+    let (x, y) = (d.x, d.y);
     RECT {
         left: x + (r.x * d.scale).floor() as i32,
         top: y + (r.y * d.scale).floor() as i32,
@@ -63,7 +63,7 @@ impl Shape {
         s
     }
 
-    fn build(&self, d: Display, rows: &mut Vec<RECT>, frame: &Frame, cluster: &Cluster) {
+    fn build(&self, d: Projection, rows: &mut Vec<RECT>, frame: &Frame, cluster: &Cluster) {
         rows.clear();
         let mut bounds = [RECT::default(); MAX_CLUSTER_BLOBS];
         let (mut left, mut right) = (f32::NEG_INFINITY, f32::INFINITY);
@@ -107,7 +107,7 @@ impl Shape {
     }
 }
 
-fn contour_rows(d: Display, c: Contour, rows: &mut Vec<RECT>) {
+fn contour_rows(d: Projection, c: Contour, rows: &mut Vec<RECT>) {
     // 和 Stage 一样在物理像素中心判定，避免反解圆角再取整时恰好多拦或漏掉一列。
     scan_patch(d, rows, client_rect(d, c.rect()), Some(c.center.x), |p| {
         c.sdf(p) <= 0.
@@ -115,20 +115,25 @@ fn contour_rows(d: Display, c: Contour, rows: &mut Vec<RECT>) {
 }
 // Each scanline is a complete GDI band. A bridge can split into multiple runs.
 fn scan_patch(
-    d: Display,
+    d: Projection,
     rows: &mut Vec<RECT>,
-    area: RECT,
+    mut area: RECT,
     axis: Option<f32>,
     hit: impl Fn(Point) -> bool,
 ) {
-    let contains = |x, y| {
-        hit(d.point(windows::Win32::Foundation::POINT {
-            x: x + d.work.left,
-            y: y + d.work.top,
-        }))
-    };
+    // 工作区并集的外接矩形可能包含任务栏和屏间空隙，不能在那里拦截鼠标。
+    if let Some(clip) = d.clip {
+        area.left = area.left.max(clip.left);
+        area.right = area.right.min(clip.right);
+        area.top = area.top.max(clip.top);
+        area.bottom = area.bottom.min(clip.bottom);
+        if area.left >= area.right || area.top >= area.bottom {
+            return;
+        }
+    }
+    let contains = |x, y| hit(d.point(x, y));
     if let Some(axis) = axis {
-        let split = d.rect.left - d.work.left + (axis * d.scale).round() as i32;
+        let split = d.x + (axis * d.scale).round() as i32;
         let split = split.clamp(area.left, area.right);
         for y in area.top..area.bottom {
             let edge = |mut lo: i32, mut hi: i32, inside| {
@@ -271,16 +276,19 @@ impl InputRegion {
     }
 
     pub fn update(&mut self, window: &Window, d: Display, frame: &Frame) -> Result<bool> {
-        self.update_with_menu(window, d, frame, None)
+        self.update_with_menu(window, d, None, frame, None)
     }
 
     pub fn update_with_menu(
         &mut self,
         window: &Window,
         d: Display,
+        desktop: Option<&Desktop>,
         frame: &Frame,
         menu: Option<Contour>,
     ) -> Result<bool> {
+        let project =
+            |x| desktop.map_or_else(|| Projection::input(d), |desk| desk.project(x, true));
         let mut changed = self.installed.is_none()
             || self.menu != menu
             || self.parts.len() != frame.clusters.len();
@@ -289,7 +297,7 @@ impl InputRegion {
         for ((old, rows), c) in self.parts.iter_mut().zip(&frame.clusters) {
             let s = Shape::from_cluster(frame, c);
             if *old != s {
-                s.build(d, rows, frame, c);
+                s.build(project(c.bounds.midpoint().x), rows, frame, c);
                 *old = s;
                 changed = true;
             }
@@ -303,7 +311,7 @@ impl InputRegion {
             self.rows.extend_from_slice(part);
         }
         if let Some(c) = menu {
-            contour_rows(d, c, &mut self.rows);
+            contour_rows(project(c.center.x), c, &mut self.rows);
         }
         merge_rows(&mut self.rows);
         // 亚像素变化、重叠或簇重排都可能不改变最终像素；避免 USER32 重算鼠标归属。
@@ -339,12 +347,7 @@ mod tests {
             _ => x >= 3,
         };
         let mut rows = Vec::new();
-        let d = Display {
-            rect: area,
-            work: area,
-            scale: 1.,
-            hz: 120,
-        };
+        let d = Projection::local(1.);
         scan_patch(d, &mut rows, area, None, |p| {
             contains(p.x as i32, p.y as i32)
         });

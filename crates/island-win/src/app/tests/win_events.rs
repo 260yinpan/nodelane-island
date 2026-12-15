@@ -6,6 +6,7 @@ use std::{
     process::{Child, Command, Stdio},
 };
 use windows::Win32::{System::Threading::CREATE_NO_WINDOW, UI::Accessibility::NotifyWinEvent};
+use windows::core::BOOL;
 
 #[path = "selector.rs"]
 mod selector;

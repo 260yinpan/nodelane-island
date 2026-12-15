@@ -176,7 +176,7 @@ variants!(ReducedMotionPolicy, System, Reduced, Full);
 record!(HotkeyConfig, enabled, binding);
 record!(ActivityId, plugin, id);
 record!(ChannelId, plugin, channel);
-record!(Placement, fx, fy);
+record!(Placement, monitor, fx, fy);
 record!(DetachedGroup, members, placement);
 record!(Activity, id, channel, presentation, detached);
 variants!(Presentation, Compact, Minimal, Expanded);
@@ -268,6 +268,7 @@ record!(
     license,
     repository,
     downloads,
+    published,
     size,
     source,
     sources,

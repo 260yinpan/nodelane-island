@@ -85,6 +85,8 @@ impl ChannelId {
 /// Persisted center of a Detached Blob in normalized work-area coordinates `[0, 1]²`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Placement {
+    /// 宿主分配的显示器标识；旧记录没有标识时按主屏恢复。
+    pub monitor: Option<u32>,
     pub fx: f32,
     pub fy: f32,
 }
@@ -92,6 +94,7 @@ pub struct Placement {
 impl Placement {
     pub fn clamped(fx: f32, fy: f32) -> Self {
         Self {
+            monitor: None,
             fx: fx.clamp(0.0, 1.0),
             fy: fy.clamp(0.0, 1.0),
         }

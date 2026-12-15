@@ -3,7 +3,7 @@ use island_core::arbiter::PluginPolicy;
 use std::sync::Arc;
 
 #[test]
-fn invalid_startup_toml_supplies_the_default_shortcut_until_a_valid_config_arrives() {
+fn invalid_startup_toml_supplies_default_shortcut_and_monitor_until_repair() {
     let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     let root = Temp::new();
     let config = root.0.join("config");
@@ -16,8 +16,10 @@ fn invalid_startup_toml_supplies_the_default_shortcut_until_a_valid_config_arriv
     let file = config.join("config.toml");
     fs::write(&file, "unfinished = [").unwrap();
     let rt = Runtime::open(&root.0);
+    rt.until(|i| matches!(i, Input::MonitorPolicy(MonitorPolicy::Cursor)));
     rt.until(|i| matches!(i, Input::Hotkey(c) if *c == HotkeyConfig::default()));
-    fs::write(&file, "hotkey = 'Alt+F7'").unwrap();
+    fs::write(&file, "hotkey = 'Alt+F7'\nmonitor_policy = 'primary'").unwrap();
+    rt.until(|i| matches!(i, Input::MonitorPolicy(MonitorPolicy::Primary)));
     let repaired = rt.until(|i| upsert(i, "p", 8));
     assert!(repaired.iter().any(|i| matches!(i, Input::Hotkey(c)
         if c.enabled && c.binding == "Alt+F7".parse().unwrap())));

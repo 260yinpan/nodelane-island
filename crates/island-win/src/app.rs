@@ -96,6 +96,7 @@ struct App {
     scale: IslandScale,
     system_scale: f32,
     display: Display,
+    desktop: Option<Desktop>,
     monitor_point: Arc<Mutex<(i32, i32)>>,
     inputs: Vec<Message>,
     region: InputRegion,
@@ -173,6 +174,7 @@ impl App {
             scale,
             system_scale: system.scale,
             display,
+            desktop: None,
             monitor_point: Arc::new(Mutex::new((display.work.left, display.work.top))),
             inputs: Vec::new(),
             region: InputRegion::default(),
@@ -210,58 +212,118 @@ impl App {
         system: Display,
         now: Duration,
     ) -> Result<(), Error> {
+        let desktop = if self.desktop.is_some() {
+            // HMONITOR 可能在采样与枚举之间失效。保留完整旧布局，等下一次系统通知重采样。
+            match Desktop::load(target, system.for_island(self.scale), self.scale) {
+                Ok(layout) => Some(layout),
+                Err(error) => {
+                    tracing::warn!(%error, "display transition deferred");
+                    return Ok(());
+                }
+            }
+        } else {
+            None
+        };
+        self.apply_layout(target, system, desktop, now)
+    }
+
+    fn apply_layout(
+        &mut self,
+        target: HMONITOR,
+        system: Display,
+        replacement: Option<Desktop>,
+        now: Duration,
+    ) -> Result<(), Error> {
         // 即使固定比例下画面没变，恢复跟随时也要用该屏最新的系统 DPI。
         self.system_scale = system.scale;
         let display = system.for_island(self.scale);
         let moved = target != self.target;
         let old = self.display;
-        if !moved && old == display {
+        let desktop = replacement.as_ref().or(self.desktop.as_ref());
+        let layout_changed = replacement.is_some() && self.desktop.as_ref() != desktop;
+        if !moved && old == display && !layout_changed {
             return Ok(());
         }
         // 换屏或缩放都切换了 DIP 坐标系。先在原工作区结束拖动，避免旧抓取偏移改变停放位置。
-        let rebase = moved || old.scale != display.scale;
+        let rebase = moved
+            || old.scale != display.scale
+            || layout_changed
+                && self
+                    .desktop
+                    .as_ref()
+                    .zip(desktop)
+                    .is_none_or(|(old, new)| !old.same_coordinates(new));
+        let (rect, work) = desktop.map_or((display.rect, display.work), |d| (d.rect, d.work));
+        let local = desktop.is_none();
         if rebase && self.captured.is_some() {
             self.release_capture()?;
         }
-        if moved && let Some(renderer) = &mut self.renderer {
+        let (old_rect, old_work) = self.window_bounds();
+        // 仅 Dock 换屏时不移动窗口或清空合成树，避免其他屏的停放内容闪烁。
+        if (old_rect != rect || moved && local)
+            && let Some(renderer) = &mut self.renderer
+        {
             self.redraw = true;
             if let Err(error) = renderer.detach_visuals() {
                 tracing::warn!(%error, "rebuilding composition after a monitor change");
                 self.discard_renderer();
             }
         }
-        if moved || old.rect != display.rect {
-            self.render_window.position(display.rect)?;
+        if old_rect != rect {
+            self.render_window.position(rect)?;
         }
-        if moved || old.work != display.work {
-            self.input_window.position(display.work)?;
+        if old_work != work {
+            self.input_window.position(work)?;
         }
-        if old.scale != display.scale
+        if local
+            && old.scale != display.scale
             && let Some(renderer) = &mut self.renderer
         {
             renderer.set_scale(display.scale);
         }
         self.target = target;
         self.display = display;
+        if replacement.is_some() {
+            self.desktop = replacement;
+        }
         *self.monitor_point.lock().unwrap_or_else(|e| e.into_inner()) =
             (display.work.left, display.work.top);
-        if rebase {
+        if let Some(d) = &self.desktop {
+            if rebase {
+                self.stage.set_desktop(d.dock(display), d.monitors(), now);
+            } else {
+                self.stage
+                    .resize_desktop(d.dock(display), d.monitors(), now);
+            }
+        } else if rebase {
             self.stage.move_to_monitor(display.viewport(), now);
         } else {
             self.stage.handle(Input::Viewport(display.viewport()), now);
         }
         self.burst = None;
         self.displayed = None;
-        if rebase || old.rect != display.rect || old.work != display.work {
+        if layout_changed || rebase || old.rect != display.rect || old.work != display.work {
             self.region = InputRegion::default();
             self.redraw = true;
         }
-        if moved {
+        if moved || layout_changed {
             self.sample_fullscreen(now);
             self.update_region()?;
             self.sync_cursor(now)?;
         }
         Ok(())
+    }
+
+    fn window_bounds(&self) -> (RECT, RECT) {
+        self.desktop
+            .as_ref()
+            .map_or((self.display.rect, self.display.work), |d| (d.rect, d.work))
+    }
+
+    fn point(&self, screen: POINT) -> Point {
+        self.desktop
+            .as_ref()
+            .map_or_else(|| self.display.point(screen), |d| d.point(screen))
     }
 
     fn sample_fullscreen(&mut self, now: Duration) {
@@ -300,7 +362,16 @@ impl App {
         if let Some(target) = self.requested_monitor(Some(self.target))
             && let Ok(display) = Display::on(target)
         {
-            self.apply_display(target, display, now)?;
+            // 光标频繁跨屏时复用同一份桌面快照，避免反复枚举设备和查询接口路径。
+            if self
+                .desktop
+                .as_ref()
+                .is_some_and(|d| d.contains(display.for_island(self.scale)))
+            {
+                self.apply_layout(target, display, None, now)?;
+            } else {
+                self.apply_display(target, display, now)?;
+            }
         }
         Ok(())
     }
@@ -342,10 +413,8 @@ impl App {
     fn restore_positions(&self, reason: u32) -> Result<(), Error> {
         if matches!(reason, WM_MOVE | WM_DISPLAYCHANGE) {
             // Windows may reposition a popup itself while changing desktop topology.
-            for (window, expected) in [
-                (&self.render_window, self.display.rect),
-                (&self.input_window, self.display.work),
-            ] {
+            let (rect, work) = self.window_bounds();
+            for (window, expected) in [(&self.render_window, rect), (&self.input_window, work)] {
                 let mut actual = RECT::default();
                 // SAFETY: Both HWNDs are owned by this PMv2 thread.
                 unsafe { GetWindowRect(window.0, &mut actual)? };
@@ -806,7 +875,7 @@ impl App {
         if !inside {
             self.track_leave(false)?;
         }
-        let point = screen.map(|p| self.display.point(p)).filter(|&p| {
+        let point = screen.map(|p| self.point(p)).filter(|&p| {
             // 无离开跟踪时只有阅读保护区还会收到后续移动。普通胶囊若凭位置恢复
             // 悬停，外窗接走下一次移动后按需单元会一直不归还；遮挡处也不能穿窗悬停。
             if inside {
@@ -829,7 +898,7 @@ impl App {
     }
 
     fn pointer_motion(&mut self, screen: POINT, now: Duration) -> Result<(), Error> {
-        let p = self.display.point(screen);
+        let p = self.point(screen);
         if !self.testing() && self.captured.is_none() {
             let inside = self.input_at(screen);
             if !inside && self.hits_island(p) {
@@ -850,10 +919,10 @@ impl App {
             hook.take_window_interaction(msg)
         };
         let screen = screen?;
-        let p = self.display.point(screen);
+        let p = self.point(screen);
         let inside = self
             .surfaces()
-            .any(|w| w.input_at(screen) && w.hits_island(w.display.point(screen)));
+            .any(|w| w.input_at(screen) && w.hits_island(w.point(screen)));
         if msg.message != hook::DOWN
             && let Some(owner) = hook.foreground()
         {
@@ -893,7 +962,7 @@ impl App {
                 unsafe {
                     ClientToScreen(hwnd, &mut point).ok()?;
                 }
-                let p = self.display.point(point);
+                let p = self.point(point);
                 match msg.message {
                     WM_MOUSEMOVE => return self.pointer_motion(point, now),
                     WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
@@ -951,7 +1020,7 @@ impl App {
                     self.track_leave(true)?;
                 }
                 Input::Wheel {
-                    point: self.display.point(point),
+                    point: self.point(point),
                     delta: (msg.wParam.0 >> 16) as i16 as i32,
                 }
             }
@@ -1058,6 +1127,7 @@ impl App {
         Ok(self.region.update_with_menu(
             &self.input_window,
             self.display,
+            self.desktop.as_ref(),
             self.stage.frame(),
             self.stage.menu().map(|m| m.hit_contour()),
         )?)
@@ -1134,7 +1204,11 @@ impl App {
             )?);
         }
         if let Some(renderer) = &mut self.renderer {
-            renderer.draw(&self.stage, overlay.then_some(&self.stats))?;
+            renderer.draw_desktop(
+                &self.stage,
+                overlay.then_some(&self.stats),
+                self.desktop.as_ref(),
+            )?;
         }
         let region_changed = self.captured.is_none() && self.update_region()?;
         if region_changed || visibility_changed {
@@ -1278,6 +1352,8 @@ pub fn run<F: FnMut(StageEvent)>(
     let _desktop = init_desktop()?;
     let mut app = App::new(options.probing())?;
     if !cfg!(test) && !options.probing() {
+        let desktop = Desktop::load(app.target, app.display, app.scale)?;
+        app.apply_layout(app.target, app.display, Some(desktop), Duration::ZERO)?;
         let mut watcher = fullscreen::FullscreenMonitor::start()?;
         if let Some(full) = watcher.sample(app.display.rect) {
             app.stage.handle(Input::Fullscreen(full), Duration::ZERO);

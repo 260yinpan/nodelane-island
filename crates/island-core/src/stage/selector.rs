@@ -153,6 +153,9 @@ impl<M: TextMeasurer> Stage<M> {
         let zone = targets[0].rect.outset(16.);
         let mut resting: Vec<_> = rows.iter().map(|row| row.rect).collect();
         for t in targets.iter_mut().filter(|t| t.id.detached()) {
+            if self.anchor_viewport(*t.id.anchor()) != self.viewport {
+                continue;
+            }
             let size = Size::new(t.rect.width, t.rect.height);
             if let Some(center) =
                 clamp_outside(self.viewport, zone, t.rect.midpoint(), size, &resting)

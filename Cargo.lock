@@ -2649,6 +2649,7 @@ dependencies = [
  "image",
  "island-core",
  "island-win",
+ "jiff 0.2.46",
  "tracing",
  "windows 0.62.2",
 ]

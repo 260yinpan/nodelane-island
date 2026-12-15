@@ -1,6 +1,6 @@
 # 分离渲染窗口与输入窗口
 
-Phase 0 采用方案 A。渲染窗口常驻主显示器工作区顶边，保留左右和底部各 48 DIP 的阴影画布（窗口尺寸已由 [ADR-0010](0010-seamless-multi-segment-fusion.md) 修订：渲染窗口覆盖整个显示器，输入窗扩大到工作区）。它使用 `WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT`。两个窗口均为置顶、不激活的工具窗口，响应 `MA_NOACTIVATE`。
+Phase 0 采用方案 A。渲染窗口使用 `WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT`，与输入窗口分离。两个窗口均为置顶、不激活的工具窗口，响应 `MA_NOACTIVATE`。窗口范围与各屏裁切见 [ADR-0010](0010-seamless-multi-segment-fusion.md)。
 
 矩形输入窗会截获端帽外角的点击。方案 A 用 `ExtCreateRegion` 和 `SetWindowRgn` 安装 SDF 内部的像素行，按物理像素中心取样。core 用同一 `L_n` 场的 `d ≤ 0` 判定悬停、按下和松开。
 

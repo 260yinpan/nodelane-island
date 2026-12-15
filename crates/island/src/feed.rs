@@ -47,6 +47,22 @@ pub struct Hit {
     pub downloads: Option<u64>,
 }
 
+#[derive(Deserialize)]
+pub struct Release {
+    listed: bool,
+    pub version: String,
+    #[serde(default, deserialize_with = "published")]
+    pub published: Option<String>,
+}
+
+fn published<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    // 展示字段异常不能阻断验签、选版或同源其他版本的更新。
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::String(s) if s.len() <= 40 => Some(s),
+        _ => None,
+    })
+}
+
 /// 根站、命名源和完整索引地址统一用完整的服务索引 URL 标识。
 pub fn normalize(input: &str) -> Result<String> {
     let input = input.trim();
@@ -156,7 +172,7 @@ impl Feed {
         Ok(page)
     }
 
-    pub fn versions(&self, id: &str) -> Result<Vec<String>> {
+    pub fn versions(&self, id: &str) -> Result<Vec<Release>> {
         #[derive(Deserialize)]
         struct Items<T> {
             items: Vec<T>,
@@ -164,12 +180,7 @@ impl Feed {
         #[derive(Deserialize)]
         struct Leaf {
             #[serde(rename = "catalogEntry")]
-            entry: Entry,
-        }
-        #[derive(Deserialize)]
-        struct Entry {
-            listed: bool,
-            version: String,
+            entry: Release,
         }
 
         let id = segment(id)?;
@@ -187,7 +198,7 @@ impl Feed {
             .into_iter()
             .flat_map(|page| page.items)
             .filter(|leaf| leaf.entry.listed)
-            .map(|leaf| leaf.entry.version)
+            .map(|leaf| leaf.entry)
             .collect())
     }
 

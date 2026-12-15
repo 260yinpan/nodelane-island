@@ -1,5 +1,5 @@
 use super::{
-    Renderer, finish_draw,
+    Projection, Renderer, finish_draw,
     surface::{Constants, Pass, raster_anchor},
 };
 use island_core::{
@@ -39,7 +39,7 @@ impl Overlay<'_> {
         }
     }
 
-    fn bounds(&self) -> Rect {
+    pub fn bounds(&self) -> Rect {
         match self {
             Self::Ring(ring) => ring.contour.rect().outset(ring.width * 0.5),
             Self::Menu(menu) => menu.bounds,
@@ -109,23 +109,17 @@ impl Renderer {
         &mut self,
         i: usize,
         overlay: &Overlay<'_>,
+        projection: Projection,
         settled: bool,
     ) -> Result<(bool, bool)> {
-        let origin = overlay.origin(self.scale);
+        let scale = projection.scale;
+        let origin = overlay.origin(scale);
         let s = &mut self.pool[i];
-        let moved = s.offset != Some(origin);
-        if moved {
-            // SAFETY: The visual is on this renderer's UI-thread composition device.
-            unsafe {
-                s.visual.SetOffsetX2(origin.0)?;
-                s.visual.SetOffsetY2(origin.1)?;
-            }
-            s.offset = Some(origin);
-        }
+        let moved = s.place(projection, origin)?;
         let pipeline = &self.pipeline;
-        s.resize(&pipeline.context, overlay.bucket(self.scale), settled)?;
+        s.resize(&pipeline.context, overlay.bucket(scale), settled)?;
         let constants = match overlay {
-            Overlay::Ring(ring) => Constants::focus(ring, self.scale, origin),
+            Overlay::Ring(ring) => Constants::focus(ring, scale, origin),
             Overlay::Menu(menu) => Constants::menu(menu.opacity),
         };
         let paint_menu = match overlay {
@@ -144,7 +138,7 @@ impl Renderer {
             &pipeline.device,
             &pipeline.painter.dc,
             constants.layers,
-            self.scale,
+            scale,
             #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
             self.capture,
         )?;
@@ -159,7 +153,7 @@ impl Renderer {
                 painter.dc.SetTarget(layers.target(0));
                 painter.dc.BeginDraw();
                 painter.dc.Clear(None);
-                let draw = painter.menu(menu, origin, self.scale);
+                let draw = painter.menu(menu, origin, scale);
                 let end = painter.dc.EndDraw(None, None);
                 painter.dc.SetTarget(None);
                 finish_draw(draw, end)?;

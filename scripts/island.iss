@@ -75,6 +75,8 @@ Source: "{#Payload}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
 Name: "{autoprograms}\{#Product}"; Filename: "{app}\island.exe"
 
 [Registry]
+; 只在全新安装时补空缺的自启项。卸载时仍按完整命令核对归属。
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "{#Product}"; ValueData: """{app}\island.exe"""; Flags: createvalueifdoesntexist; Check: DefaultAutostart
 ; 仅补空缺的默认关联；Windows 中已选定的打开方式优先。
 Root: HKCU; Subkey: "Software\Classes\.island"; ValueType: string; ValueData: "NodeLane.Island.Plugin"; Flags: createvalueifdoesntexist uninsdeletekeyifempty
 Root: HKCU; Subkey: "Software\Classes\.island\OpenWithProgids"; ValueType: string; ValueName: "NodeLane.Island.Plugin"; Flags: uninsdeletevalue uninsdeletekeyifempty
@@ -168,6 +170,12 @@ begin
     and not FileExists(ExpandConstant(Roaming + '\config.toml'))
     and not DirExists(ExpandConstant(LocalData + '\state'))
     and not FileExists(ExpandConstant(LocalData + '\packages\index.toml'));
+end;
+
+function DefaultAutostart: Boolean;
+begin
+  { 与宿主开关一致，Run 的 260 个字符包括命令两端的引号。 }
+  Result := FirstInstall and (Length(ExpandConstant('"{app}\island.exe"')) <= 260);
 end;
 
 function ValidDestination(Dir: String): Boolean;
