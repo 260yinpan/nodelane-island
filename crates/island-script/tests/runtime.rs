@@ -1,6 +1,8 @@
 //! Drive real plugin threads without creating an Island or running a UI frame loop.
 #[path = "runtime/discovery.rs"]
 mod discovery;
+#[path = "runtime/http.rs"]
+mod http;
 #[path = "runtime/images.rs"]
 mod images;
 #[path = "runtime/prefs.rs"]

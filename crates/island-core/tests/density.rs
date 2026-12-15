@@ -95,6 +95,7 @@ impl Host {
                 id: id(rank),
                 channel: "default".into(),
                 priority: rank,
+                active: false,
                 accent: None,
                 views,
             },

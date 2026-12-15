@@ -437,6 +437,13 @@ impl Arbiter {
             if priority != a.priority {
                 self.dock_order.retain(|id| *id != snapshot.id);
             }
+            // 停止活跃时把用户正在操作的展开体交给原有的临时归还机制。
+            if a.snapshot.active
+                && !snapshot.active
+                && matches!(&self.user_expanded, Some(Owner::Activity(id)) if id == &snapshot.id)
+            {
+                self.on_demand.push(snapshot.id.clone());
+            }
             a.snapshot = snapshot;
             a.grace = None;
             a.resident = resident;
@@ -488,14 +495,7 @@ impl Arbiter {
         self.dock_order.splice(at..at, members.iter().cloned());
         for id in members {
             self.park(id, false);
-            // Hidden 时偏好仍可归位，但不能把按需单元带进全屏例外或恢复后的 Dock。
-            if !self.hidden()
-                && self
-                    .activities
-                    .get(id)
-                    .is_some_and(|a| a.resident == Residency::OnDemand)
-                && !self.on_demand.contains(id)
-            {
+            if !self.on_demand.contains(id) {
                 self.on_demand.push(id.clone());
             }
         }
@@ -921,14 +921,6 @@ impl Arbiter {
     }
 
     fn decide(&mut self, now: Duration) {
-        self.on_demand.retain(|id| {
-            self.activities
-                .get(id)
-                .is_some_and(|a| !a.detached && a.resident == Residency::OnDemand)
-        });
-        if self.on_demand.is_empty() {
-            self.return_at = None;
-        }
         self.dock_order
             .retain(|id| self.activities.contains_key(id));
         // 滚轮与更多共用同一次仲裁的顺序，手动排序仅作用于可见单元。
@@ -936,7 +928,11 @@ impl Arbiter {
         candidates.clear();
         let mut members = Vec::new();
         for a in self.ranked() {
-            if a.resident == Residency::OnDemand {
+            // 全屏例外只允许提醒使用锚点，不能带出活跃或刚归位的按需项。
+            if a.resident == Residency::OnDemand && self.hidden() {
+                continue;
+            }
+            if a.resident == Residency::OnDemand && !a.snapshot.active {
                 candidates.push(a.snapshot.id.clone());
                 if !self.on_demand.contains(&a.snapshot.id) {
                     continue;
@@ -944,6 +940,8 @@ impl Arbiter {
             }
             members.push(a.snapshot.id.clone());
         }
+        // 归位和停止活跃都能申请临时显示，只有本次仲裁的候选才需要归还。
+        self.on_demand.retain(|id| candidates.contains(id));
         self.demand_candidates = candidates;
         if !self.dock_order.is_empty() {
             // Keep explicit drops in their relative order. New or reprioritized

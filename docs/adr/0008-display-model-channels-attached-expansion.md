@@ -13,7 +13,9 @@
 **Activity Channel 的常驻程度 `resident`：**
 
 - `always`：参与 Dock 仲裁，在 Dock 胶囊内占据一个**单元**；也可以单独拖出成 Detached Blob，或与其他 Detached Blob 无缝融合（[ADR-0010](0010-seamless-multi-segment-fusion.md)）。
-- `on_demand` 不主动占位。单击 Idle、滚轮轮换或从[更多](../design/visual-and-motion.md#31-dock-按需唤出与更多)打开时，Activity 作为临时单元进入 Dock。指针离开 Dock `3 s` 后，或用户再次滚轮时，滑出归还。临时显示期间可以拖出，拖出后成为 Detached Blob 并获得 Placement。
+- `on_demand`：插件在每次 [Activity 发布](../plugin-api/publication.md#activity)时声明 `active`（默认 `false`）。活跃项自动参与 Dock 仲裁，不占临时轮换位置，不触发展开。Hidden 时不显示，恢复后按最新快照判断。已脱离的 Activity 保持 Placement。
+  - 其余项可由单击 Idle、滚轮轮换或从[更多](../design/visual-and-motion.md#31-dock-按需唤出与更多)打开，作为临时单元进入 Dock。指针离开 Dock `3 s` 后，或用户再次滚轮时，滑出归还。显示期间可以拖出，拖出后成为 Detached Blob 并获得 Placement。
+  - 从活跃转为非活跃时，若用户正展开该项，转为临时单元，避免打断操作；否则退出 Dock。活跃状态不改变 Channel 策略。
 - `off`：完全不显示，也不能拖出。
 
 **Alert Channel 的属性：**
@@ -70,7 +72,7 @@ Alert 可声明整条提醒的主操作 `on_click`，无需额外按钮。点击
 
 | 层 | 决定什么 | 抢占顺序（由高到低） |
 |---|---|---|
-| 锚点层 | Dock 本身显示哪些单元 | `peek` 临时首单元、`always` 单元和临时显示的 `on_demand` 单元。按需保留更多和待阅入口，全空时为 Idle |
+| 锚点层 | Dock 本身显示哪些单元 | `peek` 临时首单元、`always` 单元和活跃或临时显示的 `on_demand` 单元。按需保留更多和待阅入口，全空时为 Idle |
 | 展开层 | 全局唯一的展开位给谁 | `prominent` → 用户展开（含更多、待阅和 Transient）→ `banner` |
 
 ## 附着展开与液态迁移

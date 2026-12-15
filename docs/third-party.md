@@ -22,6 +22,9 @@
 - `ring 0.17.14` 的 `git.dirty` 为 `true`，按[锁定发布包](https://crates.io/api/v1/crates/ring/0.17.14/download)核对 Apache-2.0 **及** ISC。除根目录三份许可外，另收录 `once_cell`、`slice.rs`、`third_party/fiat` 的声明及 Rust、C、头文件和汇编生成器署名。`untrusted` 的源码署名年份也不同于根许可。
 - `ureq 3.6.0` 启用 `native-tls-no-default` 和内置 `socks-proxy`，Windows 使用 `native-tls` → `schannel` 和系统根证书。发行图含 `rustls-pki-types`，不含 `rustls`、`webpki-roots` 或 OpenSSL 包。另收录 `schannel` 的 Microsoft、`der` 的 humantime 和 `base64ct` 的 Sc00bz 声明。
 - `native-tls 0.2.18` 清单声明 `MIT OR Apache-2.0`；[README](https://github.com/rust-native-tls/rust-native-tls/blob/3cf1877ee86814168255db6d73fbefc127211c1c/README.md#L101-L107) 另提 BSD-like 部分，但发布包未标明对应文件或给出独立 BSD 条款。保留这段原文和两份随附许可，具体适用范围待上游确认。
+- `curl 0.4.51` 和 `curl-sys 0.4.91+curl-8.22.0` 的绑定取各自的 MIT。Windows 以 `static-curl`、`ssl` 编译 libcurl 和 Schannel 后端，另取 `curl/COPYING`、`curl/lib/curlx/inet_ntop.c` 和 `inet_pton.c` 各自的 ISC 原文，以及编入的 C 源码署名。`socket2 0.6.7` 取 MIT，另列 Rust Project Developers 署名。
+- [curl-rust 的子模块](https://github.com/sagebind/curl-rust/tree/b4f5eeebb6e4746224fb73078aa4af47bc70dd84/curl-sys)与 [curl-8_22_0](https://github.com/curl/curl/releases/tag/curl-8_22_0) 同指 `01346829096c61b372692f6dc43ffa778c6caccd`。与[正式归档](https://curl.se/download/curl-8.22.0.tar.xz)比对，`lib/` 和 `include/` 下的 `.c`、`.h` 仅 `curlver.h` 的版本和日期不同：[发布脚本](https://github.com/curl/curl/blob/01346829096c61b372692f6dc43ffa778c6caccd/scripts/maketgz#L77-L103)把 `8.22.0-DEV`、`[unreleased]` 改为 `8.22.0`、`2026-09-02`。后续修复按 [8.22.0 公告](https://curl.se/docs/vuln-8.22.0.html)核对。
+- `libz-sys 1.1.33` 的绑定取 MIT。`.cargo/config.toml` 设置 `VCPKGRS_NO_ZLIB`，让 MSVC 静态编译包内 zlib 1.4；另取 `src/zlib/zlib.h` 的 Zlib 原文和 `trees.c` 的署名。脚本将 `curl-sys`、`libz-sys` 的发行特性纳入指纹，切换原生库时须复核。
 
 脚本校验已审计输入的 SHA-256，缺件或变化会在写入前失败。先排除缓存不全和子模块版本错误；升级时复核变更包的许可、源码内声明、资源与源码交付要求，再更新脚本中的输入指纹。发行文件或内嵌资源变化也须复核，依赖图无法发现手工复制的文件。
 

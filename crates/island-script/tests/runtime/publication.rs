@@ -171,6 +171,40 @@ fn activity_shallow_merges_state_and_dispatches_only_to_live_buttons_and_handles
 }
 
 #[test]
+fn activity_active_comes_from_the_view_and_a_bad_update_keeps_the_live_state() {
+    let f = Fixture::new();
+    f.plugin(
+        "task",
+        r#"
+        local ui, act, changes = island.ui, nil, {true, "false", false}
+        local function toggle()
+            assert(act.state.busy ~= "false")
+            act:set {busy = table.remove(changes, 1)}
+        end
+        act = island.activity {state = {active = true}, view = function(s)
+            return {active = s.busy, expanded = {center = ui.button(ui.text("toggle"), toggle)}}
+        end}
+        local label = ui.text("shared")
+        local shared = {active = "ignored", compact = {leading = label}, expanded = {center = label}}
+        island.alert {view = shared}
+        island.transient {view = shared}
+    "#,
+    );
+    let host = f.start();
+    let first = activity(&host);
+    assert!(!first.active);
+    assert_eq!(text(&alert(&host).views.expanded.center), "shared");
+    assert!(!transient(&host).active);
+    let click = button(Owner::Activity(first.id), &first.views, 0);
+    assert!(host.route(click.clone()));
+    assert!(activity(&host).active);
+    assert!(host.route(click.clone()));
+    assert!(text(&alert(&host).views.expanded.center).contains("active must be boolean"));
+    assert!(host.route(click));
+    assert!(!activity(&host).active);
+}
+
+#[test]
 fn countdown_rounds_up_only_the_published_seconds_and_keeps_its_numeric_key() {
     let f = Fixture::new();
     f.plugin(

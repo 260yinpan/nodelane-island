@@ -79,6 +79,7 @@ impl Host {
             ActivitySnapshot {
                 id: ActivityId::new("sample", name),
                 channel: "default".into(),
+                active: false,
                 accent: None,
                 priority: 0,
                 views: ActivityViews {
@@ -173,6 +174,7 @@ fn ring_and_gauge_retarget_one_live_reading_and_return_to_idle() {
                     id: ActivityId::new("sample", "meters"),
                     channel: "default".into(),
                     priority: 1,
+                    active: false,
                     accent: None,
                     views: ActivityViews {
                         compact_leading: Some(View::ring(value, None).key("ring")),
@@ -302,6 +304,7 @@ fn keyed_plain_text_reverses_size_in_one_layer_without_remeasuring_frames() {
                 id: ActivityId::new("sample", "focus"),
                 channel: "default".into(),
                 priority: 0,
+                active: false,
                 accent: None,
                 views: ActivityViews {
                     compact_leading: Some(View::text("A", style).key("line")),
@@ -353,6 +356,7 @@ fn local_color_changes_transition_as_one_run_without_remeasuring_animation_frame
                     id: ActivityId::new("sample", "rich"),
                     channel: "default".into(),
                     priority: 0,
+                    active: false,
                     accent: None,
                     views: ActivityViews {
                         compact_leading: Some(value.key("value")),
@@ -799,6 +803,7 @@ fn fully_migrated_anchor_is_absorbed_only_in_full_motion_and_accepts_returning_c
                 id: ActivityId::new("sample", "a"),
                 priority: 0,
                 channel: "default".into(),
+                active: false,
                 accent: None,
                 views: ActivityViews {
                     compact_leading: value(TextStyle::Label),
@@ -1063,6 +1068,7 @@ fn snapshot(id: &str, priority: u8, accent: Option<Color>, views: ActivityViews)
         id: ActivityId::new("sample", id),
         channel: "default".into(),
         priority,
+        active: false,
         accent,
         views,
     })))
@@ -2161,6 +2167,7 @@ fn migrating_ink_clears_the_anchor_before_siblings_fill_its_slot() {
                             id,
                             channel: "default".into(),
                             priority,
+                            active: false,
                             accent: None,
                             views,
                         },

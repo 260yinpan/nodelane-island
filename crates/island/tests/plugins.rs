@@ -59,7 +59,7 @@ island.on("presentation", function(id, presentation)
     -- Close only this fixture's own input window, including on a developer's desktop.
     local hwnd, pid = nil, ffi.new("unsigned long[1]")
     repeat
-        hwnd = user.FindWindowExA(nil, hwnd, "Island.Blob", "Island input")
+        hwnd = user.FindWindowExA(nil, hwnd, "Island.Blob", "NodeLane Island input")
         assert(hwnd ~= nil)
         user.GetWindowThreadProcessId(hwnd, pid)
     until pid[0] == ffi.C.GetCurrentProcessId()

@@ -4,12 +4,15 @@
 
 ## Activity
 
+在 Header 中声明 `@min_host 0.4.2`。将「剩余配额」渠道设为按需，下面的示例会在配额降至预警阈值时自动出现在 Dock。
+
 ```lua
 local ui = island.ui
 local function view(s)
   local value = ui.text(s.pct .. "%", { key = "pct", transition = "numeric" })
   local icon = ui.symbol("Download", { key = "icon" })
   return {
+    active = s.pct <= island.settings.low,
     compact = { leading = icon, trailing = value },
     minimal = icon,
     expanded = { size = "s", leading = icon, center = ui.text("配额"), trailing = value },
@@ -19,13 +22,15 @@ local act = island.activity {
   id = "main", channel = "level", priority = 50,
   state = { pct = 80 }, view = view,
 }
-act:set { pct = 79 }
+act:set { pct = 19 }
 ```
 
 - `id` 在插件内唯一，默认 `main`，不能使用保留前缀 `\0island/transient/`（`\0` 是 NUL）。`channel` 默认 `default`。`priority` 默认为 50，限制到 0–100，用户可覆盖。空间不足时，低优先级的 Activity 先收窄为 Minimal。
 - 三种发布均可用 `accent` 指定强调色，如 `"#0A84FF"`。
 - 读 `act.state` 获取当前状态。`act:set(patch)` 浅合并后重新求值 `view`；`act:finish()` 结束 Activity。
-- 只在可见内容变化时更新。`view` 在插件线程根据状态构建[不可变快照](views/index.md)，不做阻塞操作。
+- 在内容或活跃状态变化时更新。`view` 在插件线程根据状态构建[不可变快照](views/index.md)，不做阻塞操作。
+- `active` 是 Activity 的 `view(state)` 返回表中的可选布尔值，每次省略均为 `false`。宿主不读取 `state` 中的同名字段。类型错误时更新失败，保留原状态、快照和动作。
+- `on_demand` 下，`active = true` 自动参与 Dock 排序，不会自动展开，也不随临时单元归还。转为 `false` 后恢复按需唤出；若用户正展开该项，先保留为临时单元，按[原规则归还](../design/visual-and-motion.md#31-dock-按需唤出与更多)。`always`、`off`、Hidden 和已脱离的位置仍优先。
 - `island.on("presentation", function(id, p) ... end)` 在呈现改变时收到 `compact`、`minimal`、`expanded` 或 `nil`（不可见）。[更多](../design/visual-and-motion.md#31-dock-按需唤出与更多)中正在显示的行也会收到 `compact`。热重载接管时新代会收到当前呈现。
 
 ## Alert

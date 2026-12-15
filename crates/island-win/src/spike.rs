@@ -318,6 +318,7 @@ pub fn hit_test_spike() -> Result<(), Error> {
                 id: ActivityId::new("spike", "sample"),
                 channel: "default".into(),
                 priority: 1,
+                active: false,
                 accent: None,
                 views: ActivityViews::default(),
             }))),

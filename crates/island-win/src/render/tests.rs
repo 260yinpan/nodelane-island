@@ -83,6 +83,7 @@ impl Desktop {
                 id: id.clone(),
                 channel: "default".into(),
                 priority,
+                active: false,
                 accent: None,
                 views,
             },

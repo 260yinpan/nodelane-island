@@ -6,6 +6,7 @@ fn snapshot(name: &str, status: &str) -> Box<ActivitySnapshot> {
         id: ActivityId::new("region", name),
         channel: "default".into(),
         priority: 0,
+        active: false,
         accent: None,
         views: ActivityViews {
             compact_leading: Some(View::text("查", TextStyle::Label)),

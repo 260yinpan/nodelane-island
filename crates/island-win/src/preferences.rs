@@ -392,7 +392,7 @@ pub fn import_error(message: &str) {
         MessageBoxW(
             None,
             &HSTRING::from(message),
-            w!("Island · 无法导入插件包"),
+            w!("NodeLane Island · 无法导入插件包"),
             MB_ICONWARNING,
         )
     };
@@ -405,7 +405,7 @@ pub fn allow_activation(ready: &Event, import: Option<&Path>) -> Result<(), Erro
     unsafe {
         // 普通激活可预先置位；导入要等托盘能接收路径，启动失败时也须限时退出。
         if import.is_some() && WaitForSingleObject(ready.handle(), 15_000) != WAIT_OBJECT_0 {
-            return Err(Error::Check("等待 Island 托盘就绪超时"));
+            return Err(Error::Check("等待托盘就绪超时"));
         }
         let hwnd = FindWindowW(notification_icon::CLASS, None)?;
         let mut pid = 0;
@@ -419,7 +419,7 @@ pub fn allow_activation(ready: &Event, import: Option<&Path>) -> Result<(), Erro
             || exe.as_os_str() != std::ffi::OsString::from_wide(&path[..len as usize])
             || GetWindowThreadProcessId(hwnd, None) != thread
         {
-            return Err(Error::Check("托盘进程不是当前 Island"));
+            return Err(Error::Check("托盘进程不属于当前副本"));
         }
         let _ = AllowSetForegroundWindow(pid);
         if let Some(path) = import {

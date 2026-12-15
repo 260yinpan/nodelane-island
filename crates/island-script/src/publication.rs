@@ -139,14 +139,20 @@ impl Activity {
     }
 
     fn snapshot(&self, id: &ActivityId) -> Result<(HostCommand, Actions)> {
-        let (views, actions) = match &self.view {
-            Some(view) => ui::views(view.call(&self.state)?)?,
+        let (active, views, actions) = match &self.view {
+            Some(view) => {
+                let table = view.call(&self.state)?;
+                let active = ui::flag(&table, "active")?.unwrap_or(false);
+                let (views, actions) = ui::views(table)?;
+                (active, views, actions)
+            }
             None => Default::default(),
         };
         let snapshot = ActivitySnapshot {
             id: id.clone(),
             channel: self.channel.clone(),
             priority: self.priority,
+            active,
             accent: self.accent,
             views,
         };
@@ -192,6 +198,7 @@ impl Transient {
             id: id.clone(),
             channel: self.channel.clone(),
             priority: 50,
+            active: false,
             accent: self.accent,
             views,
         };

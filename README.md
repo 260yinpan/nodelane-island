@@ -1,10 +1,10 @@
-# Island
+# NodeLane Island
 
 Windows 11 上的灵动岛。把天气、网速、翻译和其他插件放在桌面顶部，点击展开，拖出后可以单独停放。
 
 **[官网下载](https://island.nodelane.net/)** · [安装与升级](docs/distribution.md) · [插件商店](https://island.nodelane.net/#plugins)
 
-全新安装后首次启动，Island 会打开「插件 → 发现」。勾选想用的插件，点击「安装所选」即可一起安装。也可以跳过或关窗，稍后点击系统托盘的黑白 **N**，再进入「插件 → 发现」。在「发现」中点击已安装插件的「打开」即可进入设置。
+全新安装后首次启动，NodeLane Island 会打开「插件 → 发现」。勾选想用的插件，点击「安装所选」即可一起安装。也可以跳过或关窗，稍后点击系统托盘的黑白 **N**，再进入「插件 → 发现」。在「发现」中点击已安装插件的「打开」即可进入设置。
 
 在「岛与环境」调整缩放。安装版启动时发现新版会提醒一次，在「关于」点击「立即更新」，完成后自动重启。
 
@@ -20,7 +20,7 @@ git submodule update --init -- third_party/luajit
 
 本仓库包含宿主、通用 SDK 和独立的 `island-cli.exe`，可以独立构建、测试和[分发](docs/distribution.md)。插件开发指南、随包模块和可运行示例从 `island-plugins` 仓库的 `docs/index.md` 进入。
 
-**[插件 API 参考](docs/plugin-api/index.md)** · [呈现模板](docs/plugin-api/views/presentation.md) · [偏好表单](docs/plugin-api/preferences/forms.md) · [Lua 声明](sdk/lua/island.d.lua) · [原生 ABI](sdk/include/island.h)
+**[插件 API 参考](docs/plugin-api/index.md)** · [HTTP 请求](docs/plugin-api/http.md) · [呈现模板](docs/plugin-api/views/presentation.md) · [偏好表单](docs/plugin-api/preferences/forms.md) · [Lua 声明](sdk/lua/island.d.lua) · [原生 ABI](sdk/include/island.h)
 
 Dock 的[更多](docs/design/visual-and-motion.md#31-dock-按需唤出与更多)逐行展示隐藏的 Activity。[待阅](docs/design/visual-and-motion.md#32-待阅)单独收纳本次运行内未操作便超时的提醒。
 
@@ -40,7 +40,7 @@ cargo build --release --locked -p island -p island-preferences --bin island --bi
 
 正式模式只按安装记录加载受管插件。发行包默认不带插件；发行方可通过 [`-Plugins`](docs/distribution.md#构建输入) 随附本地签名包，仅首次导入，卸载后不会自动装回。
 
-在「[Island 插件与偏好](docs/design/preferences.md) → 插件」管理[插件源](docs/design/updates-and-store.md#插件商店)。可在「已安装」导入本地 `.island`，安装版也可直接双击文件，查看详情后确认安装。
+在「[NodeLane Island 插件与偏好](docs/design/preferences.md) → 插件」管理[插件源](docs/design/updates-and-store.md#插件商店)。可在「已安装」导入本地 `.island`，安装版也可直接双击文件，查看详情后确认安装。
 
 启动时自动检查已安装插件。在「可更新」可逐项或全部更新；搜索或筛选来源后只更新匹配项。「启动时自动更新」默认关闭，开启后从下次启动起自动更新签名公钥不变、兼容且无冲突的插件。
 
@@ -65,7 +65,7 @@ cargo tree --locked --workspace -e normal --depth 1 --no-dedupe
 
 仅 Debug 或 `dev-tools` 构建支持 `island --dev-plugins DIR`。指定[开发目录](docs/plugin-api/runtime.md)后保存即热重载。打包与发布见 [island-cli.exe](docs/design/plugin-publishing.md#打包与发布)。
 
-默认测试在 Windows 桌面会话中直接启动 `island.exe`：`desktop` 检查真实绘制、Placement 恢复与静止零帧，`plugins` 用隔离的 AppData 检查插件加载、Presentation 回调、热重载和卸载。两项都无需另加 feature。另见 [GPUI 偏好窗口测试与截图](docs/qa-checklist.md#island-插件与偏好)。
+默认测试在 Windows 桌面会话中直接启动 `island.exe`：`desktop` 检查真实绘制、Placement 恢复与静止零帧，`plugins` 用隔离的 AppData 检查插件加载、Presentation 回调、热重载和卸载。两项都无需另加 feature。另见 [GPUI 偏好窗口测试与截图](docs/qa-checklist.md#nodelane-island-插件与偏好)。
 
 ## Release 自检与测量
 

@@ -1,6 +1,6 @@
 ﻿[Setup]
 AppId=NodeLane.Island
-AppName=Island
+AppName=NodeLane Island
 AppVersion={#Version}
 AppPublisher=NodeLane
 AppPublisherURL=https://island.nodelane.net/
@@ -33,30 +33,33 @@ Name: "zh"; MessagesFile: "{#Chinese}"
 Name: "en"; MessagesFile: "compiler:Default.isl"
 
 [Messages]
-zh.SetupAppRunningError=请先在系统托盘退出 Island，再点击“确定”继续安装。
-zh.UninstallAppRunningError=请先在系统托盘退出 Island，再点击“确定”继续卸载。
+zh.SetupAppRunningError=请先在系统托盘退出 %1，再点击“确定”继续安装。
+zh.UninstallAppRunningError=请先在系统托盘退出 %1，再点击“确定”继续卸载。
 zh.ConfirmUninstall=确定要卸载 %1 吗？
 en.ConfirmUninstall=Uninstall %1?
 zh.UninstalledAll=已移除 %1 的程序文件。
 en.UninstalledAll=The %1 program files have been removed.
 
 [CustomMessages]
-zh.BadDir=请选择与 Island 用户数据分开的本机空目录，不要使用目录联接。升级只能覆盖原安装；要更换位置，请先保留数据卸载。
-en.BadDir=Choose an empty local folder separate from Island data. Avoid junctions. Upgrades require the original installation. To move, uninstall first and keep your data.
-zh.NotCurrent=无法确认这是当前用户安装的 Island。请检查安装记录与目录路径，避免从旧副本或目录联接卸载。
-en.NotCurrent=Cannot verify this user's installation. Check the registered path and avoid uninstalling from an old copy or a junction.
-zh.RunFailed=无法移除 Island 的登录启动项，请在 Windows 中检查启动应用。
-en.RunFailed=Unable to remove Island's startup entry. Check Startup apps in Windows.
-zh.DataTitle=卸载 Island
-en.DataTitle=Uninstall Island
-zh.DataPrompt=默认保留当前用户的 Island 数据
-en.DataPrompt=Keep this user's Island data by default
+#define Product SetupSetting("AppName")
+zh.PluginType={#Product} 插件包
+en.PluginType={#Product} Plugin
+zh.BadDir=请选择与 {#Product} 用户数据分开的本机空目录，不要使用目录联接。升级只能覆盖原安装；要更换位置，请先保留数据卸载。
+en.BadDir=Choose an empty local folder separate from {#Product} data. Avoid junctions. Upgrades require the original installation. To move, uninstall first and keep your data.
+zh.NotCurrent=无法确认这是当前用户安装的 {#Product}。请检查安装记录与目录路径，避免从旧副本或目录联接卸载。
+en.NotCurrent=Cannot verify this user's {#Product} installation. Check the registered path and avoid uninstalling from an old copy or a junction.
+zh.RunFailed=无法移除 {#Product} 的登录启动项，请在 Windows 中检查启动应用。
+en.RunFailed=Unable to remove {#Product}'s startup entry. Check Startup apps in Windows.
+zh.DataTitle=卸载 {#Product}
+en.DataTitle=Uninstall {#Product}
+zh.DataPrompt=默认保留当前用户的 {#Product} 数据
+en.DataPrompt=Keep this user's {#Product} data by default
 zh.DataDetail=勾选后会永久删除本用户所有副本共享的设置、受管插件、日志、缓存、运行状态、下载的更新及插件账号凭据。此操作无法撤销。
 en.DataDetail=Checking the box permanently deletes settings, managed plugins, logs, caches, runtime state, downloaded updates and plugin credentials shared by all copies for this user. This cannot be undone.
-zh.ClearData=同时清空所有 Island 用户数据
-en.ClearData=Also delete all Island user data
-zh.DataFailed=未能清空全部数据。请检查 Island 数据目录是否有链接、占用或权限限制，并检查 Windows 凭据管理器中的插件凭据。
-en.DataFailed=Some data could not be removed. Check the Island data folders for links, open files or access restrictions, and review plugin credentials in Windows Credential Manager.
+zh.ClearData=同时清空所有 {#Product} 用户数据
+en.ClearData=Also delete all {#Product} user data
+zh.DataFailed=未能清空全部数据。请检查 {#Product} 数据目录是否有链接、占用或权限限制，并检查 Windows 凭据管理器中的插件凭据。
+en.DataFailed=Some data could not be removed. Check the {#Product} data folders for links, open files or access restrictions, and review plugin credentials in Windows Credential Manager.
 
 [InstallDelete]
 ; 覆盖安装也丢弃旧版尚未消费的首启标记，只删除空目录。
@@ -69,24 +72,25 @@ Name: "{app}\.island-welcome"; Check: FirstInstall
 Source: "{#Payload}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
 
 [Icons]
-Name: "{autoprograms}\Island"; Filename: "{app}\island.exe"
+Name: "{autoprograms}\{#Product}"; Filename: "{app}\island.exe"
 
 [Registry]
 ; 仅补空缺的默认关联；Windows 中已选定的打开方式优先。
 Root: HKCU; Subkey: "Software\Classes\.island"; ValueType: string; ValueData: "NodeLane.Island.Plugin"; Flags: createvalueifdoesntexist uninsdeletekeyifempty
 Root: HKCU; Subkey: "Software\Classes\.island\OpenWithProgids"; ValueType: string; ValueName: "NodeLane.Island.Plugin"; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKCU; Subkey: "Software\Classes\NodeLane.Island.Plugin"; ValueType: string; ValueData: "Island Plugin"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\NodeLane.Island.Plugin"; ValueType: string; ValueData: "{cm:PluginType}"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\NodeLane.Island.Plugin\DefaultIcon"; ValueType: string; ValueData: """{app}\island.exe"",0"
 Root: HKCU; Subkey: "Software\Classes\NodeLane.Island.Plugin\shell\open\command"; ValueType: string; ValueData: """{app}\island.exe"" ""%1"""
 
 [Run]
-Filename: "{app}\island.exe"; Description: "{cm:LaunchProgram,Island}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\island.exe"; Description: "{cm:LaunchProgram,{#Product}}"; Flags: nowait postinstall skipifsilent
 Filename: "{app}\island.exe"; Flags: nowait; Check: InAppUpdate
 
 [Code]
 const
   AppKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#SetupSetting("AppId")}_is1';
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+  RunValue = '{#SetupSetting("AppName")}';
   Roaming = '{userappdata}\Island';
   LocalData = '{localappdata}\Island';
   ReparsePoint = $400;
@@ -390,8 +394,8 @@ begin
       RegDeleteValue(HKCU, 'Software\Classes\.island', '');
   end;
   if Step <> usPostUninstall then Exit;
-  if RegQueryStringValue(HKCU, RunKey, 'Island', Command)
-    and SameText(Command, ExpandConstant('"{app}\island.exe"')) and not RegDeleteValue(HKCU, RunKey, 'Island') then
+  if RegQueryStringValue(HKCU, RunKey, RunValue, Command)
+    and SameText(Command, ExpandConstant('"{app}\island.exe"')) and not RegDeleteValue(HKCU, RunKey, RunValue) then
     Warn('RunFailed', UninstallSilent);
   if not ClearData then Exit;
   if FileExists(ExpandConstant('{app}\island.exe')) or CheckForMutexes('{#SetupSetting("AppMutex")}') then begin

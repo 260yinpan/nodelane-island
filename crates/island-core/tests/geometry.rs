@@ -279,6 +279,7 @@ fn frames_partition_all_blobs_and_only_couple_eligible_pairs() {
             id,
             channel: "default".into(),
             priority: 1,
+            active: false,
             accent: None,
             views: ActivityViews::default(),
         };
@@ -362,6 +363,7 @@ fn sixteen_detached_blobs_move_together_and_idle_presents_stay_at_zero() {
             id,
             channel: "default".into(),
             priority: 1,
+            active: false,
             accent: None,
             views,
         };
@@ -507,6 +509,7 @@ impl GeometryHost {
                 id: id.clone(),
                 priority: 10,
                 channel: "default".into(),
+                active: false,
                 accent: None,
                 views: ActivityViews {
                     compact_leading: Some(View::progress(value, None).key("progress")),

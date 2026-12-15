@@ -73,6 +73,7 @@ fn snapshot(name: &str, priority: u8, views: ActivityViews, accent: Color) -> In
         id: id(name),
         channel: name.into(),
         priority,
+        active: false,
         accent: Some(accent),
         views,
     })))
@@ -480,7 +481,7 @@ impl Demo {
 
     fn policy() -> PluginPolicy {
         let mut p = PluginPolicy {
-            name: Some("Island 演示".into()),
+            name: Some("NodeLane Island 演示".into()),
             ..Default::default()
         };
         for name in ["music", "timer", "download", "level"] {

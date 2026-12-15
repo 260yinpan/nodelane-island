@@ -34,10 +34,13 @@ function Read-Text($path) {
 # metadata 的工作区特性包含测试依赖。仅用它定位源码；发行图取两个 EXE 的 normal 边。
 $tree = Read-Tool cargo "tree --offline --locked --color never --target $target -e normal --prefix none --format `"{p} [{f}]`" -p island -p island-preferences"
 $wanted = @{}
+$nativeFeatures = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
 foreach ($line in $tree -split '\r?\n') {
     if (!$line) { continue }
     # spdx 的 text 会内嵌许可全文，却不增加依赖；不能只靠包名和版本发现这项变化。
     if ($line -cmatch '^spdx v\S+ \[.*\b(text|detection)\b') { throw "Review embedded SPDX data: $line" }
+    # 同一锁定版也能切换到外部 libcurl、其他 TLS 后端或 zlib-ng；将实际特性纳入指纹。
+    if ($line -cmatch '^(curl-sys|libz-sys) v\S+ \[[^]]*\]') { [void]$nativeFeatures.Add($Matches[0]) }
     if ($line -notmatch '^([\w-]+ v\S+)(?: .*)?$') { throw "Unexpected cargo tree line: $line" }
     $wanted[$Matches[1]] = $true
 }
@@ -59,6 +62,7 @@ if ($wanted.ContainsValue($true)) { throw 'Incomplete cargo metadata for the rel
 $index = [Collections.Generic.List[string]]::new()
 $texts = [Collections.Generic.List[string]]::new()
 $audit = [Collections.Generic.List[string]]::new()
+$audit.AddRange($nativeFeatures)
 $mit = Read-Text "$(Split-Path $packages['adler2 v2.0.1'].manifest_path)\LICENSE-MIT"
 $mitWords = $mit -creplace '\s+', ' '
 $rustDoc = "$(Read-Tool rustc '--print sysroot')\share\doc\rust"
@@ -123,7 +127,7 @@ $sourceCredits = @(
     'accesskit', 'accesskit_consumer', 'accesskit_windows', 'arrayvec', 'enum-iterator', 'enum-iterator-derive',
     'euclid', 'flate2', 'float-cmp', 'html5ever', 'icu_provider', 'idna', 'image', 'kurbo', 'lock_api', 'log',
     'moxcms', 'nohash-hasher', 'num-traits', 'parking_lot', 'parking_lot_core', 'polycool', 'pxfm', 'rand',
-    'rand_chacha', 'rand_core', 'resvg', 'ring', 'ryu', 'simplecss', 'spin', 'string_cache', 'svgtypes', 'tiny-skia',
+    'rand_chacha', 'rand_core', 'resvg', 'ring', 'ryu', 'simplecss', 'socket2', 'spin', 'string_cache', 'svgtypes', 'tiny-skia',
     'tiny-skia-path', 'toml', 'triomphe', 'unicode-bidi', 'unicode-id', 'unicode-script', 'unicode-segmentation',
     'unicode-width', 'untrusted', 'url', 'usvg', 'xml5ever', 'zerocopy', 'zerocopy-derive'
 )
@@ -181,6 +185,23 @@ foreach ($id in $packages.Keys) {
         }
         '^base64ct$'        { Add-Excerpt 'src/lib.rs' 66 71 }
         '^color_quant$'     { Add-Excerpt 'src/lib.rs' 1 51 }
+        '^curl-sys$' {
+            # 根 LICENSE 只覆盖绑定。两个 ISC 文件的署名和条款措辞不同，分别保留。
+            Add-Notice 'curl/COPYING' (Read-Text "$dir\curl\COPYING")
+            Add-Excerpt 'curl/lib/curlx/inet_ntop.c' 1 18
+            Add-Excerpt 'curl/lib/curlx/inet_pton.c' 1 19
+            Add-Excerpt 'curl/lib/curlx/inet_pton.c' 59 60
+            # Windows 静态构建另有独立署名；多个文件共用的署名只取一次。
+            Add-Excerpt 'curl/lib/conncache.c' 8 8
+            Add-Excerpt 'curl/lib/curl_sha512_256.c' 8 8
+            Add-Excerpt 'curl/lib/curl_sha512_256.c' 296 299
+            Add-Excerpt 'curl/lib/mqtt.c' 9 9
+            Add-Excerpt 'curl/lib/sha256.c' 8 8
+            Add-Excerpt 'curl/lib/socks_sspi.c' 9 9
+            Add-Excerpt 'curl/lib/system_win32.c' 8 8
+            Add-Excerpt 'curl/lib/vtls/schannel.c' 9 10
+            Add-Excerpt 'curl/lib/vtls/schannel.h' 10 10
+        }
         '^der$'             { Add-Excerpt 'src/datetime.rs' 4 6 }
         '^futures-channel$' { Add-Excerpt 'src/mpsc/queue.rs' 1 26 }
         '^granit-parser$' {
@@ -208,6 +229,12 @@ contain material derived from BSD and use the BSD 3-clause license.
             Add-Excerpt 'src/math/k_tanf.rs' 2 10
             Add-Excerpt 'src/math/exp2f.rs' 3 25
             Add-Excerpt 'src/math/cbrt.rs' 1 5
+        }
+        '^libz-sys$' {
+            # MSVC 会先查 vcpkg，即使启用了 static。只有随包 zlib 才对应以下声明。
+            if ((Read-Text "$root\.cargo\config.toml") -cnotmatch '(?m)^VCPKGRS_NO_ZLIB\s*=') { throw "Review $id zlib source" }
+            Add-Excerpt 'src/zlib/zlib.h' 1 29
+            Add-Excerpt 'src/zlib/trees.c' 3 3
         }
         # native-tls 的 README 另提 BSD-like，包内未给出具体条款；保留原声明及其指向的两份许可。
         '^native-tls$' { Add-Excerpt 'README.md' 103 107 }
@@ -280,19 +307,19 @@ foreach ($crate in 'cfg-if-1.0.4', 'hashbrown-0.17.1', 'rustc-demangle-0.1.28', 
     Add-Notice "$crate (MIT)" ([Net.WebUtility]::HtmlDecode($license.Groups[1].Value).Trim())
 }
 
-# 漏掉附加声明也必须中断。指纹只取已审计的发行依赖、声明和原文，不含本机路径或测试依赖。
+# 漏掉附加声明也必须中断。指纹只取已审计的发行依赖、原生库特性、声明和原文，不含本机路径或测试依赖。
 $sha = [Security.Cryptography.SHA256]::Create()
 try {
     $digest = [BitConverter]::ToString($sha.ComputeHash($utf8.GetBytes($audit -join "`0"))).Replace('-', '')
 } finally {
     $sha.Dispose()
 }
-if ($digest -ne '0A4A3BE8EC22EEE0E9BF5D5D29827E363A688B20E10794EA6BFE0CBAFE6C01A2') {
+if ($digest -ne '42CC16231BD79EA34776C26FFBE00816BAD72F0D1C37D25AE57220C3AEB36E74') {
     throw "Release dependencies or notices changed. Check missing files and review docs/third-party.md. Input SHA256: $digest"
 }
 
 $header = @"
-Island - Third-party notices
+NodeLane Island - Third-party notices
 
 $target | island
 $($packages.Count) third-party Cargo packages (normal dependencies, including proc macros).

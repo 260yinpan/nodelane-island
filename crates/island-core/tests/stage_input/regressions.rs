@@ -73,12 +73,19 @@ fn enable_prominent(h: &mut Host) {
 
 #[test]
 fn returning_hidden_on_demand_members_only_removes_the_placement() {
-    for alert_first in [None, Some(false), Some(true)] {
+    for (alert_first, active) in [
+        (None, false),
+        (Some(false), false),
+        (Some(true), false),
+        (None, true),
+        (Some(true), true),
+    ] {
         let mut h = Host::new(true);
         enable_prominent(&mut h);
         h.input(restore(id("parked"), Placement::clamped(0.25, 0.7)));
         let mut a = snapshot("parked", 1);
         a.channel = "manual".into();
+        a.active = active;
         h.upsert(a);
         h.ticks(180);
         assert!(matches!(h.anchor("parked"), Anchor::Detached(_)));
@@ -111,9 +118,12 @@ fn returning_hidden_on_demand_members_only_removes_the_placement() {
             h.input(Input::Hidden(false));
         }
         h.ticks(180);
-        assert_eq!(h.stage.anchor_for(&id("parked")), None);
-        h.click(h.center(Anchor::Dock));
+        if !active {
+            assert_eq!(h.stage.anchor_for(&id("parked")), None);
+            h.click(h.center(Anchor::Dock));
+        }
         assert_eq!(h.anchor("parked"), Anchor::Dock);
+        assert_eq!(h.stage.arbiter().next_deadline(), None);
     }
 }
 
@@ -1137,7 +1147,7 @@ fn on_demand_remains_expanded_while_pointer_is_in_expanded_with_or_without_an_ab
         };
         a.channel = "manual".into();
         h.input(Input::Configure("test".into(), manual_policy()));
-        h.upsert(a);
+        h.upsert(a.clone());
         h.click(h.center(Anchor::Dock));
         h.ticks(180);
         h.click(h.center(Anchor::Dock));
@@ -1152,6 +1162,11 @@ fn on_demand_remains_expanded_while_pointer_is_in_expanded_with_or_without_an_ab
         );
         let center = h.blob(&BlobId::Expanded(Anchor::Dock)).contour.center;
         h.input(Input::Move(center));
+        // 开始再暂停，指针仍在展开体内，即使锚点已被吸收也不能中断操作。
+        a.active = true;
+        h.upsert(a.clone());
+        a.active = false;
+        h.upsert(a);
         h.ticks(600);
         assert_eq!(
             h.stage.arbiter().decision().dock.first().cloned(),

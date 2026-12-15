@@ -296,13 +296,16 @@
 ---@field icon? IslandSymbolName
 ---@field color? IslandColor # 图文颜色，默认 p.color.secondary。
 
+---@class IslandActivityViews: IslandViews
+---@field active? boolean # 0.4.2 起，按需渠道中活跃的 Activity 自动参与 Dock 仲裁。每次求值默认 false。
+
 ---@class IslandActivitySpec
 ---@field id? string # 默认 main。保留前缀 \0island/transient/。
 ---@field channel? string # Defaults to "default".
 ---@field priority? integer # 0–100.
 ---@field accent? IslandColor
 ---@field state? table
----@field view? fun(state: table): IslandViews
+---@field view? fun(state: table): IslandActivityViews
 
 ---@class IslandActivity
 ---@field state table # Read-only. Use set to shallow-merge a patch and reevaluate the View.

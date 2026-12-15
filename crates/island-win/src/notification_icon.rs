@@ -73,7 +73,7 @@ pub(crate) fn send_import(hwnd: HWND, path: &Path) -> Result<(), Error> {
         )
     };
     if sent.0 == 0 || accepted == 0 {
-        return Err(Error::Check("未能向 Island 转交插件包路径"));
+        return Err(Error::Check("未能向托盘转交插件包路径"));
     }
     Ok(())
 }

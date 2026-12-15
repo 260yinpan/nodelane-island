@@ -1,6 +1,6 @@
 # 仅支持 Windows 11（22000+），自绘 Win32 + DirectComposition + D3D11/D2D/DirectWrite
 
-Island 仅面向 **Windows 11（Build 22000 及以上）**，且最核心的体验（液态融合的外形、可打断的弹簧、逐像素透明的置顶不抢焦点窗口、原生字体渲染、空闲零帧）都依赖底层控制力，所以直接用 `windows` crate 自绘：Direct2D/DirectWrite 将内容画到离屏预乘纹理，D3D11 像素着色器一次性完成 SDF 外形、阴影、内描边与内容遮罩合成，DirectComposition 提交。放弃 Windows 10 是因为合成器时钟（`DCompositionWaitForCompositorClock`）、`Segoe UI Variable` 与 `Segoe Fluent Icons` 均为 Win11 原生能力，不留降级分支可保持帧循环与排版管线单一干净。
+NodeLane Island 仅面向 **Windows 11（Build 22000 及以上）**，且最核心的体验（液态融合的外形、可打断的弹簧、逐像素透明的置顶不抢焦点窗口、原生字体渲染、空闲零帧）都依赖底层控制力，所以直接用 `windows` crate 自绘：Direct2D/DirectWrite 将内容画到离屏预乘纹理，D3D11 像素着色器一次性完成 SDF 外形、阴影、内描边与内容遮罩合成，DirectComposition 提交。放弃 Windows 10 是因为合成器时钟（`DCompositionWaitForCompositorClock`）、`Segoe UI Variable` 与 `Segoe Fluent Icons` 均为 Win11 原生能力，不留降级分支可保持帧循环与排版管线单一干净。
 
 ## Considered Options
 

@@ -69,12 +69,7 @@ fn idle_menu_uses_the_live_rounded_input_contour_and_sleeps_after_entry() {
         assert!(h.stage.focus_ring().is_none());
         assert_eq!(
             labels(&h),
-            [
-                "打开插件与偏好",
-                "重载全部插件",
-                "隐藏空闲胶囊",
-                "暂时隐藏 Island"
-            ]
+            ["打开插件与偏好", "重载全部插件", "隐藏空闲胶囊", "暂停显示"]
         );
         let menu = h.stage.menu().unwrap();
         assert_eq!(menu.bounds, Rect::new(p.x, p.y + 6., 168., 128.));
@@ -155,7 +150,7 @@ fn activity_rows_use_header_name_effective_channel_and_current_residency() {
         "设为按需显示",
         "重载此插件",
         "打开插件与偏好",
-        "暂时隐藏 Island",
+        "暂停显示",
     ];
     for (index, expected) in [
         MenuAction::Preferences(Some(channel.clone())),
@@ -187,6 +182,10 @@ fn activity_rows_use_header_name_effective_channel_and_current_residency() {
     h.ticks(180);
     h.click(h.center(Anchor::Dock));
     h.ticks(180);
+    // 临时单元转为活跃时，菜单仍按用户实际选择的渠道策略操作。
+    let mut player = snapshot("player", 1);
+    player.active = true;
+    h.upsert(player);
     open_at(&mut h, p);
     assert_eq!(&labels(&h)[..2], ["配置「test」…", "设为常驻"]);
     click_row(&mut h, 1);
@@ -231,12 +230,7 @@ fn peek_and_expanded_alerts_offer_their_own_channel_and_hold_banner_reading() {
     open_at(&mut h, expanded);
     assert_eq!(
         labels(&h),
-        [
-            "配置「test」…",
-            "重载此插件",
-            "打开插件与偏好",
-            "暂时隐藏 Island"
-        ]
+        ["配置「test」…", "重载此插件", "打开插件与偏好", "暂停显示"]
     );
     h.input(Input::Leave);
     h.ticks(144 * 5);
@@ -710,10 +704,7 @@ fn host_diagnostic_banner_anchor_and_button_offer_only_host_preferences() {
     let (button, _) = button_rect(&h, "inspect");
     for point in [h.center(Anchor::Dock), button.midpoint()] {
         open_at(&mut h, point);
-        assert_eq!(
-            labels(&h),
-            ["打开插件与偏好", "重载全部插件", "暂时隐藏 Island"]
-        );
+        assert_eq!(labels(&h), ["打开插件与偏好", "重载全部插件", "暂停显示"]);
         let deadline = h.stage.next_deadline();
         assert!(h.stage.can_navigate());
         assert!(h.stage.menu_open() && !h.stage.navigating());

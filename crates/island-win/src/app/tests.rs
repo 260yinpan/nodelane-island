@@ -423,6 +423,7 @@ fn activity(name: &str, priority: u8) -> Input {
         id: ActivityId::new("region", name),
         channel: "default".into(),
         priority,
+        active: false,
         accent: None,
         views: ActivityViews {
             compact_leading: Some(View::text("A", TextStyle::Caption)),

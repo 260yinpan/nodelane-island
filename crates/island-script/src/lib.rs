@@ -6,6 +6,7 @@ mod diagnostics;
 mod discovery;
 mod fs_retry;
 mod host;
+mod http;
 mod mailbox;
 pub mod managed;
 mod native;

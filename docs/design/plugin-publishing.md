@@ -1,4 +1,4 @@
-# Island 插件包与发布契约
+# NodeLane Island 插件包与发布契约
 
 一个插件用一个短 ID，每个版本发布一份包。作者维护 Lua [Header](../plugin-api/header.md) 和可选展示资料，CLI 负责封装和签名。客户端行为见[商店与升级设计](updates-and-store.md)。
 
@@ -6,7 +6,7 @@
 
 ```text
 quota-1.2.0.island                # 省略 NuGet 封装文件
-├── quota.nuspec                  # NuGet 元数据与 Island 签名清单
+├── quota.nuspec                  # NuGet 元数据与插件签名清单
 ├── content/plugin.zip            # 安装内容，入口为 init.lua
 └── store/                        # 可选的商店资料
     ├── README.md
@@ -23,7 +23,7 @@ quota-1.2.0.island                # 省略 NuGet 封装文件
 |---|---|---|
 | `@id`、`@version` | `id`、`version` | 发布 ID 为 1–64 个字符，匹配 `^[a-z0-9]+(-[a-z0-9]+)*$`，`host` 为保留名。版本为三段非负整数，使用规范十进制表示 |
 | `@name`、`@description` | `title`、`description` | 缺省描述时仅为 NuGet 填入名称 |
-| `@author` | `authors` | 可选署名，缺省时仅为 NuGet 填入「未署名」 |
+| `@author` | `authors` | 可选署名，缺省时仅为 NuGet 填入「未署名」。官方插件使用 `@author NodeLane`，所有作者适用相同的[验签和选版规则](updates-and-store.md#签名与凭据) |
 | `@api`、可选 `@min_host` | 签名清单 | 内核 API 主版本、最低宿主版本（三段非负整数） |
 | `@icon` | 签名清单 | 可选的插件图标 |
 | `@tags` | `tags` | 可选，空格分隔；CLI 自动加入检索标签 `island` |

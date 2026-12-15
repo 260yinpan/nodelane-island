@@ -51,7 +51,7 @@ island.preferences { mount = f.page { tabs = {
 
 在插件线程接收完成回调。异步启动成功后返回取消函数，不要阻塞消息泵。
 
-- **测试连接**：`test(values, secret, done)` 可同步返回布尔值，或稍后调用 `done(ok)`。用 `secret("token")` 读取本次凭据。测试不提交，编辑或关闭使旧测试失效。
+- **测试连接**：`test(values, secret, done)` 可同步返回布尔值，或返回[异步请求的取消函数](../http.md#异步与取消)，稍后调用 `done(ok)`。用 `secret("token")` 读取本次凭据。测试不提交，编辑或关闭时取消旧测试。
 - **联动选项**：草稿的 `select`、`search_select`、`multiselect` 可用 `source(values, done)` 代替 `options`。同步返回选项数组，或稍后调用 `done(options)`，失败传 `nil`，可重试。
 - **依赖关系**：`depends_on = { "account" }` 只能引用前置字段。回填时逐级确认选项有效。上级改变或失效时取消旧请求并清空下级选择。
 - **授权**：`f.authorization { id, title, start, on_success }` 的 `start(show, finish)` 返回取消函数。用 `show { qr = ..., url = ..., message = ... }` 更新挑战，三项均可省略。`finish(result)` 把成功结果交给 `on_success(result, ctx)`，失败或过期传 `false`。协议、过期检测和凭据存储由插件处理。

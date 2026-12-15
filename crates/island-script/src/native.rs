@@ -185,6 +185,7 @@ impl GenerationState {
                 watchdog.remove(self.handle);
             }
             self.inbox.unload();
+            crate::http::retire(self.handle);
             self.notifications.remove(self.handle, None);
             self.diagnostics.changed();
             ACTIVE

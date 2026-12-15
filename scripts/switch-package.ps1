@@ -55,9 +55,9 @@ $replace = Test-Path -LiteralPath $target
 if ($replace) {
     $old = Get-Item -LiteralPath $target -Force
     if (!$old.PSIsContainer -or ![IO.File]::Exists("$target\island.exe") -or ![IO.File]::Exists("$target\lua51.dll") -or
-        ![IO.File]::Exists("$target\manifest.json")) { throw 'Destination is not a dedicated Island installation.' }
+        ![IO.File]::Exists("$target\manifest.json")) { throw 'Destination is not a dedicated NodeLane Island installation.' }
     foreach ($name in 'config.toml', 'state', 'logs', 'shadow', 'packages', 'store-cache') {
-        if (Test-Path -LiteralPath "$target\$name") { throw 'Destination contains Island user data.' }
+        if (Test-Path -LiteralPath "$target\$name") { throw 'Destination contains NodeLane Island user data.' }
     }
     if ($Unsigned) {
         # 仅验收包之间可未签切换。旧清单被改成 UNSIGNED 也不能覆盖已签宿主。

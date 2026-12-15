@@ -34,6 +34,7 @@ fn snapshot(id: &ActivityId, priority: u8) -> ActivitySnapshot {
         id: id.clone(),
         channel: "default".into(),
         priority,
+        active: false,
         accent: None,
         views: ActivityViews {
             compact_leading: Some(View::canvas(100., 16., vec![])),
@@ -237,6 +238,45 @@ fn work_area_hover_and_overflow_wheel_report_each_segments_current_form() {
     h.expect([None, None, COMPACT], &[&high, &low]);
     h.settle();
     h.expect([None, None, COMPACT], &[]);
+}
+
+#[test]
+fn active_on_demand_does_not_take_the_temporary_seat_or_its_deadline() {
+    let [a, b] = ["first", "second"].map(id);
+    let mut h = Host::new(1280., [&a, &b]);
+    h.input(residency(Residency::OnDemand));
+    let mut first = snapshot(&a, 2);
+    h.upsert(first.clone());
+    h.upsert(snapshot(&b, 1));
+    h.settle();
+    h.click(viewport(1280.).dock());
+    h.expect([COMPACT, None], &[&a]);
+    h.input(Input::Leave);
+    first.active = true;
+    h.upsert(first.clone());
+    h.expect([COMPACT, None], &[]);
+    assert_eq!(h.stage.arbiter().next_deadline(), None);
+
+    h.settle();
+    h.input(Input::Wheel {
+        point: h.segment_center(&a),
+        delta: 120,
+    });
+    h.expect([COMPACT, COMPACT], &[&b]);
+    h.input(Input::Leave);
+    h.expire_after(1000);
+    h.upsert(first.clone());
+    h.expire_after(2000);
+    h.expect([COMPACT, None], &[&b]);
+    h.input(residency(Residency::Off));
+    h.expect([None, None], &[&a]);
+    h.input(residency(Residency::OnDemand));
+    h.expect([COMPACT, None], &[&a]);
+    first.active = false;
+    h.upsert(first);
+    h.expect([None, None], &[&a]);
+    h.input(residency(Residency::Always));
+    h.expect([COMPACT, COMPACT], &[&a, &b]);
 }
 
 #[test]

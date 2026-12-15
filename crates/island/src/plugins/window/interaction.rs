@@ -254,10 +254,9 @@ impl Window {
                     return Err(PreviewUnavailable::Failed("渠道策略已更改，请重试".into()));
                 }
                 let command = preview_alert(&channel.plugin, &channel.channel, response);
-                self.controls
-                    .ui
-                    .send(Input::Command(command))
-                    .map_err(|_| PreviewUnavailable::Failed("Island 已停止接收试发".into()))
+                self.controls.ui.send(Input::Command(command)).map_err(|_| {
+                    PreviewUnavailable::Failed("NodeLane Island 已停止接收试发".into())
+                })
             });
             if let Err(error) = sent {
                 self.state.trial_error = Some((channel, error));

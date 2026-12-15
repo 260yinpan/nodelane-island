@@ -140,11 +140,15 @@ impl App {
         let system = Display::on(target)?;
         let display = system.for_island(scale);
         let render_window = Window::new(
-            w!("Island"),
+            w!("NodeLane Island"),
             WS_EX_LAYERED | WS_EX_TRANSPARENT,
             display.rect,
         )?;
-        let input_window = Window::new(w!("Island input"), WINDOW_EX_STYLE(0), display.work)?;
+        let input_window = Window::new(
+            w!("NodeLane Island input"),
+            WINDOW_EX_STYLE(0),
+            display.work,
+        )?;
         // Cached text can retain selection content and device-specific Direct2D brushes.
         let layouts = TextLayouts::new()?;
         let stage = Stage::new(

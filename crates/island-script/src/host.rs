@@ -80,6 +80,8 @@ pub enum PluginEvent {
     Settings(toml::Table),
     /// 仅置脏；内容在插件线程取出时按当前授权和代次计算。
     Notifications,
+    /// 只合并唤醒，未分发的 HTTP 回执仍可逐个取消。
+    HttpReady,
     PrefsOpen(PrefsSessionId),
     PrefsAction(PrefsSessionId, PrefsActionEvent),
     PrefsClose(PrefsSessionId),

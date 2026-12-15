@@ -214,7 +214,7 @@ impl Panel {
                 .when(!notes.trim().is_empty(), |el| {
                     el.child(notes.trim().to_owned())
                 })
-                .child(caption(c, "更新后 Island 会自动重启，设置和插件会保留。"));
+                .child(caption(c, "更新后应用会自动重启，设置和插件会保留。"));
         }
         if let AppUpdate::Failed(error) = &env.update {
             header = header.child(info_bar(c, Severity::Warning, error.clone()));
@@ -298,7 +298,7 @@ impl Panel {
             ))
             .child(divider(c))
             .child(switch(
-                "全屏时隐藏 Island",
+                "全屏时隐藏 NodeLane Island",
                 env.fullscreen_hide,
                 Command::FullscreenHide,
             ))
@@ -320,9 +320,10 @@ impl Panel {
             None if hotkey.enabled => "当前未注册".into(),
             None => "已停用".into(),
         };
+        let focus_label = "使用快捷键聚焦 NodeLane Island";
         let enabled = toggle(
             "hotkey-enabled",
-            "使用快捷键聚焦 Island",
+            focus_label,
             hotkey.enabled,
             locked,
             cx.listener(move |p, &enabled, _, cx| {
@@ -345,7 +346,7 @@ impl Panel {
         let startup = group(c)
             .child(switch("登录时启动", env.autostart, Command::Autostart))
             .child(divider(c))
-            .child(setting(c, "使用快捷键聚焦 Island", Some(&active), enabled))
+            .child(setting(c, focus_label, Some(&active), enabled))
             .child(divider(c))
             .child(setting(c, "组合键", None, keys));
         let shortcuts = section("启动与快捷键", startup)

@@ -188,7 +188,7 @@ pub fn incompatibility(api: u32, min_host: Option<&str>) -> Option<String> {
     let required = min_host?;
     let host = version(env!("CARGO_PKG_VERSION")).expect("工作区使用三段版本");
     (!version(required).is_ok_and(|v| v <= host))
-        .then(|| format!("需要 Island {required} 或更高版本"))
+        .then(|| format!("需要 NodeLane Island {required} 或更高版本"))
 }
 
 fn key_pair(seed: &[u8; 32]) -> Ed25519KeyPair {

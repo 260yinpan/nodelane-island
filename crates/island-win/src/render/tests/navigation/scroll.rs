@@ -60,6 +60,7 @@ fn scroll_text_transient_keeps_static_pixels_during_hover_and_wheel() -> TestRes
         id: ActivityId::new("test", "reading"),
         channel: "default".into(),
         priority: 1,
+        active: false,
         accent: None,
         views,
     };

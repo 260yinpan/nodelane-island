@@ -1,4 +1,4 @@
-# Windows PC 灵动岛（Island）：视觉与动效设计规范
+# NodeLane Island：视觉与动效设计规范
 
 > **目标平台与读者**：面向 **Windows 11（Build 22000+）**（依赖 `Segoe UI Variable`、`Segoe Fluent Icons` 与合成器时钟）；面向 Rust + Win32 + DirectComposition + D3D11/Direct2D/DirectWrite 实现者，术语对齐 [GLOSSARY.md](../../GLOSSARY.md)，所有数值可直接编码。
 > **单位与坐标约定**：尺寸单位为 **DIP**（`px = dip × dpi / 96.0`）。[岛的缩放](preferences.md#布局与导航)默认取所在显示器的 DPI（`100%–250%` Per-Monitor DPI V2），手动时取 `dpi = 96 × scale_percent / 100`；颜色采用 sRGB `#RRGGBBAA` 与 `hsla()` 双标（按 `B8G8R8A8_UNORM` / `DXGI_ALPHA_MODE_PREMULTIPLIED` 预乘合成）；时长单位为 `ms` 或 `s`。
@@ -221,7 +221,7 @@
 
 ### 2.6 全桌面液态撕裂与无缝融合（任意胶囊 ↔ 任意胶囊）
 
-中心 **Dock** 与桌面任意位置的 **Detached Blob** 具有对等结构，均可无缝容纳 `1..N` 个单元（[ADR-0010](../adr/0010-seamless-multi-segment-fusion.md)）。`always` Activity 与临时显示中的 `on_demand` Activity 均可拖出或融合；`peek` 临时单元、`Alert`、展开体以及正在承载展开体的锚点胶囊不可拖动。两 Blob 间净距 `g = 2 · min_p max(d1(p), d2(p))`，`g_target` 为被拖 Blob 与最近非展开静止胶囊（Dock **或任意 Detached Blob**）的 `g`。
+中心 **Dock** 与桌面任意位置的 **Detached Blob** 具有对等结构，均可无缝容纳 `1..N` 个单元（[ADR-0010](../adr/0010-seamless-multi-segment-fusion.md)）。`always` Activity 与显示中的 `on_demand` Activity 均可拖出或融合；`peek` 临时单元、`Alert`、展开体以及正在承载展开体的锚点胶囊不可拖动。两 Blob 间净距 `g = 2 · min_p max(d1(p), d2(p))`，`g_target` 为被拖 Blob 与最近非展开静止胶囊（Dock **或任意 Detached Blob**）的 `g`。
 
 | 环节 | 规则与数值 | 弹簧 |
 | :--- | :--- | :--- |
@@ -324,11 +324,13 @@
 | **右键菜单** | Dock、更多行、Detached Blob 或附着展开体 `WM_RBUTTONUP`（位移 `< 4 DIP`），锚定光标下 `6 DIP` | 宿主统一紧凑菜单：底色 `#141416F2`、`1px` 描边 `#FFFFFF1F`、圆角 `12 DIP`、内边距 `4 DIP`、项高 `30 DIP`、宽 `168–220 DIP`、字号 `13 DIP`；右键命令最多 `5` 项，禁止嵌套子菜单 | `scale 0.94→1.00` + `opacity 0→1`，`0.20 s / 1.00` |
 | **拖动 (`Drag`)** | 左键拖多单元胶囊内某单元 = 撕出单 Activity；左键拖单单元 Detached Blob 或右键/`Alt`+左键拖任意 Detached Blob = 整条平移（位移均 `≥ 4 DIP`）；输入窗持有 capture，失 capture 视为原地松手 | 拾起 `1.04×` 跟手；与 Dock **或任意静止 Detached Blob** 之间拉出液桥，`g = 12 DIP` 断开脱离，`g ≤ 6.5 DIP` 吸附、松手按落点插槽无缝合为单条连续胶囊；位置与有序成员持久化为 Placement | 见 2.6 |
 | **滚轮 (`Wheel`)** | 每格 `±120 delta`，滚动正文按增量处理，轮换 **`140 ms` 节流**防触控板连跳 | 按指针命中位置处理：展开体内消费滚轮，不穿透，更多与待阅在各自范围内纵向浏览（§3.1–3.2）；可交互的 Dock / Detached Blob 仍可轮换超宽焦点单元，Dock 还可唤出或轮换 `on_demand` Activity。轮换重排须保留仍有效的展开单元及其锚点；仅当被展开的临时单元离席时才收起其展开体 | 单元轮换 `blur` + `±6 DIP` 横向轻弹，`0.28 s / 0.85` |
-| **键盘焦点（不抢焦点）** | 窗口常设 `WS_EX_NOACTIVATE \| WS_EX_TOOLWINDOW \| WS_EX_TOPMOST`，响应 `MA_NOACTIVATE` | 鼠标操作不夺走前台应用焦点。全局快捷键（默认 `Win + Alt + I`，可在 `Island 插件与偏好` 中改绑或关闭）临时激活键盘导航：绘制 `2 DIP` 白色焦点环（`#FFFFFFFF`，外偏移 `2 DIP`），`Tab`/`←`/`→` 在可见目标间移焦（滑块聚焦时方向键调值），`Enter`/`Space` 激活按钮、开关或单元，`Esc` 在滑块捕获期间取消拖动，否则立即收起并 `0 ms` 归还先前 `HWND` 焦点。更多与待阅的键盘操作见 §3.1–3.2 | 焦点环切入 `0.16 s / 1.00` |
+| **键盘焦点（不抢焦点）** | 窗口常设 `WS_EX_NOACTIVATE \| WS_EX_TOOLWINDOW \| WS_EX_TOPMOST`，响应 `MA_NOACTIVATE` | 鼠标操作不夺走前台应用焦点。全局快捷键（默认 `Win + Alt + I`，可在 `NodeLane Island 插件与偏好` 中改绑或关闭）临时激活键盘导航：绘制 `2 DIP` 白色焦点环（`#FFFFFFFF`，外偏移 `2 DIP`），`Tab`/`←`/`→` 在可见目标间移焦（滑块聚焦时方向键调值），`Enter`/`Space` 激活按钮、开关或单元，`Esc` 在滑块捕获期间取消拖动，否则立即收起并 `0 ms` 归还先前 `HWND` 焦点。更多与待阅的键盘操作见 §3.1–3.2 | 焦点环切入 `0.16 s / 1.00` |
 
 ### 3.1 Dock 按需唤出与更多
 
-**按需唤出**取未脱离且策略为 `on_demand` 的活跃 Activity。按 Priority 从高到低，同值时后到者优先，更新不改变顺序。单击 Idle 唤出首项，Dock 滚轮双向轮换、归还。若 `idle_visible = false`、没有展开体且 Dock 无可聚焦项，聚焦快捷键优先唤出首项，再按 `Tab` 可移焦至 Detached Blob。无候选或 Hidden 时不唤出。
+**按需显示**：未脱离的 `on_demand` Activity 声明 [`active = true`](../plugin-api/publication.md#activity) 时自动加入 Dock，沿用常驻单元的排序与折叠规则，不自动展开。停止活跃时退出 Dock；若用户正展开该项，则转为临时单元，按下述规则归还。Hidden 不自动显示。
+
+**临时唤出**取未脱离且非活跃的 `on_demand` Activity。按 Priority 从高到低，同值时后到者优先，更新不改变顺序。单击 Idle 唤出首项，Dock 滚轮双向轮换、归还。若 `idle_visible = false`、没有展开体且 Dock 无可聚焦项，聚焦快捷键优先唤出首项，再按 `Tab` 可移焦至 Detached Blob。无候选或 Hidden 时不唤出。
 
 **三点**使用 §1.3 的独立热区，优先于正文。常态 `text.secondary`，悬停提亮至 `text.primary`，按下仅点组缩至 `0.96×`。入口起拖取消点击，位移 `< 4 DIP` 时松手打开更多。
 
@@ -397,7 +399,7 @@
 
 ### 5.1 降低动态效果（默认跟随 Windows“动画效果”，支持三态覆盖）
 
-监听 `SPI_GETCLIENTAREAANIMATION` 与 `WM_SETTINGCHANGE`（热切换生效），并在 `Island 插件与偏好` 中支持三态策略：**`跟随系统`（默认） / `始终降低动态` / `始终完整动效`**。生效时**复用同一套弹簧管线**（不引入独立非弹簧动画路径）：
+监听 `SPI_GETCLIENTAREAANIMATION` 与 `WM_SETTINGCHANGE`（热切换生效），并在 `NodeLane Island 插件与偏好` 中支持三态策略：**`跟随系统`（默认） / `始终降低动态` / `始终完整动效`**。生效时**复用同一套弹簧管线**（不引入独立非弹簧动画路径）：
 - **形变替代**：所有形变切换为快响应临界阻尼弹簧（`response = 0.12 s, dampingFraction = 1.00`，零回弹），强制 `k_meta = 0`（无液态粘连），禁用全部缩放（`scale = 1.00`）与模糊（`blur = 0 DIP`）。
 - **微交互替代**：悬停与按下禁用缩放（`scale = 1.00`），仅保留描边/底色明度临界阻尼过渡（`response = 0.08 s, dampingFraction = 1.00`）。
 - **内容过渡替代**：`numeric`、`blur`、`fade` 全部降级为临界阻尼纯透明度过渡（`response = 0.10 s, dampingFraction = 1.00`，`blur = 0 DIP`、零位移、零缩放）。中途切换时滚动数位交给目标整行，原位只绘制一层文字。

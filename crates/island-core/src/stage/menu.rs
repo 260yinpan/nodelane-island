@@ -105,7 +105,7 @@ impl Context {
                 }
             }
         }
-        rows.push(("暂时隐藏 Island".into(), Host(HideIsland)));
+        rows.push(("暂停显示".into(), Host(HideIsland)));
         rows.into_iter().unzip()
     }
 }

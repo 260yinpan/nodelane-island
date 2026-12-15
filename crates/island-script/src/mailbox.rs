@@ -303,9 +303,9 @@ impl Inbox {
         action: island_core::prefs::PrefsActionEvent,
     ) -> bool {
         let mut inbox = self.pending.lock().expect("inbox lock");
-        // 分别给 Settings、通知变化、会话切换和一个可替换的普通事件留位。
+        // 分别给 Settings、通知变化、HTTP 回执、会话切换和一个可替换的普通事件留位。
         // 连偏好动作本身也积压到上限时撤销整份草稿，禁止保存越过被拒绝的输入。
-        const MAX_ACTIONS: usize = CAPACITY - 4;
+        const MAX_ACTIONS: usize = CAPACITY - 5;
         if inbox.queue.len() >= MAX_ACTIONS
             && inbox
                 .queue
@@ -394,6 +394,9 @@ impl Inbox {
             PluginEvent::Notifications => queue
                 .iter()
                 .position(|(_, e)| matches!(e, PluginEvent::Notifications)),
+            PluginEvent::HttpReady => queue
+                .iter()
+                .position(|(_, e)| matches!(e, PluginEvent::HttpReady)),
             _ => None,
         };
         if let Some(index) = previous {
@@ -407,6 +410,7 @@ impl Inbox {
                         e,
                         PluginEvent::Settings(_)
                             | PluginEvent::Notifications
+                            | PluginEvent::HttpReady
                             | PluginEvent::PrefsOpen(_)
                             | PluginEvent::PrefsClose(_)
                             | PluginEvent::PrefsAction(..)
@@ -971,16 +975,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn notification_wake_survives_overflow_once() {
+    fn coalesced_wakes_survive_overflow_once() {
         let inbox = Inbox::new().unwrap();
         for _ in 0..10 {
             inbox.push(PluginEvent::Notifications);
+            inbox.push(PluginEvent::HttpReady);
         }
         for i in 0..=CAPACITY {
             inbox.push(PluginEvent::Presentation(i.to_string().into(), None));
         }
         assert!(matches!(inbox.pop(), Some(PluginEvent::Notifications)));
+        assert!(matches!(inbox.pop(), Some(PluginEvent::HttpReady)));
         assert!(matches!(inbox.pop(), Some(PluginEvent::Presentation(..))));
+    }
+
+    #[test]
+    fn full_preferences_queue_still_has_one_replaceable_slot() {
+        let watchdog = crate::watchdog::Watchdog::start().unwrap();
+        let state = GenerationState::register(
+            "full",
+            Default::default(),
+            &watchdog,
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+        )
+        .unwrap();
+        let session = crate::prefs::Selection::default()
+            .open(Some(state.clone()))
+            .unwrap()
+            .unwrap();
+        let inbox = &state.inbox;
+        for _ in 0..CAPACITY - 5 {
+            assert!(session.action(island_core::prefs::ActionId::Inline(1), None));
+        }
+        inbox.push(PluginEvent::Settings(Default::default()));
+        inbox.push(PluginEvent::Notifications);
+        inbox.push(PluginEvent::HttpReady);
+        for id in ["first", "last"] {
+            inbox.push(PluginEvent::Presentation(id.into(), None));
+        }
+        assert!(!session.action(island_core::prefs::ActionId::Inline(1), None));
+        assert!(matches!(inbox.pop(), Some(PluginEvent::Settings(_))));
+        assert!(matches!(inbox.pop(), Some(PluginEvent::Notifications)));
+        assert!(matches!(inbox.pop(), Some(PluginEvent::HttpReady)));
+        assert!(matches!(inbox.pop(), Some(PluginEvent::Presentation(id, _)) if &*id == "last"));
+        assert!(matches!(inbox.pop(), Some(PluginEvent::PrefsClose(_))));
+        state.stop();
+        watchdog.close();
     }
 
     #[test]

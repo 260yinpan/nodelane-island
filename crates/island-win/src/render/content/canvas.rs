@@ -39,7 +39,12 @@ fn point((x, y): (f32, f32)) -> Vector2 {
     Vector2::new(x, y)
 }
 
-fn gradient(dc: &ID2D1DeviceContext, g: &CanvasGradient) -> Result<ID2D1Brush> {
+type LastStops<'a> = Option<(&'a CanvasGradient, ID2D1GradientStopCollection1)>;
+
+fn gradient_stops(
+    dc: &ID2D1DeviceContext,
+    g: &CanvasGradient,
+) -> Result<ID2D1GradientStopCollection1> {
     let mut stops = [D2D1_GRADIENT_STOP::default(); MAX_GRADIENT_STOPS];
     if !(2..=stops.len()).contains(&g.stops.len()) {
         return Err(E_INVALIDARG.into());
@@ -52,14 +57,29 @@ fn gradient(dc: &ID2D1DeviceContext, g: &CanvasGradient) -> Result<ID2D1Brush> {
     }
     // SAFETY: 色标在创建时复制。输入为直通颜色，D2D 在 sRGB 中按预乘透明度插值。
     unsafe {
-        let stops = dc.CreateGradientStopCollection(
+        dc.CreateGradientStopCollection(
             &stops[..g.stops.len()],
             D2D1_COLOR_SPACE_SRGB,
             D2D1_COLOR_SPACE_SRGB,
             D2D1_BUFFER_PRECISION_8BPC_UNORM,
             D2D1_EXTEND_MODE_CLAMP,
             D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
-        )?;
+        )
+    }
+}
+
+fn gradient<'a>(
+    dc: &ID2D1DeviceContext,
+    g: &'a CanvasGradient,
+    last: &mut LastStops<'a>,
+) -> Result<ID2D1Brush> {
+    // 一次画布回放只借用上次新建的色标；中心、半径和方向仍由各自的画刷决定。
+    let stops = match last {
+        Some((prev, stops)) if prev.stops == g.stops => &*stops,
+        _ => &last.insert((g, gradient_stops(dc, g)?)).1,
+    };
+    // SAFETY: 色标集合与画刷在同一设备上创建，画刷持有集合引用。
+    unsafe {
         Ok(match g.kind {
             GradientKind::Linear { from, to } => dc
                 .CreateLinearGradientBrush(
@@ -68,7 +88,7 @@ fn gradient(dc: &ID2D1DeviceContext, g: &CanvasGradient) -> Result<ID2D1Brush> {
                         endPoint: point(to),
                     },
                     None,
-                    &stops,
+                    stops,
                 )?
                 .into(),
             GradientKind::Radial { center, radius } => dc
@@ -80,7 +100,7 @@ fn gradient(dc: &ID2D1DeviceContext, g: &CanvasGradient) -> Result<ID2D1Brush> {
                         ..Default::default()
                     },
                     None,
-                    &stops,
+                    stops,
                 )?
                 .into(),
         })
@@ -222,17 +242,21 @@ impl Painter {
         unsafe {
             self.dc
                 .PushAxisAlignedClip(&rect(bounds), D2D1_ANTIALIAS_MODE_ALIASED);
-            let result = ops.iter().try_for_each(|op| self.canvas_op(ops, op, c));
+            let mut last = None;
+            let result = ops
+                .iter()
+                .try_for_each(|op| self.canvas_op(ops, op, c, &mut last));
             self.dc.PopAxisAlignedClip();
             result
         }
     }
 
-    fn canvas_op(
+    fn canvas_op<'a>(
         &mut self,
         ops: &Arc<[CanvasOp]>,
-        op: &CanvasOp,
+        op: &'a CanvasOp,
         c: &DrawCommand<'_>,
+        last: &mut LastStops<'a>,
     ) -> Result<()> {
         let paint = match op {
             CanvasOp::Clip { rect, ops } => return self.canvas(*rect, ops, c),
@@ -267,7 +291,9 @@ impl Painter {
                     let entry = self.canvas_cache.gradients.entry(Arc::as_ptr(g) as usize);
                     let (_, brush) = match entry {
                         Entry::Occupied(entry) => entry.into_mut(),
-                        Entry::Vacant(entry) => entry.insert((Arc::downgrade(g), gradient(dc, g)?)),
+                        Entry::Vacant(entry) => {
+                            entry.insert((Arc::downgrade(g), gradient(dc, g, last)?))
+                        }
                     };
                     brush.SetOpacity(c.opacity);
                     brush

@@ -38,7 +38,7 @@ fn choose(owner: HWND) -> Result<Option<PathBuf>> {
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
         dialog.SetOptions(dialog.GetOptions()? | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM)?;
         dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
-            pszName: w!("Island 插件包 (*.island)"),
+            pszName: w!("NodeLane Island 插件包 (*.island)"),
             pszSpec: w!("*.island"),
         }])?;
         if let Err(err) = dialog.Show(Some(owner)) {

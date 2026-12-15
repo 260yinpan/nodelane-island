@@ -50,6 +50,7 @@ pub fn settled<M: TextMeasurer>(
                 id: id.clone(),
                 channel: DEFAULT_ACTIVITY_CHANNEL.into(),
                 priority: 50,
+                active: false,
                 accent: response.accent,
                 views: response.views.clone(),
             })),

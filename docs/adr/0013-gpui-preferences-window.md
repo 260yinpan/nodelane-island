@@ -1,4 +1,4 @@
-# Island 插件与偏好：GPUI 窗口与同源静态预览
+# NodeLane Island 插件与偏好：GPUI 窗口与同源静态预览
 
 偏好是可激活的表单窗口；桌面 Island 的渲染、命中和动画按 [ADR-0001](0001-windows-only-native-rendering.md) 执行。
 
@@ -17,4 +17,4 @@
 
 GPUI 和组件库以构建依赖和开窗资源换取统一的表单、焦点与组合输入。组件库绑定 `gpui-pre`，Windows 后端与核心锁定为同一版本；项目工具链由 `rust-toolchain.toml` 固定。`image` 传递内存帧，`async-channel` 对接 GPUI 任务，组件图标使用同版本内嵌资源。
 
-沿用 `gpui-pre-windows 0.3.16` 的 `VSyncProvider`，仅开窗期间允许平台帧请求，静止时不新增绘制或主动轮询。关窗后进程退出，桌面 Island 静止后 0 帧、0 唤醒。按[桌面清单](../qa-checklist.md#island-插件与偏好)分别记录平台请求、实际绘制与进程 CPU 时间，内存按[架构预算](../ARCHITECTURE.md#目标与预算)验收。
+沿用 `gpui-pre-windows 0.3.16` 的 `VSyncProvider`，仅开窗期间允许平台帧请求，静止时不新增绘制或主动轮询。关窗后进程退出，桌面 Island 静止后 0 帧、0 唤醒。按[桌面清单](../qa-checklist.md#nodelane-island-插件与偏好)分别记录平台请求、实际绘制与进程 CPU 时间，内存按[架构预算](../ARCHITECTURE.md#目标与预算)验收。

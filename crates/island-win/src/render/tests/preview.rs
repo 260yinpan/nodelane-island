@@ -438,6 +438,17 @@ fn canvas_replays_local_curves_and_gradients_and_unwinds_failed_clips() -> Resul
         to: (124., 0.),
     };
     let gradient = |kind, stops| CanvasBrush::Gradient(Arc::new(CanvasGradient { kind, stops }));
+    let spot = |x, edge| CanvasOp::Rect {
+        rect: Rect::new(x - 5., 6., 10., 10.),
+        corner: 5.,
+        color: gradient(
+            GradientKind::Radial {
+                center: (x, 11.),
+                radius: 5.,
+            },
+            Box::new([(0., Color::TEXT_PRIMARY), (edge, Color::ISLAND_BG)]),
+        ),
+    };
     let band = |color| {
         clip(
             Rect::new(106., 2., 18., 18.),
@@ -472,17 +483,9 @@ fn canvas_replays_local_curves_and_gradients_and_unwinds_failed_clips() -> Resul
             arc(12., 270.),
             arc(34., -90.),
             arc(56., -360.),
-            CanvasOp::Rect {
-                rect: Rect::new(51., 6., 10., 10.),
-                corner: 5.,
-                color: gradient(
-                    GradientKind::Radial {
-                        center: (56., 11.),
-                        radius: 5.,
-                    },
-                    Box::new([(0., Color::TEXT_PRIMARY), (1., Color::ISLAND_BG)]),
-                ),
-            },
+            spot(56., 1.),
+            spot(12., 1.),
+            spot(34., 0.5),
             CanvasOp::Bezier {
                 from: (66., 19.),
                 control1: (75., 3.),
@@ -567,13 +570,16 @@ fn canvas_replays_local_curves_and_gradients_and_unwinds_failed_clips() -> Resul
             assert_eq!(at(x, y), [0; 4]);
         }
         assert!(at(56., 11.)[0] > at(59., 11.)[0]);
+        // 同色标的两支画刷各有中心；色标位置变化时不能沿用旧集合。
+        assert!(at(12., 11.)[0].abs_diff(at(56., 11.)[0]) <= 1);
+        assert!(at(15., 11.)[0] > at(37., 11.)[0]);
         let [b, g, r, a] = at(117., 11.);
         assert!(
             b <= 1 && g == 0 && r.abs_diff(a) <= 1,
             "透明蓝色标不能带蓝边"
         );
         assert!((f32::from(a) / opacity - 128.).abs() < 12.);
-        assert_eq!(gpu.painter.cache_counts(), (0, 6));
+        assert_eq!(gpu.painter.cache_counts(), (0, 8));
     }
     drop(paint);
     gpu.painter.prune_caches();

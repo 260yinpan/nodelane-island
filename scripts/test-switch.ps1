@@ -136,11 +136,11 @@ try {
     $before = (Get-FileHash -LiteralPath "$target\island.exe").Hash
     [IO.File]::WriteAllText("$target\old-only.txt", 'preserve')
     [IO.File]::WriteAllText("$target\config.toml", 'preserve')
-    Assert-Rejected 'Destination contains Island user data.'
+    Assert-Rejected 'Destination contains NodeLane Island user data.'
     [IO.File]::Delete("$target\config.toml")
     foreach ($name in 'state', 'packages', 'store-cache') {
         $null = [IO.Directory]::CreateDirectory("$target\$name")
-        Assert-Rejected 'Destination contains Island user data.'
+        Assert-Rejected 'Destination contains NodeLane Island user data.'
         [IO.Directory]::Delete("$target\$name")
     }
     Assert-Rejected 'ZIP SHA-256 mismatch.' -Sha256 ('0' * 64)

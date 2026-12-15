@@ -1,0 +1,21 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "providers": {
+    "island-openai": {
+      "name": "Island · OpenAI Images",
+      "package": "@opencode/ai/providers/openai/images",
+      "env": ["OPENAI_API_KEY"],
+      "settings": { "baseURL": "https://api.openai.com/v1" },
+      "models": {
+        "gpt-image-2.6-sunburst": {
+          "name": "GPT Image 2.6 Sunburst",
+          "type": "image",
+          "capabilities": { "input": ["text", "image"], "output": ["image"] }
+        }
+      }
+    }
+  },
+  "experimental": {
+    "image_generate": { "model": "island-openai/gpt-image-2.6-sunburst" }
+  }
+}

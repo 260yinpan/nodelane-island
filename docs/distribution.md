@@ -1,8 +1,8 @@
-# Island 分发
+# NodeLane Island 分发
 
 ## Windows 11 x64 安装程序
 
-从[官网](https://island.nodelane.net/)获取 `Island-<版本>-windows-x64-setup.exe`，已有实例时先从托盘退出。安装仅对当前用户生效，无需管理员权限。在「选择目标位置」可将默认的 `%LOCALAPPDATA%\Programs\NodeLane Island` 改为本用户可写的本机空目录。使用完整长路径，避开目录联接，程序目录不得与两处 Island 用户数据目录相同或相互包含。
+从[官网](https://island.nodelane.net/)获取 `Island-<版本>-windows-x64-setup.exe`，已有实例时先从托盘退出。安装仅对当前用户生效，无需管理员权限。在「选择目标位置」可将默认的 `%LOCALAPPDATA%\Programs\NodeLane Island` 改为本用户可写的本机空目录。使用完整长路径，避开目录联接，程序目录不得与两处 NodeLane Island 用户数据目录相同或相互包含。
 
 应用内更新仅安装版提供。在「关于」点击「立即更新」，安装完成后自动重启，沿用原安装目录，保留设置、插件和自启项。要换位置，请先按默认选项卸载并保留数据，再选择新目录重装，按需重新开启自启。
 
@@ -10,9 +10,9 @@
 
 覆盖安装、应用内更新和保留用户数据重装不会再次打开选择页。卸载时清空用户数据后再安装，可重新选择。从 ZIP 版迁移时，先在旧版「岛与环境」关闭开机自启并退出，安装后按需在新版重新开启。
 
-安装程序为当前用户注册 `.island` 打开方式，尊重已有默认选择。双击本地插件包会打开或前置安装确认页。
+安装程序在开始菜单创建「NodeLane Island」快捷方式，为当前用户注册 `.island` 打开方式，尊重已有默认选择。双击本地插件包会打开或前置安装确认页。
 
-从 Windows「已安装的应用」卸载。**默认和静默卸载保留用户数据**，仅移除程序、快捷方式、Island 的文件关联和指向本副本的自启项。要重置本用户的全部 Island 数据，勾选「同时清空所有 Island 用户数据」并确认卸载。在确认或退出运行中实例的提示处取消，均不会清空数据。
+在 Windows「已安装的应用」中选择「NodeLane Island」卸载。**默认和静默卸载保留用户数据**，仅移除程序、快捷方式、应用注册的文件关联和指向本副本的自启项。要重置当前用户的应用数据，勾选「同时清空所有 NodeLane Island 用户数据」并确认卸载。在确认或退出运行中实例的提示处取消，均不会清空数据。
 
 **同一用户的安装版与 ZIP 版共享数据，清空后无法撤销。** 清空会重置随包初装记录，移除以下内容：
 
@@ -80,9 +80,9 @@ $packages = @('D:\packages\quota.island', 'D:\packages\renamed.island')
 
 在 **64 位 Windows PowerShell 5.1** 中从仓库根目录执行下列命令。`-ExecutionPolicy RemoteSigned` 只作用于此次子进程。浏览器下载的脚本或从下载的压缩包解出的脚本可能带 Internet 来源标记（`Zone.Identifier`），此时未签脚本会被拦截。优先使用上述 Git 检出；如须解除标记，先与可信提交逐文件核对，再仅对已确认的脚本使用 `Unblock-File -LiteralPath`。
 
-先从托盘退出 Island。脚本在程序目录外运行，目标父目录须已存在，首装时目标目录须不存在。使用本地卷的盘符和完整长目录名；程序目录不得与 `%APPDATA%\Island` 或 `%LOCALAPPDATA%\Island` 相同或相互包含。脚本按卷比较路径，拒绝 `SUBST` 子目录映射、各级尾点、尾空格、短名别名及路径上的重解析点（如目录联接）。
+先在托盘菜单选择「退出 NodeLane Island」。脚本在程序目录外运行，目标父目录须已存在，首装时目标目录须不存在。使用本地卷的盘符和完整长目录名；程序目录不得与 `%APPDATA%\Island` 或 `%LOCALAPPDATA%\Island` 相同或相互包含。脚本按卷比较路径，拒绝 `SUBST` 子目录映射、各级尾点、尾空格、短名别名及路径上的重解析点（如目录联接）。
 
-**首装或升级**：将 `$zip`、`$digest`、`$thumbprint` 设为本次正式包路径、独立取得的摘要和指纹。仅在切换进程成功退出后启动 Island。
+**首装或升级**：将 `$zip`、`$digest`、`$thumbprint` 设为本次正式包路径、独立取得的摘要和指纹。仅在切换进程成功退出后启动 NodeLane Island。
 
 ```powershell
 $ps51 = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
@@ -94,7 +94,7 @@ if ($? -and $LASTEXITCODE -eq 0) { & "$target\island.exe" }
 
 脚本先验目录签名和发布者指纹，确认目录仅含一个与 ZIP 同名且 SHA-256 符合预期的条目，再用同一只读流复核 ZIP 摘要并解压。在同卷临时目录核对架构、版本、必需组件、逐文件摘要与签名，校验失败不替换现用版本。切换时先将原目录改名为 `IslandApp.previous-<随机值>`，再将新目录改为原名；第二步失败尝试立即还原。两次改名之间断电时，确认目标目录不存在后可将备份目录手工改回。验证成功后再决定是否删除备份。
 
-**回退**：退出 Island，沿用 `$ps51` 和同一 `$target`，改用旧版 ZIP、配套的 `.zip.cat`、旧版摘要和指纹。只切换程序文件，回退不倒退个人数据。跨版本变更 Settings 前，另存配置及相关插件数据。不要把用户文件放入程序目录，也不要混用两版 DLL。
+**回退**：退出 NodeLane Island，沿用 `$ps51` 和同一 `$target`，改用旧版 ZIP、配套的 `.zip.cat`、旧版摘要和指纹。只切换程序文件，回退不倒退个人数据。跨版本变更 Settings 前，另存配置及相关插件数据。不要把用户文件放入程序目录，也不要混用两版 DLL。
 
 ```powershell
 & $ps51 -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\switch-package.ps1 `
@@ -118,7 +118,7 @@ if ($? -and $LASTEXITCODE -eq 0) { & "$target\island.exe" }
 
 - 初装只导入 `manifest.json` 列出的选配插件包，核对摘要、签名、兼容性、ID 和版本；已有记录（含已卸载）的 ID 跳过。正式模式只按 `%LOCALAPPDATA%\Island\packages\index.toml` 的安装记录加载受管插件。开发调试见 [`--dev-plugins DIR`](plugin-api/runtime.md)。
 - 卸载插件后，安装记录只保留 ID 标记、代次和退役清单，升级或回退宿主不会自动复装。非敏感 Settings、Channel 策略与 Placement 按 ID 保存；[本机凭据](plugin-api/preferences/storage.md)另按签名公钥隔离。
-- 保持原路径升级时沿用已启用的自启项。移动前在「[Island 插件与偏好 → 岛与环境](design/preferences.md#布局与导航)」关闭开机自启，退出后移动整个目录，再由新副本按需开启。关闭只移除命令完整匹配当前程序的 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 中的 `Island` 值。
+- 保持原路径升级时沿用已启用的自启项。移动前在「[NodeLane Island 插件与偏好 → 岛与环境](design/preferences.md#布局与导航)」关闭开机自启，退出后移动整个目录，再由新副本按需开启。自启项为 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `NodeLane Island` 值，关闭时只移除命令完整匹配当前程序的项。
 - 移除 ZIP 版时先关闭自启并退出，删除专用程序目录与不再需要的备份。默认保留[配置、受管插件、Placement、日志及本机凭据](ARCHITECTURE.md#配置与目录)。如需手动清空，先备份用户数据，逐项核对[安装程序的清理范围](#windows-11-x64-安装程序)。
 
 商店、随包初装和本地导入共用[客户端插件检查](design/updates-and-store.md#客户端插件检查)。插件版本独立于宿主版本，以安装记录原子替换为唯一生效点。

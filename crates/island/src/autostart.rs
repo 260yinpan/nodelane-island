@@ -3,7 +3,7 @@ use island_win::registry::CurrentUserKey;
 use std::{env, ffi::OsString, os::windows::ffi::OsStrExt, path::Path};
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const VALUE: &str = "Island";
+const VALUE: &str = "NodeLane Island";
 
 pub(crate) fn enabled() -> Result<bool> {
     enabled_in(&CurrentUserKey::new(RUN_KEY)?, &env::current_exe()?)
@@ -34,7 +34,7 @@ fn set_enabled_in(key: &CurrentUserKey, exe: &Path, enabled: bool) -> Result<()>
         // Run 限制的是含引号的整条命令；注册表能写入更长的值，但登录时无法保证执行。
         ensure!(
             command.encode_wide().count() <= 260,
-            "启动命令超过 Windows 的 260 字符限制，请将 Island 移至较短的路径"
+            "启动命令超过 Windows 的 260 字符限制，请将 NodeLane Island 移至较短的路径"
         );
         key.set_string(VALUE, &command)?;
     } else if enabled_in(key, exe)? {
@@ -170,7 +170,8 @@ mod tests {
             assert!(
                 listing
                     .lines()
-                    .any(|line| line.split_ascii_whitespace().take(2).eq([VALUE, "REG_SZ"])),
+                    .filter_map(|line| line.trim_start().strip_prefix("NodeLane Island"))
+                    .any(|data| data.split_ascii_whitespace().next() == Some("REG_SZ")),
                 "{listing}"
             );
             assert_eq!(key.read_string(VALUE)?, Some(quoted_exe(&exe)));

@@ -47,7 +47,7 @@ fn announcement(setup: &Installer, notes: &str) -> HostCommand {
     // 岛上只展示两行摘要，保留原始换行和完整说明供「关于」查看。
     let summary = notes.split_whitespace().collect::<Vec<_>>().join(" ");
     let summary = if summary.is_empty() {
-        "前往「关于」更新 Island。更新时应用会暂时退出。"
+        "请前往「关于」更新。更新时应用会暂时退出。"
     } else {
         &summary
     };
@@ -69,7 +69,7 @@ fn announcement(setup: &Installer, notes: &str) -> HostCommand {
     .map(|image| View::image(image, None, Some(0.)))
     .unwrap_or_else(|_| View::symbol("Sync"));
     let actions = View::hstack(10., vec![later, primary]);
-    let title = View::text("Island 系统升级", Title);
+    let title = View::text("NodeLane Island 更新", Title);
     let version = View::text_with(&version, Subtitle, Some(Color::rgb(0x77BDFF)), None);
     let download = View::symbol_with("Download", Some(14.), Some(Color::ACCENT_DEFAULT));
     let expanded = ExpandedViews {
@@ -348,7 +348,7 @@ impl Service {
                 .as_nanos();
             let id = format!("{}.{attempt}", std::process::id());
             let ready = Event::auto_reset(Some(&format!(r"Local\Island.Update.{id}")))?;
-            let dir = installation()?.context("找不到 Island 的安装位置")?;
+            let dir = installation()?.context("找不到 NodeLane Island 的安装位置")?;
             let args = format!(
                 r#"/SILENT /NORESTART /NOCLOSEAPPLICATIONS /ISLANDUPDATE={id} /DIR="{}""#,
                 dir.to_str().context("无法识别安装路径")?

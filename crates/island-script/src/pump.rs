@@ -2,6 +2,7 @@ use crate::{
     GenerationState, PluginEvent, PluginSpec,
     discovery::settings_table,
     host::HostActions,
+    http::Http,
     mailbox::{Sender, diagnostic_banner},
     native,
     prefs::{ConfigWriter, Preferences},
@@ -152,6 +153,7 @@ impl Worker {
         let package: Table = lua.globals().get("package")?;
         // 按需加载内置 SDK，不使用的插件不编译源码，也无需额外搜索路径。
         let preload = package.get::<Table>("preload")?;
+        let http = Http::install(lua, &preload, self.state.clone())?;
         for (name, source) in [
             (
                 "presentation",
@@ -205,6 +207,7 @@ impl Worker {
             lua,
             island,
             subs: &subs,
+            http,
             publications,
             prefs,
         };
@@ -288,6 +291,7 @@ struct Pump<'a> {
     lua: &'a Lua,
     island: Table,
     subs: &'a Subscriptions,
+    http: Rc<Http>,
     publications: Publications,
     prefs: Preferences,
 }
@@ -441,6 +445,19 @@ impl Pump<'_> {
                 self.emit("presentation", (&*id, p.map(|p| p.as_str())))
             }
             PluginEvent::Notifications => self.notifications(),
+            PluginEvent::HttpReady => {
+                for id in self.http.ready() {
+                    if !self.worker.state.is_active()
+                        || self
+                            .worker
+                            .call(|| self.http.dispatch(self.lua, id))
+                            .is_break()
+                    {
+                        return Ok(Flow::Break(()));
+                    }
+                }
+                Flow::Continue(())
+            }
             PluginEvent::Settings(settings) => {
                 let t = self.worker.state.executing(|| -> mlua::Result<Table> {
                     let t = settings_table(self.lua, &settings)?;

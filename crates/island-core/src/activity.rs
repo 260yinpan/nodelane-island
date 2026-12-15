@@ -111,8 +111,7 @@ pub enum Residency {
     /// Takes part in Dock arbitration and may be dragged out as a Detached Blob.
     #[default]
     Always,
-    /// Shown temporarily when the user rotates the wheel or clicks the Idle capsule; may be
-    /// dragged out while visible.
+    /// 活跃时自动参与 Dock 仲裁，其余时间可临时唤出。显示期间可拖出。
     OnDemand,
     /// Never shown and cannot be dragged out.
     Off,
@@ -219,6 +218,8 @@ pub struct ActivitySnapshot {
     pub channel: Arc<str>,
     /// From 0 to 100. Higher values retain the full Compact presentation first.
     pub priority: u8,
+    /// 插件声明的当前状态，仅影响按需显示，不覆盖渠道策略或 Placement。
+    pub active: bool,
     /// 插件指定的强调色，缺省时使用 `Color::ACCENT_DEFAULT`。
     pub accent: Option<Color>,
     pub views: ActivityViews,

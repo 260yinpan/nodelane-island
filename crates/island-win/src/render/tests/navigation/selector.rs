@@ -311,6 +311,7 @@ fn selector_readback() -> TestResult {
                     id: ActivityId::new("resident", name),
                     channel: "default".into(),
                     priority: 1,
+                    active: false,
                     views: ActivityViews {
                         compact_leading: Some(View::text(name, TextStyle::Label)),
                         minimal: Some(View::symbol("Clock")),

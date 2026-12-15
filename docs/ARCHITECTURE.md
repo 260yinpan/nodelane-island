@@ -26,14 +26,14 @@ crates/
                   Activity、Alert 与 Transient · Channel 策略 · Arbiter · View 树 · 布局 · 弹簧 ·
                   场景差分与迁移 · 多 Blob 几何、附着展开与拖动脱离/融合 · 偏好值契约与校验
   island-script/  mlua + LuaJIT：插件包与安装记录、插件发现、Header 与 Channel 解析、每插件线程、
-                  Lua 表 ↔ View / 偏好页转换、island.secrets、热重载、Safe Mode、island.h ABI
+                  Lua 表 ↔ View / 偏好页转换、island.http、island.secrets、热重载、Safe Mode、island.h ABI
   island-win/     Win32 窗口 · DirectComposition · D3D11/D2D/DirectWrite 渲染 ·
                   输入与命中测试 · 显示器/DPI/全屏检测 · 偏好进程通信与同源离屏预览
     preferences/  island-preferences.exe：GPUI 窗口、系统文件选择器、预览栅格化
-  island/         宿主：组装、托盘、Island 插件与偏好、商店、配置、Placement 持久化、单实例、日志
+  island/         宿主：组装、托盘、NodeLane Island 插件与偏好、商店、配置、Placement 持久化、单实例、日志
                   独立作者工具 island-cli.exe：登录、打包、发布与源端下架
 sdk/
-  lua/               LuaLS 类型定义与可选呈现模块 island/presentation.lua
+  lua/               LuaLS 类型声明（含 island/http.d.lua）、呈现与表单模块
   include/island.h   原生模块回调宿主的 C ABI
 ```
 
@@ -63,6 +63,7 @@ flowchart LR
     winrt["系统事件订阅"]
   end
   S -- "IslandApi::post" --> P1
+  http["共享 HTTP 传输线程（按需）"] -- "PluginEvent（异步完成）" --> P1
   notices["Windows 通知后台线程（按需）"] -- "PluginEvent（通知变化）" --> P1
   P1 -- "HostCommand（按发布标识合并）" --> UI
   UI -- "PluginEvent（点击/展开/结束回执）" --> P1
@@ -79,14 +80,14 @@ flowchart LR
 
 1. **UI 线程从不执行 Lua、从不做文件/图像解码等阻塞工作**。`ui.image` 和 `ui.avatar_group` 的图像（文件、字节流、`HICON`）与备用源均在插件线程经 WIC 解码并预缩放到不可变的预乘 BGRA 缓冲 `Arc<DecodedImage>`（按缩放前源数据哈希和纹理尺寸去重），UI 线程只上传 GPU 纹理并按实时内容框采样。商店网络请求、验签、解包和图片解码在后台完成。
 2. **一个插件 = 一个 VM = 一个带消息泵的线程**。插件线程阻塞在 `MsgWaitForMultipleObjectsEx` 上，同时等待有界合并 `PluginEvent` 通道、`island.wait(handle, fn)` 注册的内核句柄以及 `QS_ALLINPUT`（分发 Win32 消息），使 FFI 下的 `SetWinEventHook(OUTOFCONTEXT)`、隐藏消息窗口、`RegNotifyChangeKeyValue` 等均无需轮询即可工作。插件写同步阻塞代码只会卡住它自己。
-3. **双向有界合并邮箱**：快照按标识合并，不能跨越撤回、重载等控制消息。插件普通队列上限 256，保护 Settings、[系统通知变化](adr/0016-system-notifications.md)、偏好会话切换和已接收的偏好动作。偏好动作自身积压到上限时拒绝新动作并撤销会话，防止用旧输入保存。合并的 Settings 和 Presentation 按末次投递排序。每个在途 Alert 只接受当前代次及版本的首个结束回执，发布线程预留空间，插件按投递顺序与普通事件合并消费。回执不会挤出点击或彼此覆盖。
+3. **双向有界合并邮箱**：快照按标识合并，不能跨越撤回、重载等控制消息。插件普通队列上限 256，保护 Settings、[系统通知变化](adr/0016-system-notifications.md)、HTTP 完成通知、偏好会话切换和已接收的偏好动作。同一插件代次的 HTTP 完成通知可合并，各请求的结果独立保留。偏好动作自身积压到上限时拒绝新动作并撤销会话，防止用旧输入保存。合并的 Settings 和 Presentation 按末次投递排序。每个在途 Alert 只接受当前代次及版本的首个结束回执，发布线程预留空间，插件按投递顺序与普通事件合并消费。回执不会挤出点击或彼此覆盖。
 4. **跨线程进入 Lua 只有一条路**：向插件线程的通道投递 `PluginEvent`。原生代码通过 `island.h` 的 `IslandApi::post` 投递；LuaJIT FFI 回调绝不能在其他线程被调用。
 
 ## 帧循环
 
 - 平时 UI 线程阻塞在 `MsgWaitForMultipleObjectsEx` 上：等 Win32 消息或插件快照的事件句柄。**没有动画就没有帧。**
 - 有活动弹簧、可见的不确定进度或循环滚动画布时以 `DCompositionWaitForCompositorClock` 等待合成器节拍，每轮分别消费最多 64 条邮箱输入和 64 条 Win32 消息（退出优先），再推进闭式解析弹簧、插值布局、绘制并调用 `Present(1, 0)`。有余量时保留事件或消息唤醒，不等生产者停下。弹簧静止且无活动循环时退出动画循环。
-- 转场全部由宿主的弹簧完成，可随时打断并从当前速度续接（见 [ADR-0004](adr/0004-host-owns-all-animation.md)）。不确定进度与循环滚动画布按合成帧间隔推进。画布按指定周期平移与裁剪预录图元，只使可见内容所在簇重绘，不新增定时器。降低动态效果默认跟随系统 `SPI_GETCLIENTAREAANIMATION`（Phase 4 支持在 `Island 插件与偏好` 中按三态覆盖：`跟随系统` / `始终降低动态` / `始终完整动效`），生效时冻结相位，复用同一套弹簧管线，切换为快响应临界阻尼预设（`0.12 s / 1.00`、`k_meta = 0`、无缩放与模糊）。
+- 转场全部由宿主的弹簧完成，可随时打断并从当前速度续接（见 [ADR-0004](adr/0004-host-owns-all-animation.md)）。不确定进度与循环滚动画布按合成帧间隔推进。画布按指定周期平移与裁剪预录图元，只使可见内容所在簇重绘，不新增定时器。降低动态效果默认跟随系统 `SPI_GETCLIENTAREAANIMATION`（Phase 4 支持在 `NodeLane Island 插件与偏好` 中按三态覆盖：`跟随系统` / `始终降低动态` / `始终完整动效`），生效时冻结相位，复用同一套弹簧管线，切换为快响应临界阻尼预设（`0.12 s / 1.00`、`k_meta = 0`、无缩放与模糊）。
 
 ## 渲染管线
 
@@ -117,7 +118,7 @@ GPU 设备丢失（`DXGI_ERROR_DEVICE_REMOVED/RESET/HUNG`）时整条管线重�
 
 显示模型见 [ADR-0008](adr/0008-display-model-channels-attached-expansion.md)。插件发出的命令：
 
-- `HostCommand::Upsert(ActivitySnapshot)` / `HostCommand::End(id)`：快照包含所属 Channel、Priority、强调色和各 Presentation 的 View。插件可自行排版或使用[呈现令牌](design/plugin-presentation.md)。`island.presentation` 通过 `package.preload` 在首次 `require` 时由插件 VM 编译，源码与 LuaLS 共用；桌面只接收普通 View。
+- `HostCommand::Upsert(ActivitySnapshot)` / `HostCommand::End(id)`：快照包含所属 Channel、Priority、[活跃状态](plugin-api/publication.md#activity)、强调色和各 Presentation 的 View。插件可自行排版或使用[呈现令牌](design/plugin-presentation.md)。`island.presentation` 通过 `package.preload` 在首次 `require` 时由插件 VM 编译，源码与 LuaLS 共用；桌面只接收普通 View。
 - `HostCommand::Alert(AlertSnapshot)` / `HostCommand::Dismiss(id)`：Alert 带所属 Channel、`duration`、`ttl` 和 View。
 - [Transient](plugin-api/publication.md#transient) 复用 Activity 渠道与 View。`HostCommand::Transient` 确定发布身份和锚点，`UpdateTransient` 只更新当前身份，`End` 撤回。插件邮箱为结束事件保留一个槽，优先派发并撤销同一身份尚未处理的展开，防止在关闭后才启动异步任务。
 
@@ -126,7 +127,7 @@ GPU 设备丢失（`DXGI_ERROR_DEVICE_REMOVED/RESET/HUNG`）时整条管线重�
 core 的 Arbiter 根据发布内容、待阅记录、Channel 策略、Detached 分组、用户交互和系统上下文，决定锚点层与展开层。
 
 - **Channel 策略**：插件在 Header 中声明 Channel 及其默认值，用户在 `config.toml` 中覆盖。Activity Channel 的常驻程度为 `always`、`on_demand` 或 `off`；Alert Channel 有打扰等级 `peek` / `banner` / `prominent`、`enabled` 和 `break_fullscreen`。
-- **锚点层**：Dock 以[单条连续胶囊](adr/0010-seamless-multi-segment-fusion.md)承载全部未脱离的可见单元。超宽时低 Priority 单元在原位收窄为 Minimal。`peek` 占临时首单元；`on_demand` Activity 共用一个临时单元。保留独立的更多与待阅入口，全空时为 Idle。
+- **锚点层**：Dock 以[单条连续胶囊](adr/0010-seamless-multi-segment-fusion.md)承载全部未脱离的可见单元。超宽时低 Priority 单元在原位收窄为 Minimal。`peek` 占临时首单元；`on_demand` Activity 活跃时自动占位，其余时间可临时唤出。保留独立的更多与待阅入口，全空时为 Idle。
 - **展开层（全局最多一个展开体）**：抢占顺序为 `prominent` > 用户展开（含更多、待阅和 Transient）> `banner`，同级 Alert 先进先出。单击某单元时，展开体对准**该单元水平中心**以液桥附着在锚点下方；同一 Activity 内同一元素在该单元与展开体之间迁移，胶囊内其余单元留在原位照常实时更新。所有 Alert 都附着在 Dock 上。
 - **Alert 时序**：同 `id` 原地更新，停留、排队与结束原因见 [ADR-0008](adr/0008-display-model-channels-attached-expansion.md#channel)。
 - **待阅**在 Alert 结束后只保留[符合条件的只读内容](adr/0008-display-model-channels-attached-expansion.md#待阅)。宿主按插件分组，显示[叠片及计数](design/visual-and-motion.md#32-待阅)。背弧由同一 SDF 合成，不占额外 Blob 或参与命中。
@@ -144,6 +145,7 @@ core 的 Arbiter 根据发布内容、待阅记录、Channel 策略、Detached �
 - **安装生效**：[安装记录的原子替换](adr/0014-managed-plugin-installations.md)是唯一生效点。下载、验签、解包或写入失败时明确报错，原记录有效，旧版继续运行。替换成功立即热重载，保留停用及 Safe Mode 状态。新版初始化失败仍保留新版，按运行诊断和重载流程处理。
 - **开发源码**：仅 Debug 或 `dev-tools` 构建显式传入 [`--dev-plugins DIR`](plugin-api/runtime.md) 时加载并监听指定目录的源码。同 ID 受管插件优先。
 - **无条件信任**：VM 用 `Lua::unsafe_new_with(StdLib::ALL, …)` 创建，`ffi`、`debug`、`io`、`os`、`package.loadlib` 全开；不做沙箱、不做权限弹窗（[ADR-0003](adr/0003-trusted-in-process-plugins.md)）。
+- **内置 HTTP**：`island-script` 通过 `package.preload` 向每个 VM 注册 [island.http](plugin-api/http.md)，首次 `require` 时加载。所有插件共用一条按需启动的 libcurl 传输线程，无需额外网络 DLL 或子进程。[代理](plugin-api/http.md#代理)、代理凭据和超时按请求生效。同步调用只阻塞发起请求的插件线程。异步结果由原代次的插件线程回调，取消或卸载后丢弃。
 - **模块查找**：`package.cpath` 只查当前插件的本代影子目录，见[装配 DLL](plugin-api/native.md)。宿主直接拼接 Windows 路径，避免 LuaJIT 把目录中的 `;` 和 `\\?\` 当作搜索模板。每代插件将目录内的 DLL 按相对路径复制到 `%LOCALAPPDATA%\Island\shadow\<plugin>\<gen>\`，通过激活上下文和 `LOAD_WITH_ALTERED_SEARCH_PATH` 隔离同名依赖。`island.native()` 指向本代影子目录，原目录可随时重新编译。
 - **健壮性代替安全性**：
   - 顶层加载及执行失败会停用该代。运行中普通 Lua 错误只终止当前回调，首次通过 `host` Channel 发出诊断 Alert；预览失败只在本卡反馈。预览和凭据错误使用固定摘要。Windows x64 下 LuaJIT 捕获的[原生异常](plugin-api/native.md)按解包后的完整裸错误值判定，不匹配堆栈子串。
@@ -165,7 +167,7 @@ core 的 Arbiter 根据发布内容、待阅记录、Channel 策略、Detached �
 | `%LOCALAPPDATA%\Island\shadow\` | 原生 DLL 影子拷贝 |
 | Windows 凭据库（CredMan / DPAPI） | `island.secrets` 按[来源和插件 ID](plugin-api/preferences/storage.md)隔离，访问锁内复核代次。作者工具另存各源 API 密钥和默认 Ed25519 签名身份。凭据不写入 `config.toml` |
 
-## Island 插件与偏好
+## NodeLane Island 插件与偏好
 
 - 托盘、紧凑菜单、宿主 Alert、键盘导航和二次启动（含双击 `.island`）都向同一窗口投递打开目标。首次打开才启动同目录的 `island-preferences.exe`。五页、商店浮层与已安装插件详情共用 [GPUI 组件](design/preferences.md)；关窗退出偏好进程，宿主释放服务订阅、偏好会话和请求。
 - 后台服务同时等待命令、诊断、选中插件的页面和预览事件。快照携带已处理的末条命令序号；托管 Settings 每键只保留最新的待确认值，避免旧快照覆盖连续编辑。诊断生产者只置位，列表只取摘要；选中详情才读取待保存的 Settings、查询凭据状态并格式化日志。页面和预览回包共享 `Arc<[Plugin]>`。仅在安装记录与加载状态完整且无错误时允许清理 Placement。离线 `@icon` 在服务线程复用 WIC 解码。

@@ -268,7 +268,7 @@ fn run(
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(layout::MIN),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Island 插件与偏好".into()),
+                    title: Some("NodeLane Island 插件与偏好".into()),
                     ..Default::default()
                 }),
                 window_background: WindowBackgroundAppearance::MicaBackdrop,

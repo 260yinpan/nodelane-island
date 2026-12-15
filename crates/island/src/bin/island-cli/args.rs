@@ -4,7 +4,7 @@ use island_script::package;
 use std::{ffi::OsString, path::PathBuf};
 
 pub const HELP: &str = "\
-Island 插件发布工具
+NodeLane Island 插件发布工具
 
   island-cli login --source URL
   island-cli pack [PATH] [--key FILE] [--output FILE]

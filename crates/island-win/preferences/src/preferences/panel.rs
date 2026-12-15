@@ -622,7 +622,7 @@ impl Panel {
         let mut bars = Vec::new();
         if self.snapshot.hidden {
             bars.push(
-                info_bar(c, Severity::Info, "Island 已暂停显示").child(self.action(
+                info_bar(c, Severity::Info, "NodeLane Island 已暂停显示").child(self.action(
                     "resume",
                     "恢复显示",
                     Command::Resume,

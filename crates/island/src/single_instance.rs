@@ -35,7 +35,7 @@ fn acquire_with_prefix(prefix: &str, import: Option<PathBuf>) -> Result<Option<P
             if import.is_some() {
                 result.inspect_err(|error| {
                     island_win::preferences::import_error(&format!(
-                        "未能将插件包交给正在运行的 Island。请退出其他 Island 副本后重试。\n\n{error}"
+                        "未能将插件包交给正在运行的 NodeLane Island。请退出其他副本后重试。\n\n{error}"
                     ));
                 })?;
                 return Ok(None);
