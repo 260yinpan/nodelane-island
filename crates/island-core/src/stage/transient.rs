@@ -24,10 +24,6 @@ impl<M: TextMeasurer> Stage<M> {
         self.pin.is_some()
     }
 
-    pub fn fullscreen_hide_enabled(&self) -> bool {
-        self.fullscreen_hide_enabled
-    }
-
     pub fn dismiss_transient(&mut self, now: Duration) {
         if self.transient().is_some() {
             self.now = self.now.max(now);

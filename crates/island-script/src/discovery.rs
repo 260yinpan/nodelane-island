@@ -10,7 +10,7 @@ use island_core::{
     DockPosition, HotkeyConfig, IslandScale, MinimalThreshold, MonitorPolicy,
     arbiter::PluginPolicy,
     prefs::{PluginIcon, SettingValue, SettingsSchema},
-    stage::ReducedMotionPolicy,
+    stage::{HidePolicy, ReducedMotionPolicy},
 };
 use mlua::{IntoLua, Lua, Table, Value};
 use std::{
@@ -76,7 +76,7 @@ pub struct Discovery {
     pub scale: IslandScale,
     pub minimal_threshold: MinimalThreshold,
     pub reduced_motion: ReducedMotionPolicy,
-    pub fullscreen_hide: bool,
+    pub hide_policy: HidePolicy,
     pub(crate) notification_sources: Option<crate::notifications::Grants>,
     pub(crate) notification_error_line: Option<usize>,
     /// 快捷键单独校验，错误不阻断其他偏好和插件发现。
@@ -287,10 +287,15 @@ pub(crate) fn discover_watching(
         scale: config.scale,
         minimal_threshold: config.minimal_threshold,
         reduced_motion: config.reduced_motion,
-        fullscreen_hide: config.fullscreen_hide.unwrap_or(true),
         hotkey: config
             .hotkey()
             .map_err(|error| DiscoveryError::at(&path, error)),
+        hide_policy: HidePolicy {
+            fullscreen: config.fullscreen_hide.unwrap_or(true),
+            maximized: config.maximized_hide,
+            fullscreen_allowlist: config.fullscreen_allowlist,
+            maximized_allowlist: config.maximized_allowlist,
+        },
         notification_sources,
         notification_error_line,
         rejected,

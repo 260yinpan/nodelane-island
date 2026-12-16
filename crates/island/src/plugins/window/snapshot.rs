@@ -174,7 +174,7 @@ impl Window {
         environment.auto_hide_dock = globals.auto_hide_dock;
         environment.expand_on_hover = globals.expand_on_hover;
         environment.reduced_motion = globals.reduced_motion;
-        environment.fullscreen_hide = globals.fullscreen_hide;
+        environment.hide_policy = globals.hide_policy;
         environment.log_failed = crate::logging::Log::failed();
         environment.notification_error = globals.notification_error_line.map(|line| {
             format!("config.toml 第 {line} 行的系统通知来源无效。notification_sources 应按插件列出应用 ID 数组，已忽略无效项。")

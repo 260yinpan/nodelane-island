@@ -9,7 +9,7 @@ use island_core::{
     geometry::{Point, Viewport, contour_gap},
     layout::{Identity, Monospace, NodeId, Paint, Slot, ViewPath},
     scene::{Anchor, BlobId, SceneBlob, Segment, SegmentKind},
-    stage::{Gesture, Input, StageEvent},
+    stage::{Foreground, Gesture, Input, StageEvent},
     view::{Align, Rect, TextStyle, View},
 };
 use std::time::{Duration, Instant};
@@ -610,22 +610,22 @@ fn saved_placement_restores_after_end_fullscreen_and_work_area_change() {
     h.upsert(snapshot("main", 4));
     h.ticks(240);
     near(h.center(h.anchor("parked")).x, viewport().restore(saved).x);
-    h.input(Input::Fullscreen(true));
+    h.input(Input::Foreground(Foreground::Fullscreen));
     assert_eq!(
         h.stage.next_deadline(),
         Some(h.now + Duration::from_millis(150))
     );
     h.ticks(10);
-    h.input(Input::Fullscreen(false));
+    h.input(Input::Foreground(Foreground::Normal));
     assert_eq!(h.stage.next_deadline(), None);
     assert!(!h.stage.arbiter().hidden());
-    h.input(Input::Fullscreen(true));
+    h.input(Input::Foreground(Foreground::Fullscreen));
     h.ticks(180);
     assert!(h.stage.arbiter().hidden());
     assert!(h.stage.frame().blobs.is_empty());
     assert!(h.stage.frame().hit(viewport().restore(saved)).is_none());
     assert!(h.stage.next_deadline().is_none());
-    h.input(Input::Fullscreen(false));
+    h.input(Input::Foreground(Foreground::Normal));
     h.ticks(180);
     let next = Viewport {
         monitor: Rect::new(120., 0., 900., 570.),
@@ -1059,7 +1059,7 @@ fn fullscreen_exception_only_reveals_the_permitted_prominent_and_its_anchor() {
         },
     );
     h.input(Input::Configure("test".into(), p));
-    h.input(Input::Fullscreen(true));
+    h.input(Input::Foreground(Foreground::Fullscreen));
     h.ticks(180);
     h.input(alert("suppressed", "alert"));
     h.input(alert("permitted", "prominent"));

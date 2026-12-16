@@ -1,4 +1,15 @@
 use super::*;
+use island_core::stage::HidePolicy;
+
+fn fullscreen_hide(fullscreen: bool) -> Input {
+    Input::HidePolicy(
+        HidePolicy {
+            fullscreen,
+            ..Default::default()
+        },
+        None,
+    )
+}
 
 #[path = "fusion.rs"]
 mod fusion;
@@ -268,7 +279,7 @@ fn returning_hidden_on_demand_members_only_removes_the_placement() {
         h.ticks(180);
         assert!(matches!(h.anchor("parked"), Anchor::Detached(_)));
         if alert_first.is_some() {
-            h.input(Input::Fullscreen(true));
+            h.input(Input::Foreground(Foreground::Fullscreen));
             advance_by(&mut h, Duration::from_millis(150));
         } else {
             h.input(Input::Hidden(true));
@@ -291,7 +302,7 @@ fn returning_hidden_on_demand_members_only_removes_the_placement() {
             h.stage
                 .draw_commands(|cmd| assert_ne!(*cmd.owner, Owner::Activity(id("parked"))));
             h.input(Input::OutsideDown);
-            h.input(Input::Fullscreen(false));
+            h.input(Input::Foreground(Foreground::Normal));
         } else {
             h.input(Input::Hidden(false));
         }
@@ -310,7 +321,7 @@ fn manual_pause_suppresses_even_an_active_and_queued_fullscreen_exception() {
     let mut h = Host::new(false);
     enable_prominent(&mut h);
     h.input(Input::AutoHideDock(true));
-    h.input(Input::Fullscreen(true));
+    h.input(Input::Foreground(Foreground::Fullscreen));
     h.ticks(180);
     h.input(alert("active", "urgent"));
     h.input(alert("queued", "urgent"));
@@ -327,7 +338,7 @@ fn manual_pause_suppresses_even_an_active_and_queued_fullscreen_exception() {
 
     h.input(Input::Hidden(true));
     h.input(alert("paused", "urgent"));
-    h.input(Input::Fullscreen(false));
+    h.input(Input::Foreground(Foreground::Normal));
     h.ticks(180);
     h.input(alert("after-exit", "urgent"));
     assert!(h.stage.arbiter().hidden());
@@ -355,7 +366,9 @@ fn a_prominent_alerts_inactive_anchor_has_no_press_feedback() {
             for (name, priority) in [("first", 2), ("second", 1)].into_iter().take(residents) {
                 h.upsert(snapshot(name, priority));
             }
-            h.input(Input::Fullscreen(fullscreen));
+            if fullscreen {
+                h.input(Input::Foreground(Foreground::Fullscreen));
+            }
             h.ticks(180);
             h.input(alert("active", "urgent"));
             h.ticks(180);
@@ -403,7 +416,9 @@ fn prominent_blocks_compact_buttons_but_its_own_button_accepts_pointer_and_keybo
             h.ticks(180);
             let p = h.segment_center("first");
             assert!(h.stage.hit_test(p).unwrap().button.is_some());
-            h.input(Input::Fullscreen(fullscreen));
+            if fullscreen {
+                h.input(Input::Foreground(Foreground::Fullscreen));
+            }
             h.ticks(180);
             let mut urgent = alert("active", "urgent");
             if let Input::Command(HostCommand::Alert(a)) = &mut urgent {
@@ -545,9 +560,9 @@ fn fullscreen_and_prominent_clear_the_hover_expansion_of_a_minimal_segment() {
     h.input(Input::Move(h.segment_center("third")));
     advance_by(&mut h, Duration::from_millis(80));
     assert_eq!(h.segment("third").kind, SegmentKind::Compact);
-    h.input(Input::Fullscreen(true));
+    h.input(Input::Foreground(Foreground::Fullscreen));
     advance_by(&mut h, Duration::from_millis(150));
-    h.input(Input::FullscreenHide(false));
+    h.input(fullscreen_hide(false));
     assert_eq!(h.segment("third").kind, SegmentKind::Minimal);
     enable_prominent(&mut h);
     h.input(Input::Leave);
@@ -557,7 +572,7 @@ fn fullscreen_and_prominent_clear_the_hover_expansion_of_a_minimal_segment() {
     assert_eq!(h.segment("third").kind, SegmentKind::Compact);
     h.input(alert("active", "urgent"));
     for hide in [false, true] {
-        h.input(Input::FullscreenHide(hide));
+        h.input(fullscreen_hide(hide));
         h.input(Input::Leave);
         h.ticks(180);
         assert_eq!(h.segment("third").kind, SegmentKind::Minimal);
@@ -570,18 +585,18 @@ fn fullscreen_and_prominent_clear_the_hover_expansion_of_a_minimal_segment() {
 #[test]
 fn pause_and_resume_preserve_a_pending_fullscreen_edge() {
     let mut h = Host::new(true);
-    h.input(Input::Fullscreen(true));
+    h.input(Input::Foreground(Foreground::Fullscreen));
     let deadline = h.stage.next_deadline();
     h.input(Input::Hidden(true));
     advance_by(&mut h, Duration::from_millis(100));
-    h.input(Input::Fullscreen(true));
+    h.input(Input::Foreground(Foreground::Fullscreen));
     assert_eq!(h.stage.next_deadline(), deadline);
     advance_by(&mut h, Duration::from_millis(50));
     h.input(Input::Hidden(false));
     assert!(h.stage.arbiter().hidden());
     assert_eq!(h.stage.next_deadline(), None);
     h.input(Input::Hidden(true));
-    h.input(Input::FullscreenHide(false));
+    h.input(fullscreen_hide(false));
     assert!(h.stage.arbiter().hidden());
     h.input(Input::Hidden(false));
     assert!(!h.stage.arbiter().hidden());
@@ -593,7 +608,7 @@ fn an_occluded_hide_sleeps_and_reveals_the_exception_from_zero_opacity() {
     enable_prominent(&mut h);
     h.upsert(snapshot("main", 1));
     h.ticks(180);
-    h.input(Input::Fullscreen(true));
+    h.input(Input::Foreground(Foreground::Fullscreen));
     advance_by(&mut h, Duration::from_millis(150));
     assert!(!h.stage.is_settled());
     h.stage.settle_occluded_hidden();
@@ -615,37 +630,154 @@ fn an_occluded_hide_sleeps_and_reveals_the_exception_from_zero_opacity() {
 fn disabling_fullscreen_hide_cancels_edges_and_reenabling_uses_the_latest_observation() {
     let confirm = Duration::from_millis(150);
     let mut h = Host::new(false);
-    h.input(Input::Fullscreen(true));
+    h.input(Input::Foreground(Foreground::Fullscreen));
     advance_by(&mut h, Duration::from_millis(149));
-    h.input(Input::FullscreenHide(false));
+    h.input(fullscreen_hide(false));
     assert_eq!(h.stage.next_deadline(), None);
     advance_by(&mut h, confirm);
     assert!(!h.stage.arbiter().hidden());
-    h.input(Input::Fullscreen(false));
-    h.input(Input::Fullscreen(true));
+    h.input(Input::Foreground(Foreground::Normal));
+    h.input(Input::Foreground(Foreground::Fullscreen));
     assert_eq!(h.stage.next_deadline(), None);
 
-    h.input(Input::FullscreenHide(true));
+    h.input(fullscreen_hide(true));
     assert!(h.stage.arbiter().hidden());
     assert_eq!(h.stage.next_deadline(), None);
-    h.input(Input::Fullscreen(false));
-    h.input(Input::FullscreenHide(false));
+    h.input(Input::Foreground(Foreground::Normal));
+    h.input(fullscreen_hide(false));
     assert!(!h.stage.arbiter().hidden());
     assert_eq!(h.stage.next_deadline(), None);
     advance_by(&mut h, confirm);
-    h.input(Input::FullscreenHide(true));
+    h.input(fullscreen_hide(true));
     assert!(!h.stage.arbiter().hidden());
     assert_eq!(h.stage.next_deadline(), None);
 
-    h.input(Input::FullscreenHide(false));
-    h.input(Input::Fullscreen(true));
+    h.input(fullscreen_hide(false));
+    h.input(Input::Foreground(Foreground::Fullscreen));
     let deadline = h.now + confirm;
     advance_by(&mut h, Duration::from_millis(100));
-    h.input(Input::FullscreenHide(true));
+    h.input(fullscreen_hide(true));
     assert!(!h.stage.arbiter().hidden());
     assert_eq!(h.stage.next_deadline(), Some(deadline));
-    h.input(Input::Fullscreen(false));
+    h.input(Input::Foreground(Foreground::Normal));
     assert_eq!(h.stage.next_deadline(), None);
+}
+
+#[test]
+fn maximized_windows_outside_the_allowlist_fold_only_the_dock_and_keep_auto_hide_unchanged() {
+    let mut h = Host::new(false);
+    h.input(restore(id("parked"), Placement::clamped(0.25, 0.5)));
+    h.upsert(snapshot("parked", 1));
+    h.upsert(snapshot("live", 1));
+    h.ticks(180);
+    let dock = dock_rect(&h);
+    let parked = h.center(h.anchor("parked"));
+    h.input(Input::Foreground(Foreground::Maximized));
+    assert_eq!(h.stage.next_deadline(), None);
+    assert_eq!(h.ticks(180), 0);
+    h.input(Input::HidePolicy(
+        HidePolicy {
+            maximized: true,
+            ..Default::default()
+        },
+        None,
+    ));
+    h.ticks(180);
+    assert!(!h.stage.arbiter().hidden());
+    assert_eq!(h.center(h.anchor("parked")), parked);
+    let bar = dock_rect(&h);
+    near(bar.height, 8.);
+    near(bar.y, viewport().work.y);
+    assert_eq!(h.stage.next_deadline(), None);
+    assert_eq!(h.ticks(144), 0);
+    h.input(Input::Move(bar.midpoint()));
+    advance_by(&mut h, Duration::from_millis(200));
+    h.input(Input::Leave);
+    h.ticks(180);
+    assert_eq!(dock_rect(&h), dock);
+    let deadline = h.stage.next_deadline();
+    let mut policy = h.stage.hide_policy().clone();
+    policy.fullscreen_allowlist = ["player.exe".into()].into();
+    h.input(Input::HidePolicy(policy, Some(Foreground::Maximized)));
+    assert!(deadline.is_some());
+    assert_eq!(h.stage.next_deadline(), deadline);
+    h.ticks(360);
+    assert_eq!(dock_rect(&h), bar);
+    h.input(Input::Hidden(true));
+    assert!(h.stage.concealed());
+    h.input(Input::Hidden(false));
+    h.ticks(180);
+    assert_eq!(dock_rect(&h), bar);
+    h.input(Input::Move(bar.midpoint()));
+    advance_by(&mut h, Duration::from_millis(200));
+    h.input(Input::Leave);
+    assert!(h.stage.next_deadline().is_some());
+    h.input(Input::Foreground(Foreground::Normal));
+    h.ticks(180);
+    assert_eq!(dock_rect(&h), dock);
+    assert_eq!(h.stage.next_deadline(), None);
+    assert_eq!(h.ticks(720), 0);
+}
+
+#[test]
+fn enabling_hide_and_allowing_the_current_app_together_preserves_active_alerts() {
+    let mut h = Host::new(true);
+    h.input(fullscreen_hide(false));
+    h.input(Input::Foreground(Foreground::Fullscreen));
+    advance_by(&mut h, Duration::from_millis(150));
+    h.input(alert("first", "alert"));
+    let policy = HidePolicy {
+        fullscreen_allowlist: ["app.exe".into()].into(),
+        ..Default::default()
+    };
+    h.input(Input::HidePolicy(policy.clone(), Some(Foreground::Normal)));
+    assert_eq!(
+        h.stage.arbiter().decision().expanded,
+        Some(Owner::Alert(id("first")))
+    );
+    h.input(Input::Foreground(Foreground::Fullscreen));
+    h.now += Duration::from_millis(150);
+    h.input(Input::HidePolicy(policy, Some(Foreground::Normal)));
+    assert_eq!(
+        h.stage.arbiter().decision().expanded,
+        Some(Owner::Alert(id("first")))
+    );
+}
+
+#[test]
+fn switching_window_modes_debounces_the_latest_target_and_keeps_alerts_visible_when_maximized() {
+    let mut h = Host::new(true);
+    enable_prominent(&mut h);
+    h.input(Input::HidePolicy(
+        HidePolicy {
+            maximized: true,
+            ..Default::default()
+        },
+        None,
+    ));
+    h.input(Input::Foreground(Foreground::Maximized));
+    advance_by(&mut h, Duration::from_millis(100));
+    h.input(Input::Foreground(Foreground::Fullscreen));
+    advance_by(&mut h, Duration::from_millis(100));
+    assert!(!h.stage.arbiter().hidden());
+    advance_by(&mut h, Duration::from_millis(50));
+    h.input(alert("active", "urgent"));
+    assert!(h.stage.arbiter().hidden() && !h.stage.concealed());
+    h.input(Input::Foreground(Foreground::Maximized));
+    advance_by(&mut h, Duration::from_millis(150));
+    assert!(!h.stage.arbiter().hidden());
+    assert_eq!(
+        h.stage.arbiter().decision().expanded,
+        Some(Owner::Alert(id("active")))
+    );
+    h.input(Input::Command(HostCommand::Dismiss(id("active"))));
+    h.ticks(600);
+    near(dock_rect(&h).height, 8.);
+    h.input(alert("second", "alert"));
+    assert_eq!(
+        h.stage.arbiter().decision().expanded,
+        Some(Owner::Alert(id("second")))
+    );
 }
 
 #[test]
@@ -949,11 +1081,11 @@ fn hidden_prominents_expose_only_the_current_content_even_across_an_interrupted_
         if let Some(anchor) = originally_open {
             h.click(h.segment_center(anchor));
             h.ticks(180);
-            h.input(Input::Fullscreen(true));
+            h.input(Input::Foreground(Foreground::Fullscreen));
             advance_by(&mut h, Duration::from_millis(150));
             h.tick();
         } else {
-            h.input(Input::Fullscreen(true));
+            h.input(Input::Foreground(Foreground::Fullscreen));
             h.ticks(180);
         }
         h.input(alert("first", "urgent"));
@@ -1009,7 +1141,7 @@ fn updating_a_hidden_detached_blob_during_a_settled_prominent_preserves_its_dead
         let original_width = h.blob(&detached).contour.blob.width;
         assert_eq!(original, viewport().restore(placement));
 
-        h.input(Input::Fullscreen(true));
+        h.input(Input::Foreground(Foreground::Fullscreen));
         h.ticks(180);
         let active = id("prominent");
         let deadline = Some(h.now + Duration::from_secs(30));
@@ -1033,7 +1165,7 @@ fn updating_a_hidden_detached_blob_during_a_settled_prominent_preserves_its_dead
         assert_eq!(h.stage.next_deadline(), deadline);
         assert_eq!(h.stage.arbiter().next_deadline(), deadline);
 
-        h.input(Input::Fullscreen(false));
+        h.input(Input::Foreground(Foreground::Normal));
         h.ticks(240);
         assert_eq!(h.blob(&detached).contour.center, original);
         assert!(h.blob(&detached).contour.blob.width > original_width);
@@ -1284,10 +1416,10 @@ fn on_demand_navigation_respects_hidden_off_and_existing_targets() {
         assert!(h.stage.arbiter().decision().dock.is_empty());
         assert_eq!(h.stage.next_deadline(), None);
     };
-    h.input(Input::Fullscreen(true));
+    h.input(Input::Foreground(Foreground::Fullscreen));
     denied(&mut h);
     h.input(Input::Hidden(true));
-    h.input(Input::Fullscreen(false));
+    h.input(Input::Foreground(Foreground::Normal));
     denied(&mut h);
     h.input(Input::Hidden(false));
     assert!(h.stage.can_navigate());

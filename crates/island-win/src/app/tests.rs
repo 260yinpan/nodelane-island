@@ -13,6 +13,7 @@ use island_core::{
     geometry::Point,
     layout::Monospace,
     scene::{Anchor, BlobId},
+    stage::Foreground,
     view::{TextStyle, View},
 };
 use std::cell::Cell;
@@ -1425,7 +1426,7 @@ fn an_occluded_fullscreen_transition_sleeps_both_hwnds_and_wakes_before_the_firs
 -> Result<(), Error> {
     let _desktop = init_desktop()?;
     let mut app = App::new(false)?;
-    assert!(app.fullscreen.is_none());
+    assert!(app.foreground.is_none());
     CURSOR.set(Some(None));
     let mut now = Duration::ZERO;
     app.stage.handle(activity("first", 1), now);
@@ -1437,7 +1438,8 @@ fn an_occluded_fullscreen_transition_sleeps_both_hwnds_and_wakes_before_the_firs
     };
     assert_eq!(visible_windows(&app), (true, true));
     assert!(hit(&app));
-    app.stage.handle(Input::Fullscreen(true), now);
+    app.stage
+        .handle(Input::Foreground(Foreground::Fullscreen), now);
     assert!(!app.settle_occluded_hidden());
     now = app.stage.next_deadline().unwrap();
     app.stage.expire(now);
@@ -1456,7 +1458,7 @@ fn an_occluded_fullscreen_transition_sleeps_both_hwnds_and_wakes_before_the_firs
         (app.stats.frame, app.renderer.as_ref().unwrap().presents),
         (frames, presents)
     );
-    app.stage.handle(Input::Fullscreen(false), now);
+    app.stage.handle(Input::Foreground(Foreground::Normal), now);
     now = app.stage.next_deadline().unwrap();
     app.stage.expire(now);
     assert!(app.needs_windows() && app.stage.frame().blobs.is_empty());
@@ -1499,7 +1501,8 @@ fn fullscreen_alert_wakes_both_windows_and_hides_them_after_timeout_or_first_fra
     );
     app.stage
         .handle(Input::Configure("test".into(), policy), now);
-    app.stage.handle(Input::Fullscreen(true), now);
+    app.stage
+        .handle(Input::Foreground(Foreground::Fullscreen), now);
     settle(&mut app.stage, &mut now);
     app.draw(false, now)?;
 

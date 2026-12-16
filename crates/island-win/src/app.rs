@@ -3,7 +3,7 @@ mod transient;
 #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
 use crate::probe::{self, Sample};
 use crate::{
-    DisplayCounts, Error, HotkeyStatus, InputSender, Options, Stats, fullscreen, hook,
+    DisplayCounts, Error, HotkeyStatus, InputSender, Options, Stats, foreground, hook,
     keyboard::{self, Hotkeys, KeyboardFocus, Registration},
     mailbox::{self, Message},
     monitor,
@@ -16,7 +16,7 @@ use island_core::{
     arbiter::Owner,
     geometry::Point,
     scene::{BlobId, Frame},
-    stage::{Gesture, Input, NavigationKey, StageEvent},
+    stage::{Gesture, HidePolicy, Input, NavigationKey, StageEvent},
 };
 use std::{
     os::windows::io::{AsRawHandle, OwnedHandle},
@@ -80,7 +80,7 @@ fn cursor_position() -> Option<POINT> {
 
 struct App {
     transient: Option<Box<transient::Transient>>,
-    fullscreen: Option<fullscreen::FullscreenMonitor>,
+    foreground: Option<foreground::Watcher>,
     hook: Option<hook::OutsideHook>,
     menu_keys: hook::MenuKeys,
     unobserved_expansion: Option<Owner>,
@@ -159,7 +159,7 @@ impl App {
         );
         Ok(Self {
             transient: None,
-            fullscreen: None,
+            foreground: None,
             hook: None,
             menu_keys: hook::MenuKeys::default(),
             unobserved_expansion: None,
@@ -308,7 +308,7 @@ impl App {
             self.redraw = true;
         }
         if moved || layout_changed {
-            self.sample_fullscreen(now);
+            self.sample_foreground(now, None);
             self.update_region()?;
             self.sync_cursor(now)?;
         }
@@ -327,15 +327,20 @@ impl App {
             .map_or_else(|| self.display.point(screen), |d| d.point(screen))
     }
 
-    fn sample_fullscreen(&mut self, now: Duration) {
-        let Some(watcher) = &mut self.fullscreen else {
-            return;
-        };
-        let (changed, ordinary) = watcher.sample(self.display.rect);
-        if let Some(full) = changed {
-            self.stage.handle(Input::Fullscreen(full), now);
+    fn sample_foreground(&mut self, now: Duration, update: Option<HidePolicy>) {
+        let policy = update.as_ref().unwrap_or_else(|| self.stage.hide_policy());
+        let (changed, ordinary) = self
+            .foreground
+            .as_mut()
+            .map(|watcher| watcher.sample(self.display.rect, policy, update.is_some()))
+            .unwrap_or_default();
+        if let Some(policy) = update {
+            // 名单编辑不一定伴随窗口事件，按新名单重采样后一次提交。
+            self.stage.handle(Input::HidePolicy(policy, changed), now);
+        } else if let Some(context) = changed {
+            self.stage.handle(Input::Foreground(context), now);
         }
-        self.check_transient_fullscreen(now);
+        self.check_transient_visibility(now);
         if let Some(hwnd) = ordinary {
             self.restore_topmost(hwnd);
         }
@@ -430,7 +435,7 @@ impl App {
         };
         self.apply_display(target, display, now)?;
         if previous == target {
-            self.sample_fullscreen(now);
+            self.sample_foreground(now, None);
         }
         self.restore_positions(reason)
     }
@@ -486,9 +491,10 @@ impl App {
                     let _ = reply.try_send(status);
                 }
                 Message::Input(Input::BeginNavigation) => self.begin_navigation(now)?,
-                Message::Input(Input::FullscreenHide(enabled)) => {
-                    self.stage.handle(Input::FullscreenHide(enabled), now);
-                    self.check_transient_fullscreen(now);
+                Message::Input(Input::HidePolicy(policy, _)) => {
+                    if policy != *self.stage.hide_policy() {
+                        self.sample_foreground(now, Some(policy));
+                    }
                 }
                 Message::Input(other) => self.stage.handle(other, now),
             }
@@ -525,8 +531,8 @@ impl App {
             }
             let now = input_time(&msg, start);
             self.check_cursor_deadline(now)?;
-            if self.fullscreen.as_mut().is_some_and(|w| w.message(&msg)) {
-                self.sample_fullscreen(now);
+            if self.foreground.as_mut().is_some_and(|w| w.message(&msg)) {
+                self.sample_foreground(now, None);
             }
             if msg.hwnd == self.render_window.0 {
                 cursor_moved |= self.tracker.message(&msg);
@@ -1376,8 +1382,8 @@ pub fn run<F: FnMut(StageEvent)>(
     if !cfg!(test) && !options.probing() {
         let desktop = Desktop::load(app.target, app.display, app.scale)?;
         app.apply_layout(app.target, app.display, Some(desktop), Duration::ZERO)?;
-        app.fullscreen = Some(fullscreen::FullscreenMonitor::start()?);
-        app.sample_fullscreen(Duration::ZERO);
+        app.foreground = Some(foreground::Watcher::start()?);
+        app.sample_foreground(Duration::ZERO, None);
     }
     run_app(app, options, connect)
 }

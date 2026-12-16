@@ -278,7 +278,8 @@ impl Window {
             Command::AutoHideDock(enabled) => runtime.auto_hide_dock(enabled)?,
             Command::ExpandOnHover(enabled) => runtime.expand_on_hover(enabled)?,
             Command::Motion(policy) => runtime.motion(policy)?,
-            Command::FullscreenHide(hide) => runtime.fullscreen_hide(hide)?,
+            Command::WindowHide(mode, hide) => runtime.window_hide(mode, hide)?,
+            Command::AllowApp(mode, name, enabled) => runtime.allow_app(mode, &name, enabled)?,
             Command::Autostart(enabled) => {
                 runtime.writable()?;
                 autostart::set_enabled(enabled).context("更改开机自动启动失败")?;

@@ -73,6 +73,7 @@ pub(super) struct Panel {
     update_serial: u64,
     install_serial: u64,
     pub market: Market,
+    pub picking: bool,
     message: Option<(String, Task<()>)>,
     #[cfg(test)]
     pub sample: Option<super::tests::Sample>,
@@ -153,6 +154,7 @@ impl Panel {
             update_serial: 0,
             install_serial: 0,
             market: Market::new(window, cx),
+            picking: false,
             message: None,
             #[cfg(test)]
             sample: None,
@@ -316,6 +318,40 @@ impl Panel {
             }),
         ));
         cx.notify();
+    }
+
+    pub fn pick(&mut self, kind: Pick, w: &Window, cx: &mut Context<Self>) {
+        if self.picking || matches!(kind, Pick::Package) && self.store_busy() {
+            return;
+        }
+        self.picking = true;
+        cx.notify();
+        cx.spawn_in(w, async move |weak, cx| {
+            let result = pick_file(kind).await;
+            let _ = weak.update_in(cx, |p, w, cx| {
+                p.picking = false;
+                match (kind, result) {
+                    (Pick::Package, Ok(Some(path)))
+                        if p.page == Page::Plugins && p.detail.is_none() =>
+                    {
+                        p.open_package(path, w, cx)
+                    }
+                    (Pick::Application(mode), Ok(Some(path)))
+                        if p.page == Page::Environment && p.snapshot.config_error.is_none() =>
+                    {
+                        // 白名单跨安装目录生效，偏好进程只向宿主传文件名。
+                        match path.file_name().and_then(|s| s.to_str()) {
+                            Some(name) => p.send(Command::AllowApp(mode, name.into(), true), cx),
+                            None => p.error = Some("无法读取应用文件名".into()),
+                        }
+                    }
+                    (_, Err(error)) => p.error = Some(error),
+                    _ => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn action(

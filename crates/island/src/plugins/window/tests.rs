@@ -11,7 +11,7 @@ use island_core::{
         ActionId, PluginHealth, PrefsActionEvent, PrefsNode, PreviewUnavailable, SettingValue,
         window::{ChannelEdit, SecretSlot},
     },
-    stage::MenuAction,
+    stage::{MenuAction, WindowMode},
     view::Color,
 };
 use island_script::Credentials;
@@ -535,7 +535,25 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     ))?;
     window.dispatch(Command::ExpandOnHover(true))?;
     window.dispatch(Command::Motion(ReducedMotionPolicy::Reduced))?;
-    window.dispatch(Command::FullscreenHide(false))?;
+    window.dispatch(Command::WindowHide(WindowMode::Fullscreen, false))?;
+    window.dispatch(Command::WindowHide(WindowMode::Maximized, true))?;
+    let app = |mode, name: &str, enabled| Command::AllowApp(mode, name.into(), enabled);
+    assert!(
+        window
+            .dispatch(app(WindowMode::Fullscreen, "*.exe", true))
+            .is_err()
+    );
+    let too_long = format!("{}.exe", "İ".repeat(126));
+    assert!(
+        window
+            .dispatch(app(WindowMode::Maximized, &too_long, true))
+            .is_err()
+    );
+    window.dispatch(app(WindowMode::Maximized, "Editor.exe", true))?;
+    window.dispatch(app(WindowMode::Maximized, "Browser.EXE", true))?;
+    window.dispatch(app(WindowMode::Maximized, "browser.exe", true))?;
+    window.dispatch(app(WindowMode::Fullscreen, "editor.exe", true))?;
+    window.dispatch(app(WindowMode::Maximized, "EDITOR.EXE", false))?;
     until(&mut window, |s| {
         let p = &s.plugins[0].policy;
         p.priority == Some(42)
@@ -549,7 +567,10 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
             && s.environment.expand_on_hover
             && s.environment.reduced_motion == ReducedMotionPolicy::Reduced
             && s.environment.auto_hide_dock
-            && !s.environment.fullscreen_hide
+            && !s.environment.hide_policy.fullscreen
+            && s.environment.hide_policy.maximized
+            && *s.environment.hide_policy.maximized_allowlist == ["browser.exe"]
+            && *s.environment.hide_policy.fullscreen_allowlist == ["editor.exe"]
     });
     // 紧凑菜单和偏好窗口连续设置两个按需渠道：从磁盘重新发现也必须同时生效。
     window.runtime.writers.config.flush()?;
@@ -559,6 +580,8 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     assert_eq!(saved.dock_position, DockPosition::BottomRight);
     assert!(saved.expand_on_hover);
     assert!(saved.auto_hide_dock);
+    assert_eq!(&*saved.hide_policy.maximized_allowlist, &["browser.exe"]);
+    assert_eq!(&*saved.hide_policy.fullscreen_allowlist, &["editor.exe"]);
     let dragged = DockPosition::Custom {
         edge: island_core::DockEdge::Right,
         offset: 3500,

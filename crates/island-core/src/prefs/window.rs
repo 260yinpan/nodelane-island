@@ -11,6 +11,7 @@ use crate::{
         Residency,
     },
     arbiter::PluginPolicy,
+    stage::{HidePolicy, WindowMode},
     view::DecodedImage,
 };
 use std::{
@@ -182,7 +183,7 @@ pub struct Environment {
     pub auto_hide_dock: bool,
     pub expand_on_hover: bool,
     pub reduced_motion: ReducedMotionPolicy,
-    pub fullscreen_hide: bool,
+    pub hide_policy: HidePolicy,
     pub autostart: bool,
     pub hotkey: HotkeyConfig,
     /// Windows 实际注册的聚焦快捷键；改绑冲突时可能仍是旧键。
@@ -310,7 +311,8 @@ pub enum Command {
     AutoHideDock(bool),
     ExpandOnHover(bool),
     Motion(ReducedMotionPolicy),
-    FullscreenHide(bool),
+    WindowHide(WindowMode, bool),
+    AllowApp(WindowMode, String, bool),
     Autostart(bool),
     Hotkey(HotkeyConfig),
     Accessibility,

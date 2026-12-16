@@ -24,6 +24,10 @@ impl<M: TextMeasurer> Stage<M> {
             || self.dragging_blob()
     }
 
+    pub(super) fn dock_can_switch(&self) -> bool {
+        !self.menu_open() && !self.navigating() && !self.pointer_captured() && !self.dock_required()
+    }
+
     pub(super) fn schedule_dock(&mut self) {
         let over_dock = self
             .hover
@@ -31,16 +35,13 @@ impl<M: TextMeasurer> Stage<M> {
             .is_some_and(|h| h.blob.moves_with(Anchor::Dock));
         // 恢复边距后，停在屏幕边缘的指针会落在轮廓外。保留该点跨过系统离开消息，
         // 防止黑条再次扫到同一像素时循环唤出；移动到黑条内其他位置即可恢复。
-        if self.auto_hide_dock && !self.dock_bar && self.cursor.is_some() {
+        if self.can_hide_dock() && !self.dock_bar && self.cursor.is_some() {
             self.dock_exit_point = self.cursor.filter(|_| !over_dock);
         }
-        if !self.auto_hide_dock
+        if !self.can_hide_dock()
             || self.dock_bar != over_dock
             || self.dock_bar && self.cursor == self.dock_exit_point
-            || self.menu_open()
-            || self.navigating()
-            || self.pointer_captured()
-            || self.dock_required()
+            || !self.dock_can_switch()
         {
             self.dock_switch_at = None;
             return;

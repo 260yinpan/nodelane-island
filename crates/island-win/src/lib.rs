@@ -1,7 +1,7 @@
 mod app;
 #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
 mod cluster_spike;
-mod fullscreen;
+mod foreground;
 mod hook;
 mod keyboard;
 mod mailbox;

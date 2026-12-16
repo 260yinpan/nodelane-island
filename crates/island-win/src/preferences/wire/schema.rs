@@ -10,6 +10,7 @@ use island_core::{
         window::*,
         *,
     },
+    stage::{HidePolicy, WindowMode},
     view::*,
 };
 use std::sync::Arc;
@@ -107,7 +108,7 @@ variants!(
     AutoHideDock(value),
     ExpandOnHover(value),
     Motion(policy),
-    FullscreenHide(value),
+    WindowHide(mode, value),
     Autostart(value),
     Hotkey(config),
     Accessibility,
@@ -117,7 +118,8 @@ variants!(
     CancelDownload(id),
     UpdateOnExit(installer, enabled),
     InstallUpdate(installer),
-    MinimalThreshold(threshold)
+    MinimalThreshold(threshold),
+    AllowApp(mode, name, enabled)
 );
 variants!(Open, Config, Logs, State, Source(path));
 variants!(
@@ -158,7 +160,7 @@ record!(
     auto_hide_dock,
     expand_on_hover,
     reduced_motion,
-    fullscreen_hide,
+    hide_policy,
     autostart,
     hotkey,
     active_hotkey,
@@ -168,6 +170,14 @@ record!(
     version,
     luajit,
     update
+);
+variants!(WindowMode, Fullscreen, Maximized);
+record!(
+    HidePolicy,
+    fullscreen,
+    maximized,
+    fullscreen_allowlist,
+    maximized_allowlist
 );
 record!(Installer, version, size, sha256);
 variants!(

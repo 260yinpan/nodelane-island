@@ -841,7 +841,7 @@ impl<M: TextMeasurer> Stage<M> {
             return;
         }
         // 在同一次布局里还原提醒锚点，避免提醒先附着到黑条再跳到完整 Dock。
-        if self.dock_bar && (!self.auto_hide_dock || self.dock_required()) {
+        if self.dock_bar && (!self.can_hide_dock() || self.dock_required()) {
             self.dock_bar = false;
         }
         self.compose(wheel, handoff_at, open_at);

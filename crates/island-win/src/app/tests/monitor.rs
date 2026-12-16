@@ -347,7 +347,7 @@ fn unplug_falls_back_during_capture_updates_both_windows_pointer_and_fullscreen(
     }
     app.captured = Some(Gesture::Left);
     CURSOR.set(Some(None));
-    app.fullscreen = Some(fullscreen::FullscreenMonitor::start()?);
+    app.foreground = Some(foreground::Watcher::start()?);
     app.target = HMONITOR((-2isize) as *mut _);
     for rect in [&mut app.display.rect, &mut app.display.work] {
         rect.left -= 920;
@@ -367,7 +367,7 @@ fn unplug_falls_back_during_capture_updates_both_windows_pointer_and_fullscreen(
     assert!(!app.stage.capturing() && app.captured.is_none());
     assert_eq!(app.cursor_checked, now);
     assert_eq!(
-        app.fullscreen.as_ref().unwrap().sampled_bounds,
+        app.foreground.as_ref().unwrap().sampled_bounds,
         Some(primary.rect)
     );
     // SAFETY: Query capture, region and screen bounds on the fixture's own UI thread.

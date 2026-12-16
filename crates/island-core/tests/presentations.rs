@@ -8,7 +8,7 @@ use island_core::{
     geometry::{Point, Viewport},
     layout::{Monospace, Slot},
     scene::{Anchor, BlobId, SegmentKind},
-    stage::{Gesture, Input},
+    stage::{Foreground, Gesture, Input},
     view::{Rect, TextStyle, View},
 };
 use std::time::Duration;
@@ -365,13 +365,13 @@ fn hidden_and_debounced_fullscreen_conceal_all_activities_even_with_a_prominent_
     h.input(Input::Hidden(false));
     h.expect(visible, &all);
 
-    h.input(Input::Fullscreen(true));
+    h.input(Input::Foreground(Foreground::Fullscreen));
     h.expire_after(149);
     h.expect(visible, &[]);
-    h.input(Input::Fullscreen(false));
+    h.input(Input::Foreground(Foreground::Normal));
     h.expire_after(150);
     h.expect(visible, &[]);
-    h.input(Input::Fullscreen(true));
+    h.input(Input::Foreground(Foreground::Fullscreen));
     h.expire_after(149);
     h.expect(visible, &[]);
     h.expire_after(1);
@@ -390,7 +390,7 @@ fn hidden_and_debounced_fullscreen_conceal_all_activities_even_with_a_prominent_
     h.expect([None; 3], &[]);
     h.input(Input::Command(HostCommand::Dismiss(high.clone())));
     h.expect([None; 3], &[]);
-    h.input(Input::Fullscreen(false));
+    h.input(Input::Foreground(Foreground::Normal));
     h.expire_after(149);
     h.expect([None; 3], &[]);
     h.expire_after(1);

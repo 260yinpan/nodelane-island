@@ -28,7 +28,7 @@ crates/
   island-script/  mlua + LuaJIT：插件包与安装记录、插件发现、Header 与 Channel 解析、每插件线程、
                   Lua 表 ↔ View / 偏好页转换、island.http、island.secrets、热重载、Safe Mode、island.h ABI
   island-win/     Win32 窗口 · DirectComposition · D3D11/D2D/DirectWrite 渲染 ·
-                  输入与命中测试 · 显示器/DPI/全屏检测 · 偏好进程通信与同源离屏预览
+                  输入与命中测试 · 显示器/DPI/前台窗口检测 · 偏好进程通信与同源离屏预览
     preferences/  island-preferences.exe：GPUI 窗口、系统文件选择器、预览栅格化
   island/         宿主：组装、托盘、NodeLane Island 插件与偏好、商店、配置、Placement 持久化、单实例、日志
                   ZIP 更新程序 island-updater.exe：交接、逐文件更新和中断恢复
@@ -106,7 +106,7 @@ GPU 设备丢失（`DXGI_ERROR_DEVICE_REMOVED/RESET/HUNG`）时整条管线重�
 
 - **Dock** 默认跟随光标，也可固定在主屏或跟随前台窗口。`DockPosition` 独立选择八个预设或自定义吸附边和沿边万分比，默认上中。**Detached Blob** 留在各自的停放屏幕。**Transient** 首发时记录指针所在屏幕和物理点，按需使用同一 UI 线程上的非激活窗口对，独立核对该屏工作区、DPI 和全屏状态，不参与吸附。
 - [双窗口分离](adr/0006-split-render-and-input-windows.md)：渲染窗口以 `WS_EX_LAYERED | WS_EX_TRANSPARENT` 跨进程穿透，覆盖虚拟桌面，按簇使用所在屏的缩放。输入窗口覆盖[工作区的外接矩形](adr/0010-seamless-multi-segment-fusion.md)，只接收各屏工作区内可交互 Blob、它们之间的液桥和菜单上的输入。
-- 前台窗口切换、重新显示或退出全屏时，复用全屏检测通知核对实际 Z 序。普通窗口可能越过仍带 `WS_EX_TOPMOST` 的岛；仅在确认错序后，按渲染窗、输入窗、临时岛的顺序无激活地恢复置顶。
+- 前台窗口切换、重新显示或解除隐藏时，复用前台窗口通知核对实际 Z 序。普通窗口可能越过仍带 `WS_EX_TOPMOST` 的岛；仅在确认错序后，按渲染窗、输入窗、临时岛的顺序无激活地恢复置顶。
 - 运动与静止均在物理像素中心按 SDF（`d ≤ 0`）命中，按簇缓存轮廓，像素并集不变时复用已安装的区域。退场 Blob 及其液桥只参与绘制，从收起首帧起交还外圈点击。拖动期间持有 `SetCapture`，不逐帧更新区域，`WM_CAPTURECHANGED` 视为在当前位置松手。
 - `Hidden` 态：收起弹簧静止后直接 `ShowWindow(SW_HIDE)`，唤醒前 `ShowWindow(SW_SHOWNA)`。
 - 需要检测展开体或临时岛外部输入时，专用线程安装 `WH_MOUSE_LL` 并订阅外部 WinEvent。移动消息合并，鼠标按下与窗口交互分别投递，监听结束后一并卸载钩子。只接受可见外部窗口自身的事件，菜单还可由其菜单或系统菜单对象报告。捕获、移动尺寸和菜单事件的窗口进程必须与光标下根窗口的进程相同。前台激活要求顶层窗口，两者进程不同时再核对当前前台窗口。
@@ -115,7 +115,7 @@ GPU 设备丢失（`DXGI_ERROR_DEVICE_REMOVED/RESET/HUNG`）时整条管线重�
 - 只在输入窗内移动、按下或滚动时订阅一次 `TME_LEAVE`。释放捕获、区域变化或收到 `WM_MOUSELEAVE` 后复核当前光标；此时 `WindowFromPoint` 命中不代表鼠标已进入，立即重挂可能使离开消息循环投递。没有跟踪时普通胶囊清除悬停，用户展开的 Activity、更多和待阅合并 `EVENT_OBJECT_LOCATIONCHANGE` 的 `OBJID_CURSOR` 事件，覆盖低级钩子未收到移动的阅读保护区。指针静止时不轮询。越出容错框后只等待 `450 ms` 收起期限，到期复核一次。
 - Island 的指针交互和自绘紧凑菜单不激活窗口（`MA_NOACTIVATE`）。显式全局快捷键进入键盘导航，`Esc` 归还前台焦点，`Ctrl+,` 或应用键向偏好窗口交接焦点。快捷键注册由 Island 消息泵确认，改绑冲突时保留已生效的绑定。
 - Per-Monitor-V2 DPI；处理 `WM_DPICHANGED`、`WM_DISPLAYCHANGE`、显示器热插拔、`TaskbarCreated`（Explorer 重启）、睡眠唤醒。
-- **事件驱动全屏检测**（零轮询）：通过 `SetWinEventHook`（`EVENT_SYSTEM_FOREGROUND`、`EVENT_OBJECT_LOCATIONCHANGE`）与 AppBar 通知 `ABN_FULLSCREENAPP` 触发检查，事件到达时判定前台窗口是否完全覆盖目标显示器并核对 `SHQueryUserNotificationState`。
+- **事件驱动前台检测**（零轮询）：复用 `SetWinEventHook` 与 AppBar 通知 `ABN_FULLSCREENAPP`。先核对前台窗口覆盖范围及 `SHQueryUserNotificationState`，未全屏再看 `WS_MAXIMIZE` 和所属显示器。仅在对应开关开启且名单非空时查询进程映像名，无法识别按未匹配处理。策略修改时重采样；Stage 统一防抖。命中白名单按普通窗口处理，否则全屏进入 Hidden，最大化只收起 Dock。
 
 ## 发布与仲裁
 

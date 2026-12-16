@@ -15,6 +15,7 @@ mod segments;
 mod selector;
 mod slider;
 mod transient;
+mod visibility;
 
 use button::ButtonPress;
 pub use button::ButtonRepeat;
@@ -25,6 +26,7 @@ pub use navigation::NavigationKey;
 pub use pager::PageChange;
 use presentations::Presentations;
 use selector::Selector;
+pub use visibility::{Foreground, HidePolicy, WindowMode};
 
 use crate::{
     COLLAPSE_DELAY, HOVER_DELAY, LEAVE_MARGIN, SpringPreset as Preset,
@@ -152,11 +154,11 @@ pub enum Input {
     /// The current Windows animation setting, retained under either override.
     ReducedMotion(bool),
     ReducedMotionPolicy(ReducedMotionPolicy),
-    /// Manual pause, independent of the desktop fullscreen context.
+    /// 手动暂停优先于前台窗口策略。
     Hidden(bool),
-    /// Unconfirmed fullscreen edge. Opposite edges inside 150 ms cancel.
-    Fullscreen(bool),
-    FullscreenHide(bool),
+    Foreground(Foreground),
+    /// 平台在转发配置时补入按新名单重新判定的前台状态。
+    HidePolicy(HidePolicy, Option<Foreground>),
     AutoHideDock(bool),
     ExpandOnHover(bool),
     BeginNavigation,
@@ -394,11 +396,9 @@ pub struct Stage<M> {
     navigation: Option<Navigation>,
     collapse_at: Option<Duration>,
     manual_hidden: bool,
-    fullscreen_hide_enabled: bool,
-    fullscreen_hidden: bool,
-    /// Opposite desktop edge and its confirmation time. While disabled it is
-    /// remembered for re-enabling the policy, without scheduling a wake.
-    fullscreen_edge: Option<(bool, Duration)>,
+    hide_policy: HidePolicy,
+    foreground: Foreground,
+    foreground_edge: Option<(Foreground, Duration)>,
     wheel_delta: i64,
     wheel_at: Duration,
     stationary_wheel: bool,
@@ -462,9 +462,9 @@ impl<M: TextMeasurer> Stage<M> {
             navigation: None,
             collapse_at: None,
             manual_hidden: false,
-            fullscreen_hide_enabled: true,
-            fullscreen_hidden: false,
-            fullscreen_edge: None,
+            hide_policy: HidePolicy::default(),
+            foreground: Foreground::Normal,
+            foreground_edge: None,
             wheel_delta: 0,
             wheel_at: Duration::ZERO,
             stationary_wheel: false,
@@ -561,6 +561,10 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     fn handle_input(&mut self, input: Input, at: Duration) {
+        // 配置重采样取代旧观测，即使旧防抖恰好到期，也不能先按过期名单隐藏。
+        if matches!(input, Input::HidePolicy(_, Some(_))) {
+            self.foreground_edge = None;
+        }
         // 同一批次中先应用松手、抢占和换代，再由宿主的 expire 处理仍有效的长按。
         self.expire_scene(at);
         let now = self.now;
@@ -696,21 +700,22 @@ impl<M: TextMeasurer> Stage<M> {
                 self.set_reduced_motion(policy.effective(self.system_reduced), now);
             }
             Input::Hidden(hidden) => {
-                self.manual_hidden = hidden;
-                self.update_visibility();
-            }
-            Input::Fullscreen(full) => {
-                if full == self.fullscreen_hidden {
-                    self.fullscreen_edge = None;
-                } else {
-                    self.fullscreen_edge.get_or_insert_with(|| {
-                        (full, now.saturating_add(Duration::from_millis(150)))
-                    });
+                if self.manual_hidden != hidden {
+                    self.manual_hidden = hidden;
+                    self.update_visibility();
                 }
             }
-            Input::FullscreenHide(enabled) => {
-                self.fullscreen_hide_enabled = enabled;
-                self.update_visibility();
+            Input::Foreground(next) => self.observe_foreground(next),
+            Input::HidePolicy(policy, refreshed) => {
+                let previous = self.hide_policy.effect(self.foreground);
+                self.hide_policy = policy;
+                // 配置和匹配结果一起切换，避免按旧名单短暂隐藏、清空正在显示的提醒。
+                if let Some(next) = refreshed {
+                    self.foreground = next;
+                }
+                if self.hide_policy.effect(self.foreground) != previous {
+                    self.update_visibility();
+                }
             }
             Input::AutoHideDock(enabled) => {
                 self.auto_hide_dock = enabled;
@@ -870,36 +875,6 @@ impl<M: TextMeasurer> Stage<M> {
         self.sync_content(None, Some(now), None);
     }
 
-    fn update_visibility(&mut self) {
-        let visibility = if self.manual_hidden {
-            Visibility::Paused
-        } else if self.fullscreen_hide_enabled && self.fullscreen_hidden {
-            Visibility::Fullscreen
-        } else {
-            Visibility::Visible
-        };
-        if visibility == self.arbiter.visibility() {
-            return;
-        }
-        self.last_targets.clear();
-        if visibility != Visibility::Visible {
-            self.button_press = None;
-            self.exit_interaction();
-            self.release(false);
-            self.stationary_click = None;
-            self.hover = None;
-            self.hover_at = None;
-            self.expand_at = None;
-            self.collapse_at = None;
-            self.pressed = None;
-        }
-        self.arbiter.set_visibility(visibility, self.now);
-        // 隐藏时 Dock 没有单元，换边只能按保底吸附区避让。恢复时按实际宽度重算。
-        if visibility == Visibility::Visible && !self.placements.is_empty() {
-            self.update_parking();
-        }
-        self.sync(None);
-    }
     fn close(&mut self) {
         self.button_press = None;
         self.pressed = None;
@@ -940,8 +915,11 @@ impl<M: TextMeasurer> Stage<M> {
             self.expand_at,
             self.collapse_at,
             self.dock_switch_at,
-            self.fullscreen_edge
-                .filter(|_| self.fullscreen_hide_enabled)
+            // 禁用的策略仍记住观测时刻，重新启用时无需等下一次窗口事件。
+            self.foreground_edge
+                .filter(|(next, _)| {
+                    self.hide_policy.effect(*next) != self.hide_policy.effect(self.foreground)
+                })
                 .map(|(_, at)| at),
         ]
         .into_iter()
@@ -1011,11 +989,11 @@ impl<M: TextMeasurer> Stage<M> {
             self.arbiter.expire(now);
             self.sync_parking();
         }
-        if let Some((full, at)) = self.fullscreen_edge
+        if let Some((next, at)) = self.foreground_edge
             && at <= now
         {
-            self.fullscreen_edge = None;
-            self.fullscreen_hidden = full;
+            self.foreground_edge = None;
+            self.foreground = next;
             self.update_visibility();
         }
         if self.collapse_at.is_some_and(|at| at <= now) {

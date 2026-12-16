@@ -11,7 +11,7 @@ use crate::{
 };
 use island_core::{
     DockPosition, HotkeyConfig, IslandScale, MinimalThreshold, MonitorPolicy,
-    stage::{Input, ReducedMotionPolicy},
+    stage::{HidePolicy, Input, ReducedMotionPolicy},
 };
 use std::{
     collections::BTreeSet,
@@ -329,7 +329,7 @@ fn supervise(
         scale: None,
         minimal_threshold: None,
         reduced_motion: None,
-        fullscreen_hide: None,
+        hide_policy: None,
         hotkey: None,
     };
     let result = coordinator.run(armed);
@@ -359,7 +359,7 @@ struct Coordinator {
     scale: Option<IslandScale>,
     minimal_threshold: Option<MinimalThreshold>,
     reduced_motion: Option<ReducedMotionPolicy>,
-    fullscreen_hide: Option<bool>,
+    hide_policy: Option<HidePolicy>,
     hotkey: Option<HotkeyConfig>,
 }
 
@@ -554,10 +554,12 @@ impl Coordinator {
         if self.reduced_motion.replace(found.reduced_motion) != Some(found.reduced_motion) {
             out.control(Input::ReducedMotionPolicy(found.reduced_motion));
         }
-        if self.fullscreen_hide.replace(found.fullscreen_hide) != Some(found.fullscreen_hide) {
-            out.control(Input::FullscreenHide(found.fullscreen_hide));
+        // 两个开关和白名单一起送达，避免一次配置修改产生中间状态。
+        if self.hide_policy.as_ref() != Some(&found.hide_policy) {
+            self.hide_policy = Some(found.hide_policy.clone());
+            out.control(Input::HidePolicy(found.hide_policy.clone(), None));
         }
-        // 同时改动多项时，用新动效和全屏隐藏策略决定 Dock 是否直接落位。
+        // 同时改动多项时，用新动效和隐藏策略决定 Dock 是否直接落位。
         if self.dock_position.replace(found.dock_position) != Some(found.dock_position) {
             out.control(Input::DockPosition(found.dock_position));
         }

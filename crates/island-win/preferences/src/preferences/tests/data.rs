@@ -12,6 +12,7 @@ use island_core::{
         store::{Action, Item, Screenshot, Source, Status},
         window::{Activity, AppUpdate, ChannelEdit, Installer, Plugin, Session, UpdateStage},
     },
+    stage::WindowMode,
     view::{DecodedImage, TextStyle, View},
 };
 use std::sync::Arc;
@@ -302,6 +303,24 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
         Command::Scale(value) => s.environment.scale = *value,
         Command::MinimalThreshold(value) => s.environment.minimal_threshold = *value,
         Command::AutoHideDock(value) => s.environment.auto_hide_dock = *value,
+        Command::WindowHide(WindowMode::Maximized, enabled) => {
+            s.environment.hide_policy.maximized = *enabled
+        }
+        Command::WindowHide(WindowMode::Fullscreen, enabled) => {
+            s.environment.hide_policy.fullscreen = *enabled
+        }
+        Command::AllowApp(mode, name, enabled) => {
+            let apps = match mode {
+                WindowMode::Fullscreen => &mut s.environment.hide_policy.fullscreen_allowlist,
+                WindowMode::Maximized => &mut s.environment.hide_policy.maximized_allowlist,
+            };
+            let mut next = apps.to_vec();
+            next.retain(|app| app != name);
+            if *enabled {
+                next.push(name.clone());
+            }
+            *apps = next.into();
+        }
         Command::ExpandOnHover(value) => s.environment.expand_on_hover = *value,
         Command::Enable(id, enabled) => {
             let p = Arc::make_mut(&mut s.plugins)
@@ -473,7 +492,6 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
 pub fn catalog() -> Snapshot {
     let mut s = Snapshot::default();
     s.environment.autostart = true;
-    s.environment.fullscreen_hide = true;
     s.environment.version = env!("CARGO_PKG_VERSION").into();
     s.environment.update = AppUpdate::Current;
     s.environment.luajit = "LuaJIT 2.1".into();

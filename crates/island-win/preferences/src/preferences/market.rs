@@ -42,7 +42,6 @@ pub(super) struct Market {
     pub query: Option<String>,
     queued: Option<String>,
     layer: Option<(Layer, DrawerState)>,
-    picking: bool,
     pub sources: Sources,
     pub shot: usize,
     requested: Option<(String, usize)>,
@@ -84,7 +83,6 @@ impl Market {
             query: None,
             queued: None,
             layer: None,
-            picking: false,
             sources: Sources::default(),
             shot: 0,
             requested: None,
@@ -398,29 +396,6 @@ impl Panel {
         self.show_store(Action::Import(path), w, cx);
     }
 
-    fn import_package(&mut self, w: &Window, cx: &mut Context<Self>) {
-        if self.market.picking || self.store_busy() {
-            return;
-        }
-        self.market.picking = true;
-        cx.notify();
-        cx.spawn_in(w, async |weak, cx| {
-            let path = pick_package().await;
-            let _ = weak.update_in(cx, |p, w, cx| {
-                p.market.picking = false;
-                match path {
-                    Ok(Some(path)) if p.page == Page::Plugins && p.detail.is_none() => {
-                        p.open_package(path, w, cx)
-                    }
-                    Err(error) => p.error = Some(error),
-                    _ => {}
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     pub fn check_sources(&self, all: bool) -> Command {
         // 已安装页和源管理没有筛选器，取消隐藏筛选的同时重新检查全部启用源。
         Command::Store(if all && self.snapshot.store.filter.is_some() {
@@ -473,8 +448,8 @@ impl Panel {
             .when(tab == INSTALLED, |r| {
                 r.child(
                     button("import", "导入插件包")
-                        .disabled(busy || self.market.picking)
-                        .on_click(cx.listener(|p, _, w, cx| p.import_package(w, cx))),
+                        .disabled(busy || self.picking)
+                        .on_click(cx.listener(|p, _, w, cx| p.pick(Pick::Package, w, cx))),
                 )
             })
             .child(

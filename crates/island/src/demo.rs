@@ -5,7 +5,7 @@ use island_core::{
     arbiter::{ChannelOverride, Owner, PluginPolicy},
     layout::{Identity, NodeId},
     prefs::window::Target,
-    stage::{Input, MenuAction, StageEvent},
+    stage::{Foreground, Input, MenuAction, StageEvent},
     view::*,
 };
 use island_win::{Error, InputSender, Options, preferences::Preferences};
@@ -688,7 +688,7 @@ impl Demo {
             }
             ("level", "fullscreen") => {
                 self.hidden = true;
-                out.send(Input::Fullscreen(true))?;
+                out.send(Input::Foreground(Foreground::Fullscreen))?;
                 self.hidden_alert = Some(Instant::now() + PEEK_DURATION);
             }
             ("level", "idle") => {
@@ -723,7 +723,7 @@ impl Demo {
         if self.reveal.is_some_and(|at| at <= now) {
             self.reveal = None;
             self.hidden = false;
-            out.send(Input::Fullscreen(false))?;
+            out.send(Input::Foreground(Foreground::Normal))?;
         }
         Ok(())
     }

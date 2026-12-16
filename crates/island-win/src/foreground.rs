@@ -1,5 +1,6 @@
-//! Event-driven fullscreen observations for the Island's current monitor.
+//! 同一组前台事件驱动全屏、最大化和置顶顺序检查。
 use crate::{Error, monitor::external_window, native::Window};
+use island_core::stage::{Foreground as Context, HidePolicy, WindowMode};
 use std::{
     cell::OnceCell,
     ffi::c_void,
@@ -14,10 +15,13 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::{Dwm::*, Gdi::*},
-        System::Threading::GetCurrentThreadId,
+        System::Threading::{
+            GetCurrentThreadId, OpenProcess, PROCESS_NAME_NATIVE,
+            PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+        },
         UI::{Accessibility::*, Shell::*, WindowsAndMessaging::*},
     },
-    core::{Owned, w},
+    core::{Owned, PWSTR, w},
 };
 
 const CHECK: u32 = WM_APP + 12;
@@ -54,41 +58,50 @@ struct Foreground {
 }
 
 impl Foreground {
+    fn transparent(&self) -> bool {
+        self.ex_style.contains(WS_EX_LAYERED | WS_EX_TRANSPARENT)
+            || matches!(self.layered_attributes, Some((flags, 0)) if flags.contains(LWA_ALPHA))
+    }
+
     fn fullscreen(
         &self,
         target: HMONITOR,
         bounds: RECT,
         state: Option<QUERY_USER_NOTIFICATION_STATE>,
     ) -> bool {
-        if self.ex_style.contains(WS_EX_LAYERED | WS_EX_TRANSPARENT)
-            || matches!(self.layered_attributes, Some((flags, 0)) if flags.contains(LWA_ALPHA))
-            || target.is_invalid()
-            || !covers(self.frame, bounds)
-        {
+        if self.transparent() || target.is_invalid() || !covers(self.frame, bounds) {
             return false;
         }
-        // With no taskbar, even a maximized framed window can draw its client
-        // across the whole monitor. Borderless games can also carry WS_MAXIMIZE.
+        // 任务栏隐藏时最大化外框也可能盖满屏幕。若标题栏仍占用客户区之外的空间，
+        // 不能仅凭系统级的忙碌状态把它当成全屏。无边框游戏也可能带 WS_MAXIMIZE。
         let framed_maximized =
             self.style.contains(WS_MAXIMIZE) && (self.style & (WS_CAPTION | WS_THICKFRAME)).0 != 0;
+        let full_client = covers(self.client, bounds);
+        if framed_maximized && !full_client {
+            return false;
+        }
         matches!(
             state,
             Some(QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE)
-        ) || !framed_maximized && covers(self.client, bounds)
+        ) || !framed_maximized && full_client
+    }
+
+    fn maximized(&self, target: HMONITOR, monitor: HMONITOR) -> bool {
+        // 系统最大化按所属屏判定，跨屏的不可见边框和手动拉满工作区都不算。
+        !target.is_invalid()
+            && target == monitor
+            && self.style.contains(WS_MAXIMIZE)
+            && !self.transparent()
     }
 }
 
-pub(super) fn observe(hwnd: HWND, bounds: RECT) -> bool {
-    external_window(hwnd).is_some_and(|window| fullscreen(hwnd, window, bounds))
-}
-
-fn fullscreen(hwnd: HWND, window: WINDOWINFO, bounds: RECT) -> bool {
+fn mode(hwnd: HWND, window: WINDOWINFO, bounds: RECT) -> Option<WindowMode> {
     // SAFETY: All queries use caller-owned buffers on the PMv2 UI thread.
     // A disappearing foreground HWND can fail any individual query.
     unsafe {
         let target = MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL);
         if target.is_invalid() {
-            return false;
+            return None;
         }
         let mut frame = RECT::default();
         if DwmGetWindowAttribute(
@@ -101,10 +114,11 @@ fn fullscreen(hwnd: HWND, window: WINDOWINFO, bounds: RECT) -> bool {
         {
             frame = window.rcWindow;
         }
-        if !covers(frame, bounds) {
-            return false;
+        let covering = covers(frame, bounds);
+        if !covering && !window.dwStyle.contains(WS_MAXIMIZE) {
+            return None;
         }
-        Foreground {
+        let front = Foreground {
             style: window.dwStyle,
             ex_style: window.dwExStyle,
             layered_attributes: if window.dwExStyle.contains(WS_EX_LAYERED) {
@@ -118,9 +132,58 @@ fn fullscreen(hwnd: HWND, window: WINDOWINFO, bounds: RECT) -> bool {
             },
             frame,
             client: window.rcClient,
+        };
+        // 无边框全屏也可以带 WS_MAXIMIZE；即使关闭全屏隐藏，也不能降级套用最大化规则。
+        if covering && front.fullscreen(target, bounds, SHQueryUserNotificationState().ok()) {
+            Some(WindowMode::Fullscreen)
+        } else if front.maximized(target, MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL)) {
+            Some(WindowMode::Maximized)
+        } else {
+            None
         }
-        .fullscreen(target, bounds, SHQueryUserNotificationState().ok())
     }
+}
+
+fn process_name(pid: u32) -> Option<String> {
+    // 只查内核已记录的映像名，不解析盘符、不访问磁盘。进程退出或拒绝查询时按未匹配处理。
+    let mut path = [0u16; 32768];
+    let mut len = path.len() as u32;
+    // SAFETY: 进程句柄仅有有限查询权限，Owned 负责关闭；长度以 UTF-16 单元计。
+    unsafe {
+        let process = Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?);
+        QueryFullProcessImageNameW(
+            *process,
+            PROCESS_NAME_NATIVE,
+            PWSTR(path.as_mut_ptr()),
+            &mut len,
+        )
+        .ok()?;
+    }
+    let name = path[..len as usize].rsplit(|&c| c == b'\\' as u16).next()?;
+    Some(String::from_utf16(name).ok()?.to_lowercase())
+}
+
+fn classify(mode: WindowMode, policy: &HidePolicy, pid: u32) -> Context {
+    let (enabled, list) = match mode {
+        WindowMode::Fullscreen => (policy.fullscreen, &policy.fullscreen_allowlist),
+        WindowMode::Maximized => (policy.maximized, &policy.maximized_allowlist),
+    };
+    if enabled && !list.is_empty() && process_name(pid).is_some_and(|name| list.contains(&name)) {
+        return Context::Normal;
+    }
+    match mode {
+        WindowMode::Fullscreen => Context::Fullscreen,
+        WindowMode::Maximized => Context::Maximized,
+    }
+}
+
+pub(super) fn observe(hwnd: HWND, bounds: RECT, policy: &HidePolicy) -> (Context, bool) {
+    let Some((pid, window)) = external_window(hwnd) else {
+        return (Context::Normal, false);
+    };
+    let context =
+        mode(hwnd, window, bounds).map_or(Context::Normal, |mode| classify(mode, policy, pid));
+    (context, !window.dwExStyle.contains(WS_EX_TOPMOST))
 }
 
 const EVENTS: [u32; 10] = [
@@ -232,7 +295,7 @@ struct AppBar {
 
 impl AppBar {
     fn new() -> Result<Self, Error> {
-        let window = Window::new(w!("Island fullscreen"), WINDOW_EX_STYLE(0), RECT::default())?;
+        let window = Window::new(w!("Island foreground"), WINDOW_EX_STYLE(0), RECT::default())?;
         // SAFETY: Only a scalar registered message ID is passed to the static subclass.
         unsafe {
             let restart = RegisterWindowMessageW(w!("TaskbarCreated"));
@@ -294,7 +357,7 @@ fn watch(ready: &mpsc::SyncSender<Result<u32, Error>>) -> Result<(), Error> {
             );
             if hook.is_invalid() {
                 return Err(Error::Check(
-                    "SetWinEventHook failed for fullscreen detection",
+                    "SetWinEventHook failed for foreground detection",
                 ));
             }
             hooks.push(Owned::new(hook));
@@ -308,17 +371,17 @@ fn watch(ready: &mpsc::SyncSender<Result<u32, Error>>) -> Result<(), Error> {
     Ok(())
 }
 
-pub(super) struct FullscreenMonitor {
+pub(super) struct Watcher {
     bar: AppBar,
     hooks: Arc<HookState>,
-    fullscreen: bool,
+    context: Context,
     id: u32,
     thread: Option<thread::JoinHandle<()>>,
     #[cfg(test)]
     pub(super) sampled_bounds: Option<RECT>,
 }
 
-impl FullscreenMonitor {
+impl Watcher {
     pub fn start() -> Result<Self, Error> {
         let bar = AppBar::new()?;
         let window = bar.window.0.0 as usize;
@@ -326,23 +389,23 @@ impl FullscreenMonitor {
         let state = hooks.clone();
         let (ready, started) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
-            .name("Island fullscreen".into())
+            .name("Island foreground".into())
             .spawn(move || {
                 DESTINATION.with(|dest| {
                     dest.get_or_init(|| (HWND(window as *mut _), state));
                 });
                 if let Err(error) = watch(&ready) {
-                    tracing::warn!(%error, "fullscreen listener stopped");
+                    tracing::warn!(%error, "foreground listener stopped");
                     let _ = ready.send(Err(error));
                 }
             })?;
         let id = started
             .recv()
-            .map_err(|_| Error::Check("fullscreen listener failed to start"))??;
+            .map_err(|_| Error::Check("foreground listener failed to start"))??;
         Ok(Self {
             bar,
             hooks,
-            fullscreen: false,
+            context: Context::Normal,
             id,
             thread: Some(thread),
             #[cfg(test)]
@@ -362,7 +425,12 @@ impl FullscreenMonitor {
         true
     }
 
-    pub fn sample(&mut self, bounds: RECT) -> (Option<bool>, Option<HWND>) {
+    pub fn sample(
+        &mut self,
+        bounds: RECT,
+        policy: &HidePolicy,
+        refresh: bool,
+    ) -> (Option<Context>, Option<HWND>) {
         #[cfg(test)]
         {
             self.sampled_bounds = Some(bounds);
@@ -374,18 +442,15 @@ impl FullscreenMonitor {
         self.hooks
             .sampled_foreground
             .store(hwnd.0, Ordering::Release);
-        let window = external_window(hwnd);
-        let full = window.is_some_and(|w| fullscreen(hwnd, w, bounds));
-        let changed = std::mem::replace(&mut self.fullscreen, full) != full;
-        // 全屏隐藏有防抖，进入时不抬高岛；同一窗口退出全屏可能没有前台切换通知。
-        let ordinary = (check_order || changed)
-            && !full
-            && window.is_some_and(|w| !w.dwExStyle.contains(WS_EX_TOPMOST));
-        (changed.then_some(full), ordinary.then_some(hwnd))
+        let (context, ordinary) = observe(hwnd, bounds, policy);
+        let changed = std::mem::replace(&mut self.context, context) != context || refresh;
+        // 隐藏有防抖，进入时不抬高岛；同一窗口还原时可能没有前台切换通知。
+        let restore = (check_order || changed) && !policy.hides_island(context) && ordinary;
+        (changed.then_some(context), restore.then_some(hwnd))
     }
 }
 
-impl Drop for FullscreenMonitor {
+impl Drop for Watcher {
     fn drop(&mut self) {
         // SAFETY: The ID is published only once the worker has a message queue.
         // It owns no HWNDs, calls no shell APIs and only posts asynchronously
@@ -536,6 +601,58 @@ mod tests {
             };
             assert!(!window.fullscreen(TARGET, BOUNDS, Some(QUNS_BUSY)));
         }
+    }
+
+    #[test]
+    fn maximized_is_monitor_local_and_requires_a_visible_system_maximized_window() {
+        let mut window = Foreground {
+            style: WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            frame: RECT {
+                bottom: BOUNDS.bottom - 48,
+                ..BOUNDS
+            },
+            ..borderless()
+        };
+        assert!(!window.maximized(TARGET, TARGET));
+        window.style |= WS_MAXIMIZE;
+        assert!(window.maximized(TARGET, TARGET));
+        assert!(!window.fullscreen(TARGET, BOUNDS, Some(QUNS_BUSY)));
+        assert!(!window.maximized(OTHER, TARGET));
+        window.ex_style = WS_EX_TRANSPARENT | WS_EX_LAYERED;
+        assert!(!window.maximized(TARGET, TARGET));
+    }
+
+    #[test]
+    fn process_allowlists_are_independent_and_a_missing_process_is_not_exempt() {
+        let pid = std::process::id();
+        let exe = std::env::current_exe().unwrap();
+        let name = exe.file_name().unwrap().to_str().unwrap().to_lowercase();
+        let mut policy = HidePolicy {
+            maximized: true,
+            maximized_allowlist: [name].into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            classify(WindowMode::Maximized, &policy, pid),
+            Context::Normal
+        );
+        assert_eq!(
+            classify(WindowMode::Fullscreen, &policy, pid),
+            Context::Fullscreen
+        );
+        policy.fullscreen_allowlist = std::mem::take(&mut policy.maximized_allowlist);
+        assert_eq!(
+            classify(WindowMode::Maximized, &policy, pid),
+            Context::Maximized
+        );
+        assert_eq!(
+            classify(WindowMode::Fullscreen, &policy, pid),
+            Context::Normal
+        );
+        assert_eq!(
+            classify(WindowMode::Fullscreen, &policy, 0),
+            Context::Fullscreen
+        );
     }
 
     #[test]
@@ -710,7 +827,7 @@ mod tests {
         thread::spawn(|| -> Result<(), Error> {
             let _desktop = crate::native::init_desktop()?;
             let receiver = Window::new(
-                w!("Island fullscreen test"),
+                w!("Island foreground test"),
                 WINDOW_EX_STYLE(0),
                 RECT::default(),
             )?;

@@ -1130,6 +1130,7 @@ fn environment() {
     use super::panel::Page;
     use island_core::DockPosition::*;
     use island_core::prefs::window::{AppUpdate, UpdateStage};
+    use island_core::stage::WindowMode;
 
     let (prefs, rx) = window(Target::Home);
     let next = || rx.recv_timeout(Duration::from_secs(2));
@@ -1177,12 +1178,41 @@ fn environment() {
     assert!(matches!(next(), Ok(Command::AutoHideDock(true))));
     click(&prefs, 1030., 512.);
     assert!(matches!(next(), Ok(Command::ExpandOnHover(true))));
+    click(&prefs, 1030., 645.);
+    assert!(matches!(
+        next(),
+        Ok(Command::WindowHide(WindowMode::Maximized, true))
+    ));
+    for (mode, name) in [
+        (WindowMode::Fullscreen, "player.exe"),
+        (WindowMode::Maximized, "browser.exe"),
+        (WindowMode::Maximized, "editor.exe"),
+    ] {
+        receipt(&prefs, move |p, cx| {
+            p.post(Command::AllowApp(mode, name.into(), true), cx)
+        });
+        assert!(matches!(next(), Ok(Command::AllowApp(m, app, true)) if m == mode && app == name));
+    }
     drive(&prefs, |p, _, cx| {
-        p.scroll.set_offset(point(px(0.), px(-141.)));
+        p.scroll.set_offset(point(px(0.), px(-190.)));
+        cx.notify();
+    });
+    shot(&prefs, "environment-allowlists");
+    click(&prefs, 469., 547.);
+    assert!(
+        matches!(next(), Ok(Command::AllowApp(WindowMode::Maximized, name, false)) if name == "editor.exe")
+    );
+    click(&prefs, 1030., 391.);
+    assert!(matches!(
+        next(),
+        Ok(Command::WindowHide(WindowMode::Fullscreen, false))
+    ));
+    drive(&prefs, |p, _, cx| {
+        p.scroll.set_offset(point(px(0.), px(-10000.)));
         cx.notify();
     });
     settle(&prefs);
-    click(&prefs, 937., 727.);
+    click(&prefs, 937., 681.);
     keypress(&prefs, "ctrl-f12");
     assert!(rx.try_recv().is_err());
     thread::sleep(Duration::from_millis(350));
@@ -1190,7 +1220,7 @@ fn environment() {
     keypress(&prefs, "escape");
     keypress(&prefs, "ctrl-alt-k");
     assert!(rx.try_recv().is_err());
-    click(&prefs, 937., 727.);
+    click(&prefs, 937., 681.);
     keypress(&prefs, "ctrl-alt-k");
     assert!(
         matches!(next(), Ok(Command::Hotkey(config)) if config.binding == "Ctrl+Alt+K".parse().unwrap())
@@ -1225,6 +1255,11 @@ fn environment() {
     second_click(590., 115.);
     click(&prefs, 30., 167.);
     shot(&prefs, "environment-compact-dark");
+    drive(&prefs, |p, _, cx| {
+        p.scroll.set_offset(point(px(0.), px(-435.)));
+        cx.notify();
+    });
+    shot(&prefs, "allowlists-compact-dark");
     assert!(drive(&prefs, |p, _, _| !p.installing()
         && p.page == Page::Environment));
     click(&prefs, 30., 211.);

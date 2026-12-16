@@ -1222,7 +1222,8 @@ fn fullscreen_deadline_releases_press_or_drag_and_old_region_while_prominent_sta
                 // SAFETY: 未起拖的按下也由私有桌面上的输入窗持有实际捕获。
                 assert_eq!(unsafe { GetCapture() }, app.input_window.0);
                 let id = win_events::push_alert(app, "urgent", DEFAULT_ALERT_CHANNEL, now);
-                app.stage.handle(Input::Fullscreen(true), now);
+                app.stage
+                    .handle(Input::Foreground(Foreground::Fullscreen), now);
                 app.advance(0.149, now + Duration::from_millis(149))?;
                 assert!(hit(app));
                 assert_eq!(app.stage.capturing(), drag);
@@ -1693,6 +1694,70 @@ fn cursor_monitor_winevent_in_the_reading_margin_cancels_reentry_and_has_zero_id
 }
 
 #[test]
+fn maximized_window_rechecks_allowlist_without_another_foreground_event() -> Result<(), Error> {
+    desktop_fixture(
+        vec![activity("first", 1)],
+        |app, name| {
+            let source = win_events::Source::on_desktop(app.input_window.0, Some(name))?;
+            // SAFETY: 只在私有桌面将夹具子进程的弹出窗口改为带边框的普通窗口，再由系统最大化。
+            unsafe {
+                SetWindowLongW(
+                    source.window,
+                    GWL_STYLE,
+                    (WS_VISIBLE | WS_OVERLAPPEDWINDOW).0 as i32,
+                );
+                let _ = ShowWindow(source.window, SW_MAXIMIZE);
+                assert!(IsZoomed(source.window).as_bool());
+            }
+            keyboard::tests::FOREGROUND.set(Some(source.window));
+            assert_eq!(
+                foreground::observe(source.window, app.display.rect, app.stage.hide_policy()).0,
+                Foreground::Maximized,
+            );
+            app.foreground = Some(foreground::Watcher::start()?);
+            app.sample_foreground(Duration::ZERO, None);
+            Ok(source)
+        },
+        |desktop| {
+            let dock = BlobId::Anchor(Anchor::Dock);
+            let original = desktop.until(move |s| settled(s).then(|| contour(s, dock)));
+            let apply = |policy: &HidePolicy| {
+                let policy = policy.clone();
+                desktop
+                    .input
+                    .send(Input::HidePolicy(policy.clone(), None))
+                    .unwrap();
+                desktop.until(move |s| {
+                    (s.stage.hide_policy() == &policy && settled(s)).then(|| {
+                        assert!(!s.stage.arbiter().hidden());
+                        let rect = contour(s, dock);
+                        assert!(in_region(s, rect.midpoint()));
+                        assert_eq!(in_region(s, original.midpoint()), rect == original);
+                        rect
+                    })
+                })
+            };
+            let mut policy = HidePolicy {
+                maximized: true,
+                ..Default::default()
+            };
+            let bar = apply(&policy);
+            assert_eq!((bar.width, bar.height), (64., 8.));
+            idle_second(desktop, false);
+            let exe = std::env::current_exe().unwrap();
+            policy.maximized_allowlist =
+                [exe.file_name().unwrap().to_str().unwrap().to_lowercase()].into();
+            assert_eq!(apply(&policy), original);
+            idle_second(desktop, false);
+            policy.maximized_allowlist = Arc::default();
+            assert_eq!(apply(&policy), bar);
+            policy.maximized = false;
+            assert_eq!(apply(&policy), original);
+        },
+    )
+}
+
+#[test]
 fn fullscreen_settles_hides_both_windows_and_has_no_idle_frame_or_wake() -> Result<(), Error> {
     on_desktop(vec![activity("first", 1)], |desktop| {
         let visible = |s: &Sample<'_>| {
@@ -1706,7 +1771,10 @@ fn fullscreen_settles_hides_both_windows_and_has_no_idle_frame_or_wake() -> Resu
             }
         };
         desktop.until(move |s| settled(s).then(|| assert_eq!(visible(s), (true, true))));
-        desktop.input.send(Input::Fullscreen(true)).unwrap();
+        desktop
+            .input
+            .send(Input::Foreground(Foreground::Fullscreen))
+            .unwrap();
         desktop.until(move |s| {
             (s.stage.concealed() && settled(s)).then(|| {
                 assert!(s.stage.frame().blobs.is_empty());
@@ -1714,7 +1782,10 @@ fn fullscreen_settles_hides_both_windows_and_has_no_idle_frame_or_wake() -> Resu
             })
         });
         let (frames, presents) = idle_second(desktop, false);
-        desktop.input.send(Input::Fullscreen(false)).unwrap();
+        desktop
+            .input
+            .send(Input::Foreground(Foreground::Normal))
+            .unwrap();
         desktop.until(move |s| {
             (!s.stage.concealed() && settled(s)).then(|| {
                 assert_eq!(visible(s), (true, true));

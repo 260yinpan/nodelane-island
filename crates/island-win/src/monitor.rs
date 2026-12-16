@@ -393,10 +393,9 @@ fn visible_top_level(style: WINDOW_STYLE) -> bool {
     style.contains(WS_VISIBLE) && (style & (WS_MINIMIZE | WS_CHILD)).0 == 0
 }
 
-/// Both monitor following and fullscreen detection observe visible external top-level windows.
-pub(super) fn external_window(hwnd: HWND) -> Option<WINDOWINFO> {
-    let (pid, info) = visible_window(hwnd)?;
-    (pid != std::process::id()).then_some(info)
+/// 窗口跟随和隐藏策略共用同一次顶层窗口检查及其进程身份。
+pub(super) fn external_window(hwnd: HWND) -> Option<(u32, WINDOWINFO)> {
+    visible_window(hwnd).filter(|(pid, _)| *pid != std::process::id())
 }
 
 pub(super) fn visible_window(hwnd: HWND) -> Option<(u32, WINDOWINFO)> {

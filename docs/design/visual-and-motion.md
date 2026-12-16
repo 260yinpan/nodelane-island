@@ -186,7 +186,7 @@ Windows 11 用 `Segoe UI Variable` 和 `Segoe Fluent Icons`，Windows 10 用 `Se
 
 | 起止状态 | 触发条件 | 弹簧参数 (`response` / `damping`) | 允许回弹 | 可否打断 | 关键协同细节 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `Hidden → Idle / Compact` | 退出全屏 / 启动完成 | `0.40 s / 0.86` | 微回弹 `0.5%` | 是 | 从所选边向内恢复当前活跃胶囊与单元，边距 `-16→8`，`scale: 0.88→1.00`，`opacity: 0→1` |
+| `Hidden → Idle / Compact` | 解除隐藏 / 启动完成 | `0.40 s / 0.86` | 微回弹 `0.5%` | 是 | 从所选边向内恢复当前活跃胶囊与单元，边距 `-16→8`，`scale: 0.88→1.00`，`opacity: 0→1` |
 | `Any → Hidden` | 确认全屏 / 手动隐藏 | `0.28 s / 1.00` | 否 | 是 | Dock 向所选边退场，边距 `8→-16`，Detached 原地；`scale: 1.00→0.88`，`opacity: 1→0` |
 | 切换停靠区位置 | 修改偏好 | `0.38 s / 0.82` | 轻回弹 `1.1%` | 是 | Dock 与附着展开体续接位置弹簧。隐藏或降低动态时直接定位。更新吸附区，重试原先被挤开的 Placement |
 | `Idle → Compact` | 首个 live Activity 激活 | `0.46 s / 0.74` | 是 `3.2%` | 是 | 容器 `t=0` 撑开；内容延迟 `60 ms` 按 `fade` 入场 |
@@ -424,11 +424,12 @@ Windows 11 用 `Segoe UI Variable` 和 `Segoe Fluent Icons`，Windows 10 用 `Se
 - **循环滚动**在初始降低动态效果或预览时显示画布原图。中途降低动态效果则停在当前画面，不再为画布请求帧。
 - **滚动正文**在降低动态效果时直接定位。静态预览显示开头。
 
-### 5.2 全屏隐藏策略与视觉表现
+### 5.2 全屏与最大化隐藏
 
-- **事件驱动检测**按 Dock 所在显示器判断常驻部分的全屏隐藏。临时岛也检查指针触发时所在显示器，触发屏全屏隐藏时关闭，退出全屏后不重开。检测由 `SetWinEventHook` + `ABN_FULLSCREENAPP` 事件触发后再查询 `SHQueryUserNotificationState`（`QUNS_BUSY` / `QUNS_RUNNING_D3D_FULL_SCREEN` / `QUNS_PRESENTATION_MODE`）与前台窗口覆盖范围，**严禁轮询**。
-- **出入场视觉**：确认全屏延迟 `150 ms`（过滤切换瞬闪）后执行 `Any → Hidden`（`0.28 s / 1.00`，上收至 `y = -16 DIP`、`scale 0.88`、`opacity 0`；Detached Blob 不位移，原地 `scale 0.88`、`opacity 0`）；弹簧静止后停帧并调用 `ShowWindow(SW_HIDE)` 彻底隐藏窗口，零帧开销、零误触。退出全屏确认 `150 ms` 后恢复显示并按 `0.40 s / 0.86` 滑落归位。
-- **全屏静默规则**：游戏/视频/演示模式默认 **100% 静默**；全屏静默期间到达的 `Alert` **直接静默丢弃**，不在退出全屏后补弹；唯一例外是用户开启 `break_fullscreen` 的 `prominent` Channel（见 2.8）。
+- **判定**：按 Dock 所在显示器的前台窗口应用[隐藏设置](preferences.md#布局与导航)，全屏优先于最大化。窗口状态稳定 `150 ms` 后切换，命中对应白名单则照常显示。仅由窗口事件、显示器或配置变化触发检查，**严禁轮询**。
+- **最大化**：开启后，非白名单应用最大化时直接把空闲或紧凑的 Dock 收成小黑条，Detached Blob、临时岛和提醒照常显示。沿用自动隐藏的悬停 `200 ms` 唤出、移出 `3 s` 收回、键盘导航和提醒规则。退出后按原设置显示。
+- **全屏**：开启后，非白名单应用全屏时执行 `Any → Hidden`（`0.28 s / 1.00`，向所选边退场、`scale 0.88`、`opacity 0`；Detached Blob 原地淡出），静止后停帧并调用 `ShowWindow(SW_HIDE)`。临时岛也检查指针触发时所在显示器，触发屏全屏隐藏时关闭，解除后不重开。解除隐藏后按 `0.40 s / 0.86` 归位。
+- **静默规则**：Hidden 期间的 `Alert` 直接丢弃，不补弹。仅全屏隐藏允许用户开启 `break_fullscreen` 的 `prominent` Channel 穿透（见 2.8）。手动暂停优先于白名单。
 
 ---
 

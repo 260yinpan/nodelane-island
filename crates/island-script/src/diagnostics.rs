@@ -73,7 +73,7 @@ impl From<&crate::DiscoveryError> for ConfigDiagnostic {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GlobalPreferences {
     pub auto_hide_dock: bool,
     pub expand_on_hover: bool,
@@ -82,29 +82,11 @@ pub struct GlobalPreferences {
     pub scale: IslandScale,
     pub minimal_threshold: MinimalThreshold,
     pub reduced_motion: ReducedMotionPolicy,
-    pub fullscreen_hide: bool,
+    pub hide_policy: island_core::stage::HidePolicy,
     pub hotkey: HotkeyConfig,
     pub hotkey_error: Option<ConfigDiagnostic>,
     /// 路由错误不代表插件加载失败，不应阻止清理失效的 Placement。
     pub notification_error_line: Option<usize>,
-}
-
-impl Default for GlobalPreferences {
-    fn default() -> Self {
-        Self {
-            auto_hide_dock: false,
-            expand_on_hover: false,
-            monitor_policy: MonitorPolicy::default(),
-            dock_position: DockPosition::default(),
-            scale: IslandScale::default(),
-            minimal_threshold: MinimalThreshold::default(),
-            reduced_motion: ReducedMotionPolicy::default(),
-            fullscreen_hide: true,
-            hotkey: HotkeyConfig::default(),
-            hotkey_error: None,
-            notification_error_line: None,
-        }
-    }
 }
 
 /// 只传撤销条所需的显示信息，凭据及回滚内容留在写入线程。
@@ -354,7 +336,7 @@ impl Diagnostics {
             scale: found.scale,
             minimal_threshold: found.minimal_threshold,
             reduced_motion: found.reduced_motion,
-            fullscreen_hide: found.fullscreen_hide,
+            hide_policy: found.hide_policy.clone(),
             // 非法快捷键仅保留上一次请求，单独暴露错误，不锁住其余偏好。
             hotkey: found
                 .hotkey

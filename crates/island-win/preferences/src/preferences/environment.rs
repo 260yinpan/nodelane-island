@@ -12,6 +12,7 @@ use island_core::{
         PluginHealth,
         window::{AppUpdate, Open, UpdateStage},
     },
+    stage::WindowMode,
 };
 use std::sync::{Arc, LazyLock};
 
@@ -478,6 +479,69 @@ impl Panel {
         header
     }
 
+    fn window_hide(&self, mode: WindowMode, cx: &Context<Self>) -> Div {
+        let c = self.colors;
+        let policy = &self.snapshot.environment.hide_policy;
+        let locked = self.snapshot.config_error.is_some();
+        let (label, hint, enabled, apps) = match mode {
+            WindowMode::Fullscreen => (
+                "全屏时隐藏 NodeLane Island",
+                "白名单应用全屏时，岛照常显示。",
+                policy.fullscreen,
+                &policy.fullscreen_allowlist,
+            ),
+            WindowMode::Maximized => (
+                "最大化时隐藏 NodeLane Island",
+                "白名单应用最大化时正常显示，非白名单的停靠区缩成小黑条，悬停即可恢复。",
+                policy.maximized,
+                &policy.maximized_allowlist,
+            ),
+        };
+        let add = button(key(("allow", mode)), "添加应用…")
+            .accessibility_label(format!("{label}，添加白名单应用"))
+            .tooltip("选择 .exe 文件，同名应用均生效")
+            .disabled(locked || self.picking)
+            .on_click(cx.listener(move |p, _, w, cx| p.pick(Pick::Application(mode), w, cx)));
+        let switch = toggle(
+            label,
+            label,
+            enabled,
+            locked,
+            cx.listener(move |p, &value, _, cx| p.send(Command::WindowHide(mode, value), cx)),
+        );
+        let controls = row().gap(space::LG).child(add).child(switch);
+        column()
+            .gap_0()
+            .child(setting(c, label, Some(hint), controls))
+            .when(!apps.is_empty(), |d| {
+                let tags = apps.iter().map(|name| {
+                    let name = name.clone();
+                    let remove = icon_button(
+                        key((mode, &name)),
+                        "\u{e711}",
+                        format!("从「{label}」白名单移除 {name}"),
+                    )
+                    .disabled(locked);
+                    row()
+                        .max_w_full()
+                        .rounded(radius::CONTROL)
+                        .bg(c.pressed)
+                        .pl(space::INSET)
+                        .child(div().min_w_0().truncate().child(name.clone()))
+                        .child(remove.on_click(cx.listener(move |p, _, _, cx| {
+                            p.send(Command::AllowApp(mode, name.clone(), false), cx)
+                        })))
+                });
+                d.child(
+                    row()
+                        .flex_wrap()
+                        .px(space::CARD_X)
+                        .pb(space::CARD_Y)
+                        .children(tags),
+                )
+            })
+    }
+
     pub(super) fn environment(&self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let c = self.colors;
         let env = &self.snapshot.environment;
@@ -592,12 +656,9 @@ impl Panel {
                 Command::ExpandOnHover,
             ))
             .child(divider(c))
-            .child(switch(
-                "全屏时隐藏 NodeLane Island",
-                None,
-                env.fullscreen_hide,
-                Command::FullscreenHide,
-            ))
+            .child(self.window_hide(WindowMode::Fullscreen, cx))
+            .child(divider(c))
+            .child(self.window_hide(WindowMode::Maximized, cx))
             .child(divider(c))
             .child(setting(
                 c,

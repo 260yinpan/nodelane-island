@@ -559,6 +559,7 @@ fn side_dock_readback_keeps_upright_content() -> TestResult {
 #[test]
 fn auto_hide_draws_only_a_black_bar_until_hover() -> TestResult {
     use DockPosition::*;
+    use island_core::stage::{Foreground, HidePolicy};
     // 117 DPI 下黑条高 9.75 px，能检出底边按顶边取整留下的半透明缝。
     for scale in SCALES.into_iter().chain([117. / 96.]) {
         let mut d = Desktop::new(scale, false)?;
@@ -630,6 +631,28 @@ fn auto_hide_draws_only_a_black_bar_until_hover() -> TestResult {
         d.settle();
         assert!(d.blob(dock).contour.blob.height >= 34.);
         frames.push(("restored", d.capture(None)?));
+        d.input(Input::Leave);
+        d.input(Input::AutoHideDock(false));
+        d.input(Input::HidePolicy(
+            HidePolicy {
+                maximized: true,
+                ..Default::default()
+            },
+            Some(Foreground::Maximized),
+        ));
+        d.settle();
+        let maximized = d.capture(None)?;
+        let top = &frames.iter().find(|(name, _)| *name == "bar").unwrap().1;
+        assert!(
+            maximized.bgra == top.bgra,
+            "非白名单窗口最大化时应复用贴边黑条"
+        );
+        frames.push(("maximized", maximized));
+        d.input(Input::Foreground(Foreground::Normal));
+        d.settle();
+        let allowed = d.capture(None)?;
+        assert!(allowed.bgra == frames[0].1.bgra, "白名单窗口应照常显示");
+        frames.push(("maximized-allowed", allowed));
         export_dpi("ISLAND_DOCK_SHOTS", scale, frames)?;
     }
     Ok(())

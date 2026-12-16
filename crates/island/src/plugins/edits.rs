@@ -7,6 +7,7 @@ use island_core::{
     ReducedMotionPolicy,
     activity::{ChannelId, ChannelPolicy, InterruptionLevel, Residency},
     prefs::{SettingKind, SettingValue, window::ChannelEdit},
+    stage::{HidePolicy, WindowMode},
 };
 use island_script::{PluginSpec, setting_to_toml};
 use island_win::{HotkeyStatus, InputSender};
@@ -176,8 +177,44 @@ impl Runtime {
         self.submit(vec![edit(&["expand_on_hover"], false, enabled)])
     }
 
-    pub(super) fn fullscreen_hide(&self, hide: bool) -> Result<()> {
-        self.submit(vec![edit(&["fullscreen_hide"], true, hide)])
+    pub(super) fn window_hide(&self, mode: WindowMode, hide: bool) -> Result<()> {
+        let (key, default) = match mode {
+            WindowMode::Fullscreen => ("fullscreen_hide", true),
+            WindowMode::Maximized => ("maximized_hide", false),
+        };
+        self.submit(vec![edit(&[key], default, hide)])
+    }
+
+    pub(super) fn allow_app(&self, mode: WindowMode, name: &str, enabled: bool) -> Result<()> {
+        self.writable()?;
+        let key = match mode {
+            WindowMode::Fullscreen => "fullscreen_allowlist",
+            WindowMode::Maximized => "maximized_allowlist",
+        };
+        let name = HidePolicy::app_name(name).context("请选择应用的 .exe 文件")?;
+        // 按文件名增删，不用偏好窗口的旧快照覆盖连续操作或外部修改。
+        let config = &self.writers.config;
+        let original = config.overrides()?.remove(key);
+        let mut apps = match &original {
+            None => Vec::new(),
+            Some(value) => value
+                .as_array()
+                .context("白名单应为应用文件名数组")?
+                .clone(),
+        };
+        let matches = |v: &Value| v.as_str().is_some_and(|app| app.to_lowercase() == name);
+        if apps.iter().any(matches) == enabled {
+            return Ok(());
+        }
+        if enabled {
+            apps.push(name.into());
+        } else {
+            apps.retain(|v| !matches(v));
+        }
+        let change = edit(&[key], Value::Array(Vec::new()), Value::Array(apps));
+        config.submit_if_current(change, original)?;
+        self.supervisor.refresh_preferences();
+        Ok(())
     }
 
     pub(super) fn monitor(&self, policy: MonitorPolicy) -> Result<()> {

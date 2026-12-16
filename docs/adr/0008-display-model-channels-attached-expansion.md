@@ -22,7 +22,7 @@
 
 - 打扰等级 `level`：由 Channel 决定，单次调用不能改；用户可以升级或降级。
 - `enabled = false` 关闭整个 Channel。
-- `break_fullscreen`：只对 `prominent` 有效。用户开启后，该 Channel 的 Alert 在 Hidden 时也会显示。
+- `break_fullscreen`：只对 `prominent` 有效。用户开启后，该 Channel 的 Alert 可以穿透全屏隐藏，不能穿透手动暂停。全屏白名单应用不触发 Hidden；最大化时收起 Dock 不影响 Alert 仲裁。
 
 | 等级 | 形态 | 停留 | 抢占与排队 |
 |---|---|---|---|
@@ -44,7 +44,7 @@ Alert 可声明整条提醒的主操作 `on_click`，无需额外按钮。点击
 | `timeout` | 停留到期（含 prominent 的 `30 s` 上限） |
 | `user` | 用户关闭、激活提醒本体或单击其中按钮 |
 | `preempted` | peek 被同 Channel、不同 `id` 的新 peek 替换 |
-| `suppressed` | 到达或排队期间所属 Channel 被关闭；到达时处于 Hidden（未开启 `break_fullscreen`）；peek 到达时已有展开体 |
+| `suppressed` | 到达或排队期间所属 Channel 被关闭；处于 Hidden 且不符合全屏穿透条件；peek 到达时已有展开体 |
 | `expired` | 排队超过 `ttl` |
 
 插件自己调用 `dismiss()`、或插件卸载时，不回传。

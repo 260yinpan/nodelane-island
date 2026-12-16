@@ -49,11 +49,14 @@ impl App {
         self.discard_transient(now);
     }
 
-    pub(super) fn check_transient_fullscreen(&mut self, now: Duration) {
-        if self.fullscreen.is_some()
-            && self.stage.fullscreen_hide_enabled()
+    pub(super) fn check_transient_visibility(&mut self, now: Duration) {
+        let policy = self.stage.hide_policy();
+        if self.foreground.is_some()
+            && policy.fullscreen
             && let Some(t) = &self.transient
-            && fullscreen::observe(keyboard::foreground_window(), t.window.display.rect)
+            && policy.hides_island(
+                foreground::observe(keyboard::foreground_window(), t.window.display.rect, policy).0,
+            )
         {
             self.discard_transient(now);
         }
@@ -69,7 +72,7 @@ impl App {
                 Ok(t) => Some(t),
                 Err(error) => return self.transient_failed(error, now),
             };
-            self.check_transient_fullscreen(now);
+            self.check_transient_visibility(now);
         }
         let Some(t) = &mut self.transient else { return };
         let w = &mut t.window;

@@ -8,7 +8,7 @@ use island_core::{
     activity::{ChannelPolicy, HOST_ALERT_CHANNEL, InterruptionLevel, Residency},
     arbiter::ChannelOverride,
     prefs::{ChannelMeta, SettingValue, SettingValues, SettingsSchema, ValidationError},
-    stage::ReducedMotionPolicy,
+    stage::{HidePolicy, ReducedMotionPolicy},
 };
 use serde::Deserialize;
 use std::{collections::BTreeMap, io, path::Path, sync::Arc};
@@ -37,6 +37,12 @@ pub(super) struct Config {
     #[serde(default, with = "MotionPolicy")]
     pub reduced_motion: ReducedMotionPolicy,
     pub fullscreen_hide: Option<bool>,
+    #[serde(default)]
+    pub maximized_hide: bool,
+    #[serde(default, deserialize_with = "allowlist")]
+    pub fullscreen_allowlist: Arc<[String]>,
+    #[serde(default, deserialize_with = "allowlist")]
+    pub maximized_allowlist: Arc<[String]>,
     #[serde(skip)]
     notification_sources: Option<Item>,
     hotkey_enabled: Option<Spanned<Value>>,
@@ -48,6 +54,18 @@ pub(super) struct Config {
 }
 
 // Keep the config spelling in the TOML layer and island-core free of Serde.
+fn allowlist<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Arc<[String]>, D::Error> {
+    let mut names = Vec::<String>::deserialize(input)?;
+    for name in &mut names {
+        *name = HidePolicy::app_name(name).ok_or_else(|| {
+            serde::de::Error::custom("白名单应填写应用文件名（如 example.exe），不含路径")
+        })?;
+    }
+    names.sort_unstable();
+    names.dedup();
+    Ok(names.into())
+}
+
 #[derive(Deserialize)]
 #[serde(remote = "MonitorPolicy", rename_all = "lowercase")]
 enum MonitorSelection {

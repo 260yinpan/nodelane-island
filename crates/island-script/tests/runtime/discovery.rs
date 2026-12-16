@@ -392,6 +392,20 @@ fn clamps_priority_across_the_toml_integer_range() {
 }
 
 #[test]
+fn window_allowlists_normalize_executable_names_per_mode() {
+    let f = Fixture::new();
+    fs::write(
+        f.dir.join("config.toml"),
+        "maximized_hide = true\nmaximized_allowlist = ['Editor.EXE', 'editor.exe', 'My App.exe']\nfullscreen_allowlist = ['播放器.exe']",
+    )
+    .unwrap();
+    let policy = discover(&f.dir).unwrap().hide_policy;
+    assert!(policy.fullscreen && policy.maximized);
+    assert_eq!(&*policy.maximized_allowlist, &["editor.exe", "my app.exe"]);
+    assert_eq!(&*policy.fullscreen_allowlist, &["播放器.exe"]);
+}
+
+#[test]
 fn malformed_global_configuration_reports_its_path() {
     let f = Fixture::new();
     let path = f.dir.join("config.toml");
@@ -411,6 +425,11 @@ fn malformed_global_configuration_reports_its_path() {
         "minimal_threshold_percent = 0.3",
         "reduced_motion = 'auto'",
         "fullscreen_hide = 'false'",
+        "maximized_hide = 1",
+        "fullscreen_allowlist = ['*.exe']",
+        "maximized_allowlist = ['C:\\Apps\\test.exe']",
+        "maximized_allowlist = ['']",
+        "maximized_allowlist = ['test.exe', 1]",
     ] {
         fs::write(&path, invalid).unwrap();
         let error = discover(&f.dir).unwrap_err();

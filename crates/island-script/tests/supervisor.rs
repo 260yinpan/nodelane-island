@@ -21,7 +21,7 @@ use island_core::{
     activity::{HostCommand, InterruptionLevel, Presentation, Residency},
     geometry::Viewport,
     layout::Monospace,
-    stage::{Input, ReducedMotionPolicy},
+    stage::{Foreground, HidePolicy, Input, ReducedMotionPolicy},
     view::{Rect, ViewKind},
 };
 use island_script::{PluginEvent, PluginRouter, RuntimePaths, Supervisor};
@@ -576,7 +576,7 @@ fn apply_display_inputs(
             Input::MonitorPolicy(_)
                 | Input::Scale(_)
                 | Input::ReducedMotionPolicy(_)
-                | Input::FullscreenHide(_)
+                | Input::HidePolicy(..)
                 | Input::DockPosition(_)
                 | Input::MinimalThreshold(_)
         ) {
@@ -593,10 +593,10 @@ fn assert_display_defaults(inputs: &[Input]) {
             Input::MonitorPolicy(MonitorPolicy::Cursor),
             Input::Scale(scale),
             Input::ReducedMotionPolicy(ReducedMotionPolicy::System),
-            Input::FullscreenHide(true),
+            Input::HidePolicy(policy, None),
             Input::DockPosition(DockPosition::TopCenter),
             Input::MinimalThreshold(threshold)
-        ] if *scale == IslandScale::default() && threshold.percent().is_none()),
+        ] if *policy == HidePolicy::default() && *scale == IslandScale::default() && threshold.percent().is_none()),
         "{inputs:?}"
     );
 }
@@ -607,7 +607,7 @@ fn assert_reduced_display(inputs: &[Input], percent: u8, position: DockPosition)
             Input::MonitorPolicy(MonitorPolicy::Primary),
             Input::Scale(scale),
             Input::ReducedMotionPolicy(ReducedMotionPolicy::Reduced),
-            Input::FullscreenHide(false),
+            Input::HidePolicy(HidePolicy { fullscreen: false, .. }, None),
             Input::DockPosition(dock),
             Input::MinimalThreshold(threshold)
         ] if scale.percent() == Some(percent) && *dock == position && threshold.percent() == Some(30)),
@@ -621,7 +621,7 @@ fn display_policies_reach_the_stage_on_startup_edits_and_config_removal() {
     let root = Temp::new();
     let (file, mut stage) = display_fixture(&root.0);
     let rt = Runtime::open(&root.0);
-    stage.handle(Input::Fullscreen(true), Duration::ZERO);
+    stage.handle(Input::Foreground(Foreground::Fullscreen), Duration::ZERO);
     let mut apply = |inputs: Vec<Input>, hidden: bool| {
         let policies = apply_display_inputs(&mut stage, inputs, SECOND);
         assert_eq!(stage.arbiter().hidden(), hidden);
@@ -673,7 +673,7 @@ fn invalid_display_edits_keep_the_policies_and_removing_just_the_keys_restores_d
     // 冷启动时系统允许动画、偏好降低动态，首帧即应位于下右。
     let rect = stage.frame().blobs[0].contour.rect();
     assert_eq!((rect.right(), rect.bottom()), (1912., 1072.));
-    stage.handle(Input::Fullscreen(true), now);
+    stage.handle(Input::Foreground(Foreground::Fullscreen), now);
     let dock = stage.frame().blobs[0].id;
     stage.handle(Input::Move(stage.frame().blobs[0].contour.center), now);
     let reduced_hover = |stage: &Stage<Monospace>| {
@@ -707,6 +707,11 @@ fn invalid_display_edits_keep_the_policies_and_removing_just_the_keys_restores_d
             "minimal_threshold_percent",
             46,
         ),
+        (
+            "maximized_hide = true\nmaximized_allowlist = ['*.exe']",
+            "白名单",
+            47,
+        ),
     ] {
         fs::write(&file, format!("{bad}\n{other}")).unwrap();
         // 无效配置不向舞台发送输入，直接等偏好窗口订阅的诊断。
@@ -729,8 +734,8 @@ fn invalid_display_edits_keep_the_policies_and_removing_just_the_keys_restores_d
     }
 
     fs::write(&file, &other).unwrap();
-    let mut inputs = rt.until(|i| matches!(i, Input::FullscreenHide(true)));
-    inputs.extend(configured(46));
+    let mut inputs = rt.until(|i| matches!(i, Input::HidePolicy(policy, _) if policy.fullscreen));
+    inputs.extend(configured(47));
     assert!(
         inputs
             .iter()
@@ -739,7 +744,7 @@ fn invalid_display_edits_keep_the_policies_and_removing_just_the_keys_restores_d
     now += SECOND;
     assert_display_defaults(&apply_display_inputs(&mut stage, inputs, now));
     assert!(stage.arbiter().hidden());
-    stage.handle(Input::Fullscreen(false), now);
+    stage.handle(Input::Foreground(Foreground::Normal), now);
     now += SECOND;
     stage.expire(now);
     stage.handle(Input::Move(stage.frame().blobs[0].contour.center), now);
