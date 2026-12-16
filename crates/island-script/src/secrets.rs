@@ -82,7 +82,7 @@ impl Credentials {
 
     fn origin(prefix: &str, bytes: &[u8]) -> io::Result<Arc<str>> {
         let mut digest = [0; 32];
-        // SAFETY: Windows 11 提供 SHA-256 伪句柄，输入和定长输出在同步调用期间均有效。
+        // SAFETY: Windows 10 起提供 SHA-256 伪句柄，输入和定长输出在同步调用期间均有效。
         unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, bytes, &mut digest) }
             .ok()
             .map_err(io::Error::other)?;

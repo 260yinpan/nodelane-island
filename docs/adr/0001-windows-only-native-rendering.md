@@ -1,6 +1,13 @@
-# 仅支持 Windows 11（22000+），自绘 Win32 + DirectComposition + D3D11/D2D/DirectWrite
+# Windows x64 原生渲染：Win32 + DirectComposition + D3D11/D2D/DirectWrite
 
-NodeLane Island 仅面向 **Windows 11（Build 22000 及以上）**，且最核心的体验（液态融合的外形、可打断的弹簧、逐像素透明的置顶不抢焦点窗口、原生字体渲染、空闲零帧）都依赖底层控制力，所以直接用 `windows` crate 自绘：Direct2D/DirectWrite 将内容画到离屏预乘纹理，D3D11 像素着色器一次性完成 SDF 外形、阴影、内描边与内容遮罩合成，DirectComposition 提交。放弃 Windows 10 是因为合成器时钟（`DCompositionWaitForCompositorClock`）、`Segoe UI Variable` 与 `Segoe Fluent Icons` 均为 Win11 原生能力，不留降级分支可保持帧循环与排版管线单一干净。
+NodeLane Island 在 Windows 11 和 Windows 10 22H2（Build 19045）共用同一套 x64 发行包和渲染管线。用 `windows` crate 自绘：Direct2D/DirectWrite 将内容画到离屏预乘纹理，D3D11 像素着色器一次性完成 SDF 外形、阴影、内描边与内容遮罩合成，DirectComposition 提交。
+
+`DCompositionWaitForCompositorClock` 从 Build 22000 才有，静态导入会让旧系统在进入 `main` 前加载失败。每进程只解析一次该导出，按结果选用[两套系统字体](../design/visual-and-motion.md)和活动帧节拍：
+
+- Windows 11 直接使用原生合成器时钟，保留其遮挡、模式切换和错误状态。
+- Windows 10 用 `DwmFlush` 同步。它不报告熄屏，故复用已有的会话显示状态通知进入和退出消息等待。切换桌面或拔屏时若同步失败或过早返回，仅为当前活动帧补足刷新间隔，避免忙转。
+
+两者静止时都只等消息、邮箱或已有的业务期限，不启用周期定时器。
 
 ## Considered Options
 

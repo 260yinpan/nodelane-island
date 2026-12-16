@@ -1,5 +1,6 @@
 mod scroll;
 
+use crate::native::FONTS;
 use island_core::{
     TextMeasurer,
     layout::ScrollRun,
@@ -15,7 +16,7 @@ use std::{
 use unicode_segmentation::UnicodeSegmentation;
 use windows::{
     Win32::Graphics::DirectWrite::*,
-    core::{Interface, PCWSTR, Result, w},
+    core::{HSTRING, Interface, PCWSTR, Result, w},
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -179,6 +180,8 @@ struct Format {
 
 struct Cache {
     factory: IDWriteFactory6,
+    ui: HSTRING,
+    symbol: HSTRING,
     fallback: IDWriteFontFallback,
     tabular: IDWriteTypography,
     formats: RefCell<Vec<Format>>,
@@ -197,6 +200,7 @@ impl TextLayouts {
         // remain live until DirectWrite has copied them into the fallback builder.
         unsafe {
             let factory: IDWriteFactory6 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let ui = HSTRING::from(FONTS.ui);
             let builder = factory.CreateFontFallbackBuilder()?;
             let ranges = [
                 (0x2e80, 0x9fff),
@@ -210,7 +214,7 @@ impl TextLayouts {
                 &[w!("Microsoft YaHei UI").0],
                 None,
                 PCWSTR::null(),
-                w!("Segoe UI Variable"),
+                &ui,
                 1.,
             )?;
             builder.AddMappings(&factory.GetSystemFontFallback()?)?;
@@ -221,6 +225,8 @@ impl TextLayouts {
             })?;
             Ok(Self(Rc::new(Cache {
                 factory,
+                ui,
+                symbol: HSTRING::from(FONTS.symbol),
                 fallback: builder.CreateFontFallback()?,
                 tabular,
                 formats: RefCell::default(),
@@ -279,14 +285,14 @@ impl TextLayouts {
             Face::Text(style, size) => {
                 let m = style.metrics();
                 (
-                    w!("Segoe UI Variable"),
+                    &self.0.ui,
                     m.weight,
                     m.optical_size,
                     m.line_height * (size / m.size),
                     0x48,
                 )
             }
-            Face::Icon(size) => (w!("Segoe Fluent Icons"), 400, size, size, 0xe768),
+            Face::Icon(size) => (&self.0.symbol, 400, size, size, 0xe768),
         };
         // SAFETY: The factory owns the format and trimming sign. The one-code-unit
         // baseline sample is a glyph from the chosen family.
@@ -316,7 +322,7 @@ impl TextLayouts {
             })?;
             let base: IDWriteTextFormat = format.cast()?;
             // Derive the baseline from the selected font, centering its natural line
-            // in the specified line height (also applies to Fluent icon glyphs).
+            // in the specified line height (also applies to icon glyphs).
             let sample =
                 factory.CreateTextLayout(&[baseline_glyph], &base, size * 4., size * 4.)?;
             let mut natural = [DWRITE_LINE_METRICS::default()];

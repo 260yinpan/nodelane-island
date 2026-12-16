@@ -2,7 +2,7 @@
   <a href="https://island.nodelane.net/">
     <picture>
       <source media="(prefers-reduced-motion: no-preference)" srcset="docs/images/dock.webp">
-      <img src="docs/images/banner.webp" width="880" alt="NodeLane Island — Windows 11 桌面灵动岛，音乐、倒计时和天气并排显示">
+      <img src="docs/images/banner.webp" width="880" alt="NodeLane Island — Windows 桌面灵动岛，音乐、倒计时和天气并排显示">
     </picture>
   </a>
 </p>
@@ -11,13 +11,13 @@
   <p>
     <a href="https://github.com/Wy2926/nodelane-island/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/Wy2926/nodelane-island?style=for-the-badge&amp;labelColor=1f2937&amp;color=3b82f6"></a>
     <a href="https://github.com/Wy2926/nodelane-island/releases"><img alt="GitHub Downloads" src="https://img.shields.io/github/downloads/Wy2926/nodelane-island/total?style=for-the-badge&amp;labelColor=1f2937&amp;color=16a34a"></a>
-    <a href="#安装"><img alt="Windows 11 x64" src="https://img.shields.io/badge/Windows-11%20x64-0078d6?style=for-the-badge&amp;labelColor=1f2937"></a>
+    <a href="#安装"><img alt="Windows 11 / 10 x64" src="https://img.shields.io/badge/Windows-11%20%2F%2010%20x64-0078d6?style=for-the-badge&amp;labelColor=1f2937"></a>
     <a href="#从源码构建"><img alt="Rust" src="https://img.shields.io/badge/Rust-c85222?style=for-the-badge&amp;logo=rust&amp;logoColor=white"></a>
     <a href="#插件开发"><img alt="LuaJIT 2.1" src="https://img.shields.io/badge/LuaJIT-2.1-3157be?style=for-the-badge&amp;labelColor=1f2937&amp;logo=lua&amp;logoColor=white"></a>
     <a href="docs/plugin-api/index.md"><img alt="Plugin API v1" src="https://img.shields.io/badge/Plugin%20API-v1-8b5cf6?style=for-the-badge&amp;labelColor=1f2937"></a>
   </p>
 
-**NodeLane Island 是 Windows 11 上的灵动岛，把音乐、计时和天气收进一条胶囊。**
+**NodeLane Island 是 Windows 桌面上的灵动岛，把音乐、计时和天气收进一条胶囊。**
 
 点击展开，拖出单独停放，拖回就能融合。内容由插件提供，可在[插件商店](https://island.nodelane.net/#plugins)按需安装。
 
@@ -40,7 +40,7 @@
 
 ## 安装
 
-**系统要求：Windows 11 x64（Build 22000 及以上）。** 安装仅对当前用户生效，无需管理员权限。
+**系统要求：Windows 11 x64 或 Windows 10 22H2 x64（Build 19045）。** 两者共用同一个安装包。安装仅对当前用户生效，无需管理员权限。
 
 1. 从[官网](https://island.nodelane.net/#get)或 [GitHub Releases](https://github.com/Wy2926/nodelane-island/releases/latest) 下载并运行 `Island-<版本>-windows-x64-setup.exe`。
 2. 全新安装后首次启动会打开「插件 → 发现」。勾选想用的插件，点击「安装所选」。也可以跳过，稍后再装。

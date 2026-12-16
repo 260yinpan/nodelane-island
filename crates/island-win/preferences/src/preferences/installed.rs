@@ -417,7 +417,7 @@ impl Panel {
                 .gap_0()
                 .children(plugin.log.lines().take(4).map(|line| {
                     caption(c, line.to_owned())
-                        .font_family(typography::MONO)
+                        .font_family(typography::FONTS.mono)
                         .truncate()
                 }))
         };

@@ -1,7 +1,7 @@
 mod cpu;
 use crate::{
     Error,
-    native::{Display, Window, init_desktop},
+    native::{Display, Window, init_desktop, wait_for_frame},
     region::InputRegion,
     render::{Measurements, Renderer, TextLayouts},
 };
@@ -15,10 +15,7 @@ use island_core::{
 };
 use std::time::{Duration, Instant};
 use windows::{
-    Win32::{
-        Foundation::*, Graphics::DirectComposition::DCompositionWaitForCompositorClock,
-        System::Threading::INFINITE, UI::WindowsAndMessaging::*,
-    },
+    Win32::{Foundation::*, UI::WindowsAndMessaging::*},
     core::w,
 };
 
@@ -160,9 +157,7 @@ pub fn cluster_spike() -> Result<(), Error> {
             viewport.work.height -= shift;
         }
         for tick in 0..1000 {
-            // SAFETY: Fence measurement starts after the compositor signal. Occlusion
-            // still allows real D3D/D2D, Present, HRGN and visual commits.
-            let status = unsafe { DCompositionWaitForCompositorClock(None, INFINITE) };
+            let status = wait_for_frame(d.hz);
             if status == STATUS_GRAPHICS_PRESENT_OCCLUDED.0 as u32 {
                 occluded = true;
                 std::thread::sleep(dt);

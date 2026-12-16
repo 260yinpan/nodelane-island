@@ -30,7 +30,7 @@ use windows::{
 };
 
 pub use crate::{
-    native::{Apartment, Display, init_desktop, reduced_motion},
+    native::{Apartment, Display, FONTS, init_desktop, reduced_motion},
     render::{PreviewRenderer, unpremultiply},
 };
 pub use wire::Inbox;

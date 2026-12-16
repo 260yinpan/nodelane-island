@@ -1,6 +1,8 @@
 # NodeLane Island 分发
 
-## Windows 11 x64 安装程序
+## Windows x64 安装程序
+
+Windows 11 与 Windows 10 22H2（Build 19045）共用同一份 x64 安装程序、ZIP 和更新清单。
 
 从[官网](https://island.nodelane.net/)获取 `Island-<版本>-windows-x64-setup.exe`，已有实例时先从托盘退出。安装仅对当前用户生效，无需管理员权限。在「选择目标位置」可将默认的 `%LOCALAPPDATA%\Programs\NodeLane Island` 改为本用户可写的本机空目录。使用完整长路径，避开目录联接，程序目录不得与两处 NodeLane Island 用户数据目录相同或相互包含。
 
@@ -39,7 +41,7 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\package.
 
 仅有预览编译工具时须通过 `-RuntimeCab` 传入微软正式版 VC++ 14.51.36247 x64 安装缓存中的 `vcRuntimeMinimum_amd64\cab1.cab`。脚本核对固定摘要、CAB 和 DLL 的 Microsoft 签名。发布前在临时目录测试首装、覆盖和卸载，按[升级协议](design/updates-and-store.md#应用升级)先上传安装程序和摘要，公网回读核对后再切换签名清单。
 
-## 构建 Windows 11 x64 ZIP
+## 构建 Windows x64 ZIP
 
 在 Windows 11 x64（Build 22000+）上使用 64 位 Windows PowerShell 5.1、Git、仓库固定的 Rust MSVC 工具链、Visual Studio x64 C++ 工具（含 Redist）和 Windows SDK（含 `rc.exe`、`signtool.exe`）。在宿主仓库根目录执行：
 
@@ -72,7 +74,7 @@ $packages = @('D:\packages\quota.island', 'D:\packages\renamed.island')
 - 脚本固定 Rust 编译参数，拒绝环境里的 `RUSTFLAGS` 等覆盖；开发入口（`dev-tools` 或调试断言）会阻断打包。Rust 源码路径重映射用户目录与仓库根目录，自建 PE 只记录 PDB 文件名。
 - 按本次 Cargo 报告取 `island.exe`、`island-preferences.exe` 和 `island-script` 实际链接的 `lua51.dll`。两个 EXE 的 `FileVersion`、`ProductVersion` 来自 workspace，数值版为 `主.次.补丁.0`。
 - [第三方声明](third-party.md)按锁定发行依赖图离线生成，缺件或输入变更即失败。
-- `dumpbin` 检查 x64 和导入表，按需从正式版 VS 的 `VC\Redist\MSVC\<默认版本>\x64\Microsoft.VC*.CRT` 或指定的正式版 `-RuntimeCab` 随附运行库，保留并验证 Microsoft 签名。发布者须具备对应 VS 版本的再分发许可。UCRT 由 Windows 11 提供。
+- `dumpbin` 检查 x64 和导入表，拒绝静态导入 Win11 合成器时钟。按需从正式版 VS 的 `VC\Redist\MSVC\<默认版本>\x64\Microsoft.VC*.CRT` 或指定的正式版 `-RuntimeCab` 随附运行库，保留并验证 Microsoft 签名。发布者须具备对应 VS 版本的再分发许可。UCRT 由系统提供。
 
 ### 签名与完整性
 
@@ -126,7 +128,7 @@ if ($? -and $LASTEXITCODE -eq 0) { & "$target\island.exe" }
 - 初装只导入 `manifest.json` 列出的选配插件包，核对摘要、签名、兼容性、ID 和版本；已有记录（含已卸载）的 ID 跳过。正式模式只按 `%LOCALAPPDATA%\Island\packages\index.toml` 的安装记录加载受管插件。开发调试见 [`--dev-plugins DIR`](plugin-api/runtime.md)。
 - 卸载插件后，安装记录只保留 ID 标记、代次和退役清单，升级或回退宿主不会自动复装。非敏感 Settings、Channel 策略与 Placement 按 ID 保存；[本机凭据](plugin-api/preferences/storage.md)另按签名公钥隔离。
 - 保持原路径升级时沿用已启用的自启项。移动前在「[NodeLane Island 插件与偏好 → 岛与环境](design/preferences.md#布局与导航)」关闭开机自启，退出后移动整个目录，再由新副本按需开启。自启项为 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `NodeLane Island` 值，关闭时只移除命令完整匹配当前程序的项。
-- 移除 ZIP 版时先关闭自启并退出，删除专用程序目录与不再需要的备份。默认保留[配置、受管插件、Placement、日志及本机凭据](ARCHITECTURE.md#配置与目录)。如需手动清空，先备份用户数据，逐项核对[安装程序的清理范围](#windows-11-x64-安装程序)。
+- 移除 ZIP 版时先关闭自启并退出，删除专用程序目录与不再需要的备份。默认保留[配置、受管插件、Placement、日志及本机凭据](ARCHITECTURE.md#配置与目录)。如需手动清空，先备份用户数据，逐项核对[安装程序的清理范围](#windows-x64-安装程序)。
 
 商店、随包初装和本地导入共用[客户端插件检查](design/updates-and-store.md#客户端插件检查)。插件版本独立于宿主版本，以安装记录原子替换为唯一生效点。
 

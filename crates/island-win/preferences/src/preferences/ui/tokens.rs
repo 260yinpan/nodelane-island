@@ -4,10 +4,8 @@ use gpui::{FontWeight, Pixels, Size, Styled, px, size};
 pub mod typography {
     use super::*;
 
-    pub const UI: &str = "Segoe UI Variable";
+    pub use crate::native::FONTS;
     pub const HEADING: &str = "Microsoft YaHei UI";
-    pub const MONO: &str = "Cascadia Mono";
-    pub const SYMBOL: &str = "Segoe Fluent Icons";
     pub const EMPHASIS: FontWeight = FontWeight::SEMIBOLD;
     pub const STRONG: FontWeight = FontWeight::BOLD;
     pub const CODE: Pixels = px(13.);
@@ -44,7 +42,7 @@ pub mod typography {
     }
 
     pub fn icon<T: Styled>(el: T) -> T {
-        el.font_family(SYMBOL)
+        el.font_family(FONTS.symbol)
             .font_weight(FontWeight::NORMAL)
             .text_size(px(16.))
             .line_height(BODY_LINE)

@@ -740,7 +740,7 @@ impl Render for Panel {
             .gap_0()
             .bg(c.bg)
             .text_color(c.text)
-            .font_family(typography::UI)
+            .font_family(typography::FONTS.ui)
             .map(typography::body)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|p, e: &KeyDownEvent, w, cx| {

@@ -121,8 +121,8 @@ impl Colors {
         );
         // update 同步组件库的背景令牌和 gpui-base 的主题，直接改全局字段会留下上一套状态色。
         Theme::update(cx, |t| {
-            t.font_family = typography::UI.into();
-            t.mono_font_family = typography::MONO.into();
+            t.font_family = typography::FONTS.ui.into();
+            t.mono_font_family = typography::FONTS.mono.into();
             t.font_size = typography::BODY;
             t.mono_font_size = typography::CODE;
             t.radius = radius::CONTROL;

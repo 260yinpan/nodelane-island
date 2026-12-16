@@ -7,7 +7,7 @@
 目标：用最少代码打穿“窗口 → 外形 → 弹簧 → 输入”整条链路，暴露最难的 Windows 问题。
 
 - Cargo workspace 与四个 crate 骨架；固定 `third_party/luajit` 子模块，配置 `.cargo/config.toml`（`LUA_INC`/`LUA_LIB`/`LUA_LIB_NAME=lua51`/`LUA_LINK=dylib`）与延迟加载/输出拷贝，使 `cargo test --workspace` 开箱通过（尚不接入插件运行时）。
-- 置顶、不激活、逐像素透明的 DirectComposition 窗口（仅支持 Win11 22000+），位于主显示器顶部居中。
+- 置顶、不激活、逐像素透明的 DirectComposition 窗口，位于主显示器顶部居中。
 - D3D11 SDF 胶囊；点击后用弹簧在 compact ↔ expanded 两个尺寸间变形，可中途打断。
 - 命中测试 spike：对比双窗口分离与单窗口 `SetWindowRgn` 的阴影裁剪、点击穿透和 DWM 同步开销，见 [ADR-0006](adr/0006-split-render-and-input-windows.md)。
 - 帧统计覆盖层（帧时间、是否丢帧）。
@@ -24,7 +24,7 @@
 - `island-core`：View 树、栈布局、`TextMeasurer`、Key 差分、内容过渡（numeric / blur / fade）、迁移身份匹配。
 - 显示模型（[ADR-0008](adr/0008-display-model-channels-attached-expansion.md)）：Activity / Alert 模型、Channel 用户策略、两层 Arbiter（锚点层 / 展开层、peek / banner / prominent 抢占与排队）；compact / 同舱 minimal / expanded（S/M/L/XL）全部 Presentation；锚点 + 定点附着展开体与液态迁移。
 - 无缝多单元融合与全桌面液桥（[ADR-0010](adr/0010-seamless-multi-segment-fusion.md)）：单条连续纯黑胶囊无缝承载 `1..N` 个单元（宽裕上限 `work_w - 288`、纯黑留白零分割线、悬停同心浅底、超限同舱精简与悬停舒展）；左键撕出单 Activity、右键/`Alt`+左键整条平移 Detached Blob、桌面任意两个胶囊间靠近拉桥与无缝合体；按分组持久化有序 Placement（持久化线程）；覆盖显示器的渲染窗口、覆盖工作区的输入窗口与按簇交换链，实测回填 ADR-0010。
-- DirectWrite 文本、图像、Fluent 图标字形、进度与环。
+- DirectWrite 文本、图像、系统图标字形、进度与环。
 - 用 Rust 硬编码的假 Activity 与假 Alert（含各打扰等级与 Channel 策略组合）驱动全部状态（尚无插件）。
 
 退出条件：视觉规格中的每一条状态转场（含 2.6 拖动脱离与融合、2.7 附着展开与迁移、2.8 Alert 等级；全屏相关条目以模拟 Hidden 上下文验证）都可复现，且与规格数值一致（设计 + QA 共同验收）；core 测试覆盖弹簧、布局、两层仲裁与抢占、迁移身份匹配、液桥状态与 Placement 钳制；16 个 Detached Blob 同时运动时 UI 线程 p99 < 2 ms，全部静止后 0 帧。
@@ -56,10 +56,10 @@
 
 ## Phase 5 — 分发
 
-- 首发 [Windows 11 x64 ZIP](distribution.md)：带版本及签名的宿主、动态 LuaJIT、VC++ 运行库、第三方许可和完整性清单。默认不带插件，可通过 `-Plugins` 附带本地签名包。整包升级或回退，用户数据单独保留。
+- 首发 [Windows x64 ZIP](distribution.md)：带版本及签名的宿主、动态 LuaJIT、VC++ 运行库、第三方许可和完整性清单。默认不带插件，可通过 `-Plugins` 附带本地签名包。整包升级或回退，用户数据单独保留。
 - [插件商店](design/updates-and-store.md#插件安装与更新)与[发布 CLI](design/plugin-publishing.md#打包与发布)：启动检查、逐项或批量更新，可开启同签自动更新。与双击本地包导入共用安装流程，原子替换安装记录后立即热重载。
 
-退出条件：在干净 Windows 11 环境中通过签名与完整性校验、加载全部随包组件、升级与回退演练，并完成[桌面验收](qa-checklist.md)。
+退出条件：在干净 Windows 11 和 Windows 10 22H2 环境中通过签名与完整性校验、加载全部随包组件、升级与回退演练，并完成[桌面验收](qa-checklist.md)。
 
 ## 暂不做
 

@@ -658,7 +658,7 @@ impl Canvas {
     }
 }
 
-/// A resolved Segoe Fluent Icons glyph, shared by Views and offline plugin identity.
+/// 视图和离线插件标识共用的系统图标码位。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SymbolId(char);
 

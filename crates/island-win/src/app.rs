@@ -27,7 +27,6 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::{
-            DirectComposition::DCompositionWaitForCompositorClock,
             Dxgi::*,
             Gdi::{ClientToScreen, HMONITOR},
         },
@@ -90,6 +89,7 @@ struct App {
     tracker: monitor::Tracker,
     renderer: Option<Renderer>,
     _power: Option<DisplayPower>,
+    display_off: bool,
     render_window: Window,
     input_window: Window,
     target: HMONITOR,
@@ -168,6 +168,7 @@ impl App {
             tracker: monitor::Tracker::default(),
             renderer: None,
             _power: None,
+            display_off: false,
             render_window,
             input_window,
             target,
@@ -378,6 +379,9 @@ impl App {
 
     fn environment(&mut self, msg: &MSG, now: Duration) -> Result<(), Error> {
         let reason = msg.wParam.0 as u32;
+        if reason == WM_POWERBROADCAST && msg.lParam.0 != 0 {
+            self.display_off = msg.lParam.0 < 0;
+        }
         if !self.testing() {
             match reduced_motion() {
                 Ok(reduced) => self.stage.handle(Input::ReducedMotion(reduced), now),
@@ -1423,13 +1427,18 @@ fn run_app<F: FnMut(StageEvent)>(
             app.transient_failed(error, start.elapsed());
             dispatch(&mut app.stage);
         }
-        if app.surfaces().any(App::needs_clock) {
-            // SAFETY: Wait only while an animation or device rebuild is active.
-            let status = unsafe { DCompositionWaitForCompositorClock(None, INFINITE) };
+        // 直切文字等单帧更新不需要动画时钟，熄屏时也要留到亮屏再提交。
+        if (!probing && app.display_off) || app.surfaces().any(App::needs_clock) {
+            let status = if app.display_off {
+                0
+            } else {
+                wait_for_frame(app.display.hz)
+            };
             if !app.messages(&rx, start, &mut dispatch)? {
                 break;
             }
-            if status == STATUS_GRAPHICS_PRESENT_OCCLUDED.0 as u32 {
+            // Win10 要在消费消息后再判断熄屏，避免错过刚到达的亮屏通知。
+            if app.display_off || status == STATUS_GRAPHICS_PRESENT_OCCLUDED.0 as u32 {
                 #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
                 if probing {
                     if !offscreen {
@@ -1438,7 +1447,8 @@ fn run_app<F: FnMut(StageEvent)>(
                     }
                     std::thread::sleep(Duration::from_secs_f64(1. / f64::from(app.display.hz)));
                 }
-                if !probing && !app.settle_occluded_hidden() {
+                // 熄屏覆盖所有窗口，主岛已隐藏时也不能让临时岛单独空转。
+                if !probing && (app.display_off || !app.settle_occluded_hidden()) {
                     previous = None;
                     wait(
                         rx.event(),

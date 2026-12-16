@@ -1,6 +1,6 @@
 # NodeLane Island 插件 API
 
-Windows 11 x64 · LuaJIT 2.1（Lua 5.1 语义）· 内核 API 1 · 原生 ABI 2
+Windows 11 / Windows 10 22H2 x64 · LuaJIT 2.1（Lua 5.1 语义）· 内核 API 1 · 原生 ABI 2
 
 插件声明内容和动作，用户选择显示策略，宿主负责布局和动效。
 

@@ -7,7 +7,7 @@
 ---@alias IslandHandle lightuserdata|ffi.cdata*|integer
 ---@alias IslandTextStyle "label"|"metric"|"title"|"subtitle"|"kpi"|"caption"
 ---@alias IslandTransition "numeric"|"fade"|"none"
----A semantic symbol or a single UTF-8 glyph from Segoe Fluent Icons.
+---优先使用语义名；单个字形需同时适用于 Segoe Fluent Icons 和 Segoe MDL2 Assets。
 ---@alias IslandSymbolName string
 ---| "Timer"
 ---| "Clock"

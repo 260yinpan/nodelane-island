@@ -1144,8 +1144,7 @@ fn shaped_numeric_width_tolerates_padding_round_trip_and_icons_use_their_glyph_b
     let timer = SymbolId::parse("Timer").unwrap().glyph();
     let glyph = timer.encode_utf16(&mut [0; 2]).to_vec();
     let (icon, _) = layouts.layout(&timer.to_string(), text::Face::Icon(18.), f32::MAX, 1)?;
-    // SAFETY: Reference the same Fluent face and actual PUA character using an
-    // unmodified DirectWrite line, then center its natural baseline in 18 DIP.
+    // SAFETY: 用当前系统的图标字体和实际码位独立排版，核对 18 DIP 内的居中基线。
     unsafe {
         close.GetLineMetrics(Some(&mut lines), &mut count)?;
         assert!(!lines[0].isTrimmed.as_bool());
@@ -1155,7 +1154,7 @@ fn shaped_numeric_width_tolerates_padding_round_trip_and_icons_use_their_glyph_b
         assert!(lines.iter().all(|l| l.length > 0 && !l.isTrimmed.as_bool()));
         let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
         let format = factory.CreateTextFormat(
-            w!("Segoe Fluent Icons"),
+            &windows::core::HSTRING::from(crate::native::FONTS.symbol),
             None,
             DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_FONT_STYLE_NORMAL,
@@ -1169,7 +1168,7 @@ fn shaped_numeric_width_tolerates_padding_round_trip_and_icons_use_their_glyph_b
         icon.GetLineMetrics(Some(&mut lines), &mut count)?;
         assert!(
             (lines[0].baseline - expected).abs() < 0.01,
-            "Fluent baseline {} vs {expected}",
+            "icon baseline {} vs {expected}",
             lines[0].baseline
         );
     }

@@ -1,6 +1,6 @@
 # NodeLane Island：视觉与动效设计规范
 
-> **目标平台与读者**：面向 **Windows 11（Build 22000+）**（依赖 `Segoe UI Variable`、`Segoe Fluent Icons` 与合成器时钟）；面向 Rust + Win32 + DirectComposition + D3D11/Direct2D/DirectWrite 实现者，术语对齐 [GLOSSARY.md](../../GLOSSARY.md)，所有数值可直接编码。
+> **目标平台与读者**：面向 **Windows 11 和 Windows 10 22H2（Build 19045）x64**；面向 Rust + Win32 + DirectComposition + D3D11/Direct2D/DirectWrite 实现者，术语对齐 [GLOSSARY.md](../../GLOSSARY.md)，所有数值可直接编码。
 > **单位与坐标约定**：尺寸单位为 **DIP**（`px = dip × dpi / 96.0`）。[岛的缩放](preferences.md#布局与导航)默认取所在显示器的 DPI（`100%–250%` Per-Monitor DPI V2），手动时取 `dpi = 96 × scale_percent / 100`；颜色采用 sRGB `#RRGGBBAA` 与 `hsla()` 双标（按 `B8G8R8A8_UNORM` / `DXGI_ALPHA_MODE_PREMULTIPLIED` 预乘合成）；时长单位为 `ms` 或 `s`。
 > **来源声明**：文中提及的 Apple iPhone Dynamic Island 比例仅来自公开观察与社区测量，均标明**（参考值/估测）**，非 Apple 官方规范；本规范全部数值均已针对 PC 视距与鼠标操作校准。
 
@@ -97,9 +97,9 @@ Dock 锚定目标显示器工作区，默认上中。[停靠区位置](preferenc
 
 **Slot 内的栈**：默认保留间距，空间紧张时各项按理想长度等比收缩。短读数可用较高的 `layout_priority`，图标或固定动作可用 `shrink = false`，让可截断的文案先收缩。水平栈先分宽度，再按最终宽度换行，垂直栈据此分高度。`frame` 的宽高上下限包括内边距；按内容定尺寸的嵌套栈传递子项的限制，弹性项到顶后让出余量。下限总和放不下时先收紧间距，再等比收缩下限。Slot 的尺寸与边界优先，零面积内容不参与命中或键盘导航。
 
-### 1.4 字号阶梯（Segoe UI Variable / DirectWrite）
+### 1.4 字号阶梯（DirectWrite）
 
-主字体 `Segoe UI Variable`，中文回退 `Microsoft YaHei UI`（同字重映射），图标字体 `Segoe Fluent Icons`。数字型角色强制开启 OpenType `tnum`（`DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES`）消除倒计时水平抖动；DirectWrite 渲染模式统一 `D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE`（禁用 ClearType，避免透明预乘层彩边）。
+Windows 11 用 `Segoe UI Variable` 和 `Segoe Fluent Icons`，Windows 10 用 `Segoe UI` 和 `Segoe MDL2 Assets`。中文均回退 `Microsoft YaHei UI`（同字重映射），按实际字体计算基线。数字型角色强制开启 OpenType `tnum`（`DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES`）消除倒计时水平抖动；DirectWrite 渲染模式统一 `D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE`（禁用 ClearType，避免透明预乘层彩边）。
 
 | 角色 Token | 字号 (DIP) | `opsz` 轴 | `wght` 字重 | 行高 (DIP) | 字距 (em) | 特性与用途（对应 `ui.text` `style`） |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |

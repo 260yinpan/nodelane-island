@@ -1604,6 +1604,44 @@ fn repeated_device_loss_waits_for_a_future_deadline_and_resets_on_success() {
 }
 
 #[test]
+fn display_power_only_pauses_the_flush_clock_and_dim_resumes_it() -> Result<(), Error> {
+    use windows::Win32::System::{
+        Power::POWERBROADCAST_SETTING, SystemServices::GUID_SESSION_DISPLAY_STATUS,
+    };
+
+    let _desktop = init_desktop()?;
+    // 不注册真实电源通知，避免初始状态和合成事件竞争。
+    let mut app = App::on_monitor(true, primary_monitor(), IslandScale::default())?;
+    let (_tx, rx) = mailbox::channel(&app.monitor_point)?;
+    let start = Instant::now();
+    for (state, length, off) in [
+        (0, 4, true),
+        (1, 0, true),
+        (2, 4, false),
+        (0, 4, true),
+        (1, 4, false),
+    ] {
+        let setting = POWERBROADCAST_SETTING {
+            PowerSetting: GUID_SESSION_DISPLAY_STATUS,
+            DataLength: length,
+            Data: [state],
+        };
+        // SAFETY: 同线程同步派送，回调返回后消息队列不能再引用局部设置。
+        unsafe {
+            SendMessageW(
+                app.render_window.0,
+                WM_POWERBROADCAST,
+                Some(WPARAM(PBT_POWERSETTINGCHANGE as usize)),
+                Some(LPARAM((&raw const setting) as isize)),
+            );
+        }
+        assert!(app.messages(&rx, start, &mut |_| {})?);
+        assert_eq!(app.display_off, CLOCK.is_none() && off);
+    }
+    Ok(())
+}
+
+#[test]
 fn dpi_notifications_refresh_the_target_scale_despite_stale_handles_and_oversized_suggestions()
 -> Result<(), Error> {
     let _desktop = init_desktop()?;

@@ -37,7 +37,7 @@ local expanded = { size = "l", center = ui.text("观测记录"), bottom = ui.scr
 
 ## 图标
 
-`ui.symbol("Sync", { size = 16, color = "#0A84FF" })` 接受 `IslandSymbolName` 语义名或单个 Segoe Fluent Icons 字形，未知名称报错。与 `@icon`、偏好页共用符号名。
+`ui.symbol("Sync", { size = 16, color = "#0A84FF" })` 接受 `IslandSymbolName` 语义名或单个系统图标字形，未知名称报错。与 `@icon`、偏好页共用符号名。优先使用语义名；直接传字形时需确认 Win11 的 Segoe Fluent Icons 和 Win10 的 Segoe MDL2 Assets 均有该码位。
 
 `size` 为正数字号；`badge` 指定底色，封面尺寸、圆角和默认字号随呈现变化。可点击图标放进[按钮](controls.md)，提供读屏名称。
 

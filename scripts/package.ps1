@@ -35,9 +35,11 @@ function Sign-ReleaseFile($Path) {
 }
 
 function Copy-RequiredCrt($Path) {
-    $headers = & $dumpbin /nologo /headers /dependents $Path
+    $headers = & $dumpbin /nologo /headers /imports $Path
     if ($LASTEXITCODE -or !($headers -match '^\s*8664\s+.*\(x64\)')) { throw "不是 x64 PE：$Path" }
-    # 递归收齐导入表中的动态 CRT；UCRT 由 Windows 11 提供，绝不从系统目录或 PATH 拾取 DLL。
+    # 普通导入在 main 之前解析；即便只在 Win11 分支调用，也会让 Win10 无法启动。
+    if ($headers -match '\bDCompositionWaitForCompositorClock\b') { throw "静态导入了 Win11 合成器时钟：$Path" }
+    # 递归收齐导入表中的动态 CRT；UCRT 由系统提供，绝不从系统目录或 PATH 拾取 DLL。
     foreach ($line in $headers) {
         if ($line -notmatch '^\s+((?:vcruntime|msvcp|concrt|vccorlib|vcomp)\d+\w*\.dll)\s*$') { continue }
         $name = $Matches[1].ToLowerInvariant()

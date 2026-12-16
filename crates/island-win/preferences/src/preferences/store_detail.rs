@@ -293,7 +293,7 @@ fn introduction(c: Colors, text: &str) -> Div {
                     .text_color(c.secondary)
                     .child(text),
                 "    " => div()
-                    .font_family(typography::MONO)
+                    .font_family(typography::FONTS.mono)
                     .text_size(typography::CODE)
                     .rounded(radius::CONTROL)
                     .p(space::INSET)
