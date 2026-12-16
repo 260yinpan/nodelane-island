@@ -50,7 +50,7 @@ fn dock_positions_keep_the_selected_edge_and_expand_inward() {
     ] {
         let mut h = Host::new(false);
         h.input(Input::DockPosition(position));
-        let check_edge = |h: &Host| {
+        let check_edge = |h: &Host, expected_margin| {
             let r = dock_rect(h);
             let x = match position {
                 TopLeft | BottomLeft => r.x,
@@ -63,19 +63,26 @@ fn dock_positions_keep_the_selected_edge_and_expand_inward() {
             } else {
                 r.y - work.y
             };
-            near(margin, 8.);
+            near(margin, expected_margin);
         };
         h.ticks(240);
-        check_edge(&h);
+        check_edge(&h, 8.);
         h.input(Input::AutoHideDock(true));
         h.ticks(900);
-        near(dock_rect(&h).height, 8.);
-        check_edge(&h);
+        let bar = dock_rect(&h);
+        near(bar.height, 8.);
+        check_edge(&h, 0.);
+        // 贴边一整行都能唤出，内侧圆角外仍可点穿。
+        for x in [bar.x + 0.5, bar.right() - 0.5] {
+            for (y, hit) in [(bar.y + 0.5, !bottom), (bar.bottom() - 0.5, bottom)] {
+                assert_eq!(h.stage.hit_test(Point::new(x, y)).is_some(), hit);
+            }
+        }
         h.input(Input::AutoHideDock(false));
         for name in ["first", "second"] {
             h.upsert(snapshot(name, 1));
             h.ticks(180);
-            check_edge(&h);
+            check_edge(&h, 8.);
         }
         let p = h.segment_center("first");
         h.click(p);
@@ -1534,7 +1541,7 @@ fn auto_hide_waits_for_continuous_leave_and_hover_and_keeps_detached_content() {
         let bar = dock_rect(&h);
         near(bar.width, 64.);
         near(bar.height, 8.);
-        near(bar.y, dock.y);
+        near(bar.y, viewport().work.y);
         assert!(h.stage.hit_test(dock.midpoint()).is_none());
         assert_eq!(h.center(h.anchor("parked")), parked);
         assert!(h.stage.presentation(&id("parked")).is_some());
@@ -1563,10 +1570,14 @@ fn auto_hide_waits_for_continuous_leave_and_hover_and_keeps_detached_content() {
         );
         h.ticks(180);
         assert!(h.stage.arbiter().decision().expanded.is_none());
-        assert_eq!(h.stage.next_deadline(), None);
+        // 恢复后指针仍停在边缘，已在普通 Dock 外，重新计时收起。
+        near(dock_rect(&h).y, dock.y);
+        assert!(h.stage.hit_test(p).is_none());
+        assert!(h.stage.next_deadline().is_some());
         h.input(Input::Leave);
         h.ticks(900);
         assert_eq!(dock_rect(&h), bar);
+        assert_eq!(h.stage.next_deadline(), None);
         h.input(Input::AutoHideDock(false));
         h.ticks(900);
         near(dock_rect(&h).height, 34.);

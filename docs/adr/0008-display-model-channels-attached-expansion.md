@@ -75,7 +75,7 @@ Alert 可声明整条提醒的主操作 `on_click`，无需额外按钮。点击
 | 锚点层 | Dock 本身显示哪些单元 | `peek` 临时首单元、`always` 单元和活跃或临时显示的 `on_demand` 单元。按需保留更多和待阅入口，全空时为 Idle |
 | 展开层 | 全局唯一的展开位给谁 | `prominent` → 用户展开（含更多、待阅和 Transient）→ `banner` |
 
-[自动隐藏停靠区](../design/visual-and-motion.md#3-pc-交互规范)只改变 Dock 的呈现。Stage 将锚点缩成无单元的小黑条，保留仲裁结果和 Placement。任何获准显示的 Alert 都在同一次布局中恢复 Dock，不改变提醒的优先级、计时或待阅规则。
+[自动隐藏停靠区](../design/visual-and-motion.md#3-pc-交互规范)只改变 Dock 的呈现。Stage 将锚点缩成紧贴工作区顶边或底边的无单元小黑条，保留仲裁结果和 Placement。任何获准显示的 Alert 都在同一次布局中恢复 Dock，不改变提醒的优先级、计时或待阅规则。
 
 ## 附着展开与液态迁移
 

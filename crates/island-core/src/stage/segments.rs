@@ -200,7 +200,7 @@ impl<M: TextMeasurer> Stage<M> {
                 |id| !matches!(expanded, Some((Owner::Activity(owner), _)) if owner == id),
             );
         match owners.len() {
-            0 => return (Vec::new(), Size::new(96., 24.)),
+            0 => return (Vec::new(), IDLE_SIZE),
             1 => {
                 let entry =
                     selector.then(|| self.segment_plan(Owner::Overflow(anchor), Form::Selector));

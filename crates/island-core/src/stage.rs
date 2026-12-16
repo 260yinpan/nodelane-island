@@ -31,7 +31,7 @@ use crate::{
     activity::*,
     arbiter::{Arbiter, Notice, Owner, PluginPolicy, Visibility, WheelSeat},
     content::{Content, ContentPlan, DrawCommand},
-    geometry::{DockPosition, Point, Viewport, contour_gap},
+    geometry::{DockPosition, Point, Viewport, contour_gap, smoothstep},
     layout::{self, CompactKind, Layout, NodeId, Paint, TextMeasurer, ViewPath},
     motion::BoxMotion,
     placement::clamp_outside,
@@ -49,6 +49,8 @@ use std::{
 };
 
 const WHEEL_INTERVAL: Duration = Duration::from_millis(140);
+const IDLE_SIZE: Size = Size::new(96., 24.);
+const DOCK_BAR_SIZE: Size = Size::new(64., 8.);
 const DOCK_HIDE_DELAY: Duration = Duration::from_secs(3);
 const DOCK_REVEAL_DELAY: Duration = Duration::from_millis(200);
 
@@ -1055,12 +1057,21 @@ impl<M: TextMeasurer> Stage<M> {
             // 同簇共用液桥遮罩，只检查合成在整簇上方的不透明 Blob。
             let top = *c.blobs().last().expect("簇内至少有一个 Blob");
             for &i in c.blobs() {
-                let id = &self.frame.blobs[i].id;
+                let id = self.frame.blobs[i].id;
                 let b = self
                     .bodies
                     .iter_mut()
-                    .find(|b| &b.id == id)
+                    .find(|b| b.id == id)
                     .expect("frame Blob has a Body");
+                if id.dock() {
+                    // 随收窄和贴边进度压平两个角。由实际边距决定方向，换边途中自然恢复圆角。
+                    let r = b.geom.rect();
+                    let work = self.viewport.work;
+                    let bar = smoothstep(IDLE_SIZE.height, DOCK_BAR_SIZE.height, r.height);
+                    let flat = |gap| smoothstep(crate::TOP_MARGIN, 0., gap);
+                    self.frame.blobs[i].contour.flat_edge =
+                        bar * (flat(work.bottom() - r.bottom()) - flat(r.y - work.y));
+                }
                 // 只看决定光栅原点的轴，正文滚动或按钮悬停不能让整个簇切回亚像素。
                 raster_stable &= b.geom.x.is_settled()
                     && b.geom.y.is_settled()
@@ -1071,7 +1082,7 @@ impl<M: TextMeasurer> Stage<M> {
                 settled &= if concealed {
                     b.hidden.is_settled()
                 } else {
-                    b.settled() && self.content.blob_settled(id, self.now)
+                    b.settled() && self.content.blob_settled(&id, self.now)
                 };
                 // 仅刷新有可见循环的簇。外形弹簧仍能落位，保持静止吸附与交换链复用。
                 if can_cycle

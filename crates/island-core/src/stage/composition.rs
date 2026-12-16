@@ -210,9 +210,9 @@ impl<M: TextMeasurer> Stage<M> {
             let migration = attachment
                 .filter(|(.., o)| matches!(o, Owner::Activity(_)))
                 .map(|(_, t, _, o)| (o, *t));
-            // 黑条沿用 Dock 的轮廓和命中区。只撤下单元，不改变仲裁、停放位置或提醒队列。
-            let (segments, size) = if a == Anchor::Dock && self.dock_bar {
-                (Vec::new(), Size::new(64., 8.))
+            let bar = a == Anchor::Dock && self.dock_bar;
+            let (segments, size) = if bar {
+                (Vec::new(), DOCK_BAR_SIZE)
             } else {
                 self.capsule(a, self.owners(a), migration)
             };
@@ -224,6 +224,14 @@ impl<M: TextMeasurer> Stage<M> {
                 || self.dock_position.rect(viewport, size),
                 |p| Rect::around(p.center, size),
             );
+            if bar {
+                // 保留 Dock 的水平对齐，纵向贴住可交互的工作区边缘，避开任务栏。
+                rect.y = if self.dock_position.bottom() {
+                    viewport.work.bottom() - size.height
+                } else {
+                    viewport.work.y
+                };
+            }
             let center = rect.midpoint();
             let absorbed = attachment.is_some()
                 && !self.arbiter.hidden()

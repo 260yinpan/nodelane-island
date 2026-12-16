@@ -499,7 +499,8 @@ fn minimal_threshold_keeps_visible_icons_and_returns_to_full_width() -> TestResu
 
 #[test]
 fn auto_hide_draws_only_a_black_bar_until_hover() -> TestResult {
-    for scale in SCALES {
+    // 117 DPI 下黑条高 9.75 px，能检出底边按顶边取整留下的半透明缝。
+    for scale in SCALES.into_iter().chain([117. / 96.]) {
         let mut d = Desktop::new(scale, false)?;
         d.activity(
             "music",
@@ -511,28 +512,52 @@ fn auto_hide_draws_only_a_black_bar_until_hover() -> TestResult {
             },
         );
         d.settle();
-        let before = d.capture(None)?;
+        let dock = BlobId::Anchor(Anchor::Dock);
+        let restored_center = d.blob(dock).contour.center;
+        let mut frames = vec![("before", d.capture(None)?)];
         d.input(Input::AutoHideDock(true));
         d.advance(Duration::from_secs(3));
         d.settle();
-        let bar = d.capture(None)?;
-        let center = d.blob(BlobId::Anchor(Anchor::Dock)).contour.center;
-        for dx in [-27., 0., 27.] {
-            assert_eq!(
-                d.pixel(&bar, Point::new(center.x + dx, center.y)),
-                [0, 0, 0, 255]
-            );
+        let bottom = d.extent.1 as i32 - 1;
+        let span = (8. * scale).round() as i32 - 1;
+        for (position, name, edge, inner) in [
+            (
+                DockPosition::BottomCenter,
+                "bar-bottom",
+                bottom,
+                bottom - span,
+            ),
+            (DockPosition::TopCenter, "bar", 0, span),
+        ] {
+            d.input(Input::DockPosition(position));
+            d.settle();
+            let bar = d.capture(None)?;
+            let center = d.blob(dock).contour.center;
+            for dx in [-27., 0., 27.] {
+                assert_eq!(
+                    d.pixel(&bar, Point::new(center.x + dx, center.y)),
+                    [0, 0, 0, 255]
+                );
+            }
+            // 首末物理像素行与屏幕无缝衔接，反侧两角仍为圆角。
+            let left = ((center.x - 32.) * scale) as i32;
+            let right = ((center.x + 32.) * scale) as i32;
+            for x in left..right {
+                assert_eq!(pixel(&bar, x, edge), [0, 0, 0, 255]);
+            }
+            for x in [left, right - 1] {
+                assert!(pixel(&bar, x, inner)[3] < 128);
+            }
+            assert_idle(&mut d)?;
+            frames.push((name, bar));
         }
-        assert_idle(&mut d)?;
-        d.input(Input::Move(center));
+        d.input(Input::Move(d.blob(dock).contour.center));
+        d.advance(Duration::from_millis(200));
+        d.input(Input::Move(restored_center));
         d.settle();
-        let restored = d.capture(None)?;
-        assert!(d.blob(BlobId::Anchor(Anchor::Dock)).contour.blob.height >= 34.);
-        export_dpi(
-            "ISLAND_DOCK_SHOTS",
-            scale,
-            vec![("before", before), ("bar", bar), ("restored", restored)],
-        )?;
+        assert!(d.blob(dock).contour.blob.height >= 34.);
+        frames.push(("restored", d.capture(None)?));
+        export_dpi("ISLAND_DOCK_SHOTS", scale, frames)?;
     }
     Ok(())
 }

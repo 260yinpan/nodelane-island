@@ -65,7 +65,8 @@ pub(super) struct Constants {
     stack_step: [f32; 2],
     pub layers: u32,
     focus_width: f32,
-    _padding: [u32; 2],
+    flat_slot: u32,
+    flat_edge: f32,
     pub blobs: [Blob; MAX_CLUSTER_BLOBS],
     edges: [Edge; MAX_CLUSTER_BLOBS - 1],
 }
@@ -114,6 +115,11 @@ impl Constants {
             result.layers += u32::from(has_background);
             let contour = b.contour;
             let shape = contour.blob;
+            // 每簇至多一个 Dock，复用常量缓冲的两个空位即可。
+            if contour.flat_edge != 0. {
+                result.flat_slot = slot as u32;
+                result.flat_edge = contour.flat_edge;
+            }
             if b.stack_depth != 0 && b.stack_reveal != 0. {
                 // 仅一个宿主展开体。背弧沿用它的形变和透明度，不占用簇内的 Blob 或液桥。
                 let unit = scale * b.stack_reveal;
@@ -261,7 +267,13 @@ pub(super) fn raster_anchor(contour: Contour, scale: f32, settled: bool) -> (f32
     let x = contour.center.x * scale;
     let top = (contour.center.y - contour.blob.height * 0.5) * scale;
     if settled {
-        (x.round(), top.round())
+        // 黑条高度在自定义 DPI 下可能不是整数像素，贴底时应对齐底边，避免最后一行透底。
+        let anchor = if contour.flat_edge > 0. {
+            contour.blob.height * scale
+        } else {
+            0.
+        };
+        (x.round(), (top + anchor).round() - anchor)
     } else {
         (x, top)
     }

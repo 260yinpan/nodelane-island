@@ -199,11 +199,14 @@ impl Viewport {
 pub struct Contour {
     pub center: Point,
     pub blob: Blob,
+    /// 靠边圆角的压平比例：-1 为平顶，1 为平底，0 为上下对称。
+    pub flat_edge: f32,
 }
 impl Contour {
     pub fn new(rect: Rect, radius: f32, exponent: f32) -> Self {
         Self {
             center: rect.midpoint(),
+            flat_edge: 0.,
             blob: Blob {
                 width: rect.width,
                 height: rect.height,
@@ -215,16 +218,26 @@ impl Contour {
     pub fn rect(self) -> Rect {
         Rect::around(self.center, Size::new(self.blob.width, self.blob.height))
     }
+    fn shape_at(self, y: f32) -> Blob {
+        let mut shape = self.blob;
+        if (y - self.center.y) * self.flat_edge > 0. {
+            shape.radius *= 1. - self.flat_edge.abs();
+        }
+        shape
+    }
     pub fn sdf(self, p: Point) -> f32 {
-        self.blob
+        self.shape_at(p.y)
             .sdf_distance(p.x - self.center.x, p.y - self.center.y)
     }
-    /// Greatest signed distance over an axis-aligned ink rectangle. The Blob
-    /// is symmetric and its distance increases towards the outermost corner.
+    /// 墨迹矩形最远角的距离。贴边时上下圆角不同，不能只取纵向较远的一边。
     pub(crate) fn ink_distance(self, ink: Rect) -> f32 {
         let dx = (ink.x - self.center.x)
             .abs()
             .max((ink.right() - self.center.x).abs());
+        if self.flat_edge != 0. {
+            let distance = |y| self.shape_at(y).sdf_distance(dx, y - self.center.y);
+            return distance(ink.y).max(distance(ink.bottom()));
+        }
         let dy = (ink.y - self.center.y)
             .abs()
             .max((ink.bottom() - self.center.y).abs());
@@ -272,8 +285,8 @@ pub fn contour_gap(a: Contour, b: Contour) -> f32 {
             f64::from(s.exponent),
         )
     };
-    let (ax, ay, ar, an) = shape(a.blob);
-    let (bx, by, br, bn) = shape(b.blob);
+    let (ax, ay, ar, an) = shape(a.shape_at(b.center.y));
+    let (bx, by, br, bn) = shape(b.shape_at(a.center.y));
     let floor = -ax.min(ay).min(bx.min(by));
     let x = dx - (ax - ar + bx - br);
     let y = dy - (ay - ar + by - br);

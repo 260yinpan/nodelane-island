@@ -35,7 +35,7 @@
 在 Windows 桌面将 `ISLAND_DOCK_SHOTS`、`ISLAND_EXPORT_SELECTOR_FRAMES`、`ISLAND_EXPORT_INBOX_FRAMES` 分别设为截图目录，运行 `cargo test --locked -p island-win --lib -- minimal_threshold_keeps auto_hide_draws selector_readback inbox_readback --test-threads=1`。按下列项目复核多种 DPI 下的精简显示、自动隐藏、更多和待阅。
 
 - [ ] Channel 策略：常驻 Channel 设为 `off` 后不显示，同插件的 banner Alert 照常附着在 Dock 上弹出；关闭已脱离的 Channel 保留 Placement，诊断不再计为活跃
-- [ ] 「自动隐藏停靠区」默认关闭，开启并重启后，移出 3 秒缩成小黑条，悬停 200 ms 恢复，快速划过取消。六个位置对齐，拖出的插件留在原位，黑条静止零帧。关闭开关立即恢复
+- [ ] 「自动隐藏停靠区」默认关闭，开启并重启后，移出 3 秒缩成小黑条。六个位置均紧贴工作区顶边或底边，贴合处平直无亮线，内侧圆角。沿边悬停 200 ms 恢复，快速划过取消，静止指针不循环唤出。拖出的插件留在原位，黑条静止零帧。关闭开关立即恢复
 - [ ] 黑条和收起倒计时中分别触发 `peek`、`banner`、`prominent`，检查正常显示、点击、超时及待阅。最后一条结束后，鼠标仍在外面才重新计时 3 秒
 - [ ] 单击 Idle、Dock 双向滚轮及小黑条上的聚焦快捷键均能唤出按需项，Hidden 不唤出。普通展开体内吞滚轮，其他可交互锚点仍可轮换。结束导航或收起更多后按实际指针位置归还
 - [ ] 按需项变为活跃时自动进入 Dock，轮换或归还其他临时单元不影响它。停止活跃后退出；正在操作的展开体保留，离开后正常归还。菜单仍显示「设为常驻」

@@ -14,6 +14,8 @@ cbuffer Scene : register(b0) {
     float2 stack_step;
     uint layers;
     float focus_width;
+    uint flat_slot;
+    float flat_edge;
     Blob blobs[8];
     Coupling edges[7];
 };
@@ -25,7 +27,9 @@ float4 vertex(uint id : SV_VertexID) : SV_Position {
     return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
 }
 // (implicit distance, analytic gradient in physical pixel coordinates).
-float3 contour(float2 p, Blob b) {
+float3 contour(float2 p, Blob b, float edge) {
+    // 与 Contour::shape_at 一致，只收紧贴边一侧的圆角。
+    if (p.y * edge > 0) b.radius *= 1 - abs(edge);
     float2 q = abs(p) - (b.half_size - b.radius);
     float2 c = max(q, 0);
     float2 direction = sign(p);
@@ -59,7 +63,7 @@ float4 stack_arcs(float2 p, Blob b) {
         if (b.half_size.x <= 0) break;
         b.radius = min(b.radius, b.half_size.x);
         p.y -= stack_step.y;
-        float d = distance_px(contour(p,b));
+        float d = distance_px(contour(p,b,0));
         float fill = coverage(d);
         float rim = fill - coverage(d + 1);
         float3 color = b.stroke.rgb*b.bottom*rim;
@@ -72,7 +76,7 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
     // These top-level visuals are outside the cluster silhouette mask.
     if (raster_pass == FOCUS_RING) {
         Blob ring = blobs[0];
-        float d = distance_px(contour(position.xy - ring.center, ring));
+        float d = distance_px(contour(position.xy - ring.center, ring, 0));
         float alpha = coverage(abs(d) - focus_width * 0.5) * ring.opacity * ring.stroke.a;
         return float4(ring.stroke.rgb, 1) * alpha;
     }
@@ -92,7 +96,8 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
             Blob b = blobs[i];
             if (b.layer != group) continue;
             float2 p = position.xy - b.center;
-            float3 d = contour(p,b);
+            float edge = i == flat_slot ? flat_edge : 0;
+            float3 d = contour(p,b,edge);
             distances[i] = d;
             float local_d = distance_px(d);
             float individual = coverage(local_d)*b.opacity;
@@ -108,12 +113,14 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
                 }
             }
             base = individual + base*(1-individual);
-            float key = shadow(contour(p-float2(0,b.key_y),b),b.key_sigma)*b.key_alpha;
-            float contact = shadow(contour(p-float2(0,b.contact_y),b),b.contact_sigma)*b.contact_alpha;
+            float key = shadow(contour(p-float2(0,b.key_y),b,edge),b.key_sigma)*b.key_alpha;
+            float contact = shadow(contour(p-float2(0,b.contact_y),b,edge),b.contact_sigma)*b.contact_alpha;
             float s = (key + (1-key)*contact)*b.opacity;
             shade = s + shade*(1-s);
             float t = saturate(0.5 + p.y / max(2*b.half_size.y,1e-4));
             strokes[i] = b.stroke.rgb * lerp(b.stroke.a,b.bottom,t) * b.opacity;
+            // 贴合处不留亮线，侧边和朝向工作区的圆角仍保留内描边。
+            strokes[i] *= 1 - saturate(edge * d.z);
             opacities[i] = b.opacity;
             if (d.x <= nearest) {
                 nearest = d.x;

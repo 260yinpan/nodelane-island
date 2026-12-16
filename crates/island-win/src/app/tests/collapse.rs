@@ -1514,7 +1514,15 @@ fn auto_hide_and_hover_use_the_visible_region_and_sleep_when_settled() -> Result
                 assert_eq!((bar.width, bar.height), (64., 8.));
                 assert!(!in_region(s, dock.midpoint()));
                 assert!(in_region(s, bar.midpoint()));
-                mouse_message(s, WM_MOUSEMOVE, bar.midpoint());
+                let edge = Point::new(bar.midpoint().x, s.display.viewport().work.y);
+                assert!(in_region(s, edge));
+                mouse_message(s, WM_MOUSEMOVE, edge);
+            });
+            desktop.until(move |s| {
+                (s.stage.is_settled() && in_region(s, dock.midpoint())).then(|| {
+                    // 跟随恢复后的 Dock 移入，取消边缘指针留在轮廓外触发的收起计时。
+                    mouse_message(s, WM_MOUSEMOVE, dock.midpoint());
+                })
             });
             let (restored, submitted) = idle_second(desktop, false);
             assert!(restored > frames && submitted > presents);
