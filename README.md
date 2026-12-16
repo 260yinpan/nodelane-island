@@ -2,7 +2,7 @@
   <a href="https://island.nodelane.net/">
     <picture>
       <source media="(prefers-reduced-motion: no-preference)" srcset="docs/images/dock.webp">
-      <img src="docs/images/banner.webp" width="880" alt="NodeLane Island — Windows 桌面灵动岛，音乐、倒计时和天气并排显示">
+      <img src="docs/images/banner.webp" width="880" alt="NodeLane Island — Windows 11 / 10 桌面灵动岛，音乐、倒计时和天气并排显示">
     </picture>
   </a>
 </p>
