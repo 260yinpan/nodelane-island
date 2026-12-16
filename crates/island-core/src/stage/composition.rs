@@ -48,10 +48,17 @@ impl<M: TextMeasurer> Stage<M> {
         if matches!(form, Form::Overflow(_) | Form::Selector) {
             return self.more.clone();
         }
+        // 同屏换向也会交换锚点占用的轴；迁移时省略哪些 Key 同样取决于展开体的可用宽高。
+        let limits = if matches!(form, Form::Expanded(_)) || omit.is_some() {
+            self.expanded_limits()
+        } else {
+            Size::default()
+        };
         let key = LayoutKey {
             owner: owner.clone(),
             form,
             omit,
+            expanded_limits: [limits.width.to_bits(), limits.height.to_bits()],
         };
         if let Some(layout) = self.cache.get(&key) {
             return layout.clone();
@@ -81,7 +88,7 @@ impl<M: TextMeasurer> Stage<M> {
             Form::Expanded(tier) => layout::expanded_with_scroll(
                 v,
                 tier,
-                self.expanded_limits(),
+                limits,
                 &self.measurer,
                 self.content
                     .scroll()
@@ -92,9 +99,10 @@ impl<M: TextMeasurer> Stage<M> {
                 layout::compact(v, f32::from_bits(limit), kind, prune, &self.measurer)
             }
             Form::Minimal => layout::minimal(v, prune, &self.measurer),
-            Form::Vertical => layout::narrow(
+            Form::Vertical(limit) => layout::narrow(
                 v.compact_vertical.as_ref(),
                 layout::Slot::CompactVertical,
+                f32::from_bits(limit),
                 prune,
                 &self.measurer,
             ),
@@ -106,6 +114,7 @@ impl<M: TextMeasurer> Stage<M> {
                         .unwrap_or(&crate::view::View::symbol("\u{eca5}")),
                 ),
                 layout::Slot::Minimal,
+                26.,
                 prune,
                 &self.measurer,
             ),
@@ -826,6 +835,11 @@ impl<M: TextMeasurer> Stage<M> {
         handoff_at: Option<Duration>,
         open_at: Option<(BlobId, Point)>,
     ) {
+        // 强提醒必须附着在原停靠点。取消会先清除拖动，再按原屏幕重新排版。
+        if self.dock_drag.is_some() && !self.arbiter.allows_anchor_click() {
+            self.release(false);
+            return;
+        }
         // 在同一次布局里还原提醒锚点，避免提醒先附着到黑条再跳到完整 Dock。
         if self.dock_bar && (!self.auto_hide_dock || self.dock_required()) {
             self.dock_bar = false;

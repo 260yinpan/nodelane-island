@@ -1512,15 +1512,15 @@ pub fn compact(
 pub(crate) fn narrow(
     view: Option<&View>,
     slot: Slot,
+    max_height: f32,
     anchor: Option<&Layout>,
     text: &dyn TextMeasurer,
 ) -> Layout {
     let mut m = Measure::new(text, None, anchor);
     let node = m.root(view, slot, 22.);
-    let height = match (&node, slot) {
-        (Some(n), Slot::CompactVertical) => (n.max.height + 4.).clamp(26., 132.),
-        _ => 26.,
-    };
+    let height = node
+        .as_ref()
+        .map_or(26., |n| (n.max.height + 4.).clamp(26., max_height));
     let mut out = blank(Size::new(26., height), 13.);
     m.slot(
         node,
@@ -1532,7 +1532,7 @@ pub(crate) fn narrow(
 }
 
 pub fn minimal(views: &ActivityViews, anchor: Option<&Layout>, text: &dyn TextMeasurer) -> Layout {
-    narrow(views.minimal.as_ref(), Slot::Minimal, anchor, text)
+    narrow(views.minimal.as_ref(), Slot::Minimal, 26., anchor, text)
 }
 
 pub(crate) fn more(text: &dyn TextMeasurer) -> Layout {

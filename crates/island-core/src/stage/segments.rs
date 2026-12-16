@@ -7,7 +7,7 @@ struct CapsuleBudget {
 
 impl SegmentPlan {
     fn length(&self) -> f32 {
-        if self.form == Form::Vertical {
+        if matches!(self.form, Form::Vertical(_)) {
             self.layout.size.height
         } else {
             self.layout.size.width
@@ -122,13 +122,12 @@ impl<M: TextMeasurer> Stage<M> {
             form,
             rect: Rect::default(),
         };
-        if form == Form::Vertical && !visible(&plan.layout) {
+        let vertical = matches!(form, Form::Vertical(_));
+        if vertical && !visible(&plan.layout) {
             self.change_form(&mut plan, Form::Minimal);
         }
         // 从侧边撕出后，断桥前也要保留图标；显式 Minimal 预览仍只看插件提供的内容。
-        if plan.form == Form::Minimal
-            && (form == Form::Vertical || self.drag.is_some())
-            && !visible(&plan.layout)
+        if plan.form == Form::Minimal && (vertical || self.drag.is_some()) && !visible(&plan.layout)
         {
             self.change_form(&mut plan, Form::Icon);
         }
@@ -204,7 +203,7 @@ impl<M: TextMeasurer> Stage<M> {
         let entry = self.inbox_entry(anchor).map(|layout| SegmentPlan {
             owner: Owner::Inbox,
             form: if side {
-                Form::Vertical
+                Form::vertical(layout.size.height)
             } else {
                 Form::segment(false, true, layout.size.width)
             },
@@ -234,13 +233,19 @@ impl<M: TextMeasurer> Stage<M> {
         } else {
             None
         };
+        // 撕出的单元在断桥前保留原 Minimal，换向也不提前撑开。
+        let minimal = self.preview == Some(Presentation::Minimal)
+            || self
+                .drag
+                .as_ref()
+                .is_some_and(|d| anchor == Anchor::Detached(d.id) && d.minimal);
         let (mut plans, size) = if !side && owners.len() == 1 {
             self.single_compact(
-                anchor,
                 owners.pop().expect("单个单元"),
                 expanded,
                 budget.limit,
-                selector.is_some(),
+                selector.map(|_| anchor),
+                minimal,
             )
         } else {
             let peek = self.peek_origin.filter(|_| {
@@ -261,8 +266,10 @@ impl<M: TextMeasurer> Stage<M> {
                 pointed = peek.map(|origin| (origin, owners[focus].clone()));
                 let count = owners.len();
                 for (i, owner) in owners.into_iter().enumerate() {
-                    let form = if side {
-                        Form::Vertical
+                    let form = if minimal {
+                        Form::Minimal
+                    } else if side {
+                        Form::vertical(budget.limit - 8.)
                     } else {
                         Form::segment(i == 0, i + 1 == count && selector != Some(i), budget.limit)
                     };
@@ -329,19 +336,14 @@ impl<M: TextMeasurer> Stage<M> {
 
     fn single_compact(
         &mut self,
-        anchor: Anchor,
         owner: Owner,
         expanded: Option<(&Owner, ExpandedSize)>,
         budget: f32,
-        selector: bool,
+        selector: Option<Anchor>,
+        minimal: bool,
     ) -> (Vec<SegmentPlan>, Size) {
-        let entry = selector.then(|| self.segment_plan(Owner::Overflow(anchor), Form::Selector));
-        let form = if self.preview == Some(Presentation::Minimal)
-            || self
-                .drag
-                .as_ref()
-                .is_some_and(|d| anchor == Anchor::Detached(d.id) && d.minimal)
-        {
+        let entry = selector.map(|a| self.segment_plan(Owner::Overflow(a), Form::Selector));
+        let form = if minimal {
             Form::Minimal
         } else {
             // 单项仍用原 Compact 留白；先给尾部入口留位，再截断正文。
@@ -548,7 +550,7 @@ impl<M: TextMeasurer> Stage<M> {
             width -= extra;
             if !plans.iter().any(removable) {
                 // 仅剩不可折叠的单元（如 peek 和当前项），在入口以外平分空间。
-                self.share_width(plans, budget - extra, false);
+                self.share_length(plans, budget - extra, false);
                 plans.insert(i, entry);
                 return;
             }
@@ -580,22 +582,27 @@ impl<M: TextMeasurer> Stage<M> {
             (count > 0).then(|| self.segment_plan(Owner::Overflow(anchor), Form::Overflow(count)));
         let extra = entry.as_ref().map_or(0., |p| p.layout.size.width + 4.);
         if width + extra > budget {
-            self.share_width(plans, budget - extra, count == 0);
+            self.share_length(plans, budget - extra, count == 0);
         }
         plans.extend(entry);
     }
 
-    fn share_width(&mut self, plans: &mut [SegmentPlan], budget: f32, last_at_edge: bool) {
+    fn share_length(&mut self, plans: &mut [SegmentPlan], budget: f32, last_at_edge: bool) {
         let n = plans.len();
-        let minimal = plans.iter().filter(|p| p.form == Form::Minimal).count();
+        let minimal = plans
+            .iter()
+            .filter(|p| matches!(p.form, Form::Minimal | Form::Icon))
+            .count();
         if n > minimal {
+            // 焦点和已展开单元都不能折叠；扣除固定热区和间距后，按主轴重排剩余内容。
             let share = (budget - 4. - 4. * n as f32 - 26. * minimal as f32) / (n - minimal) as f32;
-            for (i, p) in plans
-                .iter_mut()
-                .enumerate()
-                .filter(|(_, p)| matches!(p.form, Form::Compact(..)))
-            {
-                self.change_form(p, Form::segment(i == 0, i + 1 == n && last_at_edge, share));
+            for (i, p) in plans.iter_mut().enumerate() {
+                let form = match p.form {
+                    Form::Compact(..) => Form::segment(i == 0, i + 1 == n && last_at_edge, share),
+                    Form::Vertical(_) => Form::vertical(share),
+                    _ => continue,
+                };
+                self.change_form(p, form);
             }
         }
     }
@@ -754,7 +761,7 @@ fn capsule_length(plans: &[SegmentPlan]) -> f32 {
 impl Form {
     pub(super) fn segment_kind(self) -> SegmentKind {
         match self {
-            Self::Compact(..) | Self::Vertical => SegmentKind::Compact,
+            Self::Compact(..) | Self::Vertical(_) => SegmentKind::Compact,
             Self::Minimal | Self::Icon => SegmentKind::Minimal,
             Self::Overflow(n) => SegmentKind::Overflow(n),
             Self::Selector => SegmentKind::Selector,
@@ -763,6 +770,10 @@ impl Form {
     }
     fn segment(first: bool, last: bool, limit: f32) -> Self {
         Self::compact(CompactKind::Segment { first, last }, limit)
+    }
+
+    fn vertical(limit: f32) -> Self {
+        Self::Vertical(limit.clamp(26., 132.).to_bits())
     }
 
     pub(super) fn compact(kind: CompactKind, limit: f32) -> Self {

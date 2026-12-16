@@ -88,11 +88,6 @@ impl<M: TextMeasurer> Stage<M> {
         for id in groups {
             self.merge_group(id, Anchor::Dock);
         }
-        if self.monitors.len() > 1 {
-            self.cache.retain(
-                |key, _| !matches!(&key.owner, Owner::Activity(id) if members.contains(id)),
-            );
-        }
         self.update_parking();
         self.publish_placements();
         self.sync(None);

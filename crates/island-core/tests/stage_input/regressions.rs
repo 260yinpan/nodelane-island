@@ -476,6 +476,29 @@ fn a_replacement_expansion_cannot_inherit_the_previous_context_click() {
 }
 
 #[test]
+fn prominent_restores_the_dock_before_attaching_and_cancels_the_drop() {
+    let mut h = Host::new(true);
+    enable_prominent(&mut h);
+    h.upsert(snapshot("resident", 1));
+    h.ticks(180);
+    let start = h.center(Anchor::Dock);
+    h.input(Input::Down(start, Gesture::Right));
+    h.input(Input::Move(Point::new(start.x + 200., start.y)));
+    assert!(h.stage.capturing());
+    h.input(alert("active", "urgent"));
+    assert!(!h.stage.pointer_captured());
+    h.input(Input::Up(Point::new(start.x + 300., start.y)));
+    h.ticks(180);
+    near(h.center(Anchor::Dock).distance(start), 0.);
+    near(h.blob(&CARD).contour.center.x, start.x);
+    assert!(
+        !h.stage
+            .drain_events()
+            .any(|e| matches!(e, StageEvent::Menu(_)))
+    );
+}
+
+#[test]
 fn prominent_cancels_a_pending_press_or_menu_on_a_detached_blob() {
     let mut h = Host::new(true);
     enable_prominent(&mut h);

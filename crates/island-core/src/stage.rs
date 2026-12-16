@@ -214,7 +214,7 @@ pub enum StageEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Form {
     Compact(CompactKind, u32),
-    Vertical,
+    Vertical(u32),
     Icon,
     Minimal,
     Overflow(usize),
@@ -227,6 +227,7 @@ struct LayoutKey {
     owner: Owner,
     form: Form,
     omit: Option<ExpandedSize>,
+    expanded_limits: [u32; 2],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -642,7 +643,6 @@ impl<M: TextMeasurer> Stage<M> {
             Input::DockPosition(position) if position != self.dock_position => {
                 let pending = self.dirty;
                 self.dock_drag = None;
-                self.cache.clear();
                 self.density_hover = None;
                 self.peek_origin = None;
                 self.dock_position = position;

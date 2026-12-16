@@ -28,6 +28,75 @@ fn vertical(name: &str, priority: u8) -> ActivitySnapshot {
     s
 }
 
+fn short_side() -> Host {
+    let mut h = Host::new(true);
+    let work = Rect::new(0., 0., 800., 240.);
+    h.input(Input::Viewport(Viewport {
+        monitor: work,
+        work,
+    }));
+    h.input(Input::DockPosition(DockPosition::RightCenter));
+    h
+}
+
+#[test]
+fn side_overflow_stays_reachable_when_focus_leaves_the_expanded_slot() {
+    let mut h = short_side();
+    for (name, priority) in [("first", 3), ("second", 2), ("last", 1)] {
+        let mut s = snapshot(name, priority);
+        s.views.compact_vertical = Some(View::symbol("Timer").frame(None, Some(128.)));
+        s.views.minimal = None;
+        h.upsert(s);
+    }
+    h.ticks(180);
+    h.click(h.segment_center("first"));
+    h.ticks(180);
+    h.input(Input::Wheel {
+        point: h.segment_center("first"),
+        delta: 120,
+    });
+    h.ticks(180);
+    let more = h.stage.segments(&DOCK).last().unwrap();
+    assert_eq!(more.kind, SegmentKind::Overflow(1));
+    let dock = h.blob(&DOCK).contour.rect();
+    assert!(dock.y >= 48. && dock.bottom() <= 232., "{dock:?}");
+    assert_eq!(
+        h.stage
+            .hit_test(more.rect.midpoint())
+            .unwrap()
+            .owner
+            .as_ref(),
+        Some(more.owner)
+    );
+}
+
+#[test]
+fn xl_reflows_after_tearing_off_a_side_dock_and_returning_without_an_upsert() {
+    let mut h = short_side();
+    let mut s = vertical("timer", 1);
+    s.views.expanded.size = island_core::activity::ExpandedSize::Xl;
+    h.upsert(s);
+    let open = |h: &mut Host| {
+        h.ticks(180);
+        h.click(h.segment_center("timer"));
+        h.ticks(180);
+        h.blob(&BlobId::Expanded(h.anchor("timer"))).contour.rect()
+    };
+    near(open(&mut h).height, 224.);
+    h.input(Input::OutsideDown);
+    h.ticks(180);
+    h.input(left_down(h.segment_center("timer")));
+    h.input(Input::Up(Point::new(400., 120.)));
+    let card = open(&mut h);
+    near(card.height, 184.);
+    near(
+        h.detached().next().unwrap().contour.rect().y,
+        card.bottom() + 6.,
+    );
+    h.input(Input::ReturnMembers(vec![id("timer")]));
+    near(open(&mut h).height, 224.);
+}
+
 #[test]
 fn side_fallback_readout_and_expansion_keep_the_other_slots_still() {
     for (pos, reduced) in [
@@ -208,24 +277,28 @@ fn dock_drag_uses_pointer_screen_for_snap_and_keeps_monitor_policy() {
 }
 
 #[test]
-fn icon_only_fallback_survives_tearing_while_the_bridge_is_connected() {
-    let mut h = Host::new(true);
-    h.input(Input::DockPosition(DockPosition::LeftCenter));
-    let mut s = snapshot("legacy", 1);
-    s.views.minimal = None;
-    s.views.plugin_icon = Some(View::symbol("Clock"));
-    h.upsert(s);
-    h.upsert(snapshot("resident", 2));
-    h.ticks(180);
-    let p = h.segment_center("legacy");
-    h.input(left_down(p));
-    h.input(Input::Move(Point::new(viewport().work.x + 41., p.y)));
-    h.ticks(180);
-    let mut found = false;
-    h.stage.draw_commands(|cmd| {
-        found |= cmd.owner == &Owner::Activity(id("legacy")) && cmd.path.slot == Slot::Minimal;
-    });
-    assert!(found);
+fn side_minimal_and_icon_survive_tearing_while_the_bridge_is_connected() {
+    let mut icon = snapshot("item", 1);
+    icon.views.minimal = None;
+    icon.views.plugin_icon = Some(View::symbol("Clock"));
+    for (s, x) in [(icon, 41.), (vertical("item", 1), 30.)] {
+        let mut h = Host::new(true);
+        h.input(Input::DockPosition(DockPosition::LeftCenter));
+        h.input(Input::MinimalThreshold(MinimalThreshold::fixed(5).unwrap()));
+        h.upsert(s);
+        h.upsert(snapshot("resident", 2));
+        h.ticks(180);
+        assert_eq!(h.segment("item").kind, SegmentKind::Minimal);
+        let p = h.segment_center("item");
+        h.input(left_down(p));
+        h.input(Input::Move(Point::new(viewport().work.x + x, p.y)));
+        h.ticks(180);
+        let mut found = false;
+        h.stage.draw_commands(|cmd| {
+            found |= cmd.owner == &Owner::Activity(id("item")) && cmd.path.slot == Slot::Minimal;
+        });
+        assert!(found, "{x}");
+    }
 }
 
 #[test]

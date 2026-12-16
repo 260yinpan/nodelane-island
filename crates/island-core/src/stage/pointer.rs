@@ -544,7 +544,6 @@ impl<M: TextMeasurer> Stage<M> {
         }
         self.dock_drag = None;
         self.last_targets.retain(|t| !t.id.dock());
-        self.cache.clear();
         self.retry_displaced();
         self.sync_parking();
         // 保存的只有边和比例；目标显示器仍由原策略决定，不让弹簧穿过屏间逻辑空隙。
@@ -795,11 +794,6 @@ impl<M: TextMeasurer> Stage<M> {
                 }
             }
             self.merge_group(drag.id, target);
-        }
-        // 跨屏拖动或融合后，展开体的可用宽高可能已改变。
-        if self.monitors.len() > 1 || drag.edge.is_some() || target.is_some() {
-            self.cache
-                .retain(|key, _| !matches!(key.form, Form::Expanded(_)) && key.omit.is_none());
         }
         self.update_parking();
         if let Some(Anchor::Detached(key)) = target

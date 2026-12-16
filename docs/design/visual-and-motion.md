@@ -31,7 +31,7 @@ Dock 锚定目标显示器工作区，默认上中。[停靠区位置](preferenc
 - **宽度预算与窄屏兜底**：
   - **Dock 最大宽 `W_dock_max`**：`min(max(320, work_area_width_dip - 288), max(168, work_area_width_dip - 64))`（常规屏幕顶边左右各留出 `144 DIP` 安全区，永不遮挡最大化 Win11 窗口右上角 `138 DIP` 的最小化/最大化/关闭三键，同时在 1080p–4K 屏上提供 `1000–1632+ DIP` 宽裕容量，可并排完整展示 10 个以上插件单元）。
   - **Detached Blob 最大宽 `W_detached_max`**：`min(max(240, work_area_width_dip - 96), max(168, work_area_width_dip - 16))`。
-  - **精简触发长度**：默认取最大可用长度，指定[工作区占比](preferences.md#布局与导航)后取其与工作区主轴长度乘占比的较小值。横排取宽度，竖排取高度（左侧扣 `16 DIP`、右侧扣 `56 DIP`）。按所在屏分别计算，三点与待阅入口一并计长。仅可用长度限制最终尺寸，顶部 Detached Blob 沿用 Dock 的标题栏安全区。
+  - **精简触发长度**：默认取最大可用长度，指定[工作区占比](preferences.md#布局与导航)后取其与工作区主轴长度乘占比的较小值。横排取宽度，竖排取高度（左侧扣 `16 DIP`、右侧扣 `56 DIP`）。按所在屏分别计算，三点与待阅入口一并计长。仅可用长度限制最终尺寸，顶部 Detached Blob 沿用 Dock 的标题栏安全区。折叠后仍放不下焦点和已展开单元时，先保留入口、精简单元与间距，再由剩余 Compact 平分可用长度。
   - **展开体窄屏兜底**：`Expanded-S/M/L` 实际宽度 `W = min(380, monitor_width_dip - 32)`，`Expanded-XL` 为 `min(480, monitor_width_dip - 32)`；单单元 `Compact` 最大宽 `min(320, work_area_width_dip - 64)`。
   - **小工作区**：沿展开方向为两侧边距、锚点和净距预留 `56 DIP`，另一轴仅留 `16 DIP`（临时岛两轴各留 `16 DIP`）。顶行扣除间距后，左右栏分别至多占 `1/4`、`1/2`，中栏允许小于 `120`。高度不足时先收紧垂直内边距至 `12`、行距至 `4`，再按余高重排正文。
 
@@ -234,7 +234,7 @@ Windows 11 用 `Segoe UI Variable` 和 `Segoe Fluent Icons`，Windows 10 用 `Se
 | 起拖与手势区分 | 位移 `≥ 4 DIP`（欧氏距离）起拖，`< 4 DIP` 松手按单击处理（静止右键打开紧凑菜单；更多提示不参与撕出，见 §3.1）：<br>① **左键拖多单元胶囊（Dock 或 `N ≥ 2` 的 Detached Blob）中的某单元** = **单独撕出该 Activity**；<br>② **左键拖单单元 Detached Blob**，或**右键拖动 / `Alt` + 左键拖动任意 Detached Blob（`N ≥ 1`）** = **整条平移该 Detached Blob**；<br>③ **左键拖仅含 `1` 个单元的 Dock** = 撕出该唯一 Activity（Dock 缩回 `Idle`） | — |
 | 拾起反馈 | 被拖 Blob `scale 1.04×`；双层阴影按 4.1 表在 `Compact` 与 `Expanded` 两档间取 `50%` 插值 | `spring.micro` |
 | 跟手 | Blob 中心 = 指针 − 按下时的抓取偏移，逐帧重定向 | `spring.drag` `0.10 s / 1.00` |
-| 整条移动 Dock | 右键或 `Alt` + 左键拖动含 Idle 的 Dock。沿用 `4 DIP` 阈值；松手按指针所在工作区最近边保存中心万分比，继续遵循目标显示器策略。Esc 或失去捕获还原，移动 Dock 不参与合体 | `spring.drag` |
+| 整条移动 Dock | 右键或 `Alt` + 左键拖动含 Idle 的 Dock。沿用 `4 DIP` 阈值；松手按指针所在工作区最近边保存中心万分比，继续遵循目标显示器策略。按 Esc、失去捕获或 `prominent` 抢占时还原，移动 Dock 不参与合体 | `spring.drag` |
 | 四边吸附 | 指针距工作区边缘 `≤ 24 DIP` 进入、`> 40 DIP` 离开，角落新边近 `> 8 DIP` 时换边。方向变化时保留抓取偏移至新轮廓内；Detached Blob 松手优先合体，其次沿吸附边避让，否则自由停放。Transient 不参与 | `spring.morph.retarget` |
 | 液态撕出单单元 | 起拖瞬间在被抓单元当前屏幕框处生成新单单元 Blob 承载该 Activity（内容层原样移交，零闪烁；若被撕单元原处于同舱 `Minimal`，在断桥或脱离松手时撑开为单单元 `Compact` 宽度并 `fade` 切换 `minimal → compact`）；原胶囊立即移除该单元并按 `0.36 s / 0.86` 平滑合拢剩余单元（Dock 变空则缩回 `Idle`） | 原胶囊 `spring.morph.merge`；成形 `spring.morph.elastic` |
 | 液桥滞回状态 | 被拖（或恢复飞行）Blob 与每个候选静止目标胶囊记录「相连 / 断开」（同一时刻至多与净距最小的一个目标胶囊相连）：断开 → 相连于 **`g ≤ 6.5 DIP`**；相连 → 断开于 **`g ≥ 12 DIP`**（拉伸中：拖动或 Placement 恢复飞行）或 `g ≥ 6.5 DIP`（松手归并飞行）。从原胶囊撕出或自 Dock 恢复飞行的新 Blob 初始与源胶囊相连 | — |

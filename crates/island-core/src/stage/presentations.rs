@@ -36,7 +36,7 @@ impl Presentations {
                     (BlobId::Expanded(_), _) => {
                         self.visible.insert(id.clone(), Presentation::Expanded);
                     }
-                    (BlobId::Anchor(_), Form::Compact(..) | Form::Vertical) => {
+                    (BlobId::Anchor(_), Form::Compact(..) | Form::Vertical(_)) => {
                         self.visible
                             .entry(id.clone())
                             .or_insert(Presentation::Compact);

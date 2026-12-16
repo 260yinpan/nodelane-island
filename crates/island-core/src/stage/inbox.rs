@@ -98,6 +98,7 @@ impl<M: TextMeasurer> Stage<M> {
             layout::narrow(
                 Some(&View::vstack(2., vec![layers, count])),
                 layout::Slot::CompactVertical,
+                132.,
                 None,
                 &self.measurer,
             )
