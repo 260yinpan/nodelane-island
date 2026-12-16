@@ -61,7 +61,7 @@ fn mailbox_switches_the_background_mouse_registration_and_drops_it_on_exit() -> 
 }
 
 // 在同一物理扫描行核对 GPU 与输入窗口的中心和宽度。
-fn check_widths(app: &App, expected: &[(POINT, usize)]) -> Result<(), Error> {
+fn check_widths(app: &App, expected: &[(POINT, usize)]) -> Result<crate::Pixels, Error> {
     let (rect, work) = app.window_bounds();
     let d = Display {
         rect,
@@ -89,6 +89,142 @@ fn check_widths(app: &App, expected: &[(POINT, usize)]) -> Result<(), Error> {
         assert!(hits.abs_diff(width) <= 1);
     }
     assert!(!app.needs_clock());
+    Ok(image)
+}
+
+#[test]
+#[ignore = "需要主屏底部任务栏两侧各有至少 184 DIP 空隙"]
+fn real_taskbar_drag_and_hit_regions() -> Result<(), Error> {
+    let _desktop = init_desktop()?;
+    let mut app = App::new(true)?;
+    let d = app.display;
+    let desktop = Desktop::load(app.target, d, app.scale)?;
+    app.apply_layout(app.target, d, Some(desktop), Duration::ZERO)?;
+    app.taskbar = Some(taskbar::Watcher::start(app.render_window.0)?);
+    let (_sender, receiver) = mailbox::channel(&app.monitor_point)?;
+    let start = Instant::now();
+    while app.gaps.is_empty() {
+        let timeout = Duration::from_secs(8)
+            .checked_sub(start.elapsed())
+            .ok_or(Error::Check("UIA taskbar snapshot timeout"))?;
+        wait(receiver.event(), Some(timeout))?;
+        app.messages(&receiver, start, &mut |_| {})?;
+    }
+    println!("taskbar: {:?}, scale={}", app.gaps, d.scale);
+    let mut now = start.elapsed();
+    let Input::Command(HostCommand::Upsert(mut item)) = activity("timer", 1) else {
+        unreachable!()
+    };
+    item.views.compact_leading = Some(View::symbol("Clock"));
+    item.views.compact_trailing = Some(View::text("25:00", TextStyle::Metric));
+    app.stage
+        .handle(Input::Command(HostCommand::Upsert(item)), now);
+    settle(&mut app.stage, &mut now);
+    let mid = (d.work.bottom + d.rect.bottom) / 2;
+    let center = (d.rect.left + d.rect.right) / 2;
+    let export = std::env::var_os("ISLAND_EXPORT_TASKBAR_FRAMES");
+    let mut frames = Vec::new();
+    for (name, x, y) in [
+        ("before", center, d.work.bottom - 20),
+        ("left", d.rect.left + 20, mid),
+        ("right", d.rect.right - 20, mid),
+        ("out", center, d.work.bottom - 100),
+    ] {
+        let down = d.screen(app.stage.frame().blobs[0].contour.center);
+        for (msg, p) in [
+            (WM_RBUTTONDOWN, down),
+            (WM_MOUSEMOVE, POINT { x, y }),
+            (WM_RBUTTONUP, POINT { x, y }),
+            (WM_MOUSELEAVE, POINT { x, y }),
+        ] {
+            app.pointer_message(&mouse_screen(&app, msg, p), now)?;
+        }
+        app.messages(&receiver, start, &mut |_| {})?;
+        settle(&mut app.stage, &mut now);
+        app.draw(false, now)?;
+        let dock = d.screen(app.stage.frame().blobs[0].contour.center);
+        println!(
+            "{name}: {dock:?}, slot={:?}, clock={}",
+            app.stage.taskbar_slot(),
+            app.needs_clock()
+        );
+        assert_eq!(dock.y >= d.work.bottom, y == mid);
+        if y == mid {
+            assert_eq!(dock.x < center, x < center);
+            app.input_window.show()?;
+            let hit = app.input_at(dock);
+            let outside = app.input_at(POINT { x: center, y: mid });
+            app.input_window.visible(false);
+            assert!(hit && !outside);
+        }
+        let pixels = check_widths(&app, &[(dock, (168. * d.scale).round() as usize)])?;
+        if export.is_some() {
+            frames.push((name, pixels));
+        }
+    }
+    if let Some(dir) = export {
+        crate::export_frames(dir.into(), frames)?;
+    }
+    Ok(())
+}
+
+fn mixed_dpi_screens() -> [Display; 2] {
+    [(0, 0, 1.), (-1200, -135, 1.5)].map(|(left, top, scale)| {
+        let rect = RECT {
+            left,
+            top,
+            right: left + 1200,
+            bottom: top + 900,
+        };
+        Display {
+            rect,
+            work: rect,
+            scale,
+            hz: 60,
+        }
+    })
+}
+
+#[test]
+fn taskbar_on_mixed_dpi_secondary_releases_hits_as_soon_as_the_gap_closes() -> Result<(), Error> {
+    let _desktop = init_desktop()?;
+    let mut app = App::new(true)?;
+    let mut now = Duration::ZERO;
+    let [primary, secondary] = mixed_dpi_screens().map(|mut d| {
+        d.work.bottom -= (48. * d.scale) as i32;
+        d
+    });
+    let desktop = Desktop::new(vec![(1, primary), (2, secondary)]);
+    app.apply_layout(app.target, secondary, Some(desktop), now)?;
+    app.stage.handle(
+        Input::DockPosition(island_core::DockPosition::TaskbarRight),
+        now,
+    );
+    app.stage.handle(activity("timer", 1), now);
+    settle(&mut app.stage, &mut now);
+    let center = POINT { x: -438, y: 729 };
+    // 托盘左侧刚好容纳 184 DIP，随后被窗口列表挤掉一个物理像素。
+    for width in [276, 275, 276] {
+        app.gaps = vec![taskbar::Gaps {
+            bounds: secondary.taskbar_bounds(),
+            left: -1200..-800,
+            right: (-300 - width)..-300,
+        }];
+        app.sync_taskbars();
+        app.advance(0., now)?;
+        app.draw(false, now)?;
+        if width == 276 {
+            check_widths(&app, &[(center, 252)])?;
+        } else {
+            assert!(app.stage.taskbar_slot().is_none());
+            let region = OwnedRegion::from_window(app.input_window.0);
+            let input = Display {
+                work: app.window_bounds().1,
+                ..secondary
+            };
+            assert!(!region.contains(center, input));
+        }
+    }
     Ok(())
 }
 
@@ -97,23 +233,11 @@ fn mixed_dpi_parking_keeps_gpu_and_hwnd_hits_on_the_drop_screen() -> Result<(), 
     let _desktop = init_desktop()?;
     let mut app = App::new(true)?;
     let mut now = Duration::ZERO;
-    let screen = |left, top, scale| Display {
-        rect: RECT {
-            left,
-            top,
-            right: left + 1200,
-            bottom: top + 900,
-        },
-        work: RECT {
-            left: left + 48,
-            top: top + 45,
-            right: left + 1200,
-            bottom: top + 900,
-        },
-        scale,
-        hz: 60,
-    };
-    let (primary, other) = (screen(0, 0, 1.), screen(-1200, -135, 1.5));
+    let [primary, other] = mixed_dpi_screens().map(|mut d| {
+        d.work.left += 48;
+        d.work.top += 45;
+        d
+    });
     let desktop = Desktop::new(vec![(1, primary), (2, other)]);
     let main = app.target;
     app.apply_layout(main, primary, Some(desktop), now)?;

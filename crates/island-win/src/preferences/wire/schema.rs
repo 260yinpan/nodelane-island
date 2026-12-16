@@ -214,7 +214,9 @@ variants!(
     BottomRight,
     LeftCenter,
     RightCenter,
-    Custom { edge, offset }
+    Custom { edge, offset },
+    TaskbarLeft,
+    TaskbarRight
 );
 variants!(island_core::DockEdge, Top, Bottom, Left, Right);
 variants!(ReducedMotionPolicy, System, Reduced, Full);

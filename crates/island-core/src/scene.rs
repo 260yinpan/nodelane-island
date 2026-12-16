@@ -233,6 +233,7 @@ pub(crate) struct Body {
     /// Dock 簇沿停靠边法向移入，Detached Blob 原地淡入。
     pub reveal_offset: f32,
     pub reveal_side: bool,
+    pub taskbar_slot: Option<Rect>,
     pub nudge: Spring,
     pub micro: Preset,
     pub presence: Presence,
@@ -285,6 +286,7 @@ impl Body {
             hidden: Spring::new(1.),
             reveal_offset: 0.,
             reveal_side: false,
+            taskbar_slot: None,
             nudge: Spring::new(0.),
             micro: Preset::MICRO,
             presence: Presence::Live,
@@ -313,13 +315,25 @@ impl Body {
             &mut center.y
         };
         *normal -= (1. - visibility) * self.reveal_offset;
-        if reduced {
-            (center, 1., 1.)
+        let (mut sx, mut sy) = if reduced {
+            (1., 1.)
         } else {
             center.x += self.nudge.value;
             let s = self.scale.value * mix(0.88, 1., visibility);
-            (center, s * self.scale_x.value, s)
+            (s * self.scale_x.value, s)
+        };
+        // 在滚轮位移、显隐和弹簧回弹之后约束实际轮廓，墨迹、单元与命中共用同一变换。
+        if let Some(r) = self.taskbar_slot.filter(|r| self.geom.y.target >= r.y) {
+            let w = self.geom.width.value.max(1.);
+            let h = self.geom.height.value.max(1.);
+            sx = sx.min(r.width / w);
+            sy = sy.min(r.height / h);
+            let dx = w * sx * 0.5;
+            let dy = h * sy * 0.5;
+            center.x = center.x.max(r.x + dx).min(r.right() - dx);
+            center.y = center.y.max(r.y + dy).min(r.bottom() - dy);
         }
+        (center, sx, sy)
     }
 
     pub fn contour(&self, reduced: bool) -> Contour {

@@ -2,18 +2,17 @@ use super::*;
 use island_core::{
     DockEdge, DockPosition, MinimalThreshold,
     activity::Presentation,
+    geometry::Taskbar,
     stage::{MenuAction, NavigationKey},
 };
 
-fn dock_drop(h: &mut Host) -> (DockEdge, u16) {
+fn dock_drop(h: &mut Host) -> DockPosition {
     let mut events = h.stage.drain_events();
-    let Some(StageEvent::Menu(MenuAction::DockPosition(DockPosition::Custom { edge, offset }))) =
-        events.next()
-    else {
-        panic!("Dock 松手应保存边和比例");
+    let Some(StageEvent::Menu(MenuAction::DockPosition(position))) = events.next() else {
+        panic!("Dock 松手应保存停靠位置");
     };
     assert!(events.next().is_none());
-    (edge, offset)
+    position
 }
 
 fn vertical(name: &str, priority: u8) -> ActivitySnapshot {
@@ -204,9 +203,175 @@ fn dock_whole_drag_saves_on_release_only_and_cancel_restores_idle() {
         h.input(Input::Up(p));
         h.ticks(180);
         assert!(!h.stage.menu_open());
-        assert_eq!(dock_drop(&mut h), (edge, offset));
+        assert_eq!(dock_drop(&mut h), DockPosition::Custom { edge, offset });
         assert_eq!(h.detached().count(), 0);
     }
+}
+
+fn taskbar(left_width: f32) -> Vec<Taskbar> {
+    vec![Taskbar {
+        bounds: Rect::new(-320., 1032., 1920., 48.),
+        left: -190.0..(-190. + left_width),
+        right: 1146.0..1330.,
+    }]
+}
+
+fn crowded_taskbar(reduced: bool) -> Host {
+    let mut h = Host::new(reduced);
+    h.stage.set_taskbars(taskbar(184.));
+    for name in ["one", "two", "three", "four", "five", "six", "seven"] {
+        h.upsert(snapshot(name, 1));
+    }
+    h
+}
+
+#[test]
+fn taskbar_preview_commit_cancellation_and_drag_out_are_distinct() {
+    let mut h = Host::new(false);
+    h.stage.set_taskbars(taskbar(510.));
+    h.ticks(180);
+    let left = Point::new(-270., 1050.);
+    let right = Point::new(1500., 1060.);
+    h.input(Input::Down(h.center(Anchor::Dock), Gesture::Right));
+    h.input(Input::Move(left));
+    near(h.blob(&DOCK).contour.rect().x, -182.);
+    h.ticks(180);
+    near(h.center(Anchor::Dock).y, 1056.);
+    assert_eq!(h.stage.committed_dock_position(), DockPosition::TopCenter);
+    assert!(h.stage.drain_events().next().is_none());
+    h.input(Input::Up(right));
+    h.ticks(180);
+    near(h.blob(&DOCK).contour.rect().right(), 1322.);
+    assert_eq!(dock_drop(&mut h), DockPosition::TaskbarRight);
+    h.input(Input::Down(h.center(Anchor::Dock), Gesture::AltLeft));
+    h.input(Input::Move(left));
+    near(h.blob(&DOCK).contour.rect().x, -182.);
+    h.input(Input::Key(NavigationKey::Escape));
+    near(h.blob(&DOCK).contour.rect().right(), 1322.);
+    assert!(h.stage.drain_events().next().is_none());
+    h.input(Input::Down(h.center(Anchor::Dock), Gesture::Right));
+    h.input(Input::Up(Point::new(640., 990.)));
+    assert!(h.blob(&DOCK).contour.rect().bottom() < viewport().work.bottom());
+    assert_eq!(
+        dock_drop(&mut h),
+        DockPosition::Custom {
+            edge: DockEdge::Bottom,
+            offset: 5000
+        }
+    );
+    assert!(h.stage.taskbar_slot().is_none());
+}
+
+#[test]
+fn taskbar_folds_then_retreats_and_recovers_on_the_same_side() {
+    let mut h = crowded_taskbar(true);
+    h.input(Input::DockPosition(DockPosition::TaskbarLeft));
+    h.ticks(180);
+    let r = h.blob(&DOCK).contour.rect();
+    near(r.x, -182.);
+    assert!(r.width <= 168. && r.y >= 1032.);
+    let more = h
+        .stage
+        .segments(&DOCK)
+        .find(|s| matches!(s.owner, Owner::Overflow(_)))
+        .unwrap();
+    h.click(more.rect.midpoint());
+    h.ticks(180);
+    let row = h.blob(&BlobId::Anchor(Anchor::More(0))).contour.rect();
+    assert!(row.bottom() <= 1032.);
+    near(h.blob(&DOCK).contour.rect().y - row.bottom(), 6.);
+    h.input(Input::Key(NavigationKey::Escape));
+    // 回位后测空闲帧，避免原三点位置命中新单元引发悬停反馈。
+    h.input(Input::Leave);
+    h.ticks(180);
+    h.stage.set_taskbars(taskbar(183.));
+    let fallback = h.blob(&DOCK).contour.rect();
+    near(fallback.x, -312.);
+    assert!(fallback.bottom() < 1032.);
+    h.stage.set_taskbars(taskbar(820.));
+    h.ticks(180);
+    let r = h.blob(&DOCK).contour.rect();
+    near(r.x, -182.);
+    assert!(r.width <= 480. && r.width > 168. && r.y >= 1032.);
+    let mut resized = viewport();
+    resized.work.height -= 16.;
+    h.input(Input::Viewport(resized));
+    assert!(h.blob(&DOCK).contour.rect().bottom() < resized.work.bottom());
+    h.input(Input::Viewport(viewport()));
+    assert_eq!(h.blob(&DOCK).contour.rect(), r);
+    assert_eq!(h.stage.committed_dock_position(), DockPosition::TaskbarLeft);
+    assert!(h.tick());
+    assert_eq!(h.ticks(60), 0);
+}
+
+#[test]
+fn taskbar_wheel_and_auto_hide_keep_every_frame_inside_the_hit_slot() {
+    let mut h = crowded_taskbar(false);
+    for position in [DockPosition::TaskbarLeft, DockPosition::TaskbarRight] {
+        h.input(Input::DockPosition(position));
+        let slot = h.stage.taskbar_slot().unwrap().outset(0.001);
+        let check = |h: &mut Host, ticks| {
+            for _ in 0..ticks {
+                h.tick();
+                let r = h.blob(&DOCK).contour.rect();
+                assert!(
+                    slot.contains(r.x, r.y) && slot.contains(r.right(), r.bottom()),
+                    "{r:?} outside {slot:?}"
+                );
+            }
+        };
+        check(&mut h, 180);
+        for delta in [-120, 120] {
+            let first = h.stage.segments(&DOCK).next().unwrap().owner.clone();
+            h.input(Input::Wheel {
+                point: h.center(Anchor::Dock),
+                delta,
+            });
+            check(&mut h, 180);
+            assert_ne!(h.stage.segments(&DOCK).next().unwrap().owner, &first);
+        }
+        h.input(Input::Leave);
+        h.input(Input::AutoHideDock(true));
+        check(&mut h, 600);
+        near(h.blob(&DOCK).contour.rect().width, 64.);
+        h.input(Input::Move(h.center(Anchor::Dock)));
+        check(&mut h, 210);
+        near(h.blob(&DOCK).contour.rect().height, 34.);
+        h.input(Input::AutoHideDock(false));
+        assert_eq!(h.ticks(60), 0);
+    }
+}
+
+#[test]
+fn taskbar_accepts_return_by_pointer_and_attaches_expansion_inside_work_area() {
+    let mut h = Host::new(false);
+    h.stage.set_taskbars(taskbar(184.));
+    h.input(Input::DockPosition(DockPosition::TaskbarRight));
+    h.upsert(snapshot("timer", 1));
+    h.ticks(180);
+    let p = h.center(Anchor::Dock);
+    h.input(Input::Move(p));
+    h.ticks(180);
+    assert!(h.blob(&DOCK).contour.rect().width <= 168.);
+    h.click(p);
+    h.ticks(180);
+    let card = h.blob(&CARD).contour.rect();
+    assert!(card.bottom() <= viewport().work.bottom());
+    near(h.blob(&DOCK).contour.rect().y - card.bottom(), 6.);
+    h.input(Input::OutsideDown);
+    h.ticks(180);
+    let away = Point::new(550., 640.);
+    h.begin_drag(Anchor::Dock, away);
+    h.input(Input::Up(away));
+    h.ticks(180);
+    assert_eq!(h.detached().count(), 1);
+    let target = h.center(Anchor::Dock);
+    h.begin_drag(h.anchor("timer"), target);
+    h.ticks(180);
+    h.input(Input::Up(target));
+    h.ticks(180);
+    assert_eq!(h.detached().count(), 0);
+    assert_eq!(h.anchor("timer"), Anchor::Dock);
 }
 
 #[test]
@@ -218,7 +383,7 @@ fn releasing_near_a_corner_keeps_only_the_eight_dip_switch_margin() {
         h.ticks(180);
         h.input(Input::Down(h.center(Anchor::Dock), Gesture::Right));
         h.input(Input::Up(Point::new(work.x + x, work.y + 26.)));
-        assert_eq!(dock_drop(&mut h).0, expected);
+        assert!(matches!(dock_drop(&mut h), DockPosition::Custom { edge, .. } if edge == expected));
     }
 }
 
@@ -273,7 +438,13 @@ fn dock_drag_uses_pointer_screen_for_snap_and_keeps_monitor_policy() {
     h.input(Input::Up(point));
     near(h.center(Anchor::Dock).x, a.work.x + 20.);
     near(h.center(Anchor::Dock).y, a.work.y + a.work.height * 0.35);
-    assert_eq!(dock_drop(&mut h), (DockEdge::Left, 3500));
+    assert_eq!(
+        dock_drop(&mut h),
+        DockPosition::Custom {
+            edge: DockEdge::Left,
+            offset: 3500
+        }
+    );
 }
 
 #[test]

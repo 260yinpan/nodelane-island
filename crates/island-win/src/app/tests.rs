@@ -1274,7 +1274,7 @@ fn dpi_monitor_change_keeps_both_desktop_windows_and_moves_only_the_dock() -> Re
     let _raw_mouse = monitor::raw_mouse();
     let mut app = App::new(true)?;
     let desktop = Desktop::load(app.target, app.display, app.scale)?;
-    let bounds = (desktop.rect, desktop.work);
+    let bounds = (desktop.rect, desktop.input);
     app.apply_layout(app.target, app.display, Some(desktop), Duration::ZERO)?;
     let (sender, receiver) = mailbox::channel(&app.monitor_point)?;
     assert!(monitors.len() >= 2);

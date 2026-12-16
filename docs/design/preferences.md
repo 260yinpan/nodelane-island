@@ -33,7 +33,7 @@
 
 「岛与环境 → 显示 → 停靠区位置」在屏幕示意图里按实际位置排列八个胶囊：上左、上中（默认）、上右、左侧居中、右侧居中、下左、下中、下右。点击胶囊或用方向键按行列切换。选中项填充强调色，旁边显示位置名称。拖动 Dock 后按实际位置标记并显示如「右侧 · 35%」，点击任一预设恢复。切换后立即生效，重启或换屏后保留。
 
-`config.toml` 顶层的 `dock_position` 对应值依次为 `top_left`、`top_center`、`top_right`、`left_center`、`right_center`、`bottom_left`、`bottom_center`、`bottom_right`。拖动后保存为边和中心万分比，如 `"right:3500"`（横排从左算，竖排从上算，范围 `0–10000`）。删除此项恢复上中。
+`config.toml` 顶层的 `dock_position` 对应值依次为 `top_left`、`top_center`、`top_right`、`left_center`、`right_center`、`bottom_left`、`bottom_center`、`bottom_right`。沿边拖动后保存为边和中心万分比，如 `"right:3500"`（横排从左算，竖排从上算，范围 `0–10000`）。整条拖入底部任务栏保存为 `taskbar_left` 或 `taskbar_right`，示意图在对应底角标记并显示「任务栏左侧」或「任务栏右侧」。删除此项恢复上中。
 
 在「岛与环境 → 显示 → 岛的缩放」选择「跟随系统」（默认）或固定比例（`75%–250%`，每档 `25%`）。跟随系统时，Dock、Detached Blob 和临时岛各自采用所在显示器的缩放。固定比例在所有显示器上相同，例如 Windows 设置为 `150%` 时，选 `125%` 就按 `125%` 显示。偏好窗口本身始终跟随系统。
 

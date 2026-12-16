@@ -17,6 +17,7 @@ pub mod registry;
 mod render;
 #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
 mod spike;
+mod taskbar;
 
 pub use app::run;
 pub use keyboard::HotkeyStatus;

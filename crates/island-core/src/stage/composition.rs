@@ -181,6 +181,7 @@ impl<M: TextMeasurer> Stage<M> {
     pub(super) fn snap_to_viewport(&mut self, moving: Option<Anchor>) {
         // Hidden has no visible layout, but its Blobs must also reveal on the new monitor.
         let hidden_targets = self.concealed().then(|| self.targets());
+        let slot = self.taskbar_slot();
         let targets = hidden_targets.as_deref().unwrap_or(&self.last_targets);
         self.bodies.retain_mut(|body| {
             // 只换停靠位置时，独立停放的胶囊继续自己的动画。
@@ -189,6 +190,10 @@ impl<M: TextMeasurer> Stage<M> {
             }
             if let Some(target) = targets.iter().find(|t| t.id == body.id) {
                 body.geom = BoxMotion::new(target.rect, target.radius);
+                if body.id.dock() {
+                    // 进出、换侧和空隙变化都直接定位；普通内容更新沿用同一边界。
+                    body.taskbar_slot = slot;
+                }
                 // 胶囊变窄时，同一帧就可能把单元折叠到三点入口。
                 for segment in &mut body.segments {
                     if let Some(plan) = target.segments.iter().find(|p| p.owner == segment.owner) {
@@ -268,17 +273,24 @@ impl<M: TextMeasurer> Stage<M> {
                 Anchor::Dock | Anchor::More(_) => None,
                 Anchor::Detached(id) => Some(&self.parks[&id]),
             };
-            let mut rect = park.map_or_else(
-                || self.dock_position.rect(viewport, size),
-                |p| Rect::around(p.center, size),
-            );
-            if a == Anchor::Dock && self.dock_drag.is_some() {
-                rect = self.dragged_dock(size);
-            } else if bar {
-                // 小黑条的平直一侧始终紧贴工作区，避开任务栏。
+            let moving = a == Anchor::Dock && self.dock_drag.is_some();
+            let raised = attachment.is_some() || a == Anchor::Dock && self.more_open();
+            let mut rect = match park {
+                Some(p) => Rect::around(p.center, size),
+                None if moving => self.dragged_dock(size),
+                None => self.dock_rect(viewport, size),
+            };
+            if !moving && raised && a == Anchor::Dock && rect.y >= viewport.work.bottom() {
+                // 高任务栏或 Idle 的上留白可能超过液桥连接上限，展开期间将锚点靠向工作区。
+                rect.y = rect.y.min(viewport.work.bottom() + 6.);
+            } else if !moving && bar {
+                // 小黑条贴所在区域外缘，落入任务栏后仍留在原空隙内。
                 match self.dock_position.edge() {
                     DockEdge::Top => rect.y = viewport.work.y,
-                    DockEdge::Bottom => rect.y = viewport.work.bottom() - size.height,
+                    DockEdge::Bottom => {
+                        rect.y =
+                            self.taskbar_slot().unwrap_or(viewport.work).bottom() - size.height;
+                    }
                     DockEdge::Left => rect.x = viewport.work.x,
                     DockEdge::Right => rect.x = viewport.work.right() - size.width,
                 }
@@ -291,9 +303,9 @@ impl<M: TextMeasurer> Stage<M> {
                     [only] => !self.reduced && migration.is_some() && !only.layout.has_elements(),
                     _ => false,
                 };
-            let rank = if attachment.is_some() || a == Anchor::Dock && self.more_open() {
+            let rank = if raised {
                 3
-            } else if a == Anchor::Dock && self.dock_drag.is_some() {
+            } else if moving {
                 2
             } else {
                 match park.map(|p| p.flight) {

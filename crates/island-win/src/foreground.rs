@@ -413,16 +413,22 @@ impl Watcher {
         })
     }
 
-    pub fn message(&mut self, msg: &MSG) -> bool {
+    /// 区分激活/外壳重建和纯位置通知，拖动前台窗口时不反复测量任务栏。
+    pub fn message(&mut self, msg: &MSG) -> Option<bool> {
         if msg.hwnd != self.bar.window.0 {
-            return false;
+            return None;
         }
         match msg.message {
-            CHECK => self.hooks.pending.store(false, Ordering::Release),
-            REGISTER_APPBAR => self.bar.register(),
-            _ => return false,
+            CHECK => {
+                self.hooks.pending.store(false, Ordering::Release);
+                Some(self.hooks.check_order.load(Ordering::Acquire))
+            }
+            REGISTER_APPBAR => {
+                self.bar.register();
+                Some(true)
+            }
+            _ => None,
         }
-        true
     }
 
     pub fn sample(

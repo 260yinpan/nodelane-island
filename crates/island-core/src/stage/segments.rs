@@ -194,6 +194,10 @@ impl<M: TextMeasurer> Stage<M> {
                 work.height,
                 (work.height - top - crate::TOP_MARGIN).max(52.),
             )
+        } else if anchor == Anchor::Dock
+            && let Some(slot) = self.taskbar_slot()
+        {
+            (work.width, slot.width)
         } else if matches!(anchor, Anchor::Detached(_)) && edge != Some(DockEdge::Top) {
             (work.width, viewport.detached_limit())
         } else {
@@ -306,7 +310,7 @@ impl<M: TextMeasurer> Stage<M> {
         };
         entry.rect = Rect::new(width * 0.5 - 4. - w, -13., w, 26.);
         plans.push(entry);
-        (plans, Size::new(width, 34.))
+        (plans, Size::new(width, MIN_COMPACT.height))
     }
 
     fn vertical_capsule(
@@ -331,7 +335,7 @@ impl<M: TextMeasurer> Stage<M> {
             }
         }
         // 单个 Minimal 也保留竖向胶囊的轮廓。
-        (plans, Size::new(34., length.max(52.)))
+        (plans, Size::new(MIN_COMPACT.height, length.max(52.)))
     }
 
     fn single_compact(
@@ -360,12 +364,12 @@ impl<M: TextMeasurer> Stage<M> {
             // 正文与入口的热区同高，两侧端盖各留 4 DIP，正文内容仍按单项居中。
             p.rect = Rect::new(4. - width * 0.5, -13., size.width - 8., 26.);
             entry.rect = Rect::new(p.rect.right() + 4., -13., entry.layout.size.width, 26.);
-            return (vec![p, entry], Size::new(width, 34.));
+            return (vec![p, entry], Size::new(width, MIN_COMPACT.height));
         }
         p.rect = Rect::around(Point::default(), size);
         // 预览只展示一个同舱单元，仍保留胶囊两侧各 4 DIP 的外缘。
         let capsule = if self.preview == Some(Presentation::Minimal) {
-            Size::new(size.width + 8., 34.)
+            Size::new(size.width + 8., MIN_COMPACT.height)
         } else {
             size
         };
@@ -447,7 +451,7 @@ impl<M: TextMeasurer> Stage<M> {
                 x += w;
             }
         }
-        (plans, Size::new(width, 34.))
+        (plans, Size::new(width, MIN_COMPACT.height))
     }
 
     fn omit_migrated(&mut self, p: &mut SegmentPlan, tier: ExpandedSize) {

@@ -6,6 +6,7 @@ use crate::{
 };
 
 pub const TOP_MARGIN: f32 = 8.0;
+pub(crate) const MIN_COMPACT: Size = Size::new(168., 34.);
 // 给最大化窗口的标题栏按钮留出操作区。
 pub(crate) const TITLE_HEIGHT: f32 = 48.;
 pub(crate) const TITLE_BUTTONS: f32 = 144.;
@@ -198,13 +199,64 @@ pub enum DockPosition {
         edge: DockEdge,
         offset: u16,
     },
+    TaskbarLeft,
+    TaskbarRight,
+}
+
+/// 底部任务栏与两段实测空隙，均为所在显示器的桌面 DIP 坐标。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Taskbar {
+    pub bounds: Rect,
+    pub left: std::ops::Range<f32>,
+    pub right: std::ops::Range<f32>,
+}
+
+impl Taskbar {
+    pub const MIN_WIDTH: f32 = MIN_COMPACT.width + 2. * TOP_MARGIN;
+    pub const MIN_HEIGHT: f32 = MIN_COMPACT.height;
+
+    pub(crate) fn slot(&self, position: DockPosition) -> Option<Rect> {
+        let gap = match position {
+            DockPosition::TaskbarLeft => &self.left,
+            DockPosition::TaskbarRight => &self.right,
+            _ => return None,
+        };
+        // 两端各留 8 DIP；不够一个常规 Compact 时，宁可退回同侧工作区。
+        let start = gap.start.max(self.bounds.x);
+        let end = gap.end.min(self.bounds.right());
+        // 混合缩放的副屏坐标相减可能损失最后一位，恰好预留的整槽仍应可用。
+        if end - start + (end.next_up() - end) < Self::MIN_WIDTH
+            || self.bounds.height < Self::MIN_HEIGHT
+        {
+            return None;
+        }
+        let width = (end - start - 2. * TOP_MARGIN).clamp(MIN_COMPACT.width, 480.);
+        let x = if position == DockPosition::TaskbarLeft {
+            start + TOP_MARGIN
+        } else {
+            end - TOP_MARGIN - width
+        };
+        Some(Rect::new(x, self.bounds.y, width, self.bounds.height))
+    }
 }
 
 impl DockPosition {
+    pub fn taskbar(self) -> bool {
+        matches!(self, Self::TaskbarLeft | Self::TaskbarRight)
+    }
+
+    pub(crate) fn switches_taskbar(self, next: Self) -> bool {
+        self != next && (self.taskbar() || next.taskbar())
+    }
+
     pub fn edge(self) -> DockEdge {
         match self {
             Self::TopLeft | Self::TopCenter | Self::TopRight => DockEdge::Top,
-            Self::BottomLeft | Self::BottomCenter | Self::BottomRight => DockEdge::Bottom,
+            Self::BottomLeft
+            | Self::BottomCenter
+            | Self::BottomRight
+            | Self::TaskbarLeft
+            | Self::TaskbarRight => DockEdge::Bottom,
             Self::LeftCenter => DockEdge::Left,
             Self::RightCenter => DockEdge::Right,
             Self::Custom { edge, .. } => edge,
@@ -224,8 +276,8 @@ impl DockPosition {
             TOP_MARGIN
         };
         let offset = match self {
-            Self::TopLeft | Self::BottomLeft => 0.,
-            Self::TopRight | Self::BottomRight => 1.,
+            Self::TopLeft | Self::BottomLeft | Self::TaskbarLeft => 0.,
+            Self::TopRight | Self::BottomRight | Self::TaskbarRight => 1.,
             Self::Custom { offset, .. } => f32::from(offset) / 10000.,
             _ => 0.5,
         };
@@ -237,16 +289,6 @@ impl DockPosition {
         );
         self.edge().place(viewport, center, size)
     }
-
-    // Idle 和隐藏时仍按同一侧对齐保底吸附区。
-    pub(crate) fn zone(self, viewport: Viewport) -> Rect {
-        let size = if self.edge().vertical() {
-            Size::new(34., 168.)
-        } else {
-            Size::new(168., 34.)
-        };
-        self.rect(viewport, size).outset(16.)
-    }
 }
 
 impl Viewport {
@@ -256,7 +298,7 @@ impl Viewport {
     pub fn dock_limit(self) -> f32 {
         (self.work.width - 2. * TITLE_BUTTONS)
             .max(320.)
-            .min((self.work.width - 64.).max(168.))
+            .min((self.work.width - 64.).max(MIN_COMPACT.width))
     }
     pub(crate) fn title_inset(self) -> f32 {
         ((self.work.width - self.dock_limit()) * 0.5).max(TOP_MARGIN)
@@ -264,11 +306,11 @@ impl Viewport {
     pub fn detached_limit(self) -> f32 {
         (self.work.width - 96.)
             .max(240.)
-            .min((self.work.width - 16.).max(168.))
+            .min((self.work.width - 16.).max(MIN_COMPACT.width))
     }
     /// Minimum attraction zone while the Dock is Idle or hidden.
     pub fn dock_zone(self) -> Rect {
-        DockPosition::default().zone(self)
+        DockPosition::default().rect(self, MIN_COMPACT).outset(16.)
     }
     pub fn placement(self, p: Point) -> Placement {
         Placement::clamped(
@@ -316,6 +358,12 @@ impl Viewport {
 
     pub fn attached_rect(self, anchor: Rect, cx: f32, size: Size, absorbed: bool) -> Rect {
         let x = Self::align_attachment(anchor.x, anchor.width, cx, size.width);
+        if anchor.y >= self.work.bottom() {
+            // 任务栏内的锚点已留出液桥间距，正文贴工作区下沿，不能再多扣 8 DIP。
+            let mut rect = self.fit_rect(x, self.work.bottom(), size);
+            rect.y = self.work.bottom().min(anchor.y - 6.) - size.height;
+            return rect;
+        }
         let below = anchor.bottom() + 6.;
         let y = if absorbed {
             anchor.y

@@ -5,6 +5,7 @@ mod packages;
 mod schema;
 
 use config::Config;
+pub use config::dock_position_to_toml;
 pub(crate) use config::validate_edits;
 use island_core::{
     DockPosition, HotkeyConfig, IslandScale, MinimalThreshold, MonitorPolicy,

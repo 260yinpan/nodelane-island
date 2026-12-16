@@ -1,7 +1,7 @@
 use crate::native::{Desktop, Display, Projection, Window};
 use island_core::{
     geometry::{Contour, Point},
-    scene::{Cluster, Frame, MAX_CLUSTER_BLOBS},
+    scene::{Anchor, BlobId, Cluster, Frame, MAX_CLUSTER_BLOBS},
     view::Rect,
 };
 use std::mem::ManuallyDrop;
@@ -268,6 +268,7 @@ pub(crate) struct InputRegion {
     rows: Vec<RECT>,
     installed: Option<Vec<RECT>>,
     menu: Option<Contour>,
+    slot: Option<Rect>,
 }
 
 impl InputRegion {
@@ -276,7 +277,7 @@ impl InputRegion {
     }
 
     pub fn update(&mut self, window: &Window, d: Display, frame: &Frame) -> Result<bool> {
-        self.update_with_menu(window, d, None, frame, None)
+        self.update_with_menu(window, d, None, frame, None, None)
     }
 
     pub fn update_with_menu(
@@ -286,11 +287,13 @@ impl InputRegion {
         desktop: Option<&Desktop>,
         frame: &Frame,
         menu: Option<Contour>,
+        slot: Option<Rect>,
     ) -> Result<bool> {
         let project =
             |x| desktop.map_or_else(|| Projection::input(d), |desk| desk.project(x, true));
         let mut changed = self.installed.is_none()
             || self.menu != menu
+            || self.slot != slot
             || self.parts.len() != frame.clusters.len();
         self.parts
             .resize_with(frame.clusters.len(), Default::default);
@@ -306,12 +309,24 @@ impl InputRegion {
             return Ok(false);
         }
         self.menu = menu;
+        self.slot = slot;
         self.rows.clear();
         for (_, part) in &self.parts {
             self.rows.extend_from_slice(part);
         }
         if let Some(c) = menu {
             contour_rows(project(c.center.x), c, &mut self.rows);
+        }
+        // 只有停靠区本体能越过工作区，液桥、展开体和拖动中的其他胶囊不能拦截任务栏。
+        if let Some(slot) = slot
+            && let Some(b) = frame
+                .blobs
+                .iter()
+                .find(|b| b.interactive && b.id == BlobId::Anchor(Anchor::Dock))
+        {
+            let mut d = project(slot.midpoint().x);
+            d.clip = Some(client_rect(d, slot));
+            contour_rows(d, b.contour, &mut self.rows);
         }
         merge_rows(&mut self.rows);
         // 亚像素变化、重叠或簇重排都可能不改变最终像素；避免 USER32 重算鼠标归属。

@@ -326,6 +326,14 @@ impl Display {
         self
     }
 
+    // 底部任务栏候选区。占位请求和 UIA 快照须匹配同一段物理像素。
+    pub(crate) fn taskbar_bounds(self) -> RECT {
+        RECT {
+            top: self.work.bottom,
+            ..self.rect
+        }
+    }
+
     #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
     pub fn extent(self) -> (u32, u32) {
         (

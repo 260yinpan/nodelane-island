@@ -10,6 +10,7 @@ use crate::{
     native::*,
     region::InputRegion,
     render::{Renderer, TextLayouts, device_loss},
+    taskbar,
 };
 use island_core::{
     HotkeyConfig, IslandScale, MonitorPolicy, Stage,
@@ -97,6 +98,9 @@ struct App {
     system_scale: f32,
     display: Display,
     desktop: Option<Desktop>,
+    taskbar: Option<taskbar::Watcher>,
+    gaps: Vec<taskbar::Gaps>,
+    reservation: taskbar::Reservation,
     monitor_point: Arc<Mutex<(i32, i32)>>,
     inputs: Vec<Message>,
     region: InputRegion,
@@ -176,6 +180,9 @@ impl App {
             system_scale: system.scale,
             display,
             desktop: None,
+            taskbar: None,
+            gaps: Vec::new(),
+            reservation: taskbar::Reservation::default(),
             monitor_point: Arc::new(Mutex::new((display.work.left, display.work.top))),
             inputs: Vec::new(),
             region: InputRegion::default(),
@@ -254,7 +261,7 @@ impl App {
                     .as_ref()
                     .zip(desktop)
                     .is_none_or(|(old, new)| !old.same_coordinates(new));
-        let (rect, work) = desktop.map_or((display.rect, display.work), |d| (d.rect, d.work));
+        let (rect, work) = desktop.map_or((display.rect, display.work), |d| (d.rect, d.input));
         let local = desktop.is_none();
         if rebase && self.captured.is_some() {
             self.release_capture()?;
@@ -296,6 +303,7 @@ impl App {
                 self.stage
                     .resize_desktop(d.dock(display), d.monitors(), now);
             }
+            self.sync_taskbars();
         } else if rebase {
             self.stage.move_to_monitor(display.viewport(), now);
         } else {
@@ -318,7 +326,16 @@ impl App {
     fn window_bounds(&self) -> (RECT, RECT) {
         self.desktop
             .as_ref()
-            .map_or((self.display.rect, self.display.work), |d| (d.rect, d.work))
+            .map_or((self.display.rect, self.display.work), |d| {
+                (d.rect, d.input)
+            })
+    }
+
+    fn sync_taskbars(&mut self) {
+        if let Some(d) = &self.desktop {
+            self.stage
+                .set_taskbars(self.gaps.iter().filter_map(|bar| d.taskbar(bar)).collect());
+        }
     }
 
     fn point(&self, screen: POINT) -> Point {
@@ -404,6 +421,9 @@ impl App {
     }
 
     fn environment(&mut self, msg: &MSG, now: Duration) -> Result<(), Error> {
+        if let Some(w) = &self.taskbar {
+            w.refresh();
+        }
         let reason = msg.wParam.0 as u32;
         if reason == WM_POWERBROADCAST && msg.lParam.0 != 0 {
             self.display_off = msg.lParam.0 < 0;
@@ -531,11 +551,21 @@ impl App {
             }
             let now = input_time(&msg, start);
             self.check_cursor_deadline(now)?;
-            if self.foreground.as_mut().is_some_and(|w| w.message(&msg)) {
+            if let Some(refresh) = self.foreground.as_mut().and_then(|w| w.message(&msg)) {
                 self.sample_foreground(now, None);
+                // Explorer 重启和窗口切换时复核旧订阅，弥补任务栏没有发出 UIA 事件的情况。
+                if refresh && let Some(w) = self.taskbar.as_ref().filter(|w| w.active()) {
+                    w.refresh();
+                }
             }
             if msg.hwnd == self.render_window.0 {
                 cursor_moved |= self.tracker.message(&msg);
+                if msg.message == taskbar::CHANGED
+                    && let Some(gaps) = self.taskbar.as_ref().and_then(taskbar::Watcher::take)
+                {
+                    self.gaps = gaps;
+                    self.sync_taskbars();
+                }
                 if msg.message == ENVIRONMENT
                     && let Err(error) = self.environment(&msg, now)
                 {
@@ -596,6 +626,14 @@ impl App {
         }
         self.follow_monitor(now)?;
         self.sync_hook(now)?;
+        if let Some(w) = &self.taskbar {
+            let position = self.stage.committed_dock_position();
+            self.reservation.update(position, self.display);
+            w.set_active(
+                position.taskbar()
+                    || matches!(self.captured, Some(Gesture::Right | Gesture::AltLeft)),
+            );
+        }
         dispatch(&mut self.stage);
         Ok(!rx.quitting())
     }
@@ -1158,6 +1196,7 @@ impl App {
             self.desktop.as_ref(),
             self.stage.frame(),
             self.stage.menu().map(|m| m.hit_contour()),
+            self.stage.taskbar_slot(),
         )?)
     }
 
@@ -1382,6 +1421,11 @@ pub fn run<F: FnMut(StageEvent)>(
     if !cfg!(test) && !options.probing() {
         let desktop = Desktop::load(app.target, app.display, app.scale)?;
         app.apply_layout(app.target, app.display, Some(desktop), Duration::ZERO)?;
+        app.taskbar = taskbar::Watcher::start(app.render_window.0)
+            .map_err(|error| {
+                tracing::warn!(%error, "taskbar detection unavailable");
+            })
+            .ok();
         app.foreground = Some(foreground::Watcher::start()?);
         app.sample_foreground(Duration::ZERO, None);
     }

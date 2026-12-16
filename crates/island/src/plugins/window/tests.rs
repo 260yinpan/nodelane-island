@@ -586,10 +586,17 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
         edge: island_core::DockEdge::Right,
         offset: 3500,
     };
-    services.dispatch(Request::Menu(MenuAction::DockPosition(dragged)))?;
-    until(&mut window, |s| s.environment.dock_position == dragged);
-    window.runtime.writers.config.flush()?;
-    assert_eq!(island_script::discover(&dir)?.dock_position, dragged);
+    for (position, saved) in [
+        (dragged, "right:3500"),
+        (DockPosition::TaskbarLeft, "taskbar_left"),
+        (DockPosition::TaskbarRight, "taskbar_right"),
+    ] {
+        services.dispatch(Request::Menu(MenuAction::DockPosition(position)))?;
+        until(&mut window, |s| s.environment.dock_position == position);
+        window.runtime.writers.config.flush()?;
+        let file = fs::read_to_string(&config)?.parse::<toml::Table>()?;
+        assert_eq!(file["dock_position"].as_str(), Some(saved));
+    }
     window.dispatch(Command::DockPosition(DockPosition::TopCenter))?;
     window.dispatch(Command::Scale(IslandScale::default()))?;
     window.dispatch(Command::MinimalThreshold(MinimalThreshold::default()))?;

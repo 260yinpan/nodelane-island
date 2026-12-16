@@ -9,7 +9,7 @@ use island_core::{
     prefs::{SettingKind, SettingValue, window::ChannelEdit},
     stage::{HidePolicy, WindowMode},
 };
-use island_script::{PluginSpec, setting_to_toml};
+use island_script::{PluginSpec, dock_position_to_toml, setting_to_toml};
 use island_win::{HotkeyStatus, InputSender};
 use std::sync::Arc;
 use toml::Value;
@@ -227,20 +227,7 @@ impl Runtime {
     }
 
     pub(super) fn dock_position(&self, position: DockPosition) -> Result<()> {
-        let value = match position {
-            DockPosition::TopLeft => "top_left",
-            DockPosition::TopCenter => "top_center",
-            DockPosition::TopRight => "top_right",
-            DockPosition::BottomLeft => "bottom_left",
-            DockPosition::BottomCenter => "bottom_center",
-            DockPosition::BottomRight => "bottom_right",
-            DockPosition::LeftCenter => "left_center",
-            DockPosition::RightCenter => "right_center",
-            DockPosition::Custom { edge, offset } => {
-                anyhow::ensure!(offset <= 10000, "停靠区位置超出工作区");
-                &format!("{}:{offset}", edge.name())
-            }
-        };
+        let value = dock_position_to_toml(position).context("停靠区位置超出工作区")?;
         self.submit(vec![edit(&["dock_position"], "top_center", value)])
     }
 

@@ -12,7 +12,7 @@ struct Screen {
 pub(crate) struct Desktop {
     screens: Vec<Screen>,
     pub rect: RECT,
-    pub work: RECT,
+    pub input: RECT,
 }
 
 /// 一个簇的 DIP 到窗口客户区物理像素变换。输入按相同变换反查像素中心。
@@ -124,10 +124,12 @@ impl Desktop {
                 Screen { id, display, view }
             })
             .collect();
+        // HWND 只往下延伸；真正可点击的部分仍由工作区和停靠区轮廓裁切。
+        work.bottom = rect.bottom;
         Self {
             screens,
             rect,
-            work,
+            input: work,
         }
     }
 
@@ -155,6 +157,27 @@ impl Desktop {
             .view
     }
 
+    pub fn taskbar(&self, bar: &crate::taskbar::Gaps) -> Option<island_core::geometry::Taskbar> {
+        let r = bar.bounds;
+        // 只接受与当前工作区吻合的底部任务栏。自动隐藏、竖排和过期的屏幕快照不占位。
+        let s = self
+            .screens
+            .iter()
+            .find(|s| r.top < r.bottom && r == s.display.taskbar_bounds())?;
+        let v = s.view;
+        let x = |px| v.monitor.x + (px - r.left) as f32 / s.display.scale;
+        Some(island_core::geometry::Taskbar {
+            bounds: Rect::new(
+                v.monitor.x,
+                v.work.bottom(),
+                v.monitor.width,
+                v.monitor.bottom() - v.work.bottom(),
+            ),
+            left: x(bar.left.start)..x(bar.left.end),
+            right: x(bar.right.start)..x(bar.right.end),
+        })
+    }
+
     pub fn point(&self, p: POINT) -> Point {
         let s = self
             .screens
@@ -170,13 +193,8 @@ impl Desktop {
     }
 
     pub fn project(&self, x: f32, input: bool) -> Projection {
-        // 单屏时 HWND 本身就是裁切边界。
-        if let [s] = self.screens.as_slice() {
-            return if input {
-                Projection::input(s.display)
-            } else {
-                Projection::local(s.display.scale)
-            };
+        if !input && let [s] = self.screens.as_slice() {
+            return Projection::local(s.display.scale);
         }
         // 拖动时中心可能已经越过屏幕边缘，仍按最近的逻辑工作区绘制。
         let s = self
@@ -189,7 +207,7 @@ impl Desktop {
             .expect("桌面至少有一个显示器");
         let d = s.display;
         let (origin, clip) = if input {
-            (self.work, d.work)
+            (self.input, d.work)
         } else {
             (self.rect, d.rect)
         };

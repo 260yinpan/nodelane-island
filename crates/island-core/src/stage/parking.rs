@@ -1,6 +1,73 @@
 use super::*;
 
 impl<M: TextMeasurer> Stage<M> {
+    /// 占位只跟随已提交的位置，不能在拖动预览时重排系统按钮。
+    pub fn committed_dock_position(&self) -> DockPosition {
+        self.dock_drag
+            .as_ref()
+            .map_or(self.dock_position, |d| d.original)
+    }
+
+    pub(super) fn taskbar(&self, v: Viewport) -> Option<&Taskbar> {
+        self.taskbars.iter().find(|bar| {
+            let r = bar.bounds;
+            let center = r.midpoint();
+            (r.bottom() - v.monitor.bottom()).abs() < 1.
+                && (r.y - v.work.bottom()).abs() < 1.
+                && v.monitor.contains(center.x, center.y)
+        })
+    }
+
+    pub fn taskbar_slot(&self) -> Option<Rect> {
+        if !self.dock_position.taskbar() {
+            return None;
+        }
+        self.taskbar(self.anchor_viewport(Anchor::Dock))?
+            .slot(self.dock_position)
+    }
+
+    pub fn set_taskbars(&mut self, bars: Vec<Taskbar>) {
+        if self.taskbars == bars {
+            return;
+        }
+        let old = self.taskbar_slot();
+        self.taskbars = bars;
+        if self.dock_drag.is_some()
+            && let Some(p) = self.cursor
+        {
+            self.move_dock(p);
+        }
+        if self.taskbar_slot() != old {
+            self.retry_displaced();
+            self.sync_parking();
+            // 托盘变宽、按钮增多时必须在本帧避开新控件，不能带着旧宽度弹过去。
+            self.snap_to_viewport(Some(Anchor::Dock));
+        }
+    }
+
+    pub(super) fn dock_rect(&self, viewport: Viewport, size: Size) -> Rect {
+        let Some(slot) = self.taskbar_slot().filter(|r| size.width <= r.width) else {
+            return self.dock_position.rect(viewport, size);
+        };
+        let x = if self.dock_position == DockPosition::TaskbarLeft {
+            slot.x
+        } else {
+            slot.right() - size.width
+        };
+        let y = slot.midpoint().y - size.height * 0.5;
+        Rect::new(x, y, size.width, size.height)
+    }
+
+    // Idle 和隐藏时仍按同一侧对齐保底吸附区。
+    fn idle_zone(&self) -> Rect {
+        let size = if self.dock_position.edge().vertical() {
+            Size::new(MIN_COMPACT.height, MIN_COMPACT.width)
+        } else {
+            MIN_COMPACT
+        };
+        self.dock_rect(self.viewport, size).outset(16.)
+    }
+
     // 方向属于每条胶囊；同一屏可以同时存在横排 Dock 和竖排脱离 Blob。
     pub(super) fn edge(&self, anchor: Anchor) -> Option<DockEdge> {
         match anchor {
@@ -186,7 +253,7 @@ impl<M: TextMeasurer> Stage<M> {
         self.body(&BlobId::Anchor(Anchor::Dock))
             .filter(|b| b.owner.is_some() && b.hidden.target > 0.)
             .map_or_else(
-                || self.dock_position.zone(self.viewport),
+                || self.idle_zone(),
                 |b| b.contour(self.reduced).rect().outset(16.),
             )
     }
@@ -249,10 +316,10 @@ impl<M: TextMeasurer> Stage<M> {
         self.arbiter.reconcile(self.now);
         let dock = self.owners(Anchor::Dock);
         let zone = if dock.is_empty() {
-            self.dock_position.zone(self.viewport)
+            self.idle_zone()
         } else {
             let (_, size) = self.capsule(Anchor::Dock, dock, None);
-            self.dock_position.rect(self.viewport, size).outset(16.)
+            self.dock_rect(self.viewport, size).outset(16.)
         };
         let mut resting = Vec::new();
         let mut changed = Vec::new();

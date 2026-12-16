@@ -1,7 +1,7 @@
 //! Slot-constrained View layout. All rectangles are local to the Blob's top-left.
 use crate::{
     activity::{ActivityViews, ExpandedSize, Presentation},
-    geometry::{Contour, Point},
+    geometry::{Contour, MIN_COMPACT, Point},
     view::*,
 };
 use std::{collections::HashSet, ops::Range, sync::Arc};
@@ -1452,14 +1452,15 @@ pub fn compact(
         .map_or(12., |n| edge_padding(n, false));
     let (left, right, gap, min, max, height) = match kind {
         CompactKind::Single => {
+            let height = MIN_COMPACT.height;
             let min = if anchor.is_some() || fit {
-                34.
+                height
             } else if leading.is_none() && trailing.is_none() {
                 216.
             } else {
-                168.
+                MIN_COMPACT.width
             };
-            (left, right, 20., min, max_width.min(320.), 34.)
+            (left, right, 20., min, max_width.min(320.), height)
         }
         CompactKind::Segment { first, last } => (
             if first && left == 6. { 2. } else { 8. },
@@ -1500,7 +1501,7 @@ pub fn compact(
     );
     if anchor.is_some() && !out.has_elements() {
         out.size.width = if kind == CompactKind::Single {
-            34.0f32.min(max)
+            height.min(max)
         } else {
             0.
         };

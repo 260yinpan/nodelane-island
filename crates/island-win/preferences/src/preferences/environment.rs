@@ -69,7 +69,9 @@ fn dock_position(
         .use_keyed_state("dock-focus", cx, |_, cx| options.map(|_| cx.focus_handle()))
         .read(cx)
         .clone();
-    let label = match position {
+    let (label, marker) = match position {
+        TaskbarLeft => ("任务栏左侧".to_owned(), Some(0.)),
+        TaskbarRight => ("任务栏右侧".to_owned(), Some(1.)),
         Custom { edge, offset } => {
             use island_core::DockEdge::*;
             let side = match edge {
@@ -78,9 +80,15 @@ fn dock_position(
                 Left => "左侧",
                 Right => "右侧",
             };
-            format!("{side} · {}%", (offset + 50) / 100)
+            (
+                format!("{side} · {}%", (offset + 50) / 100),
+                Some(f32::from(offset) / 10000.),
+            )
         }
-        _ => options[selected_index(&options, position)].1.to_owned(),
+        _ => (
+            options[selected_index(&options, position)].1.to_owned(),
+            None,
+        ),
     };
     let pill = |side: bool, selected: bool| {
         let ink = if selected { c.accent } else { c.secondary };
@@ -140,31 +148,26 @@ fn dock_position(
         .border(stroke::LINE)
         .border_color(c.secondary)
         .children(pills)
-        .when_some(
-            match position {
-                Custom { edge, offset } => Some((edge, f32::from(offset) / 10000.)),
-                _ => None,
-            },
-            |screen, (edge, t)| {
-                use island_core::DockEdge::*;
-                let along = |span: Pixels| {
-                    (span * t - control::DOCK_PILL.width / 2.)
-                        .clamp(space::XXS, span - control::DOCK_PILL.width - space::XXS)
-                };
-                let marker = pill(edge.vertical(), true).absolute();
-                let marker = if edge.vertical() {
-                    marker.top(along(px(80.) + space::XXS * 2.))
-                } else {
-                    marker.left(along(control::DOCK_SCREEN))
-                };
-                screen.child(match edge {
-                    Top => marker.top(space::XS),
-                    Bottom => marker.bottom(space::XS),
-                    Left => marker.left(space::XS),
-                    Right => marker.right(space::XS),
-                })
-            },
-        );
+        .when_some(marker, |screen, t| {
+            use island_core::DockEdge::*;
+            let edge = position.edge();
+            let along = |span: Pixels| {
+                (span * t - control::DOCK_PILL.width / 2.)
+                    .clamp(space::XXS, span - control::DOCK_PILL.width - space::XXS)
+            };
+            let marker = pill(edge.vertical(), true).absolute();
+            let marker = if edge.vertical() {
+                marker.top(along(px(80.) + space::XXS * 2.))
+            } else {
+                marker.left(along(control::DOCK_SCREEN))
+            };
+            screen.child(match edge {
+                Top => marker.top(space::XS),
+                Bottom => marker.bottom(space::XS),
+                Left => marker.left(space::XS),
+                Right => marker.right(space::XS),
+            })
+        });
     // 单选组默认按一维顺序切换；方向键在示意图中按行列移动，边缘不跨行。
     let screen = screen.capture_key_down(cx.listener(move |p, e: &KeyDownEvent, w, cx| {
         if locked || e.keystroke.modifiers.modified() {
@@ -624,7 +627,7 @@ impl Panel {
             .child(setting(
                 c,
                 "停靠区位置",
-                Some("点击示意图选择位置，或按住右键拖动停靠区。左右侧竖排，向屏幕内侧展开。"),
+                Some("点击示意图选择位置，或右键拖动停靠区到屏幕边缘或底部任务栏的左、右侧。"),
                 position,
             ))
             .child(divider(c))

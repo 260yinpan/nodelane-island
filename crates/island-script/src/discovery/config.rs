@@ -74,29 +74,43 @@ enum MonitorSelection {
     Foreground,
 }
 
+// 固定位置在读取与写回时共用拼写，自定义位置单独校验沿边万分比。
+const DOCK_NAMES: &[(DockPosition, &str)] = &[
+    (DockPosition::TopLeft, "top_left"),
+    (DockPosition::TopCenter, "top_center"),
+    (DockPosition::TopRight, "top_right"),
+    (DockPosition::BottomLeft, "bottom_left"),
+    (DockPosition::BottomCenter, "bottom_center"),
+    (DockPosition::BottomRight, "bottom_right"),
+    (DockPosition::LeftCenter, "left_center"),
+    (DockPosition::RightCenter, "right_center"),
+    (DockPosition::TaskbarLeft, "taskbar_left"),
+    (DockPosition::TaskbarRight, "taskbar_right"),
+];
+
+pub fn dock_position_to_toml(position: DockPosition) -> Option<Value> {
+    if let DockPosition::Custom { edge, offset } = position {
+        return (offset <= 10000).then(|| Value::String(format!("{}:{offset}", edge.name())));
+    }
+    DOCK_NAMES
+        .iter()
+        .find(|(p, _)| *p == position)
+        .map(|&(_, name)| name.into())
+}
+
 fn dock_position<'de, D: serde::Deserializer<'de>>(input: D) -> Result<DockPosition, D::Error> {
-    use DockPosition::*;
     let value = String::deserialize(input)?;
-    Ok(match value.as_str() {
-        "top_left" => TopLeft,
-        "top_center" => TopCenter,
-        "top_right" => TopRight,
-        "bottom_left" => BottomLeft,
-        "bottom_center" => BottomCenter,
-        "bottom_right" => BottomRight,
-        "left_center" => LeftCenter,
-        "right_center" => RightCenter,
-        _ => {
-            let custom = value.split_once(':').and_then(|(name, n)| {
-                let edge = island_core::DockEdge::parse(name)?;
-                let offset = n.parse::<u16>().ok()?;
-                (offset <= 10000).then_some(Custom { edge, offset })
-            });
-            custom.ok_or_else(|| {
-                serde::de::Error::custom(format!("invalid dock_position: {value}"))
-            })?
-        }
-    })
+    if let Some(&(position, _)) = DOCK_NAMES.iter().find(|(_, name)| *name == value) {
+        return Ok(position);
+    }
+    value
+        .split_once(':')
+        .and_then(|(name, n)| {
+            let edge = island_core::DockEdge::parse(name)?;
+            let offset = n.parse::<u16>().ok()?;
+            (offset <= 10000).then_some(DockPosition::Custom { edge, offset })
+        })
+        .ok_or_else(|| serde::de::Error::custom(format!("invalid dock_position: {value}")))
 }
 
 fn fixed_scale<'de, D: serde::Deserializer<'de>>(input: D) -> Result<IslandScale, D::Error> {

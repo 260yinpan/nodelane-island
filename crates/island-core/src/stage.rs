@@ -33,7 +33,9 @@ use crate::{
     activity::*,
     arbiter::{Arbiter, Notice, Owner, PluginPolicy, Visibility, WheelSeat},
     content::{Content, ContentPlan, DrawCommand},
-    geometry::{DockEdge, DockPosition, Point, Viewport, contour_gap, smoothstep},
+    geometry::{
+        DockEdge, DockPosition, MIN_COMPACT, Point, Taskbar, Viewport, contour_gap, smoothstep,
+    },
     layout::{self, CompactKind, Layout, NodeId, Paint, TextMeasurer, ViewPath},
     motion::BoxMotion,
     placement::{clamp_outside, clamp_parked},
@@ -352,6 +354,7 @@ pub struct Stage<M> {
     measurer: M,
     viewport: Viewport,
     dock_position: DockPosition,
+    taskbars: Vec<Taskbar>,
     minimal_threshold: MinimalThreshold,
     /// 主屏在首位。只有 Dock 使用 viewport；各工作区共享互不重叠的桌面 DIP 坐标。
     monitors: Vec<(u32, Viewport)>,
@@ -421,6 +424,7 @@ impl<M: TextMeasurer> Stage<M> {
             measurer,
             viewport,
             dock_position: DockPosition::default(),
+            taskbars: Vec::new(),
             minimal_threshold: MinimalThreshold::default(),
             monitors: Vec::new(),
             arbiter: Arbiter::default(),
@@ -646,6 +650,7 @@ impl<M: TextMeasurer> Stage<M> {
             Input::PruneMembers(members) => self.prune_members(members),
             Input::DockPosition(position) if position != self.dock_position => {
                 let pending = self.dirty;
+                let taskbar = self.dock_position.switches_taskbar(position);
                 self.dock_drag = None;
                 self.density_hover = None;
                 self.peek_origin = None;
@@ -658,7 +663,7 @@ impl<M: TextMeasurer> Stage<M> {
                     .blobs
                     .iter()
                     .any(|b| b.id.moves_with(Anchor::Dock));
-                if self.reduced || self.concealed() || !visible {
+                if taskbar || self.reduced || self.concealed() || !visible {
                     self.snap_to_viewport(Some(Anchor::Dock));
                     self.dirty = pending || visible || self.frame.clusters.iter().any(|c| c.dirty);
                 }
@@ -675,6 +680,7 @@ impl<M: TextMeasurer> Stage<M> {
             | Input::Scale(_)
             | Input::Hotkey(_) => {}
             Input::Viewport(viewport) => {
+                let slot = self.taskbar_slot();
                 if self.viewport.monitor.y != viewport.monitor.y {
                     // The top bleed can change even when every target stays in place.
                     for body in &mut self.bodies {
@@ -690,6 +696,10 @@ impl<M: TextMeasurer> Stage<M> {
                 }
                 self.cache.clear();
                 self.sync_parking();
+                // 工作区变化可能先于 UIA 通知到达，此时旧空隙已失效。
+                if self.taskbar_slot() != slot {
+                    self.snap_to_viewport(Some(Anchor::Dock));
+                }
             }
             Input::ReducedMotion(reduced) => {
                 self.system_reduced = reduced;
