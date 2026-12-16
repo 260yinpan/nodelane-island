@@ -1,22 +1,105 @@
-# NodeLane Island
+<p align="center">
+  <a href="https://island.nodelane.net/">
+    <picture>
+      <source media="(prefers-reduced-motion: no-preference)" srcset="docs/images/dock.webp">
+      <img src="docs/images/banner.webp" width="880" alt="NodeLane Island — Windows 11 桌面灵动岛，音乐、倒计时和天气并排显示">
+    </picture>
+  </a>
+</p>
 
-Windows 11 上的灵动岛。把天气、网速、翻译和其他插件放在桌面顶部或底部，点击展开，拖出后可以单独停放。
+<div align="center">
+  <p>
+    <a href="https://github.com/Wy2926/nodelane-island/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/Wy2926/nodelane-island?style=for-the-badge&amp;labelColor=1f2937&amp;color=3b82f6"></a>
+    <a href="https://github.com/Wy2926/nodelane-island/releases"><img alt="GitHub Downloads" src="https://img.shields.io/github/downloads/Wy2926/nodelane-island/total?style=for-the-badge&amp;labelColor=1f2937&amp;color=16a34a"></a>
+    <a href="#安装"><img alt="Windows 11 x64" src="https://img.shields.io/badge/Windows-11%20x64-0078d6?style=for-the-badge&amp;labelColor=1f2937"></a>
+    <a href="#从源码构建"><img alt="Rust" src="https://img.shields.io/badge/Rust-c85222?style=for-the-badge&amp;logo=rust&amp;logoColor=white"></a>
+    <a href="#插件开发"><img alt="LuaJIT 2.1" src="https://img.shields.io/badge/LuaJIT-2.1-3157be?style=for-the-badge&amp;labelColor=1f2937&amp;logo=lua&amp;logoColor=white"></a>
+    <a href="docs/plugin-api/index.md"><img alt="Plugin API v1" src="https://img.shields.io/badge/Plugin%20API-v1-8b5cf6?style=for-the-badge&amp;labelColor=1f2937"></a>
+  </p>
 
-**[官网下载](https://island.nodelane.net/)** · [安装与升级](docs/distribution.md) · [插件商店](https://island.nodelane.net/#plugins)
+**NodeLane Island 是 Windows 11 上的灵动岛，把音乐、计时和天气收进一条胶囊。**
 
-全新安装后首次启动，NodeLane Island 会打开「插件 → 发现」。勾选想用的插件，点击「安装所选」即可一起安装。也可以跳过或关窗，稍后点击系统托盘的黑白 **N**，再进入「插件 → 发现」。在「发现」中点击已安装插件的「打开」即可进入设置。
+点击展开，拖出单独停放，拖回就能融合。内容由插件提供，可在[插件商店](https://island.nodelane.net/#plugins)按需安装。
 
-在「岛与环境 → 显示」开启「鼠标移入时展开」，把鼠标移到停靠区或拖出的插件上即可展开。默认关闭，点击也能展开。
+[**下载**](https://github.com/Wy2926/nodelane-island/releases/latest) | [官网](https://island.nodelane.net/) | [反馈](https://github.com/Wy2926/nodelane-island/issues) | [插件开发](#插件开发) | [插件仓库](https://github.com/Wy2926/nodelane-island-plugin) | [SDK](sdk)
 
-同一页可调整缩放和停靠区位置。可选上左、上中（默认）、上右、下左、下中、下右。底部停靠时向上展开。
+</div>
 
-如果岛太宽，可在同一页将「精简触发宽度」设为「工作区的 30%」等比例。超过后，低优先级的活动会逐个精简，空间够了就停。悬停可查看完整内容。想让某个插件优先完整显示，可在「总览与停靠 → 停靠顺位」把它往前移。
+> **想做自己的插件，但不会写 Lua？** 把[示例插件](https://github.com/Wy2926/nodelane-island-plugin/blob/main/sdk/examples/my-status.lua)和 [API 参考](docs/plugin-api/index.md)发给 AI 助手，试着说：「帮我写一个 NodeLane Island 插件，每隔 45 分钟提醒我起身走动，间隔可以在设置里修改。」[如何试运行插件 →](#插件开发)
 
-安装版发现新版时会提醒一次。在「关于」点击「下载更新」，可查看进度、下载速度或取消下载。下载完成后选择「立即重启更新」，或选「退出时更新」等下次从托盘退出时安装。
+> [!WARNING]
+> 请仅从「[安装](#安装)」列出的官网或 GitHub Releases 下载并核对 SHA-256，勿使用第三方重新打包的版本。
 
-## 构建与自检
+## 界面预览
 
-在 Windows 11 x64（Build 22000+）上安装 Rustup、Visual Studio x64 C++ 工具与 Windows SDK。首次检出后在仓库根目录运行：
+点歌名展开播放控制，点气温看逐时预报。装好「划词翻译」后，选中文字，点光标旁的「译」查看译文。
+
+![插件界面：正在播放的媒体控制、天气的逐时预报、计时器的暂停与加时、划词翻译的原文和译文](docs/images/plugins.webp)
+
+把计时器拖到手边，倒计时就能单独留在桌面上。想放回去时，拖近停靠区，看到两者相连后松手。[在官网试试拖动与融合 →](https://island.nodelane.net/#liquid)
+
+## 安装
+
+**系统要求：Windows 11 x64（Build 22000 及以上）。** 安装仅对当前用户生效，无需管理员权限。
+
+1. 从[官网](https://island.nodelane.net/#get)或 [GitHub Releases](https://github.com/Wy2926/nodelane-island/releases/latest) 下载并运行 `Island-<版本>-windows-x64-setup.exe`。
+2. 全新安装后首次启动会打开「插件 → 发现」。勾选想用的插件，点击「安装所选」。也可以跳过，稍后再装。
+3. 点击系统托盘的黑白 **N**，随时打开「NodeLane Island 插件与偏好」。在「发现」中点击已安装插件的「打开」即可进入设置。
+
+![插件与偏好中的「发现」页：选择正在播放、计时器和天气，点击右下角的「安装所选」](docs/images/discover.webp)
+
+安装版发现新版时会提醒一次。在「关于」点击「下载更新」，可查看进度、速度或取消下载。完成后选择「立即重启更新」，或选「退出时更新」等下次从托盘退出时安装。详见[安装、升级与卸载](docs/distribution.md)。
+
+## 调整停靠区
+
+在「岛与环境 → 显示」调整位置、缩放和展开方式。
+
+- **停靠区位置**：默认在屏幕顶部居中。顶部和底部都可选左、中、右对齐，停靠在底部时向上展开。
+- **鼠标移入时展开**：默认点击展开。开启后，鼠标移到停靠区或拖出的插件上就能展开。
+- **自动隐藏停靠区**：默认关闭。开启后，鼠标移出 3 秒，停靠区缩成贴在屏幕边缘或任务栏内沿的小黑条。悬停 0.2 秒即可恢复，收到提醒时也会自动显示。
+- **精简触发宽度**：例如设为「工作区的 30%」，超宽时低优先级的活动会逐个收窄，悬停可查看完整内容。想让某个插件优先完整显示，可在「总览与停靠 → 停靠顺位」把它往前移。
+
+![岛与环境的显示设置：选择目标显示器、六个停靠位置、缩放比例、精简触发宽度、自动隐藏和悬停展开](docs/images/preferences.webp)
+
+点击停靠区的三点，在「[更多](docs/design/visual-and-motion.md#31-dock-按需唤出与更多)」逐行查看隐藏的活动。「[待阅](docs/design/visual-and-motion.md#32-待阅)」收纳本次运行中未经操作就超时的横幅和强提醒。
+
+## 安装与更新插件
+
+- **商店安装**：在「[插件与偏好](docs/design/preferences.md) → 插件 → 发现」搜索插件，点击「安装」。点击「插件源」可[添加或管理来源](docs/design/updates-and-store.md#插件商店)。
+- **本地安装**：在「已安装」中导入 `.island` 文件。安装版也可直接双击插件包，查看详情后确认安装。
+- **检查更新**：启动时自动检查。在「可更新」中可逐项或全部更新，搜索或筛选来源后只更新匹配项。「启动时自动更新」默认关闭，开启后从下次启动起自动更新签名公钥不变、兼容且无冲突的插件。
+
+安装记录原子替换后，新版立即生效并热重载，已停用或被安全模式隔离的插件保持原状态。替换前出错，旧版继续运行；新版初始化失败则保留新版，可在「已安装」的插件详情中查看诊断并重载。
+
+## 插件开发
+
+NodeLane Island 内置 LuaJIT 2.1。一个 `.lua` 文件就能写插件，宿主负责布局和动效。在宿主仓库根目录运行以下命令，将插件仓库放在同级目录：
+
+```powershell
+git clone https://github.com/Wy2926/nodelane-island-plugin.git ..\island-plugins
+```
+
+按[运行第一个插件](https://github.com/Wy2926/nodelane-island-plugin/blob/main/docs/guide/index.md)启动「我的状态」，把「显示文字」从「就绪」改成「忙碌」，桌面和预览会一起更新。
+
+教程假定宿主目录名为 `island`。如果使用默认克隆目录 `nodelane-island`，请将教程命令中的 `..\island` 换成 `..\nodelane-island`，并将插件仓库 `.luarc.json` 中的宿主 SDK 路径改为 `../nodelane-island/sdk/lua`。
+
+- [开发指南](https://github.com/Wy2926/nodelane-island-plugin/blob/main/docs/index.md) · [可运行示例](https://github.com/Wy2926/nodelane-island-plugin/blob/main/docs/examples/index.md) · [随包模块](https://github.com/Wy2926/nodelane-island-plugin/blob/main/docs/modules/index.md) · [打包与发布](docs/design/plugin-publishing.md#打包与发布)
+- [插件 API 参考](docs/plugin-api/index.md) · [HTTP 请求](docs/plugin-api/http.md) · [呈现模板](docs/plugin-api/views/presentation.md) · [偏好表单](docs/plugin-api/preferences/forms.md) · [Lua 声明](sdk/lua/island.d.lua) · [原生 ABI](sdk/include/island.h)
+
+仅 Debug 或启用 `dev-tools` 的构建支持 `island --dev-plugins DIR`。指定[开发目录](docs/plugin-api/runtime.md#开发目录)后，保存源码即可热重载。正式版使用 `island-cli.exe` 打包后导入。
+
+<details>
+<summary>插件兼容性与 Windows 通知</summary>
+
+插件沿用 `@api 1`。[临时岛](docs/plugin-api/publication.md#transient)和[画布循环滚动](docs/plugin-api/views/canvas.md#循环滚动)要求 `@min_host 0.2.0`。使用[全幅背景](docs/plugin-api/views/canvas.md#全幅背景)或[滚动正文](docs/plugin-api/views/content.md#滚动正文)时声明 `@min_host 0.3.0`。
+
+插件可用 [`island.notifications.watch`](docs/plugin-api/notifications.md) 接收指定应用的 Windows 通知变化。实验性监听可由插件为具体来源默认开启，在「插件 → 已安装」的插件设置中可按来源开关，不拦截系统横幅。
+
+</details>
+
+## 从源码构建
+
+本仓库包含宿主、通用 SDK 和独立的 `island-cli.exe`，可以独立构建、测试和[分发](docs/distribution.md)。在 Windows 11 x64 上安装 Rustup、Visual Studio x64 C++ 工具与 Windows SDK，首次检出后在仓库根目录运行：
 
 ```powershell
 git submodule update --init -- third_party/luajit
@@ -24,19 +107,7 @@ git submodule update --init -- third_party/luajit
 
 原地更换工具链时，先清理 `target/<profile>/build/island-luajit` 下的旧构建产物。
 
-本仓库包含宿主、通用 SDK 和独立的 `island-cli.exe`，可以独立构建、测试和[分发](docs/distribution.md)。插件开发指南、随包模块和可运行示例从 `island-plugins` 仓库的 `docs/index.md` 进入。
-
-**[插件 API 参考](docs/plugin-api/index.md)** · [HTTP 请求](docs/plugin-api/http.md) · [呈现模板](docs/plugin-api/views/presentation.md) · [偏好表单](docs/plugin-api/preferences/forms.md) · [Lua 声明](sdk/lua/island.d.lua) · [原生 ABI](sdk/include/island.h)
-
-Dock 的[更多](docs/design/visual-and-motion.md#31-dock-按需唤出与更多)逐行展示隐藏的 Activity。[待阅](docs/design/visual-and-motion.md#32-待阅)单独收纳本次运行内未操作便超时的提醒。
-
-「岛与环境 → 显示 → 自动隐藏停靠区」默认关闭。开启后，鼠标移出 3 秒，Dock 缩成贴在屏幕顶部或底部的小黑条，遇到任务栏则贴着任务栏内沿。在黑条上悬停 0.2 秒即可恢复。提醒会自动唤出 Dock，显示期间保持可见。
-
-插件沿用 `@api 1`。[临时岛](docs/plugin-api/publication.md#transient)和[画布循环滚动](docs/plugin-api/views/canvas.md#循环滚动)要求 `@min_host 0.2.0`。使用[全幅背景](docs/plugin-api/views/canvas.md#全幅背景)或[滚动正文](docs/plugin-api/views/content.md#滚动正文)时声明 `@min_host 0.3.0`。
-
-插件可用 [`island.notifications.watch`](docs/plugin-api/notifications.md) 接收指定应用的 Windows 通知变化。实验性监听可由插件为具体来源默认开启，在「插件 → 已安装」的插件设置中可按来源开关，不拦截系统横幅。
-
-## 正式宿主
+### 正式宿主
 
 ```powershell
 cargo build --release --locked -p island -p island-preferences --bin island --bin island-preferences
@@ -44,15 +115,7 @@ cargo build --release --locked -p island -p island-preferences --bin island --bi
 
 `island.exe` 支持无参数启动、`--stats`（帧统计覆盖层）或传入一个本机 `.island` 文件的绝对路径。同目录放置 `lua51.dll` 和同一构建的 `island-preferences.exe`。后者仅在打开偏好时启动，关窗退出。
 
-## 安装与更新插件
-
 正式模式只按安装记录加载受管插件。发行包默认不带插件；发行方可通过 [`-Plugins`](docs/distribution.md#构建输入) 随附本地签名包，仅首次导入，卸载后不会自动装回。
-
-在「[NodeLane Island 插件与偏好](docs/design/preferences.md) → 插件」管理[插件源](docs/design/updates-and-store.md#插件商店)。可在「已安装」导入本地 `.island`，安装版也可直接双击文件，查看详情后确认安装。
-
-启动时自动检查已安装插件。在「可更新」可逐项或全部更新；搜索或筛选来源后只更新匹配项。「启动时自动更新」默认关闭，开启后从下次启动起自动更新签名公钥不变、兼容且无冲突的插件。
-
-安装记录原子替换后，新版立即生效并热重载，停用或 Safe Mode 状态保留。替换前出错会显示原因，旧版继续运行；新版初始化失败则保留新版，可在「已安装」的插件详情查看诊断并重载。
 
 ## 本地开发与 CI
 
@@ -70,8 +133,6 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 cargo tree --locked --workspace -e normal --depth 1 --no-dedupe
 ```
-
-仅 Debug 或 `dev-tools` 构建支持 `island --dev-plugins DIR`。指定[开发目录](docs/plugin-api/runtime.md)后保存即热重载。打包与发布见 [island-cli.exe](docs/design/plugin-publishing.md#打包与发布)。
 
 默认测试在 Windows 桌面会话中直接启动 `island.exe`：`desktop` 检查真实绘制、Placement 恢复与静止零帧，`plugins` 用隔离的 AppData 检查插件加载、Presentation 回调、热重载和卸载。两项都无需另加 feature。另见 [GPUI 偏好窗口测试与截图](docs/qa-checklist.md#nodelane-island-插件与偏好)。
 
