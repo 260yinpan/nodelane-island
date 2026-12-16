@@ -1,15 +1,27 @@
 //! Named kernel objects and interruptible event waits.
 
 use crate::Error;
-use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
+use std::{
+    ffi::OsString,
+    os::windows::{
+        ffi::OsStringExt,
+        io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
+    },
+    path::PathBuf,
+};
 use windows::{
     Win32::{
-        Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_FAILED, WAIT_OBJECT_0},
+        Foundation::{
+            ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        },
         System::Threading::{
-            CreateEventW, CreateMutexW, INFINITE, SetEvent, WaitForMultipleObjects,
+            CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, GetExitCodeProcess, INFINITE,
+            OpenEventW, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, SYNCHRONIZATION_SYNCHRONIZE, SetEvent,
+            WaitForMultipleObjects, WaitForSingleObject,
         },
     },
-    core::{HSTRING, PCWSTR},
+    core::{HSTRING, Owned, PCWSTR, PWSTR},
 };
 
 fn object_name(name: &str) -> Result<HSTRING, Error> {
@@ -35,6 +47,68 @@ pub fn create_named_mutex(name: &str) -> Result<Option<OwnedHandle>, Error> {
 }
 
 pub struct Event(OwnedHandle);
+
+/// 与安装程序使用相同的就绪握手。持有原进程句柄，不能在等待期间按 PID 重新查找。
+pub struct UpdateHost {
+    process: Owned<HANDLE>,
+    ready: Owned<HANDLE>,
+    pub executable: PathBuf,
+}
+
+impl UpdateHost {
+    pub fn open(id: &str) -> Result<Self, Error> {
+        let Some((pid, attempt)) = id.split_once('.') else {
+            return Err(Error::Check("无效的更新请求"));
+        };
+        let pid = pid.parse().map_err(|_| Error::Check("无效的宿主进程"))?;
+        if attempt.parse::<u128>().is_err() || pid == std::process::id() {
+            return Err(Error::Check("无效的更新请求"));
+        }
+        let name = object_name(&format!(r"Local\Island.Update.{id}"))?;
+        let mut path = vec![0; 32768];
+        let mut len = path.len() as u32;
+        // SAFETY: 只打开现存对象，各句柄由 Owned 独占；缓冲区容量以 UTF-16 单元计。
+        unsafe {
+            let ready = Owned::new(OpenEventW(
+                EVENT_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE,
+                false,
+                &name,
+            )?);
+            let process = Owned::new(OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                false,
+                pid,
+            )?);
+            QueryFullProcessImageNameW(
+                *process,
+                PROCESS_NAME_WIN32,
+                PWSTR(path.as_mut_ptr()),
+                &mut len,
+            )?;
+            Ok(Self {
+                process,
+                ready,
+                executable: OsString::from_wide(&path[..len as usize]).into(),
+            })
+        }
+    }
+
+    pub fn wait_for_exit(self) -> Result<(), Error> {
+        let mut code = 0;
+        // SAFETY: 两个句柄持有到本次等待结束。宿主须消费信号并正常退出，超时迟到的交接作废。
+        unsafe {
+            SetEvent(*self.ready)?;
+            if WaitForSingleObject(*self.process, 30_000) != WAIT_OBJECT_0 {
+                return Err(Error::Check("等待宿主退出超时"));
+            }
+            GetExitCodeProcess(*self.process, &mut code)?;
+            if code != 0 || WaitForSingleObject(*self.ready, 0) != WAIT_TIMEOUT {
+                return Err(Error::Check("宿主未正常完成更新交接"));
+            }
+        }
+        Ok(())
+    }
+}
 
 impl AsHandle for Event {
     fn as_handle(&self) -> BorrowedHandle<'_> {

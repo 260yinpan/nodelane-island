@@ -34,7 +34,7 @@ pub(super) fn encode(files: &Files) -> Result<Vec<u8>, Error> {
 }
 
 pub(super) fn read_package(bytes: &[u8]) -> Result<Files, Error> {
-    read(bytes, 16, MAX_PACKAGE + 6 * MIB, |name| {
+    read(bytes, MAX_PACKAGE, 16, MAX_PACKAGE + 6 * MIB, |name| {
         Ok(match name {
             PLUGIN_ZIP => MAX_PACKAGE,
             ICON | README => MIB,
@@ -51,7 +51,7 @@ pub(super) fn read_package(bytes: &[u8]) -> Result<Files, Error> {
 }
 
 pub(super) fn read_plugin(bytes: &[u8]) -> Result<Files, Error> {
-    read(bytes, MAX_ENTRIES, MAX_EXPANDED, |name| {
+    read(bytes, MAX_PACKAGE, MAX_ENTRIES, MAX_EXPANDED, |name| {
         Ok(if name == ENTRY {
             MAX_SCRIPT
         } else {
@@ -60,14 +60,26 @@ pub(super) fn read_plugin(bytes: &[u8]) -> Result<Files, Error> {
     })
 }
 
+/// 宿主整包复用插件的路径、别名、链接、重复条目和展开量检查；发行文件白名单由更新器核对。
+pub fn read_distribution(bytes: &[u8]) -> Result<Files, Error> {
+    read(bytes, 128 * MIB, MAX_ENTRIES, 256 * MIB, |name| {
+        Ok(if name == "manifest.json" {
+            MAX_MANIFEST
+        } else {
+            MAX_EXPANDED
+        })
+    })
+}
+
 fn read(
     bytes: &[u8],
+    max_bytes: u64,
     max_entries: usize,
     mut budget: u64,
     limit: impl Fn(&str) -> Result<u64, Error>,
 ) -> Result<Files, Error> {
-    if bytes.len() as u64 > MAX_PACKAGE {
-        return Err(Error::Invalid("插件包超过 64 MiB"));
+    if bytes.len() as u64 > max_bytes {
+        return Err(Error::Invalid("ZIP 超过大小限制"));
     }
     // 先只读目录尾，避免恶意条目数触发完整索引的大量预分配。
     let count = ZipIterable::try_new(Cursor::new(bytes), Default::default())?.len();

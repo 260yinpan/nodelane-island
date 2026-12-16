@@ -2,10 +2,10 @@ use std::{env, error::Error, fs, path::PathBuf, process::Command};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let binary = env!("CARGO_PKG_NAME");
-    let dir = if binary == "island" {
-        "."
+    let (dir, binaries): (_, &[_]) = if binary == "island" {
+        (".", &[binary, "island-updater"])
     } else {
-        "../../island"
+        ("../../island", &[binary])
     };
     println!("cargo::rerun-if-changed={dir}/island.rc");
     println!("cargo::rerun-if-changed={dir}/island.ico");
@@ -14,12 +14,20 @@ fn main() -> Result<(), Box<dyn Error>> {
     let major = env!("CARGO_PKG_VERSION_MAJOR").parse::<u16>()?;
     let minor = env!("CARGO_PKG_VERSION_MINOR").parse::<u16>()?;
     let patch = env!("CARGO_PKG_VERSION_PATCH").parse::<u16>()?;
-    let resource = include_str!("island.rc")
-        .replace("@BINARY@", binary)
+    let template = include_str!("island.rc")
         .replace("@NUMERIC_VERSION@", &format!("{major},{minor},{patch},0"))
         .replace("@VERSION@", env!("CARGO_PKG_VERSION"));
-    fs::write(out.join("island.rc"), resource)?;
     fs::write(out.join("island.ico"), include_bytes!("island.ico"))?;
+    for name in binaries {
+        fs::write(
+            out.join(format!("{name}.rc")),
+            template.replace("@BINARY@", name),
+        )?;
+        println!(
+            "cargo::rustc-link-arg-bin={name}={}",
+            out.join(format!("{name}.res")).display()
+        );
+    }
 
     // 普通终端没有开发者命令行的 PATH；SDK 也可能安装在非系统盘。
     let status = Command::new("powershell.exe")
@@ -31,17 +39,15 @@ fn main() -> Result<(), Box<dyn Error>> {
             $kits = Get-ItemPropertyValue 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots' KitsRoot10
             $rc = Get-Item (Join-Path $kits 'bin\*\x64\rc.exe') |
                 Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
-            & $rc.FullName /nologo island.rc
-            exit $LASTEXITCODE
+            foreach ($file in Get-ChildItem -Filter '*.rc') {
+                & $rc.FullName /nologo $file.Name
+                if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            }
             "#,
         )
         .status()?;
     if !status.success() {
         return Err(format!("Windows SDK rc.exe failed ({status})").into());
     }
-    println!(
-        "cargo::rustc-link-arg-bin={binary}={}",
-        out.join("island.res").display()
-    );
     Ok(())
 }

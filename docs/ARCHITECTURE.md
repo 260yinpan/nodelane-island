@@ -31,6 +31,7 @@ crates/
                   输入与命中测试 · 显示器/DPI/全屏检测 · 偏好进程通信与同源离屏预览
     preferences/  island-preferences.exe：GPUI 窗口、系统文件选择器、预览栅格化
   island/         宿主：组装、托盘、NodeLane Island 插件与偏好、商店、配置、Placement 持久化、单实例、日志
+                  ZIP 更新程序 island-updater.exe：交接、逐文件更新和中断恢复
                   独立作者工具 island-cli.exe：登录、打包、发布与源端下架
 sdk/
   lua/               LuaLS 类型声明（含 island/http.d.lua）、呈现与表单模块
@@ -162,7 +163,7 @@ core 的 Arbiter 根据发布内容、待阅记录、Channel 策略、Detached �
 | `%APPDATA%\Island\config.toml` | 全局设置、顶层 [plugin_sources](design/updates-and-store.md#插件商店)（缺省预填官方源，接受空数组）、[notification_sources](plugin-api/notifications.md)（缺省用具体来源声明的默认值，空数组关闭）、`[plugins.<id>]`（`enabled`/`priority`）、`[plugins.<id>.channels.<channel>]` Channel 策略覆盖与 `[plugins.<id>.settings]` 设置覆盖 |
 | `island.exe` 同级 `plugins\` | 发行方通过 `-Plugins` 选配的 `.island`，只用于初次导入 |
 | `%LOCALAPPDATA%\Island\packages\` | 受管插件文件与安装记录 `index.toml`。仅 `current` 保存签名公钥；卸载后记录只保留 ID 标记、代次和退役清单 |
-| `%LOCALAPPDATA%\Island\updates\` | 用户主动下载并校验的[宿主安装包](design/updates-and-store.md#应用升级)，安装后可删除 |
+| `%LOCALAPPDATA%\Island\updates\` | 用户主动下载并校验的[宿主更新包](design/updates-and-store.md#应用升级)及 ZIP 更新程序运行副本，更新完成后可删除 |
 | `%LOCALAPPDATA%\Island\logs\` | `island.log` 与上一轮 `.1`，各最多 4 MiB。写线程接收最多 512 条、每条正文最多 16 KiB；不可写时保留插件内存诊断，在「关于 → 诊断与文件」提示，不影响启动或 Safe Mode 归因 |
 | `%LOCALAPPDATA%\Island\state\` | Safe Mode 标记、`placement.toml`（Detached Blob 的 Placement）、`credential-cleanup.toml`（正常退出时尚待清理的凭据槽与版本）及最近自报 Priority 等运行态缓存 |
 | `%LOCALAPPDATA%\Island\shadow\` | 原生 DLL 影子拷贝 |

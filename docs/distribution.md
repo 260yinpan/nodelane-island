@@ -8,7 +8,7 @@ Windows 11 与 Windows 10 22H2（Build 19045）共用同一份 x64 安装程序�
 
 全新安装默认开启开机自启，可在「岛与环境 → 登录时启动」关闭。安装程序不覆盖同名启动项，覆盖安装和应用内更新沿用已有选择。
 
-应用内更新仅安装版提供。在「关于」点击「下载更新」，可查看进度、速度或取消下载。切换页面或关闭偏好窗口后下载仍会继续。安装包验证通过后，点击岛上的提醒可回到「关于」选择安装时间：
+安装版与[免安装版（ZIP）](#免安装版zip)共用更新入口。在「关于」点击「下载更新」，可查看进度、速度或取消下载。切换页面或关闭偏好窗口后下载仍会继续。更新包验证通过后，点击岛上的提醒可回到「关于」选择更新时间：
 
 - **立即重启更新**：按 Windows 提示操作，安装完成后自动重启应用。
 - **退出时更新**：继续使用，等从托盘退出 NodeLane Island 时安装，安装后保持关闭。退出前可以取消安排或改为立即重启。只关闭偏好窗口不会安装。
@@ -41,6 +41,12 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\package.
 
 仅有预览编译工具时须通过 `-RuntimeCab` 传入微软正式版 VC++ 14.51.36247 x64 安装缓存中的 `vcRuntimeMinimum_amd64\cab1.cab`。脚本核对固定摘要、CAB 和 DLL 的 Microsoft 签名。发布前在临时目录测试首装、覆盖和卸载，按[升级协议](design/updates-and-store.md#应用升级)先上传安装程序和摘要，公网回读核对后再切换签名清单。
 
+## 免安装版（ZIP）
+
+下载正式的 `Island-<版本>-windows-x64.zip`，核对摘要，解压到本用户可写的本机目录，直接运行 `island.exe`。设置和插件仍保存在 AppData，与安装版共享。程序目录应避开目录联接，不得与两处 Island 用户数据目录相同或相互包含。请保留 `manifest.json` 和 `island-updater.exe`。旧 ZIP 版需要先手动换到带更新程序的正式版；`-UNSIGNED` 本地验收包不接入更新渠道。
+
+ZIP 版只下载 ZIP，更新后沿用原路径和自启设置，不创建卸载项或文件关联。更新程序按清单替换程序文件，保留同目录的其它文件。若有文件被改动、占用或与新增文件重名，按提示解决冲突后重试。更新中断时，请保留 `.island-update` 目录并重新启动 Island 完成恢复。如果提示保留了 `.island-stage-*` 目录，请先检查里面是否有更新期间被其它程序改写的文件。
+
 ## 构建 Windows x64 ZIP
 
 在 Windows 11 x64（Build 22000+）上使用 64 位 Windows PowerShell 5.1、Git、仓库固定的 Rust MSVC 工具链、Visual Studio x64 C++ 工具（含 Redist）和 Windows SDK（含 `rc.exe`、`signtool.exe`）。在宿主仓库根目录执行：
@@ -60,7 +66,7 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\package.
 
 ### 构建输入
 
-默认 ZIP 包含 `island.exe`、`island-preferences.exe`、`lua51.dll`、所需 VC++ 运行库、`THIRD-PARTY-NOTICES.txt` 和 `manifest.json`。默认不带插件。作者工具 [island-cli.exe](design/plugin-publishing.md#打包与发布) 单独构建和分发。
+默认 ZIP 包含 `island.exe`、`island-preferences.exe`、`island-updater.exe`、`lua51.dll`、所需 VC++ 运行库、`THIRD-PARTY-NOTICES.txt` 和 `manifest.json`。安装版不含 ZIP 更新程序。默认不带插件。作者工具 [island-cli.exe](design/plugin-publishing.md#打包与发布) 单独构建和分发。
 
 可选参数 `-Plugins` 接受本地 `.island` 路径数组。用 **64 位 Windows PowerShell 5.1** 直接调用脚本传递数组：
 
@@ -72,18 +78,20 @@ $packages = @('D:\packages\quota.island', 'D:\packages\renamed.island')
 任意作者的包均可选用，输入文件可改名。脚本验签并检查内核 API 与最低宿主版本兼容性，按包内签名清单命名为 `plugins/<id>-<version>.island`，保留原包字节。验签失败、不兼容或同批 ID 重复（即使版本不同）均中止。插件自带所需原生模块，发行方只需提供签好的包。装配与向插件源发布是独立操作。
 
 - 脚本固定 Rust 编译参数，拒绝环境里的 `RUSTFLAGS` 等覆盖；开发入口（`dev-tools` 或调试断言）会阻断打包。Rust 源码路径重映射用户目录与仓库根目录，自建 PE 只记录 PDB 文件名。
-- 按本次 Cargo 报告取 `island.exe`、`island-preferences.exe` 和 `island-script` 实际链接的 `lua51.dll`。两个 EXE 的 `FileVersion`、`ProductVersion` 来自 workspace，数值版为 `主.次.补丁.0`。
+- 按本次 Cargo 报告取宿主、偏好程序、ZIP 更新程序和 `island-script` 实际链接的 `lua51.dll`。三个 EXE 的 `FileVersion`、`ProductVersion` 来自 workspace，数值版为 `主.次.补丁.0`。
 - [第三方声明](third-party.md)按锁定发行依赖图离线生成，缺件或输入变更即失败。
 - `dumpbin` 检查 x64 和导入表，拒绝静态导入 Win11 合成器时钟。按需从正式版 VS 的 `VC\Redist\MSVC\<默认版本>\x64\Microsoft.VC*.CRT` 或指定的正式版 `-RuntimeCab` 随附运行库，保留并验证 Microsoft 签名。发布者须具备对应 VS 版本的再分发许可。UCRT 由系统提供。
 
 ### 签名与完整性
 
-先对宿主、偏好程序与 LuaJIT 做 SHA-256 Authenticode 签名，逐一验证信任链、指定指纹和时间戳。再生成清单并从 ZIP 回读核对。最后以 SHA-256 创建并签署整个 ZIP 的 Windows 安全目录文件 `.zip.cat`，使选配插件、许可和清单也受签名保护。
+先对宿主、偏好程序、ZIP 更新程序与 LuaJIT 做 SHA-256 Authenticode 签名，逐一验证信任链、指定指纹和时间戳。再生成清单并从 ZIP 回读核对。最后以 SHA-256 创建并签署整个 ZIP 的 Windows 安全目录文件 `.zip.cat`，使选配插件、许可和清单也受签名保护。
 
-- ZIP 根目录的 `manifest.json` 是 UTF-8 对象：`layout: 2` 要求两个同版 EXE，回退时没有 `layout` 字段的旧清单沿用单 EXE 布局。`version` 为 workspace 版本字符串，`target` 为 `x86_64-pc-windows-msvc`，`signer` 为大写证书指纹或 `UNSIGNED`，`sha256` 是从相对路径（如 `lua51.dll`）到 64 位大写十六进制 SHA-256 的映射，覆盖签名后的全部文件，清单自身除外。
+- ZIP 根目录的 `manifest.json` 是 UTF-8 对象：`layout: 2` 要求同版宿主和偏好程序，`distribution: "zip"` 还要求同版更新程序；安装版为 `"setup"`。手动回退兼容没有发行类型的旧包和没有 `layout` 字段的单 EXE 布局。`version` 为 workspace 版本字符串，`target` 为 `x86_64-pc-windows-msvc`，`signer` 为大写证书指纹或 `UNSIGNED`，`sha256` 是从相对路径（如 `lua51.dll`）到 64 位大写十六进制 SHA-256 的映射，覆盖签名后的全部文件，清单自身除外。
 - `.zip.sha256` 只有一行：整个 ZIP 的 64 位大写十六进制 SHA-256、两个空格、ZIP 文件名、LF。
 
 ### 首装、升级与回退
+
+以下手动切换脚本要求独立的程序目录，会整体移动原目录。常规 ZIP 升级可直接使用「关于」中的[逐文件更新](design/updates-and-store.md#应用升级)。
 
 从可信发布渠道独立取得 ZIP 的 SHA-256、发布证书指纹和对应的仓库提交。随包摘要和清单本身不能证明来源。保留 ZIP 原名和旁置的 `.zip.cat`。从可信仓库检出核实过的提交，使用同版 `scripts/switch-package.ps1` 和 `scripts/test-switch.ps1`；ZIP 的签名目录不覆盖这两个外部脚本。
 
@@ -138,12 +146,12 @@ if ($? -and $LASTEXITCODE -eq 0) { & "$target\island.exe" }
 
 ## 发布宿主更新清单
 
-对通过验收的最终 **EXE 安装包**，在 Windows 上用 Python 3.11+、`cryptography` 40+ 运行下列命令。`$key` 指向发布机上单独保管的应用 Ed25519 原始 32 字节种子文件，私钥不入库、不随产物发布。
+对通过验收的最终 **EXE 安装包和同版正式 ZIP**，在 Windows 上用 Python 3.11+、`cryptography` 40+ 运行下列命令。`$key` 指向发布机上单独保管的应用 Ed25519 原始 32 字节种子文件，私钥不入库、不随产物发布。
 
 ```powershell
-python .\scripts\update-manifest.py --setup .\dist\Island-0.4.1-windows-x64-setup.exe --key $key --notes '更新说明'
+python .\scripts\update-manifest.py --setup .\dist\Island-0.4.5-windows-x64-setup.exe --zip .\dist\Island-0.4.5-windows-x64.zip --key $key --notes '更新说明'
 ```
 
-版本随 workspace 替换。脚本核对安装包文件名、PE 的 `FileVersion` / `ProductVersion`、大小和[内置公钥](../crates/island/update-key.hex)，对最终字节计算 SHA-256，生成同目录的 `latest.json`。当前安装包无 Windows 代码签名；[应用升级协议](design/updates-and-store.md#应用升级)通过独立的 Ed25519 签名校验发布来源与安装包摘要。
+版本随 workspace 替换。脚本核对文件名、安装包 PE 的 `FileVersion` / `ProductVersion`、大小和[内置公钥](../crates/island/update-key.hex)。ZIP 必须旁置签名的 `.zip.cat`；脚本在临时目录复用 `switch-package.ps1` 核验签名、版本和逐文件摘要。每份产物分别计算 SHA-256 并用 Ed25519 签名，生成安装包同目录的 `latest.json`。仅发布安装版时可省略 `--zip`，ZIP 客户端不会收到安装包。
 
-先把安装包按原名上传到 `https://island.nodelane.net/releases/<版本>/` 并回读核对大小和摘要，再原子替换 `https://island.nodelane.net/updates/latest.json`。已发布的安装包不原地覆盖。用户操作见[应用升级](design/updates-and-store.md#应用升级)。
+先把清单包含的更新包按原名上传到 `https://island.nodelane.net/releases/<版本>/` 并逐一回读核对大小和摘要，再原子替换 `https://island.nodelane.net/updates/latest.json`。已发布的更新包不原地覆盖。用户操作见[应用升级](design/updates-and-store.md#应用升级)。

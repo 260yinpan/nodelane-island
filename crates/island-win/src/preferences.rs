@@ -26,7 +26,7 @@ use windows::{
             MessageBoxW,
         },
     },
-    core::{HSTRING, Owned, PCWSTR, PWSTR, w},
+    core::{HSTRING, Owned, PCWSTR, PWSTR},
 };
 
 pub use crate::{
@@ -387,12 +387,16 @@ pub fn is_package_path(path: &Path) -> bool {
 
 /// 转交失败的次实例没有控制台或偏好窗口，直接在启动桌面提示。
 pub fn import_error(message: &str) {
+    warning("NodeLane Island · 无法导入插件包", message);
+}
+
+pub fn warning(title: &str, message: &str) {
     // SAFETY: 两个字符串在对话框关闭前有效，无所属窗口。
     unsafe {
         MessageBoxW(
             None,
             &HSTRING::from(message),
-            w!("NodeLane Island · 无法导入插件包"),
+            &HSTRING::from(title),
             MB_ICONWARNING,
         )
     };

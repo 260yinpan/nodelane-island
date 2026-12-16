@@ -10,13 +10,14 @@ use std::{
     path::{Path, PathBuf, absolute},
 };
 use windows::Win32::{
-    Foundation::HANDLE,
+    Foundation::{ERROR_UNABLE_TO_MOVE_REPLACEMENT_2, HANDLE},
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        GetFileInformationByHandle,
+        GetFileInformationByHandle, MOVEFILE_WRITE_THROUGH, MoveFileExW, ReplaceFileW,
     },
 };
+use windows::core::HSTRING;
 
 fn invalid_component(s: &str) -> bool {
     if s.is_empty()
@@ -105,6 +106,16 @@ pub fn lock_directory(path: &Path, publishing: bool) -> Result<File, Error> {
     Ok(file)
 }
 
+/// 安装与更新目标的任何一级都不能是目录联接。
+pub fn lock_destination(dest: &Path, publishing: bool) -> Result<File, Error> {
+    for parent in dest.ancestors().skip(1) {
+        if reparse(&fs::symlink_metadata(parent)?) {
+            return Err(Error::Invalid("安装目录路径包含重解析点"));
+        }
+    }
+    lock_directory(dest, publishing)
+}
+
 /// 打包和应用更新共用只读锁；按句柄验证，路径上的链接不能冒充普通文件。
 pub fn lock_file(path: &Path) -> Result<Option<(File, u64)>, Error> {
     let file = File::options()
@@ -123,19 +134,61 @@ pub fn lock_file(path: &Path) -> Result<Option<(File, u64)>, Error> {
     Ok(Some((file, meta.len())))
 }
 
-pub(crate) fn read_file(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, Error> {
+fn wide_path(path: &Path) -> io::Result<HSTRING> {
+    let path = HSTRING::from(path);
+    if path.contains(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(path)
+}
+
+/// 同卷原子移动，不覆盖检查后才出现的文件。标准库 rename 在 Windows 上会覆盖目标。
+pub fn move_new(from: &Path, to: &Path) -> io::Result<()> {
+    let from = wide_path(from)?;
+    let to = wide_path(to)?;
+    // SAFETY: 两条路径在调用期间有效且以 NUL 结尾，不允许跨卷复制或替换现有目标。
+    unsafe { MoveFileExW(&from, &to, MOVEFILE_WRITE_THROUGH) }.map_err(io::Error::from)
+}
+
+/// 保留系统实际替换掉的文件，避免丢失预检后其它进程写入的内容。
+pub fn replace_file(path: &Path, staged: &Path, backup: &Path) -> io::Result<()> {
+    let target = wide_path(path)?;
+    let source = wide_path(staged)?;
+    let saved = wide_path(backup)?;
+    // SAFETY: 三条路径在调用期间有效且以 NUL 结尾，两个保留参数必须为空。
+    let result = unsafe { ReplaceFileW(&target, &source, &saved, Default::default(), None, None) };
+    if let Err(error) = &result
+        && error.code() == ERROR_UNABLE_TO_MOVE_REPLACEMENT_2.to_hresult()
+    {
+        // 1177：旧文件已移入备份，目标路径为空。宿主自身也可能在回退中，不能等下次启动再修。
+        if move_new(staged, path).is_ok() {
+            return Ok(());
+        }
+        move_new(backup, path)?;
+    }
+    result.map_err(io::Error::from)
+}
+
+/// 返回实际读过的句柄，交接前仍能阻止替换。链接等非独立文件返回 None。
+pub fn read_locked(path: &Path, limit: u64) -> Result<Option<(File, Vec<u8>)>, Error> {
     let Some((file, size)) = lock_file(path)? else {
         return Ok(None);
     };
     if size > limit {
-        return Err(Error::Invalid("插件文件超过大小限制"));
+        return Err(Error::Invalid("文件超过大小限制"));
     }
     let mut bytes = Vec::new();
-    file.take(limit + 1).read_to_end(&mut bytes)?;
+    (&file)
+        .take(size.saturating_add(1))
+        .read_to_end(&mut bytes)?;
     if bytes.len() as u64 != size {
-        return Err(Error::Invalid("打包期间插件文件大小变化"));
+        return Err(Error::Invalid("读取期间文件大小变化"));
     }
-    Ok(Some(bytes))
+    Ok(Some((file, bytes)))
+}
+
+pub(crate) fn read_file(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, Error> {
+    Ok(read_locked(path, limit)?.map(|(_, bytes)| bytes))
 }
 
 fn excluded(name: &str) -> bool {
@@ -231,12 +284,7 @@ pub(super) fn collect(input: &Path) -> Result<(Files, PathBuf), Error> {
 
 pub(super) fn install(files: Files, dest: &Path) -> Result<(), Error> {
     let dest = absolute(dest)?;
-    for parent in dest.ancestors().skip(1) {
-        if reparse(&fs::symlink_metadata(parent)?) {
-            return Err(Error::Invalid("安装目录路径包含重解析点"));
-        }
-    }
-    let _root = directory(&dest)?;
+    let _root = lock_destination(&dest, false)?;
     if fs::read_dir(&dest)?.next().transpose()?.is_some() {
         return Err(Error::Invalid("安装目录必须为空"));
     }

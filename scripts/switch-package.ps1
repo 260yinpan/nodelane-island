@@ -109,6 +109,11 @@ try {
         if ($manifest.layout -ne 2) { throw 'Unsupported package layout.' }
         $required += 'island-preferences.exe'
     }
+    # 无发行类型的旧包仍可用于手动回退；新版必须是完整的 ZIP 发行包。
+    if ($manifest.PSObject.Properties['distribution']) {
+        if ($manifest.distribution -cne 'zip' -or $manifest.layout -ne 2) { throw 'Unsupported package layout.' }
+        $required += 'island-updater.exe'
+    }
     if ($manifest.target -ne 'x86_64-pc-windows-msvc' -or $manifest.signer -ne $signer -or !$manifest.version) {
         throw 'Package version, architecture or publisher mismatch.'
     }
@@ -163,9 +168,10 @@ try {
     }
     if ($replace) {
         # 已运行的映像不允许独占打开；绝不替用户结束进程或混合两版 DLL。
-        [IO.File]::Open("$target\island.exe", 'Open', 'ReadWrite', 'None').Dispose()
-        if ([IO.File]::Exists("$target\island-preferences.exe")) {
-            [IO.File]::Open("$target\island-preferences.exe", 'Open', 'ReadWrite', 'None').Dispose()
+        foreach ($exe in 'island.exe', 'island-preferences.exe', 'island-updater.exe') {
+            if ($exe -eq 'island.exe' -or [IO.File]::Exists("$target\$exe")) {
+                [IO.File]::Open("$target\$exe", 'Open', 'ReadWrite', 'None').Dispose()
+            }
         }
         [IO.Directory]::Move($target, $backup)
     }

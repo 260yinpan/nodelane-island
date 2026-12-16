@@ -1,5 +1,5 @@
 //! 所有入口共享同一份已验签发行信息。源提供取包位置、下载量和发布时间。
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use island_core::prefs::store::{Item, Screenshot, Source, Status};
 use island_script::{
     managed::{self, Mode, Record},
@@ -188,17 +188,9 @@ pub(super) fn startup(root: &Path, app: &Path, config: &super::ConfigWriter) -> 
     // 只接受发行清单指名的包。卸载标记和已安装版本均优先于随包初装。
     let known = managed::scan(root)?;
     for (path, digest) in manifest.sha256 {
-        let Some(name) = path
-            .strip_prefix("plugins/")
-            .and_then(|s| s.strip_suffix(".island"))
-        else {
+        let Some((id, v)) = island::upgrade::bundled_plugin(&path)? else {
             continue;
         };
-        let (id, v) = name
-            .rsplit_once('-')
-            .context("发行清单中的插件文件名无效")?;
-        package::validate_id(id)?;
-        version(v)?;
         if known.iter().any(|r| r.id == id) {
             continue;
         }

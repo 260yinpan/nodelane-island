@@ -51,14 +51,18 @@ function Assert-Active($Package, $Installation = $target) {
     }
 }
 
-function Test-PluginLayout([string[]]$Names = @(), [string]$Reject) {
-    # 仅在未签演练中用占位字节测试目录切换，不启动宿主。同步重算清单，确保拒收原因是路径或 ID。
+function Test-Layout([string[]]$Names = @(), [string]$Reject, [string]$Missing) {
+    # 在未签副本中同步修改文件和清单，确保命中布局检查而不是摘要错误。
     $layout = "$root\layout.zip"
-    [IO.File]::Copy((Get-Item -LiteralPath $Previous).FullName, $layout, $true)
-    $manifest = [IO.File]::ReadAllText("$target\manifest.json") | ConvertFrom-Json
+    [IO.File]::Copy((Get-Item -LiteralPath $Archive).FullName, $layout, $true)
     $zip = [IO.Compression.ZipFile]::Open($layout, 'Update')
     try {
-        foreach ($name in @($manifest.sha256.PSObject.Properties.Name -clike 'plugins/*')) {
+        $reader = [IO.StreamReader]::new($zip.GetEntry('manifest.json').Open())
+        try { $manifest = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
+        if ($Missing -eq 'island-updater.exe' -and !$manifest.PSObject.Properties['distribution']) { return }
+        if ($Missing -eq 'island-preferences.exe' -and !$manifest.PSObject.Properties['layout']) { return }
+        $remove = if ($Missing) { $Missing } else { $manifest.sha256.PSObject.Properties.Name -clike 'plugins/*' }
+        foreach ($name in $remove) {
             $zip.GetEntry($name).Delete()
             $manifest.sha256.PSObject.Properties.Remove($name)
         }
@@ -145,7 +149,7 @@ try {
     }
     Assert-Rejected 'ZIP SHA-256 mismatch.' -Sha256 ('0' * 64)
     # 独占失败必须在移动旧目录之前返回，不能把仍在使用的程序移到备份位置。
-    foreach ($exe in 'island.exe', 'island-preferences.exe') {
+    foreach ($exe in 'island.exe', 'island-preferences.exe', 'island-updater.exe') {
         if (![IO.File]::Exists("$target\$exe")) { continue }
         $busy = [IO.File]::OpenRead("$target\$exe")
         try {
@@ -167,14 +171,17 @@ try {
         [IO.File]::Delete("$target\island.exe")
         [IO.File]::Move("$root\original.exe", "$target\island.exe")
 
-        Test-PluginLayout -Names 'plugins/probe-a-1.0.0.island', 'plugins/probe-b-0.2.3.island'
-        Test-PluginLayout
-        Test-PluginLayout -Names 'plugins/probe-a-1.0.0.island', 'plugins/probe-a-2.0.0.island' -Reject 'Duplicate bundled plugin ID: probe-a'
+        Test-Layout -Names 'plugins/probe-a-1.0.0.island', 'plugins/probe-b-0.2.3.island'
+        Test-Layout
+        Test-Layout -Names 'plugins/probe-a-1.0.0.island', 'plugins/probe-a-2.0.0.island' -Reject 'Duplicate bundled plugin ID: probe-a'
         foreach ($name in 'plugins/con-1.0.0.island', 'plugins/probe-4294967296.0.0.island') {
-            Test-PluginLayout -Names $name -Reject "Invalid bundled plugin name: $name"
+            Test-Layout -Names $name -Reject "Invalid bundled plugin name: $name"
         }
         foreach ($name in 'plugins/probe.lua', 'plugins/nested/probe-1.0.0.island', 'plugins/probe-01.0.0.island', 'island-cli.exe', 'extra.dll') {
-            Test-PluginLayout -Names $name -Reject "Unexpected package file: $name"
+            Test-Layout -Names $name -Reject "Unexpected package file: $name"
+        }
+        foreach ($exe in 'island-preferences.exe', 'island-updater.exe') {
+            Test-Layout -Missing $exe -Reject "Missing package file: $exe"
         }
 
         # 用真实目录区分缺目录、错名、多条目、独立摘要错误、未签名和建目录后篡改。
@@ -204,19 +211,6 @@ try {
         $zip = [IO.Compression.ZipFile]::Open($corrupt, 'Update')
         try { $zip.GetEntry($victim).Delete() } finally { $zip.Dispose() }
         Assert-Rejected 'Package file count mismatch.' -Package $corrupt -Sha256 (Get-FileHash -LiteralPath $corrupt).Hash
-        # 即使删掉文件并同步改写摘要表，双进程布局仍然必须带偏好程序。
-        [IO.File]::Copy((Get-Item -LiteralPath $Archive).FullName, $corrupt, $true)
-        $zip = [IO.Compression.ZipFile]::Open($corrupt, 'Update')
-        try {
-            $zip.GetEntry('island-preferences.exe').Delete()
-            $reader = [IO.StreamReader]::new($zip.GetEntry('manifest.json').Open())
-            try { $manifest = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
-            $manifest.sha256.PSObject.Properties.Remove('island-preferences.exe')
-            $zip.GetEntry('manifest.json').Delete()
-            $writer = [IO.StreamWriter]::new($zip.CreateEntry('manifest.json').Open())
-            try { $writer.Write(($manifest | ConvertTo-Json -Depth 3)) } finally { $writer.Dispose() }
-        } finally { $zip.Dispose() }
-        Assert-Rejected 'Missing package file: island-preferences.exe' -Package $corrupt -Sha256 (Get-FileHash -LiteralPath $corrupt).Hash
     } else {
         Assert-Rejected 'Unsigned packages cannot replace a signed installation.' -Mode @{Unsigned = $true}
         Assert-Rejected 'ZIP catalog publisher mismatch.' -Mode @{CertificateThumbprint = '0' * 40}

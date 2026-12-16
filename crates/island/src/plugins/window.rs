@@ -304,7 +304,7 @@ impl Drop for Window {
 
 impl Backend for Window {
     fn welcome_activated(&self) {
-        if let Ok(Some(dir)) = super::update::installation() {
+        if let Some(dir) = super::update::installation() {
             super::consume_welcome(dir);
         }
     }

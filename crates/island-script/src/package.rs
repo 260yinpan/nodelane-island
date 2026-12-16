@@ -5,8 +5,9 @@ mod files;
 mod manifest;
 mod store;
 
+pub use archive::read_distribution;
 pub(crate) use files::read_file as read_limited;
-pub use files::{lock_directory, lock_file};
+pub use files::{lock_destination, lock_directory, lock_file, move_new, read_locked, replace_file};
 pub use manifest::{verify_manifest, verify_token};
 pub use store::public_https_url;
 

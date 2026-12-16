@@ -157,7 +157,7 @@ try {
     # 选了随包插件才构建校验工具，与宿主共用本次构建的版本和编译参数。
     $extraTargets = @()
     if ($pluginPaths.Count) { $extraTargets = '--bin', 'island-cli' }
-    $messages = cargo build --release --locked --message-format=json-render-diagnostics -p island -p island-preferences --bin island --bin island-preferences @extraTargets
+    $messages = cargo build --release --locked --message-format=json-render-diagnostics -p island -p island-preferences --bin island --bin island-preferences --bin island-updater @extraTargets
     if ($LASTEXITCODE) { throw '生产构建失败。' }
 
     # 只认本次构建报告（包括 Cargo 判定可复用的产物），不扫描输出目录或 PATH。
@@ -165,7 +165,7 @@ try {
     foreach ($message in ($messages | ConvertFrom-Json)) {
         if ($message.reason -eq 'compiler-artifact') {
             if ($message.features -contains 'dev-tools') { throw "生产构建启用了 dev-tools：$($message.package_id)" }
-            if ($message.target.name -in 'island', 'island-preferences', 'island-cli', 'island_script', 'island_win' -and $message.profile.debug_assertions) {
+            if ($message.target.name -in 'island', 'island-preferences', 'island-updater', 'island-cli', 'island_script', 'island_win' -and $message.profile.debug_assertions) {
                 throw "生产构建启用了调试断言及开发入口：$($message.package_id)"
             }
             if ($message.package_id -cin @($product.id, $preferences.id) -and $message.target.kind -contains 'bin') {
@@ -178,12 +178,6 @@ try {
             $binaries['lua51.dll'] = Join-Path $link[0].Substring(7) 'lua51.dll'
         }
     }
-    foreach ($name in 'island.exe', 'island-preferences.exe') {
-        if (!$binaries[$name]) { throw "Cargo 未报告产物：$name" }
-        $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($binaries[$name])
-        if ($info.FileVersion -cne $version -or $info.ProductVersion -cne $version) { throw "$name 版本应为 $version。" }
-    }
-
     $files = [Collections.Generic.List[string]]::new()
     $verified = @{}
     if ($pluginPaths.Count) {
@@ -217,10 +211,14 @@ try {
     if (!$? -or !(Get-Item -LiteralPath "$stage\THIRD-PARTY-NOTICES.txt").Length) { throw '第三方许可生成失败或为空。' }
     $files.Add('THIRD-PARTY-NOTICES.txt')
 
-    foreach ($name in 'island.exe', 'island-preferences.exe', 'lua51.dll') {
+    foreach ($name in 'island.exe', 'island-preferences.exe', 'island-updater.exe', 'lua51.dll') {
         $dest = Join-Path $stage $name
         if (!$binaries[$name]) { throw "Cargo 未报告产物：$name" }
         [IO.File]::Copy($binaries[$name], $dest)
+        if ($name -like '*.exe') {
+            $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($dest)
+            if ($info.FileVersion -cne $version -or $info.ProductVersion -cne $version) { throw "$name 版本应为 $version。" }
+        }
         Copy-RequiredCrt $dest
         if (!$Unsigned) { Sign-ReleaseFile $dest }
         $files.Add($name)
@@ -235,19 +233,20 @@ try {
     }
     $manifest = [ordered]@{
         layout = 2
+        distribution = 'zip'
         version = $version
         target = 'x86_64-pc-windows-msvc'
         signer = if ($Unsigned) { 'UNSIGNED' } else { $CertificateThumbprint.ToUpperInvariant() }
         sha256 = $hashes
     }
     [IO.File]::WriteAllText("$stage\manifest.json", ($manifest | ConvertTo-Json -Depth 3) + "`n")
-    $hashes['manifest.json'] = (Get-FileHash -LiteralPath "$stage\manifest.json" -Algorithm SHA256).Hash
+    $manifestHash = (Get-FileHash -LiteralPath "$stage\manifest.json" -Algorithm SHA256).Hash
     $files.Add('manifest.json')
     $files.Sort([StringComparer]::Ordinal)
     $stem = "Island-$version-windows-x64"
     if ($Unsigned) { $stem += '-UNSIGNED' }
     $zip = Join-Path $work "$stem.zip"
-    Write-BundleZip $zip $hashes
+    Write-BundleZip $zip ($hashes + @{'manifest.json' = $manifestHash})
     if (!$Unsigned) {
         New-FileCatalog -Path $zip -CatalogFilePath "$zip.cat" -CatalogVersion 2.0 | Out-Null
         Sign-ReleaseFile "$zip.cat"
@@ -256,6 +255,11 @@ try {
     $digest = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
     [IO.File]::WriteAllText("$zip.sha256", "$digest  $stem.zip`n")
     if ($Installer) {
+        # 安装版交给 Inno，不能把 ZIP 更新程序或 ZIP 标识放进安装载荷。
+        [IO.File]::Delete("$stage\island-updater.exe")
+        $manifest.distribution = 'setup'
+        $hashes.Remove('island-updater.exe')
+        [IO.File]::WriteAllText("$stage\manifest.json", ($manifest | ConvertTo-Json -Depth 3) + "`n")
         $setup = "Island-$version-windows-x64-setup"
         & $iscc /Q "/O$work" "/F$setup" "/DVersion=$version" "/DPayload=$stage" "/DChinese=$language" "$PSScriptRoot\island.iss"
         if ($LASTEXITCODE) { throw '生成安装程序失败。' }

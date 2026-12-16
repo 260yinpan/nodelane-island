@@ -16,7 +16,7 @@ use crate::{
 use anyhow::{Context, Result};
 use island_core::{
     activity::ActivityId,
-    prefs::window::{ChannelEdit, Installer, Target},
+    prefs::window::{ChannelEdit, Target},
     stage::{Input, MenuAction, StageEvent},
 };
 use island_script::{HostAction, PluginEvent, PluginRouter, Supervisor};
@@ -33,6 +33,10 @@ pub(crate) fn run(stats: bool, dev_root: Option<PathBuf>, import: Option<PathBuf
     let Some(mut primary) = single_instance::acquire(import)? else {
         return Ok(());
     };
+    // 断电后的混合版本不能启动偏好或插件，先让目录外的更新程序恢复旧版。
+    if island::upgrade::zip::intercept_start()? {
+        return Ok(());
+    }
     run_host(stats, Some(&mut primary), dev_root)
 }
 
@@ -278,7 +282,7 @@ impl<'a> Services<'a> {
                     },
                 )?;
                 let installation = if normal_start && runtime.is_ok() {
-                    update::installation().ok().flatten()
+                    update::installation()
                 } else {
                     None
                 };
@@ -310,7 +314,7 @@ impl<'a> Services<'a> {
         let action = match request {
             Request::HostAlertShown(id) => {
                 if let Some(version) = id.strip_prefix(update::ACTION) {
-                    update::mark_notified(&update::folder(true)?.0, version)?;
+                    update::mark_notified(&island::upgrade::folder(true)?.0, version)?;
                 }
                 return Ok(());
             }
@@ -347,7 +351,7 @@ impl<'a> Services<'a> {
         Ok(())
     }
 
-    fn shutdown(self) -> Result<Option<Installer>> {
+    fn shutdown(self) -> Result<Option<update::Pending>> {
         // The Stage receiver has disconnected. Stop callbacks before retiring generations.
         let tray = self.tray.and_then(|tray| {
             if let Some((listener, icon)) = tray {
