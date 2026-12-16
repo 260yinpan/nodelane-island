@@ -122,9 +122,7 @@ impl Kind {
             package.size,
             &package.sha256,
         ))?;
-        UnparsedPublicKey::new(&ED25519, hex::<32>(key.trim())?)
-            .verify(&message, &hex::<64>(&package.signature)?)
-            .map_err(|_| anyhow::anyhow!("更新清单签名无效"))?;
+        verify_signature(key, &message, &package.signature).context("更新清单签名无效")?;
         if number <= package::version(current)? {
             return Ok(AppUpdate::Current);
         }
@@ -180,6 +178,12 @@ struct Package {
     size: u64,
     sha256: String,
     signature: String,
+}
+
+fn verify_signature(key: &str, message: &[u8], signature: &str) -> Result<()> {
+    UnparsedPublicKey::new(&ED25519, hex::<32>(key.trim())?)
+        .verify(message, &hex::<64>(signature)?)
+        .map_err(|_| anyhow::anyhow!("Ed25519 验签失败"))
 }
 
 fn hex<const N: usize>(text: &str) -> Result<[u8; N]> {

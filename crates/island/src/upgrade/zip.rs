@@ -30,7 +30,8 @@ const REQUIRED: &[&str] = &[
 pub struct Distribution {
     pub version: String,
     pub sha256: BTreeMap<String, String>,
-    signer: String,
+    pub signer: String,
+    app_signature: Option<String>,
     layout: u32,
     target: String,
     distribution: String,
@@ -53,6 +54,25 @@ fn crt(name: &str) -> bool {
 }
 
 impl Distribution {
+    fn verify_signer(&self, key: &str) -> Result<()> {
+        if self.signer != "UNSIGNED" {
+            ensure!(self.app_signature.is_none(), "ZIP 发行签名标识冲突");
+            hex::<20>(&self.signer).context("ZIP 发行签名标识无效")?;
+            return Ok(());
+        }
+        // 无 Windows 证书时仅接受应用签名的正式 ZIP。用独立前缀和排序后的原始摘要，不能复用更新清单签名。
+        let signature = self.app_signature.as_deref().context("缺少 ZIP 发行签名")?;
+        let message = serde_json::to_vec(&(
+            &self.distribution,
+            self.layout,
+            &self.version,
+            &self.target,
+            &self.signer,
+            &self.sha256,
+        ))?;
+        super::verify_signature(key, &message, signature).context("ZIP 发行签名无效")
+    }
+
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let mut manifest: Self = serde_json::from_slice(bytes)?;
         ensure!(
@@ -65,8 +85,7 @@ impl Distribution {
             "不是完整的 Windows x64 ZIP 发行包"
         );
         package::version(&manifest.version)?;
-        // 本地 -Unsigned 验收构建不接入正式更新渠道。
-        hex::<20>(&manifest.signer).context("ZIP 发行签名标识无效")?;
+        manifest.verify_signer(super::PUBLIC_KEY)?;
         let mut ids = BTreeSet::new();
         // 旧清单也不可信：绝不能把它变成任意文件删除列表。只允许规范的根文件与随包插件。
         for (name, hash) in &mut manifest.sha256 {
@@ -80,6 +99,24 @@ impl Distribution {
         }
         Ok(manifest)
     }
+}
+
+#[test]
+fn app_signed_zip_binds_the_version_and_sorted_file_hashes() {
+    // Python 以 bytes(range(32)) 测试种子生成；故意逆序放入摘要，验证两端序列化一致。
+    let key = "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8";
+    let mut manifest: Distribution = serde_json::from_value(serde_json::json!({
+        "distribution":"zip", "layout":2, "version":"1.2.3", "target":"x86_64-pc-windows-msvc",
+        "signer":"UNSIGNED", "sha256":{"lua51.dll":"B".repeat(64),"island.exe":"A".repeat(64)},
+        "app_signature":"05836e95e3212f1a55dc8708f7c926b9ba04ce7df22e2639cae3be67782b3fb7b67494eaed82e5c1781f1d4d700f293dc2f2399b6c2e40b1a05d44fd1ca5e209"
+    })).unwrap();
+    manifest.verify_signer(key).unwrap();
+    assert!(manifest.verify_signer(super::PUBLIC_KEY).is_err());
+    manifest.version = "1.2.4".into();
+    assert!(manifest.verify_signer(key).is_err());
+    manifest.version = "1.2.3".into();
+    manifest.sha256.remove("lua51.dll");
+    assert!(manifest.verify_signer(key).is_err());
 }
 
 fn locked(path: &Path, max: u64) -> Result<(fs::File, Vec<u8>)> {

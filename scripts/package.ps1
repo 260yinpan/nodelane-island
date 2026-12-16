@@ -3,6 +3,7 @@
 param(
     [Parameter(ParameterSetName = 'Signed')][string]$CertificateThumbprint,
     [Parameter(ParameterSetName = 'Signed')][string]$TimestampUrl,
+    [Parameter(ParameterSetName = 'App')][ValidateNotNullOrEmpty()][string]$UpdateKey,
     [Parameter(ParameterSetName = 'Unsigned')][switch]$Unsigned,
     [switch]$Installer,
     [string]$RuntimeCab,
@@ -16,12 +17,17 @@ Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 if ($env:RUSTFLAGS -or $env:CARGO_ENCODED_RUSTFLAGS -or $env:CARGO_BUILD_RUSTFLAGS -or $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS) {
     throw '打包使用固定编译参数，请移除环境中的 Rust 编译参数覆盖。'
 }
+if ($UpdateKey) {
+    # 只有应用签名时不走 Authenticode；签名密钥不进入载荷或编译环境。
+    $UpdateKey = (Get-Item -LiteralPath $UpdateKey -ErrorAction Stop).FullName
+    $Unsigned = $true
+}
 if (!$Unsigned) {
     if ($CertificateThumbprint -notmatch '^[0-9a-f]{40}$' -or
         !(Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Where-Object {
             $_.Thumbprint -eq $CertificateThumbprint -and $_.HasPrivateKey
         })) {
-        throw '签名包需要 -CertificateThumbprint 指定当前用户的代码签名证书和私钥。无证书时须显式指定 -Unsigned。'
+        throw '请指定 Windows 代码签名证书或 -UpdateKey 应用签名密钥；仅本地验收可用 -Unsigned。'
     }
     if ($TimestampUrl -notmatch '^https?://\S+$') { throw '请用 -TimestampUrl 指定 RFC 3161 时间戳服务。' }
 }
@@ -224,7 +230,7 @@ try {
         $files.Add($name)
     }
 
-    # 签名会改变 PE 字节。清单只覆盖最终载荷，不自列；ZIP 整体由外部目录文件签名。
+    # 签名会改变 PE 字节。清单只覆盖最终载荷，不自列。
     $hashes = [ordered]@{}
     $files.Sort([StringComparer]::Ordinal)
     foreach ($name in $files) {
@@ -240,11 +246,15 @@ try {
         sha256 = $hashes
     }
     [IO.File]::WriteAllText("$stage\manifest.json", ($manifest | ConvertTo-Json -Depth 3) + "`n")
+    if ($UpdateKey) {
+        & python "$PSScriptRoot\update-manifest.py" --sign-zip-manifest "$stage\manifest.json" --key $UpdateKey
+        if ($LASTEXITCODE) { throw 'ZIP 发行清单签名失败。' }
+    }
     $manifestHash = (Get-FileHash -LiteralPath "$stage\manifest.json" -Algorithm SHA256).Hash
     $files.Add('manifest.json')
     $files.Sort([StringComparer]::Ordinal)
     $stem = "Island-$version-windows-x64"
-    if ($Unsigned) { $stem += '-UNSIGNED' }
+    if ($Unsigned -and !$UpdateKey) { $stem += '-UNSIGNED' }
     $zip = Join-Path $work "$stem.zip"
     Write-BundleZip $zip ($hashes + @{'manifest.json' = $manifestHash})
     if (!$Unsigned) {

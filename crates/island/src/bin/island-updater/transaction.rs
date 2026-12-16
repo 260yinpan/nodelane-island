@@ -26,6 +26,11 @@ impl Plan {
     fn new(old: &[u8], new: &[u8]) -> Result<Self> {
         let old = Distribution::parse(old)?;
         let new = Distribution::parse(new)?;
+        // 与手动切换一致，已有 Windows 签名的副本不能降为仅应用签名。
+        ensure!(
+            old.signer == "UNSIGNED" || new.signer != "UNSIGNED",
+            "不能用无 Windows 签名的 ZIP 覆盖已签名版本"
+        );
         ensure!(
             package::version(&new.version)? > package::version(&old.version)?,
             "不能降级"

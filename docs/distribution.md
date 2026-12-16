@@ -43,7 +43,7 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\package.
 
 ## 免安装版（ZIP）
 
-下载正式的 `Island-<版本>-windows-x64.zip`，核对摘要，解压到本用户可写的本机目录，直接运行 `island.exe`。设置和插件仍保存在 AppData，与安装版共享。程序目录应避开目录联接，不得与两处 Island 用户数据目录相同或相互包含。请保留 `manifest.json` 和 `island-updater.exe`。旧 ZIP 版需要先手动换到带更新程序的正式版；`-UNSIGNED` 本地验收包不接入更新渠道。
+下载正式的 `Island-<版本>-windows-x64.zip`，核对摘要，解压到本用户可写的本机目录，直接运行 `island.exe`。设置和插件仍保存在 AppData，与安装版共享。程序目录应避开目录联接，不得与两处 Island 用户数据目录相同或相互包含。请保留 `manifest.json` 和 `island-updater.exe`。正式版在「关于」提供「检查更新」。旧 ZIP 和文件名带 `-UNSIGNED` 的本地验收包需要先退出并手动换用正式版。
 
 ZIP 版只下载 ZIP，更新后沿用原路径和自启设置，不创建卸载项或文件关联。更新程序按清单替换程序文件，保留同目录的其它文件。若有文件被改动、占用或与新增文件重名，按提示解决冲突后重试。更新中断时，请保留 `.island-update` 目录并重新启动 Island 完成恢复。如果提示保留了 `.island-stage-*` 目录，请先检查里面是否有更新期间被其它程序改写的文件。
 
@@ -55,14 +55,17 @@ ZIP 版只下载 ZIP，更新后沿用原路径和自启设置，不创建卸载
 git submodule update --init -- third_party/luajit
 $env:CARGO_BUILD_JOBS = '2'
 
-# 正式包：指定 CurrentUser\My 中带私钥的代码签名证书指纹和 RFC 3161 时间戳服务。
+# 正式包：用下文发布宿主更新清单的应用密钥签署 ZIP 发行清单，无需 Windows 证书。
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\package.ps1 -UpdateKey $key -Installer
+
+# Windows 代码签名包：指定 CurrentUser\My 中带私钥的代码签名证书指纹和 RFC 3161 时间戳服务。
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\package.ps1 -CertificateThumbprint $thumbprint -TimestampUrl $timestampUrl
 
 # 未签名的 ZIP 仅供本地验收。
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\package.ps1 -Unsigned
 ```
 
-`-ExecutionPolicy` 仅作用于本次 PowerShell 进程。正式包为 `dist/Island-<版本>-windows-x64.zip`，`island.exe` 直接位于 ZIP 根目录。旁置同名 `.zip.sha256` 和 `.zip.cat`。缺少证书、签名、时间戳或验签失败均中止。验收包文件名带 `-UNSIGNED`，清单中 `signer` 为 `UNSIGNED`，没有 `.cat`；`-Unsigned` 不免除插件包签名。仅使用本次成功输出的整套文件。
+`-ExecutionPolicy` 仅作用于本次 PowerShell 进程。正式包为 `dist/Island-<版本>-windows-x64.zip`，`island.exe` 直接位于 ZIP 根目录，旁置同名 `.zip.sha256`。Windows 代码签名版另有 `.zip.cat`。`-Unsigned` 本地验收包文件名带 `-UNSIGNED`，既无 Windows 签名也无应用签名，不接入更新渠道。三种构建均要求随包插件验签。仅使用本次成功输出的整套文件。
 
 ### 构建输入
 
@@ -84,7 +87,9 @@ $packages = @('D:\packages\quota.island', 'D:\packages\renamed.island')
 
 ### 签名与完整性
 
-先对宿主、偏好程序、ZIP 更新程序与 LuaJIT 做 SHA-256 Authenticode 签名，逐一验证信任链、指定指纹和时间戳。再生成清单并从 ZIP 回读核对。最后以 SHA-256 创建并签署整个 ZIP 的 Windows 安全目录文件 `.zip.cat`，使选配插件、许可和清单也受签名保护。
+`-UpdateKey` 构建用应用 Ed25519 密钥签署 ZIP 的版本、架构与逐文件摘要。`signer` 仅表示 Windows 代码签名状态，此时为 `UNSIGNED`，必须另有有效的 `app_signature`。签名原文为 `["zip",2,version,target,"UNSIGNED",sha256]` 的紧凑 UTF-8 JSON，`sha256` 按文件名排序，保留摘要原始大小写。宿主和更新程序使用内置公钥验签。
+
+`-CertificateThumbprint` 构建先对宿主、偏好程序、ZIP 更新程序与 LuaJIT 做 SHA-256 Authenticode 签名，逐一验证信任链、指定指纹和时间戳。再生成清单并从 ZIP 回读核对。最后以 SHA-256 创建并签署整个 ZIP 的 Windows 安全目录文件 `.zip.cat`，使选配插件、许可和清单也受签名保护。已使用 Windows 代码签名的 ZIP 不接受仅有应用签名的更新。
 
 - ZIP 根目录的 `manifest.json` 是 UTF-8 对象：`layout: 2` 要求同版宿主和偏好程序，`distribution: "zip"` 还要求同版更新程序；安装版为 `"setup"`。手动回退兼容没有发行类型的旧包和没有 `layout` 字段的单 EXE 布局。`version` 为 workspace 版本字符串，`target` 为 `x86_64-pc-windows-msvc`，`signer` 为大写证书指纹或 `UNSIGNED`，`sha256` 是从相对路径（如 `lua51.dll`）到 64 位大写十六进制 SHA-256 的映射，覆盖签名后的全部文件，清单自身除外。
 - `.zip.sha256` 只有一行：整个 ZIP 的 64 位大写十六进制 SHA-256、两个空格、ZIP 文件名、LF。
@@ -93,7 +98,7 @@ $packages = @('D:\packages\quota.island', 'D:\packages\renamed.island')
 
 以下手动切换脚本要求独立的程序目录，会整体移动原目录。常规 ZIP 升级可直接使用「关于」中的[逐文件更新](design/updates-and-store.md#应用升级)。
 
-从可信发布渠道独立取得 ZIP 的 SHA-256、发布证书指纹和对应的仓库提交。随包摘要和清单本身不能证明来源。保留 ZIP 原名和旁置的 `.zip.cat`。从可信仓库检出核实过的提交，使用同版 `scripts/switch-package.ps1` 和 `scripts/test-switch.ps1`；ZIP 的签名目录不覆盖这两个外部脚本。
+从可信发布渠道独立取得 ZIP 的 SHA-256 和对应的仓库提交。随包摘要本身不能证明来源。Windows 代码签名版还须取得发布证书指纹，保留 ZIP 原名和旁置的 `.zip.cat`。仅有应用签名时，手动脚本依赖独立取得的摘要，以下命令以 `-Unsigned` 代替 `-CertificateThumbprint $thumbprint`，表示没有 Windows 代码签名。优先使用应用内更新，它会自动验证两层 Ed25519 签名。从可信仓库检出核实过的提交，使用同版 `scripts/switch-package.ps1` 和 `scripts/test-switch.ps1`。
 
 在 **64 位 Windows PowerShell 5.1** 中从仓库根目录执行下列命令。`-ExecutionPolicy RemoteSigned` 只作用于此次子进程。浏览器下载的脚本或从下载的压缩包解出的脚本可能带 Internet 来源标记（`Zone.Identifier`），此时未签脚本会被拦截。优先使用上述 Git 检出；如须解除标记，先与可信提交逐文件核对，再仅对已确认的脚本使用 `Unblock-File -LiteralPath`。
 
@@ -119,14 +124,14 @@ if ($? -and $LASTEXITCODE -eq 0) { & "$target\island.exe" }
 if ($? -and $LASTEXITCODE -eq 0) { & "$target\island.exe" }
 ```
 
-**临时目录演练**：沿用 `$ps51`，按包类型选择一条命令。省略 `-Previous` 时用同一包演练首装、升级和回退。演练自行计算摘要。仅本地未签验收包可用 `-Unsigned` 代替 `-CertificateThumbprint`，不能覆盖已签安装。
+**临时目录演练**：沿用 `$ps51`，按包类型选择一条命令。省略 `-Previous` 时用同一包演练首装、升级和回退。演练自行计算摘要。`-Unsigned` 不能覆盖已有 Windows 代码签名的安装。
 
 ```powershell
-# 两个正式包均须配套签名目录，并使用同一发布证书。
+# 两个 Windows 代码签名包均须配套签名目录，并使用同一发布证书。
 & $ps51 -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\test-switch.ps1 `
     -Archive $zip -Previous $oldZip -CertificateThumbprint $thumbprint
 
-# 两个本地未签构建；另测未签目录、篡改和缺件拒收。
+# 两个无 Windows 代码签名的构建；另测未签目录、篡改和缺件拒收。
 & $ps51 -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\test-switch.ps1 `
     -Archive $unsignedZip -Previous $oldUnsignedZip -Unsigned
 ```
@@ -152,6 +157,6 @@ if ($? -and $LASTEXITCODE -eq 0) { & "$target\island.exe" }
 python .\scripts\update-manifest.py --setup .\dist\Island-0.4.5-windows-x64-setup.exe --zip .\dist\Island-0.4.5-windows-x64.zip --key $key --notes '更新说明'
 ```
 
-版本随 workspace 替换。脚本核对文件名、安装包 PE 的 `FileVersion` / `ProductVersion`、大小和[内置公钥](../crates/island/update-key.hex)。ZIP 必须旁置签名的 `.zip.cat`；脚本在临时目录复用 `switch-package.ps1` 核验签名、版本和逐文件摘要。每份产物分别计算 SHA-256 并用 Ed25519 签名，生成安装包同目录的 `latest.json`。仅发布安装版时可省略 `--zip`，ZIP 客户端不会收到安装包。
+版本随 workspace 替换。脚本核对文件名、安装包 PE 的 `FileVersion` / `ProductVersion`、大小和[内置公钥](../crates/island/update-key.hex)。ZIP 须通过应用发行签名或 Windows 签名目录校验；脚本在临时目录复用 `switch-package.ps1` 核验版本和逐文件摘要。每份产物分别计算 SHA-256 并用 Ed25519 签名，生成安装包同目录的 `latest.json`。仅发布安装版时可省略 `--zip`，ZIP 客户端不会收到安装包。
 
 先把清单包含的更新包按原名上传到 `https://island.nodelane.net/releases/<版本>/` 并逐一回读核对大小和摘要，再原子替换 `https://island.nodelane.net/updates/latest.json`。已发布的更新包不原地覆盖。用户操作见[应用升级](design/updates-and-store.md#应用升级)。

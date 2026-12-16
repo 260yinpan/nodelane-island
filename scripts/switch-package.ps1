@@ -60,7 +60,7 @@ if ($replace) {
         if (Test-Path -LiteralPath "$target\$name") { throw 'Destination contains NodeLane Island user data.' }
     }
     if ($Unsigned) {
-        # 仅验收包之间可未签切换。旧清单被改成 UNSIGNED 也不能覆盖已签宿主。
+        # 无 Windows 代码签名时不得覆盖已签宿主，即便旧清单被改成 UNSIGNED。
         $installed = [IO.File]::ReadAllText("$target\manifest.json") | ConvertFrom-Json
         if ($installed.signer -isnot [string] -or $installed.signer -cne 'UNSIGNED' -or
             (Get-AuthenticodeSignature -LiteralPath "$target\island.exe").Status -ne 'NotSigned') {
