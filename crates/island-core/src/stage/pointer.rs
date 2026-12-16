@@ -21,11 +21,14 @@ impl<M: TextMeasurer> Stage<M> {
             || decision.expanded.as_ref().is_some_and(|owner| {
                 !matches!(owner, Owner::Activity(_)) || decision.dock.contains(owner)
             })
-            || self.drag.is_some()
+            || self.dragging_blob()
     }
 
     pub(super) fn schedule_dock(&mut self) {
-        let over_dock = self.hover.as_ref().is_some_and(|h| h.blob.dock());
+        let over_dock = self
+            .hover
+            .as_ref()
+            .is_some_and(|h| h.blob.moves_with(Anchor::Dock));
         // 恢复边距后，停在屏幕边缘的指针会落在轮廓外。保留该点跨过系统离开消息，
         // 防止黑条再次扫到同一像素时循环唤出；移动到黑条内其他位置即可恢复。
         if self.auto_hide_dock && !self.dock_bar && self.cursor.is_some() {
@@ -87,8 +90,11 @@ impl<M: TextMeasurer> Stage<M> {
                 .segments(&b.id)
                 .filter(|s| {
                     // The closed Segment retains its seam as the collapse hit target.
-                    let r = if s.rect.width < 4. {
-                        Rect::around(s.rect.midpoint(), Size::new(4., 26.))
+                    let r = if s.rect.width.min(s.rect.height) < 4. {
+                        Rect::around(
+                            s.rect.midpoint(),
+                            Size::new(s.rect.width.max(4.), s.rect.height.max(4.)),
+                        )
                     } else {
                         s.rect
                     };
@@ -97,7 +103,7 @@ impl<M: TextMeasurer> Stage<M> {
                 .min_by_key(|s| {
                     (
                         !matches!(s.owner, Owner::Overflow(Anchor::Dock) | Owner::Inbox),
-                        s.rect.width >= 4.,
+                        s.rect.width.min(s.rect.height) >= 4.,
                     )
                 });
             owner = slot.map(|s| s.owner.clone());
@@ -142,7 +148,7 @@ impl<M: TextMeasurer> Stage<M> {
         let hovered = self.hover.as_ref().filter(|h| {
             self.hover_at.is_none()
                 && !(self.dock_bar && h.blob.dock())
-                && self.drag.is_none()
+                && !self.dragging_blob()
                 && self.stationary_click.is_none_or(|(id, _)| id != h.blob)
         });
         let pressed = self
@@ -178,7 +184,8 @@ impl<M: TextMeasurer> Stage<M> {
             let dragging = self
                 .drag
                 .as_ref()
-                .is_some_and(|d| b.id == BlobId::Anchor(Anchor::Detached(d.id)));
+                .is_some_and(|d| b.id == BlobId::Anchor(Anchor::Detached(d.id)))
+                || self.dock_drag.is_some() && b.id.dock();
             b.micro = if down { Preset::PRESS } else { Preset::MICRO };
             let multi = b.segments.len() > 1;
             b.scale.target = if self.reduced {
@@ -401,7 +408,7 @@ impl<M: TextMeasurer> Stage<M> {
         let previous = self.cursor.replace(p);
         // 滑出长按按钮会在本次命中复核中释放捕获，但这次移动仍属于按压。
         let free_move = previous != Some(p) && !self.pointer_captured();
-        if self.drag.is_none()
+        if !self.dragging_blob()
             && self
                 .pressed
                 .as_ref()
@@ -409,13 +416,26 @@ impl<M: TextMeasurer> Stage<M> {
         {
             self.lift(p);
         }
-        if let Some(d) = &self.drag {
+        if self.dock_drag.is_some() {
+            self.move_dock(p);
+        } else if let Some(d) = &self.drag {
             let id = d.id;
-            let center = Point::new(p.x - d.grab.x, p.y - d.grab.y);
+            let (grab, old_edge) = (d.grab, d.edge);
+            let (monitor, viewport) = self.monitor_at(p);
             let crossed = self.monitors.len() > 1
-                && previous.is_some_and(|old| self.monitor_at(old).0 != self.monitor_at(p).0);
+                && previous.is_some_and(|old| self.monitor_at(old).0 != monitor);
+            let edge = DockEdge::snap(viewport.work, p, old_edge.filter(|_| !crossed), false);
+            let mut size = self.parks[&id].size;
+            if old_edge != edge || crossed {
+                let drag = self.drag.as_mut().expect("拖动中");
+                drag.edge = edge;
+                let anchor = Anchor::Detached(id);
+                size = self.capsule(anchor, self.owners(anchor), None).1;
+            }
+            let center = dragged_center(viewport, p, grab, size, edge);
             if let Some(park) = self.parks.get_mut(&id) {
                 park.center = center;
+                park.size = size;
             }
             if let Some(b) = self.body_mut(&BlobId::Anchor(Anchor::Detached(id))) {
                 if crossed {
@@ -445,10 +465,92 @@ impl<M: TextMeasurer> Stage<M> {
                 // 即使布局未变，也要立即把被中断的合体墨迹交回目标单元。
                 self.sync_content(None, Some(self.now), None);
             }
+            if crossed || old_edge != edge {
+                self.sync(None);
+            }
         }
         let changed = self.track_pointer();
         self.feedback();
         changed && free_move
+    }
+
+    pub(super) fn dragged_dock(&self, size: Size) -> Rect {
+        let d = self.dock_drag.as_ref().expect("Dock 拖动中");
+        let p = self.cursor.unwrap_or(d.viewport.work.midpoint());
+        let center = dragged_center(d.viewport, p, d.grab, size, d.edge);
+        if let Some(edge) = d.edge {
+            edge.position(d.viewport.work, center)
+                .rect(d.viewport, size)
+        } else {
+            Rect::around(center, size)
+        }
+    }
+
+    fn move_dock(&mut self, p: Point) {
+        let viewport = self.monitor_at(p).1;
+        let d = self.dock_drag.as_mut().expect("Dock 拖动中");
+        // 跨屏时按指针所在工作区预览，不能让旧屏的回差或坐标参与新屏吸附。
+        let crossed = d.viewport != viewport;
+        d.viewport = viewport;
+        let edge = DockEdge::snap(viewport.work, p, d.edge.filter(|_| !crossed), false);
+        let changed = crossed || d.edge != edge;
+        d.edge = edge;
+        if let Some(edge) = edge {
+            self.dock_position = edge.position(viewport.work, p);
+        }
+        let id = BlobId::Anchor(Anchor::Dock);
+        if changed || self.body(&id).is_some_and(|b| b.drop_target) {
+            self.sync(None);
+            if crossed {
+                self.snap_to_viewport(Some(Anchor::Dock));
+            }
+        }
+        // 纯平移只改弹簧目标；松手时才写偏好并重新避让其他胶囊。
+        if let Some(b) = self.body(&id) {
+            let size = Size::new(b.geom.width.target, b.geom.height.target);
+            let center = self.dragged_dock(size).midpoint();
+            let b = self.body_mut(&id).expect("Dock 存在");
+            b.position = Preset::DRAG;
+            b.drop_target = false;
+            b.geom.x.target = center.x;
+            b.geom.y.target = center.y;
+        }
+    }
+
+    fn finish_dock_drag(&mut self, commit: bool) {
+        let d = self.dock_drag.as_mut().expect("Dock 拖动中");
+        let (viewport, original) = (d.viewport, d.original);
+        self.dock_position = original;
+        if let Some(p) = self.cursor.filter(|_| commit)
+            && let Some(edge) = DockEdge::snap(viewport.work, p, d.edge, true)
+        {
+            // 在工作区内部松手时也按最终边重新测量，复用预览的抓取偏移和安全区。
+            d.edge = Some(edge);
+            self.dock_position = edge.position(viewport.work, p);
+            let size = self
+                .capsule(Anchor::Dock, self.owners(Anchor::Dock), None)
+                .1;
+            let actual = self.dragged_dock(size).midpoint();
+            if edge != original.edge()
+                || actual.distance(original.rect(viewport, size).midpoint()) > 0.5
+            {
+                self.dock_position = edge.position(viewport.work, actual);
+                self.events.push(StageEvent::Menu(MenuAction::DockPosition(
+                    self.dock_position,
+                )));
+            } else {
+                self.dock_position = original;
+            }
+        }
+        self.dock_drag = None;
+        self.last_targets.retain(|t| !t.id.dock());
+        self.cache.clear();
+        self.retry_displaced();
+        self.sync_parking();
+        // 保存的只有边和比例；目标显示器仍由原策略决定，不让弹簧穿过屏间逻辑空隙。
+        if viewport != self.viewport {
+            self.snap_to_viewport(Some(Anchor::Dock));
+        }
     }
 
     fn lift(&mut self, p: Point) {
@@ -468,6 +570,23 @@ impl<M: TextMeasurer> Stage<M> {
             return;
         };
         if body.in_expansion || body.presence != Presence::Live {
+            return;
+        }
+        if source == Anchor::Dock && gesture != Gesture::Left {
+            if matches!(hit.owner, Some(Owner::Alert(_))) {
+                return;
+            }
+            let center = body.geom.center();
+            self.dock_drag = Some(DockDrag {
+                grab: Point::new(origin.x - center.x, origin.y - center.y),
+                original: self.dock_position,
+                viewport: self.viewport,
+                edge: Some(self.dock_position.edge()),
+            });
+            self.pressed = None;
+            self.density_hover = None;
+            self.peek_origin = None;
+            self.sync(None);
             return;
         }
         let whole = match source {
@@ -517,7 +636,7 @@ impl<M: TextMeasurer> Stage<M> {
             let id = self.new_group();
             let mut body = Body::new(
                 BlobId::Anchor(Anchor::Detached(id)),
-                BoxMotion::new(rect, rect.height.min(rect.width) * 0.5),
+                BoxMotion::new(rect, rect.capsule_radius()),
                 1.,
             );
             body.bridge.target = Some(source);
@@ -547,6 +666,8 @@ impl<M: TextMeasurer> Stage<M> {
             members,
             grab,
             minimal,
+            sampled: false,
+            edge: self.edge(source),
         });
         self.pressed = None;
         if hit.blob.more() {
@@ -555,17 +676,35 @@ impl<M: TextMeasurer> Stage<M> {
         self.sync_parking();
     }
 
-    fn drop_group(&mut self, drag: Drag) {
+    fn drop_group(&mut self) {
+        let drag = self.drag.as_mut().expect("脱离 Blob 拖动中");
+        drag.minimal = false;
+        let anchor = Anchor::Detached(drag.id);
+        let (_, mut size) = self.capsule(anchor, self.owners(anchor), None);
+        let drag = self.drag.take().expect("脱离 Blob 拖动中");
         let moving = BlobId::Anchor(Anchor::Detached(drag.id));
         let Some(body) = self.body(&moving) else {
             return;
         };
         let contour = body.contour(self.reduced);
-        let center = body.geom.center();
+        // 同一批鼠标消息可能在首个绘制帧前就已松手，不能误用尚留在源胶囊的液桥。
+        let desired = self.parks[&drag.id].center;
+        let lagging = !drag.sampled || desired.distance(contour.center) > 16.;
+        let center = if drag.edge.is_some() || lagging {
+            desired
+        } else {
+            contour.center
+        };
+        let landing_contour = if lagging {
+            let rect = Rect::around(center, size);
+            crate::geometry::Contour::new(rect, rect.capsule_radius(), 2.)
+        } else {
+            contour
+        };
         let target = body
             .bridge
             .target
-            .filter(|_| body.bridge.connected)
+            .filter(|_| body.bridge.connected && !lagging)
             .filter(|a| {
                 self.body(&BlobId::Anchor(*a))
                     .is_some_and(Body::accepts_drop)
@@ -581,31 +720,39 @@ impl<M: TextMeasurer> Stage<M> {
                             b.contour(self.reduced).rect().outset(16.)
                         }
                         .contains(center.x, center.y)
+                            || lagging
+                                && contour_gap(landing_contour, b.contour(self.reduced)) <= 6.5
                     })
                     .min_by(|a, b| {
-                        contour_gap(contour, a.contour(self.reduced))
-                            .total_cmp(&contour_gap(contour, b.contour(self.reduced)))
+                        contour_gap(landing_contour, a.contour(self.reduced))
+                            .total_cmp(&contour_gap(landing_contour, b.contour(self.reduced)))
                     })
                     .map(|b| *b.id.anchor())
             });
-        let owners = self.owners(Anchor::Detached(drag.id));
-        let (_, size) = self.capsule(Anchor::Detached(drag.id), owners, None);
-        let others: Vec<_> = self
-            .parks
-            .iter()
-            .filter(|(k, _)| **k != drag.id)
-            .map(|(_, p)| Rect::around(p.center, p.size))
-            .collect();
         let (monitor, viewport) = self.monitor_at(self.cursor.unwrap_or(center));
-        let landing = if target.is_none() {
-            clamp_outside(viewport, self.dock_zone(), center, size, &others)
-        } else {
-            None
-        };
         self.remove_saved_members(&drag.members);
+        let mut edge = drag.edge;
+        let mut landing = None;
+        if target.is_none() {
+            let others: Vec<_> = self
+                .parks
+                .iter()
+                .filter(|(k, _)| **k != drag.id)
+                .map(|(_, p)| Rect::around(p.center, p.size))
+                .collect();
+            let zone = self.dock_zone();
+            landing = clamp_parked(viewport, zone, center, size, &others, edge);
+            if landing.is_none() && edge.is_some() {
+                // 整条边都放不下时按自由横排重新测量；仅工作区也无处可放才归位。
+                edge = None;
+                size = self.capsule(anchor, self.owners(anchor), None).1;
+                landing = clamp_outside(viewport, zone, center, size, &others);
+            }
+        }
         if let Some(center) = landing {
             let placement = Placement {
                 monitor,
+                edge,
                 ..viewport.placement(center)
             };
             let park = self.parks.get_mut(&drag.id).expect("drag has a Park");
@@ -622,11 +769,14 @@ impl<M: TextMeasurer> Stage<M> {
             );
         } else {
             let target = target.unwrap_or(Anchor::Dock);
-            let drop_x = self.cursor.map_or(center.x, |p| p.x);
+            let edge = self.edge(target).unwrap_or(DockEdge::Top);
+            let drop_at = edge.along(self.cursor.unwrap_or(center));
             let before = self
                 .segments(&BlobId::Anchor(target))
                 .find_map(|s| match s.owner {
-                    Owner::Activity(id) if s.rect.midpoint().x > drop_x => Some(id.clone()),
+                    Owner::Activity(id) if edge.along(s.rect.midpoint()) > drop_at => {
+                        Some(id.clone())
+                    }
                     _ => None,
                 });
             self.parks.remove(&drag.id);
@@ -647,7 +797,7 @@ impl<M: TextMeasurer> Stage<M> {
             self.merge_group(drag.id, target);
         }
         // 跨屏拖动或融合后，展开体的可用宽高可能已改变。
-        if self.monitors.len() > 1 {
+        if self.monitors.len() > 1 || drag.edge.is_some() || target.is_some() {
             self.cache
                 .retain(|key, _| !matches!(key.form, Form::Expanded(_)) && key.omit.is_none());
         }
@@ -658,6 +808,7 @@ impl<M: TextMeasurer> Stage<M> {
         {
             saved.placement = Placement {
                 monitor,
+                edge: saved.placement.edge,
                 ..viewport.placement(park.center)
             };
             park.requested = Some((viewport, saved.placement));
@@ -672,8 +823,12 @@ impl<M: TextMeasurer> Stage<M> {
             self.finish_page_drag(self.cursor.filter(|_| click));
             return;
         }
-        if let Some(drag) = self.drag.take() {
-            self.drop_group(drag);
+        if self.dock_drag.is_some() {
+            self.finish_dock_drag(click);
+            return;
+        }
+        if self.drag.is_some() {
+            self.drop_group();
             return;
         }
         if let Some(press) = self.pressed.take()
@@ -756,7 +911,9 @@ impl<M: TextMeasurer> Stage<M> {
             {
                 self.arbiter.finish(id, AlertEndReason::User, self.now);
             }
-        } else if matches!(hit.blob, BlobId::Anchor(_)) {
+        } else if matches!(hit.blob, BlobId::Anchor(_))
+            || self.arbiter.decision().expanded.is_none()
+        {
             match hit.owner {
                 Some(Owner::Overflow(Anchor::Dock)) => {
                     self.toggle_more(click_point);
@@ -774,7 +931,7 @@ impl<M: TextMeasurer> Stage<M> {
                         let opened =
                             matches!(self.arbiter.decision().expanded, Some(Owner::Activity(_)));
                         if opened {
-                            open_at = click_point;
+                            open_at = click_point.map(|p| (hit.blob, p));
                         }
                         let multi = self.body_mut(&hit.blob).filter(|b| b.segments.len() > 1);
                         let keep_click = opened || multi.is_some();
@@ -813,4 +970,20 @@ impl<M: TextMeasurer> Stage<M> {
         }
         self.sync_content(None, None, open_at);
     }
+}
+
+fn dragged_center(
+    viewport: Viewport,
+    p: Point,
+    grab: Point,
+    size: Size,
+    edge: Option<DockEdge>,
+) -> Point {
+    // 变向后将原抓取偏移收进新轮廓，避免用长边的偏移把短边推离指针。
+    let offset = |v: f32, span: f32| v.clamp(-span * 0.5, span * 0.5);
+    let center = Point::new(
+        p.x - offset(grab.x, size.width),
+        p.y - offset(grab.y, size.height),
+    );
+    edge.map_or(center, |e| e.place(viewport, center, size).midpoint())
 }

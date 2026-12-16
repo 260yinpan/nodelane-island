@@ -1,6 +1,6 @@
 //! Minimum-displacement projection of a Compact capsule's center (§2.6).
 use crate::{
-    geometry::{Point, Viewport},
+    geometry::{DockEdge, Point, TITLE_HEIGHT, TOP_MARGIN, Viewport},
     view::{Rect, Size},
 };
 
@@ -179,10 +179,21 @@ pub fn clamp_outside(
     size: Size,
     stationary: &[Rect],
 ) -> Option<Point> {
+    clamp_parked(viewport, dock_zone, wanted, size, stationary, None)
+}
+
+pub(crate) fn clamp_parked(
+    viewport: Viewport,
+    dock_zone: Rect,
+    wanted: Point,
+    size: Size,
+    stationary: &[Rect],
+    edge: Option<DockEdge>,
+) -> Option<Point> {
     let half_x = size.width * 0.5;
     let half_y = size.height * 0.5;
-    let work = viewport.work.outset(-8.);
-    let allowed = Rect::new(
+    let work = viewport.work.outset(-TOP_MARGIN);
+    let mut allowed = Rect::new(
         work.x + half_x,
         work.y + half_y,
         work.width - size.width,
@@ -190,6 +201,25 @@ pub fn clamp_outside(
     );
     if allowed.width < 0. || allowed.height < 0. {
         return None;
+    }
+    // 已吸附分组只沿边避让。把可行域收为线段，复用同一套最短投影和圆角间距。
+    if let Some(edge) = edge {
+        if edge.vertical() {
+            if edge == DockEdge::Right {
+                allowed.x = allowed.right();
+                let inset = (TITLE_HEIGHT - TOP_MARGIN).min(allowed.height);
+                allowed.y += inset;
+                allowed.height -= inset;
+            }
+            allowed.width = 0.;
+        } else {
+            if edge == DockEdge::Bottom {
+                allowed.y = allowed.bottom();
+            } else {
+                allowed.width = (allowed.width - viewport.title_inset() + TOP_MARGIN).max(0.);
+            }
+            allowed.height = 0.;
+        }
     }
     let inside = Position::new(
         wanted.x.clamp(allowed.x, allowed.right()).into(),
@@ -210,7 +240,7 @@ pub fn clamp_outside(
     }];
     let outside = closest(inside, allowed, &obstacles)?;
     for rect in stationary {
-        let other = rect.width.min(rect.height) * 0.5;
+        let other = rect.capsule_radius();
         obstacles.push(Obstacle {
             spine: expand(
                 Rect::around(rect.midpoint(), Size::new(0., 0.)),

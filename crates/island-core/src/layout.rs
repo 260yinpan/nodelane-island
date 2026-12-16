@@ -107,6 +107,7 @@ impl TextMeasurer for Monospace {
 pub enum Slot {
     CompactLeading,
     CompactTrailing,
+    CompactVertical,
     Minimal,
     Overflow,
     Leading,
@@ -119,7 +120,10 @@ pub enum Slot {
 impl Slot {
     pub fn presentation(self) -> Presentation {
         match self {
-            Slot::CompactLeading | Slot::CompactTrailing | Slot::Overflow => Presentation::Compact,
+            Slot::CompactLeading
+            | Slot::CompactTrailing
+            | Slot::CompactVertical
+            | Slot::Overflow => Presentation::Compact,
             Slot::Minimal => Presentation::Minimal,
             Slot::Leading | Slot::Center | Slot::Trailing | Slot::Bottom | Slot::Background => {
                 Presentation::Expanded
@@ -137,9 +141,11 @@ pub struct ViewPath {
 }
 
 impl ViewPath {
-    /// 同一代、同一呈现内可按 Key 重排；重载接管外观时不能接管旧点击。
+    /// 同代同布局内可按 Key 重排；横竖 Compact 共享呈现与迁移动效，不共享控件回调。
     pub fn same_scope(&self, other: &Self) -> bool {
-        self.generation == other.generation && self.slot.presentation() == other.slot.presentation()
+        self.generation == other.generation
+            && self.slot.presentation() == other.slot.presentation()
+            && (self.slot == Slot::CompactVertical) == (other.slot == Slot::CompactVertical)
     }
 }
 
@@ -1502,12 +1508,31 @@ pub fn compact(
     out
 }
 
-pub fn minimal(views: &ActivityViews, anchor: Option<&Layout>, text: &dyn TextMeasurer) -> Layout {
+// 竖排和 Minimal 共用 22 DIP 内容宽度，只有竖排允许按内容增高。
+pub(crate) fn narrow(
+    view: Option<&View>,
+    slot: Slot,
+    anchor: Option<&Layout>,
+    text: &dyn TextMeasurer,
+) -> Layout {
     let mut m = Measure::new(text, None, anchor);
-    let node = m.root(views.minimal.as_ref(), Slot::Minimal, 22.);
-    let mut out = blank(square(26.), 13.);
-    m.slot(node, Rect::new(2., 2., 22., 22.), Align::Center, &mut out);
+    let node = m.root(view, slot, 22.);
+    let height = match (&node, slot) {
+        (Some(n), Slot::CompactVertical) => (n.max.height + 4.).clamp(26., 132.),
+        _ => 26.,
+    };
+    let mut out = blank(Size::new(26., height), 13.);
+    m.slot(
+        node,
+        Rect::new(2., 2., 22., height - 4.),
+        Align::Center,
+        &mut out,
+    );
     out
+}
+
+pub fn minimal(views: &ActivityViews, anchor: Option<&Layout>, text: &dyn TextMeasurer) -> Layout {
+    narrow(views.minimal.as_ref(), Slot::Minimal, anchor, text)
 }
 
 pub(crate) fn more(text: &dyn TextMeasurer) -> Layout {

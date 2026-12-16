@@ -23,6 +23,7 @@ struct FileState {
 struct Entry {
     members: Vec<Member>,
     monitor: Option<u32>,
+    edge: Option<String>,
     fx: f32,
     fy: f32,
 }
@@ -64,6 +65,15 @@ fn load(path: &Path) -> io::Result<Vec<DetachedGroup>> {
                 members,
                 placement: Placement {
                     monitor: entry.monitor,
+                    edge: entry
+                        .edge
+                        .as_deref()
+                        .map(|s| {
+                            island_core::DockEdge::parse(s).ok_or_else(|| {
+                                io::Error::new(io::ErrorKind::InvalidData, "invalid Placement edge")
+                            })
+                        })
+                        .transpose()?,
                     ..Placement::clamped(entry.fx, entry.fy)
                 },
             })
@@ -89,6 +99,7 @@ fn save(path: &Path, groups: &[DetachedGroup]) -> io::Result<()> {
                     })
                     .collect(),
                 monitor: g.placement.monitor,
+                edge: g.placement.edge.map(|e| e.name().into()),
                 fx: g.placement.fx,
                 fy: g.placement.fy,
             })
@@ -213,6 +224,7 @@ mod tests {
                 ],
                 placement: Placement {
                     monitor: Some(42),
+                    edge: Some(island_core::DockEdge::Right),
                     ..Placement::clamped(0.73, 0.51)
                 },
             },
@@ -230,6 +242,13 @@ mod tests {
             assert!(load(&path)?.is_empty());
             Ok(store)
         };
+        fs::write(
+            &path,
+            "[[placement]]\nmonitor=42\nfx=0.25\nfy=0.75\nmembers=[{plugin='a.b', id='one'}]\n",
+        )?;
+        let legacy = load(&path)?;
+        assert_eq!(legacy[0].placement.monitor, Some(42));
+        assert_eq!(legacy[0].placement.edge, None);
         let mut duplicate = groups[1].clone();
         duplicate.members.push(duplicate.members[0].clone());
         for invalid in [vec![duplicate], vec![groups[1].clone(); 2]] {

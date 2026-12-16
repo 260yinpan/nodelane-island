@@ -438,6 +438,14 @@ fn desktop_menu_covers_expanded_blob() -> TestResult {
     Ok(())
 }
 
+fn assert_segment_ink(d: &Desktop, image: &Pixels, center: Point) {
+    // 直接检查单元内的像素，防止回退后只剩黑色热区。
+    assert!((-10..=10).any(|x| (-12..=12).any(|y| {
+        let p = Point::new(center.x + x as f32, center.y + y as f32);
+        d.pixel(image, p)[..3].iter().any(|&v| v > 100)
+    })));
+}
+
 #[test]
 fn minimal_threshold_keeps_visible_icons_and_returns_to_full_width() -> TestResult {
     use island_core::{MinimalThreshold, scene::SegmentKind};
@@ -480,11 +488,7 @@ fn minimal_threshold_keeps_visible_icons_and_returns_to_full_width() -> TestResu
                 .collect();
             assert_eq!(icons.len(), count);
             for center in icons {
-                // 直接检查精简单元内部有实际绘制的图标，不能只有黑色热区。
-                assert!((-10..=10).any(|x| (-10..=10).any(|y| {
-                    let p = Point::new(center.x + x as f32, center.y + y as f32);
-                    d.pixel(&image, p)[..3].iter().any(|&v| v > 100)
-                })));
+                assert_segment_ink(&d, &image, center);
             }
             frames.push((name, image));
             assert_idle(&mut d)?;
@@ -498,7 +502,63 @@ fn minimal_threshold_keeps_visible_icons_and_returns_to_full_width() -> TestResu
 }
 
 #[test]
+fn side_dock_readback_keeps_upright_content() -> TestResult {
+    let dock = BlobId::Anchor(Anchor::Dock);
+    for scale in SCALES.into_iter().chain([117. / 96.]) {
+        let mut d = Desktop::new(scale, false)?;
+        let cloud = View::symbol_with("Cloud", Some(20.), Some(Color::ACCENT_DEFAULT)).key("sky");
+        d.activity(
+            "weather",
+            90,
+            ActivityViews {
+                compact_leading: Some(cloud.clone()),
+                compact_trailing: Some(View::text("18°", TextStyle::Metric)),
+                compact_vertical: Some(View::vstack(
+                    4.,
+                    vec![cloud, View::text("18°", TextStyle::Caption)],
+                )),
+                ..Default::default()
+            },
+        );
+        d.activity(
+            "music",
+            70,
+            ActivityViews {
+                compact_leading: Some(View::text("正在播放", TextStyle::Label)),
+                minimal: Some(View::symbol("Music")),
+                expanded: ExpandedViews {
+                    center: Some(View::text("正在播放", TextStyle::Title)),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        d.settle();
+        let mut frames = vec![("horizontal", d.capture(None)?)];
+        d.input(Input::DockPosition(DockPosition::RightCenter));
+        d.settle();
+        let side = d.capture(None)?;
+        for s in d.stage.segments(&dock) {
+            assert_segment_ink(&d, &side, s.rect.midpoint());
+        }
+        frames.push(("vertical", side));
+        let p = d.stage.segments(&dock).last().unwrap().rect.midpoint();
+        d.input(Input::Move(p));
+        d.settle();
+        frames.push(("readout", d.capture(None)?));
+        d.input(Input::Down(p, Gesture::Left));
+        d.input(Input::Up(p));
+        d.settle();
+        frames.push(("side-expanded", d.capture(None)?));
+        assert_idle(&mut d)?;
+        export_dpi("ISLAND_DOCK_SHOTS", scale, frames)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn auto_hide_draws_only_a_black_bar_until_hover() -> TestResult {
+    use DockPosition::*;
     // 117 DPI 下黑条高 9.75 px，能检出底边按顶边取整留下的半透明缝。
     for scale in SCALES.into_iter().chain([117. / 96.]) {
         let mut d = Desktop::new(scale, false)?;
@@ -518,35 +578,48 @@ fn auto_hide_draws_only_a_black_bar_until_hover() -> TestResult {
         d.input(Input::AutoHideDock(true));
         d.advance(Duration::from_secs(3));
         d.settle();
+        let right = d.extent.0 as i32 - 1;
         let bottom = d.extent.1 as i32 - 1;
         let span = (8. * scale).round() as i32 - 1;
         for (position, name, edge, inner) in [
-            (
-                DockPosition::BottomCenter,
-                "bar-bottom",
-                bottom,
-                bottom - span,
-            ),
-            (DockPosition::TopCenter, "bar", 0, span),
+            (RightCenter, "bar-right", right, right - span),
+            (LeftCenter, "bar-left", 0, span),
+            (BottomCenter, "bar-bottom", bottom, bottom - span),
+            (TopCenter, "bar", 0, span),
         ] {
             d.input(Input::DockPosition(position));
             d.settle();
             let bar = d.capture(None)?;
             let center = d.blob(dock).contour.center;
-            for dx in [-27., 0., 27.] {
+            let side = position.edge().vertical();
+            for delta in [-27., 0., 27.] {
+                let p = if side {
+                    Point::new(center.x, center.y + delta)
+                } else {
+                    Point::new(center.x + delta, center.y)
+                };
+                assert_eq!(d.pixel(&bar, p), [0, 0, 0, 255]);
+            }
+            // 紧贴工作区的整行或整列必须纯黑，反侧两角仍为圆角。
+            let sample = |along, across| {
+                if side {
+                    pixel(&bar, across, along)
+                } else {
+                    pixel(&bar, along, across)
+                }
+            };
+            let mid = if side { center.y } else { center.x };
+            let start = ((mid - 32.) * scale) as i32;
+            let end = ((mid + 32.) * scale) as i32;
+            for i in start..end {
                 assert_eq!(
-                    d.pixel(&bar, Point::new(center.x + dx, center.y)),
-                    [0, 0, 0, 255]
+                    sample(i, edge),
+                    [0, 0, 0, 255],
+                    "{scale}: {position:?} @ {i}"
                 );
             }
-            // 首末物理像素行与屏幕无缝衔接，反侧两角仍为圆角。
-            let left = ((center.x - 32.) * scale) as i32;
-            let right = ((center.x + 32.) * scale) as i32;
-            for x in left..right {
-                assert_eq!(pixel(&bar, x, edge), [0, 0, 0, 255]);
-            }
-            for x in [left, right - 1] {
-                assert!(pixel(&bar, x, inner)[3] < 128);
+            for i in [start, end - 1] {
+                assert!(sample(i, inner)[3] < 128, "{scale}: {position:?} @ {i}");
             }
             assert_idle(&mut d)?;
             frames.push((name, bar));

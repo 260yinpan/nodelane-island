@@ -319,9 +319,13 @@ impl Preferences {
             preview
                 .call::<Option<Table>>(request)?
                 .map(|t| {
-                    let preview = preview_views(&t)?;
+                    let mut preview = preview_views(&t)?;
                     if matches!(job.request, PreviewRequest::Alert { .. }) {
                         ui::validate_alert(&preview.views)?;
+                    } else {
+                        preview.views.plugin_icon = lua
+                            .app_data_ref::<island_core::view::View>()
+                            .map(|icon| icon.clone());
                     }
                     Ok(preview)
                 })
@@ -367,6 +371,7 @@ fn preview_views(t: &Table) -> Result<PreviewResponse> {
     if [
         &views.compact_leading,
         &views.compact_trailing,
+        &views.compact_vertical,
         &views.minimal,
         &views.expanded.leading,
         &views.expanded.center,

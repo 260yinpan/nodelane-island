@@ -1,6 +1,22 @@
 use super::*;
 
 impl<M: TextMeasurer> Stage<M> {
+    // 方向属于每条胶囊；同一屏可以同时存在横排 Dock 和竖排脱离 Blob。
+    pub(super) fn edge(&self, anchor: Anchor) -> Option<DockEdge> {
+        match anchor {
+            Anchor::Dock => Some(self.dock_position.edge()),
+            Anchor::More(_) => None,
+            Anchor::Detached(id) => match &self.drag {
+                Some(d) if d.id == id => d.edge,
+                _ => self.placements.get(&id)?.placement.edge,
+            },
+        }
+    }
+
+    pub(super) fn vertical(&self, anchor: Anchor) -> bool {
+        self.edge(anchor).is_some_and(DockEdge::vertical)
+    }
+
     pub(super) fn monitor_at(&self, p: Point) -> (Option<u32>, Viewport) {
         self.monitors
             .iter()
@@ -10,7 +26,10 @@ impl<M: TextMeasurer> Stage<M> {
 
     pub(super) fn anchor_viewport(&self, anchor: Anchor) -> Viewport {
         let Anchor::Detached(id) = anchor else {
-            return self.viewport;
+            return self
+                .dock_drag
+                .as_ref()
+                .map_or(self.viewport, |d| d.viewport);
         };
         if let Some(park) = self.parks.get(&id)
             && park.flight == Flight::Drag
@@ -161,7 +180,7 @@ impl<M: TextMeasurer> Stage<M> {
         for park in self.parks.values_mut() {
             if let Some((screen, saved)) = park.requested
                 && screen == self.viewport
-                && park.center.distance(screen.restore(saved)) > 0.01
+                && park.center.distance(screen.parked(saved, park.size)) > 0.01
             {
                 park.requested = None;
             }
@@ -250,7 +269,8 @@ impl<M: TextMeasurer> Stage<M> {
             if let Some(park) = self.parks.get_mut(&key)
                 && park.requested == Some(request)
                 && park.size == size
-                && clamp_outside(viewport, zone, park.center, size, &resting) == Some(park.center)
+                && clamp_parked(viewport, zone, park.center, size, &resting, placement.edge)
+                    == Some(park.center)
             {
                 park.members = members;
                 resting.push(Rect::around(park.center, size));
@@ -259,8 +279,10 @@ impl<M: TextMeasurer> Stage<M> {
             }
         }
         for (key, request, members, size) in changed {
-            let wanted = request.0.restore(request.1);
-            if let Some(center) = clamp_outside(request.0, zone, wanted, size, &resting) {
+            let wanted = request.0.parked(request.1, size);
+            if let Some(center) =
+                clamp_parked(request.0, zone, wanted, size, &resting, request.1.edge)
+            {
                 resting.push(Rect::around(center, size));
                 self.order += 1;
                 let park = self.parks.entry(key).or_insert_with(|| Park {
@@ -324,15 +346,17 @@ impl<M: TextMeasurer> Stage<M> {
 
     pub(super) fn finish_flights(&mut self) {
         let mut changed = false;
-        if let Some(d) = &mut self.drag
-            && d.minimal
-            && self
-                .bodies
-                .iter()
-                .any(|b| b.id == BlobId::Anchor(Anchor::Detached(d.id)) && !b.bridge.connected)
-        {
-            d.minimal = false;
-            changed = true;
+        if let Some(d) = &mut self.drag {
+            d.sampled = true;
+            if d.minimal
+                && self
+                    .bodies
+                    .iter()
+                    .any(|b| b.id == BlobId::Anchor(Anchor::Detached(d.id)) && !b.bridge.connected)
+            {
+                d.minimal = false;
+                changed = true;
+            }
         }
         for (&id, p) in &mut self.parks {
             if matches!(p.flight, Flight::Restoring | Flight::Release)

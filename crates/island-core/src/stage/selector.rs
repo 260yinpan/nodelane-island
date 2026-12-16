@@ -10,6 +10,7 @@ pub(super) struct Selector {
     choices: Vec<ActivityId>,
     pub(super) top: usize,
     visible: usize,
+    up: bool,
 }
 
 impl Selector {
@@ -72,13 +73,27 @@ impl<M: TextMeasurer> Stage<M> {
             )
             .cloned()
             .collect();
-        let bottom = self.dock_position.bottom();
-        let room = self.viewport.work.height - 2. * crate::TOP_MARGIN - dock.rect.height;
+        let edge = self.dock_position.edge();
+        let side = edge.vertical();
+        let work = self.viewport.work;
+        let cy = dock.rect.midpoint().y + entry.rect.midpoint().y;
+        // 侧边第一行与入口等高，其余横向 Compact 向余量较大的一侧依次连接。
+        let bottom = if side {
+            cy > work.midpoint().y
+        } else {
+            self.dock_position.bottom()
+        };
+        let room = if side {
+            (cy - work.y).max(work.bottom() - cy) - crate::TOP_MARGIN + 23.
+        } else {
+            work.height - 2. * crate::TOP_MARGIN - dock.rect.height
+        };
         let visible = choices.len().min(MAX_ROWS).min((room / ROW_STEP) as usize);
         if visible == 0 {
             return None;
         }
         let s = self.selector.as_mut()?;
+        s.up = bottom;
         if choices != s.choices || visible != s.visible {
             if let Some(first) = s.rows().first()
                 && let Some(index) = choices.iter().position(|id| id == first)
@@ -95,16 +110,29 @@ impl<M: TextMeasurer> Stage<M> {
         // 第零行总是紧邻三点，液桥和朗读顺序不变，只镜像生长方向和翻行提示。
         let has_prev = s.top > 0;
         let has_next = s.top + visible < s.choices.len();
-        let origin = Rect::new(
-            dock.rect.midpoint().x + entry.rect.x,
-            if bottom {
-                dock.rect.y
-            } else {
-                dock.rect.bottom() - 1.
-            },
-            entry.rect.width,
-            1.,
-        );
+        let origin = if side {
+            Rect::new(
+                if edge == DockEdge::Left {
+                    dock.rect.right() - 1.
+                } else {
+                    dock.rect.x
+                },
+                cy - 13.,
+                1.,
+                26.,
+            )
+        } else {
+            Rect::new(
+                dock.rect.midpoint().x + entry.rect.x,
+                if bottom {
+                    dock.rect.y
+                } else {
+                    dock.rect.bottom() - 1.
+                },
+                entry.rect.width,
+                1.,
+            )
+        };
         let mut rows = Vec::with_capacity(visible);
         let step = if bottom { -ROW_STEP } else { ROW_STEP };
         for i in 0..visible {
@@ -122,9 +150,13 @@ impl<M: TextMeasurer> Stage<M> {
                 );
             }
             // 各行独立对齐三点。靠边时若按最宽行整体内移，窄行会离开入口、断开液桥。
-            let mut rect = self
-                .viewport
-                .attached_rect(dock.rect, origin.midpoint().x, size, false);
+            let mut rect = if side {
+                self.viewport
+                    .side_rect(dock.rect, cy, size, edge == DockEdge::Left, false)
+            } else {
+                self.viewport
+                    .attached_rect(dock.rect, origin.midpoint().x, size, false)
+            };
             rect.y += step * i as f32;
             rows.push(Target {
                 id: BlobId::Anchor(anchor),
@@ -165,7 +197,7 @@ impl<M: TextMeasurer> Stage<M> {
 
     pub(super) fn scroll_more(&mut self, down: bool) {
         let Some(s) = &mut self.selector else { return };
-        let top = if down != self.dock_position.bottom() {
+        let top = if down != s.up {
             (s.top + 1).min(s.choices.len() - s.visible)
         } else {
             s.top.saturating_sub(1)
@@ -185,7 +217,7 @@ impl<M: TextMeasurer> Stage<M> {
         };
         let current = s.top + usize::from(row);
         let last = s.choices.len() - 1;
-        let index = match (key, self.dock_position.bottom()) {
+        let index = match (key, s.up) {
             (Down, false) | (Up, true) | (Right, _) => (current + 1).min(last),
             (Up, false) | (Down, true) | (Left, _) => current.saturating_sub(1),
             (PageDown, false) | (PageUp, true) => (current + s.visible).min(last),

@@ -2,10 +2,23 @@
 use super::*;
 use crate::{TOP_MARGIN, prefs::PreviewResponse};
 
+/// 仅预览选择方向，插件仍只接收三种 Presentation。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Standard(Presentation),
+    Vertical,
+}
+
+impl From<Presentation> for Mode {
+    fn from(p: Presentation) -> Self {
+        Self::Standard(p)
+    }
+}
+
 /// Alert 由打扰等级决定呈现；只有 Activity 使用指定的 Presentation。
 pub fn settled<M: TextMeasurer>(
     response: &PreviewResponse,
-    presentation: Presentation,
+    presentation: impl Into<Mode>,
     level: Option<InterruptionLevel>,
     measurer: M,
 ) -> Option<Stage<M>> {
@@ -21,6 +34,15 @@ pub fn settled<M: TextMeasurer>(
         false,
         measurer,
     );
+    let presentation = match presentation.into() {
+        Mode::Standard(p) => p,
+        Mode::Vertical => {
+            if level.is_none() {
+                stage.dock_position = DockPosition::LeftCenter;
+            }
+            Presentation::Compact
+        }
+    };
     stage.preview = Some(match level {
         Some(InterruptionLevel::Peek) => Presentation::Compact,
         Some(_) => Presentation::Expanded,

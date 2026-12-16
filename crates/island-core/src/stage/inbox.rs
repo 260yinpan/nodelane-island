@@ -12,7 +12,7 @@ const CARD: BlobId = BlobId::Expanded(Anchor::Dock);
 
 #[derive(Default)]
 pub(super) struct Inbox {
-    badge: Option<(usize, Arc<Layout>)>,
+    badge: Option<(usize, bool, Arc<Layout>)>,
     collapsed: HashSet<Arc<str>>,
     first: usize,
     last: usize,
@@ -72,8 +72,10 @@ impl<M: TextMeasurer> Stage<M> {
         if anchor != Anchor::Dock || n == 0 || self.arbiter.hidden() {
             return None;
         }
-        if let Some((count, entry)) = &self.inbox.badge
+        let vertical = self.vertical(anchor);
+        if let Some((count, side, entry)) = &self.inbox.badge
             && n == *count
+            && vertical == *side
         {
             return Some(entry.clone());
         }
@@ -91,21 +93,31 @@ impl<M: TextMeasurer> Stage<M> {
                 .into(),
             }),
         );
-        let entry = Arc::new(layout::compact(
-            &ActivityViews {
-                compact_leading: Some(layers),
-                compact_trailing: Some(View::text(&n.to_string(), TextStyle::Metric)),
-                ..Default::default()
-            },
-            64.,
-            CompactKind::Segment {
-                first: false,
-                last: true,
-            },
-            None,
-            &self.measurer,
-        ));
-        self.inbox.badge = Some((n, entry.clone()));
+        let count = View::text(&n.to_string(), TextStyle::Metric);
+        let entry = Arc::new(if vertical {
+            layout::narrow(
+                Some(&View::vstack(2., vec![layers, count])),
+                layout::Slot::CompactVertical,
+                None,
+                &self.measurer,
+            )
+        } else {
+            layout::compact(
+                &ActivityViews {
+                    compact_leading: Some(layers),
+                    compact_trailing: Some(count),
+                    ..Default::default()
+                },
+                64.,
+                CompactKind::Segment {
+                    first: false,
+                    last: true,
+                },
+                None,
+                &self.measurer,
+            )
+        });
+        self.inbox.badge = Some((n, vertical, entry.clone()));
         Some(entry)
     }
 
@@ -162,11 +174,15 @@ impl<M: TextMeasurer> Stage<M> {
 
     pub(super) fn inbox_layout(&mut self) -> (Arc<Layout>, u8) {
         let limits = self.expanded_limits();
-        let w = ExpandedSize::Xl.dimensions(limits.width).0;
-        let room = (w - 48.).max(0.);
         let items = &self.arbiter.inbox;
         let depth = items.len().saturating_sub(1).min(2) as u8;
-        let available = (limits.height - f32::from(depth) * 6.).max(100.);
+        let side = self.vertical(Anchor::Dock);
+        let extra = f32::from(depth) * 6.;
+        let w = ExpandedSize::Xl
+            .dimensions(limits.width - if side { extra } else { 0. })
+            .0;
+        let room = (w - 48.).max(0.);
+        let available = (limits.height - if side { 0. } else { extra }).max(100.);
         if let Some(item) = self.inbox.selected(&self.arbiter) {
             return (Arc::new(self.inbox_detail(item, w, available)), depth);
         }

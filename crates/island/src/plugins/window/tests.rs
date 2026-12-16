@@ -559,6 +559,14 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
     assert_eq!(saved.dock_position, DockPosition::BottomRight);
     assert!(saved.expand_on_hover);
     assert!(saved.auto_hide_dock);
+    let dragged = DockPosition::Custom {
+        edge: island_core::DockEdge::Right,
+        offset: 3500,
+    };
+    services.dispatch(Request::Menu(MenuAction::DockPosition(dragged)))?;
+    until(&mut window, |s| s.environment.dock_position == dragged);
+    window.runtime.writers.config.flush()?;
+    assert_eq!(island_script::discover(&dir)?.dock_position, dragged);
     window.dispatch(Command::DockPosition(DockPosition::TopCenter))?;
     window.dispatch(Command::Scale(IslandScale::default()))?;
     window.dispatch(Command::MinimalThreshold(MinimalThreshold::default()))?;

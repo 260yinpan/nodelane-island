@@ -56,6 +56,7 @@ fn dock_positions_keep_the_selected_edge_and_expand_inward() {
                 TopLeft | BottomLeft => r.x,
                 TopCenter | BottomCenter => r.midpoint().x,
                 TopRight | BottomRight => r.right(),
+                _ => unreachable!("此表只检查上下边预设"),
             };
             near(x, edge);
             let margin = if bottom {
@@ -1460,15 +1461,7 @@ fn drift_without_click(h: &mut Host, at: Point) {
 #[test]
 fn reaching_the_drag_threshold_on_an_ineligible_target_cancels_the_click() {
     let mut h = Host::new(true);
-    let mut p = manual_policy();
-    p.channels.insert(
-        "brief".into(),
-        ChannelPolicy::Alert {
-            level: InterruptionLevel::Peek,
-            enabled: true,
-        },
-    );
-    h.input(Input::Configure("test".into(), p));
+    h.input(with_peek(manual_policy()));
     let mut a = snapshot("manual", 2);
     a.channel = "manual".into();
     a.views.expanded.center = Some(View::button(View::symbol("Next")).key("button"));

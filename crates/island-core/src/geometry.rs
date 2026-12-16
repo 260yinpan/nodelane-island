@@ -6,6 +6,9 @@ use crate::{
 };
 
 pub const TOP_MARGIN: f32 = 8.0;
+// 给最大化窗口的标题栏按钮留出操作区。
+pub(crate) const TITLE_HEIGHT: f32 = 48.;
+pub(crate) const TITLE_BUTTONS: f32 = 144.;
 pub const BLEED: f32 = 48.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -49,6 +52,10 @@ impl Point {
     }
 }
 impl Rect {
+    pub(crate) fn capsule_radius(self) -> f32 {
+        self.width.min(self.height) * 0.5
+    }
+
     pub fn midpoint(self) -> Point {
         let (x, y) = self.center();
         Point::new(x, y)
@@ -86,6 +93,95 @@ pub struct Viewport {
     pub work: Rect,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DockEdge {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl DockEdge {
+    pub fn vertical(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Top => "top",
+            Self::Bottom => "bottom",
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        [Self::Top, Self::Bottom, Self::Left, Self::Right]
+            .into_iter()
+            .find(|edge| edge.name() == s)
+    }
+
+    pub(crate) fn along(self, p: Point) -> f32 {
+        if self.vertical() { p.y } else { p.x }
+    }
+
+    // 用未吸附的抓取点判断，避免换向后胶囊长边变化导致反复进出。角落换边留 8 DIP 回差。
+    pub(crate) fn snap(work: Rect, p: Point, previous: Option<Self>, force: bool) -> Option<Self> {
+        let distance = |edge| match edge {
+            Self::Top => p.y - work.y,
+            Self::Bottom => work.bottom() - p.y,
+            Self::Left => p.x - work.x,
+            Self::Right => work.right() - p.x,
+        };
+        let mut edge = Self::Top;
+        for next in [Self::Bottom, Self::Left, Self::Right] {
+            if distance(next) < distance(edge) {
+                edge = next;
+            }
+        }
+        // Dock 松手时四边都可选，不再要求新边进入 24 DIP 吸附区。
+        if let Some(old) = previous
+            && distance(old) <= 40.
+            && (distance(old) <= distance(edge) + 8. || !force && distance(edge) > 24.)
+        {
+            return Some(old);
+        }
+        (force || distance(edge) <= 24.).then_some(edge)
+    }
+
+    pub(crate) fn position(self, work: Rect, center: Point) -> DockPosition {
+        let origin = self.along(Point::new(work.x, work.y));
+        let length = if self.vertical() {
+            work.height
+        } else {
+            work.width
+        };
+        let offset = ((self.along(center) - origin) / length.max(1.)).clamp(0., 1.);
+        DockPosition::Custom {
+            edge: self,
+            offset: (offset * 10000.).round() as u16,
+        }
+    }
+
+    pub(crate) fn place(self, viewport: Viewport, center: Point, size: Size) -> Rect {
+        let work = viewport.work;
+        let mut r = Rect::around(center, size);
+        match self {
+            Self::Top => {
+                r.y = work.y + TOP_MARGIN;
+                r.x = r.x.min(work.right() - viewport.title_inset() - size.width);
+            }
+            Self::Bottom => r.y = work.bottom() - TOP_MARGIN - size.height,
+            Self::Left => r.x = work.x + TOP_MARGIN,
+            Self::Right => {
+                r.x = work.right() - TOP_MARGIN - size.width;
+                r.y = r.y.max(work.y + TITLE_HEIGHT);
+            }
+        }
+        viewport.fit_rect(r.x, r.y, size)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DockPosition {
     TopLeft,
@@ -95,40 +191,61 @@ pub enum DockPosition {
     BottomLeft,
     BottomCenter,
     BottomRight,
+    LeftCenter,
+    RightCenter,
+    /// 胶囊中心在工作区主轴上的万分比，换屏、改变缩放后仍按原比例定位。
+    Custom {
+        edge: DockEdge,
+        offset: u16,
+    },
 }
 
 impl DockPosition {
+    pub fn edge(self) -> DockEdge {
+        match self {
+            Self::TopLeft | Self::TopCenter | Self::TopRight => DockEdge::Top,
+            Self::BottomLeft | Self::BottomCenter | Self::BottomRight => DockEdge::Bottom,
+            Self::LeftCenter => DockEdge::Left,
+            Self::RightCenter => DockEdge::Right,
+            Self::Custom { edge, .. } => edge,
+        }
+    }
+
     pub(crate) fn bottom(self) -> bool {
-        matches!(
-            self,
-            Self::BottomLeft | Self::BottomCenter | Self::BottomRight
-        )
+        self.edge() == DockEdge::Bottom
     }
 
     pub(crate) fn rect(self, viewport: Viewport, size: Size) -> Rect {
         let work = viewport.work;
         // 顶部沿用 Dock 宽度预算两侧的标题栏安全区。底部以工作区为准，避开任务栏。
-        let inset = if self.bottom() {
+        let inset = if self.edge() == DockEdge::Top {
+            viewport.title_inset()
+        } else {
             TOP_MARGIN
-        } else {
-            (work.width - viewport.dock_limit()) * 0.5
         };
-        let x = match self {
-            Self::TopLeft | Self::BottomLeft => work.x + inset,
-            Self::TopCenter | Self::BottomCenter => work.midpoint().x - size.width * 0.5,
-            Self::TopRight | Self::BottomRight => work.right() - inset - size.width,
+        let offset = match self {
+            Self::TopLeft | Self::BottomLeft => 0.,
+            Self::TopRight | Self::BottomRight => 1.,
+            Self::Custom { offset, .. } => f32::from(offset) / 10000.,
+            _ => 0.5,
         };
-        let y = if self.bottom() {
-            work.bottom() - TOP_MARGIN - size.height
-        } else {
-            work.y + TOP_MARGIN
-        };
-        viewport.fit_rect(x, y, size)
+        let left = work.x + inset + size.width * 0.5;
+        let right = work.right() - inset - size.width * 0.5;
+        let center = Point::new(
+            (work.x + offset * work.width).max(left).min(right),
+            work.y + offset * work.height,
+        );
+        self.edge().place(viewport, center, size)
     }
 
     // Idle 和隐藏时仍按同一侧对齐保底吸附区。
     pub(crate) fn zone(self, viewport: Viewport) -> Rect {
-        self.rect(viewport, Size::new(168., 34.)).outset(16.)
+        let size = if self.edge().vertical() {
+            Size::new(34., 168.)
+        } else {
+            Size::new(168., 34.)
+        };
+        self.rect(viewport, size).outset(16.)
     }
 }
 
@@ -137,9 +254,12 @@ impl Viewport {
         self.dock_zone().midpoint()
     }
     pub fn dock_limit(self) -> f32 {
-        (self.work.width - 288.)
+        (self.work.width - 2. * TITLE_BUTTONS)
             .max(320.)
             .min((self.work.width - 64.).max(168.))
+    }
+    pub(crate) fn title_inset(self) -> f32 {
+        ((self.work.width - self.dock_limit()) * 0.5).max(TOP_MARGIN)
     }
     pub fn detached_limit(self) -> f32 {
         (self.work.width - 96.)
@@ -163,10 +283,39 @@ impl Viewport {
         )
     }
 
+    pub(crate) fn parked(self, p: Placement, size: Size) -> Point {
+        let center = self.restore(p);
+        p.edge
+            .map_or(center, |edge| edge.place(self, center, size).midpoint())
+    }
+
+    // 沿锚点主轴至少重叠一个端盖直径，以便液桥连续。
+    fn align_attachment(start: f32, span: f32, center: f32, length: f32) -> f32 {
+        let overlap = 34.0f32.min(span).min(length);
+        (center - length * 0.5).clamp(start + overlap - length, start + span - overlap)
+    }
+
+    // 侧边只改变附着方向，展开体和更多行内部仍按正常阅读方向布局。
+    pub(crate) fn side_rect(
+        self,
+        anchor: Rect,
+        cy: f32,
+        size: Size,
+        left: bool,
+        absorbed: bool,
+    ) -> Rect {
+        let x = match (left, absorbed) {
+            (true, true) => anchor.x,
+            (false, true) => anchor.right() - size.width,
+            (true, false) => anchor.right() + 6.,
+            (false, false) => anchor.x - 6. - size.width,
+        };
+        let y = Self::align_attachment(anchor.y, anchor.height, cy, size.height);
+        self.fit_rect(x, y, size)
+    }
+
     pub fn attached_rect(self, anchor: Rect, cx: f32, size: Size, absorbed: bool) -> Rect {
-        let overlap = 34.0f32.min(anchor.width).min(size.width);
-        let x = (cx - size.width * 0.5)
-            .clamp(anchor.x + overlap - size.width, anchor.right() - overlap);
+        let x = Self::align_attachment(anchor.x, anchor.width, cx, size.width);
         let below = anchor.bottom() + 6.;
         let y = if absorbed {
             anchor.y
@@ -199,7 +348,7 @@ impl Viewport {
 pub struct Contour {
     pub center: Point,
     pub blob: Blob,
-    /// 靠边圆角的压平比例：-1 为平顶，1 为平底，0 为上下对称。
+    /// 小黑条沿短轴压平：负值为上或左，正值为下或右。
     pub flat_edge: f32,
 }
 impl Contour {
@@ -210,7 +359,7 @@ impl Contour {
             blob: Blob {
                 width: rect.width,
                 height: rect.height,
-                radius: radius.clamp(0., 0.5 * rect.width.min(rect.height)),
+                radius: radius.clamp(0., rect.capsule_radius()),
                 exponent,
             },
         }
@@ -218,24 +367,32 @@ impl Contour {
     pub fn rect(self) -> Rect {
         Rect::around(self.center, Size::new(self.blob.width, self.blob.height))
     }
-    fn shape_at(self, y: f32) -> Blob {
+    fn shape_at(self, p: Point) -> Blob {
         let mut shape = self.blob;
-        if (y - self.center.y) * self.flat_edge > 0. {
+        let normal = if shape.width < shape.height {
+            p.x - self.center.x
+        } else {
+            p.y - self.center.y
+        };
+        if normal * self.flat_edge > 0. {
             shape.radius *= 1. - self.flat_edge.abs();
         }
         shape
     }
     pub fn sdf(self, p: Point) -> f32 {
-        self.shape_at(p.y)
+        self.shape_at(p)
             .sdf_distance(p.x - self.center.x, p.y - self.center.y)
     }
-    /// 墨迹矩形最远角的距离。贴边时上下圆角不同，不能只取纵向较远的一边。
+    /// 墨迹矩形最远角的距离。贴边时两侧圆角不同，须检查四个角。
     pub(crate) fn ink_distance(self, ink: Rect) -> f32 {
         let dx = (ink.x - self.center.x)
             .abs()
             .max((ink.right() - self.center.x).abs());
         if self.flat_edge != 0. {
-            let distance = |y| self.shape_at(y).sdf_distance(dx, y - self.center.y);
+            let distance = |y| {
+                self.sdf(Point::new(ink.x, y))
+                    .max(self.sdf(Point::new(ink.right(), y)))
+            };
             return distance(ink.y).max(distance(ink.bottom()));
         }
         let dy = (ink.y - self.center.y)
@@ -285,8 +442,8 @@ pub fn contour_gap(a: Contour, b: Contour) -> f32 {
             f64::from(s.exponent),
         )
     };
-    let (ax, ay, ar, an) = shape(a.shape_at(b.center.y));
-    let (bx, by, br, bn) = shape(b.shape_at(a.center.y));
+    let (ax, ay, ar, an) = shape(a.shape_at(b.center));
+    let (bx, by, br, bn) = shape(b.shape_at(a.center));
     let floor = -ax.min(ay).min(bx.min(by));
     let x = dx - (ax - ar + bx - br);
     let y = dy - (ay - ar + by - br);

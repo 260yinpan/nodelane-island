@@ -24,7 +24,7 @@ pub(super) struct Config {
     pub expand_on_hover: bool,
     #[serde(default, with = "MonitorSelection")]
     pub monitor_policy: MonitorPolicy,
-    #[serde(default, with = "DockSelection")]
+    #[serde(default, deserialize_with = "dock_position")]
     pub dock_position: DockPosition,
     #[serde(default, rename = "scale_percent", deserialize_with = "fixed_scale")]
     pub scale: IslandScale,
@@ -56,15 +56,29 @@ enum MonitorSelection {
     Foreground,
 }
 
-#[derive(Deserialize)]
-#[serde(remote = "DockPosition", rename_all = "snake_case")]
-enum DockSelection {
-    TopLeft,
-    TopCenter,
-    TopRight,
-    BottomLeft,
-    BottomCenter,
-    BottomRight,
+fn dock_position<'de, D: serde::Deserializer<'de>>(input: D) -> Result<DockPosition, D::Error> {
+    use DockPosition::*;
+    let value = String::deserialize(input)?;
+    Ok(match value.as_str() {
+        "top_left" => TopLeft,
+        "top_center" => TopCenter,
+        "top_right" => TopRight,
+        "bottom_left" => BottomLeft,
+        "bottom_center" => BottomCenter,
+        "bottom_right" => BottomRight,
+        "left_center" => LeftCenter,
+        "right_center" => RightCenter,
+        _ => {
+            let custom = value.split_once(':').and_then(|(name, n)| {
+                let edge = island_core::DockEdge::parse(name)?;
+                let offset = n.parse::<u16>().ok()?;
+                (offset <= 10000).then_some(Custom { edge, offset })
+            });
+            custom.ok_or_else(|| {
+                serde::de::Error::custom(format!("invalid dock_position: {value}"))
+            })?
+        }
+    })
 }
 
 fn fixed_scale<'de, D: serde::Deserializer<'de>>(input: D) -> Result<IslandScale, D::Error> {

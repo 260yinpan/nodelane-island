@@ -208,15 +208,7 @@ fn activity_rows_use_header_name_effective_channel_and_current_residency() {
 #[test]
 fn peek_and_expanded_alerts_offer_their_own_channel_and_hold_banner_reading() {
     let mut h = Host::new(true);
-    let mut policy = PluginPolicy::default();
-    policy.channels.insert(
-        "brief".into(),
-        ChannelPolicy::Alert {
-            level: InterruptionLevel::Peek,
-            enabled: true,
-        },
-    );
-    h.input(Input::Configure("test".into(), policy));
+    h.input(with_peek(PluginPolicy::default()));
     h.input(alert("incoming", "brief"));
     h.ticks(90);
     let dock = h.center(Anchor::Dock);

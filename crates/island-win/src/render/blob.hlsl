@@ -29,13 +29,16 @@ float4 vertex(uint id : SV_VertexID) : SV_Position {
 // (implicit distance, analytic gradient in physical pixel coordinates).
 float3 contour(float2 p, Blob b, float edge) {
     // 与 Contour::shape_at 一致，只收紧贴边一侧的圆角。
-    if (p.y * edge > 0) b.radius *= 1 - abs(edge);
+    if ((b.half_size.x < b.half_size.y ? p.x : p.y) * edge > 0) b.radius *= 1 - abs(edge);
     float2 q = abs(p) - (b.half_size - b.radius);
     float2 c = max(q, 0);
     float2 direction = sign(p);
     if (max(c.x,c.y) == 0) {
-        return q.x > q.y ? float3(q.x - b.radius, direction.x, 0)
-                         : float3(q.y - b.radius, 0, direction.y);
+        // 平角的两个距离相等时优先取贴边法线，端点也不画亮线。
+        bool side = edge != 0 && b.half_size.x < b.half_size.y;
+        return (side ? q.x >= q.y : q.x > q.y)
+            ? float3(q.x - b.radius, direction.x, 0)
+            : float3(q.y - b.radius, 0, direction.y);
     }
     float n=b.exponent;
     float arc = n==2 ? length(c) : pow(dot(pow(c,n),float2(1,1)),1/n);
@@ -58,8 +61,13 @@ float3 bridge(float3 a, float3 b, float k, float h) {
 // 背弧在远离 Dock 的一侧露出，沿用底部的单物理像素描边，不扩展内容遮罩。
 float4 stack_arcs(float2 p, Blob b) {
     float4 arcs = 0;
+    // 侧边背弧在转置后的局部坐标求距，正文始终保持正向。
+    if (stack_step.x < 0) {
+        p = p.yx;
+        b.half_size = b.half_size.yx;
+    }
     [loop] for (uint i=0; i<stack_depth; ++i) {
-        b.half_size.x -= stack_step.x;
+        b.half_size.x -= abs(stack_step.x);
         if (b.half_size.x <= 0) break;
         b.radius = min(b.radius, b.half_size.x);
         p.y -= stack_step.y;
@@ -120,7 +128,7 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
             float t = saturate(0.5 + p.y / max(2*b.half_size.y,1e-4));
             strokes[i] = b.stroke.rgb * lerp(b.stroke.a,b.bottom,t) * b.opacity;
             // 贴合处不留亮线，侧边和朝向工作区的圆角仍保留内描边。
-            strokes[i] *= 1 - saturate(edge * d.z);
+            strokes[i] *= 1 - saturate(edge * (b.half_size.x < b.half_size.y ? d.y : d.z));
             opacities[i] = b.opacity;
             if (d.x <= nearest) {
                 nearest = d.x;
@@ -155,7 +163,7 @@ float4 pixel(float4 position : SV_Position) : SV_Target {
             Blob front = blobs[stack_slot];
             float2 p = position.xy - front.center;
             // 收起时前景会淡出，仍按完整轮廓遮掉后层，避免透出内部接缝。
-            if (p.y * stack_step.y > 0) layer += stack_arcs(p, front)*(1-max(cover,layer.a));
+            if ((stack_step.x < 0 ? p.x : p.y) * stack_step.y > 0) layer += stack_arcs(p, front)*(1-max(cover,layer.a));
         }
         layer.a += shade*(1-layer.a);
         result = layer + result*(1-layer.a);

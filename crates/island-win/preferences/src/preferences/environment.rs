@@ -58,6 +58,8 @@ fn dock_position(
         (TopLeft, "上左"),
         (TopCenter, "上中"),
         (TopRight, "上右"),
+        (LeftCenter, "左侧居中"),
+        (RightCenter, "右侧居中"),
         (BottomLeft, "下左"),
         (BottomCenter, "下中"),
         (BottomRight, "下右"),
@@ -66,44 +68,68 @@ fn dock_position(
         .use_keyed_state("dock-focus", cx, |_, cx| options.map(|_| cx.focus_handle()))
         .read(cx)
         .clone();
-    let current = selected_index(&options, position);
-    let pills = options.into_iter().enumerate().map(|(i, (value, label))| {
-        let selected = i == current;
+    let label = match position {
+        Custom { edge, offset } => {
+            use island_core::DockEdge::*;
+            let side = match edge {
+                Top => "顶部",
+                Bottom => "底部",
+                Left => "左侧",
+                Right => "右侧",
+            };
+            format!("{side} · {}%", (offset + 50) / 100)
+        }
+        _ => options[selected_index(&options, position)].1.to_owned(),
+    };
+    let pill = |side: bool, selected: bool| {
         let ink = if selected { c.accent } else { c.secondary };
-        let choose =
-            cx.listener(move |p, _: &ClickEvent, _, cx| p.send(Command::DockPosition(value), cx));
-        let pill = div()
-            .w(control::DOCK_PILL.width)
-            .h(control::DOCK_PILL.height)
+        let size = control::DOCK_PILL;
+        div()
+            .w(if side { size.height } else { size.width })
+            .h(if side { size.width } else { size.height })
             .rounded_full()
             .border(stroke::LINE)
             .border_color(ink)
-            .when(selected, |d| d.bg(ink));
-        Radio::new(i)
-            .track_focus(&focus[i])
-            .set_position(i + 1, options.len())
-            .accessibility_label(label)
-            .checked(selected)
-            .disabled(locked)
-            .flex()
-            .items_center()
-            .justify_center()
-            .h(control::HEIGHT)
-            .rounded(radius::ITEM)
-            .border(stroke::LINE)
-            .border_color(transparent_black())
-            .focus_visible(|s| s.border_color(c.accent))
-            .when(!locked, |el| {
-                el.cursor_pointer()
-                    .hover(|s| s.bg(tint(c.accent)))
-                    .active(|s| s.bg(c.pressed))
-                    .tooltip(move |w, cx| Tooltip::new(label).build(w, cx))
-            })
-            .child(pill)
-            .on_change(move |_, e, w, cx| choose(e, w, cx))
-    });
+            .when(selected, |d| d.bg(ink))
+    };
+    let mut pills: Vec<_> = options
+        .into_iter()
+        .enumerate()
+        .map(|(i, (value, label))| {
+            let selected = value == position;
+            let side = value.edge().vertical();
+            let choose = cx
+                .listener(move |p, _: &ClickEvent, _, cx| p.send(Command::DockPosition(value), cx));
+            Radio::new(i)
+                .track_focus(&focus[i])
+                .set_position(i + 1, options.len())
+                .accessibility_label(label)
+                .checked(selected)
+                .disabled(locked)
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(if side { control::HEIGHT } else { px(24.) })
+                .rounded(radius::ITEM)
+                .border(stroke::LINE)
+                .border_color(transparent_black())
+                .focus_visible(|s| s.border_color(c.accent))
+                .when(!locked, |el| {
+                    el.cursor_pointer()
+                        .hover(|s| s.bg(tint(c.accent)))
+                        .active(|s| s.bg(c.pressed))
+                        .tooltip(move |w, cx| Tooltip::new(label).build(w, cx))
+                })
+                .child(pill(side, selected))
+                .on_change(move |_, e, w, cx| choose(e, w, cx))
+                .into_any_element()
+        })
+        .collect();
+    // 中央留空，不占单选组序号。自定义位置单独标记，八个预设都能直接选回。
+    pills.insert(4, div().into_any_element());
     let screen = RadioGroup::new("dock-position")
-        .aria_label("停靠区位置")
+        .aria_label(format!("停靠区位置，{label}"))
+        .relative()
         .grid()
         .grid_cols(3)
         .w(control::DOCK_SCREEN)
@@ -112,7 +138,32 @@ fn dock_position(
         .bg(c.stage)
         .border(stroke::LINE)
         .border_color(c.secondary)
-        .children(pills);
+        .children(pills)
+        .when_some(
+            match position {
+                Custom { edge, offset } => Some((edge, f32::from(offset) / 10000.)),
+                _ => None,
+            },
+            |screen, (edge, t)| {
+                use island_core::DockEdge::*;
+                let along = |span: Pixels| {
+                    (span * t - control::DOCK_PILL.width / 2.)
+                        .clamp(space::XXS, span - control::DOCK_PILL.width - space::XXS)
+                };
+                let marker = pill(edge.vertical(), true).absolute();
+                let marker = if edge.vertical() {
+                    marker.top(along(px(80.) + space::XXS * 2.))
+                } else {
+                    marker.left(along(control::DOCK_SCREEN))
+                };
+                screen.child(match edge {
+                    Top => marker.top(space::XS),
+                    Bottom => marker.bottom(space::XS),
+                    Left => marker.left(space::XS),
+                    Right => marker.right(space::XS),
+                })
+            },
+        );
     // 单选组默认按一维顺序切换；方向键在示意图中按行列移动，边缘不跨行。
     let screen = screen.capture_key_down(cx.listener(move |p, e: &KeyDownEvent, w, cx| {
         if locked || e.keystroke.modifiers.modified() {
@@ -122,11 +173,10 @@ fn dock_position(
             return;
         };
         let next = match e.keystroke.key.as_str() {
-            "up" if i >= 3 => i - 3,
-            "down" if i < 3 => i + 3,
-            "left" if i % 3 != 0 => i - 1,
-            "right" if i % 3 != 2 => i + 1,
-            "up" | "down" | "left" | "right" => i,
+            "up" => [0, 1, 2, 0, 2, 3, 1, 4][i],
+            "down" => [3, 6, 4, 5, 7, 5, 6, 7][i],
+            "left" => [0, 0, 1, 3, 3, 5, 5, 6][i],
+            "right" => [1, 2, 2, 4, 4, 6, 7, 7][i],
             _ => return,
         };
         w.prevent_default();
@@ -140,7 +190,7 @@ fn dock_position(
     focus_target(row())
         .gap(space::LG)
         .when(locked, |r| r.opacity(0.5))
-        .child(options[current].1)
+        .child(label)
         .child(
             column()
                 .gap_0()
@@ -471,11 +521,11 @@ impl Panel {
             cx,
         );
         let threshold = policy(
-            "精简触发宽度",
+            "精简触发长度",
             env.minimal_threshold,
             MinimalThreshold::options().map(|t| match t.percent() {
                 Some(p) => (t, format!("工作区的 {p}%")),
-                None => (t, "可用宽度上限".into()),
+                None => (t, "可用长度上限".into()),
             }),
             Command::MinimalThreshold,
             locked,
@@ -510,7 +560,7 @@ impl Panel {
             .child(setting(
                 c,
                 "停靠区位置",
-                Some("点击示意图中的胶囊选择位置。顶部向下展开，底部向上展开。"),
+                Some("点击示意图选择位置，或按住右键拖动停靠区。左右侧竖排，向屏幕内侧展开。"),
                 position,
             ))
             .child(divider(c))
@@ -523,8 +573,8 @@ impl Panel {
             .child(divider(c))
             .child(setting(
                 c,
-                "精简触发宽度",
-                Some("超宽时逐个精简低优先级活动，悬停可查看完整内容。"),
+                "精简触发长度",
+                Some("横排按工作区宽度、竖排按高度计算。超出时逐个精简低优先级活动。"),
                 threshold,
             ))
             .child(divider(c))

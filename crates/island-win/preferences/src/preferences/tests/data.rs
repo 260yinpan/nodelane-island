@@ -27,6 +27,7 @@ fn sample() -> PreviewResponse {
                 bottom: Some(View::text("专注中", TextStyle::Title)),
                 ..Default::default()
             },
+            ..Default::default()
         },
         accent: None,
     }

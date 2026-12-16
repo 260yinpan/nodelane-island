@@ -5,9 +5,6 @@ use island_core::{
     view::{SegmentedOption, ViewKind},
 };
 
-const CARD: BlobId = BlobId::Expanded(Anchor::Dock);
-const DOCK: BlobId = BlobId::Anchor(Anchor::Dock);
-
 fn message(plugin: &str, title: &str) -> AlertSnapshot {
     let mut a = AlertSnapshot::new(
         ActivityId::new(plugin, "reused"),
@@ -69,6 +66,43 @@ fn action(h: &Host, prefix: &str) -> Point {
 fn click(h: &mut Host, prefix: &str) {
     h.click(action(h, prefix));
     h.ticks(160);
+}
+
+#[test]
+fn side_alerts_and_pending_stack_face_inward() {
+    let mut h = Host::new(false);
+    h.input(Input::DockPosition(island_core::DockPosition::RightCenter));
+    h.upsert(snapshot("resident", 1));
+    h.input(with_peek(PluginPolicy::default()));
+    h.ticks(180);
+    h.input(alert("peek", "brief"));
+    h.ticks(180);
+    let card = h.blob(&CARD).contour.rect();
+    near(card.height, 34.);
+    near(card.right(), h.blob(&DOCK).contour.rect().x - 6.);
+    h.input(left_down(card.midpoint()));
+    h.upsert(snapshot("resident", 1));
+    h.input(Input::Up(card.midpoint()));
+    assert!(
+        !h.stage
+            .arbiter()
+            .decision()
+            .dock
+            .iter()
+            .any(|o| matches!(o, Owner::Alert(_)))
+    );
+    h.ticks(180);
+    timeout(&mut h, "one", "A");
+    timeout(&mut h, "two", "B");
+    h.click(entry(&h).unwrap());
+    h.ticks(180);
+    let card = h.blob(&CARD);
+    assert!(card.stack_side && card.stack_reveal < 0.);
+    assert_eq!(card.stack_depth, 1);
+    near(
+        card.contour.rect().right(),
+        h.blob(&DOCK).contour.rect().x - 6.,
+    );
 }
 
 #[test]

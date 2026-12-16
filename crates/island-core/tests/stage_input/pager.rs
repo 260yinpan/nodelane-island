@@ -113,11 +113,18 @@ fn compact_center(h: &Host, slot: Slot) -> Point {
 
 #[test]
 fn compact_dial_opens_directly_and_refresh_follows_the_turned_page() {
-    for reduced in [false, true] {
+    use island_core::DockPosition::*;
+    for (position, reduced) in [(TopCenter, false), (TopCenter, true), (RightCenter, false)] {
         let mut h = Host::new(reduced);
+        h.input(Input::DockPosition(position));
         let mut next = observing(mapped_pages(&["first", "second", "third"]));
         h.upsert(next.clone());
         h.ticks(180);
+        if position == RightCenter {
+            // 侧边拨盘在悬停读数上，分页映射应命中读数而非原锚点。
+            h.input(Input::Move(h.center(Anchor::Dock)));
+            h.ticks(180);
+        }
         h.click(compact_center(&h, Slot::CompactLeading));
         h.ticks(16);
         assert_eq!(indicator(&h), Some(0.5));

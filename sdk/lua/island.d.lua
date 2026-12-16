@@ -81,7 +81,7 @@
 ---@class IslandView
 
 ---@class IslandViews
----@field compact? { leading?: IslandView, trailing?: IslandView }
+---@field compact? { leading?: IslandView, trailing?: IslandView, vertical?: IslandView } # vertical 为侧边正向单视图，缺省回退 minimal、插件图标。
 ---@field minimal? IslandView
 ---@field expanded? { size?: "s"|"m"|"l"|"xl", leading?: IslandView, trailing?: IslandView, center?: IslandView, bottom?: IslandView, background?: IslandView } # "xl" 仅限 Activity 和 Transient。0.3.0 起 background 接受画布或单层画布栈。
 

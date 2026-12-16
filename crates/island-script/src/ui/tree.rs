@@ -659,6 +659,9 @@ pub(crate) fn views(table: Table) -> Result<(ActivityViews, Actions)> {
     let mut tree = Snapshot::default();
     let compact_leading = tree.slot(&compact, "leading", Slot::CompactLeading)?;
     let compact_trailing = tree.slot(&compact, "trailing", Slot::CompactTrailing)?;
+    // 两个方向不会同时占据同一单元，允许复用 Key 做形变迁移。
+    tree.keys.clear();
+    let compact_vertical = tree.slot(&compact, "vertical", Slot::CompactVertical)?;
     tree.keys.clear();
     let minimal = tree.slot(&Options(Some(table)), "minimal", Slot::Minimal)?;
     tree.keys.clear();
@@ -691,6 +694,8 @@ pub(crate) fn views(table: Table) -> Result<(ActivityViews, Actions)> {
         ActivityViews {
             compact_leading,
             compact_trailing,
+            compact_vertical,
+            plugin_icon: None,
             minimal,
             expanded,
         },

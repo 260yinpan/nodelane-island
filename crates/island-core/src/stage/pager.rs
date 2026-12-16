@@ -29,7 +29,12 @@ fn pager_view<'a>(arbiter: &'a Arbiter, id: &ActivityId, slot: Slot) -> Option<&
 }
 
 impl<M: TextMeasurer> Stage<M> {
-    pub(super) fn opening_page(&self, targets: &[Target], point: Point) -> Option<u8> {
+    pub(super) fn opening_page(
+        &self,
+        targets: &[Target],
+        blob: BlobId,
+        point: Point,
+    ) -> Option<u8> {
         let expanded = targets
             .iter()
             .find(|t| matches!(t.id, BlobId::Expanded(_)))?;
@@ -45,15 +50,8 @@ impl<M: TextMeasurer> Stage<M> {
         if open_from.is_empty() {
             return None;
         }
-        let body = self
-            .bodies
-            .iter()
-            .find(|b| {
-                b.id.more()
-                    && b.presence == Presence::Live
-                    && b.owner.as_ref() == Some(&segment.owner)
-            })
-            .or_else(|| self.body(&BlobId::Anchor(*expanded.id.anchor())))?;
+        // 更多行、侧边读数和锚点都能承载 Compact，以实际命中的那条为准。
+        let body = self.body(&blob)?;
         let mut page = None;
         // 只让已映射的显式图元按绘制顺序覆盖命中，环中心的普通文字不挡住环。
         self.content.visit(body, self.reduced, true, |cmd| {

@@ -31,10 +31,10 @@ use crate::{
     activity::*,
     arbiter::{Arbiter, Notice, Owner, PluginPolicy, Visibility, WheelSeat},
     content::{Content, ContentPlan, DrawCommand},
-    geometry::{DockPosition, Point, Viewport, contour_gap, smoothstep},
+    geometry::{DockEdge, DockPosition, Point, Viewport, contour_gap, smoothstep},
     layout::{self, CompactKind, Layout, NodeId, Paint, TextMeasurer, ViewPath},
     motion::BoxMotion,
-    placement::clamp_outside,
+    placement::{clamp_outside, clamp_parked},
     prefs::window::Target as PreferencesTarget,
     scene::{
         self, Anchor, BlobId, Body, BridgeMotion, Cluster, Frame, GroupId, Presence, Segment,
@@ -90,7 +90,7 @@ impl IslandScale {
     }
 }
 
-/// 多单元胶囊开始精简的工作区宽度占比。缺省只在超出可用宽度时精简。
+/// 多单元胶囊开始精简的工作区主轴长度占比。缺省只在超出可用长度时精简。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MinimalThreshold(Option<u8>);
 
@@ -214,6 +214,8 @@ pub enum StageEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Form {
     Compact(CompactKind, u32),
+    Vertical,
+    Icon,
     Minimal,
     Overflow(usize),
     Selector,
@@ -308,6 +310,15 @@ struct Drag {
     members: Vec<ActivityId>,
     grab: Point,
     minimal: bool,
+    sampled: bool,
+    edge: Option<DockEdge>,
+}
+
+struct DockDrag {
+    grab: Point,
+    original: DockPosition,
+    viewport: Viewport,
+    edge: Option<DockEdge>,
 }
 
 #[derive(PartialEq)]
@@ -349,7 +360,7 @@ pub struct Stage<M> {
     dock_bar: bool,
     dock_switch_at: Option<Duration>,
     dock_exit_point: Option<Point>,
-    /// 偏好窗口指定静态预览；桌面单元仍按可用宽度决定呈现。
+    /// 偏好窗口指定静态预览；桌面单元仍按可用长度决定呈现。
     preview: Option<Presentation>,
     /// 临时窗口以首发指针为锚点，保持独立的工作区和 DPI。
     pin: Option<(ActivityId, Point)>,
@@ -375,6 +386,7 @@ pub struct Stage<M> {
     bookmark: Option<scroll::Bookmark>,
     pending_scroll: Option<scroll::Pending>,
     drag: Option<Drag>,
+    dock_drag: Option<DockDrag>,
     menu: Option<Menu>,
     inbox: inbox::Inbox,
     selector: Option<Selector>,
@@ -442,6 +454,7 @@ impl<M: TextMeasurer> Stage<M> {
             bookmark: None,
             pending_scroll: None,
             drag: None,
+            dock_drag: None,
             menu: None,
             inbox: inbox::Inbox::default(),
             selector: None,
@@ -493,8 +506,11 @@ impl<M: TextMeasurer> Stage<M> {
     ) -> impl Iterator<Item = (ActivityId, Option<Presentation>)> + '_ {
         self.presentations.drain()
     }
+    fn dragging_blob(&self) -> bool {
+        self.drag.is_some() || self.dock_drag.is_some()
+    }
     pub fn capturing(&self) -> bool {
-        self.drag.is_some() || self.slider.is_some() || self.turning_page()
+        self.dragging_blob() || self.slider.is_some() || self.turning_page()
     }
     /// 鼠标操作不激活输入窗，只向前台借用 Esc 取消当前交互。
     pub fn needs_escape(&self) -> bool {
@@ -503,6 +519,7 @@ impl<M: TextMeasurer> Stage<M> {
             || self.slider.is_some()
             || self.turning_page()
             || self.holding_pointer()
+            || self.dock_drag.is_some()
     }
     /// Win32 按下即捕获；抢占可能在达到起拖阈值前就取消手势。
     pub fn pointer_captured(&self) -> bool {
@@ -624,6 +641,10 @@ impl<M: TextMeasurer> Stage<M> {
             Input::PruneMembers(members) => self.prune_members(members),
             Input::DockPosition(position) if position != self.dock_position => {
                 let pending = self.dirty;
+                self.dock_drag = None;
+                self.cache.clear();
+                self.density_hover = None;
+                self.peek_origin = None;
                 self.dock_position = position;
                 self.retry_displaced();
                 self.sync_parking();
@@ -701,6 +722,7 @@ impl<M: TextMeasurer> Stage<M> {
             Input::ExpandOnHover(enabled) => {
                 self.expand_on_hover = enabled;
                 self.expand_at = None;
+                self.sync(None);
             }
             Input::BeginNavigation => {
                 self.expand_at = None;
@@ -711,6 +733,11 @@ impl<M: TextMeasurer> Stage<M> {
                     self.exit_interaction();
                     self.close();
                 }
+            }
+            Input::CancelInteraction | Input::Key(NavigationKey::Escape)
+                if self.dock_drag.is_some() =>
+            {
+                self.release(false);
             }
             Input::CancelInteraction | Input::Key(NavigationKey::Escape) if self.inbox_open() => {
                 self.exit_interaction();
@@ -1067,13 +1094,22 @@ impl<M: TextMeasurer> Stage<M> {
                     // 随收窄和贴边进度压平两个角。由实际边距决定方向，换边途中自然恢复圆角。
                     let r = b.geom.rect();
                     let work = self.viewport.work;
-                    let bar = smoothstep(IDLE_SIZE.height, DOCK_BAR_SIZE.height, r.height);
+                    let bar = smoothstep(
+                        IDLE_SIZE.height,
+                        DOCK_BAR_SIZE.height,
+                        r.width.min(r.height),
+                    );
                     let flat = |gap| smoothstep(crate::TOP_MARGIN, 0., gap);
-                    self.frame.blobs[i].contour.flat_edge =
-                        bar * (flat(work.bottom() - r.bottom()) - flat(r.y - work.y));
+                    self.frame.blobs[i].contour.flat_edge = bar
+                        * if r.width < r.height {
+                            flat(work.right() - r.right()) - flat(r.x - work.x)
+                        } else {
+                            flat(work.bottom() - r.bottom()) - flat(r.y - work.y)
+                        };
                 }
                 // 只看决定光栅原点的轴，正文滚动或按钮悬停不能让整个簇切回亚像素。
                 raster_stable &= b.geom.x.is_settled()
+                    && (b.geom.width.value >= b.geom.height.value || b.geom.width.is_settled())
                     && b.geom.y.is_settled()
                     && b.geom.height.is_settled()
                     && b.scale.is_settled()

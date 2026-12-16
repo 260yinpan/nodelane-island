@@ -792,6 +792,7 @@ fn preview_renders_settled_activity_and_alert_pixels_without_a_window() -> Resul
                 center: Some(View::text("Playback", TextStyle::Title)),
                 ..Default::default()
             },
+            ..Default::default()
         },
         accent: Some(accent),
     };

@@ -18,7 +18,7 @@ pub mod stage;
 pub mod view;
 
 pub use content::DrawCommand;
-pub use geometry::{Blob, DockPosition, TOP_MARGIN};
+pub use geometry::{Blob, DockEdge, DockPosition, TOP_MARGIN};
 pub use hotkey::{Hotkey, HotkeyConfig};
 pub use layout::TextMeasurer;
 pub use spring::{Limits as SpringLimits, Spring, SpringPreset};

@@ -191,6 +191,23 @@ impl Worker {
         let subs =
             Subscriptions::install(lua, &island, self.state.clone(), spec.notification_key())?;
         island.set("ui", ui::install(lua, source_dir, self.state.handle)?)?;
+        // 每代在插件线程解析一次 Header 图标，桌面与预览只消费已解码的快照。
+        use island_core::{
+            prefs::PluginIcon,
+            view::{Size, View},
+        };
+        let icon = match &spec.icon {
+            Some(PluginIcon::Symbol(id)) => Some(View::symbol(&id.glyph().to_string())),
+            Some(PluginIcon::Asset(_)) => spec
+                .decode_icon(22.)
+                .ok()
+                .flatten()
+                .map(|image| View::image(image, Some(Size::new(22., 22.)), Some(6.))),
+            None => None,
+        };
+        if let Some(icon) = icon {
+            lua.set_app_data(icon);
+        }
         let publications =
             publication::install(lua, &island, self.out.clone(), self.host_actions.clone())?;
         let script = spec.script.clone();

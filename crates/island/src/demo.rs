@@ -269,6 +269,13 @@ impl Demo {
                     ],
                 )),
                 compact_trailing: Some(spectrum(self.playing, self.track)),
+                compact_vertical: Some(View::vstack(
+                    4.,
+                    vec![
+                        View::image(c.small.clone(), None, None).key("cover"),
+                        spectrum(self.playing, self.track).frame(Some(22.), Some(18.)),
+                    ],
+                )),
                 minimal: Some(View::image(c.small.clone(), None, None).key("cover")),
                 expanded: ExpandedViews {
                     size: if self.details {
@@ -285,6 +292,7 @@ impl Demo {
                     bottom: Some(bottom),
                     background: None,
                 },
+                ..Default::default()
             },
             Color::SEMANTIC_POSITIVE,
         )
@@ -316,6 +324,14 @@ impl Demo {
             ActivityViews {
                 compact_leading: Some(timer(16.)),
                 compact_trailing: Some(time(TextStyle::Metric)),
+                compact_vertical: Some(View::vstack(
+                    2.,
+                    vec![
+                        dial(22., 14.),
+                        View::text(&label[..2], TextStyle::Metric),
+                        View::text(&label[3..], TextStyle::Metric),
+                    ],
+                )),
                 minimal: Some(dial(22., 14.)),
                 expanded: ExpandedViews {
                     leading: Some(dial(48., 20.)),
@@ -353,6 +369,7 @@ impl Demo {
                     )),
                     ..Default::default()
                 },
+                ..Default::default()
             },
             Color::SEMANTIC_WARNING,
         )
@@ -372,6 +389,7 @@ impl Demo {
                     bottom: Some(View::progress(0.64, None)),
                     ..Default::default()
                 },
+                ..Default::default()
             },
             Color::ACCENT_DEFAULT,
         )
@@ -383,6 +401,13 @@ impl Demo {
             ActivityViews {
                 compact_leading: Some(symbol("Battery", Color::SEMANTIC_POSITIVE)),
                 compact_trailing: Some(View::text("72%", TextStyle::Metric)),
+                compact_vertical: Some(View::vstack(
+                    2.,
+                    vec![
+                        View::symbol("BatteryCharging"),
+                        View::text("72", TextStyle::Metric),
+                    ],
+                )),
                 minimal: Some(View::symbol("Battery").key("icon")),
                 expanded: ExpandedViews {
                     size: ExpandedSize::L,
@@ -412,6 +437,7 @@ impl Demo {
                         ],
                     )),
                 },
+                ..Default::default()
             },
             Color::SEMANTIC_POSITIVE,
         )
@@ -564,6 +590,9 @@ impl Demo {
             }
             MenuAction::Preferences(_) => return Ok(window.open(Target::Home)?),
             MenuAction::AutoHideDock(enabled) => return Ok(out.send(Input::AutoHideDock(enabled))?),
+            MenuAction::DockPosition(position) => {
+                return Ok(out.send(Input::DockPosition(position))?);
+            }
             MenuAction::HideIsland => {
                 controls.set_paused(true)?;
                 window.refresh();

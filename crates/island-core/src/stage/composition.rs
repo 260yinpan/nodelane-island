@@ -1,7 +1,15 @@
 use super::*;
 
 // Preserve the attachment's near edge while growing or shrinking its silhouette.
-fn at_attachment_edge(mut slot: Rect, expansion: Rect, anchor: Point) -> Rect {
+fn at_attachment_edge(mut slot: Rect, expansion: Rect, anchor: Point, side: bool) -> Rect {
+    if side {
+        slot.x = if expansion.midpoint().x < anchor.x {
+            expansion.right() - slot.width
+        } else {
+            expansion.x
+        };
+        return slot;
+    }
     slot.y = if expansion.midpoint().y < anchor.y {
         expansion.bottom() - slot.height
     } else {
@@ -13,13 +21,18 @@ fn at_attachment_edge(mut slot: Rect, expansion: Rect, anchor: Point) -> Rect {
 impl<M: TextMeasurer> Stage<M> {
     pub(super) fn expanded_limits(&self) -> Size {
         // 宽度交给档位扣除屏幕留白；工作区四边各留 8，非临时岛还要给锚点及净距留 34 + 6。
-        let viewport = match &self.arbiter.decision().expanded {
-            Some(Owner::Activity(id)) => self
-                .anchor_for(id)
-                .map_or(self.viewport, |a| self.anchor_viewport(a)),
-            _ => self.viewport,
+        let anchor = match &self.arbiter.decision().expanded {
+            Some(Owner::Activity(id)) => self.anchor_for(id).unwrap_or(Anchor::Dock),
+            _ => Anchor::Dock,
         };
+        let viewport = self.anchor_viewport(anchor);
         let work = viewport.work;
+        if !self.is_transient() && self.vertical(anchor) {
+            return Size::new(
+                viewport.monitor.width.min(work.width - 24.),
+                work.height - 16.,
+            );
+        }
         Size::new(
             viewport.monitor.width.min(work.width + 16.),
             work.height - if self.is_transient() { 16. } else { 56. },
@@ -79,6 +92,23 @@ impl<M: TextMeasurer> Stage<M> {
                 layout::compact(v, f32::from_bits(limit), kind, prune, &self.measurer)
             }
             Form::Minimal => layout::minimal(v, prune, &self.measurer),
+            Form::Vertical => layout::narrow(
+                v.compact_vertical.as_ref(),
+                layout::Slot::CompactVertical,
+                prune,
+                &self.measurer,
+            ),
+            // Header 未声明图标或图片不可读时，沿用偏好卡片的通用插件符号。
+            Form::Icon => layout::narrow(
+                Some(
+                    v.plugin_icon
+                        .as_ref()
+                        .unwrap_or(&crate::view::View::symbol("\u{eca5}")),
+                ),
+                layout::Slot::Minimal,
+                prune,
+                &self.measurer,
+            ),
             Form::Overflow(_) | Form::Selector => unreachable!("宿主更多入口共用固定布局"),
         });
         self.cache.insert(key, layout.clone());
@@ -153,7 +183,7 @@ impl<M: TextMeasurer> Stage<M> {
                 // 胶囊变窄时，同一帧就可能把单元折叠到三点入口。
                 for segment in &mut body.segments {
                     if let Some(plan) = target.segments.iter().find(|p| p.owner == segment.owner) {
-                        segment.geom = BoxMotion::new(plan.rect, plan.rect.height * 0.5);
+                        segment.geom = BoxMotion::new(plan.rect, plan.rect.capsule_radius());
                     }
                 }
             } else if body.merge_into.is_some() {
@@ -206,13 +236,22 @@ impl<M: TextMeasurer> Stage<M> {
         let mut targets = Vec::with_capacity(anchors.len() + usize::from(expanded.is_some()));
         for a in anchors {
             let viewport = self.anchor_viewport(a);
+            let side = self.vertical(a);
+            let left = self.edge(a) == Some(DockEdge::Left);
             let attachment = expanded.as_ref().filter(|(anchor, ..)| *anchor == a);
             let migration = attachment
                 .filter(|(.., o)| matches!(o, Owner::Activity(_)))
                 .map(|(_, t, _, o)| (o, *t));
             let bar = a == Anchor::Dock && self.dock_bar;
-            let (segments, size) = if bar {
-                (Vec::new(), DOCK_BAR_SIZE)
+            let (mut segments, size) = if bar {
+                (
+                    Vec::new(),
+                    if side {
+                        Size::new(DOCK_BAR_SIZE.height, DOCK_BAR_SIZE.width)
+                    } else {
+                        DOCK_BAR_SIZE
+                    },
+                )
             } else {
                 self.capsule(a, self.owners(a), migration)
             };
@@ -224,13 +263,16 @@ impl<M: TextMeasurer> Stage<M> {
                 || self.dock_position.rect(viewport, size),
                 |p| Rect::around(p.center, size),
             );
-            if bar {
-                // 保留 Dock 的水平对齐，纵向贴住可交互的工作区边缘，避开任务栏。
-                rect.y = if self.dock_position.bottom() {
-                    viewport.work.bottom() - size.height
-                } else {
-                    viewport.work.y
-                };
+            if a == Anchor::Dock && self.dock_drag.is_some() {
+                rect = self.dragged_dock(size);
+            } else if bar {
+                // 小黑条的平直一侧始终紧贴工作区，避开任务栏。
+                match self.dock_position.edge() {
+                    DockEdge::Top => rect.y = viewport.work.y,
+                    DockEdge::Bottom => rect.y = viewport.work.bottom() - size.height,
+                    DockEdge::Left => rect.x = viewport.work.x,
+                    DockEdge::Right => rect.x = viewport.work.right() - size.width,
+                }
             }
             let center = rect.midpoint();
             let absorbed = attachment.is_some()
@@ -242,6 +284,8 @@ impl<M: TextMeasurer> Stage<M> {
                 };
             let rank = if attachment.is_some() || a == Anchor::Dock && self.more_open() {
                 3
+            } else if a == Anchor::Dock && self.dock_drag.is_some() {
+                2
             } else {
                 match park.map(|p| p.flight) {
                     Some(Flight::Drag) => 2,
@@ -250,49 +294,79 @@ impl<M: TextMeasurer> Stage<M> {
                 }
             };
             let z = (rank, park.map_or(0, |p| p.order));
-            let expansion = attachment.map(|(_, tier, stroke, owner)| {
-                let item = segments.iter().find(|p| p.owner == *owner);
-                let local = item.filter(|_| segments.len() > 1).map(|p| p.rect);
-                let origin =
-                    local.map_or(rect, |r| crate::motion::translated(r, center.x, center.y));
-                let cx = origin.midpoint().x;
-                let (layout, depth) = if *owner == Owner::Inbox {
-                    self.inbox_layout()
-                } else {
-                    (self.layout(owner, Form::Expanded(*tier), None), 0)
-                };
-                let size = layout.size;
-                let radius = layout.radius;
-                // 背弧只参与工作区避让，前景的轮廓与液桥仍按正文计算。
-                let footprint = Size::new(size.width, size.height + 6. * f32::from(depth));
-                let mut rect = viewport.attached_rect(rect, cx, footprint, absorbed);
-                if depth > 0 && self.dock_position.bottom() {
-                    // 向上展开时背弧占用上沿，正文下沿仍距 Dock 6 DIP。
-                    rect.y += footprint.height - size.height;
-                }
-                rect.height = size.height;
-                Target {
-                    id: BlobId::Expanded(a),
-                    stack_depth: depth,
-                    radius,
-                    rect,
-                    origin: Some(origin),
-                    segments: vec![SegmentPlan {
-                        owner: owner.clone(),
-                        form: Form::Expanded(*tier),
-                        accent: self.accent(owner),
-                        layout,
-                        rect: Rect::around(Point::default(), size),
-                    }],
-                    absorbed: false,
-                    anchor: false,
-                    z: (4, 0),
-                    stroke: *stroke,
-                }
-            });
+            let expansion = attachment
+                .map(|(_, tier, stroke, owner)| {
+                    let item = segments.iter().find(|p| p.owner == *owner);
+                    let local = item.filter(|_| segments.len() > 1).map(|p| p.rect);
+                    let origin =
+                        local.map_or(rect, |r| crate::motion::translated(r, center.x, center.y));
+                    let cx = origin.midpoint().x;
+                    let (layout, depth) = if *owner == Owner::Inbox {
+                        self.inbox_layout()
+                    } else {
+                        (self.layout(owner, Form::Expanded(*tier), None), 0)
+                    };
+                    let size = layout.size;
+                    let radius = layout.radius;
+                    // 背弧只参与工作区避让，前景的轮廓与液桥仍按正文计算。
+                    let extra = 6. * f32::from(depth);
+                    let rect = if side {
+                        let footprint = Size::new(size.width + extra, size.height);
+                        let mut r = viewport.side_rect(
+                            rect,
+                            origin.midpoint().y,
+                            footprint,
+                            left,
+                            absorbed,
+                        );
+                        if !left {
+                            r.x += extra;
+                        }
+                        r.width = size.width;
+                        r
+                    } else {
+                        let footprint = Size::new(size.width, size.height + extra);
+                        let mut r = viewport.attached_rect(rect, cx, footprint, absorbed);
+                        if self.dock_position.bottom() {
+                            r.y += extra;
+                        }
+                        r.height = size.height;
+                        r
+                    };
+                    Target {
+                        id: BlobId::Expanded(a),
+                        stack_depth: depth,
+                        radius,
+                        rect,
+                        origin: Some(origin),
+                        segments: vec![SegmentPlan {
+                            owner: owner.clone(),
+                            form: Form::Expanded(*tier),
+                            accent: self.accent(owner),
+                            layout,
+                            rect: Rect::around(Point::default(), size),
+                        }],
+                        absorbed: false,
+                        anchor: false,
+                        z: (4, 0),
+                        stroke: *stroke,
+                    }
+                })
+                .or_else(|| {
+                    if !side
+                        || expanded.is_some()
+                        || bar
+                        || self.capturing()
+                        || self.arbiter.hidden()
+                    {
+                        return None;
+                    }
+                    self.side_readout(a, rect, &mut segments)
+                });
             // 上下都放不下时，翻到上方的展开体会被工作区顶边推回。临时让锚点下移，
             // 保留同组其他单元的命中区；不改 Placement，收起后回到停放点。
             if !absorbed
+                && !side
                 && matches!(a, Anchor::Detached(_))
                 && let Some(card) = &expansion
                 && card.rect.y < rect.y
@@ -305,7 +379,7 @@ impl<M: TextMeasurer> Stage<M> {
                 stack_depth: 0,
                 segments,
                 rect,
-                radius: size.height * 0.5,
+                radius: rect.capsule_radius(),
                 origin: None,
                 absorbed,
                 anchor: attachment.is_some(),
@@ -324,6 +398,83 @@ impl<M: TextMeasurer> Stage<M> {
             targets.extend(rows);
         }
         targets
+    }
+
+    // 竖排 Minimal 的横向读数和 peek 共用附着几何，不占用 Arbiter 的展开位。
+    fn side_readout(
+        &mut self,
+        a: Anchor,
+        anchor: Rect,
+        segments: &mut [SegmentPlan],
+    ) -> Option<Target> {
+        let peek = self
+            .arbiter
+            .decision()
+            .dock
+            .first()
+            .filter(|o| matches!(o, Owner::Alert(_)));
+        let (owner, cy) = if let Some(alert) = peek {
+            if a != Anchor::Dock {
+                return None;
+            }
+            (alert.clone(), anchor.y + 17.)
+        } else {
+            if self.expand_on_hover || self.navigating() {
+                return None;
+            }
+            let (blob, owner) = self.density_hover.as_ref()?;
+            if *blob != BlobId::Anchor(a) {
+                return None;
+            }
+            let segment = segments
+                .iter()
+                .find(|s| &s.owner == owner && matches!(s.form, Form::Minimal | Form::Icon))?;
+            (
+                owner.clone(),
+                anchor.midpoint().y + segment.rect.midpoint().y,
+            )
+        };
+        let viewport = self.anchor_viewport(a);
+        let form = Form::compact(CompactKind::Single, (viewport.work.width - 56.).min(320.));
+        let layout = self.layout(&owner, form, None);
+        if !layout.has_elements() {
+            return None;
+        }
+        // 同 Key 只绘制一次，保留原单元的大小和命中区。
+        if let Owner::Activity(id) = &owner
+            && let Some(s) = segments
+                .iter_mut()
+                .find(|p| p.owner == owner && p.form == Form::Minimal)
+        {
+            let views = &self.arbiter.activity(id)?.views;
+            s.layout = Arc::new(layout::minimal(views, Some(&layout), &self.measurer));
+        }
+        let size = layout.size;
+        let rect = viewport.side_rect(
+            anchor,
+            cy,
+            size,
+            self.edge(a) == Some(DockEdge::Left),
+            false,
+        );
+        Some(Target {
+            id: BlobId::Expanded(a),
+            rect,
+            origin: Some(anchor),
+            radius: 17.,
+            stack_depth: 0,
+            segments: vec![SegmentPlan {
+                accent: self.accent(&owner),
+                owner,
+                form,
+                layout,
+                rect: Rect::around(Point::default(), size),
+            }],
+            anchor: false,
+            absorbed: false,
+            z: (4, 0),
+            stroke: None,
+        })
     }
 
     fn create_body(&mut self, target: &Target) {
@@ -359,11 +510,16 @@ impl<M: TextMeasurer> Stage<M> {
         if self.reduced && matches!(target.id, BlobId::Expanded(_)) {
             // Grow on the expansion side of the gap; keep the source ink on
             // its own silhouette throughout the fade out.
-            rect = at_attachment_edge(rect, target.rect, rect.midpoint());
+            rect = at_attachment_edge(
+                rect,
+                target.rect,
+                rect.midpoint(),
+                self.vertical(*target.id.anchor()),
+            );
         }
         let mut body = Body::new(
             target.id,
-            BoxMotion::new(rect, rect.height.min(rect.width) * 0.5),
+            BoxMotion::new(rect, rect.capsule_radius()),
             source.map_or(0., |b| b.shadow.value),
         );
         if self.is_transient() && target.id.dock() {
@@ -411,10 +567,17 @@ impl<M: TextMeasurer> Stage<M> {
         let now = self.now;
         let reduced = self.reduced;
         let expanded = matches!(target.id, BlobId::Expanded(_));
-        let bottom = self.dock_position.bottom();
+        let edge = self.dock_position.edge();
+        let moving_dock = self.dock_drag.is_some() && target.id.dock();
+        let readout = expanded && matches!(target.segments[0].form, Form::Compact(..));
         let b = self.body_mut(&target.id).expect("target has a Body");
         if target.id.moves_with(Anchor::Dock) {
-            b.reveal_dy = if bottom { -24. } else { 24. };
+            b.reveal_side = edge.vertical();
+            b.reveal_offset = if matches!(edge, DockEdge::Bottom | DockEdge::Right) {
+                -24.
+            } else {
+                24.
+            };
         }
         if target.stack_depth == 0 || reduced {
             b.stack_reveal.snap(f32::from(target.stack_depth != 0));
@@ -455,6 +618,7 @@ impl<M: TextMeasurer> Stage<M> {
             b.geom.target(target.rect, target.radius);
         }
         b.position = match flight {
+            _ if moving_dock => Preset::DRAG,
             Some(Flight::Drag) => Preset::DRAG,
             Some(Flight::Release) => Preset::MORPH_RETARGET,
             _ => b.shape,
@@ -478,12 +642,12 @@ impl<M: TextMeasurer> Stage<M> {
                         .unwrap_or_else(|| SegmentMotion {
                             owner: p.owner.clone(),
                             kind: p.form.segment_kind(),
-                            geom: BoxMotion::new(p.rect, p.rect.height * 0.5),
+                            geom: BoxMotion::new(p.rect, p.rect.capsule_radius()),
                             feedback: crate::spring::Spring::new(0.),
                             scale: crate::spring::Spring::new(1.),
                         });
                     s.kind = p.form.segment_kind();
-                    s.geom.target(p.rect, p.rect.height * 0.5);
+                    s.geom.target(p.rect, p.rect.capsule_radius());
                     b.segments.push(s);
                 }
             }
@@ -500,12 +664,13 @@ impl<M: TextMeasurer> Stage<M> {
         if !shown && !existed {
             b.hidden.snap(0.);
         }
-        b.exponent.target = if expanded { 3.6 } else { 2. };
+        b.exponent.target = if expanded && !readout { 3.6 } else { 2. };
         b.z = target.z;
         b.stroke = target.stroke;
         b.drop_target = !expanded
             && !target.id.more()
             && !target.anchor
+            && !moving_dock
             && matches!(flight, None | Some(Flight::Parked));
         b.bridge_motion = match flight {
             Some(Flight::Restoring | Flight::Drag) => BridgeMotion::Stretching,
@@ -513,7 +678,7 @@ impl<M: TextMeasurer> Stage<M> {
         };
         b.shadow.target = if expanded {
             2.
-        } else if flight == Some(Flight::Drag) {
+        } else if moving_dock || flight == Some(Flight::Drag) {
             1.5
         } else if count == 0 {
             0.
@@ -555,7 +720,7 @@ impl<M: TextMeasurer> Stage<M> {
                             .find(|t| t.id == b.id)
                             .and_then(|t| t.origin)
                     {
-                        b.geom.target(origin, origin.height * 0.5);
+                        b.geom.target(origin, origin.capsule_radius());
                     }
                     b.shape = Preset::MORPH_COLLAPSE;
                 }
@@ -577,11 +742,16 @@ impl<M: TextMeasurer> Stage<M> {
                                 )
                             });
                         let origin = if self.reduced {
-                            at_attachment_edge(origin, b.geom.rect(), anchor.rect.midpoint())
+                            at_attachment_edge(
+                                origin,
+                                b.geom.rect(),
+                                anchor.rect.midpoint(),
+                                anchor.rect.height > anchor.rect.width,
+                            )
                         } else {
                             origin
                         };
-                        b.geom.target(origin, origin.height * 0.5);
+                        b.geom.target(origin, origin.capsule_radius());
                         b.exponent.target = 2.;
                     } else if self.pin.is_some() && self.reduced && new_exit {
                         b.geom = BoxMotion::new(b.geom.rect(), b.geom.radius.value);
@@ -620,7 +790,7 @@ impl<M: TextMeasurer> Stage<M> {
                                 target.rect.midpoint().y,
                             )
                         });
-                        b.geom.target(dest, dest.height * 0.5);
+                        b.geom.target(dest, dest.capsule_radius());
                         b.shape = Preset::MORPH_MERGE;
                         b.bridge_motion = BridgeMotion::Flying;
                         b.z.0 = 1;
@@ -654,7 +824,7 @@ impl<M: TextMeasurer> Stage<M> {
         &mut self,
         wheel: Option<Anchor>,
         handoff_at: Option<Duration>,
-        open_at: Option<Point>,
+        open_at: Option<(BlobId, Point)>,
     ) {
         // 在同一次布局里还原提醒锚点，避免提醒先附着到黑条再跳到完整 Dock。
         if self.dock_bar && (!self.auto_hide_dock || self.dock_required()) {
@@ -669,7 +839,7 @@ impl<M: TextMeasurer> Stage<M> {
         &mut self,
         wheel: Option<Anchor>,
         handoff_at: Option<Duration>,
-        open_at: Option<Point>,
+        open_at: Option<(BlobId, Point)>,
     ) {
         if !matches!(self.arbiter.decision().expanded, Some(Owner::Overflow(_))) {
             self.clear_more();
@@ -687,12 +857,9 @@ impl<M: TextMeasurer> Stage<M> {
             }
         }
         let anchor_click = self.arbiter.allows_anchor_click();
-        // 展开体可以原位换主，旧按下不能在新内容上松手开菜单，或在抢占后起拖。
-        self.pressed.take_if(|p| match p.hit.blob {
-            BlobId::Anchor(_) => !anchor_click,
-            BlobId::Expanded(_) => p.hit.owner != self.arbiter.decision().expanded,
-        });
         if !anchor_click {
+            self.pressed
+                .take_if(|p| matches!(p.hit.blob, BlobId::Anchor(_)));
             self.wheel_delta = 0;
             self.density_hover = None;
             self.peek_origin = None;
@@ -747,6 +914,13 @@ impl<M: TextMeasurer> Stage<M> {
             self.content.fullscreen_alert(self.arbiter.decision());
         }
         let targets = self.targets();
+        // 读数和 peek 也使用附着体，按实际目标判定换主，避免无关刷新吞掉正在按下的点击。
+        self.pressed.take_if(|p| {
+            matches!(p.hit.blob, BlobId::Expanded(_))
+                && !targets.iter().any(|t| {
+                    t.id == p.hit.blob && Some(&t.segments[0].owner) == p.hit.owner.as_ref()
+                })
+        });
         if targets == self.last_targets && wheel.is_none() && handoff_at.is_none() {
             self.feedback();
             self.collect_notices();
@@ -809,7 +983,7 @@ impl<M: TextMeasurer> Stage<M> {
         };
         let peek = peek(&targets) != peek(&self.last_targets);
         // 应用目标会收窄甚至吸收锚点，须先在触发展开的这一帧命中 Compact。
-        let open_page = open_at.and_then(|point| self.opening_page(&targets, point));
+        let open_page = open_at.and_then(|(blob, point)| self.opening_page(&targets, blob, point));
         let mut plans = Vec::new();
         for target in &targets {
             let special = if self

@@ -5,8 +5,32 @@ struct CapsuleBudget {
     limit: f32,
 }
 
+impl SegmentPlan {
+    fn length(&self) -> f32 {
+        if self.form == Form::Vertical {
+            self.layout.size.height
+        } else {
+            self.layout.size.width
+        }
+    }
+}
+
+// 空画布和定宽空文本也会生成图元，不能把单元换成空白热区。
+fn visible(layout: &Layout) -> bool {
+    layout.primitives.iter().any(|p| {
+        p.opacity > 0.
+            && p.rect.width > 0.
+            && p.rect.height > 0.
+            && match &p.paint {
+                Paint::Canvas(c) => !c.ops.is_empty(),
+                Paint::Text(t) => !t.text.content.trim().is_empty(),
+                _ => true,
+            }
+    })
+}
+
 impl<M: TextMeasurer> Stage<M> {
-    /// Live screen-space interaction frames in left-to-right order. The SDF stays on the Blob.
+    /// 按主轴顺序返回实时命中框；外轮廓仍由整条 Blob 绘制。
     pub fn segments(&self, blob: &BlobId) -> impl Iterator<Item = Segment<'_>> {
         self.body(blob).into_iter().flat_map(move |b| {
             b.segments.iter().map(move |s| {
@@ -36,7 +60,7 @@ impl<M: TextMeasurer> Stage<M> {
         let mut rect = Rect::default();
         for s in self
             .segments(blob)
-            .filter(|s| s.surface_alpha > 0. && s.rect.width > 0.)
+            .filter(|s| s.surface_alpha > 0. && s.rect.width.min(s.rect.height) > 0.)
         {
             let r = crate::motion::scaled(s.rect, s.rect.midpoint(), s.scale);
             if self.reduced {
@@ -91,13 +115,24 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     fn segment_plan(&mut self, owner: Owner, form: Form) -> SegmentPlan {
-        SegmentPlan {
+        let mut plan = SegmentPlan {
             layout: self.layout(&owner, form, None),
             accent: self.accent(&owner),
             owner,
             form,
             rect: Rect::default(),
+        };
+        if form == Form::Vertical && !visible(&plan.layout) {
+            self.change_form(&mut plan, Form::Minimal);
         }
+        // 从侧边撕出后，断桥前也要保留图标；显式 Minimal 预览仍只看插件提供的内容。
+        if plan.form == Form::Minimal
+            && (form == Form::Vertical || self.drag.is_some())
+            && !visible(&plan.layout)
+        {
+            self.change_form(&mut plan, Form::Icon);
+        }
+        plan
     }
 
     fn change_form(&mut self, p: &mut SegmentPlan, form: Form) {
@@ -113,6 +148,7 @@ impl<M: TextMeasurer> Stage<M> {
         let hover = self
             .density_hover
             .as_ref()
+            .filter(|_| !self.vertical(anchor))
             .filter(|(blob, _)| *blob == BlobId::Anchor(anchor))
             .map(|(_, owner)| owner)
             .filter(|owner| !minimal || Some(*owner) != expanded);
@@ -140,29 +176,116 @@ impl<M: TextMeasurer> Stage<M> {
     pub(super) fn capsule(
         &mut self,
         anchor: Anchor,
-        owners: Vec<Owner>,
+        mut owners: Vec<Owner>,
         expanded: Option<(&Owner, ExpandedSize)>,
     ) -> (Vec<SegmentPlan>, Size) {
         let viewport = self.anchor_viewport(anchor);
-        let limit = match anchor {
-            Anchor::Dock | Anchor::More(_) => viewport.dock_limit(),
-            Anchor::Detached(_) => viewport.detached_limit(),
+        let work = viewport.work;
+        let edge = self.edge(anchor);
+        let side = edge.is_some_and(DockEdge::vertical);
+        let (span, limit) = if side {
+            // 侧边 peek 单独附着，不挤走常驻单元；右上角给标题栏按钮留位。
+            owners.retain(|o| !matches!(o, Owner::Alert(_)));
+            let top = if edge == Some(DockEdge::Right) {
+                crate::geometry::TITLE_HEIGHT
+            } else {
+                crate::TOP_MARGIN
+            };
+            (
+                work.height,
+                (work.height - top - crate::TOP_MARGIN).max(52.),
+            )
+        } else if matches!(anchor, Anchor::Detached(_)) && edge != Some(DockEdge::Top) {
+            (work.width, viewport.detached_limit())
+        } else {
+            (work.width, viewport.dock_limit())
         };
-        // 精简阈值按所在屏工作区计算。待阅不参与轮换或折叠，两种预算都要给它留位。
-        let entry = self.inbox_entry(anchor);
-        let extra = entry.as_ref().map_or(0., |e| e.size.width + 4.);
-        let threshold = self.minimal_threshold.percent().map_or(limit, |percent| {
-            limit.min(viewport.work.width * f32::from(percent) / 100.)
+        // 待阅不参与轮换或折叠，精简和折叠两种预算都要给它留位。
+        let entry = self.inbox_entry(anchor).map(|layout| SegmentPlan {
+            owner: Owner::Inbox,
+            form: if side {
+                Form::Vertical
+            } else {
+                Form::segment(false, true, layout.size.width)
+            },
+            layout,
+            accent: Color::ACCENT_DEFAULT,
+            rect: Rect::default(),
         });
+        let extra = entry.as_ref().map_or(0., |e| e.length() + 4.);
+        let threshold = self
+            .minimal_threshold
+            .percent()
+            .map_or(limit, |p| limit.min(span * f32::from(p) / 100.));
         let budget = CapsuleBudget {
             threshold: threshold - extra,
             limit: limit - extra,
         };
-        let (mut plans, size) = self.capsule_body(anchor, owners, expanded, budget);
-        let Some(entry) = entry else {
+        // 三点紧跟按需项；展开正文时移除入口，避免妨碍锚点吸收。
+        let selector = if anchor == Anchor::Dock
+            && self.arbiter.allows_anchor_click()
+            && self.arbiter.demand_candidates().len() > self.arbiter.on_demand().len()
+            && let Some(id) = self.arbiter.on_demand().last()
+            && !matches!(expanded, Some((Owner::Activity(owner), _)) if owner == id)
+        {
+            owners
+                .iter()
+                .position(|o| matches!(o, Owner::Activity(a) if a == id))
+        } else {
+            None
+        };
+        let (mut plans, size) = if !side && owners.len() == 1 {
+            self.single_compact(
+                anchor,
+                owners.pop().expect("单个单元"),
+                expanded,
+                budget.limit,
+                selector.is_some(),
+            )
+        } else {
+            let peek = self.peek_origin.filter(|_| {
+                !side
+                    && expanded.is_none()
+                    && self
+                        .density_hover
+                        .as_ref()
+                        .is_some_and(|(id, _)| *id == BlobId::Anchor(anchor))
+            });
+            let mut plans = Vec::with_capacity(
+                owners.len() + usize::from(selector.is_some()) + usize::from(entry.is_some()),
+            );
+            let mut pointed = None;
+            if !owners.is_empty() {
+                let opened = expanded.map(|(o, _)| o);
+                let mut focus = self.focus_index(anchor, &owners, opened);
+                pointed = peek.map(|origin| (origin, owners[focus].clone()));
+                let count = owners.len();
+                for (i, owner) in owners.into_iter().enumerate() {
+                    let form = if side {
+                        Form::Vertical
+                    } else {
+                        Form::segment(i == 0, i + 1 == count && selector != Some(i), budget.limit)
+                    };
+                    plans.push(self.segment_plan(owner, form));
+                    if selector == Some(i) {
+                        plans.push(self.segment_plan(Owner::Overflow(anchor), Form::Selector));
+                        focus += usize::from(i < focus);
+                    }
+                }
+                if plans.len() > 1 {
+                    self.fit_segments(anchor, &mut plans, focus, &budget, peek.is_some(), opened);
+                }
+            }
+            if side {
+                plans.extend(entry);
+                return self.vertical_capsule(plans, expanded);
+            }
+            self.horizontal_capsule(plans, expanded, pointed, budget.limit)
+        };
+        let Some(mut entry) = entry else {
             return (plans, size);
         };
-        let w = entry.size.width;
+        let w = entry.length();
         if let [only] = &mut plans[..] {
             only.rect = Rect::around(Point::default(), Size::new((size.width - 8.).max(0.), 26.));
         }
@@ -174,107 +297,89 @@ impl<M: TextMeasurer> Stage<M> {
         } else {
             size.width + extra
         };
-        plans.push(SegmentPlan {
-            owner: Owner::Inbox,
-            form: Form::segment(false, true, w),
-            layout: entry,
-            accent: Color::ACCENT_DEFAULT,
-            rect: Rect::new(width * 0.5 - 4. - w, -13., w, 26.),
-        });
+        entry.rect = Rect::new(width * 0.5 - 4. - w, -13., w, 26.);
+        plans.push(entry);
         (plans, Size::new(width, 34.))
     }
 
-    fn capsule_body(
+    fn vertical_capsule(
+        &mut self,
+        mut plans: Vec<SegmentPlan>,
+        expanded: Option<(&Owner, ExpandedSize)>,
+    ) -> (Vec<SegmentPlan>, Size) {
+        if plans.is_empty() {
+            return (plans, Size::new(IDLE_SIZE.height, IDLE_SIZE.width));
+        }
+        let length = capsule_length(&plans);
+        let mut y = 4. - length * 0.5;
+        for p in &mut plans {
+            let h = p.layout.size.height;
+            p.rect = Rect::new(-13., y, 26., h);
+            y += h + 4.;
+            // 按完整单元保留热区，迁移同 Key 的墨迹不带动上下邻居。
+            if let Some((owner, tier)) = expanded
+                && &p.owner == owner
+            {
+                p.layout = self.layout(owner, p.form, Some(tier));
+            }
+        }
+        // 单个 Minimal 也保留竖向胶囊的轮廓。
+        (plans, Size::new(34., length.max(52.)))
+    }
+
+    fn single_compact(
         &mut self,
         anchor: Anchor,
-        mut owners: Vec<Owner>,
+        owner: Owner,
         expanded: Option<(&Owner, ExpandedSize)>,
-        widths: CapsuleBudget,
+        budget: f32,
+        selector: bool,
     ) -> (Vec<SegmentPlan>, Size) {
-        let budget = widths.limit;
-        // 正文展开时移除入口，让迁移与锚点吸收只看 Activity 自身。
-        let selector = anchor == Anchor::Dock
-            && self.arbiter.allows_anchor_click()
-            && self.arbiter.demand_candidates().len() > self.arbiter.on_demand().len()
-            && self.arbiter.on_demand().last().is_some_and(
-                |id| !matches!(expanded, Some((Owner::Activity(owner), _)) if owner == id),
-            );
-        match owners.len() {
-            0 => return (Vec::new(), IDLE_SIZE),
-            1 => {
-                let entry =
-                    selector.then(|| self.segment_plan(Owner::Overflow(anchor), Form::Selector));
-                let form = if self.preview == Some(Presentation::Minimal)
-                    || self
-                        .drag
-                        .as_ref()
-                        .is_some_and(|d| anchor == Anchor::Detached(d.id) && d.minimal)
-                {
-                    Form::Minimal
-                } else {
-                    // 单项仍用原 Compact 留白；先给尾部入口留位，再截断正文。
-                    let extra = entry.as_ref().map_or(0., |e| e.layout.size.width + 4.);
-                    Form::compact(CompactKind::Single, budget.min(320.) - extra)
-                };
-                let mut p = self.segment_plan(owners.pop().expect("one Segment"), form);
-                if let Some((_, tier)) = expanded {
-                    p.layout = self.layout(&p.owner, form, Some(tier));
-                }
-                let size = p.layout.size;
-                if let Some(mut entry) = entry {
-                    let width = size.width + 4. + entry.layout.size.width;
-                    // 正文与入口的热区同高，两侧端盖各留 4 DIP，正文内容仍按单项居中。
-                    p.rect = Rect::new(4. - width * 0.5, -13., size.width - 8., 26.);
-                    entry.rect = Rect::new(p.rect.right() + 4., -13., entry.layout.size.width, 26.);
-                    return (vec![p, entry], Size::new(width, 34.));
-                }
-                p.rect = Rect::around(Point::default(), size);
-                // 预览只展示一个同舱单元，仍保留胶囊两侧各 4 DIP 的外缘。
-                let capsule = if self.preview == Some(Presentation::Minimal) {
-                    Size::new(size.width + 8., 34.)
-                } else {
-                    size
-                };
-                return (vec![p], capsule);
-            }
-            _ => {}
-        }
-        let mut focus = self.focus_index(anchor, &owners, expanded.map(|(o, _)| o));
-        let count = owners.len();
-        let mut plans: Vec<_> = owners
-            .into_iter()
-            .enumerate()
-            .map(|(i, o)| self.segment_plan(o, Form::segment(i == 0, i + 1 == count, budget)))
-            .collect();
-        if selector
-            && let Some(i) = plans.iter().position(|p| {
-                matches!(&p.owner, Owner::Activity(id) if Some(id) == self.arbiter.on_demand().last())
-            })
+        let entry = selector.then(|| self.segment_plan(Owner::Overflow(anchor), Form::Selector));
+        let form = if self.preview == Some(Presentation::Minimal)
+            || self
+                .drag
+                .as_ref()
+                .is_some_and(|d| anchor == Anchor::Detached(d.id) && d.minimal)
         {
-            // 按需项不一定排在 Dock 末尾；宿主入口紧跟正文，不能成为滚轮焦点。
-            if i + 1 == count {
-                self.change_form(&mut plans[i], Form::segment(i == 0, false, budget));
-            }
-            let entry = self.segment_plan(Owner::Overflow(anchor), Form::Selector);
-            plans.insert(i + 1, entry);
-            focus += usize::from(i < focus);
+            Form::Minimal
+        } else {
+            // 单项仍用原 Compact 留白；先给尾部入口留位，再截断正文。
+            let extra = entry.as_ref().map_or(0., |e| e.layout.size.width + 4.);
+            Form::compact(CompactKind::Single, budget.min(320.) - extra)
+        };
+        let mut p = self.segment_plan(owner, form);
+        if let Some((_, tier)) = expanded {
+            p.layout = self.layout(&p.owner, p.form, Some(tier));
         }
-        let peek = self.peek_origin.filter(|_| {
-            expanded.is_none()
-                && self
-                    .density_hover
-                    .as_ref()
-                    .is_some_and(|(id, _)| *id == BlobId::Anchor(anchor))
-        });
-        let pointed = plans[focus].owner.clone();
-        self.fit_segments(
-            anchor,
-            &mut plans,
-            focus,
-            widths,
-            peek.is_some(),
-            expanded.map(|(o, _)| o),
-        );
+        let size = p.layout.size;
+        if let Some(mut entry) = entry {
+            let width = size.width + 4. + entry.layout.size.width;
+            // 正文与入口的热区同高，两侧端盖各留 4 DIP，正文内容仍按单项居中。
+            p.rect = Rect::new(4. - width * 0.5, -13., size.width - 8., 26.);
+            entry.rect = Rect::new(p.rect.right() + 4., -13., entry.layout.size.width, 26.);
+            return (vec![p, entry], Size::new(width, 34.));
+        }
+        p.rect = Rect::around(Point::default(), size);
+        // 预览只展示一个同舱单元，仍保留胶囊两侧各 4 DIP 的外缘。
+        let capsule = if self.preview == Some(Presentation::Minimal) {
+            Size::new(size.width + 8., 34.)
+        } else {
+            size
+        };
+        (vec![p], capsule)
+    }
+
+    fn horizontal_capsule(
+        &mut self,
+        mut plans: Vec<SegmentPlan>,
+        expanded: Option<(&Owner, ExpandedSize)>,
+        peek: Option<(PeekOrigin, Owner)>,
+        budget: f32,
+    ) -> (Vec<SegmentPlan>, Size) {
+        if plans.is_empty() {
+            return (plans, IDLE_SIZE);
+        }
         // Density comes from the intact capsule. Optical padding comes from the
         // visible ends after the opened Segment has given up its migrated ink.
         if let Some((owner, tier)) = expanded
@@ -299,8 +404,10 @@ impl<M: TextMeasurer> Stage<M> {
                 }
             }
         }
-        let natural = capsule_width(&plans);
-        let width = peek.map_or(natural, |origin| natural.max(origin.width.min(budget)));
+        let natural = capsule_length(&plans);
+        let width = peek
+            .as_ref()
+            .map_or(natural, |(origin, _)| natural.max(origin.width.min(budget)));
         let slack = width - natural;
         let mut x = 4. - width * 0.5;
         let mut visible = false;
@@ -319,8 +426,8 @@ impl<M: TextMeasurer> Stage<M> {
                 x += 4.;
             }
             visible = true;
-            if let Some(origin) = peek
-                && p.owner == pointed
+            if let Some((origin, pointed)) = &peek
+                && &p.owner == pointed
             {
                 // Keep the old Minimal interval inside the tight hover surface.
                 // Any surplus left by its neighbours stays black, outside the slot.
@@ -349,22 +456,14 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     fn shrink_segment(&mut self, plan: &mut SegmentPlan) -> f32 {
-        if plan.layout.size.width <= 26. {
+        if plan.length() <= 26. {
             return 0.;
         }
         let minimal = self.layout(&plan.owner, Form::Minimal, None);
-        // 空画布和定宽空文本也会生成图元，不能把 Compact 换成空白热区。
-        if !minimal.primitives.iter().any(|p| {
-            p.opacity > 0.
-                && match &p.paint {
-                    Paint::Canvas(c) => !c.ops.is_empty(),
-                    Paint::Text(t) => !t.text.content.trim().is_empty(),
-                    _ => true,
-                }
-        }) {
+        if !visible(&minimal) {
             return 0.;
         }
-        let saved = plan.layout.size.width - minimal.size.width;
+        let saved = plan.length() - minimal.size.width;
         plan.layout = minimal;
         plan.form = Form::Minimal;
         saved
@@ -375,11 +474,11 @@ impl<M: TextMeasurer> Stage<M> {
         anchor: Anchor,
         plans: &mut Vec<SegmentPlan>,
         focus: usize,
-        budget: CapsuleBudget,
+        budget: &CapsuleBudget,
         peeking: bool,
         expanded: Option<&Owner>,
     ) {
-        let mut width = capsule_width(plans);
+        let mut width = capsule_length(plans);
         if width <= budget.threshold {
             return;
         }
@@ -407,7 +506,7 @@ impl<M: TextMeasurer> Stage<M> {
             }
             width -= self.shrink_segment(&mut plans[i]);
         }
-        // 用户只指定何时开始精简，真正超出可用宽度才把队尾移入更多。
+        // 用户只指定何时开始精简，真正超出可用长度才把队尾移入更多。
         if width > budget.limit {
             self.fold_tail(anchor, plans, focus, width, budget.limit, expanded);
         }
@@ -439,8 +538,8 @@ impl<M: TextMeasurer> Stage<M> {
         if let Some(i) = plans.iter().position(|p| p.form == Form::Selector) {
             let extra = plans[i].layout.size.width + 4.;
             let body = &mut plans[i - 1];
-            let room = body.layout.size.width - (width - budget);
-            if width - extra <= budget && room >= 26. {
+            let room = body.length() - (width - budget);
+            if width - extra <= budget && room >= 26. && matches!(body.form, Form::Compact(..)) {
                 // 原来无需折叠时先截断正文，始终给更多入口留足宽度。
                 self.change_form(body, Form::segment(i == 1, false, room));
                 return;
@@ -459,7 +558,7 @@ impl<M: TextMeasurer> Stage<M> {
         let mut count = 0;
         while let Some(i) = plans[..end].iter().rposition(removable) {
             let removed = plans.remove(i);
-            width -= removed.layout.size.width + 4.;
+            width -= removed.length() + 4.;
             end = i;
             count += 1;
             // 右端留给三点，最后一个正文不再占用端盖。
@@ -501,8 +600,50 @@ impl<M: TextMeasurer> Stage<M> {
         }
     }
 
+    /// 侧边读数和用户展开体都需要在离开输入窗后继续跟踪指针。peek 仍按自身期限结束。
+    pub fn reading_owner(&self) -> Option<&Owner> {
+        self.arbiter.decision().expanded.as_ref().or_else(|| {
+            let (blob, owner) = self.density_hover.as_ref()?;
+            self.last_targets
+                .iter()
+                .find(|t| t.id == BlobId::Expanded(*blob.anchor()) && &t.segments[0].owner == owner)
+                .map(|_| owner)
+        })
+    }
+
+    fn crossing_readout(&self) -> bool {
+        let (Some(p), Some((blob, owner))) = (self.cursor, &self.density_hover) else {
+            return false;
+        };
+        let Some(card) = self
+            .body(&BlobId::Expanded(*blob.anchor()))
+            .filter(|b| b.presence == Presence::Live && b.owner.as_ref() == Some(owner))
+        else {
+            return false;
+        };
+        // 只保护原单元至读数之间的通道，包含 4 DIP 内沿及降低动态时没有液桥的空隙。
+        self.segments(blob).any(|s| {
+            let x = s.rect.midpoint().x;
+            let end = card.geom.center().x;
+            s.owner == owner
+                && (x.min(end)..=x.max(end)).contains(&p.x)
+                && (s.rect.y..=s.rect.bottom()).contains(&p.y)
+        })
+    }
+
     pub(super) fn update_density(&mut self) {
         if self.menu_open() || self.more_open() || self.inbox_open() {
+            return;
+        }
+        // 指针经过液桥进入横向读数时维持原单元，不来回收展。
+        if self.arbiter.decision().expanded.is_none()
+            && !self.capturing()
+            && (self
+                .hover
+                .as_ref()
+                .is_some_and(|h| matches!(h.blob, BlobId::Expanded(_)))
+                || self.crossing_readout())
+        {
             return;
         }
         let new = self
@@ -512,7 +653,7 @@ impl<M: TextMeasurer> Stage<M> {
                 self.hover_at.is_none()
                     // 防抖到期或窗口区域变化产生的同坐标移动，不能把轮换焦点抢回去。
                     && !self.stationary_wheel
-                    && self.drag.is_none()
+                    && !self.dragging_blob()
                     && self.arbiter.allows_anchor_click()
                     && self.stationary_click.is_none_or(|(id, _)| id != h.blob)
                     && !matches!(h.owner, Some(Owner::Overflow(_) | Owner::Inbox))
@@ -601,10 +742,10 @@ impl<M: TextMeasurer> Stage<M> {
     }
 }
 
-fn capsule_width(plans: &[SegmentPlan]) -> f32 {
+fn capsule_length(plans: &[SegmentPlan]) -> f32 {
     4. + plans
         .iter()
-        .map(|p| p.layout.size.width)
+        .map(SegmentPlan::length)
         .filter(|w| *w > 0.)
         .map(|w| w + 4.)
         .sum::<f32>()
@@ -613,8 +754,8 @@ fn capsule_width(plans: &[SegmentPlan]) -> f32 {
 impl Form {
     pub(super) fn segment_kind(self) -> SegmentKind {
         match self {
-            Self::Compact(..) => SegmentKind::Compact,
-            Self::Minimal => SegmentKind::Minimal,
+            Self::Compact(..) | Self::Vertical => SegmentKind::Compact,
+            Self::Minimal | Self::Icon => SegmentKind::Minimal,
             Self::Overflow(n) => SegmentKind::Overflow(n),
             Self::Selector => SegmentKind::Selector,
             Self::Expanded(_) => unreachable!("only anchors have Segments"),

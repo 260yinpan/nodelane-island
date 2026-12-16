@@ -189,6 +189,7 @@ pub struct SceneBlob {
     pub stack_depth: u8,
     /// 背弧相对前景露出的有向比例，负值向上，降低动态时绝对值固定为 1。
     pub stack_reveal: f32,
+    pub stack_side: bool,
     /// Changes when local View content needs repainting, independent of Blob translation.
     pub content_revision: u64,
     pub z: (u8, u64),
@@ -229,8 +230,9 @@ pub(crate) struct Body {
     pub shadow: Spring,
     pub opacity: Spring,
     pub hidden: Spring,
-    /// 从隐藏点移入的纵向位移，Dock 簇朝工作区内侧，Detached Blob 原地淡入。
-    pub reveal_dy: f32,
+    /// Dock 簇沿停靠边法向移入，Detached Blob 原地淡入。
+    pub reveal_offset: f32,
+    pub reveal_side: bool,
     pub nudge: Spring,
     pub micro: Preset,
     pub presence: Presence,
@@ -281,7 +283,8 @@ impl Body {
             shadow: Spring::new(shadow),
             opacity: Spring::new(1.),
             hidden: Spring::new(1.),
-            reveal_dy: 0.,
+            reveal_offset: 0.,
+            reveal_side: false,
             nudge: Spring::new(0.),
             micro: Preset::MICRO,
             presence: Presence::Live,
@@ -304,7 +307,12 @@ impl Body {
     pub fn transform(&self, reduced: bool) -> (Point, f32, f32) {
         let mut center = self.geom.center();
         let visibility = self.hidden.value.clamp(0., 1.);
-        center.y -= (1. - visibility) * self.reveal_dy;
+        let normal = if self.reveal_side {
+            &mut center.x
+        } else {
+            &mut center.y
+        };
+        *normal -= (1. - visibility) * self.reveal_offset;
         if reduced {
             (center, 1., 1.)
         } else {
@@ -334,7 +342,8 @@ impl Body {
         } else {
             0.
         };
-        v.y += self.reveal_dy * rate;
+        let normal = if self.reveal_side { &mut v.x } else { &mut v.y };
+        *normal += self.reveal_offset * rate;
         if reduced {
             return (v, 0., 0.);
         }
@@ -395,7 +404,8 @@ impl Body {
                 .stack_reveal
                 .value
                 .clamp(0., 1.)
-                .copysign(self.reveal_dy),
+                .copysign(self.reveal_offset),
+            stack_side: self.reveal_side,
         })
     }
 

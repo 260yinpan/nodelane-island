@@ -148,6 +148,7 @@ island.activity { id = "original" }
         r#"
 auto_hide_dock = true
 monitor_policy = "primary"
+dock_position = "left_center"
 reduced_motion = "system"
 [plugins.p--2]
 enabled = true
@@ -170,6 +171,7 @@ unknown = "private"
     let mut found = discover(&f.dir).unwrap();
     assert!(found.auto_hide_dock);
     assert_eq!(found.monitor_policy, island_core::MonitorPolicy::Primary);
+    assert_eq!(found.dock_position, island_core::DockPosition::LeftCenter);
     assert_eq!(
         found.reduced_motion,
         island_core::ReducedMotionPolicy::System
@@ -397,6 +399,9 @@ fn malformed_global_configuration_reports_its_path() {
         "auto_hide_dock = 'true'",
         "expand_on_hover = 'true'",
         "monitor_policy = 1",
+        "dock_position = 'right:10001'",
+        "dock_position = 'side:3500'",
+        "dock_position = 'left:-1'",
         "scale_percent = 0",
         "scale_percent = 300",
         "scale_percent = 1.25",

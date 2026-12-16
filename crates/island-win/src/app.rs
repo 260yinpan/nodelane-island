@@ -719,7 +719,7 @@ impl App {
         self.keyboard_focus = None;
         // 菜单或更多关闭后可退回普通钩子，普通钩子失败后不再为同一展开体逐帧重试。
         if !pointer_popup {
-            self.unobserved_expansion = self.stage.arbiter().decision().expanded.clone();
+            self.unobserved_expansion = self.stage.reading_owner().cloned();
         }
         Ok(())
     }
@@ -761,11 +761,11 @@ impl App {
             None
         };
         let interacting = menu || navigating || escape_only;
-        let expanded = &self.stage.arbiter().decision().expanded;
+        let expanded = self.stage.reading_owner();
         if !interacting && expanded.is_none() {
             self.hook = None;
             self.unobserved_expansion = None;
-        } else if (interacting || *expanded != self.unobserved_expansion)
+        } else if (interacting || expanded != self.unobserved_expansion.as_ref())
             && self.hook.as_ref().is_none_or(|h| h.key_scope() != scope)
         {
             self.unobserved_expansion = None;
@@ -788,10 +788,7 @@ impl App {
         // 更多、待阅与 Activity 展开体共用阅读保护区和移出到期复核。
         self.stage.more_open()
             || self.stage.inbox_open()
-            || matches!(
-                self.stage.arbiter().decision().expanded,
-                Some(Owner::Activity(_))
-            )
+            || matches!(self.stage.reading_owner(), Some(Owner::Activity(_)))
     }
 
     fn needs_reading_cursor(&self) -> bool {

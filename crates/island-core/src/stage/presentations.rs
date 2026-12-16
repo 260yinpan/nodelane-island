@@ -30,15 +30,18 @@ impl Presentations {
                     continue;
                 };
                 match (target.id, segment.form) {
+                    (BlobId::Expanded(_), Form::Compact(..)) => {
+                        self.visible.insert(id.clone(), Presentation::Compact);
+                    }
                     (BlobId::Expanded(_), _) => {
                         self.visible.insert(id.clone(), Presentation::Expanded);
                     }
-                    (BlobId::Anchor(_), Form::Compact(..)) => {
+                    (BlobId::Anchor(_), Form::Compact(..) | Form::Vertical) => {
                         self.visible
                             .entry(id.clone())
                             .or_insert(Presentation::Compact);
                     }
-                    (BlobId::Anchor(_), Form::Minimal) => {
+                    (BlobId::Anchor(_), Form::Minimal | Form::Icon) => {
                         self.visible
                             .entry(id.clone())
                             .or_insert(Presentation::Minimal);

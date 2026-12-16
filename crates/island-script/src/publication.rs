@@ -109,6 +109,7 @@ fn accent(spec: &Table) -> Result<Option<Color>> {
 
 #[derive(Clone)]
 struct Activity {
+    icon: Option<island_core::view::View>,
     channel: Arc<str>,
     priority: u8,
     accent: Option<Color>,
@@ -123,6 +124,9 @@ impl Activity {
             None => lua.create_table()?,
         };
         Ok(Self {
+            icon: lua
+                .app_data_ref::<island_core::view::View>()
+                .map(|icon| icon.clone()),
             channel: spec
                 .get::<Option<String>>("channel")?
                 .as_deref()
@@ -139,7 +143,7 @@ impl Activity {
     }
 
     fn snapshot(&self, id: &ActivityId) -> Result<(HostCommand, Actions)> {
-        let (active, views, actions) = match &self.view {
+        let (active, mut views, actions) = match &self.view {
             Some(view) => {
                 let table = view.call(&self.state)?;
                 let active = ui::flag(&table, "active")?.unwrap_or(false);
@@ -148,6 +152,7 @@ impl Activity {
             }
             None => Default::default(),
         };
+        views.plugin_icon = self.icon.clone();
         let snapshot = ActivitySnapshot {
             id: id.clone(),
             channel: self.channel.clone(),

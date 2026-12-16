@@ -343,6 +343,7 @@ impl<'a> Services<'a> {
             MenuAction::ReloadPlugin(plugin) => runtime()?.supervisor.reload_plugin(plugin),
             MenuAction::ReloadAll => runtime()?.supervisor.reload_all(),
             MenuAction::AutoHideDock(enabled) => runtime()?.auto_hide_dock(enabled)?,
+            MenuAction::DockPosition(position) => runtime()?.dock_position(position)?,
             MenuAction::HideIsland => {
                 self.controls.set_paused(true)?;
                 self.window.refresh();

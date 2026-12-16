@@ -268,6 +268,52 @@ fn untracked_dock_releases_on_demand_after_leave_even_if_the_pixel_still_hits() 
 }
 
 #[test]
+fn reduced_side_readout_remains_reachable_across_the_transparent_gap() -> Result<(), Error> {
+    desktop_fixture(
+        vec![],
+        |app, _| {
+            let mut now = Duration::ZERO;
+            for input in [
+                Input::ReducedMotion(true),
+                Input::DockPosition(island_core::DockPosition::LeftCenter),
+                activity("first", 2),
+                activity("second", 1),
+            ] {
+                app.stage.handle(input, now);
+            }
+            settle(&mut app.stage, &mut now);
+            app.draw(false, now)?;
+            let dock = BlobId::Anchor(Anchor::Dock);
+            let p = app.stage.segments(&dock).next().unwrap().rect.midpoint();
+            CURSOR.set(Some(Some(app.display.screen(p))));
+            app.pointer_message(&mouse(app, WM_MOUSEMOVE, p), now)?;
+            settle(&mut app.stage, &mut now);
+            app.draw(false, now)?;
+            app.sync_hook(now)?;
+            assert!(app.stage.arbiter().decision().expanded.is_none());
+            // 无液桥时，离开输入窗的那几像素只能由阅读保护跟踪。
+            let gap = Point::new(p.x + 20., p.y);
+            assert!(!app.hits_island(gap));
+            CURSOR.set(Some(Some(app.display.screen(gap))));
+            app.pointer_message(&mouse(app, WM_MOUSELEAVE, gap), now)?;
+            app.sync_hook(now)?;
+            assert!(app.hook.as_ref().unwrap().reading_cursor());
+            let q = Point::new(p.x + 50., p.y);
+            CURSOR.set(Some(Some(app.display.screen(q))));
+            for kind in [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP] {
+                app.pointer_message(&mouse(app, kind, q), now)?;
+            }
+            assert!(matches!(
+                app.stage.arbiter().decision().expanded,
+                Some(Owner::Activity(_))
+            ));
+            Ok(())
+        },
+        |_| {},
+    )
+}
+
+#[test]
 fn leave_does_not_rearm_itself_when_a_stationary_pointer_is_over_the_input_region()
 -> Result<(), Error> {
     desktop_fixture(

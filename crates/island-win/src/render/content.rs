@@ -470,7 +470,7 @@ impl Painter {
         unsafe {
             self.dc.SetTransform(&Matrix3x2::identity());
             self.dc.FillRoundedRectangle(
-                &rounded(r, r.height * 0.5),
+                &rounded(r, r.width.min(r.height) * 0.5),
                 self.ink(Color::TEXT_PRIMARY, alpha),
             );
         }

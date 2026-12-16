@@ -143,7 +143,8 @@ impl<M: TextMeasurer> Stage<M> {
             let segment = self
                 .segments(&hit.blob)
                 .find(|s| Some(s.owner) == hit.owner.as_ref());
-            if (body.presence == Presence::Absorbed || segment.is_some_and(|s| s.rect.width <= 0.))
+            if (body.presence == Presence::Absorbed
+                || segment.is_some_and(|s| s.rect.width.min(s.rect.height) <= 0.))
                 && let Some(expanded) = self.body(&BlobId::Expanded(anchor))
                 && expanded.owner == hit.owner
             {
@@ -154,7 +155,7 @@ impl<M: TextMeasurer> Stage<M> {
             {
                 let rect =
                     crate::motion::scaled(segment.rect, segment.rect.midpoint(), segment.scale);
-                return Some((Contour::new(rect, rect.height * 0.5, 2.), None));
+                return Some((Contour::new(rect, rect.capsule_radius(), 2.), None));
             }
         }
         Some((body.contour(self.reduced), Some(body.id)))
@@ -437,6 +438,15 @@ impl<M: TextMeasurer> Stage<M> {
         // 接受连续翻页，但焦点随新页到位前，回车和调值不能触发未显示的动作。
         let ready =
             || nav.focus.control().is_none() || self.focus_contour(&nav.focus, false).is_some();
+        let key = if matches!(nav.focus.blob, BlobId::Anchor(a) if self.vertical(a)) {
+            match key {
+                NavigationKey::Up => NavigationKey::Left,
+                NavigationKey::Down => NavigationKey::Right,
+                other => other,
+            }
+        } else {
+            key
+        };
         match key {
             NavigationKey::Escape => {
                 self.exit_interaction();

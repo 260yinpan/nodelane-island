@@ -4,7 +4,6 @@ use island_core::{
     stage::NavigationKey,
 };
 
-const DOCK: BlobId = BlobId::Anchor(Anchor::Dock);
 const FIRST: BlobId = BlobId::Anchor(Anchor::More(0));
 
 fn policy() -> PluginPolicy {
@@ -53,6 +52,33 @@ fn open(h: &mut Host) -> Rect {
     assert!(h.stage.can_navigate());
     h.ticks(180);
     h.blob(&FIRST).contour.rect()
+}
+
+#[test]
+fn side_rows_stay_horizontal_and_open_toward_the_work_area() {
+    use island_core::DockPosition;
+    for pos in [DockPosition::LeftCenter, DockPosition::RightCenter] {
+        let mut h = timers(9, false);
+        h.input(Input::DockPosition(pos));
+        h.ticks(180);
+        let dock = h.blob(&DOCK).contour.rect();
+        let first = open(&mut h);
+        near(first.height, 34.);
+        if pos == DockPosition::LeftCenter {
+            near(first.x, dock.right() + 6.);
+        } else {
+            near(first.right(), dock.x - 6.);
+        }
+        let next = h.blob(&BlobId::Anchor(Anchor::More(1))).contour.rect();
+        near(next.bottom(), first.y - 6.);
+        h.click(first.midpoint());
+        h.ticks(180);
+        assert!(!h.stage.more_open());
+        assert_eq!(
+            h.stage.presentation(&id("T2")),
+            Some(Presentation::Expanded)
+        );
+    }
 }
 
 #[test]

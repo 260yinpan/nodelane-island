@@ -29,7 +29,8 @@ fn all_slots_and_view_options_survive_snapshotting() -> Result<()> {
         local row = ui.hstack(opts)
         opts[2], opts.frame.w, opts.padding.x = symbol, 0, 0
         return {
-            compact = {leading=symbol, trailing=ui.progress(.25, {color="#a0B1C2"})},
+            compact = {leading=symbol, trailing=ui.progress(.25, {color="#a0B1C2"}),
+                       vertical=ui.vstack{spacing=3, symbol, ui.ring(.75)}},
             minimal = ui.ring(.75),
             expanded = {
                 size="l", leading=ui.vstack{align="start", symbol},
@@ -44,6 +45,13 @@ fn all_slots_and_view_options_survive_snapshotting() -> Result<()> {
     )?;
     let symbol = View::symbol_with("\u{e768}", Some(17.5), Some(Color::rgba(0x01020304)));
     assert_eq!(v.compact_leading, Some(symbol.clone()));
+    assert_eq!(
+        v.compact_vertical,
+        Some(View::vstack(
+            3.,
+            vec![symbol.clone(), View::ring(0.75, None)]
+        ))
+    );
     assert_eq!(
         v.compact_trailing,
         Some(View::progress(0.25, Some(Color::rgb(0xa0b1c2))))
@@ -680,7 +688,8 @@ fn button_paths_and_explicit_keys_resolve_against_only_the_new_tree() -> Result<
             local row = {a, b, outer}
             if updated then table.insert(row, 3, ui.hstack{button("wrong nested")}) end
             return {
-                compact={leading=button(label.." compact", "shared")},
+                compact={leading=button(label.." compact", "shared"),
+                         vertical=button(label.." side", "shared")},
                 expanded={leading=button(label.." unkeyed"),bottom=ui.hstack(row)},
             }
         end
@@ -701,6 +710,9 @@ fn button_paths_and_explicit_keys_resolve_against_only_the_new_tree() -> Result<
         labels(compact.buttons().next().unwrap())?.as_deref(),
         Some("new compact")
     );
+    let mut side = compact.buttons().next().unwrap().clone();
+    side.path.slot = Slot::CompactVertical;
+    assert_eq!(labels(&side)?.as_deref(), Some("new side"));
     let at = |slot, path: &[usize]| {
         expanded
             .buttons()

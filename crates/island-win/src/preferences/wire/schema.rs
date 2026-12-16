@@ -201,13 +201,17 @@ variants!(
     TopRight,
     BottomLeft,
     BottomCenter,
-    BottomRight
+    BottomRight,
+    LeftCenter,
+    RightCenter,
+    Custom { edge, offset }
 );
+variants!(island_core::DockEdge, Top, Bottom, Left, Right);
 variants!(ReducedMotionPolicy, System, Reduced, Full);
 record!(HotkeyConfig, enabled, binding);
 record!(ActivityId, plugin, id);
 record!(ChannelId, plugin, channel);
-record!(Placement, monitor, fx, fy);
+record!(Placement, monitor, edge, fx, fy);
 record!(DetachedGroup, members, placement);
 record!(Activity, id, channel, presentation, detached);
 variants!(Presentation, Compact, Minimal, Expanded);
@@ -582,6 +586,8 @@ record!(
     ActivityViews,
     compact_leading,
     compact_trailing,
+    compact_vertical,
+    plugin_icon,
     minimal,
     expanded
 );

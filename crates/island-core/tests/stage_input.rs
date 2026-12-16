@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 
 #[path = "stage_input/button.rs"]
 mod button;
+#[path = "stage_input/edges.rs"]
+mod edges;
 #[path = "stage_input/inbox.rs"]
 mod inbox;
 #[path = "stage_input/menu_navigation.rs"]
@@ -42,6 +44,8 @@ mod toggle;
 mod transient;
 
 const FRAME: Duration = Duration::from_nanos(1_000_000_000 / 144);
+const DOCK: BlobId = BlobId::Anchor(Anchor::Dock);
+const CARD: BlobId = BlobId::Expanded(Anchor::Dock);
 
 #[test]
 fn instant_charts_interrupt_fades_and_samples_once_then_sleep() {
@@ -273,6 +277,17 @@ fn alert(name: &str, channel: &str) -> Input {
     })))
 }
 
+fn with_peek(mut policy: PluginPolicy) -> Input {
+    policy.channels.insert(
+        "brief".into(),
+        ChannelPolicy::Alert {
+            level: InterruptionLevel::Peek,
+            enabled: true,
+        },
+    );
+    Input::Configure("test".into(), policy)
+}
+
 fn restore(id: ActivityId, placement: Placement) -> Input {
     Input::Restore(DetachedGroup {
         members: vec![id],
@@ -355,6 +370,16 @@ impl Host {
         self.input(Input::Move(to));
         assert!(self.stage.capturing());
     }
+
+    fn take_placement(&mut self) -> DetachedGroup {
+        let mut events = self.stage.drain_events();
+        let Some(StageEvent::Placements(mut groups)) = events.next() else {
+            panic!("松手应保存停放位置");
+        };
+        assert!(events.next().is_none());
+        assert_eq!(groups.len(), 1);
+        groups.pop().unwrap()
+    }
 }
 
 fn near(a: f32, b: f32) {
@@ -385,8 +410,8 @@ fn short_and_narrow_work_areas_keep_dock_and_both_header_actions_clickable() {
                 work,
             }));
             h.ticks(180);
-            let dock = h.blob(&BlobId::Anchor(Anchor::Dock)).contour.rect();
-            let card = h.blob(&BlobId::Expanded(Anchor::Dock)).contour.rect();
+            let dock = h.blob(&DOCK).contour.rect();
+            let card = h.blob(&CARD).contour.rect();
             near(card.y, dock.bottom() + 6.);
             assert!(card.bottom() <= height - 8.);
             assert_eq!(
@@ -506,16 +531,19 @@ fn threshold_capture_loss_and_merge_emit_one_placement_per_release() {
     near(moving.shadows.key.offset_y, 8.);
     h.input(Input::CaptureLost);
     assert!(!h.stage.capturing());
-    assert_eq!(
-        h.stage.drain_events().collect::<Vec<_>>(),
-        [StageEvent::Placements(vec![DetachedGroup {
-            members: vec![id("a")],
-            placement: viewport().placement(desired)
-        }])]
-    );
+    let saved = h.take_placement();
+    assert_eq!(saved.members, [id("a")]);
+    assert_eq!(saved.placement, viewport().placement(desired));
     h.input(Input::Up(desired));
     assert!(h.stage.drain_events().next().is_none());
     h.ticks(180);
+    // 按下和松手之间没有绘制帧，短拖仍应保存实际落点。
+    let end = Point::new(desired.x + 12., desired.y);
+    h.input(Input::Down(desired, Gesture::Right));
+    h.input(Input::Up(end));
+    h.ticks(180);
+    near(h.segment_center("a").x, end.x);
+    assert_eq!(h.take_placement().placement, viewport().placement(end));
     h.begin_drag(h.anchor("a"), viewport().dock());
     h.ticks(180);
     h.input(Input::Up(viewport().dock()));
@@ -561,7 +589,7 @@ fn tearing_a_minimal_segment_preserves_its_view_until_the_bridge_breaks() {
     h.ticks(180);
     assert_eq!(h.segment("third").kind, SegmentKind::Compact);
     assert!(h.segment("third").rect.width >= 168.);
-    assert_eq!(h.stage.segments(&BlobId::Anchor(Anchor::Dock)).count(), 2);
+    assert_eq!(h.stage.segments(&DOCK).count(), 2);
     assert!(
         h.stage
             .frame()
@@ -570,9 +598,7 @@ fn tearing_a_minimal_segment_preserves_its_view_until_the_bridge_breaks() {
             .all(|c| c.couplings().is_empty())
     );
     h.input(Input::Up(target));
-    assert!(
-        matches!(h.stage.drain_events().next(),Some(StageEvent::Placements(g)) if g.len()==1 && g[0].members==[id("third")])
-    );
+    assert_eq!(h.take_placement().members, [id("third")]);
 }
 
 #[test]
@@ -643,12 +669,10 @@ fn a_parked_group_keeps_its_screen_and_yields_only_while_the_dock_is_there() {
     // 移动消息合并到松手，落点正好是另一屏的 Dock 位置。
     h.input(left_down(h.center(Anchor::Dock)));
     h.input(Input::Up(b.dock()));
-    let Some(StageEvent::Placements(mut groups)) = h.stage.drain_events().next() else {
-        panic!("松手应保存新的停放屏");
-    };
+    let saved = h.take_placement();
     let mut h = Host::new(false);
     h.stage.set_desktop(a, screens, h.now);
-    h.input(Input::Restore(groups.pop().unwrap()));
+    h.input(Input::Restore(saved));
     h.upsert(snapshot("a", 1));
     h.ticks(180);
     let parked = h.anchor("a");
@@ -660,10 +684,7 @@ fn a_parked_group_keeps_its_screen_and_yields_only_while_the_dock_is_there() {
     assert!(h.stage.drain_events().next().is_none());
     h.input(Input::AutoHideDock(true));
     h.ticks(900);
-    near(
-        h.blob(&BlobId::Anchor(Anchor::Dock)).contour.blob.height,
-        8.,
-    );
+    near(h.blob(&DOCK).contour.blob.height, 8.);
     h.input(Input::ReturnMembers(vec![id("a")]));
     h.ticks(180);
     assert_eq!(h.anchor("a"), Anchor::Dock);
@@ -939,15 +960,7 @@ fn a_monitor_disconnect_ends_capture_in_the_original_coordinate_system() {
 #[test]
 fn alert_and_expanded_anchor_cannot_be_dragged_and_clicking_a_banner_button_ends_it() {
     let mut h = Host::new(false);
-    let mut p = PluginPolicy::default();
-    p.channels.insert(
-        "brief".into(),
-        ChannelPolicy::Alert {
-            level: InterruptionLevel::Peek,
-            enabled: true,
-        },
-    );
-    h.input(Input::Configure("test".into(), p));
+    h.input(with_peek(PluginPolicy::default()));
     h.input(alert("peek", "brief"));
     h.ticks(85);
     let primary = h.center(Anchor::Dock);

@@ -1,10 +1,7 @@
 //! 按需渲染静止的 Island，返回原生预乘 BGRA 像素。
 use super::{Constants, Layers, Pipeline, Pixels, Stage, TextLayouts, created, device_loss};
 use island_core::{
-    activity::{InterruptionLevel, Presentation},
-    prefs::PreviewResponse,
-    stage::preview,
-    view::Rect,
+    activity::InterruptionLevel, prefs::PreviewResponse, stage::preview, view::Rect,
 };
 use windows::{
     Win32::{
@@ -30,7 +27,7 @@ impl PreviewRenderer {
     pub fn pixels(
         &mut self,
         response: &PreviewResponse,
-        presentation: Presentation,
+        presentation: impl Into<preview::Mode>,
         level: Option<InterruptionLevel>,
         scale: f32,
         max_height: f32,

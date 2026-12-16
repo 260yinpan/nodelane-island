@@ -47,6 +47,21 @@ fn image(slot: &Option<View>) -> &Image {
 }
 
 #[test]
+fn activity_carries_the_decoded_header_icon_without_a_minimal_view() {
+    let f = Fixture::new();
+    let source = super::discovery::entry("old", "", "island.activity { id = 'a' }")
+        .replace("@name Test", "@name Test\n@icon cover.png");
+    fs::write(f.dir.join("plugins/old.lua"), source).unwrap();
+    fs::write(f.dir.join("plugins/cover.png"), PNG).unwrap();
+    let host = f.start();
+    let views = published(&host);
+    assert!(views.minimal.is_none() && views.compact_vertical.is_none());
+    let icon = image(&views.plugin_icon);
+    assert_eq!(icon.size, Some(Size::new(22., 22.)));
+    assert_eq!(&icon.source.bgra[..4], &[0, 0, 128, 128]);
+}
+
+#[test]
 fn wic_file_and_bytes_share_pixels_and_hash_the_encoded_source_before_scaling() {
     let f = Fixture::new();
     f.plugin(

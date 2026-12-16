@@ -18,6 +18,7 @@ pub enum MenuAction {
     ReloadPlugin(Arc<str>),
     ReloadAll,
     AutoHideDock(bool),
+    DockPosition(DockPosition),
     HideIsland,
 }
 

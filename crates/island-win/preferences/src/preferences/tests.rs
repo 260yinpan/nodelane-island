@@ -1134,7 +1134,15 @@ fn environment() {
     let (prefs, rx) = window(Target::Home);
     let next = || rx.recv_timeout(Duration::from_secs(2));
     click(&prefs, 80., 167.);
-    click(&prefs, 1030., 242.);
+    drive(&prefs, |p, _, cx| {
+        Arc::make_mut(&mut p.snapshot).environment.dock_position = Custom {
+            edge: island_core::DockEdge::Right,
+            offset: 3500,
+        };
+        cx.notify();
+    });
+    shot(&prefs, "environment-custom");
+    click(&prefs, 1030., 258.);
     let position = || match next() {
         Ok(Command::DockPosition(pos)) => pos,
         _ => panic!("未收到停靠区位置"),
@@ -1144,31 +1152,33 @@ fn environment() {
     keypress(&prefs, "right");
     assert!(rx.try_recv().is_err());
     for (key, expected) in [
+        ("up", RightCenter),
         ("up", TopRight),
         ("left", TopCenter),
         ("left", TopLeft),
+        ("down", LeftCenter),
         ("down", BottomLeft),
         ("right", BottomCenter),
     ] {
         keypress(&prefs, key);
         assert_eq!(position(), expected);
     }
-    click(&prefs, 1030., 304.);
+    click(&prefs, 1030., 320.);
     keypress(&prefs, "down");
     keypress(&prefs, "enter");
     assert!(matches!(next(), Ok(Command::Scale(scale)) if scale.percent() == Some(75)));
-    click(&prefs, 1030., 369.);
+    click(&prefs, 1030., 385.);
     for _ in 0..6 {
         keypress(&prefs, "down");
     }
     keypress(&prefs, "enter");
     assert!(matches!(next(), Ok(Command::MinimalThreshold(t)) if t.percent() == Some(30)));
-    click(&prefs, 1030., 434.);
+    click(&prefs, 1030., 450.);
     assert!(matches!(next(), Ok(Command::AutoHideDock(true))));
-    click(&prefs, 1030., 496.);
+    click(&prefs, 1030., 512.);
     assert!(matches!(next(), Ok(Command::ExpandOnHover(true))));
     drive(&prefs, |p, _, cx| {
-        p.scroll.set_offset(point(px(0.), px(-125.)));
+        p.scroll.set_offset(point(px(0.), px(-141.)));
         cx.notify();
     });
     settle(&prefs);

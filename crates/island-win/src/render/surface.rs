@@ -125,7 +125,11 @@ impl Constants {
                 let unit = scale * b.stack_reveal;
                 result.stack_slot = slot as u32;
                 result.stack_depth = b.stack_depth.into();
-                result.stack_step = [12. * unit.abs(), 6. * unit];
+                // 首分量的符号标识背弧的收窄轴，次分量表示有向位移。
+                result.stack_step = [
+                    if b.stack_side { -12. } else { 12. } * unit.abs(),
+                    6. * unit,
+                ];
             }
             let half = [shape.width * scale * 0.5, shape.height * scale * 0.5];
             let (x, top) = raster_anchor(contour, scale, c.raster_stable);
@@ -267,6 +271,10 @@ pub(super) fn raster_anchor(contour: Contour, scale: f32, settled: bool) -> (f32
     let x = contour.center.x * scale;
     let top = (contour.center.y - contour.blob.height * 0.5) * scale;
     if settled {
+        if contour.flat_edge != 0. && contour.blob.width < contour.blob.height {
+            let side = (contour.blob.width * scale * 0.5).copysign(contour.flat_edge);
+            return ((x + side).round() - side, top.round());
+        }
         // 黑条高度在自定义 DPI 下可能不是整数像素，贴底时应对齐底边，避免最后一行透底。
         let anchor = if contour.flat_edge > 0. {
             contour.blob.height * scale

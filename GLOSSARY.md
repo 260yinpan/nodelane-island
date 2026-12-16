@@ -13,7 +13,7 @@ _Avoid_: 刘海、Notch、窗口、浮窗、岛体
 _Avoid_: 气泡、子岛、主岛、小圆
 
 **单元（Segment）**:
-多 **Activity** 无缝融合在同一条胶囊 **Blob**（**Dock** 或 **Detached Blob**）内部时，每个 Activity 所占据的水平独立交互槽；平时单元间纯黑留白、不画分割线，悬停时浮现同心浅底，可单独单击附着展开或左键拖出撕裂。
+多 **Activity** 无缝融合在同一条胶囊 **Blob**（**Dock** 或 **Detached Blob**）内部时，每个 Activity 所占据的独立交互槽；沿胶囊主轴排列，平时单元间纯黑留白、不画分割线，悬停时浮现同心浅底，可单独单击附着展开或左键拖出撕裂。
 _Avoid_: 分区、格子、Tab、子胶囊
 
 **液桥**:
@@ -25,7 +25,7 @@ _Avoid_: 颈部、连接线、桥接
 _Avoid_: 分组、图层
 
 **Dock（停靠区）**:
-固定在目标显示器工作区顶部或底部的胶囊 **Blob**，可居左、居中或居右，默认上中。以单条连续胶囊无缝并排承载所有未脱离的可见 **Activity** **单元**。
+吸附在目标显示器工作区四边之一的胶囊 **Blob**，默认上中。上下横排，左右竖排，以单条连续胶囊承载所有未脱离的可见 **Activity** **单元**。
 _Avoid_: 主岛、刘海、底座
 
 **Detached Blob（脱离 Blob）**:
@@ -33,7 +33,7 @@ _Avoid_: 主岛、刘海、底座
 _Avoid_: 浮窗、悬浮球、小部件、子岛
 
 **Placement（停放位置）**:
-用户为某个 **Detached Blob** 选定并由宿主持久化的显示器、工作区内位置及其内部有序 **Activity** 列表；插件不可读取或设置。
+用户为某个 **Detached Blob** 选定并由宿主持久化的显示器、工作区内位置、可选吸附边及其内部有序 **Activity** 列表；插件不可读取或设置。
 _Avoid_: 坐标、布局、窗口位置
 
 **Presentation（呈现）**:
@@ -41,10 +41,10 @@ _Avoid_: 坐标、布局、窗口位置
 _Avoid_: 模式、布局、尺寸
 
 **Compact**:
-胶囊 **Blob** 中的完整呈现，包含 leading 与 trailing 两个 **Slot**。单单元胶囊保留中部留白，多单元胶囊内紧凑并排。**更多**让每项单独占一行。`peek` 级 **Alert** 可作为临时单元滑入，**Transient** 使用单个紧凑单元。
+胶囊 **Blob** 中的完整呈现，横排使用 leading 与 trailing 两个 **Slot**，侧边 Activity 可使用单个 vertical Slot。**更多**让每项单独占一行。`peek` 级 **Alert** 可作为临时单元滑入，**Transient** 使用单个紧凑单元。
 
 **Minimal**:
-同一胶囊 **Blob** 总宽超过精简触发宽度时，低 **Priority** 单元在**同一条黑胶囊内部**逐个收窄成的 `22 × 22` 精简呈现。悬停时原地舒展回 Compact。
+同一胶囊 **Blob** 超过精简触发长度时，低 **Priority** 单元逐个收窄成的 `22 × 22` 精简呈现。侧边没有竖排设计时也使用它，缺失时以插件图标代替。悬停时横排原地舒展，竖排向内侧显示横向 Compact。
 
 **Expanded**:
 **Activity** 默认点按展开，可开启鼠标移入时展开。**Transient** 由用户点按展开，**Alert** 按打扰等级展开。**展开体**提供 leading、trailing、center、bottom 四个 **Slot**。Activity 和 Transient 可选 S / M / L / XL，banner 可选 S / M / L，prominent 固定使用 XL。

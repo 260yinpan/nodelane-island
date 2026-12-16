@@ -7,6 +7,7 @@ use gpui::{
 use island_core::{
     activity::{ActivityViews, ExpandedSize, InterruptionLevel, Presentation},
     prefs::PreviewResponse,
+    stage::preview::Mode,
 };
 use std::{
     cell::Cell,
@@ -36,7 +37,7 @@ pub(super) fn stage_frame(c: Colors) -> Div {
 pub(super) struct Tile {
     response: Arc<PreviewResponse>,
     level: Option<InterruptionLevel>,
-    presentation: Presentation,
+    presentation: Mode,
     scale: f32,
     frame: OnceLock<Option<Arc<RenderImage>>>,
 }
@@ -67,7 +68,7 @@ impl Tile {
 struct Stage {
     seen: bool,
     visible: Rc<Cell<bool>>,
-    selected: Option<Presentation>,
+    selected: Option<Mode>,
     tile: Option<Arc<Tile>>,
     pending: Option<Arc<Tile>>,
 }
@@ -120,22 +121,24 @@ impl Previews {
 fn presentations(
     views: &ActivityViews,
     level: Option<InterruptionLevel>,
-    selected: Option<Presentation>,
-) -> impl Iterator<Item = Presentation> + use<> {
+    selected: Option<Mode>,
+) -> impl Iterator<Item = Mode> + use<> {
     use Presentation::*;
     let e = &views.expanded;
     let mut order = match level {
-        Some(InterruptionLevel::Peek) => [Some(Compact), None, None],
-        Some(_) => [Some(Expanded), None, None],
+        Some(InterruptionLevel::Peek) => [Some(Compact.into()), None, None, None],
+        Some(_) => [Some(Expanded.into()), None, None, None],
         None => [
             (views.compact_leading.is_some() || views.compact_trailing.is_some())
-                .then_some(Compact),
-            views.minimal.as_ref().map(|_| Minimal),
+                .then_some(Compact.into()),
+            views.minimal.as_ref().map(|_| Minimal.into()),
             (e.leading.is_some()
                 || e.center.is_some()
                 || e.trailing.is_some()
                 || (e.size != ExpandedSize::S && e.bottom.is_some()))
-            .then_some(Expanded),
+            .then_some(Expanded.into()),
+            // 即使没有独立竖排或 Minimal，桌面也会显示插件图标。
+            Some(Mode::Vertical),
         ],
     };
     // 选中项排到首位，跳过缺失的呈现；新快照缺少原选项时回到首个可用项。
@@ -148,7 +151,7 @@ fn presentations(
 }
 
 impl Panel {
-    fn select_preview(&mut self, id: u64, presentation: Presentation, cx: &mut Context<Self>) {
+    fn select_preview(&mut self, id: u64, presentation: Mode, cx: &mut Context<Self>) {
         if let Some(stage) = self.previews.stages.get_mut(&id) {
             stage.selected = Some(presentation);
             cx.notify();
@@ -174,14 +177,19 @@ impl Panel {
         stage.seen = true;
         stage.selected = Some(presentation);
         let label = match presentation {
-            Presentation::Compact => "Compact",
-            Presentation::Minimal => "Minimal",
-            Presentation::Expanded if level == Some(InterruptionLevel::Prominent) => "Expanded XL",
-            Presentation::Expanded => "Expanded",
+            Mode::Standard(Presentation::Compact) => "Compact",
+            Mode::Standard(Presentation::Minimal) => "Minimal",
+            Mode::Standard(Presentation::Expanded)
+                if level == Some(InterruptionLevel::Prominent) =>
+            {
+                "Expanded XL"
+            }
+            Mode::Standard(Presentation::Expanded) => "Expanded",
+            Mode::Vertical => "侧边竖排",
         };
         let mut controls = row().h(tile::PREVIEW_CONTROLS).justify_center();
         if let Some(next) = choices.next() {
-            let previous = choices.next().unwrap_or(next);
+            let previous = choices.last().unwrap_or(next);
             let button = |glyph: &'static str, title: &str, target| {
                 icon_button(key((id, glyph)), glyph, format!("{name}：{title}")).on_click(
                     cx.listener(move |panel, _, _, cx| panel.select_preview(id, target, cx)),
@@ -275,9 +283,19 @@ fn only_cycle_usable_slots_and_respect_alert_level() {
     views.minimal = Some(text.clone());
     views.expanded.bottom = Some(text);
     views.expanded.size = ExpandedSize::S;
-    assert!(presentations(&views, None, Some(Minimal)).eq([Minimal, Compact]));
+    let (minimal, compact, expanded) = (
+        Mode::Standard(Minimal),
+        Mode::Standard(Compact),
+        Mode::Standard(Expanded),
+    );
+    assert!(presentations(&views, None, Some(minimal)).eq([minimal, Mode::Vertical, compact]));
     views.expanded.size = ExpandedSize::M;
-    assert!(presentations(&views, None, Some(Minimal)).eq([Minimal, Expanded, Compact]));
-    assert!(presentations(&views, Some(InterruptionLevel::Peek), Some(Minimal)).eq([Compact]));
-    assert!(presentations(&views, Some(InterruptionLevel::Banner), None).eq([Expanded]));
+    assert!(presentations(&views, None, Some(minimal)).eq([
+        minimal,
+        expanded,
+        Mode::Vertical,
+        compact
+    ]));
+    assert!(presentations(&views, Some(InterruptionLevel::Peek), Some(minimal)).eq([compact]));
+    assert!(presentations(&views, Some(InterruptionLevel::Banner), None).eq([expanded]));
 }

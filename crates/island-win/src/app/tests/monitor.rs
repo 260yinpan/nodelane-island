@@ -76,6 +76,11 @@ fn check_widths(app: &App, expected: &[(POINT, usize)]) -> Result<(), Error> {
         let line = pixels.chunks_exact(image.width as usize).nth(row).unwrap();
         assert_eq!(line[(center.x - rect.left - image.left) as usize][3], 255);
         assert_eq!(line.iter().filter(|p| p[3] == 255).count(), width);
+        // 捕获期间 HWND 区域冻结，松手才按新轮廓重建。
+        if app.captured.is_some() {
+            assert!(app.hits_island(app.point(center)));
+            continue;
+        }
         assert!(region.contains(center, d));
         let hits = (work.left..work.right)
             .filter(|&x| region.contains(POINT { x, ..center }, d))
@@ -139,6 +144,21 @@ fn mixed_dpi_parking_keeps_gpu_and_hwnd_hits_on_the_drop_screen() -> Result<(), 
         let dock = display.screen(Point::new(area.midpoint().x, area.y + 8. + 12.));
         check_widths(&app, &[(drop, 252), (dock, (96. * display.scale) as usize)])?;
     }
+    // 右拖 Idle 到副屏左侧 20% 处：预览跟随副屏 DPI，松手后按主屏策略定位。
+    app.stage.handle(Input::ReducedMotion(true), now);
+    let dock = POINT { x: 624, y: 65 };
+    let side = POINT { x: -1151, y: 81 };
+    app.pointer_message(&mouse_screen(&app, WM_RBUTTONDOWN, dock), now)?;
+    app.pointer_message(&mouse_screen(&app, WM_MOUSEMOVE, side), now)?;
+    settle(&mut app.stage, &mut now);
+    app.draw(false, now)?;
+    assert_eq!(app.captured, Some(Gesture::Right));
+    check_widths(&app, &[(POINT { x: -1122, y: 81 }, 36), (drop, 252)])?;
+    app.pointer_message(&mouse_screen(&app, WM_RBUTTONUP, side), now)?;
+    settle(&mut app.stage, &mut now);
+    app.draw(false, now)?;
+    assert!(app.captured.is_none());
+    check_widths(&app, &[(POINT { x: 68, y: 216 }, 24), (drop, 252)])?;
     for message in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
         app.pointer_message(&mouse_screen(&app, message, drop), now)?;
     }

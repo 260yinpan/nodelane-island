@@ -197,6 +197,12 @@ impl Runtime {
             DockPosition::BottomLeft => "bottom_left",
             DockPosition::BottomCenter => "bottom_center",
             DockPosition::BottomRight => "bottom_right",
+            DockPosition::LeftCenter => "left_center",
+            DockPosition::RightCenter => "right_center",
+            DockPosition::Custom { edge, offset } => {
+                anyhow::ensure!(offset <= 10000, "停靠区位置超出工作区");
+                &format!("{}:{offset}", edge.name())
+            }
         };
         self.submit(vec![edit(&["dock_position"], "top_center", value)])
     }
