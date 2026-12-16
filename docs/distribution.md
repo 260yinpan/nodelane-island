@@ -79,7 +79,7 @@ $packages = @('D:\packages\quota.island', 'D:\packages\renamed.island')
 
 - 脚本固定 Rust 编译参数，拒绝环境里的 `RUSTFLAGS` 等覆盖；开发入口（`dev-tools` 或调试断言）会阻断打包。Rust 源码路径重映射用户目录与仓库根目录，自建 PE 只记录 PDB 文件名。
 - 按本次 Cargo 报告取宿主、偏好程序、ZIP 更新程序和 `island-script` 实际链接的 `lua51.dll`。三个 EXE 的 `FileVersion`、`ProductVersion` 来自 workspace，数值版为 `主.次.补丁.0`。
-- [第三方声明](third-party.md)按锁定发行依赖图离线生成，缺件或输入变更即失败。
+- 安装版和 ZIP 版的 `THIRD-PARTY-NOTICES.txt` 包含[项目许可](../LICENSE)全文、构建提交的源码链接和[第三方声明](third-party.md)。第三方声明按锁定发行依赖图离线生成，缺件或输入变更即失败。
 - `dumpbin` 检查 x64 和导入表，拒绝静态导入 Win11 合成器时钟。按需从正式版 VS 的 `VC\Redist\MSVC\<默认版本>\x64\Microsoft.VC*.CRT` 或指定的正式版 `-RuntimeCab` 随附运行库，保留并验证 Microsoft 签名。发布者须具备对应 VS 版本的再分发许可。UCRT 由系统提供。
 
 ### 签名与完整性

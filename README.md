@@ -150,3 +150,7 @@ cargo test --release --locked -p island --features dev-tools --test desktop --te
 ```
 
 `--hit-test-spike` 需要可交互桌面，测量时保持鼠标静止。无 feature 的 Release 测试改为验证宿主拒绝开发参数；要在 Release 跑真实桌面和插件夹具，使用上面的测试命令。
+
+## 开源协议
+
+NodeLane Island 采用 [GNU 通用公共许可证第 3 版（GPL-3.0-only）](LICENSE) 发布。第三方组件和资源保留各自的许可，详见[第三方声明](docs/third-party.md)。

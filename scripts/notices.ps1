@@ -318,7 +318,13 @@ if ($digest -ne '42CC16231BD79EA34776C26FFBE00816BAD72F0D1C37D25AE57220C3AEB36E7
     throw "Release dependencies or notices changed. Check missing files and review docs/third-party.md. Input SHA256: $digest"
 }
 
+# ZIP 更新只接受约定的文件名，项目许可与第三方声明共用随包文件。
 $header = @"
+NodeLane Island is licensed under the GNU General Public License version 3 only (GPL-3.0-only).
+Source code: https://github.com/Wy2926/nodelane-island/tree/$(Read-Tool git 'rev-parse HEAD')
+
+$(Read-Text "$root\LICENSE")
+
 NodeLane Island - Third-party notices
 
 $target | island
