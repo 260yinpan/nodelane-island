@@ -328,14 +328,35 @@ impl App {
     }
 
     fn sample_fullscreen(&mut self, now: Duration) {
-        if let Some(full) = self
-            .fullscreen
-            .as_mut()
-            .and_then(|w| w.sample(self.display.rect))
-        {
+        let Some(watcher) = &mut self.fullscreen else {
+            return;
+        };
+        let (changed, ordinary) = watcher.sample(self.display.rect);
+        if let Some(full) = changed {
             self.stage.handle(Input::Fullscreen(full), now);
         }
         self.check_transient_fullscreen(now);
+        if let Some(hwnd) = ordinary {
+            self.restore_topmost(hwnd);
+        }
+    }
+
+    fn restore_topmost(&self, foreground: HWND) {
+        // 按绘制窗、输入窗、临时岛的顺序一起恢复，避免能看到却点不到或遮住临时岛。
+        let windows = || {
+            self.surfaces()
+                .filter(|w| w.windows_visible && !w.stage.concealed())
+                .flat_map(|w| [&w.render_window, &w.input_window])
+                // SAFETY: 临时岛退场时输入窗已隐藏，两个 HWND 仍由 UI 线程持有。
+                .filter(|w| unsafe { IsWindowVisible(w.0) }.as_bool())
+        };
+        if windows().any(|w| w.below(foreground)) && keyboard::foreground_window() == foreground {
+            for window in windows() {
+                if let Err(error) = window.raise(Default::default()) {
+                    tracing::warn!(%error, "restoring Island window order failed");
+                }
+            }
+        }
     }
 
     fn requested_monitor(&mut self, current: Option<HMONITOR>) -> Option<HMONITOR> {
@@ -1355,11 +1376,8 @@ pub fn run<F: FnMut(StageEvent)>(
     if !cfg!(test) && !options.probing() {
         let desktop = Desktop::load(app.target, app.display, app.scale)?;
         app.apply_layout(app.target, app.display, Some(desktop), Duration::ZERO)?;
-        let mut watcher = fullscreen::FullscreenMonitor::start()?;
-        if let Some(full) = watcher.sample(app.display.rect) {
-            app.stage.handle(Input::Fullscreen(full), Duration::ZERO);
-        }
-        app.fullscreen = Some(watcher);
+        app.fullscreen = Some(fullscreen::FullscreenMonitor::start()?);
+        app.sample_fullscreen(Duration::ZERO);
     }
     run_app(app, options, connect)
 }

@@ -755,6 +755,51 @@ fn retrying_a_real_hotkey_conflict_swaps_the_binding_only_after_release() -> Res
 }
 
 #[test]
+fn foreground_inversion_restores_render_and_input_without_activation() -> Result<(), Error> {
+    desktop_fixture(
+        vec![],
+        |app, _| {
+            let mut now = Duration::ZERO;
+            settle(&mut app.stage, &mut now);
+            app.draw(false, now)?;
+            let point = app
+                .display
+                .screen(app.stage.frame().blobs[0].contour.center);
+            let active = || {
+                // SAFETY: 私有桌面只检查本线程的活动窗口。
+                unsafe { GetActiveWindow() }
+            };
+            let before = active();
+            // 在前台筛选之后模拟 WinUI 错序：用覆盖窗保留两扇岛窗的 TOPMOST 位。
+            // 直接把岛窗移到 HWND_BOTTOM 会清掉标志，无法覆盖现场故障。
+            let cover = Window::new(w!("Cover"), WINDOW_EX_STYLE(0), app.display.work)?;
+            cover.show()?;
+            keyboard::tests::FOREGROUND.set(Some(cover.0));
+            assert!(!app.input_at(point));
+            for window in [&app.render_window, &app.input_window] {
+                // SAFETY: 只查询测试实例持有的两个窗口。
+                let style = unsafe { GetWindowLongPtrW(window.0, GWL_EXSTYLE) } as u32;
+                assert_ne!(style & WS_EX_TOPMOST.0, 0);
+            }
+            app.restore_topmost(cover.0);
+            assert!(app.input_at(point));
+            assert!(cover.below(app.render_window.0));
+            assert_eq!(active(), before);
+
+            // 正常顺序下重复通知不能越过后来打开的其他置顶窗口。
+            let overlay = Window::new(w!("Overlay"), WINDOW_EX_STYLE(0), app.display.work)?;
+            overlay.show()?;
+            app.restore_topmost(cover.0);
+            // SAFETY: 采样点位于三个测试窗口的交集内。
+            assert_eq!(unsafe { WindowFromPoint(point) }, overlay.0);
+            keyboard::tests::FOREGROUND.set(None);
+            Ok(())
+        },
+        |_| {},
+    )
+}
+
+#[test]
 fn escape_returns_the_same_process_foreground_before_the_next_frame() -> Result<(), Error> {
     desktop_fixture(
         vec![],

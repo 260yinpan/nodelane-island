@@ -27,6 +27,7 @@ const REGISTER_APPBAR: u32 = WM_APP + 14;
 #[derive(Default)]
 struct HookState {
     pending: AtomicBool,
+    check_order: AtomicBool,
     // Only compare HWND identity; a hide or destroy callback can arrive after it is gone.
     sampled_foreground: AtomicPtr<c_void>,
 }
@@ -78,9 +79,10 @@ impl Foreground {
 }
 
 pub(super) fn observe(hwnd: HWND, bounds: RECT) -> bool {
-    let Some(window) = external_window(hwnd) else {
-        return false;
-    };
+    external_window(hwnd).is_some_and(|window| fullscreen(hwnd, window, bounds))
+}
+
+fn fullscreen(hwnd: HWND, window: WINDOWINFO, bounds: RECT) -> bool {
     // SAFETY: All queries use caller-owned buffers on the PMv2 UI thread.
     // A disappearing foreground HWND can fail any individual query.
     unsafe {
@@ -177,11 +179,23 @@ unsafe extern "system" fn win_event(
             return;
         };
         let sampled = HWND(state.sampled_foreground.load(Ordering::Acquire));
-        if window_event(event, object, child, hwnd, sampled, || {
+        if !window_event(event, object, child, hwnd, sampled, || {
             // SAFETY: Both queries read USER32 handles without sending to the source window.
             unsafe { GetForegroundWindow() == hwnd && GetAncestor(hwnd, GA_ROOT) == hwnd }
-        }) && !state.pending.swap(true, Ordering::AcqRel)
-        {
+        }) {
+            return;
+        }
+        // 前台切换可能与位置通知合并，甚至切走又切回同一 HWND。拖动外窗时不逐次查 Z 序。
+        if matches!(
+            event,
+            EVENT_SYSTEM_FOREGROUND
+                | EVENT_SYSTEM_MINIMIZEEND
+                | EVENT_OBJECT_SHOW
+                | EVENT_OBJECT_UNCLOAKED
+        ) {
+            state.check_order.store(true, Ordering::Release);
+        }
+        if !state.pending.swap(true, Ordering::AcqRel) {
             // SAFETY: The UI keeps the AppBar HWND until the hook thread has exited.
             if unsafe { PostMessageW(Some(*window), CHECK, WPARAM(0), LPARAM(0)) }.is_err() {
                 state.pending.store(false, Ordering::Release);
@@ -348,20 +362,26 @@ impl FullscreenMonitor {
         true
     }
 
-    pub fn sample(&mut self, bounds: RECT) -> Option<bool> {
+    pub fn sample(&mut self, bounds: RECT) -> (Option<bool>, Option<HWND>) {
         #[cfg(test)]
         {
             self.sampled_bounds = Some(bounds);
         }
-        // SAFETY: This HWND is queried by USER32/DWM and never dereferenced.
-        let hwnd = unsafe { GetForegroundWindow() };
+        let check_order = self.hooks.check_order.swap(false, Ordering::AcqRel);
+        let hwnd = crate::keyboard::foreground_window();
         // Publish before reading visibility and geometry so invalidation during
         // this sample can enqueue a second check even if the HWND disappears.
         self.hooks
             .sampled_foreground
             .store(hwnd.0, Ordering::Release);
-        let full = observe(hwnd, bounds);
-        (std::mem::replace(&mut self.fullscreen, full) != full).then_some(full)
+        let window = external_window(hwnd);
+        let full = window.is_some_and(|w| fullscreen(hwnd, w, bounds));
+        let changed = std::mem::replace(&mut self.fullscreen, full) != full;
+        // 全屏隐藏有防抖，进入时不抬高岛；同一窗口退出全屏可能没有前台切换通知。
+        let ordinary = (check_order || changed)
+            && !full
+            && window.is_some_and(|w| !w.dwExStyle.contains(WS_EX_TOPMOST));
+        (changed.then_some(full), ordinary.then_some(hwnd))
     }
 }
 
@@ -704,8 +724,8 @@ mod tests {
             let mut msg = MSG::default();
             for first in [HWND::default(), previous, next] {
                 for (event, source) in [
-                    (EVENT_SYSTEM_FOREGROUND, first),
                     (EVENT_OBJECT_DESTROY, previous),
+                    (EVENT_SYSTEM_FOREGROUND, first),
                     (EVENT_SYSTEM_FOREGROUND, next),
                 ] {
                     // SAFETY: The callback receives scalar test identities and only posts to our HWND.
@@ -721,6 +741,10 @@ mod tests {
                         )
                     };
                     assert!(state.pending.load(Ordering::Acquire));
+                    assert_eq!(
+                        state.check_order.load(Ordering::Acquire),
+                        event == EVENT_SYSTEM_FOREGROUND
+                    );
                 }
                 // SAFETY: Only drain CHECK messages for this thread's own receiver.
                 unsafe {
@@ -734,6 +758,7 @@ mod tests {
                     );
                 }
                 state.pending.store(false, Ordering::Release);
+                state.check_order.store(false, Ordering::Release);
             }
             Ok(())
         })

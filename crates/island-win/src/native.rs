@@ -209,7 +209,21 @@ impl Window {
 
     #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
     pub fn show(&self) -> Result<()> {
-        // SAFETY: The owned popup is shown without activation; its geometry is unchanged.
+        self.raise(SWP_SHOWWINDOW)
+    }
+
+    pub fn below(&self, foreground: HWND) -> bool {
+        // WinUI 可能让普通窗口越过仍带 WS_EX_TOPMOST 的岛，必须查实际 Z 序。
+        // 每会话最多 65,536 个 USER 句柄，排除自身后以此为界，避免并发重排造成死循环。
+        // SAFETY: 只比较 USER32 返回的句柄，前一个窗口消失时结束遍历。
+        let previous = |&hwnd: &HWND| unsafe { GetWindow(hwnd, GW_HWNDPREV) }.ok();
+        std::iter::successors(previous(&self.0), previous)
+            .take(u16::MAX as usize)
+            .any(|hwnd| hwnd == foreground)
+    }
+
+    pub fn raise(&self, flags: SET_WINDOW_POS_FLAGS) -> Result<()> {
+        // SAFETY: 只调整本线程持有的弹出窗口，不激活、不改变几何。
         unsafe {
             SetWindowPos(
                 self.0,
@@ -218,7 +232,7 @@ impl Window {
                 0,
                 0,
                 0,
-                SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | flags,
             )
         }
     }
