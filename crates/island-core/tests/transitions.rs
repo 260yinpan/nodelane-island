@@ -1,8 +1,8 @@
 use island_core::{
-    Stage, TextMeasurer,
+    DockPosition, Stage, TextMeasurer,
     activity::*,
     arbiter::Owner,
-    geometry::{Point, Viewport},
+    geometry::{Point, Taskbar, Viewport},
     layout::{Identity, Monospace, NodeId, Paint},
     scene::{Anchor, BlobId},
     stage::{Gesture, Input},
@@ -820,7 +820,15 @@ fn fully_migrated_anchor_is_absorbed_only_in_full_motion_and_accepts_returning_c
         ))));
         h.settle();
         h.open();
-        h.settle();
+        // 锚点被吸收后不能因透明度回弹再次成为整簇的光栅参照。
+        let mut absorbed = false;
+        for _ in 0..150 {
+            h.tick(7);
+            let only_expansion = h.stage.frame().blobs.len() == 1;
+            assert!(!absorbed || only_expansion);
+            absorbed = only_expansion;
+        }
+        assert!(h.stage.is_settled());
         let blobs = &h.stage.frame().blobs;
         if reduced {
             let [anchor, expanded] = blobs.as_slice() else {
@@ -2122,6 +2130,91 @@ fn replacing_a_banner_keeps_each_outgoing_and_incoming_layers_accent() {
 }
 
 #[test]
+fn opening_and_closing_a_far_slot_keeps_the_docked_end_and_its_ink_still() {
+    let dock = BlobId::Anchor(Anchor::Dock);
+    for (position, stay) in [
+        (DockPosition::BottomLeft, 0),
+        (DockPosition::TaskbarRight, 1),
+    ] {
+        let mut h = Host::new(false);
+        h.input(Input::Viewport(Viewport {
+            monitor: Rect::new(0., 0., 1280., 768.),
+            work: Rect::new(0., 0., 1280., 720.),
+        }));
+        // 右端 711 DIP 在 150% 下正好落在半像素，中心和宽度的舍入误差不能改变取整方向。
+        h.stage.set_taskbars(vec![Taskbar {
+            bounds: Rect::new(0., 720., 1280., 48.),
+            left: 0.0..200.,
+            right: 220.0..719.,
+        }]);
+        h.input(Input::DockPosition(position));
+        let tile = |w, key: &str| View::canvas(w, 22., vec![]).key(key);
+        h.input(snapshot(
+            "stay",
+            2 - stay,
+            None,
+            ActivityViews {
+                compact_leading: Some(tile(80.2, "fixed")),
+                ..Default::default()
+            },
+        ));
+        let publish = |w| {
+            snapshot(
+                "open",
+                1 + stay,
+                None,
+                ActivityViews {
+                    compact_leading: Some(tile(w, "moving")),
+                    expanded: ExpandedViews {
+                        center: Some(tile(98., "moving")),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+        };
+        h.input(publish(121.));
+        h.settle();
+        let slot = |h: &Host, i| h.stage.segments(&dock).nth(i).unwrap().rect.midpoint();
+        let stay = usize::from(stay);
+        let width = |h: &Host| h.stage.frame().blobs[0].contour.blob.width;
+        let fixed = slot(&h, stay);
+        let ink = h.samples("fixed")[0].rect.x;
+        let start = width(&h);
+        let open = |h: &mut Host| {
+            let p = slot(h, 1 - stay);
+            h.input(Input::Down(p, Gesture::Left));
+            h.input(Input::Up(p));
+        };
+        let advance = |h: &mut Host, frames| {
+            let mut narrowest = width(h);
+            for _ in 0..frames {
+                h.tick(7);
+                assert_eq!(h.stage.frame().blobs[0].raster_x, [8., 711.][stay]);
+                assert!((slot(h, stay).x - fixed.x).abs() < 0.05);
+                assert!((h.samples("fixed")[0].rect.x - ink).abs() < 0.05);
+                narrowest = narrowest.min(width(h));
+            }
+            narrowest
+        };
+        open(&mut h);
+        advance(&mut h, 24);
+        assert!(width(&h) < start - 50.);
+        h.input(Input::OutsideDown);
+        advance(&mut h, 150);
+        near(width(&h), start);
+        // 插件刷新让外框中心正在移动，此时展开也应在迁移后无回弹地收窄。
+        h.input(publish(126.));
+        h.tick(7);
+        open(&mut h);
+        let narrowest = advance(&mut h, 150);
+        near(narrowest, width(&h));
+        assert!(width(&h) < start - 100.);
+        assert!(h.stage.is_settled());
+    }
+}
+
+#[test]
 fn migrating_ink_clears_the_anchor_before_siblings_fill_its_slot() {
     for above in [false, true] {
         for reduced in [false, true] {
@@ -2175,14 +2268,22 @@ fn migrating_ink_clears_the_anchor_before_siblings_fill_its_slot() {
                 }
                 h.settle();
                 let anchor = BlobId::Anchor(h.stage.anchor_for(&source).unwrap());
-                let at = h.stage.segments(&anchor).next().unwrap().rect.midpoint();
+                let slot = |h: &Host| h.stage.segments(&anchor).next().unwrap().rect;
+                let row = slot(&h);
+                let at = row.midpoint();
                 h.input(Input::Down(at, Gesture::Left));
                 h.input(Input::Up(at));
                 let mut samples = 0;
+                let mut clear = false;
                 while h.tick(frame_ms) {
+                    if clear && !reduced {
+                        assert!(slot(&h).width < row.width, "离开单元行后下一帧即应合拢");
+                    }
+                    clear = true;
                     let residents = [h.samples("staying")[0].rect, h.samples("label")[0].rect];
                     for ink in h.samples("moving").into_iter().chain(h.samples("leading")) {
                         let r = ink.rect;
+                        clear &= r.bottom() <= row.y || r.y >= row.bottom();
                         for staying in residents {
                             assert!(
                                 r.right() <= staying.x

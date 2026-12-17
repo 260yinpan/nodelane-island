@@ -1,7 +1,8 @@
 use super::*;
 use island_core::{
+    DockPosition,
     activity::ExpandedViews,
-    geometry::{Contour, smooth_min},
+    geometry::{Contour, Taskbar, smooth_min},
     scene::Frame,
     view::{DecodedImage, ImageFit, SymbolId},
 };
@@ -354,7 +355,17 @@ fn blur_and_digit_primitive_errors_leave_the_context_reusable() -> Result<()> {
 
 #[test]
 fn migration_draws_one_key_in_the_dock_cluster_and_keeps_other_segments_live() -> Result<()> {
-    let mut d = Desktop::new(1., false)?;
+    let mut d = Desktop::new(1.5, false)?;
+    d.input(Input::Viewport(Viewport {
+        monitor: Rect::new(0., 0., 952., 512.),
+        work: Rect::new(0., 0., 952., 464.),
+    }));
+    d.stage.set_taskbars(vec![Taskbar {
+        bounds: Rect::new(0., 464., 952., 48.),
+        left: 0.0..400.,
+        right: 600.0..952.,
+    }]);
+    d.input(Input::DockPosition(DockPosition::TaskbarLeft));
     let tile = |side: f32, color| {
         View::canvas(
             side,
@@ -368,7 +379,7 @@ fn migration_draws_one_key_in_the_dock_cluster_and_keeps_other_segments_live() -
         .key("tile")
     };
     let other = d.activity("parked", 1, blank_anchor());
-    d.restore(vec![other.clone()], 0.20, 0.77);
+    d.restore(vec![other.clone()], 0.77, 0.23);
     d.activity(
         "resident",
         3,
@@ -393,6 +404,10 @@ fn migration_draws_one_key_in_the_dock_cluster_and_keeps_other_segments_live() -
     let dock = BlobId::Anchor(Anchor::Dock);
     let expanded = BlobId::Expanded(Anchor::Dock);
     let park = BlobId::Anchor(d.stage.anchor_for(&other).unwrap());
+    // 固定屏幕采样列，跟随实时单元中心取色会漏掉整条或单元的水平漂移。
+    let edge = (d.stage.taskbar_slot().unwrap().x * d.scale).round() as i32;
+    let green = d.stage.segments(&dock).next().unwrap().rect.midpoint().x;
+    let x = ((green - 6.) * d.scale).round() as i32;
     let source = d
         .stage
         .segments(&dock)
@@ -403,9 +418,18 @@ fn migration_draws_one_key_in_the_dock_cluster_and_keeps_other_segments_live() -
     d.input(Input::Down(source, Gesture::Left));
     d.input(Input::Up(source));
     let mut samples = 0;
-    for _ in 0..60 {
+    for _ in 0..150 {
         d.advance(Duration::from_millis(7));
         let frame = d.capture(None)?;
+        let y = (d.blob(dock).contour.center.y * d.scale) as i32;
+        assert!(pixel(&frame, edge, y)[3] >= 250);
+        assert!(pixel(&frame, edge - 1, y)[3] < 128);
+        // 抗锯齿可改变边缘覆盖率，首个绿色像素和内部实色不能换列。
+        assert!(pixel(&frame, x - 1, y)[1] < 128 && pixel(&frame, x, y)[1] >= 128);
+        assert_eq!(pixel(&frame, (green * d.scale) as i32, y), [0, 255, 0, 255]);
+        if d.stage.is_settled() {
+            break;
+        }
         let mut ink = Vec::new();
         d.stage.draw_commands(|c| {
             if c.migrating
@@ -430,12 +454,6 @@ fn migration_draws_one_key_in_the_dock_cluster_and_keeps_other_segments_live() -
             );
             samples += 1;
         }
-        let green = d.stage.segments(&dock).next().unwrap().rect.midpoint();
-        assert_eq!(
-            d.pixel(&frame, green),
-            [0, 255, 0, 255],
-            "sibling Segment changed"
-        );
         assert_eq!(
             d.pixel(&frame, d.blob(park).contour.center),
             [0, 0, 0, 255],
@@ -443,6 +461,7 @@ fn migration_draws_one_key_in_the_dock_cluster_and_keeps_other_segments_live() -
         );
     }
     assert!(samples >= 2);
+    assert!(d.stage.is_settled());
     Ok(())
 }
 

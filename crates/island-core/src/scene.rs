@@ -179,6 +179,8 @@ pub struct SceneBlob {
     pub id: BlobId,
     pub owner: Option<Owner>,
     pub contour: Contour,
+    /// 水平光栅参照（屏幕 DIP）：Dock 按停靠端对齐，其余 Blob 按中心对齐。
+    pub raster_x: f32,
     pub opacity: f32,
     pub shadows: Shadows,
     pub stroke: Color,
@@ -402,10 +404,12 @@ impl Body {
                 (mix(0.18, 0.24, hover), mix(0.08, 0.12, hover)),
             )
         };
+        let contour = self.contour(reduced);
         Some(SceneBlob {
             id: self.id,
             owner: self.owner.clone(),
-            contour: self.contour(reduced),
+            contour,
+            raster_x: contour.center.x,
             opacity,
             shadows: shadows(self.shadow.value),
             stroke,
@@ -478,14 +482,10 @@ impl Body {
             } else {
                 Preset::MICRO
             };
-            let layout = if reduced {
-                Preset::REDUCED_MORPH
-            } else {
-                Preset::MORPH_RETARGET
-            };
             if !s.geom.settled() || !s.feedback.is_settled() || !s.scale.is_settled() {
                 self.content_revision = self.content_revision.wrapping_add(1);
-                s.geom.advance(dt, layout, layout);
+                // 单元坐标相对胶囊中心，须与外框同拍，才能抵消单侧收放时的中心位移。
+                s.geom.advance(dt, shape, shape);
                 s.feedback.advance(dt, preset, Limits::NORMALIZED);
                 s.scale.advance(dt, preset, Limits::NORMALIZED);
             }
@@ -551,11 +551,8 @@ impl Body {
             },
             Limits::NORMALIZED,
         );
-        // 退场透明度首次过零即结束，避免弹簧回弹让已消失的旧层再次成为整簇的光栅锚点。
-        if self.presence == Presence::Retiring
-            && self.opacity.target == 0.
-            && self.opacity.value < 0.
-        {
+        // 退场或被吸收的锚点首次过零即结束，避免回弹后重新成为整簇的光栅参照。
+        if self.opacity.target == 0. && self.opacity.value < 0. {
             self.opacity.snap(0.);
         }
         self.hidden.advance(
@@ -711,7 +708,7 @@ pub struct Cluster {
     pub bounds: Rect,
     /// Geometry and offscreen content have no active springs in this cluster.
     pub settled: bool,
-    /// 簇内各 Blob 的中心 X 与顶边 Y 已落位，可吸附物理像素。
+    /// 簇内各 Blob 的光栅参照已落位，可吸附物理像素。
     pub raster_stable: bool,
     /// Submit this cluster on this frame, including the final settled sample.
     pub dirty: bool,

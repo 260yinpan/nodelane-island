@@ -2,8 +2,7 @@ use super::{Layers, created};
 use crate::native::Projection;
 use island_core::{
     Stage, TextMeasurer,
-    geometry::Contour,
-    scene::{BlobId, Cluster, FocusRing, Frame, MAX_CLUSTER_BLOBS},
+    scene::{BlobId, Cluster, FocusRing, Frame, MAX_CLUSTER_BLOBS, SceneBlob},
     view::{Color, Rect},
 };
 use std::time::{Duration, Instant};
@@ -132,7 +131,7 @@ impl Constants {
                 ];
             }
             let half = [shape.width * scale * 0.5, shape.height * scale * 0.5];
-            let (x, top) = raster_anchor(contour, scale, c.raster_stable);
+            let (x, top) = raster_anchor(b, scale, c.raster_stable);
             let center = [x - offset.0, top - offset.1 + half[1]];
             let shadow =
                 |s: island_core::scene::Shadow| [s.offset_y * scale, s.sigma * scale, s.opacity];
@@ -257,31 +256,34 @@ pub(super) struct Surface {
     pub presents: u64,
 }
 
-pub(super) fn offset(bounds: Rect, reference: Contour, scale: f32) -> ((f32, f32), (f32, f32)) {
+pub(super) fn offset(bounds: Rect, reference: &SceneBlob, scale: f32) -> ((f32, f32), (f32, f32)) {
     // 簇首在画布内落整像素，纯平移可复用光栅。先对齐世界锚点再减去画布内偏移，
     // 避免负出血区的半像素与静止描边向相反方向取整。
-    let (x, y) = raster_anchor(reference, scale, false);
-    let dx = ((reference.center.x - bounds.x) * scale).round();
-    let dy = ((reference.rect().y - bounds.y) * scale).round();
+    let top = reference.contour.rect().y;
+    let (x, y) = (reference.raster_x * scale, top * scale);
+    let dx = ((reference.raster_x - bounds.x) * scale).round();
+    let dy = ((top - bounds.y) * scale).round();
     ((x - dx, y - dy), (x.round() - dx, y.round() - dy))
 }
 
 /// World-space center X and top Y used by the Blob shader, in physical pixels.
-pub(super) fn raster_anchor(contour: Contour, scale: f32, settled: bool) -> (f32, f32) {
+pub(super) fn raster_anchor(b: &SceneBlob, scale: f32, settled: bool) -> (f32, f32) {
+    let contour = b.contour;
     let x = contour.center.x * scale;
-    let top = (contour.center.y - contour.blob.height * 0.5) * scale;
+    let top = contour.rect().y * scale;
     if settled {
-        if contour.flat_edge != 0. && contour.blob.width < contour.blob.height {
-            let side = (contour.blob.width * scale * 0.5).copysign(contour.flat_edge);
-            return ((x + side).round() - side, top.round());
-        }
+        // 画布、静止轮廓和焦点环须沿用同一参照，避免收放末帧重新对齐中心。
+        let anchor_x = b.raster_x * scale;
         // 黑条高度在自定义 DPI 下可能不是整数像素，贴底时应对齐底边，避免最后一行透底。
-        let anchor = if contour.flat_edge > 0. {
+        let anchor = if contour.flat_edge > 0. && contour.blob.width >= contour.blob.height {
             contour.blob.height * scale
         } else {
             0.
         };
-        (x.round(), (top + anchor).round() - anchor)
+        (
+            x + (anchor_x.round() - anchor_x),
+            (top + anchor).round() - anchor,
+        )
     } else {
         (x, top)
     }

@@ -1064,6 +1064,7 @@ impl<M: TextMeasurer> Stage<M> {
             .rebuild(&self.bodies, self.reduced, fullscreen_alert);
         let concealed = self.concealed();
         let can_cycle = !concealed && !self.reduced && self.preview.is_none();
+        let dock_viewport = self.anchor_viewport(Anchor::Dock);
         self.content.cycling = false;
         for c in &mut self.frame.clusters {
             let mut settled = true;
@@ -1072,7 +1073,8 @@ impl<M: TextMeasurer> Stage<M> {
             // 同簇共用液桥遮罩，只检查合成在整簇上方的不透明 Blob。
             let top = *c.blobs().last().expect("簇内至少有一个 Blob");
             for &i in c.blobs() {
-                let id = self.frame.blobs[i].id;
+                let blob = &mut self.frame.blobs[i];
+                let id = blob.id;
                 let b = self
                     .bodies
                     .iter_mut()
@@ -1081,14 +1083,17 @@ impl<M: TextMeasurer> Stage<M> {
                 if id.dock() {
                     // 随收窄和贴边进度压平两个角。由实际边距决定方向，换边途中自然恢复圆角。
                     let r = b.geom.rect();
-                    let work = self.viewport.work;
+                    let work = dock_viewport.work;
                     let bar = smoothstep(
                         IDLE_SIZE.height,
                         DOCK_BAR_SIZE.height,
                         r.width.min(r.height),
                     );
                     let flat = |gap| smoothstep(crate::TOP_MARGIN, 0., gap);
-                    self.frame.blobs[i].contour.flat_edge = bar
+                    blob.raster_x =
+                        self.dock_position
+                            .raster_x(dock_viewport, blob.contour, b.taskbar_slot);
+                    blob.contour.flat_edge = bar
                         * if r.width < r.height {
                             flat(work.right() - r.right()) - flat(r.x - work.x)
                         } else {
@@ -1097,7 +1102,8 @@ impl<M: TextMeasurer> Stage<M> {
                 }
                 // 只看决定光栅原点的轴，正文滚动或按钮悬停不能让整个簇切回亚像素。
                 raster_stable &= b.geom.x.is_settled()
-                    && (b.geom.width.value >= b.geom.height.value || b.geom.width.is_settled())
+                    && (blob.raster_x == blob.contour.center.x
+                        || b.geom.width.is_settled() && b.scale_x.is_settled())
                     && b.geom.y.is_settled()
                     && b.geom.height.is_settled()
                     && b.scale.is_settled()

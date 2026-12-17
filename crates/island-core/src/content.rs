@@ -1153,11 +1153,7 @@ impl Content {
                             };
                             t.blob = *blob;
                         } else if let Some(body) = bodies.iter().find(|b| b.id == *blob) {
-                            t.morph = if body.segments.len() > 1 {
-                                Preset::MORPH_RETARGET
-                            } else {
-                                body.shape
-                            };
+                            t.morph = body.shape;
                         }
                         if moved || changed && matches!(p.paint, Paint::Text(_)) {
                             // 字号独立于徽标外框。直接续接 DIP 速度，极小目标字号不会放大弹簧行程。
@@ -1514,7 +1510,15 @@ impl Content {
                 .iter()
                 .any(|t| t.live && t.handoff.as_ref().is_some_and(|next| next.blob == dest.id));
         }
-        let band = source.contour(false).rect();
+        // 只等墨迹离开单元行，不再等它穿过胶囊外缘的留白。竖排行合并后仍覆盖整列。
+        let Some(band) = source
+            .segments
+            .iter()
+            .map(|s| source.segment(s, false).rect)
+            .reduce(Rect::union)
+        else {
+            return false;
+        };
         let target = dest.geom.target_rect();
         if target.y < band.bottom() && target.bottom() > band.y {
             return false;

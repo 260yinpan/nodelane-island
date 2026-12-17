@@ -26,7 +26,7 @@ impl Overlay<'_> {
                 .map(|&i| &frame.blobs[i])
                 .find(|b| b.id == id)
         {
-            let (x, top) = raster_anchor(blob.contour, dpi, true);
+            let (x, top) = raster_anchor(blob, dpi, true);
             ring.contour.center = Point::new(x / dpi, top / dpi + blob.contour.blob.height * 0.5);
         }
         Self::Ring(ring)

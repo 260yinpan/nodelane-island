@@ -12,6 +12,7 @@ pub struct SpringPreset {
 impl SpringPreset {
     pub const MORPH_ELASTIC: Self = Self::new(0.46, 0.74);
     pub const MORPH_EXPAND: Self = Self::new(0.42, 0.78);
+    pub const MORPH_ANCHOR: Self = Self::new(0.26, 1.00);
     pub const MORPH_RETARGET: Self = Self::new(0.38, 0.82);
     pub const MORPH_MERGE: Self = Self::new(0.36, 0.86);
     pub const MORPH_COLLAPSE: Self = Self::new(0.34, 0.88);
@@ -231,6 +232,7 @@ mod tests {
         for (preset, response, damping) in [
             (SpringPreset::MORPH_ELASTIC, 0.46, 0.74),
             (SpringPreset::MORPH_EXPAND, 0.42, 0.78),
+            (SpringPreset::MORPH_ANCHOR, 0.26, 1.00),
             (SpringPreset::MORPH_RETARGET, 0.38, 0.82),
             (SpringPreset::MORPH_MERGE, 0.36, 0.86),
             (SpringPreset::MORPH_COLLAPSE, 0.34, 0.88),

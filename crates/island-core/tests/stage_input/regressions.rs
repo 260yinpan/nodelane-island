@@ -70,6 +70,7 @@ fn dock_positions_keep_the_selected_edge_and_expand_inward() {
                 _ => unreachable!("此表只检查上下边预设"),
             };
             near(x, edge);
+            near(h.blob(&dock).raster_x, edge);
             let margin = if bottom {
                 work.bottom() - r.bottom()
             } else {

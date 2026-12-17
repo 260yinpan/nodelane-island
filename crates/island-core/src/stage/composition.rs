@@ -615,6 +615,9 @@ impl<M: TextMeasurer> Stage<M> {
             } else {
                 Preset::MORPH_RETARGET
             }
+        } else if target.anchor && !target.absorbed && target.rect.width < b.geom.width.value {
+            // 单侧收窄也会移动中心。即使上一轮重排未结束，锚点也要用临界阻尼收窄。
+            Preset::MORPH_ANCHOR
         } else if target.id.dock()
             && b.position == Preset::MORPH_RETARGET
             && (!b.geom.x.is_settled() || !b.geom.y.is_settled())

@@ -267,20 +267,56 @@ impl DockPosition {
         self.edge() == DockEdge::Bottom
     }
 
-    pub(crate) fn rect(self, viewport: Viewport, size: Size) -> Rect {
-        let work = viewport.work;
+    fn inset(self, viewport: Viewport) -> f32 {
         // 顶部沿用 Dock 宽度预算两侧的标题栏安全区。底部以工作区为准，避开任务栏。
-        let inset = if self.edge() == DockEdge::Top {
+        if self.edge() == DockEdge::Top {
             viewport.title_inset()
         } else {
             TOP_MARGIN
-        };
-        let offset = match self {
+        }
+    }
+
+    fn fraction(self) -> f32 {
+        match self {
             Self::TopLeft | Self::BottomLeft | Self::TaskbarLeft => 0.,
             Self::TopRight | Self::BottomRight | Self::TaskbarRight => 1.,
             Self::Custom { offset, .. } => f32::from(offset) / 10000.,
             _ => 0.5,
+        }
+    }
+
+    pub(crate) fn raster_x(self, viewport: Viewport, contour: Contour, slot: Option<Rect>) -> f32 {
+        let r = contour.rect();
+        // 自定义中心被工作区钳制时，也和左右预设一样从固定端生长。
+        let fraction = match self.edge() {
+            DockEdge::Left => 0.,
+            DockEdge::Right => 1.,
+            _ => self.fraction(),
         };
+        let inset = self.inset(viewport);
+        let margin = inset + r.width * 0.5;
+        let (edge, end) = if fraction < 0.5 && fraction * viewport.work.width <= margin {
+            (r.x, slot.map_or(viewport.work.x + inset, |s| s.x))
+        } else if fraction > 0.5 && (1. - fraction) * viewport.work.width <= margin {
+            (
+                r.right(),
+                slot.map_or(viewport.work.right() - inset, Rect::right),
+            )
+        } else {
+            return contour.center.x;
+        };
+        // 分数宽度从中心反算会跨过半像素。贴边时直接用槽位或工作区边界，移动中仍跟随轮廓。
+        if (edge - end).abs() < crate::SpringLimits::DIP.displacement {
+            end
+        } else {
+            edge
+        }
+    }
+
+    pub(crate) fn rect(self, viewport: Viewport, size: Size) -> Rect {
+        let work = viewport.work;
+        let inset = self.inset(viewport);
+        let offset = self.fraction();
         let left = work.x + inset + size.width * 0.5;
         let right = work.right() - inset - size.width * 0.5;
         let center = Point::new(

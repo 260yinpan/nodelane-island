@@ -484,7 +484,7 @@ impl Renderer {
                     continue;
                 }
                 // 只按整像素提交画布，防止合成器再次插值整簇文字。局部绘制仍相对浮点原点。
-                let (origin, visual) = offset(c.bounds, frame.blobs[c.blobs()[0]].contour, scale);
+                let (origin, visual) = offset(c.bounds, &frame.blobs[c.blobs()[0]], scale);
                 #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
                 let t = self.measurements.as_ref().map(|_| Instant::now());
                 if s.place(projection, visual)? {
