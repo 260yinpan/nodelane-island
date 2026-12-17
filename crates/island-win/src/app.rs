@@ -342,8 +342,12 @@ impl App {
     }
 
     fn apply_screenshot_hide(&self, hide: bool) {
-        for window in self.surfaces() {
-            if let Err(error) = window.render_window.exclude_from_capture(hide) {
+        // 正文编辑框是输入窗的子窗口。Windows 只能在顶层窗口设置捕获限制，两个窗口须同步切换。
+        for window in self
+            .surfaces()
+            .flat_map(|w| [&w.render_window, &w.input_window])
+        {
+            if let Err(error) = window.exclude_from_capture(hide) {
                 tracing::warn!(%error, "screenshot exclusion failed");
             }
         }

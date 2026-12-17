@@ -65,6 +65,31 @@ fn autofocus(app: &mut App, input: Input, now: &mut Duration) -> Result<HWND, Er
 }
 
 #[test]
+fn screenshot_hide_excludes_and_restores_the_render_window_and_editor() -> Result<(), Error> {
+    fixture(|app, _, _| {
+        app.apply_screenshot_hide(true);
+        let mut now = Duration::ZERO;
+        let child = autofocus(app, note("草稿", single_line()), &mut now)?;
+        // SAFETY: 在私有桌面上查询本线程编辑框实际所属的顶层窗口。
+        let parent = unsafe { GetAncestor(child, GA_ROOT) };
+        let check = |expected| -> Result<(), Error> {
+            for hwnd in [app.render_window.0, parent] {
+                let mut affinity = 0;
+                // SAFETY: 两个顶层窗口在本次编辑期间均由 app 持有。
+                unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity)? };
+                assert_eq!(affinity, expected);
+            }
+            Ok(())
+        };
+        check(WDA_EXCLUDEFROMCAPTURE.0)?;
+        app.apply_screenshot_hide(false);
+        check(WDA_NONE.0)?;
+        app.apply_screenshot_hide(true);
+        check(WDA_EXCLUDEFROMCAPTURE.0)
+    })
+}
+
+#[test]
 fn editor_commits_valid_characters_after_a_truncated_surrogate_and_deletion() -> Result<(), Error> {
     fixture(|app, rx, _| {
         let mut now = Duration::ZERO;
