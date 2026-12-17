@@ -44,8 +44,9 @@ end, { scroll = { axis = "x", period_ms = 45000 } })
 local expanded = { background = ui.zstack { sky, stars }, center = ui.text("夜间观测") }
 ```
 
-- 每幅画布宽高须为正有限数，至少有一条绘制指令。栈不能为空，子项只能是画布。可设 `key`、`opacity`，每幅画布可单独设 `scroll`。`frame`、`padding`、`layout_priority` 和 `shrink` 须保留默认值。栈保持 `align = "center"`、`spacing = 0`。
-- 宿主按顺序由下至上铺满各层，沿两轴缩放，按展开体实时轮廓裁剪并保留描边。开始收起时停滚并淡出。预览与降低动态效果沿用[循环滚动规则](#循环滚动)。
+- 开发版也接受单幅 `ui.image` 或[图像和画布混合的栈](content.md#图像资源)。图像按原始宽高比居中裁剪铺满，忽略正文的 `fit` 和圆角；建议省略 `size`，避免用缩略图铺满背景。
+- 每幅画布宽高须为正有限数，至少有一条绘制指令。栈不能为空，子项只能是画布或图像。可设 `key`、`opacity`，每幅画布可单独设 `scroll`。`frame`、`padding`、`layout_priority` 和 `shrink` 须保留默认值。栈保持 `align = "center"`、`spacing = 0`。
+- 宿主按顺序由下至上铺满各层，画布沿两轴缩放，按展开体实时轮廓裁剪并保留描边。开始收起时停滚并淡出。预览与降低动态效果沿用[循环滚动规则](#循环滚动)。
 - Activity、Transient 和 Alert 均可使用。背景与正文分别匹配 Key。背景不算内容、不接收动作、不迁移，也不进入待阅。
 
 ## 几何与裁剪

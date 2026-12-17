@@ -70,8 +70,11 @@ fn all_slots_and_view_options_survive_snapshotting() -> Result<()> {
         content: "123".into(),
         spans: Default::default(),
         truncate: Truncate::Tail,
+        scroll: None,
         style: TextStyle::Kpi,
         color: Some(Color::rgb(0xffe100)),
+        fill_color: None,
+        reveal: TextReveal::Sweep,
         lines: 3,
         transition: Some(ContentTransition::Numeric),
     }));
@@ -220,6 +223,7 @@ fn ring_center_keeps_the_outer_key_inset_and_callback_path() -> Result<()> {
         r,
         Ring {
             value: 1.,
+            binding: None,
             width: Some(3.),
             color: Some(Color::rgba(0xaabbccdd)),
             start_angle: 270.,
@@ -351,6 +355,52 @@ fn progress_validates_options_and_keeps_defaults_on_the_plain_path() -> Result<(
 }
 
 #[test]
+fn text_progress_snapshots_plain_and_clock_parts_and_validates_their_options() -> Result<()> {
+    let lua = vm()?;
+    crate::clock::install(&lua, &lua.globals(), Default::default())?;
+    let (views, _) = views(
+        lua.load(
+            r##"
+        local c = clock{position_ms=1500, rate=0}
+        for _, bad in ipairs{false, "0.5", c, {}, 0/0, math.huge, -1e-60, 1+2^-27} do
+            assert(not pcall(ui.text, {{text="x", progress=bad}}))
+        end
+        for _, bad in ipairs{{reveal="fade"}, {reveal=false}, {fill_color="#123"}} do
+            assert(not pcall(ui.text, {{text="x", progress=0}}, bad))
+        end
+        local span = {text="甲", progress=.5}
+        local label = ui.text({"🎵", span, {text="", progress=1},
+            {text="乙", progress=c:progress(1000, 3000), color="#abcdef", highlight=true}},
+            {fill_color="#FFAD8980", reveal="step"})
+        span.progress = 1
+        return {compact={leading=label, trailing=ui.text{{text="0", progress=0}}}}
+    "##,
+        )
+        .eval()?,
+    )?;
+    let ViewKind::Text(t) = views.compact_leading.unwrap().kind else {
+        panic!()
+    };
+    assert_eq!(t.fill_color, Some(Color::rgba(0xffad8980)));
+    assert_eq!(t.reveal, TextReveal::Step);
+    assert_eq!(t.spans.len(), 2);
+    assert_eq!(t.spans[0].range, 2..3);
+    assert_eq!(t.spans[1].range, 3..4);
+    assert_eq!(t.spans[1].color, Some(Color::rgb(0xabcdef)));
+    assert!(t.spans[1].highlight);
+    let sample = |s: &TextSpan| s.progress.unwrap().sample(std::time::Duration::ZERO);
+    assert_eq!(sample(&t.spans[0]), 0.5);
+    assert_eq!(sample(&t.spans[1]), 0.25);
+    let ViewKind::Text(t) = views.compact_trailing.unwrap().kind else {
+        panic!()
+    };
+    assert_eq!(t.fill_color, None);
+    assert_eq!(t.reveal, TextReveal::Sweep);
+    assert_eq!(sample(&t.spans[0]), 0.);
+    Ok(())
+}
+
+#[test]
 fn text_parts_snapshot_unicode_ranges_and_reject_malformed_input() -> Result<()> {
     let lua = vm()?;
     let (views, _) = views(
@@ -396,18 +446,108 @@ fn text_parts_snapshot_unicode_ranges_and_reject_malformed_input() -> Result<()>
             TextSpan {
                 range: 5..7,
                 color: Some(Color::rgba(0x30d15880)),
-                highlight: true
+                highlight: true,
+                progress: None,
             },
             TextSpan {
                 range: 10..12,
                 color: None,
-                highlight: true
+                highlight: true,
+                progress: None,
             },
         ]
     );
     assert!(
         matches!(views.expanded.center.unwrap().kind, ViewKind::Text(t)
         if t.truncate == Truncate::Head && t.transition == Some(ContentTransition::Instant))
+    );
+    Ok(())
+}
+
+#[test]
+fn text_scroll_validates_one_line_and_snapshots_one_driver() -> Result<()> {
+    let lua = vm()?;
+    crate::clock::install(&lua, &lua.globals(), Default::default())?;
+    let (v, _) = views(
+        lua.load(
+            r#"
+        for _, bad in ipairs {
+            false, 1, {mode="wrap"}, {unknown=1}, {speed=32,duration_ms=1000},
+            {speed="32"}, {speed=0}, {speed=-1}, {speed=0/0}, {speed=math.huge},
+            {duration_ms=0}, {duration_ms=1+2^-27}, {duration_ms=4294967296},
+            {delay_ms=-1}, {delay_ms="1"}, {mode="bounce",end_delay_ms=0.5},
+            {end_delay_ms=100}, {gap=0}, {mode="loop",gap=-1e-60}, {mode="loop",gap=1/0},
+            {progress=false}, {progress=1+2^-27}, {progress=0,mode="once"}, {progress=1,delay_ms=0},
+            {progress=.5,speed=32}, {progress=.5,duration_ms=1},
+        } do assert(not pcall(ui.text, "x", {scroll=bad})) end
+        for _, lines in ipairs {2, 1+2^-27} do
+            assert(not pcall(ui.text, "x", {scroll={}, lines=lines}))
+        end
+        for _, br in ipairs {"\r", "\n", "\r\n", "\v", "\f", "\194\133", "\226\128\168", "\226\128\169"} do
+            assert(not pcall(ui.text, {"a", {text=br}, "b"}, {scroll={}}))
+        end
+        assert(not pcall(ui.text, "123", {scroll={}, transition="numeric"}))
+        local opts = {mode="loop", speed=12.5, gap=0}
+        local label = ui.text({"星河", {text="工作室", highlight=true}}, {scroll=opts, truncate="head"})
+        opts.gap = 80
+        return {
+            compact={leading=ui.text("x", {scroll={}}), trailing=label},
+            minimal=ui.text("a", {scroll={progress=clock{position_ms=50, rate=0}:progress(0,100)}}),
+            expanded={
+                center=ui.text("y", {scroll={mode="bounce", duration_ms=500, delay_ms=120, end_delay_ms=80}}),
+                bottom=ui.text("z", {scroll={progress=.25}}),
+            },
+        }
+    "#,
+        )
+        .eval()?,
+    )?;
+    let text = |view: Option<View>| match view.unwrap().kind {
+        ViewKind::Text(t) => t,
+        _ => unreachable!(),
+    };
+    assert_eq!(
+        text(v.compact_leading).scroll,
+        Some(TextScroll::Auto {
+            mode: ScrollMode::Once,
+            speed: 32.,
+            duration_ms: None,
+            delay_ms: 0,
+            end_delay_ms: 0,
+            gap: 24.,
+        })
+    );
+    let label = text(v.compact_trailing);
+    assert_eq!(label.truncate, Truncate::Head);
+    assert_eq!(label.spans[0].range, 2..5);
+    let Some(TextScroll::Progress(binding)) = text(v.minimal).scroll else {
+        unreachable!()
+    };
+    assert_eq!(binding.sample(std::time::Duration::MAX), 0.5);
+    assert!(matches!(
+        label.scroll,
+        Some(TextScroll::Auto {
+            mode: ScrollMode::Loop,
+            speed: 12.5,
+            gap: 0.,
+            ..
+        })
+    ));
+    assert!(matches!(
+        text(v.expanded.center).scroll,
+        Some(TextScroll::Auto {
+            mode: ScrollMode::Bounce,
+            duration_ms: Some(500),
+            delay_ms: 120,
+            end_delay_ms: 80,
+            ..
+        })
+    ));
+    assert_eq!(
+        text(v.expanded.bottom).scroll,
+        Some(TextScroll::Progress(
+            island_core::clock::ProgressBinding::fixed(0.25)
+        ))
     );
     Ok(())
 }

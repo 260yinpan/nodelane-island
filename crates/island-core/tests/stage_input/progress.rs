@@ -3,7 +3,11 @@ use island_core::view::{Canvas, CanvasOp, CanvasScroll, Color, Progress, Progres
 
 fn bar(value: f32, buffer: f32, indeterminate: bool) -> View {
     View::new(ViewKind::ProgressBar(ProgressBar {
-        progress: Progress { value, color: None },
+        progress: Progress {
+            value,
+            binding: None,
+            color: None,
+        },
         buffer: Some(buffer),
         segments: 4,
         track: Color::SURFACE_SUBTLE,
@@ -194,6 +198,22 @@ fn a_covered_canvas_pauses_even_with_another_cycle_in_the_same_blob() {
             Align::Center,
             vec![ink.clone(), cover.clone()],
         ));
+        h.upsert(a.clone());
+        h.ticks(180);
+        assert_eq!(h.ticks(144), frames);
+    }
+    // 同一轮廓上只有纹理与图层都完全不透明时，下一层才不会透出。
+    for (alpha, opacity, frames) in [(255u8, 1., 0), (255, 0.9, 144), (240, 1., 144)] {
+        let pixels = island_core::view::DecodedImage {
+            natural: (1, 1),
+            width: 1,
+            height: 1,
+            source_hash: alpha.into(),
+            opaque: alpha == 255,
+            bgra: Box::new([0, 0, 0, alpha]),
+        };
+        let image = View::image(pixels.into(), None, None).opacity(opacity);
+        a.views.expanded.background = Some(View::zstack(Align::Center, vec![ink.clone(), image]));
         h.upsert(a.clone());
         h.ticks(180);
         assert_eq!(h.ticks(144), frames);

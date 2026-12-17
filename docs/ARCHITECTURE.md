@@ -79,7 +79,7 @@ flowchart LR
 
 规则：
 
-1. **UI 线程从不执行 Lua、从不做文件/图像解码等阻塞工作**。`ui.image` 和 `ui.avatar_group` 的图像（文件、字节流、`HICON`）与备用源均在插件线程经 WIC 解码并预缩放到不可变的预乘 BGRA 缓冲 `Arc<DecodedImage>`（按缩放前源数据哈希和纹理尺寸去重），UI 线程只上传 GPU 纹理并按实时内容框采样。商店网络请求、验签、解包和图片解码在后台完成。
+1. **UI 线程从不执行 Lua、从不做文件/图像解码等阻塞工作**。`ui.image` 和 `ui.avatar_group` 的图像（文件、字节流、`HICON`）与备用源均在插件线程经 WIC 解码并预缩放到不可变的预乘 BGRA 缓冲 `Arc<DecodedImage>`。[图像资源](plugin-api/views/content.md#图像资源)持有原图供复用和取色，静态滤镜在插件线程按设计尺寸处理。每插件按来源、纹理尺寸和效果参数弱缓存，原图与派生纹理共用预算。UI 线程只上传 GPU 纹理并按实时内容框采样。商店网络请求、验签、解包和图片解码在后台完成。
 2. **一个插件 = 一个 VM = 一个带消息泵的线程**。插件线程阻塞在 `MsgWaitForMultipleObjectsEx` 上，同时等待有界合并 `PluginEvent` 通道、`island.wait(handle, fn)` 注册的内核句柄以及 `QS_ALLINPUT`（分发 Win32 消息），使 FFI 下的 `SetWinEventHook(OUTOFCONTEXT)`、隐藏消息窗口、`RegNotifyChangeKeyValue` 等均无需轮询即可工作。插件写同步阻塞代码只会卡住它自己。
 3. **双向有界合并邮箱**：快照按标识合并，不能跨越撤回、重载等控制消息。插件普通队列上限 256，保护 Settings、[系统通知变化](adr/0016-system-notifications.md)、HTTP 完成通知、偏好会话切换和已接收的偏好动作。同一插件代次的 HTTP 完成通知可合并，各请求的结果独立保留。偏好动作自身积压到上限时拒绝新动作并撤销会话，防止用旧输入保存。合并的 Settings 和 Presentation 按末次投递排序。每个在途 Alert 只接受当前代次及版本的首个结束回执，发布线程预留空间，插件按投递顺序与普通事件合并消费。回执不会挤出点击或彼此覆盖。
 4. **跨线程进入 Lua 只有一条路**：向插件线程的通道投递 `PluginEvent`。原生代码通过 `island.h` 的 `IslandApi::post` 投递；LuaJIT FFI 回调绝不能在其他线程被调用。
@@ -87,7 +87,8 @@ flowchart LR
 ## 帧循环
 
 - 平时 UI 线程阻塞在 `MsgWaitForMultipleObjectsEx` 上：等 Win32 消息或插件快照的事件句柄。**没有动画就没有帧。**
-- 有活动弹簧、可见的不确定进度或循环滚动画布时等待[合成器节拍](adr/0001-windows-only-native-rendering.md)（Win11 原生时钟，Win10 用 `DwmFlush`），每轮分别消费最多 64 条邮箱输入和 64 条 Win32 消息（退出优先），再推进闭式解析弹簧、插值布局、绘制并调用 `Present(1, 0)`。有余量时保留事件或消息唤醒，不等生产者停下。弹簧静止且无活动循环时退出动画循环。
+- 有活动弹簧、可见的不确定进度、循环滚动画布或需要连续采样的墨迹时等待[合成器节拍](adr/0001-windows-only-native-rendering.md)（Win11 原生时钟，Win10 用 `DwmFlush`），每轮分别消费最多 64 条邮箱输入和 64 条 Win32 消息（退出优先），再推进闭式解析弹簧、插值布局、绘制并调用 `Present(1, 0)`。有余量时保留事件或消息唤醒，不等生产者停下。弹簧静止且无连续变化时退出动画循环。
+- [时钟快照](plugin-api/views/progress.md#时钟快照与进度绑定)以插件线程创建时的单调时间为基准，与 UI 共用进程原点。进度绑定按帧时刻采样，经过消息合并或恢复可见时直接定位；偏好预览跨进程前冻结读数。单行自主滚动单独累计可见时间。低速读数、起止停留和逐段变色通过 `Stage::next_deadline` 唤醒，`clock:at` 在插件消息泵使用同一基准反算单次到期时间。
 - 转场全部由宿主的弹簧完成，可随时打断并从当前速度续接（见 [ADR-0004](adr/0004-host-owns-all-animation.md)）。不确定进度与循环滚动画布按合成帧间隔推进。画布按指定周期平移与裁剪预录图元，只使可见内容所在簇重绘，不新增定时器。降低动态效果默认跟随系统 `SPI_GETCLIENTAREAANIMATION`（Phase 4 支持在 `NodeLane Island 插件与偏好` 中按三态覆盖：`跟随系统` / `始终降低动态` / `始终完整动效`），生效时冻结相位，复用同一套弹簧管线，切换为快响应临界阻尼预设（`0.12 s / 1.00`、`k_meta = 0`、无缩放与模糊）。
 
 ## 渲染管线

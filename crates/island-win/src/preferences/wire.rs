@@ -10,6 +10,7 @@ use std::{
     path::PathBuf,
     rc::Rc,
     sync::Arc,
+    time::Duration,
 };
 
 // 一次仅允许一个请求在途。快照包含已解码图片，命令只有表单值和标识。
@@ -47,6 +48,7 @@ pub(super) struct Output {
     previous: Sent,
     next: Sent,
     preview_bytes: usize,
+    sample_time: Duration,
 }
 
 impl Output {
@@ -59,6 +61,8 @@ impl Output {
     ) -> io::Result<()> {
         self.data.clear();
         self.preview_bytes = 0;
+        // 整份预览共用一个时刻，图片编码耗时不会让同一时钟的多个读数错开。
+        self.sample_time = island_core::clock::epoch().elapsed();
         self.next.ids.clear();
         self.next.entries.clear();
         value.put(self);
@@ -489,6 +493,83 @@ mod tests {
     }
 
     #[test]
+    fn preview_clock_bindings_share_one_sample_and_arrive_frozen() {
+        use island_core::clock::{Clock, ProgressBinding};
+        let clock = Clock::new(Duration::ZERO, 0., 2.).unwrap();
+        let mut out = Output {
+            sample_time: Duration::from_millis(250),
+            ..Default::default()
+        };
+        let pair = (
+            clock.progress(0., 1000.).unwrap(),
+            clock.progress(0., 2000.).unwrap(),
+        );
+        pair.put(&mut out);
+        assert_eq!(out.data.len(), 2 * size_of::<f32>());
+        let mut bytes = (out.data.len() as u32).to_le_bytes().to_vec();
+        bytes.extend(out.data);
+        let (a, b): (ProgressBinding, ProgressBinding) =
+            read(&mut bytes.as_slice(), 1024, &[], &mut vec![]).unwrap();
+        assert_eq!(a, ProgressBinding::fixed(0.5));
+        assert_eq!(b, ProgressBinding::fixed(0.25));
+        for invalid in [-0.1f32, 1.1, f32::NAN] {
+            bytes[4..8].copy_from_slice(&invalid.to_le_bytes());
+            assert!(
+                read::<(ProgressBinding, ProgressBinding)>(
+                    &mut bytes.as_slice(),
+                    1024,
+                    &[],
+                    &mut vec![]
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn rebuilding_a_preview_samples_reused_spans_with_the_new_reading() {
+        use island_core::{
+            clock::{Clock, ProgressBinding},
+            view::{TextSpan, TextStyle, View, ViewKind},
+        };
+        let p = Clock::new(Duration::ZERO, 0., 1.)
+            .unwrap()
+            .progress(0., 1000.)
+            .unwrap();
+        let mut label = View::text("go", TextStyle::Title);
+        let ViewKind::Text(t) = &mut label.kind else {
+            unreachable!()
+        };
+        t.spans = [TextSpan {
+            range: 0..2,
+            color: None,
+            highlight: false,
+            progress: Some(p),
+        }]
+        .into();
+        let mut out = Output::default();
+        let mut previous = Vec::new();
+        for ms in [250, 750] {
+            out.sample_time = Duration::from_millis(ms);
+            out.data.clear();
+            out.next = Sent::default();
+            (label.clone(), p).put(&mut out);
+            let mut bytes = (out.data.len() as u32).to_le_bytes().to_vec();
+            bytes.extend_from_slice(&out.data);
+            let mut next = vec![];
+            let (label, reading): (View, ProgressBinding) =
+                read(&mut bytes.as_slice(), 1024, &previous, &mut next).unwrap();
+            let ViewKind::Text(t) = label.kind else {
+                unreachable!()
+            };
+            assert_eq!(reading, ProgressBinding::fixed(ms as f32 / 1000.));
+            assert_eq!(t.spans[0].progress, Some(reading));
+            previous = next;
+            out.previous = std::mem::take(&mut out.next);
+        }
+    }
+
+    #[test]
     fn large_preview_keeps_its_aspect_and_shares_one_thumbnail() {
         use island_core::view::{DecodedImage, Image, ImageFit};
         let image = Image {
@@ -497,6 +578,7 @@ mod tests {
                 width: 8,
                 height: 4,
                 source_hash: 7,
+                opaque: false,
                 bgra: (0..128).collect(),
             }),
             size: None,

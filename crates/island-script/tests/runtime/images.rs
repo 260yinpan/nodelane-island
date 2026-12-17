@@ -98,6 +98,7 @@ fn wic_file_and_bytes_share_pixels_and_hash_the_encoded_source_before_scaling() 
     let host = f.start();
     let before = published(&host);
     let natural = image(&before.compact_leading);
+    assert!(!natural.source.opaque);
     let small = image(&before.minimal);
     assert_eq!(natural.size, None);
     assert_eq!((natural.source.width, natural.source.height), (8, 4));
@@ -352,7 +353,7 @@ fn wic_copies_borrowed_hicons_before_return_and_caches_by_original_pixels() {
             int DestroyIcon(void *);
         ]]
         local gdi, user = ffi.load("gdi32"), ffi.load("user32")
-        local function copy(alpha, size, numeric, mask_bits)
+        local function copy(alpha, size, numeric, mask_bits, resource)
             local pixels = ffi.new("uint32_t[2]", {alpha * 2^24 + 0xff0000, 0xff0000ff})
             local mask = ffi.gc(gdi.CreateBitmap(2,1,1,1,ffi.new("uint16_t[1]", mask_bits or 0)), gdi.DeleteObject)
             local color = ffi.gc(gdi.CreateBitmap(2,1,1,32,pixels), gdi.DeleteObject)
@@ -363,14 +364,19 @@ fn wic_copies_borrowed_hicons_before_return_and_caches_by_original_pixels() {
             assert(gdi.DeleteObject(ffi.gc(mask,nil)) ~= 0)
             assert(gdi.DeleteObject(ffi.gc(color,nil)) ~= 0)
             local handle = numeric and tonumber(ffi.cast("uintptr_t", h)) or h
-            local ok, view = pcall(island.ui.image, {hicon=handle}, {size=size})
+            local make = resource and island.ui.image_source or island.ui.image
+            local ok, view = pcall(make, {hicon=handle}, {size=size})
             assert(user.DestroyIcon(ffi.gc(h,nil)) ~= 0)
             assert(ok, view)
+            if resource then
+                assert(view:accent{contrast=1} == '#0000FF')
+                return island.ui.image(view, {size=size})
+            end
             return view
         end
-        local a = copy(128, nil)
+        local a = copy(128, nil, false, nil, true)
         local b = copy(128, {w=2,h=1}, true, 0xffff)
-        local c = copy(128, {w=0.4,h=1})
+        local c = copy(128, {w=0.4,h=1}, false, nil, true)
         local d = copy(255, nil)
         collectgarbage()
         island.activity {view=function()
@@ -391,6 +397,203 @@ fn wic_copies_borrowed_hicons_before_return_and_caches_by_original_pixels() {
     assert_eq!(original.source_hash, scaled.source_hash);
     assert_ne!(original.source_hash, opaque.source_hash);
     assert_eq!(&*opaque.bgra, &[0, 0, 255, 255, 255, 0, 0, 255]);
+}
+
+#[test]
+fn image_source_survives_file_removal_and_shares_pixels_with_bytes_and_avatars() {
+    let f = Fixture::new();
+    let path = f.dir.join("plugins/asset.png");
+    fs::write(&path, PNG).unwrap();
+    f.plugin(
+        "resource",
+        r##"
+        local ui = island.ui
+        local asset = ui.image_source("asset.png")
+        assert(not pcall(function() asset.accent = nil end))
+        assert(not pcall(ui.image_source, ui.image(asset)))
+        assert(not pcall(ui.image, ui.text("bad"), {placeholder="#123456"}))
+        assert(asset:accent{contrast=1} == "#0000FF")
+        assert(asset:accent{background="#777777", contrast=21, fallback="#AbCdEf80"} == "#AbCdEf80")
+        for _, opts in ipairs{{contrast=0.99}, {contrast=22}, {contrast=0/0},
+                {contrast="4"}, {background="red"}, {fallback="bad"}} do
+            assert(not pcall(asset.accent, asset, opts))
+        end
+        island.on("reuse", function(bytes)
+            local copy = ui.image_source{bytes=bytes}
+            island.activity {id="second", view=function()
+                return {
+                    compact={leading=ui.image(asset), trailing=ui.image(copy)},
+                    minimal=ui.image("asset.png", {fallback=asset, size=1.1}),
+                    expanded={center=ui.avatar_group{{src=asset},{src="gone",fallback=copy}},
+                              leading=ui.image(copy, {size=1.1})}
+                }
+            end}
+        end)
+        island.activity {id="first", view=function() return {minimal=ui.image(asset)} end}
+        "##,
+    );
+    let host = f.start();
+    let first = published(&host);
+    fs::remove_file(path).unwrap();
+    assert!(host.send(
+        "resource",
+        PluginEvent::Custom {
+            name: "reuse".into(),
+            payload: Some(PNG.to_vec()),
+        }
+    ));
+    let second = published(&host);
+    let raw = &image(&first.minimal).source;
+    assert!(Arc::ptr_eq(raw, &image(&second.compact_leading).source));
+    assert!(Arc::ptr_eq(raw, &image(&second.compact_trailing).source));
+    let small = &image(&second.minimal).source;
+    assert_eq!((small.width, small.height), (3, 3));
+    assert!(Arc::ptr_eq(small, &image(&second.expanded.leading).source));
+    let ViewKind::AvatarGroup(group) = &second.expanded.center.unwrap().kind else {
+        panic!()
+    };
+    assert_eq!(group.len(), 2);
+    for item in group.iter() {
+        assert!(matches!(&item.kind, ViewKind::Image(i) if Arc::ptr_eq(&i.source, raw)));
+    }
+}
+
+#[test]
+fn image_filters_cache_by_pixels_parameters_and_dip_target_without_recoloring_source() {
+    let f = Fixture::new();
+    fs::write(f.dir.join("plugins/asset.png"), PNG).unwrap();
+    f.plugin(
+        "effects",
+        r##"
+        local ui = island.ui
+        local src = ui.image_source("asset.png")
+        for _, key in ipairs{"blur","brightness","saturation"} do
+            for _, n in ipairs{-1, -1e-80, 1/0, 0/0, "1", true} do
+                assert(not pcall(ui.image, src, {[key]=n, placeholder="#FF0000"}))
+            end
+        end
+        local opts = {size={w=8,h=4}, blur=1}
+        local a = ui.image(src, opts)
+        opts.blur = 0
+        island.activity {accent="#010203", view=function()
+            return {
+                compact={leading=a, trailing=ui.image("asset.png", {size={w=8,h=4}, blur=1})},
+                minimal=ui.image(src, {size={w=4,h=2}, blur=1}),
+                expanded={
+                    leading=ui.image(src, {brightness=0.5, saturation=0}),
+                    center=ui.image(src, {blur=0, brightness=1, saturation=1}),
+                    trailing=ui.image(src, {brightness=0.5}),
+                    bottom=ui.image(src, {brightness=0, saturation=2}),
+                },
+            }
+        end}
+        "##,
+    );
+    let host = f.start();
+    let HostCommand::Upsert(snapshot) = next(&host) else {
+        panic!()
+    };
+    assert_eq!(
+        snapshot.accent,
+        Some(island_core::view::Color::rgb(0x010203))
+    );
+    let v = &snapshot.views;
+    let blurred = &image(&v.compact_leading).source;
+    assert!(Arc::ptr_eq(blurred, &image(&v.compact_trailing).source));
+    let more = &image(&v.minimal).source;
+    let original = &image(&v.expanded.center).source;
+    assert_eq!((blurred.width, blurred.height), (8, 4));
+    assert_eq!((more.width, more.height), (8, 4));
+    assert_ne!(blurred.source_hash, original.source_hash);
+    assert_ne!(blurred.source_hash, more.source_hash);
+    // 原图左右两半分别是半透明红和不透明蓝，蓝色应向左扩散，半径越大扩散越远。
+    assert_eq!(&original.bgra[..4], &[0, 0, 128, 128]);
+    assert!(blurred.bgra[8] > 0 && more.bgra[8] > blurred.bgra[8]);
+    for p in more.bgra.as_chunks::<4>().0 {
+        assert!(p[0] <= p[3] && p[2] <= p[3] && p[1] == 0);
+    }
+    let gray = &image(&v.expanded.leading).source;
+    let dim = &image(&v.expanded.trailing).source;
+    assert_ne!(gray.source_hash, dim.source_hash);
+    assert_eq!(&gray.bgra[..4], &[14, 14, 14, 128]);
+    assert_eq!(&dim.bgra[..4], &[0, 0, 64, 128]);
+    assert_eq!(&image(&v.expanded.bottom).source.bgra[..4], &[0, 0, 0, 128]);
+}
+
+#[test]
+fn image_background_is_a_separate_cover_target_and_never_takes_input() {
+    use island_core::{
+        activity::Presentation, layout::Slot, prefs::PreviewResponse, stage::preview,
+    };
+
+    let f = Fixture::new();
+    image::RgbaImage::from_fn(192, 96, |x, _| {
+        if x < 96 {
+            image::Rgba([255, 0, 0, 255])
+        } else {
+            image::Rgba([0, 0, 255, 255])
+        }
+    })
+    .save(f.dir.join("plugins/scene.png"))
+    .unwrap();
+    f.plugin(
+        "scene",
+        r##"
+        local ui = island.ui
+        local src = ui.image_source("scene.png")
+        local art = ui.image(src, {key="shared", blur=8, fit="contain", corner=17})
+        local shade = ui.canvas(1, 1, function(g) g:rect(0,0,1,1,{color="#00000080"}) end)
+        for _, bg in ipairs{
+            ui.image(src, {padding=1}), ui.image(src, {frame={w=40}}),
+            ui.zstack{art,ui.zstack{shade}}, ui.zstack{art,ui.text("bad")},
+            ui.zstack{art,ui.button(shade,function() end)}, ui.avatar_group{{src=src}}
+        } do
+            assert(not pcall(island.alert, {view={compact={leading=art},
+                expanded={background=bg,center=art}}}))
+        end
+        assert(not pcall(island.alert, {view={compact={leading=art}, expanded={background=art}}}))
+        island.activity {view=function() return {compact={leading=art}, expanded={
+            size="xl", background=ui.zstack{art, shade, opacity=.75}, center=art
+        }} end}
+        "##,
+    );
+    let host = f.start();
+    let views = published(&host);
+    let compact = image(&views.compact_leading);
+    assert_eq!((compact.source.width, compact.source.height), (50, 25));
+    let center = image(&views.expanded.center);
+    assert_eq!((center.source.width, center.source.height), (160, 80));
+    assert_eq!(center.fit, ImageFit::Contain);
+    let stage = preview::settled(
+        &PreviewResponse {
+            views,
+            accent: None,
+        },
+        Presentation::Expanded,
+        None,
+        Monospace,
+    )
+    .unwrap();
+    let mut layers = 0;
+    stage.draw_commands(|c| {
+        if c.path.slot == Slot::Background {
+            assert!(!c.blocks_input && !c.interactive && !c.migrating);
+            assert_eq!((c.rect.width, c.rect.height, c.radius), (480., 260., 0.));
+            assert_eq!(c.opacity, 0.75);
+            match (layers, c.paint) {
+                (0, layout::Paint::Image(pixels, ImageFit::Cover)) => {
+                    assert_eq!((pixels.width, pixels.height), (192, 96));
+                    assert!(pixels.opaque);
+                    assert!(pixels.bgra[4 * 95] > 0);
+                }
+                (1, layout::Paint::Canvas(_)) => {}
+                _ => panic!("unexpected background layer"),
+            }
+            layers += 1;
+        }
+    });
+    assert_eq!(layers, 2);
+    assert!(stage.is_settled());
 }
 
 #[test]

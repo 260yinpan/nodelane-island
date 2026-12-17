@@ -4,7 +4,7 @@ mod canvas;
 
 use super::{
     Stats, created,
-    text::{Face, TextLayouts},
+    text::{Face, SpanStyle, TextLayouts, span_hits, visible_hit},
 };
 use island_core::{
     DrawCommand,
@@ -14,7 +14,8 @@ use island_core::{
     layout::{Paint, SCROLL_GUTTER, segmented_cell},
     scene::{MAX_CLUSTER_BLOBS, MenuSnapshot},
     view::{
-        Color, DecodedImage, ImageFit, Rect, Ring, Series, SeriesKind, Size, TextSpan, TextStyle,
+        Color, DecodedImage, ImageFit, Rect, Ring, ScrollMode, Series, SeriesKind, Size, Text,
+        TextReveal, TextScroll, TextSpan, TextStyle,
     },
 };
 use std::{
@@ -27,7 +28,7 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{E_INVALIDARG, ERROR_INSUFFICIENT_BUFFER},
+        Foundation::E_INVALIDARG,
         Graphics::{
             Direct2D::{Common::*, *},
             Direct3D11::*,
@@ -46,14 +47,6 @@ fn color(c: Color, opacity: f32) -> D2D1_COLOR_F {
         b: f32::from(c.b) / 255.,
         a: f32::from(c.a) / 255. * opacity,
     }
-}
-
-fn text_color(style: TextStyle, color: Option<Color>) -> Color {
-    color.unwrap_or(match style {
-        TextStyle::Subtitle => Color::TEXT_SECONDARY,
-        TextStyle::Caption => Color::TEXT_TERTIARY,
-        _ => Color::TEXT_PRIMARY,
-    })
 }
 
 fn rect(r: Rect) -> D2D_RECT_F {
@@ -225,83 +218,165 @@ struct CachedImage {
 pub(super) struct TextInk {
     brushes: Vec<ID2D1SolidColorBrush>,
     highlights: Vec<(Rect, Option<Color>)>,
+    colors: [Color; 2],
+    sweeps: Vec<Sweep>,
+}
+
+struct Sweep {
+    span: usize,
+    width: f32,
+    runs: Vec<SweepRun>,
+}
+
+struct SweepRun {
+    brush: ID2D1LinearGradientBrush,
+    start: f32,
+    direction: f32,
+    width: f32,
 }
 
 impl TextInk {
+    pub(super) fn matches(&self, colors: Option<[Color; 2]>) -> bool {
+        self.sweeps.is_empty() || colors.is_none_or(|pair| pair == self.colors)
+    }
+
+    fn stops(
+        dc: &ID2D1DeviceContext,
+        fill: Color,
+        base: Color,
+    ) -> Result<ID2D1GradientStopCollection1> {
+        // 两枚同位置色标形成硬边，整段只栅格化一次，半透明笔画不会叠色。
+        // SAFETY: 创建时复制色标，画刷和色标集合使用同一设备。
+        unsafe {
+            dc.CreateGradientStopCollection(
+                &[fill, base].map(|c| D2D1_GRADIENT_STOP {
+                    position: 0.5,
+                    color: color(c, 1.),
+                }),
+                D2D1_COLOR_SPACE_SRGB,
+                D2D1_COLOR_SPACE_SRGB,
+                D2D1_BUFFER_PRECISION_8BPC_UNORM,
+                D2D1_EXTEND_MODE_CLAMP,
+                D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
+            )
+        }
+    }
+
     fn new(
         dc: &ID2D1DeviceContext,
         layout: &IDWriteTextLayout1,
         size: Size,
         spans: &[TextSpan],
+        colors: [Color; 2],
     ) -> Result<Self> {
         let mut brushes = Vec::new();
         let mut highlights = Vec::new();
+        let mut sweeps = Vec::new();
+        let mut stops = None;
+        let [foreground, fill] = colors;
         let mut hits = vec![DWRITE_HIT_TEST_METRICS::default(); 4];
-        // SAFETY: 坐标来自此排版的原始 UTF-16 区间；命中缓冲不足时按系统回传的数量扩容。
-        // 画刷和绘制上下文同属当前设备，只为此组片段的独占排版绑定一次。
+        // SAFETY: 画刷和绘制上下文同属当前设备，只为此组片段的独占排版绑定一次。
         unsafe {
-            // 若片段分界落在组合字形内部，整个字形簇沿用首字符的样式。
-            let boundary = |offset: u32| -> Result<u32> {
-                if offset == 0 {
-                    return Ok(0);
-                }
-                let mut hit = DWRITE_HIT_TEST_METRICS::default();
-                layout.HitTestTextPosition(offset - 1, false, &mut 0., &mut 0., &mut hit)?;
-                Ok(hit.textPosition + hit.length)
-            };
-            for span in spans {
-                let start = boundary(span.range.start)?;
-                let end = boundary(span.range.end)?;
-                if end <= start {
-                    continue;
-                }
-                let mut count = 0;
-                let test = |hits: &mut [_], count: &mut u32| {
-                    layout.HitTestTextRange(start, end - start, 0., 0., Some(hits), count)
-                };
-                if let Err(e) = test(&mut hits, &mut count) {
-                    if e.code() != ERROR_INSUFFICIENT_BUFFER.to_hresult() {
-                        return Err(e);
-                    }
-                    hits.resize(count as usize, DWRITE_HIT_TEST_METRICS::default());
-                    test(&mut hits, &mut count)?;
-                }
+            for (index, span) in spans.iter().enumerate() {
                 let mut brush = None;
-                for h in &hits[..count as usize] {
-                    // 换行和双向文本可能产生多个可见区间；省略号由整段文字着色。
-                    if !h.isText.as_bool() || h.isTrimmed.as_bool() || h.width <= 0. {
+                let mut runs = Vec::new();
+                let mut width = 0.;
+                let hits = span_hits(layout, size, span, &mut hits)?;
+                for h in hits {
+                    if !visible_hit(h) {
                         continue;
                     }
-                    if let Some(c) = span.color {
+                    let (x, y, w, height) = (h.left, h.top, h.width, h.height);
+                    let range = DWRITE_TEXT_RANGE {
+                        startPosition: h.textPosition,
+                        length: h.length,
+                    };
+                    if span.progress.is_some() {
+                        let base = span.color.unwrap_or(foreground);
+                        let palette = match &stops {
+                            Some((prev, palette)) if *prev == base => palette,
+                            _ => &stops.insert((base, Self::stops(dc, fill, base)?)).1,
+                        };
+                        let (start, direction) = if h.bidiLevel % 2 != 0 {
+                            (x + w, -1.)
+                        } else {
+                            (x, 1.)
+                        };
+                        let brush = dc.CreateLinearGradientBrush(
+                            &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                                startPoint: Vector2::new(-direction, 0.),
+                                endPoint: Vector2::new(direction, 0.),
+                            },
+                            None,
+                            palette,
+                        )?;
+                        layout.SetDrawingEffect(&brush, range)?;
+                        width += w;
+                        runs.push(SweepRun {
+                            brush,
+                            start,
+                            direction,
+                            width: w,
+                        });
+                    } else if let Some(c) = span.color {
                         let ink = match &brush {
                             Some(ink) => ink,
                             None => brush.insert(dc.CreateSolidColorBrush(&color(c, 1.), None)?),
                         };
-                        layout.SetDrawingEffect(
-                            ink,
-                            DWRITE_TEXT_RANGE {
-                                startPosition: h.textPosition,
-                                length: h.length,
-                            },
-                        )?;
+                        layout.SetDrawingEffect(ink, range)?;
                     }
                     if span.highlight {
-                        // 浅底是独立几何，不享受 DrawTextLayout 的裁剪，须限制在可见行框内。
-                        let (x, y) = (h.left.max(0.), h.top.max(0.));
-                        let w = (h.left + h.width).min(size.width) - x;
-                        let h = (h.top + h.height).min(size.height) - y;
-                        if w > 0. && h > 0. {
-                            highlights.push((Rect::new(x, y, w, h), span.color));
-                        }
+                        highlights.push((Rect::new(x, y, w, height), span.color));
                     }
                 }
                 brushes.extend(brush);
+                if !runs.is_empty() {
+                    sweeps.push(Sweep {
+                        span: index,
+                        width,
+                        runs,
+                    });
+                }
             }
         }
         Ok(Self {
             brushes,
             highlights,
+            colors,
+            sweeps,
         })
+    }
+
+    fn prepare(&self, text: &Text, c: &DrawCommand<'_>, origin: Vector2) {
+        // SAFETY: 排版持有同设备的画刷；每次绘制（包括循环副本）都按本次原点更新。
+        unsafe {
+            for brush in &self.brushes {
+                brush.SetOpacity(c.opacity);
+            }
+            for sweep in &self.sweeps {
+                let progress = text.spans[sweep.span]
+                    .progress
+                    .expect("缓存键包含片段是否绑定进度")
+                    .sample(c.now);
+                let full = progress >= 1. || (text.reveal == TextReveal::Step && progress > 0.);
+                let mut remaining = progress * sweep.width;
+                for run in &sweep.runs {
+                    // 两端把硬边移到字形外，连同越过字宽边界的笔画一起着色或还原。
+                    let pad = text.style.metrics().line_height;
+                    let distance = if full || remaining >= run.width {
+                        run.width + pad
+                    } else if remaining <= 0. {
+                        -pad
+                    } else {
+                        remaining
+                    };
+                    let x = origin.X + run.start + run.direction * distance;
+                    run.brush.SetTransform(&Matrix3x2::translation(x, 0.));
+                    run.brush.SetOpacity(c.opacity);
+                    remaining -= run.width;
+                }
+            }
+        }
     }
 }
 
@@ -559,8 +634,12 @@ impl Painter {
                     let mut utf8 = [0; 4];
                     let (s, width) = match c.glyph {
                         Some(ch) => (&*ch.encode_utf8(&mut utf8), f32::MAX),
+                        // 与自然宽度测量共用整行缓存，零偏移的起点停留也不省略。
+                        None if c.text_offset.is_some() => (run.text.content.as_ref(), f32::MAX),
                         None => (run.text.content.as_ref(), c.layout_size.width),
                     };
+                    let foreground = run.text.style.color(run.text.color);
+                    let colors = [foreground, run.text.fill_color.unwrap_or(c.accent)];
                     let mut entry = self.layouts.cached(
                         s,
                         Face::Text(
@@ -570,61 +649,86 @@ impl Painter {
                         width,
                         run.text.lines,
                         run.text.truncate,
-                        &run.text.spans,
+                        SpanStyle {
+                            spans: &run.text.spans,
+                            colors: Some(colors),
+                        },
                     )?;
                     if entry.size.width <= 0. {
                         return Ok(());
                     }
-                    let x = if c.glyph.is_some() {
+                    let x = if c.glyph.is_some() || c.text_offset.is_some() {
                         r.x
                     } else {
                         r.center().0 - c.layout_size.width * c.scale * 0.5
                     };
                     let y = r.center().1 - c.scale * entry.size.height * 0.5;
-                    let origin = text_origin(x, y, c.scale);
-                    let foreground = text_color(run.text.style, run.text.color);
                     if !run.text.spans.is_empty() && entry.ink.is_none() {
                         entry.ink = Some(Box::new(TextInk::new(
                             &dc,
                             &entry.layout,
                             entry.size,
                             &run.text.spans,
+                            colors,
                         )?));
                     }
-                    // 不同高度共用同一排版；仅在绘制时按居中的实际行框裁剪文字和浅底。
-                    let clip = entry.ink.is_some() && entry.size.height > c.layout_size.height;
-                    if clip {
-                        let top = (entry.size.height - c.layout_size.height) * 0.5;
-                        dc.PushAxisAlignedClip(
-                            &rect(Rect::new(
-                                origin.X,
-                                origin.Y + top,
-                                c.layout_size.width,
-                                c.layout_size.height,
-                            )),
-                            D2D1_ANTIALIAS_MODE_ALIASED,
+                    // 迁移时字号与 View 分别缩放；在字号变换前固定实时视口，连同高亮一起裁剪。
+                    let clip = if c.text_offset.is_some() {
+                        Some(r)
+                    } else if entry.ink.is_some() && entry.size.height > c.layout_size.height {
+                        Some(Rect::around(
+                            r.midpoint(),
+                            Size::new(
+                                c.layout_size.width * c.scale,
+                                c.layout_size.height * c.scale,
+                            ),
+                        ))
+                    } else {
+                        None
+                    };
+                    if let Some(bounds) = clip {
+                        dc.PushAxisAlignedClip(&rect(bounds), D2D1_ANTIALIAS_MODE_ALIASED);
+                    }
+                    let origin = text_origin(x, y, c.scale);
+                    let draw = |origin: Vector2| {
+                        if let Some(ink) = &entry.ink {
+                            for &(mut r, tint) in &ink.highlights {
+                                r.x += origin.X;
+                                r.y += origin.Y;
+                                dc.FillRoundedRectangle(
+                                    &rounded(r, 3.0f32.min(r.width.min(r.height) * 0.5)),
+                                    self.ink(tint.unwrap_or(foreground), c.opacity * 0.2),
+                                );
+                            }
+                            ink.prepare(&run.text, c, origin);
+                        }
+                        dc.DrawTextLayout(
+                            origin,
+                            &entry.layout,
+                            self.ink(foreground, c.opacity),
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
                         );
-                    }
-                    if let Some(ink) = &entry.ink {
-                        for &(mut r, tint) in &ink.highlights {
-                            r.x += origin.X;
-                            r.y += origin.Y;
-                            dc.FillRoundedRectangle(
-                                &rounded(r, 3.0f32.min(r.width.min(r.height) * 0.5)),
-                                self.ink(tint.unwrap_or(foreground), c.opacity * 0.2),
-                            );
+                    };
+                    if let Some(offset) = c.text_offset {
+                        if offset < run.natural_width {
+                            draw(Vector2::new(origin.X - offset, origin.Y));
                         }
-                        for brush in &ink.brushes {
-                            brush.SetOpacity(c.opacity);
+                        // 第二份沿用同一排版和片段，仅在进入视口时绘制。
+                        if let Some(TextScroll::Auto {
+                            mode: ScrollMode::Loop,
+                            gap,
+                            ..
+                        }) = run.text.scroll
+                        {
+                            let next = run.natural_width + gap - offset;
+                            if next * c.scale < r.width {
+                                draw(Vector2::new(origin.X + next, origin.Y));
+                            }
                         }
+                    } else {
+                        draw(origin);
                     }
-                    dc.DrawTextLayout(
-                        origin,
-                        &entry.layout,
-                        self.ink(foreground, c.opacity),
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    );
-                    if clip {
+                    if clip.is_some() {
                         dc.PopAxisAlignedClip();
                     }
                 }
@@ -640,7 +744,7 @@ impl Painter {
                     );
                     let bounds = Rect::new(origin.X, origin.Y, width, height);
                     dc.PushAxisAlignedClip(&rect(bounds), D2D1_ANTIALIAS_MODE_ALIASED);
-                    let ink = self.ink(text_color(run.style.role, run.color), c.opacity);
+                    let ink = self.ink(run.style.role.color(run.color), c.opacity);
                     for (i, layout) in rows.iter() {
                         let y = *i as f32 * line - c.scroll_y;
                         if y < height && y + line > 0. {
@@ -915,6 +1019,7 @@ impl Painter {
                     let value = 0.46 + 0.28 * (c.phase * TAU).cos();
                     let ring = Ring {
                         value,
+                        binding: None,
                         color: *color,
                         width: None,
                         start_angle: 225. + 360. * c.phase - 180. * value,

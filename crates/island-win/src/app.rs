@@ -1487,7 +1487,8 @@ fn run_app<F: FnMut(StageEvent)>(
             }
         }
     };
-    let start = Instant::now();
+    // 插件可以先于 UI 循环创建时钟；整场会话共用原点，排队时间也计入进度。
+    let start = island_core::clock::epoch();
     let mut previous = None;
     #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
     let mut offscreen = false;
@@ -1543,6 +1544,10 @@ fn run_app<F: FnMut(StageEvent)>(
                 // 熄屏覆盖所有窗口，主岛已隐藏时也不能让临时岛单独空转。
                 if !probing && (app.display_off || !app.settle_occluded_hidden()) {
                     previous = None;
+                    app.stage.suspend_sampling();
+                    if let Some(t) = &mut app.transient {
+                        t.window.stage.suspend_sampling();
+                    }
                     wait(
                         rx.event(),
                         app.input_deadline()

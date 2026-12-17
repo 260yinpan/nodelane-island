@@ -65,7 +65,7 @@ a:update { view = warning(10) }
 
 `on_end(reason)` 接收 `timeout`（停留到期）、`user`（用户处理）、`preempted`（同渠道其他 peek 替换）、`suppressed`（渠道关闭、隐藏或无法显示 peek）或 `expired`（排队过期）。主动撤回和卸载不回传。
 
-自宿主 0.2.0 起，实际显示且未经操作就自然超时的 `banner` 和 `prominent` 可在本次运行内[待阅](../design/visual-and-motion.md#32-待阅)。试发不收录。只读内容不写盘，查看或清除不会重放动作或再次调用 `on_end`。避免在提醒中包含敏感信息。
+自宿主 0.2.0 起，实际显示且未经操作就自然超时的 `banner` 和 `prominent` 可在本次运行内[待阅](../design/visual-and-motion.md#32-待阅)。试发不收录。只读内容不写盘，查看或清除不会重放动作或再次调用 `on_end`。待阅冻结到期时的[进度绑定](views/progress.md#时钟快照与进度绑定)，不重播单行滚动。避免在提醒中包含敏感信息。
 
 ## Transient
 

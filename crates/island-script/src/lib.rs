@@ -1,6 +1,7 @@
 //! Headless host for trusted Island plugins. Discovery and lifecycle management run off
 //! the UI thread. The UI routes Stage events, waits for output, and consumes snapshots.
 
+mod clock;
 mod crash;
 mod diagnostics;
 mod discovery;

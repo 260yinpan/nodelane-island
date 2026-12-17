@@ -630,6 +630,39 @@ fn a_stalled_plugin_evicts_the_oldest_ordinary_events() {
 }
 
 #[test]
+fn clock_at_defers_expired_targets_and_recovers_after_a_callback_error() {
+    let f = Fixture::new();
+    plugin(
+        &f,
+        r#"
+        local paused = island.clock{position_ms=10, rate=0}
+        local ready, sibling
+        local calls = 0
+        paused:at(10, function()
+            assert(ready)
+            calls = calls + 1
+            sibling:cancel()
+            local live = island.clock{position_ms=20, rate=2}
+            live:at(30, function()
+                assert(live:now_ms() >= 30)
+                publish("recovered "..calls)
+            end)
+            error("clock callback failed once")
+        end)
+        sibling = paused:at(9, function() calls = calls + 10 end)
+        ready = true
+    "#,
+    );
+    let mut host = f.start();
+    assert!(matches!(next(&host), HostCommand::Alert(_)));
+    assert_eq!(text(&host), "recovered 1");
+    let logs = &host.diagnostics().plugins[0].recent_log;
+    assert_eq!(logs.len(), 1);
+    assert!(logs[0].message.contains("clock callback failed once"));
+    assert_eq!(host.unload("test"), UnloadResult::Exited);
+}
+
+#[test]
 fn blocking_sections_suspend_and_restart_the_monotonic_execution_clock() {
     let step = Gate::new();
     let f = Fixture::new();

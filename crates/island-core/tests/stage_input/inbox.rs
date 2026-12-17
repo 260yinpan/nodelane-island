@@ -207,6 +207,51 @@ fn only_presented_unhandled_timeouts_are_collected_and_outcomes_are_unchanged() 
 }
 
 #[test]
+fn pending_alert_keeps_the_expiry_reading_without_replaying_text_or_progress() {
+    use island_core::{
+        clock::Clock,
+        view::{TextScroll, TextSpan},
+    };
+    let mut h = Host::new(false);
+    let mut a = message("coach", "stretch");
+    let progress = Clock::new(h.now, 0., 1.).unwrap().progress(0., 3000.);
+    let ViewKind::Text(t) = &mut a.views.expanded.center.as_mut().unwrap().kind else {
+        unreachable!()
+    };
+    t.scroll = progress.map(TextScroll::Progress);
+    t.spans = [TextSpan {
+        range: 0..7,
+        color: None,
+        highlight: false,
+        progress,
+    }]
+    .into();
+    let mut bar = View::progress(0., None);
+    let ViewKind::Progress(p) = &mut bar.kind else {
+        unreachable!()
+    };
+    p.binding = progress;
+    a.views.expanded.bottom = Some(bar);
+    publish(&mut h, a);
+    h.ticks(320);
+    h.click(entry(&h).unwrap());
+    h.ticks(180);
+    click(&mut h, "查看stretch");
+    let mut values = Vec::new();
+    h.stage.draw_commands(|c| match c.paint {
+        Paint::Text(t) if t.text.content.as_ref() == "stretch" => {
+            assert!(t.text.scroll.is_none());
+            values.push(t.text.spans[0].progress.unwrap().sample(Duration::MAX));
+        }
+        Paint::Progress(_) => values.push(c.progress.unwrap()),
+        _ => {}
+    });
+    assert_eq!(values, [0.25, 0.25]);
+    assert_eq!(h.ticks(144), 0);
+    assert_eq!(h.stage.next_deadline(), None);
+}
+
+#[test]
 fn control_commits_keep_the_alert_live_but_out_of_the_inbox() {
     for control in [
         View::toggle(false, None),
@@ -455,6 +500,7 @@ fn retained_ink_bounds_large_images_paths_and_ellipsized_text() {
         width: 2048,
         height: 2304,
         source_hash: 3,
+        opaque: false,
         bgra: vec![0; 2048 * 2304 * 4].into_boxed_slice(),
     });
     for title in ["old", "new"] {

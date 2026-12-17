@@ -1,4 +1,6 @@
 //! Key diff and interruptible offscreen content. Layout runs only when a target changes.
+mod timing;
+
 use crate::{
     SpringPreset as Preset,
     arbiter::{Arbiter, Decision, Owner},
@@ -8,9 +10,13 @@ use crate::{
     motion::{AxisTransform, BoxMotion, scaled, translated},
     scene::{Anchor, BlobId, Body, Presence, SceneBlob},
     spring::{Limits, Spring},
-    view::{CanvasBrush, CanvasOp, Color, ContentTransition, Rect, Size},
+    view::{CanvasBrush, CanvasOp, Color, ContentTransition, ImageFit, Rect, Size},
 };
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 /// Draw in screen DIP, then mask by the owning cluster's SDF coverage. Cached text
 /// uses layout_size and the target style, including during a font-size migration.
@@ -26,6 +32,10 @@ pub struct DrawCommand<'a> {
     pub rect: Rect,
     pub radius: f32,
     pub layout_size: Size,
+    /// 整帧共用的单调时间；文字绘制不能自行读时钟。
+    pub now: Duration,
+    /// 单行原文向左平移的 DIP；None 使用原生截断。
+    pub text_offset: Option<f32>,
     /// 只读正文首行相对可视区顶部已滚过的 DIP，尚未应用 scale。
     pub scroll_y: f32,
     pub opacity: f32,
@@ -131,7 +141,10 @@ pub(crate) struct Track {
     pub progress: Spring,
     // 正文用 progress 表示相对目标的偏移，避免长文上的绝对坐标弹簧因舍入不能停帧。
     pub scroll_y: f32,
+    // 一条轨道只绘制一种图元：画布存周期相位，单行文字存累计可见秒数。
     scroll_phase: f64,
+    scroll_since: Option<Duration>,
+    text_offset: Option<f32>,
     samples: Vec<Spring>,
     buffer: Option<Spring>,
     effect: Effect,
@@ -232,6 +245,8 @@ impl Track {
             progress: Spring::new(value(&p.paint)),
             scroll_y: 0.,
             scroll_phase: 0.,
+            scroll_since: None,
+            text_offset: None,
             samples: Vec::new(),
             buffer: buffer(&p.paint).map(Spring::new),
             effect,
@@ -260,6 +275,7 @@ impl Track {
         }
         self.start = None;
         self.live = false;
+        self.scroll_since = None;
         self.handoff = None;
     }
     fn snap_appearance(&mut self) {
@@ -368,6 +384,7 @@ impl Track {
     }
     fn finish_handoff(&mut self) {
         if let Some(next) = self.handoff.take() {
+            self.sync_scroll(&next.item.paint);
             self.geom = BoxMotion::new(next.local, next.item.radius);
             self.alpha.target = next.item.opacity;
             self.replacing = false;
@@ -467,7 +484,8 @@ impl Pager {
 pub(crate) struct Content {
     tracks: Vec<Track>,
     pub pager: Option<Pager>,
-    pub cycling: bool,
+    timing: timing::Sampling,
+    paused_scroll: HashMap<(Owner, NodeId), timing::PausedScroll>,
     phase: f64,
     pub(crate) static_preview: bool,
     indicator_time: f64,
@@ -475,6 +493,18 @@ pub(crate) struct Content {
 }
 
 impl Content {
+    pub fn begin_frame(&mut self, now: Duration, reduced: bool) {
+        self.timing.begin(now, reduced);
+    }
+
+    pub fn suspend_sampling(&mut self, now: Duration) -> bool {
+        for t in &mut self.tracks {
+            t.finish_visible_interval(now);
+        }
+        // 保留绝对时间的上次采样，亮屏后要画出已经结束的读数。
+        self.timing.next.take().is_some()
+    }
+
     pub fn scroll(&mut self) -> Option<&mut Track> {
         self.tracks
             .iter_mut()
@@ -648,7 +678,7 @@ impl Content {
         monitor: Rect,
         dt: f32,
     ) -> bool {
-        let mut visible = false;
+        let mut dirty = false;
         for i in 0..self.tracks.len() {
             let t = &self.tracks[i];
             if t.blob != body.id
@@ -656,6 +686,18 @@ impl Content {
                 || t.item.path.slot == Slot::Background
                     && (!t.live || body.presence != Presence::Live || body.hidden.target <= 0.)
             {
+                continue;
+            }
+            if t.live && t.timed() {
+                if self.exposed(i, body, above, monitor) {
+                    dirty |= self.tracks[i].sample_time(&mut self.timing);
+                } else {
+                    self.tracks[i].finish_visible_interval(self.timing.now);
+                    self.tracks[i].text_offset = None;
+                }
+                continue;
+            }
+            if self.timing.reduced {
                 continue;
             }
             let period = match &t.item.paint {
@@ -674,7 +716,8 @@ impl Content {
             if !self.exposed(i, body, above, monitor) {
                 continue;
             }
-            visible = true;
+            dirty = true;
+            self.timing.cycling = true;
             // 各画布周期独立，别处仍在续帧时也不推进被遮挡的图层。
             if let Some(ms) = period
                 && dt.is_finite()
@@ -684,18 +727,18 @@ impl Content {
                     (t.scroll_phase + f64::from(dt) * 1000. / f64::from(ms.get())).fract();
             }
         }
-        visible
+        dirty
     }
 
     fn exposed(&self, i: usize, body: &Body, above: &[SceneBlob], monitor: Rect) -> bool {
         let t = &self.tracks[i];
-        let Some(page) = self.page_sample(t, body, false) else {
+        let Some(page) = self.page_sample(t, body, self.timing.reduced) else {
             return false;
         };
         if page.opacity <= 0. {
             return false;
         }
-        let (mut rect, scale) = self.sample(t, body, false, false);
+        let (mut rect, scale) = self.sample(t, body, self.timing.reduced, false);
         rect.y += page.offset_y;
         if rect.width <= 0.
             || rect.height <= 0.
@@ -733,24 +776,35 @@ impl Content {
             && (t.blur.value > 0.
                 || !self.tracks[i + 1..]
                     .iter()
-                    .any(|front| self.canvas_covers(front, body, rect, t.item.path.slot)))
+                    .any(|front| self.covers_ink(front, body, rect, t.item.path.slot)))
     }
 
-    fn canvas_covers(&self, t: &Track, body: &Body, rect: Rect, slot: Slot) -> bool {
-        let Paint::Canvas(canvas) = &t.item.paint else {
-            return false;
+    fn covers_ink(&self, t: &Track, body: &Body, rect: Rect, slot: Slot) -> bool {
+        let canvas = match &t.item.paint {
+            Paint::Canvas(c) if c.scroll.is_none() => Some(c),
+            Paint::Image(image, ImageFit::Cover | ImageFit::Stretch) if image.opaque => None,
+            _ => return false,
         };
-        // 翻页渐隐区不是实心遮挡；只有无页遮罩、完全不透明的画布能截停下层动画。
+        // 翻页渐隐区不是实心遮挡；只有无页遮罩、完全不透明的图层能截停下层动画。
         if t.blob != body.id
-            || canvas.scroll.is_some()
             || t.blur.value > 0.
             || self
-                .page_sample(t, body, false)
+                .page_sample(t, body, self.timing.reduced)
                 .is_none_or(|p| p.opacity != 1. || p.clip.is_some())
         {
             return false;
         }
-        let bounds = self.sample(t, body, false, false).0;
+        let (bounds, scale) = self.sample(t, body, self.timing.reduced, false);
+        let Some(canvas) = canvas else {
+            // 背景图总是铺满同一轮廓；正文图只在实际圆角内遮挡，抗锯齿边缘不算。
+            return if t.item.path.slot == Slot::Background {
+                slot == Slot::Background
+            } else {
+                let radius =
+                    (t.geom.radius.value * scale).min(bounds.width.min(bounds.height) * 0.5);
+                Contour::new(bounds, radius, 2.).ink_distance(rect.outset(1.)) <= 0.
+            };
+        };
         if canvas.scale_to(bounds).is_none() {
             return false;
         }
@@ -916,10 +970,6 @@ impl Content {
         open_page: Option<u8>,
     ) -> bool {
         let pages_changed = self.sync_pager(plans, reduced, open_page);
-        // 隐藏页只保留最新快照，跳过入场、旧墨迹退场和数字滚动，不能为不可见的变化续帧。
-        if let Some(pager) = &self.pager {
-            self.tracks.retain(|t| !pager.hidden(&t.item));
-        }
         let owners: HashSet<_> = self
             .tracks
             .iter()
@@ -940,12 +990,6 @@ impl Content {
                     plan.center.x - layout.size.width * 0.5,
                     plan.center.y - layout.size.height * 0.5,
                 );
-                if self.pager.as_ref().is_some_and(|pager| pager.hidden(p)) {
-                    let mut t = Track::new(plan, p, local, Effect::Expanded, now, reduced);
-                    t.snap_appearance();
-                    next.push(t);
-                    continue;
-                }
                 // 路径包含 Slot，只能在同一 Presentation 内续接；跨呈现须有显式 Key。
                 let into_page = p.page.is_some() && self.current_page(p);
                 let scroll = matches!(p.paint, Paint::ScrollText(_));
@@ -978,14 +1022,28 @@ impl Content {
                 } else {
                     Effect::Activity
                 };
+                // 隐藏页和全透明节点直接落位，不触发过渡；重交同一行时保留已经读过的时间。
+                let hidden = self.pager.as_ref().is_some_and(|pager| pager.hidden(p));
+                if hidden
+                    || p.opacity == 0.
+                        && index.is_some_and(|i| {
+                            let alpha = &self.tracks[i].alpha;
+                            alpha.value == 0. && alpha.velocity() == 0.
+                        })
+                {
+                    let mut t = Track::new(plan, p, local, fx, now, reduced);
+                    if let Some(i) = index {
+                        let mut old = self.tracks.swap_remove(i);
+                        old.finish_visible_interval(now);
+                        old.sync_scroll(&p.paint);
+                        t.scroll_phase = old.scroll_phase;
+                    }
+                    t.snap_appearance();
+                    next.push(t);
+                    continue;
+                }
                 if let Some(index) = index {
                     let t = &mut self.tracks[index];
-                    // 继承父级透明度后仍无墨迹，直接用新快照落位；正在淡出的旧层仍按原速度退场。
-                    if p.opacity == 0. && t.alpha.value == 0. && t.alpha.velocity() == 0. {
-                        self.tracks.swap_remove(index);
-                        next.push(Track::new(plan, p, local, fx, now, reduced));
-                        continue;
-                    }
                     let moved = t.blob != *blob;
                     let changed = p.paint != t.item.paint;
                     // 仅同类内容可由新快照指定直切；None 表示不参与，即使同 Key 也保留原过渡。
@@ -1193,13 +1251,20 @@ impl Content {
                             }
                         }
                         t.geom.target(local, p.radius);
-                        // 其他 Activity 的重排不能让已提交、等待插件回传的滑块跳回旧值。
-                        if instant && matches!(p.paint, Paint::Series(_))
+                        if changed {
+                            t.sync_scroll(&p.paint);
+                        }
+                        if p.paint.binding().is_some()
+                            || instant && matches!(p.paint, Paint::Series(_))
                             || matches!(p.paint, Paint::Segmented(..)) && (reduced || !progress)
                         {
-                            // 波形进度与采样点同步直切；分段强调底在降动效或首次迁入时直接落位。
+                            // 绑定值由帧时钟直接采样，不能再用弹簧追赶。直切波形与分段强调底同样直接落位。
                             t.progress.snap(value(&p.paint));
                         } else if changed || !t.live || !matches!(p.paint, Paint::Slider(_)) {
+                            // 解除绑定后从当前读数续接数值弹簧；滑块等待回传时仍保留本地位置。
+                            if let Some(binding) = t.item.paint.binding() {
+                                t.progress.snap(binding.sample(now));
+                            }
                             t.progress.target = value(&p.paint);
                         }
                         if changed {
@@ -1244,7 +1309,12 @@ impl Content {
         }
         let current = self.pager.as_ref().map(|pager| pager.index);
         self.tracks.retain(|t| {
-            if t.alpha.value == 0. && t.alpha.velocity() == 0. {
+            if self
+                .pager
+                .as_ref()
+                .is_some_and(|pager| pager.hidden(&t.item))
+                || t.alpha.value == 0. && t.alpha.velocity() == 0.
+            {
                 return false;
             }
             // 换 Key、切换单元或 Alert 换主时不能迁移旧身份；新旧行框重合则由新文字直接接管。
@@ -1449,10 +1519,11 @@ impl Content {
             .iter()
             .filter(|t| !fullscreen || t.blob.fullscreen_visible())
             .filter_map(|t| t.start)
+            .chain(self.timing.next)
             .min()
     }
     pub fn settled(&self, fullscreen: bool) -> bool {
-        !self.cycling
+        !self.timing.cycling
             && self.pager.as_ref().is_none_or(|p| p.position.is_settled())
             && self
                 .tracks
@@ -1553,7 +1624,7 @@ impl Content {
             p.position.advance(dt, preset, Limits::NORMALIZED);
         }
         // 合成器停帧时不补时；用有界双精度相位，长时间运行不损失高刷分辨率。
-        if self.cycling && dt.is_finite() && dt > 0. {
+        if !reduced && self.timing.cycling && dt.is_finite() && dt > 0. {
             // 1.2 秒转圈、1.6 秒折返共用时钟，4.8 秒同时回到起点。
             self.indicator_time = (self.indicator_time + f64::from(dt)) % 4.8;
             self.phase = (self.indicator_time / 1.2).fract();
@@ -1794,6 +1865,15 @@ impl Content {
                 && !disabled
                 && (!hit_test && !t.item.paint.interactive()
                     || t.item.opacity > 0. && alpha >= t.item.opacity * 0.5);
+            let now = if self.static_preview || t.owner == Owner::Inbox {
+                Duration::ZERO
+            } else {
+                self.timing.now
+            };
+            let progress = t.item.paint.binding().map_or_else(
+                || t.progress.value.clamp(0., 1.),
+                |binding| binding.sample(now),
+            );
             let cmd = DrawCommand {
                 blob: &body.id,
                 owner: &t.owner,
@@ -1801,6 +1881,8 @@ impl Content {
                 node: &t.item.id,
                 path: &t.item.path,
                 paint: &t.item.paint,
+                now,
+                text_offset: if reduced { None } else { t.text_offset },
                 rect,
                 radius,
                 opacity: if t.owner == Owner::Inbox
@@ -1846,7 +1928,7 @@ impl Content {
                     | Paint::Choice(_)
                     | Paint::Segmented(..)
                     | Paint::Series(_)
-                    | Paint::PageIndicator { .. } => Some(t.progress.value.clamp(0., 1.)),
+                    | Paint::PageIndicator { .. } => Some(progress),
                     _ => None,
                 },
                 phase: if t.owner == Owner::Inbox {
@@ -1857,9 +1939,7 @@ impl Content {
                     self.phase as f32
                 },
                 samples: &t.samples,
-                buffer: t
-                    .buffer
-                    .map(|b| b.value.clamp(t.progress.value.clamp(0., 1.), 1.)),
+                buffer: t.buffer.map(|b| b.value.clamp(progress, 1.)),
                 thumb_radius,
                 button_scale: t.button_scale.value,
                 button_feedback: if t.item.path.slot == Slot::Overflow {

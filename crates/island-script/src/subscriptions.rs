@@ -46,6 +46,7 @@ impl Subscriptions {
             next: Cell::default(),
             entries: RefCell::default(),
         });
+        crate::clock::install(lua, island, Rc::downgrade(&subscriptions))?;
         for (name, repeat) in [("after", false), ("every", true)] {
             let subs = subscriptions.clone();
             island.set(
@@ -179,6 +180,24 @@ impl Subscriptions {
             })?,
         )?;
         Ok(subscriptions)
+    }
+
+    pub(crate) fn once(
+        self: &Rc<Self>,
+        lua: &Lua,
+        at: Option<Instant>,
+        f: Function,
+    ) -> mlua::Result<Table> {
+        if !self.state.is_active() {
+            return Err(mlua::Error::runtime("plugin generation has retired"));
+        }
+        if let Some(at) = at {
+            return self.add(lua, Source::Timer { at, period: None }, f);
+        }
+        // 暂停的不可变时钟永远不会到达未来目标；返回可取消句柄，不保留回调或唤醒消息泵。
+        let ticket = lua.create_table()?;
+        ticket.set("cancel", lua.create_function(|_, _: Table| Ok(()))?)?;
+        Ok(ticket)
     }
 
     fn add(self: &Rc<Self>, lua: &Lua, source: Source, f: Function) -> mlua::Result<Table> {

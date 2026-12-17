@@ -160,6 +160,64 @@ fn background_readback() -> Result<()> {
 }
 
 #[test]
+fn image_background_covers_the_contour_below_canvas_and_foreground() -> Result<()> {
+    use island_core::view::DecodedImage;
+
+    let _apartment = Apartment::init()?;
+    let mut renderer = PreviewRenderer::new()?;
+    // M 的 380×144 内容框应只看到方图中间的蓝色带；拉伸或 contain 会露出上下亮带。
+    let image = View::image(
+        std::sync::Arc::new(DecodedImage {
+            natural: (64, 64),
+            width: 64,
+            height: 64,
+            source_hash: 19,
+            opaque: true,
+            bgra: [
+                bgra(LIGHT).repeat(64 * 16),
+                bgra(BASE).repeat(64 * 32),
+                bgra(LIGHT).repeat(64 * 16),
+            ]
+            .concat()
+            .into(),
+        }),
+        None,
+        Some(180.),
+    );
+    let shade = View::canvas(1., 1., [fill(Rect::new(0., 0., 1., 0.5), SHADE)]);
+    for scale in [1., 1.25, 2.] {
+        let mut render = |layer| {
+            let preview = PreviewResponse {
+                views: views(Some(layer)),
+                accent: None,
+            };
+            renderer.pixels(&preview, Presentation::Expanded, None, scale, f32::MAX)
+        };
+        for mixed in [false, true] {
+            let layers = |bottom| {
+                if mixed {
+                    View::zstack(Align::Center, vec![bottom, shade.clone()])
+                } else {
+                    bottom
+                }
+            };
+            let expected = render(layers(solid(1.)))?;
+            let actual = render(layers(image.clone()))?;
+            assert_eq!(
+                (actual.width, actual.height),
+                (expected.width, expected.height)
+            );
+            assert!(actual.bgra.as_chunks::<4>().0.contains(&bgra(BASE)));
+            // 比较全帧，覆盖裁剪、描边、液桥、文字和压暗层次序。
+            for (&a, &b) in actual.bgra.iter().zip(expected.bgra.iter()) {
+                assert!(a.abs_diff(b) <= 1, "{scale}× mixed={mixed}: {a} vs {b}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn background_preview_skips_overflowing_transforms_and_freezes_scroll() -> Result<()> {
     let _apartment = Apartment::init()?;
     let mut renderer = PreviewRenderer::new()?;

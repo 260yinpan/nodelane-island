@@ -3,7 +3,7 @@ mod stepper;
 pub(super) use list::list;
 pub(super) use stepper::stepper;
 
-use super::options::{Finite, Options};
+use super::options::Options;
 use island_core::{
     activity::{ActivityViews, ExpandedSize, ExpandedViews, Presentation},
     layout::{Identity, NodeId, Slot, ViewPath, segmented_cell},
@@ -165,7 +165,8 @@ pub(super) fn stack(lua: &Lua, args: Table, build: fn(Stack) -> ViewKind) -> Res
     Ok(element)
 }
 
-pub(super) fn ring(lua: &Lua, (v, opts): (Finite, Options), gauge: bool) -> Result<AnyUserData> {
+pub(super) fn ring(lua: &Lua, (v, opts): (Value, Options), gauge: bool) -> Result<AnyUserData> {
+    let (value, binding) = super::reading(v)?;
     let width = opts.number("width")?;
     if width.is_some_and(|n| n <= 0.) {
         return Err(Error::runtime("ring width must be positive"));
@@ -180,12 +181,7 @@ pub(super) fn ring(lua: &Lua, (v, opts): (Finite, Options), gauge: bool) -> Resu
         }
     };
     // 用 Lua 原始精度校验整数段数、折回多圈角度，避免先转 f32 丢掉小数或起点。
-    let number = |key, default| match opts.get(key)? {
-        None => Ok(default),
-        Some(Value::Integer(n)) => Ok(n as f64),
-        Some(Value::Number(n)) if n.is_finite() => Ok(n),
-        _ => Err(Error::runtime("expected a finite number")),
-    };
+    let number = |key, default| opts.get(key)?.map_or(Ok(default), super::finite_number);
     let segments = number("segments", 1.)?;
     if segments.fract() != 0. || !(1. ..=f64::from(Ring::MAX_SEGMENTS)).contains(&segments) {
         return Err(Error::runtime("segments must be an integer from 1 to 60"));
@@ -207,7 +203,8 @@ pub(super) fn ring(lua: &Lua, (v, opts): (Finite, Options), gauge: bool) -> Resu
         common: opts.common()?,
         placed: true,
         kind: Kind::Ring(Ring {
-            value: v.0.clamp(0., 1.),
+            value,
+            binding,
             color: opts.color("color")?,
             width,
             start_angle: number("start_angle", start)?.rem_euclid(360.) as f32,
@@ -610,6 +607,10 @@ impl Snapshot {
             Ok(children)
         };
         let kind = match &element.kind {
+            // 同一张图用作全幅背景时以展开档位校验目标，不能沿用正文的 size 和 fit。
+            Kind::Built(ViewKind::Image(image)) => {
+                super::image::layer(&value, image, slot, self.actions.expanded_size)?
+            }
             Kind::Built(kind) => {
                 if matches!(
                     kind,
@@ -733,13 +734,6 @@ pub(crate) fn views(table: Table) -> Result<(ActivityViews, Actions)> {
     tree.keys.clear();
     let minimal = tree.slot(&Options(Some(table)), "minimal", Slot::Minimal)?;
     tree.keys.clear();
-    let background = tree.slot(&expanded, "background", Slot::Background)?;
-    if background.as_ref().is_some_and(|v| !v.is_background()) {
-        return Err(Error::runtime(
-            "expanded.background requires a nonempty positive-size canvas or a flat zstack of such canvases with default layout",
-        ));
-    }
-    tree.keys.clear();
     tree.actions.expanded_size = match expanded.get::<String>("size")?.as_deref() {
         None | Some("m") => ExpandedSize::M,
         Some("s") => ExpandedSize::S,
@@ -747,6 +741,13 @@ pub(crate) fn views(table: Table) -> Result<(ActivityViews, Actions)> {
         Some("xl") => ExpandedSize::Xl,
         _ => return Err(Error::runtime("expanded.size must be s, m, l or xl")),
     };
+    let background = tree.slot(&expanded, "background", Slot::Background)?;
+    if background.as_ref().is_some_and(|v| !v.is_background()) {
+        return Err(Error::runtime(
+            "expanded.background requires an image, a nonempty positive-size canvas or a flat zstack of these layers with default layout",
+        ));
+    }
+    tree.keys.clear();
     let expanded = ExpandedViews {
         size: tree.actions.expanded_size,
         background,

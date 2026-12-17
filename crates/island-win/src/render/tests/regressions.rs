@@ -242,6 +242,7 @@ fn blur_and_digit_primitive_errors_leave_the_context_reusable() -> Result<()> {
             natural: (16, 16),
             width: 16,
             height: 16,
+            opaque: false,
             bgra: Box::new([]),
         }),
         ImageFit::Stretch,
@@ -1339,6 +1340,7 @@ fn dead_image_and_path_sources_are_collected_without_uploading_another_asset() -
             natural: (1, 1),
             width: 1,
             height: 1,
+            opaque: true,
             bgra: Box::new([0, 0, 255, 255]),
         });
         let points: Arc<[(f32, f32)]> = Arc::from([(0., 0.), (3., 0.), (3., 3.)]);

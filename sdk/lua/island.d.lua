@@ -83,7 +83,7 @@
 ---@class IslandViews
 ---@field compact? { leading?: IslandView, trailing?: IslandView, vertical?: IslandView } # vertical 为侧边正向单视图，缺省回退 minimal、插件图标。
 ---@field minimal? IslandView
----@field expanded? { size?: "s"|"m"|"l"|"xl", leading?: IslandView, trailing?: IslandView, center?: IslandView, bottom?: IslandView, background?: IslandView } # "xl" 仅限 Activity 和 Transient。0.3.0 起 background 接受画布或单层画布栈。
+---@field expanded? { size?: "s"|"m"|"l"|"xl", leading?: IslandView, trailing?: IslandView, center?: IslandView, bottom?: IslandView, background?: IslandView } # "xl" 仅限 Activity 和 Transient。background 接受画布或单层 zstack，开发版也支持图像。
 
 ---@class IslandReadoutSpec
 ---@field key string # 同一行跨呈现复用，不同行使用不同 Key。
@@ -128,10 +128,26 @@
 ---@field on_change? fun(page: integer, key: string|nil) # 0.4.4 起，用户翻页时异步通知目标页码（从 1 开始）和页根 Key。首显、刷新和回弹不触发。
 ---@field [integer] IslandView # 1–8 pages. Give each page a stable key when reordering.
 
+---@class IslandProgressBinding # 时钟快照的一段归一化进度，由宿主在绘制时采样。
+
+---@class IslandClock
+---@field now_ms fun(self: IslandClock): number # 当前时钟位置，单位毫秒。
+---@field progress fun(self: IslandClock, from_ms: number, to_ms: number): IslandProgressBinding # to_ms 必须大于 from_ms。区间两端之外分别为 0、1。
+---@field at fun(self: IslandClock, target_ms: number, fn: fun()): IslandSubscription # 单次订阅；替换时钟时取消旧订阅并重排。
+
+---@class IslandAutoScroll
+---@field mode? "once"|"loop"|"bounce" # 默认 once。
+---@field speed? number # 正数 DIP/s，默认 32，和 duration_ms 互斥。
+---@field duration_ms? integer # 单程移动时间，不含停留。
+---@field delay_ms? integer # 在开头停留的毫秒数，默认 0。
+---@field end_delay_ms? integer # 仅 bounce。到达末尾停留的毫秒数，默认 0。
+---@field gap? number # 仅 loop。相邻两份文字的间距，默认 24 DIP。
+
 ---@class IslandTextSpan
 ---@field text string
 ---@field color? IslandColor # 仅覆盖本片段的文字颜色。
 ---@field highlight? boolean # 在文字后铺同色浅底，默认关闭。
+---@field progress? number|IslandProgressBinding # 0..1；仅有进度的片段参与填色。
 
 ---@class IslandTextOptions: IslandViewOptions
 ---@field style? IslandTextStyle
@@ -139,13 +155,27 @@
 ---@field color? IslandColor
 ---@field lines? integer # 1–255，默认 1；Compact 和 Minimal 始终单行。
 ---@field truncate? "head"|"middle"|"tail" # 单行省略位置，默认 tail；多行或含换行符按 tail 处理。
+---@field scroll? IslandAutoScroll|{progress: number|IslandProgressBinding} # 开发版。单行溢出时自主滚动或按 0..1 定位；不能与 numeric 共用。
+---@field fill_color? IslandColor # 片段进度的填充色，默认使用强调色。
+---@field reveal? "sweep"|"step" # 默认 sweep 连续填色，step 在进度大于零时整段填色。
 
----@alias IslandImageSource string|{ bytes: string }|{ hicon: IslandHandle }
+---@class IslandAccentOptions
+---@field background? IslandColor # 对比度参考色，默认黑色。
+---@field contrast? number # 1–21，默认 4.5。
+---@field fallback? IslandColor # 没有可用色相或无法达到对比度时原样返回，默认 #0A84FF。
+
+---@class IslandImageResource # 已在插件线程解码的不可变图像资源。
+---@field accent fun(self: IslandImageResource, opts?: IslandAccentOptions): IslandColor # 从原图取色，不改动 Activity。
+
+---@alias IslandImageSource string|{ bytes: string }|{ hicon: IslandHandle }|IslandImageResource
 
 ---@class IslandImageOptions: IslandViewOptions
 ---@field size? number|{ w: number, h: number }
 ---@field corner? number
 ---@field fit? "stretch"|"cover"|"contain" # Default stretch. Cover crops centrally; contain centers the full image.
+---@field blur? number # 非负模糊半径，DIP，默认 0。
+---@field brightness? number # 非负亮度倍率，默认 1。
+---@field saturation? number # 非负饱和度倍率，默认 1；0 为灰度。
 ---@field placeholder? IslandColor # Fill while src is nil, or if loading fails after any fallback.
 ---@field fallback? IslandImageSource # Tried once on load failure. Without either option failures raise errors.
 
@@ -218,7 +248,7 @@
 ---@field transition? "none" # 宿主 0.4.0 起。同类采样图直接更新读数和波形进度，不逐点形变或淡换。
 
 ---@class IslandWaveformOptions: IslandSeriesOptions
----@field progress? number # 已播放比例 0..1，默认全部高亮。
+---@field progress? number|IslandProgressBinding # 高亮比例 0..1，默认全部高亮。
 
 ---@class IslandProgressOptions: IslandColorOptions
 ---@field buffer? number # Buffered endpoint, clamped to [v, 1].
@@ -288,16 +318,17 @@
 ---@field text fun(content: string|(string|IslandTextSpan)[], opts?: IslandTextOptions): IslandView # 1–64 个连续片段，按原样拼接为一个 View。
 ---@field scroll_text fun(text: string, opts: IslandScrollTextOptions): IslandView # 0.3.0 起，仅限 Activity 和 Transient 的 M/L/XL expanded.bottom 根节点，与 pager 互斥。
 ---@field text_editor fun(text: string, opts: IslandTextEditorOptions): IslandView # 开发版。仅限 Activity 的 M/L/XL expanded.bottom 根节点，与 pager 互斥。按 CRLF 计最多 32767 个 UTF-16 单元。
+---@field image_source fun(src: IslandImageSource): IslandImageResource # 开发版。同步拷贝，失败抛错。
 ---@field image fun(src: IslandImageSource|nil, opts?: IslandImageOptions): IslandView # nil requires a placeholder.
 ---@field avatar_group fun(items: IslandAvatar[], opts?: IslandAvatarGroupOptions): IslandView
 ---@field symbol fun(name: IslandSymbolName, opts?: IslandSymbolOptions): IslandView
----@field progress fun(v: number, opts?: IslandProgressOptions): IslandView # Read-only linear progress. v is clamped to [0, 1].
+---@field progress fun(v: number|IslandProgressBinding, opts?: IslandProgressOptions): IslandView # 只读进度，限制在 0..1。绑定与 indeterminate=true 互斥。
 ---@field slider fun(v: number, on_commit: fun(value: number), opts?: IslandColorOptions): IslandView # Expanded: 0..1. Commit on release or arrow key; publish the accepted value.
 ---@field toggle fun(value: boolean, on_change: fun(enabled: boolean), opts?: IslandColorOptions): IslandView # Expanded: request the opposite state on click, Enter or Space. Publish the accepted value.
 ---@field stepper fun(value: number, on_change: fun(value: number), opts: IslandStepperOptions): IslandView # Expanded: short press steps once; hold for 500 ms to repeat every 100 ms until the limit.
 ---@field segmented fun(value: string, on_change: fun(key: string), opts: IslandSegmentedOptions): IslandView # Expanded: publish the accepted option key to move the shared highlight.
----@field ring fun(v: number, opts?: IslandRingOptions): IslandView # 0..1, full circle.
----@field gauge fun(v: number, opts?: IslandRingOptions): IslandView # 0..1, 270-degree arc open at the bottom by default.
+---@field ring fun(v: number|IslandProgressBinding, opts?: IslandRingOptions): IslandView # 0..1, full circle.
+---@field gauge fun(v: number|IslandProgressBinding, opts?: IslandRingOptions): IslandView # 0..1, 270-degree arc open at the bottom by default.
 ---@field spinner fun(opts?: IslandSpinnerOptions): IslandView # Host-driven indeterminate progress. Static under reduced motion.
 ---@field waveform fun(samples: number[], opts?: IslandWaveformOptions): IslandView # 2–128 个归一化振幅。
 ---@field equalizer fun(levels: number[], opts?: IslandSeriesOptions): IslandView # 2–128 个归一化频带读数。
@@ -644,6 +675,11 @@ function island.alert(spec) end
 ---@param spec IslandTransientSpec
 ---@return IslandTransient
 function island.transient(spec) end
+
+---开发版。按采样时刻创建不可变时钟快照。重用同一快照不会重置时间基准。
+---@param spec {position_ms: number, rate?: number} # rate 为非负倍率，默认 1，0 表示暂停。
+---@return IslandClock
+function island.clock(spec) end
 
 ---@param ms number
 ---@param fn fun()

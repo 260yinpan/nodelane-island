@@ -2211,6 +2211,57 @@ fn segmented_late_click_follows_the_effective_alert_tier_and_inner_height() {
 }
 
 #[test]
+fn a_bad_timed_update_keeps_the_clock_and_the_next_sample_recovers() {
+    let f = Fixture::new();
+    f.plugin("coach", r#"
+        local ui = island.ui
+        local act = island.activity {
+            state = {clock = island.clock {position_ms=1000, rate=2}, sample=0.3},
+            view = function(s)
+                local p = s.clock:progress(0, 60000)
+                return {compact = {
+                    leading = ui.text({{text="stretch and breathe", progress=p}}, {
+                        key="note", frame={w=80}, scroll={progress=p, speed=s.invalid},
+                    }),
+                    trailing = ui.waveform({0, s.sample}, {key="level", progress=p, transition="none"}),
+                }}
+            end,
+        }
+        island.on("fail", function()
+            act.state.clock:at(0, function() act:set {invalid=32} end)
+        end)
+        island.on("refresh", function()
+            act:set {sample=0.7}
+        end)
+    "#);
+    let mut host = f.start();
+    let first = activity(&host);
+    send_event(&host, "coach", "fail");
+    assert_eq!(alert(&host).channel.as_ref(), HOST_ALERT_CHANNEL);
+    send_event(&host, "coach", "refresh");
+    let updated = activity(&host);
+    assert_eq!(first.views.compact_leading, updated.views.compact_leading);
+    let ViewKind::Series(previous) = first.views.compact_trailing.unwrap().kind else {
+        unreachable!()
+    };
+    let ViewKind::Series(series) = updated.views.compact_trailing.unwrap().kind else {
+        unreachable!()
+    };
+    assert_eq!(previous.progress, series.progress);
+    assert_eq!(&*series.samples, &[0., 0.7]);
+    let ViewKind::Text(t) = first.views.compact_leading.unwrap().kind else {
+        unreachable!()
+    };
+    assert!(series.binding.is_some());
+    assert_eq!(t.spans[0].progress, series.binding);
+    assert_eq!(
+        t.scroll,
+        series.binding.map(island_core::view::TextScroll::Progress)
+    );
+    assert_eq!(host.unload("coach"), UnloadResult::Exited);
+}
+
+#[test]
 fn a_failed_view_reports_one_host_alert_and_the_next_click_can_publish() {
     let f = Fixture::new();
     f.plugin(

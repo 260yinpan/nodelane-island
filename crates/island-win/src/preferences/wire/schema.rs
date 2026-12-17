@@ -4,6 +4,7 @@ use island_core::{
     ReducedMotionPolicy,
     activity::*,
     arbiter::{ChannelOverride, PluginPolicy},
+    clock::ProgressBinding,
     prefs::{
         store::Action as StoreAction,
         store::{Catalog, Item, Screenshot, Source, Status},
@@ -704,12 +705,64 @@ record!(Stack, spacing, align, children);
 variants!(ContentTransition, Numeric, Fade, Instant);
 variants!(TextStyle, Label, Metric, Title, Subtitle, Kpi, Caption);
 variants!(Truncate, Head, Middle, Tail);
-record!(std::ops::Range<u32>, start, end);
-record!(TextSpan, range, color, highlight);
-record!(
-    Text, content, spans, truncate, style, color, lines, transition
+variants!(ScrollMode, Once, Loop, Bounce);
+variants!(
+    TextScroll,
+    Auto {
+        mode,
+        speed,
+        duration_ms,
+        delay_ms,
+        end_delay_ms,
+        gap
+    },
+    Progress(binding)
 );
-record!(DecodedImage, natural, width, height, source_hash, bgra);
+record!(std::ops::Range<u32>, start, end);
+variants!(TextReveal, Sweep, Step);
+// 重建预览时可以复用同一个文字节点。片段内的绑定必须随本次预览取样，
+// 不能按 Arc 地址复用上一份已冻结的读数；整份未变的预览仍可复用。
+impl Wire for Arc<[TextSpan]> {
+    fn put(&self, out: &mut Output) {
+        (self.len() as u32).put(out);
+        for TextSpan {
+            range,
+            color,
+            highlight,
+            progress,
+        } in self.iter()
+        {
+            range.put(out);
+            color.put(out);
+            highlight.put(out);
+            progress.put(out);
+        }
+    }
+    fn get(input: &mut Input<'_>) -> Option<Self> {
+        (0..input.count::<TextSpan>()?)
+            .map(|_| {
+                Some(TextSpan {
+                    range: Wire::get(input)?,
+                    color: Wire::get(input)?,
+                    highlight: Wire::get(input)?,
+                    progress: Wire::get(input)?,
+                })
+            })
+            .collect()
+    }
+}
+record!(
+    Text, content, spans, truncate, scroll, style, color, fill_color, reveal, lines, transition
+);
+record!(
+    DecodedImage,
+    natural,
+    width,
+    height,
+    source_hash,
+    opaque,
+    bgra
+);
 variants!(ImageFit, Stretch, Cover, Contain, Avatar);
 impl Wire for Image {
     fn put(&self, out: &mut Output) {
@@ -751,6 +804,7 @@ impl Wire for Image {
                 width,
                 height,
                 source_hash: source.source_hash,
+                opaque: source.opaque,
                 bgra: bgra.into_boxed_slice(),
             }
             .put(out);
@@ -769,14 +823,25 @@ impl Wire for Image {
     }
 }
 record!(Symbol, id, size, color, badge);
-record!(Progress, value, color);
+// 单调时间原点不跨进程；偏好只接收静态预览的归一化读数。
+impl Wire for ProgressBinding {
+    fn put(&self, out: &mut Output) {
+        self.sample(out.sample_time).put(out);
+    }
+    fn get(input: &mut Input<'_>) -> Option<Self> {
+        let value = f32::get(input)?;
+        (0. ..=1.).contains(&value).then(|| Self::fixed(value))
+    }
+}
+record!(Progress, value, binding, color);
 record!(SegmentedOption, key, label, disabled);
 variants!(SeriesKind, Waveform, Equalizer, Sparkline);
-record!(Series, kind, samples, color, progress, instant);
+record!(Series, kind, samples, color, progress, binding, instant);
 record!(RingView, ring, center);
 record!(
     Ring,
     value,
+    binding,
     color,
     width,
     start_angle,

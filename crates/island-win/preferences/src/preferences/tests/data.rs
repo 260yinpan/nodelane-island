@@ -707,6 +707,7 @@ pub fn catalog() -> Snapshot {
                 width: pixels.width,
                 height: pixels.height,
                 source_hash: 1,
+                opaque: pixels.bgra.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
                 bgra: pixels.bgra.into(),
             })),
             failed: false,

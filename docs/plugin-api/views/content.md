@@ -2,7 +2,7 @@
 
 ## 文字
 
-`ui.text(content, opts?)` 接受字符串或 1–64 个连续片段。片段是字符串或 `{ text, color?, highlight? }`，按原样拼接，空格需自己写。
+`ui.text(content, opts?)` 接受字符串或 1–64 个连续片段。片段是字符串或 `{ text, color?, highlight?, progress? }`，按原样拼接，空格需自己写。
 
 ```lua
 local ui = island.ui
@@ -19,6 +19,42 @@ local file = ui.text("设计稿 / 冬季作品集 / 海报.pdf", {
 - `truncate`：单行省略位置 `tail`（默认）、`head` 或 `middle`。多行或含换行符时只在尾部省略。省略号沿用整段颜色、不高亮，放不下则留空。
 
 每秒变化的读数可用 `ui.text(rate .. " MB/s", { key = "rate", style = "metric", transition = "none" })`。保留 Key；换 Key 是移除和新增。`none` 只控制当前节点的内容更新，不关闭展开、迁移或翻页。[采样图](progress.md#采样图)和[画布](canvas.md)可分别设置直切。
+
+## 单行滚动
+
+开发版的 `ui.text` 可为没有换行符的单行文字设置 `scroll`，与 `transition = "numeric"` 互斥。只有全文超过实际内容宽度时才滚动，不改变字号、布局或命中范围。预览和降低动态效果时按 `truncate` 省略。
+
+```lua
+local file = island.ui.text("设计稿 / 冬季作品集 / 海报.pdf", {
+    key = "file", frame = { max_w = 112 }, truncate = "middle",
+    scroll = { mode = "bounce", speed = 32, delay_ms = 800, end_delay_ms = 800 },
+})
+```
+
+| 自主滚动选项 | 规则 |
+| --- | --- |
+| `mode` | `once`（默认）滚到末尾停止；`loop` 首尾相接；`bounce` 往返 |
+| `speed` / `duration_ms` | 正数 DIP/s（默认 `32`）或单程移动的正整数毫秒数，不计停留，二选一 |
+| `delay_ms` | 每次到达开头时的停留，默认 `0` |
+| `end_delay_ms` | 仅 `bounce`，末尾停留，默认 `0` |
+| `gap` | 仅 `loop`，两份全文之间的非负间距，默认 `24 DIP` |
+
+毫秒参数为 `0..4294967295` 的整数；`duration_ms` 不能为零。
+
+自主滚动只累计可见时间。重复提交同一 Key、文字和滚动配置不重启，换字从头开始。需精确定位时，改用 `scroll = { progress = p }`，不与自主滚动参数混用。`p` 可以是 `0..1` 的数字或[进度绑定](progress.md#时钟快照与进度绑定)，`0` 对齐开头，`1` 对齐结尾。需要首尾停留时缩短绑定区间，保证结束时刻仍大于开始时刻。
+
+## 片段着色
+
+开发版允许给每个片段单独设置 `progress`。`reveal = "sweep"`（默认）按比例填色，`"step"` 在进度大于零时为整段填色。填充色 `fill_color` 默认使用当前强调色；没有进度的片段保留原样。片段仍共用排版，可同时设置单行滚动。
+
+```lua
+local clock = island.clock { position_ms = 0 }
+local steps = island.ui.text({
+    { text = "准备 ", progress = 1 },
+    { text = "伸展 ", progress = clock:progress(0, 5000) },
+    { text = "放松", progress = clock:progress(5000, 8000) },
+}, { key = "steps", color = "#888888", fill_color = "#65EFC9", reveal = "sweep" })
+```
 
 ## 滚动正文
 
@@ -148,13 +184,47 @@ local cover = island.ui.image("lake.jpg", {
 })
 ```
 
-`ui.image(src, opts?)` 的 `src` 与 `fallback` 接受插件内相对路径、`{ bytes = s }` 或 `{ hicon = ptr }`。构造时在插件线程用 WIC 解码拷贝，返回后即可释放 `HICON`。源未变时可复用 View。
+`ui.image(src, opts?)` 的 `src` 与 `fallback` 接受插件内相对路径、`{ bytes = s }`、`{ hicon = ptr }` 或[图像资源](#图像资源)。构造时在插件线程用 WIC 解码拷贝，返回后即可释放 `HICON`。源未变时可复用 View。
 
 `size` 为正数边长或 `{ w, h }`，默认取封面尺寸；`corner` 指定圆角半径。`fit` 取 `stretch`（默认拉伸）、`cover`（居中裁剪）或 `contain`（居中完整显示）。
 
 源未就绪时传 `nil` 和 `placeholder`，就绪后用相同 Key 更新。宿主不轮询。
 
 读取、解码、图标拷贝失败或预缩放后任一边超过 16384 像素时，尝试一次 `fallback`。仍失败则用 `placeholder`，未提供时抛错。PNG 块截断或缺少完整 `IEND` 视为失败，块内损坏以 WIC 结果为准。参数类型错误直接报错。
+
+## 图像资源
+
+开发版的 `ui.image_source(src)` 接受与 `ui.image` 相同的非空源，返回不可变资源，加载失败抛错。适合在取得图片时创建一次，在不同尺寸的图像、备用源、头像组和[全幅背景](canvas.md#全幅背景)中复用。文件随后变更不会影响已有资源。
+
+```lua
+local ui = island.ui
+local scene = ui.image_source("lake.jpg")
+local accent = scene:accent { background = "#000000", contrast = 4.5, fallback = "#65EFC9" }
+local shade = ui.canvas(1, 1, function(g)
+    g:rect(0, 0, 1, 1, { color = "#00000066" })
+end)
+island.activity {
+    accent = accent,
+    view = function()
+        return {
+            compact = { leading = ui.image(scene, { size = 20, fit = "cover" }) },
+            expanded = {
+                background = ui.zstack {
+                    ui.image(scene, { blur = 10, brightness = 0.7, saturation = 0.8 }),
+                    shade,
+                },
+                center = ui.text("湖畔步道"),
+            },
+        }
+    end,
+}
+```
+
+`image:accent(opts?)` 从原图采样，按覆盖度和饱和度选色，返回颜色字符串。`background` 默认黑色，半透明色先叠在黑色上；对比度 `contrast` 为 `1..21`，默认 `4.5`。必要时把取样色调亮或调暗。透明图、灰阶图或对比度不可达时原样返回 `fallback`（默认 `#0A84FF`）。插件自行决定把结果用在哪里。
+
+`ui.image` 支持三个非负有限参数：`blur` 为模糊半径（DIP，默认 `0`），`brightness`、`saturation` 为亮度、饱和度倍率（默认 `1`，饱和度 `0` 为灰度）。滤镜按声明尺寸或 Slot 设计尺寸在插件线程计算，不改变原图。相同源、纹理尺寸和效果复用仍存活的结果，过渡时只缩放已处理图像。
+
+编码数据上限为 32 MiB，单张原图最多 16,777,216 像素。同一插件的原图和派生纹理合计最多 256 张、33,554,432 像素。只持有仍需复用的资源，避免在 `view` 内反复读取文件。
 
 ## 头像组
 

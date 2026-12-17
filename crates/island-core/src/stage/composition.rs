@@ -907,6 +907,9 @@ impl<M: TextMeasurer> Stage<M> {
             }
             Owner::Alert(id) => self.arbiter.alert(id).is_some(),
         });
+        if self.arbiter.hidden() || self.dock_bar {
+            self.content.pause_scroll(&self.arbiter, self.now);
+        }
         if self.concealed() {
             self.pending_scroll = None;
             self.presentations.update(&[]);
@@ -1064,6 +1067,9 @@ impl<M: TextMeasurer> Stage<M> {
             open_page,
         ) {
             self.reset_page_input();
+        }
+        if !fullscreen {
+            self.content.resume_scroll(self.dock_bar);
         }
         self.sync_scroll(reading);
         self.last_targets = targets;

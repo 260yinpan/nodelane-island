@@ -464,6 +464,7 @@ fn add_scrollbar(panel: &mut Layout, first: usize, visible: usize, count: usize)
         opacity: 1.,
         paint: Paint::Progress(crate::view::Progress {
             value: 1.,
+            binding: None,
             color: Some(Color::TEXT_TERTIARY),
         }),
         parent_button: None,

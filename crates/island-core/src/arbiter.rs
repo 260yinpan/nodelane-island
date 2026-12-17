@@ -905,7 +905,7 @@ impl Arbiter {
                 let reason = if a.active() {
                     if let Some(layout) = a.shown.take() {
                         self.arrival += 1;
-                        a.remember(layout, self.arrival, &mut self.inbox);
+                        a.remember(layout, self.arrival, at, &mut self.inbox);
                     }
                     AlertEndReason::Timeout
                 } else {

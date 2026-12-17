@@ -4,6 +4,7 @@
 
 pub mod activity;
 pub mod arbiter;
+pub mod clock;
 mod content;
 mod digits;
 pub mod geometry;

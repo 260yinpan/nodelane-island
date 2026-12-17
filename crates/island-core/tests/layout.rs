@@ -22,6 +22,7 @@ fn image(source_hash: u64, side: u32, corner: f32) -> View {
         width: side,
         height: side,
         source_hash,
+        opaque: false,
         bgra: vec![0; (side * side * 4) as usize].into_boxed_slice(),
     });
     View::image(
@@ -49,6 +50,7 @@ fn disabled_button_overrides_styled_ink_and_loading_keeps_the_slot() {
         range: 0..2,
         color: Some(Color::SEMANTIC_POSITIVE),
         highlight: true,
+        progress: None,
     }]);
     let row = |disabled, loading| {
         let mut button = View::button(label.clone());
@@ -325,6 +327,47 @@ fn multiline_text_wraps_at_its_final_center_slot_width() {
         panic!("expected text")
     };
     assert_eq!(run.text.lines, 1);
+}
+
+#[test]
+fn text_scroll_measures_the_whole_line_without_changing_the_viewport_or_splitting_digits() {
+    use island_core::{
+        clock::ProgressBinding,
+        view::{ContentTransition, TextScroll},
+    };
+
+    let mut views = ActivityViews {
+        compact_leading: Some(
+            View::text_with(
+                "12345678",
+                TextStyle::Metric,
+                None,
+                Some(ContentTransition::Numeric),
+            )
+            .frame(Some(52.), None),
+        ),
+        ..Default::default()
+    };
+    let plain = compact(&views, 800., Single, None, &Monospace);
+    let view = views.compact_leading.as_mut().unwrap();
+    let ViewKind::Text(text) = &mut view.kind else {
+        unreachable!()
+    };
+    text.scroll = Some(TextScroll::Progress(ProgressBinding::fixed(0.5)));
+    let narrow = compact(&views, 800., Single, None, &Monospace);
+    assert_eq!(narrow.size, plain.size);
+    assert_eq!(narrow.primitives[0].rect, plain.primitives[0].rect);
+    views.compact_leading.as_mut().unwrap().common.frame.width = Width::Fixed(120.);
+    let wide = compact(&views, 800., Single, None, &Monospace);
+    for (layout, viewport) in [(&narrow, 52.), (&wide, 120.)] {
+        let p = slot(layout, Slot::CompactLeading);
+        let Paint::Text(run) = &p.paint else {
+            unreachable!()
+        };
+        assert_eq!(p.rect.width, viewport);
+        assert_eq!(run.natural_width, 8. * TextStyle::Metric.metrics().size);
+        assert!(run.cells.is_empty());
+    }
 }
 
 #[test]
@@ -877,6 +920,7 @@ fn implicit_image_corners_follow_presentation_and_an_only_ring_has_two_optical_i
         width: 1,
         height: 1,
         source_hash: 1,
+        opaque: true,
         bgra: vec![255; 4].into_boxed_slice(),
     });
     let views = ActivityViews {

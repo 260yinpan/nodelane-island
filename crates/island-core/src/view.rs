@@ -517,6 +517,14 @@ pub struct TextMetrics {
 }
 
 impl TextStyle {
+    pub fn color(self, color: Option<Color>) -> Color {
+        color.unwrap_or(match self {
+            Self::Subtitle => Color::TEXT_SECONDARY,
+            Self::Caption => Color::TEXT_TERTIARY,
+            _ => Color::TEXT_PRIMARY,
+        })
+    }
+
     pub const fn metrics(self) -> TextMetrics {
         let (size, weight, line_height, tracking, tabular) = match self {
             Self::Label => (12.5, 550, 16.0, 0.01, false),
@@ -545,12 +553,45 @@ pub enum Truncate {
     Tail,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollMode {
+    Once,
+    Loop,
+    Bounce,
+}
+
+/// 只移动溢出的单行文字；降低动态效果和静态预览仍按 truncate 省略。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TextScroll {
+    Auto {
+        mode: ScrollMode,
+        /// 未指定单程时长时的速度，单位为 DIP/s。
+        speed: f32,
+        duration_ms: Option<u32>,
+        delay_ms: u32,
+        /// 仅往返滚动在终点停留。
+        end_delay_ms: u32,
+        /// 循环滚动时两份文字之间的间距，单位为 DIP。
+        gap: f32,
+    },
+    Progress(crate::clock::ProgressBinding),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextReveal {
+    #[default]
+    Sweep,
+    /// 进度大于零时立即为整段着色。
+    Step,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct TextSpan {
     /// 在插件线程按拼接后的 UTF-16 计数，排版和绘制共用原文位置。
     pub range: std::ops::Range<u32>,
     pub color: Option<Color>,
     pub highlight: bool,
+    pub progress: Option<crate::clock::ProgressBinding>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -558,8 +599,12 @@ pub struct Text {
     pub content: Arc<str>,
     pub spans: Arc<[TextSpan]>,
     pub truncate: Truncate,
+    pub scroll: Option<TextScroll>,
     pub style: TextStyle,
     pub color: Option<Color>,
+    /// 仅作用于带进度的片段，缺省跟随当前强调色。
+    pub fill_color: Option<Color>,
+    pub reveal: TextReveal,
     /// Maximum line count; Compact Slots always render a single line.
     pub lines: u8,
     /// `None` lets the host choose the default for the node kind.
@@ -573,8 +618,10 @@ pub struct DecodedImage {
     pub natural: (u32, u32),
     pub width: u32,
     pub height: u32,
-    /// 缩放前的内容哈希与目标尺寸一起作为 GPU 纹理缓存键。
+    /// 原始内容与静态图像处理参数的哈希，和纹理尺寸一起作为 GPU 缓存键。
     pub source_hash: u64,
+    /// 仅在所有像素均不透明时为真。解码时判定，UI 线程不扫描像素。
+    pub opaque: bool,
     pub bgra: Box<[u8]>,
 }
 
@@ -608,6 +655,8 @@ pub struct Symbol {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Progress {
     pub value: f32,
+    /// 有绑定时 value 保留时钟锚点处的静态读数。
+    pub binding: Option<crate::clock::ProgressBinding>,
     pub color: Option<Color>,
 }
 
@@ -633,6 +682,7 @@ pub struct Series {
     pub color: Option<Color>,
     /// 波形的已播放比例，其他图形保持 1。
     pub progress: f32,
+    pub binding: Option<crate::clock::ProgressBinding>,
     /// 滚动窗口中的同一下标不再对应同一采样点，直接显示新快照。
     pub instant: bool,
 }
@@ -647,6 +697,7 @@ pub struct RingView {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ring {
     pub value: f32,
+    pub binding: Option<crate::clock::ProgressBinding>,
     pub color: Option<Color>,
     pub width: Option<f32>,
     /// 从正上方顺时针量取的度数，与读数增长方向无关。
@@ -859,7 +910,7 @@ impl SymbolId {
 }
 
 impl View {
-    /// 背景只接受整幅画布，或一层按声明顺序叠放的画布。
+    /// 全幅背景只接受图片、画布或一层按声明顺序叠放的图片与画布。
     pub fn is_background(&self) -> bool {
         let plain = |v: &View| {
             v.common.padding == Insets::default()
@@ -867,11 +918,19 @@ impl View {
                 && v.common.layout_priority == 0.
                 && v.common.shrink
         };
-        let canvas = |v: &View| {
+        let layer = |v: &View| {
             plain(v)
-                && matches!(&v.kind, ViewKind::Canvas(c)
-                    if c.width.is_finite() && c.width > 0.
-                        && c.height.is_finite() && c.height > 0. && !c.ops.is_empty())
+                && match &v.kind {
+                    ViewKind::Image(i) => i.fit != ImageFit::Avatar,
+                    ViewKind::Canvas(c) => {
+                        c.width.is_finite()
+                            && c.width > 0.
+                            && c.height.is_finite()
+                            && c.height > 0.
+                            && !c.ops.is_empty()
+                    }
+                    _ => false,
+                }
         };
         match &self.kind {
             ViewKind::ZStack(s) => {
@@ -879,9 +938,9 @@ impl View {
                     && s.spacing == 0.
                     && s.align == Align::Center
                     && !s.children.is_empty()
-                    && s.children.iter().all(canvas)
+                    && s.children.iter().all(layer)
             }
-            _ => canvas(self),
+            _ => layer(self),
         }
     }
 
@@ -944,8 +1003,11 @@ impl View {
             content: content.into(),
             spans: Arc::default(),
             truncate: Truncate::Tail,
+            scroll: None,
             style,
             color,
+            fill_color: None,
+            reveal: TextReveal::Sweep,
             lines: 1,
             transition,
         }))
@@ -974,12 +1036,20 @@ impl View {
     }
 
     pub fn progress(value: f32, color: Option<Color>) -> Self {
-        Self::new(ViewKind::Progress(Progress { value, color }))
+        Self::new(ViewKind::Progress(Progress {
+            value,
+            binding: None,
+            color,
+        }))
     }
 
     pub fn slider(value: f32, color: Option<Color>) -> Self {
         Self::new(ViewKind::Slider {
-            progress: Progress { value, color },
+            progress: Progress {
+                value,
+                binding: None,
+                color,
+            },
             generation: 0,
         })
     }
@@ -1011,6 +1081,7 @@ impl View {
         Self::new(ViewKind::Ring(RingView {
             ring: Ring {
                 value,
+                binding: None,
                 color,
                 width: None,
                 start_angle: 0.,

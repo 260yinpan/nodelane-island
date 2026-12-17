@@ -349,6 +349,7 @@ fn local_color_changes_transition_as_one_run_without_remeasuring_animation_frame
                 range: 0..2,
                 color: Some(color),
                 highlight: true,
+                progress: None,
             }]
             .into();
             h.input(Input::Command(HostCommand::Upsert(Box::new(
@@ -1952,6 +1953,7 @@ fn avatar_reorder_and_interrupted_migration_keep_one_track_per_member() {
                     width: px,
                     height: px,
                     source_hash: u64::from(blue),
+                    opaque: true,
                     bgra: [blue, 0, 0, 255].repeat((px * px) as usize).into(),
                 }),
                 size: Some(Size::new(side, side)),
@@ -2030,6 +2032,7 @@ fn an_external_migration_starts_at_the_sibling_outside_the_migrating_container()
         width: 1,
         height: 1,
         source_hash: 42,
+        opaque: false,
         bgra: vec![0; 4].into_boxed_slice(),
     });
     let image = |side| View::image(pixels.clone(), Some(Size::new(side, side)), Some(6.));

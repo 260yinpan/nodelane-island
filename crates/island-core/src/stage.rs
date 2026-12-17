@@ -1078,6 +1078,11 @@ impl<M: TextMeasurer> Stage<M> {
         self.arbiter.hidden() && self.arbiter.decision().expanded.is_none()
     }
 
+    /// 合成器不可见时撤销绘制唤醒，业务期限仍由消息泵处理。
+    pub fn suspend_sampling(&mut self) {
+        self.dirty |= self.content.suspend_sampling(self.now);
+    }
+
     /// Finish a Hidden transition when the compositor cannot present its remaining
     /// frames. The next reveal starts from Hidden, including a permitted Alert.
     pub fn settle_occluded_hidden(&mut self) {
@@ -1116,9 +1121,9 @@ impl<M: TextMeasurer> Stage<M> {
         self.frame
             .rebuild(&self.bodies, self.reduced, fullscreen_alert);
         let concealed = self.concealed();
-        let can_cycle = !concealed && !self.reduced && self.preview.is_none();
+        let can_cycle = !concealed && self.preview.is_none();
         let dock_viewport = self.anchor_viewport(Anchor::Dock);
-        self.content.cycling = false;
+        self.content.begin_frame(self.now, self.reduced);
         for c in &mut self.frame.clusters {
             let mut settled = true;
             let mut raster_stable = true;
@@ -1182,8 +1187,9 @@ impl<M: TextMeasurer> Stage<M> {
                         dt,
                     )
                 {
-                    self.content.cycling = true;
                     b.invalidate_content();
+                    // 快照同步也会预采样本帧。即便最后一个绑定刚好结束，仍须提交这次失效。
+                    self.dirty = true;
                 }
                 self.frame.blobs[i].content_revision = b.content_revision;
                 dirty |= b.dirty;

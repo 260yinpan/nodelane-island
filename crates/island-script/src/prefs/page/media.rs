@@ -168,6 +168,7 @@ fn qrcode(input: &LuaString, used: &mut u64) -> Result<Arc<DecodedImage>> {
         width: side,
         height: side,
         source_hash: hash.finish(),
+        opaque: pixels.iter().all(|p| p[3] == 255),
         bgra: pixels.into_flattened().into_boxed_slice(),
     };
     Ok(source.into())

@@ -10,10 +10,12 @@ pub use image::decode_image;
 pub(crate) use options::{color, flag, read_array};
 pub(crate) use tree::{Action, Actions, transient_views, validate_alert, views};
 
+use island_core::clock::ProgressBinding;
 use island_core::view::{
     Color, ContentTransition, EDITOR_LIMIT, EditorEvent, EditorOptions, MAX_PAGES, NEWLINES,
-    Progress, ProgressBar, ScrollStyle, Series, SeriesKind, Stack, Symbol, SymbolId, Text,
-    TextSelection, TextSpan, TextStyle, Truncate, ViewKind, editor_units,
+    Progress, ProgressBar, ScrollMode, ScrollStyle, Series, SeriesKind, Stack, Symbol, SymbolId,
+    Text, TextReveal, TextScroll, TextSelection, TextSpan, TextStyle, Truncate, ViewKind,
+    editor_units,
 };
 use mlua::{AnyUserData, Error, FromLua, Lua, Result, Table, Value};
 use options::{Finite, Options};
@@ -186,6 +188,7 @@ pub(crate) fn install(lua: &Lua, source_dir: &Path, generation: u64) -> Result<T
                     ViewKind::Slider {
                         progress: Progress {
                             value: v.0.clamp(0., 1.),
+                            binding: None,
                             color: opts.color("color")?,
                         },
                         generation,
@@ -199,15 +202,33 @@ pub(crate) fn install(lua: &Lua, source_dir: &Path, generation: u64) -> Result<T
     Ok(ui)
 }
 
-fn series(lua: &Lua, (values, opts): (Table, Options), kind: SeriesKind) -> Result<AnyUserData> {
-    // 在 Lua 原始精度下判断范围，先转 f32 会把微小越界值舍入到 0 或 1。
-    fn normalized(v: mlua::Value) -> Result<f32> {
-        match v {
-            mlua::Value::Integer(n @ 0..=1) => Ok(n as f32),
-            mlua::Value::Number(n) if (0. ..=1.).contains(&n) => Ok(n as f32),
-            _ => Err(Error::runtime("expected a number in [0, 1]")),
-        }
+// 时钟与仪表在 Lua 原始精度下校验时间和角度，不能先转成 DIP。
+pub(crate) fn finite_number(value: Value) -> Result<f64> {
+    let n = options::number(value)?;
+    n.is_finite()
+        .then_some(n)
+        .ok_or_else(|| Error::runtime("expected a finite number"))
+}
+
+// 在 Lua 原始精度下判断范围，先转 f32 会把微小越界值舍入到 0 或 1。
+pub(crate) fn normalized(v: Value) -> Result<f32> {
+    match v {
+        Value::Integer(n @ 0..=1) => Ok(n as f32),
+        Value::Number(n) if (0. ..=1.).contains(&n) => Ok(n as f32),
+        _ => Err(Error::runtime("expected a number in [0, 1]")),
     }
+}
+
+fn reading(v: Value) -> Result<(f32, Option<ProgressBinding>)> {
+    if matches!(v, Value::UserData(_)) {
+        let binding = crate::clock::progress(v)?;
+        return Ok((binding.initial(), Some(binding)));
+    }
+    // 数值进度条、环和仪表沿用原来的截断规则和弹簧过渡。
+    Ok((Finite::parse(v)?.0.clamp(0., 1.), None))
+}
+
+fn series(lua: &Lua, (values, opts): (Table, Options), kind: SeriesKind) -> Result<AnyUserData> {
     // 限制单个 View 的弹簧数量，按原始下标取值，不静默截断带空洞的 Lua 数组。
     let n = values.raw_len();
     if !(2..=128).contains(&n) {
@@ -228,10 +249,14 @@ fn series(lua: &Lua, (values, opts): (Table, Options), kind: SeriesKind) -> Resu
     if samples.iter().any(|v| v.is_nan()) {
         return Err(Error::runtime("missing sample"));
     }
-    let progress = opts.get("progress")?.map(normalized).transpose()?;
-    if progress.is_some() && kind != SeriesKind::Waveform {
-        return Err(Error::runtime("only waveform supports progress"));
-    }
+    let (progress, binding) = match opts.get("progress")? {
+        None => (1., None),
+        Some(_) if kind != SeriesKind::Waveform => {
+            return Err(Error::runtime("only waveform supports progress"));
+        }
+        Some(v @ Value::UserData(_)) => reading(v)?,
+        Some(v) => (normalized(v)?, None),
+    };
     leaf(
         lua,
         &opts,
@@ -239,15 +264,18 @@ fn series(lua: &Lua, (values, opts): (Table, Options), kind: SeriesKind) -> Resu
             kind,
             samples: samples.into(),
             color: opts.color("color")?,
-            progress: progress.unwrap_or(1.),
+            progress,
+            binding,
             instant: opts.instant_chart()?,
         }),
     )
 }
 
-fn progress(lua: &Lua, (v, opts): (Finite, Options)) -> Result<AnyUserData> {
+fn progress(lua: &Lua, (v, opts): (Value, Options)) -> Result<AnyUserData> {
+    let (value, binding) = reading(v)?;
     let progress = Progress {
-        value: v.0.clamp(0., 1.),
+        value,
+        binding,
         color: opts.color("color")?,
     };
     let buffer = opts.number("buffer")?.map(|v| v.clamp(progress.value, 1.));
@@ -264,6 +292,11 @@ fn progress(lua: &Lua, (v, opts): (Finite, Options)) -> Result<AnyUserData> {
         Some(Value::Boolean(b)) => b,
         _ => return Err(Error::runtime("indeterminate must be a boolean")),
     };
+    if indeterminate && binding.is_some() {
+        return Err(Error::runtime(
+            "indeterminate progress cannot use a clock binding",
+        ));
+    }
     // 显式传默认值也沿用原绘制路径。
     if buffer.is_none() && track == Color::SURFACE_SUBTLE && segments == 1 && !indeterminate {
         return leaf(lua, &opts, ViewKind::Progress(progress));
@@ -472,6 +505,72 @@ fn scroll_text(lua: &Lua, (content, args): (Value, Table), generation: u64) -> R
     )
 }
 
+fn text_scroll(scroll: Table) -> Result<TextScroll> {
+    let progress = scroll.raw_get::<Option<Value>>("progress")?;
+    let mode = match scroll.raw_get("mode")? {
+        Value::Nil => ScrollMode::Once,
+        Value::String(s) if s == "once" => ScrollMode::Once,
+        Value::String(s) if s == "loop" => ScrollMode::Loop,
+        Value::String(s) if s == "bounce" => ScrollMode::Bounce,
+        _ => return Err(Error::runtime("scroll mode must be once, loop or bounce")),
+    };
+    // 即使显式传了默认值，进度绑定也不能同时交给宿主自动计时。
+    scroll.for_each(
+        |field: mlua::LuaString, _: Value| match field.to_str()?.as_ref() {
+            "progress" => Ok(()),
+            _ if progress.is_some() => Err(Error::runtime("scroll progress must be used alone")),
+            "mode" | "speed" | "duration_ms" | "delay_ms" => Ok(()),
+            "end_delay_ms" if mode == ScrollMode::Bounce => Ok(()),
+            "gap" if mode == ScrollMode::Loop => Ok(()),
+            key => Err(Error::runtime(format!("unsupported scroll field: {key}"))),
+        },
+    )?;
+    if let Some(value) = progress {
+        return crate::clock::progress(value).map(TextScroll::Progress);
+    }
+
+    // 在 Lua 原始精度下验证毫秒整数，避免 f32 舍入吞掉小数或越界值。
+    let number = |key: &str| {
+        scroll
+            .raw_get::<Option<Value>>(key)?
+            .map(options::number)
+            .transpose()
+    };
+    let ms = |key: &str, min: u32| {
+        let Some(n) = number(key)? else {
+            return Ok(None);
+        };
+        if n.fract() != 0. || !(f64::from(min)..=f64::from(u32::MAX)).contains(&n) {
+            return Err(Error::runtime(format!(
+                "{key} must be an integer in {min}..4294967295"
+            )));
+        }
+        Ok(Some(n as u32))
+    };
+    let duration_ms = ms("duration_ms", 1)?;
+    let speed = number("speed")?;
+    if duration_ms.is_some() && speed.is_some() {
+        return Err(Error::runtime(
+            "scroll speed and duration_ms are mutually exclusive",
+        ));
+    }
+    let speed = speed.unwrap_or(32.) as f32;
+    let gap = number("gap")?.unwrap_or(24.);
+    if !speed.is_finite() || speed <= 0. || !(0. ..=f64::from(f32::MAX)).contains(&gap) {
+        return Err(Error::runtime(
+            "scroll requires finite speed > 0 and gap >= 0",
+        ));
+    }
+    Ok(TextScroll::Auto {
+        mode,
+        speed,
+        duration_ms,
+        delay_ms: ms("delay_ms", 0)?.unwrap_or_default(),
+        end_delay_ms: ms("end_delay_ms", 0)?.unwrap_or_default(),
+        gap: gap as f32,
+    })
+}
+
 fn text(lua: &Lua, (content, opts): (Value, Options)) -> Result<AnyUserData> {
     let (content, spans) = match content {
         Value::Table(parts) => text_parts(parts)?,
@@ -485,6 +584,11 @@ fn text(lua: &Lua, (content, opts): (Value, Options)) -> Result<AnyUserData> {
         _ => return Err(Error::runtime("truncate must be head, middle or tail")),
     };
     let style = text_style(&opts, TextStyle::Label)?;
+    let reveal = match opts.get::<String>("reveal")?.as_deref() {
+        None | Some("sweep") => TextReveal::Sweep,
+        Some("step") => TextReveal::Step,
+        _ => return Err(Error::runtime("reveal must be sweep or step")),
+    };
     let transition = match opts.get::<String>("transition")?.as_deref() {
         None => None,
         Some("numeric") => Some(ContentTransition::Numeric),
@@ -492,9 +596,26 @@ fn text(lua: &Lua, (content, opts): (Value, Options)) -> Result<AnyUserData> {
         Some("none") => Some(ContentTransition::Instant),
         _ => return Err(Error::runtime("unknown text transition")),
     };
-    let lines = opts.number("lines")?.unwrap_or(1.);
+    let lines = opts
+        .get("lines")?
+        .map(options::number)
+        .transpose()?
+        .unwrap_or(1.);
     if lines.fract() != 0. || !(1. ..=255.).contains(&lines) {
         return Err(Error::runtime("lines must be an integer from 1 to 255"));
+    }
+    let scroll = opts.get::<Table>("scroll")?.map(text_scroll).transpose()?;
+    if scroll.is_some() {
+        if lines != 1. || content.contains(NEWLINES) {
+            return Err(Error::runtime(
+                "text scroll requires a single line without line breaks",
+            ));
+        }
+        if transition == Some(ContentTransition::Numeric) {
+            return Err(Error::runtime(
+                "text scroll does not support numeric transition",
+            ));
+        }
     }
     leaf(
         lua,
@@ -503,8 +624,11 @@ fn text(lua: &Lua, (content, opts): (Value, Options)) -> Result<AnyUserData> {
             content: content.into(),
             spans: spans.into(),
             truncate,
+            scroll,
             style,
             color: opts.color("color")?,
+            fill_color: opts.color("fill_color")?,
+            reveal,
             lines: lines as u8,
             transition,
         }),
@@ -519,14 +643,19 @@ fn text_parts(parts: Table) -> Result<(String, Vec<TextSpan>)> {
     let mut content = String::new();
     let mut offset = 0;
     let mut spans = read_array(parts, |part| {
-        let (value, color, highlight) = match part {
-            Value::String(s) => (s, None, false),
+        let (value, color, highlight, progress) = match part {
+            Value::String(s) => (s, None, false, None),
             Value::Table(t) => {
                 let Value::String(s) = t.raw_get("text")? else {
                     return Err(Error::runtime("text part requires a text string"));
                 };
                 let highlight = flag(&t, "highlight")?.unwrap_or(false);
-                (s, Options(Some(t)).color("color")?, highlight)
+                let opts = Options(Some(t));
+                let progress = opts
+                    .get("progress")?
+                    .map(crate::clock::progress)
+                    .transpose()?;
+                (s, opts.color("color")?, highlight, progress)
             }
             _ => return Err(Error::runtime("expected a string or a text part")),
         };
@@ -539,9 +668,12 @@ fn text_parts(parts: Table) -> Result<(String, Vec<TextSpan>)> {
             range: start as u32..end,
             color,
             highlight,
+            progress,
         })
     })?;
     // 无修饰的片段拼接后与普通字符串共享缓存和数字过渡。
-    spans.retain(|s| !s.range.is_empty() && (s.color.is_some() || s.highlight));
+    spans.retain(|s| {
+        !s.range.is_empty() && (s.color.is_some() || s.highlight || s.progress.is_some())
+    });
     Ok((content, spans))
 }

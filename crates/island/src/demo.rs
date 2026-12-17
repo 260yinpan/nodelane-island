@@ -127,6 +127,7 @@ fn cover(track: usize) -> Cover {
             width,
             height: width,
             source_hash: hash.finish(),
+            opaque: true,
             bgra,
         })
     };

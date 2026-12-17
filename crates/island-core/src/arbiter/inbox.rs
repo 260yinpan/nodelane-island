@@ -31,6 +31,7 @@ impl Alert {
         &self,
         layout: Arc<Layout>,
         serial: u64,
+        at: Duration,
         inbox: &mut VecDeque<PendingAlert>,
     ) {
         const LIMIT: usize = 32;
@@ -61,11 +62,20 @@ impl Alert {
             {
                 continue;
             }
+            // 待阅保留到期读数。再次打开不会按新的帧时间推进，也不重播滚动。
             let mut p = p.clone();
+            let freeze = |value: &mut f32, binding: &mut Option<crate::clock::ProgressBinding>| {
+                if let Some(b) = binding.take() {
+                    *value = b.sample(at);
+                }
+            };
             match &mut p.paint {
                 Paint::Text(t) => {
                     t.cells = Arc::default();
+                    t.spans = None;
+                    t.full_spans = None;
                     t.text.transition = None;
+                    t.text.scroll = None;
                     // 排版中省略的原文可能远大于展示区域，不保留整段缓冲。
                     let s = &t.text.content;
                     if s.len() > 4096 {
@@ -76,8 +86,18 @@ impl Alert {
                         )
                         .into();
                         t.text.spans = Arc::default();
+                    } else if t.text.spans.iter().any(|s| s.progress.is_some()) {
+                        for span in Arc::make_mut(&mut t.text.spans) {
+                            span.progress = span
+                                .progress
+                                .map(|b| crate::clock::ProgressBinding::fixed(b.sample(at)));
+                        }
                     }
                 }
+                Paint::Progress(p) => freeze(&mut p.value, &mut p.binding),
+                Paint::ProgressBar(b) => freeze(&mut b.progress.value, &mut b.progress.binding),
+                Paint::Ring(r) => freeze(&mut r.value, &mut r.binding),
+                Paint::Series(s) => freeze(&mut s.progress, &mut s.binding),
                 Paint::Image(image, _) => {
                     if image.bgra.len() > IMAGE_LIMIT - image_bytes {
                         continue;

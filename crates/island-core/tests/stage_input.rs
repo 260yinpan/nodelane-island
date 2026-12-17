@@ -38,6 +38,8 @@ mod segmented;
 mod selector;
 #[path = "stage_input/slider.rs"]
 mod slider;
+#[path = "stage_input/timing.rs"]
+mod timing;
 #[path = "stage_input/toggle.rs"]
 mod toggle;
 #[path = "stage_input/transient.rs"]
@@ -72,6 +74,7 @@ fn instant_charts_interrupt_fades_and_samples_once_then_sleep() {
                 samples: [v, 1. - v].into(),
                 color: None,
                 progress: progress(v),
+                binding: None,
                 instant,
             })));
             a
@@ -153,6 +156,7 @@ fn series_interruptions_keep_sample_velocity_and_come_to_rest_at_any_refresh_rat
                     samples: [v, 1. - v].into(),
                     color: None,
                     progress: 1.,
+                    binding: None,
                     instant: false,
                 }))
                 .key("meter"),
@@ -203,6 +207,7 @@ fn series_reducing_motion_mid_update_fades_from_the_frozen_wave() {
                 samples: [value, 1.].into(),
                 color: None,
                 progress: value,
+                binding: None,
                 instant: false,
             }))
             .key("wave"),

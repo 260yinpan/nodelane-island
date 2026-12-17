@@ -9,6 +9,8 @@ mod inbox;
 mod pixel_grid;
 mod scroll;
 mod selector;
+mod text_scroll;
+mod timed;
 mod toggle;
 
 type TestResult = std::result::Result<(), crate::Error>;
@@ -253,6 +255,7 @@ fn series_readback_distinguishes_centered_waves_from_bands_and_tracks_the_latest
                         samples: [0.5, 0., 0.5, 1.].into(),
                         color: Some(Color::SEMANTIC_POSITIVE),
                         progress: 0.5,
+                        binding: None,
                         instant: false,
                     }))
                     .frame(Some(80.), Some(32.)),

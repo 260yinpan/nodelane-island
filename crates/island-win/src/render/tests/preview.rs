@@ -29,6 +29,7 @@ fn preview_image_fit_and_avatar_masks_use_the_actual_slot_without_a_window() -> 
                 width: 80,
                 height: 40,
                 source_hash: u64::from(solid),
+                opaque: true,
                 bgra: row.repeat(40).into_boxed_slice(),
             }),
             size: Some(Size::new(side, side)),
@@ -87,6 +88,7 @@ fn preview_contain_and_cover_follow_the_original_ratio_after_rounding() -> Resul
         width: 3,
         height: 2,
         source_hash: 1,
+        opaque: true,
         bgra: [0, 255, 0, 255, 0, 255, 255, 255, 0, 255, 0, 255]
             .repeat(2)
             .into(),
@@ -172,6 +174,7 @@ fn ring_and_gauge_keep_gaps_and_partial_arcs_at_fractional_dpi() -> Result<()> {
             ring: Ring {
                 gauge,
                 value,
+                binding: None,
                 clockwise,
                 start_angle,
                 round: false,
@@ -336,6 +339,7 @@ fn progress_keeps_plain_pixels_and_separates_buffer_gaps_and_track() -> Result<(
     let bar = ProgressBar {
         progress: Progress {
             value: 0.375,
+            binding: None,
             color: None,
         },
         buffer: None,
@@ -588,6 +592,86 @@ fn canvas_replays_local_curves_and_gradients_and_unwinds_failed_clips() -> Resul
 }
 
 #[test]
+fn text_progress_sweeps_visible_runs_in_reading_order_and_steps_only_after_zero() -> Result<()> {
+    use island_core::{clock::ProgressBinding, view::TextReveal};
+
+    let _apartment = Apartment::init()?;
+    let mut renderer = PreviewRenderer::new()?;
+    let red = Color::rgb(0xff0000);
+    let blue = Color::rgb(0x0000ff);
+    let green = Color::rgb(0x00ff00);
+    let mut render = |s: &str, progress, reveal, fill_color| {
+        let mut label = View::text_with(s, TextStyle::Title, Some(blue), None).opacity(0.5);
+        let ViewKind::Text(t) = &mut label.kind else {
+            unreachable!()
+        };
+        t.lines = 2;
+        t.reveal = reveal;
+        t.fill_color = fill_color;
+        t.spans = [TextSpan {
+            range: 0..s.encode_utf16().count() as u32,
+            color: None,
+            highlight: false,
+            progress: Some(ProgressBinding::fixed(progress)),
+        }]
+        .into();
+        let response = PreviewResponse {
+            views: ActivityViews {
+                expanded: ExpandedViews {
+                    bottom: Some(label),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            accent: Some(red),
+        };
+        renderer.pixels(&response, Expanded, None, 2., f32::MAX)
+    };
+    let span = |pixels: &Pixels, channel: usize, vertical| {
+        let width = pixels.width as usize;
+        pixels
+            .bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, pixel)| pixel[channel] > 64)
+            .map(|(i, _)| if vertical { i / width } else { i % width })
+            .fold((usize::MAX, 0), |(lo, hi), n| (lo.min(n), hi.max(n)))
+    };
+    for (s, rtl, vertical) in [
+        ("MMMMMM", false, false),
+        ("ממממממ", true, false),
+        ("MMMM\nMMMM", false, true),
+    ] {
+        let half = render(s, 0.5, TextReveal::Sweep, None)?;
+        let (a, b) = span(&half, if rtl { 0 } else { 2 }, vertical);
+        let (c, d) = span(&half, if rtl { 2 } else { 0 }, vertical);
+        assert!(a < b && b < c && c < d, "{s}: {a}..{b}, {c}..{d}");
+        // 半透明文字的扫过部分不能重复合成。
+        assert!(
+            half.bgra
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|&[b, _, r, _]| u16::from(b) + u16::from(r) <= 130)
+        );
+    }
+    let zero = render("MMMMMM", 0., TextReveal::Step, None)?;
+    let step = render("MMMMMM", 0.001, TextReveal::Step, None)?;
+    let full = render("MMMMMM", 1., TextReveal::Sweep, Some(green))?;
+    let empty = (usize::MAX, 0);
+    assert_eq!(span(&zero, 2, false), empty);
+    assert_eq!(span(&step, 0, false), empty);
+    assert_eq!(span(&full, 2, false), empty);
+    let extent = span(&zero, 0, false);
+    assert_ne!(extent, empty);
+    assert_eq!(span(&step, 2, false), extent);
+    assert_eq!(span(&full, 1, false), extent);
+    Ok(())
+}
+
+#[test]
 fn styled_text_only_tints_visible_glyphs_and_does_not_leak_into_plain_layouts() -> Result<()> {
     let _apartment = Apartment::init()?;
     let mut renderer = PreviewRenderer::new()?;
@@ -617,11 +701,13 @@ fn styled_text_only_tints_visible_glyphs_and_does_not_leak_into_plain_layouts() 
                 range: 0..2,
                 color: Some(Color::SEMANTIC_WARNING),
                 highlight: false,
+                progress: None,
             },
             TextSpan {
                 range: end - 4..end,
                 color: Some(Color::SEMANTIC_POSITIVE),
                 highlight: true,
+                progress: None,
             },
         ]
         .into()
@@ -659,6 +745,7 @@ fn styled_text_only_tints_visible_glyphs_and_does_not_leak_into_plain_layouts() 
             range: 0..end,
             color: Some(Color::SEMANTIC_POSITIVE),
             highlight: true,
+            progress: None,
         };
         let pixels = render(mode, [span].into(), 1.)?;
         assert!(
@@ -686,6 +773,7 @@ fn short_highlight_clips_at_the_frame_center_without_changing_the_cached_line() 
         range: 0..4,
         color: Some(Color::SEMANTIC_POSITIVE),
         highlight: true,
+        progress: None,
     }]
     .into();
     // 同一行在 2× 预览中切换框高，浅底和字形都要以同一中心裁剪。
@@ -737,6 +825,7 @@ fn wrapped_highlight_inherits_color_and_stops_at_the_last_visible_line() -> Resu
         range: 0..50,
         color: None,
         highlight: true,
+        progress: None,
     }]
     .into();
     let response = PreviewResponse {

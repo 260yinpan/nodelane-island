@@ -16,6 +16,11 @@ pub trait TextMeasurer {
         self.measure(&text.content, text.style, max_width, lines)
     }
 
+    /// 只返回有进度的片段，按原文顺序排列。没有精确排版时返回 None，按整段可见处理。
+    fn span_bounds(&self, _text: &Text, _width: f32) -> Option<Arc<[SpanRun]>> {
+        None
+    }
+
     /// 每行的 UTF-8 起点。平台可先按显式换行建立索引，显示前再按字形补齐软换行。
     fn scroll_lines(&self, content: &Arc<str>, style: &ScrollStyle, width: f32) -> Arc<[usize]> {
         if !style.multiline {
@@ -118,6 +123,21 @@ pub enum Slot {
 }
 
 impl Slot {
+    /// 未声明 size 时的图像设计尺寸；插件线程据此换算静态滤镜的 DIP，不追随动画重采样。
+    pub fn image_size(self, tier: ExpandedSize) -> Size {
+        match self {
+            Self::Background => {
+                let (w, h, _) = tier.dimensions(f32::MAX);
+                Size::new(w, h)
+            }
+            Self::Minimal => square(22.),
+            Self::Leading | Self::Center | Self::Trailing | Self::Bottom => {
+                square(tier_metrics(tier).row)
+            }
+            _ => square(20.),
+        }
+    }
+
     pub fn presentation(self) -> Presentation {
         match self {
             Slot::CompactLeading
@@ -166,9 +186,24 @@ pub enum NodeId {
     Path(ViewPath),
 }
 
+/// 单个片段换行或方向变化时拆成多个区间，扫过方向由各自的排版决定。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpanRun {
+    pub span: usize,
+    pub left: f32,
+    pub width: f32,
+    pub rtl: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextRun {
     pub text: Text,
+    /// 仅滚动时测量未省略的整行宽度（DIP），不参与 Slot 分配。
+    pub natural_width: f32,
+    /// 省略排版和滚动整行中可见的字形区间；空数组表示没有可采样的墨迹。
+    pub(crate) spans: Option<Arc<[SpanRun]>>,
+    pub(crate) full_spans: Option<Arc<[SpanRun]>>,
+    pub(crate) has_plain_text: bool,
     /// Per-character leading edge and advance for a single-line numeric run, in DIP.
     pub cells: Arc<[(f32, f32)]>,
 }
@@ -828,7 +863,7 @@ impl<'a> Measure<'a> {
                 size: Some(size), ..
             }) => *size,
             ViewKind::Image(_) | ViewKind::Symbol(_) => {
-                square(top.unwrap_or(if slot == Slot::Minimal { 22. } else { 20. }))
+                slot.image_size(self.tier.unwrap_or_default())
             }
             ViewKind::Ring(r) => {
                 // 同 ZStack 居中叠放，但中心不能撑大表盘，增删中心也不能改变环的 Key。
@@ -1103,6 +1138,9 @@ impl<'a> Measure<'a> {
                 let lines = self.lines(t);
                 let text = Text {
                     lines: lines.min(capacity.max(1)),
+                    scroll: t
+                        .scroll
+                        .filter(|_| t.lines == 1 && !t.content.contains(NEWLINES)),
                     // 多行即使被压至一行也保留行末省略，不改成数字滚动。
                     truncate: if lines > 1 {
                         Truncate::Tail
@@ -1111,9 +1149,32 @@ impl<'a> Measure<'a> {
                     },
                     ..t.clone()
                 };
-                // 逐字滚动会拆散局部着色和高亮；与复杂字形一样回退为整段过渡。
+                // 全文和视口分别测量，滚动时直接复用整行排版，保留原文的片段位置。
+                let natural_width = if text.scroll.is_some() {
+                    self.text.measure_text(&text, f32::MAX, 1).width
+                } else {
+                    0.
+                };
+                let timed = text.spans.iter().any(|s| s.progress.is_some());
+                let spans = if timed {
+                    self.text.span_bounds(&text, rect.width)
+                } else {
+                    None
+                };
+                let full_spans = if timed && natural_width > rect.width {
+                    self.text.span_bounds(&text, f32::MAX)
+                } else {
+                    None
+                };
+                // 普通字符串片段不会写入 spans。只在重排时检查是否有未被片段覆盖的原文。
+                let has_plain_text = text.spans.is_empty()
+                    || text.scroll.is_some()
+                        && text.spans.iter().map(|s| s.range.len()).sum::<usize>()
+                            < text.content.encode_utf16().count();
+                // 数字滚动会拆散片段和整行滚动的视口；与复杂字形一样回退为整段过渡。
                 let cells = if text.transition == Some(ContentTransition::Numeric)
                     && lines == 1
+                    && text.scroll.is_none()
                     && text.spans.is_empty()
                 {
                     self.text
@@ -1124,8 +1185,16 @@ impl<'a> Measure<'a> {
                 };
                 Paint::Text(TextRun {
                     text,
+                    natural_width,
+                    spans,
+                    full_spans,
+                    has_plain_text,
                     cells: cells.into(),
                 })
+            }
+            // 全幅背景按原图比例铺满实时轮廓；只由展开体内轮廓裁剪，不再叠加图片圆角。
+            ViewKind::Image(i) if n.path.slot == Slot::Background => {
+                Paint::Image(i.source.clone(), ImageFit::Cover)
             }
             ViewKind::Image(i) => {
                 radius = i.corner.unwrap_or_else(cover_radius);
@@ -1201,6 +1270,7 @@ impl<'a> Measure<'a> {
                     let position = |i: usize| i as f32 / (count - 1) as f32;
                     let progress = Progress {
                         value: position(selected),
+                        binding: None,
                         color: *color,
                     };
                     let mut push = |id, rect: Rect, paint| {
@@ -1236,11 +1306,18 @@ impl<'a> Measure<'a> {
                         content: options[selected].label.clone(),
                         spans: Arc::default(),
                         truncate: Truncate::Tail,
+                        scroll: None,
                         style: TextStyle::Label,
                         color: None,
+                        fill_color: None,
+                        reveal: TextReveal::Sweep,
                         lines: 1,
                         transition: None,
                     },
+                    natural_width: 0.,
+                    spans: None,
+                    full_spans: None,
+                    has_plain_text: true,
                     cells: Arc::default(),
                 })
             }
@@ -1337,6 +1414,9 @@ impl<'a> Measure<'a> {
                             run.text.color = Some(Color::TEXT_DISABLED);
                             // 局部画刷优先于整段颜色；禁用时也要去掉局部着色和高亮。
                             run.text.spans = Arc::default();
+                            run.spans = None;
+                            run.full_spans = None;
+                            run.has_plain_text = true;
                         }
                         Paint::Symbol(s) => {
                             s.color = Some(Color::ICON_DISABLED);

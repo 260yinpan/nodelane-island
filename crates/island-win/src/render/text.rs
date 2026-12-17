@@ -3,8 +3,8 @@ mod scroll;
 use crate::native::FONTS;
 use island_core::{
     TextMeasurer,
-    layout::ScrollRun,
-    view::{NEWLINES, ScrollStyle, Size, Text, TextSpan, TextStyle, Truncate},
+    layout::{ScrollRun, SpanRun},
+    view::{Color, NEWLINES, ScrollStyle, Size, Text, TextSpan, TextStyle, Truncate},
 };
 use std::{
     cell::{Cell, RefCell, RefMut},
@@ -15,7 +15,7 @@ use std::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 use windows::{
-    Win32::Graphics::DirectWrite::*,
+    Win32::{Foundation::ERROR_INSUFFICIENT_BUFFER, Graphics::DirectWrite::*},
     core::{HSTRING, Interface, PCWSTR, Result, w},
 };
 
@@ -156,12 +156,82 @@ fn elide(
     }
 }
 
+#[derive(Default)]
+pub(super) struct SpanStyle<'a> {
+    pub spans: &'a [TextSpan],
+    // 测量时还没有强调色；绘制时才需要区分画刷的两种颜色。
+    pub colors: Option<[Color; 2]>,
+}
+
+// 只缓存影响画刷绑定的样式；进度值和时钟锚点从当前快照采样，拖动进度无需重排。
+type SpanKey = (Range<u32>, Option<Color>, bool, bool);
+
+fn span_key(s: &TextSpan) -> SpanKey {
+    (s.range.clone(), s.color, s.highlight, s.progress.is_some())
+}
+
+// 调度和画刷必须看到相同的字形簇。省略号、换行和被行框完全裁掉的部分都不计入。
+pub(super) fn span_hits<'a>(
+    layout: &IDWriteTextLayout1,
+    size: Size,
+    span: &TextSpan,
+    hits: &'a mut Vec<DWRITE_HIT_TEST_METRICS>,
+) -> Result<&'a mut [DWRITE_HIT_TEST_METRICS]> {
+    // SAFETY: 区间来自排版原文的 UTF-16 位置，缓冲不足时按系统回传的数量扩容。
+    unsafe {
+        // 若片段分界落在组合字形内部，整个字形簇沿用首字符的样式。
+        let boundary = |offset: u32| -> Result<u32> {
+            if offset == 0 {
+                return Ok(0);
+            }
+            let mut hit = DWRITE_HIT_TEST_METRICS::default();
+            layout.HitTestTextPosition(offset - 1, false, &mut 0., &mut 0., &mut hit)?;
+            Ok(hit.textPosition + hit.length)
+        };
+        let start = boundary(span.range.start)?;
+        let end = boundary(span.range.end)?;
+        if end <= start {
+            return Ok(&mut []);
+        }
+        let mut count = 0;
+        let test = |hits: &mut [_], count: &mut u32| {
+            layout.HitTestTextRange(start, end - start, 0., 0., Some(hits), count)
+        };
+        if let Err(e) = test(hits, &mut count) {
+            if e.code() != ERROR_INSUFFICIENT_BUFFER.to_hresult() {
+                return Err(e);
+            }
+            hits.resize(count as usize, DWRITE_HIT_TEST_METRICS::default());
+            test(hits, &mut count)?;
+        }
+        let hits = &mut hits[..count as usize];
+        if span.progress.is_some() {
+            // 跨行和双向文字按原文顺序累计宽度，各区间再按自己的方向扫过。
+            hits.sort_unstable_by_key(|h| h.textPosition);
+        }
+        for h in &mut *hits {
+            let x = h.left.max(0.);
+            let y = h.top.max(0.);
+            h.width = (h.left + h.width).min(size.width) - x;
+            h.height = (h.top + h.height).min(size.height) - y;
+            h.left = x;
+            h.top = y;
+        }
+        Ok(hits)
+    }
+}
+
+pub(super) fn visible_hit(hit: &DWRITE_HIT_TEST_METRICS) -> bool {
+    hit.isText.as_bool() && !hit.isTrimmed.as_bool() && hit.width > 0. && hit.height > 0.
+}
+
 pub(super) struct Entry {
     face: Face,
     width: f32,
     lines: u8,
     truncate: Truncate,
-    spans: Box<[TextSpan]>,
+    spans: Box<[SpanKey]>,
+    bounds: Option<Arc<[SpanRun]>>,
     pub(super) layout: IDWriteTextLayout1,
     pub(super) size: Size,
     pub(super) ink: Option<Box<super::content::TextInk>>,
@@ -354,7 +424,14 @@ impl TextLayouts {
         width: f32,
         lines: u8,
     ) -> Result<(IDWriteTextLayout1, Size)> {
-        let entry = self.cached(text, face, width, lines, Truncate::Tail, &[])?;
+        let entry = self.cached(
+            text,
+            face,
+            width,
+            lines,
+            Truncate::Tail,
+            SpanStyle::default(),
+        )?;
         Ok((entry.layout.clone(), entry.size))
     }
 
@@ -365,7 +442,7 @@ impl TextLayouts {
         width: f32,
         lines: u8,
         truncate: Truncate,
-        spans: &[TextSpan],
+        SpanStyle { spans, colors }: SpanStyle<'_>,
     ) -> Result<RefMut<'_, Entry>> {
         // DirectWrite imposes a finite layout extent. An unconstrained natural-width
         // query need only cover the UTF-16 run at its largest nominal advance.
@@ -384,7 +461,8 @@ impl TextLayouts {
                 && e.truncate == truncate
                 && (e.width == width
                     || (e.width >= width && e.size.width <= width + WIDTH_TOLERANCE))
-                && &*e.spans == spans
+                && e.spans.iter().cloned().eq(spans.iter().map(span_key))
+                && e.ink.as_ref().is_none_or(|ink| ink.matches(colors))
         }) {
             entries[i].used = used;
             return Ok(RefMut::map(entries, |es| &mut es[i]));
@@ -406,7 +484,8 @@ impl TextLayouts {
                 width,
                 lines,
                 truncate,
-                spans: spans.into(),
+                spans: spans.iter().map(span_key).collect(),
+                bounds: None,
                 layout,
                 size: measured,
                 ink: None,
@@ -503,6 +582,47 @@ impl TextLayouts {
 }
 
 impl TextMeasurer for TextLayouts {
+    fn span_bounds(&self, text: &Text, width: f32) -> Option<Arc<[SpanRun]>> {
+        self.cached(
+            &text.content,
+            Face::text(text.style),
+            width,
+            text.lines,
+            text.truncate,
+            SpanStyle {
+                spans: &text.spans,
+                colors: None,
+            },
+        )
+        .and_then(|mut entry| {
+            if entry.bounds.is_none() {
+                let mut hits = vec![DWRITE_HIT_TEST_METRICS::default(); 4];
+                let mut bounds = Vec::with_capacity(text.spans.len());
+                for (index, span) in text.spans.iter().enumerate() {
+                    if span.progress.is_none() {
+                        continue;
+                    }
+                    for h in span_hits(&entry.layout, entry.size, span, &mut hits)? {
+                        if visible_hit(h) {
+                            bounds.push(SpanRun {
+                                span: index,
+                                left: h.left,
+                                width: h.width,
+                                rtl: h.bidiLevel % 2 != 0,
+                            });
+                        }
+                    }
+                }
+                entry.bounds = Some(bounds.into());
+            }
+            Ok(entry.bounds.clone())
+        })
+        .unwrap_or_else(|e| {
+            self.0.error.replace(Some(e));
+            None
+        })
+    }
+
     fn scroll_lines(&self, content: &Arc<str>, style: &ScrollStyle, width: f32) -> Arc<[usize]> {
         self.index_scroll(content, style, width)
     }
@@ -527,7 +647,10 @@ impl TextMeasurer for TextLayouts {
             max_width,
             lines,
             text.truncate,
-            &text.spans,
+            SpanStyle {
+                spans: &text.spans,
+                colors: None,
+            },
         )
         .map(|e| e.size)
         .unwrap_or_else(|e| {
@@ -563,6 +686,33 @@ mod tests {
     use crate::native::Apartment;
 
     #[test]
+    fn text_progress_reuses_layout_across_clock_and_value_changes() -> Result<()> {
+        use island_core::clock::{Clock, ProgressBinding};
+        let _apartment = Apartment::init()?;
+        let layouts = TextLayouts::new()?;
+        let layout = |progress| -> Result<_> {
+            let style = SpanStyle {
+                spans: &[TextSpan {
+                    range: 0..2,
+                    color: Some(Color::TEXT_PRIMARY),
+                    highlight: true,
+                    progress,
+                }],
+                colors: Some([Color::TEXT_PRIMARY, Color::ACCENT_DEFAULT]),
+            };
+            let face = Face::text(TextStyle::Title);
+            let entry = layouts.cached("文字", face, 80., 1, Truncate::Tail, style)?;
+            Ok(entry.layout.clone())
+        };
+        let clock = Clock::new(std::time::Duration::ZERO, 0., 1.).unwrap();
+        let first = layout(clock.progress(0., 2000.))?;
+        assert_eq!(first, layout(clock.progress(500., 1500.))?);
+        assert_eq!(first, layout(Some(ProgressBinding::fixed(0.5)))?);
+        assert_ne!(first, layout(None)?);
+        Ok(())
+    }
+
+    #[test]
     fn single_line_elision_keeps_whole_clusters_and_the_original_utf16_positions() -> Result<()> {
         let _apartment = Apartment::init()?;
         let layouts = TextLayouts::new()?;
@@ -571,7 +721,8 @@ mod tests {
         let len = sample.encode_utf16().count() as u32;
         for mode in [Truncate::Head, Truncate::Middle, Truncate::Tail] {
             for width in (18..130).step_by(3) {
-                let entry = layouts.cached(sample, face, width as f32, 1, mode, &[])?;
+                let entry =
+                    layouts.cached(sample, face, width as f32, 1, mode, Default::default())?;
                 let mut hit = DWRITE_HIT_TEST_METRICS::default();
                 let mut metrics = DWRITE_TEXT_METRICS::default();
                 // SAFETY: 中央汉字始终位于省略区间，读取同一排版的原文位置与实际占宽。
@@ -602,23 +753,23 @@ mod tests {
                     assert_eq!(left > 0, mode != Truncate::Head);
                 }
             }
-            let narrow = layouts.cached(sample, face, 1., 1, mode, &[])?;
+            let narrow = layouts.cached(sample, face, 1., 1, mode, Default::default())?;
             assert_eq!(narrow.size.width, 0.);
         }
         let plain = layouts.layout(sample, face, 84., 1)?.0;
         let middle = layouts
-            .cached(sample, face, 84., 1, Truncate::Middle, &[])?
+            .cached(sample, face, 84., 1, Truncate::Middle, Default::default())?
             .layout
             .clone();
         assert_ne!(plain, middle);
         assert_eq!(
             layouts
-                .cached(sample, face, 84., 1, Truncate::Middle, &[])?
+                .cached(sample, face, 84., 1, Truncate::Middle, Default::default())?
                 .layout,
             middle
         );
         for (s, lines) in [(sample, 2), ("一\n二", 1)] {
-            let entry = layouts.cached(s, face, 72., lines, Truncate::Head, &[])?;
+            let entry = layouts.cached(s, face, 72., lines, Truncate::Head, Default::default())?;
             let mut sign = None;
             // SAFETY: 两个样本都包含首字符。
             unsafe { entry.layout.GetInlineObject(0, &mut sign, None)? };
@@ -667,7 +818,7 @@ mod tests {
                         w as f32,
                         1,
                         mode,
-                        &[],
+                        Default::default(),
                     )?;
                     let mut metrics = DWRITE_TEXT_METRICS::default();
                     // SAFETY: 直接复核排版宽度，不用宿主已钳制的测量值。
