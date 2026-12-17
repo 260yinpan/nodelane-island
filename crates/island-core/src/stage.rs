@@ -57,6 +57,8 @@ const IDLE_SIZE: Size = Size::new(96., 24.);
 const DOCK_BAR_SIZE: Size = Size::new(64., 8.);
 const DOCK_HIDE_DELAY: Duration = Duration::from_secs(3);
 const DOCK_REVEAL_DELAY: Duration = Duration::from_millis(200);
+const DWELL_DELAY: Duration = Duration::from_millis(300);
+const SWITCH_DELAY: Duration = Duration::from_millis(150);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gesture {
@@ -375,7 +377,7 @@ pub struct Stage<M> {
     reduced: bool,
     auto_hide_dock: bool,
     dock_bar: bool,
-    dock_switch_at: Option<Duration>,
+    dock_hide_at: Option<Duration>,
     dock_exit_point: Option<Point>,
     /// 偏好窗口指定静态预览；桌面单元仍按可用长度决定呈现。
     preview: Option<Presentation>,
@@ -392,10 +394,13 @@ pub struct Stage<M> {
     events: Vec<StageEvent>,
     presentations: Presentations,
     cursor: Option<Point>,
+    /// 阅读保护采样可能先于同坐标的窗口消息到达，单独记住最后一次直接输入。
+    last_pointer_input: Option<Point>,
     hover: Option<Hit>,
     hover_at: Option<Duration>,
     expand_on_hover: bool,
-    expand_at: Option<Duration>,
+    /// 同一命中目标的停稳起点和截止时间，独立于浅底反馈。
+    dwell: Option<(Point, Duration)>,
     pressed: Option<Press>,
     button_press: Option<ButtonPress>,
     slider: Option<SliderCapture>,
@@ -446,7 +451,7 @@ impl<M: TextMeasurer> Stage<M> {
             reduced: reduced_motion,
             auto_hide_dock: false,
             dock_bar: false,
-            dock_switch_at: None,
+            dock_hide_at: None,
             dock_exit_point: None,
             preview: None,
             pin: None,
@@ -461,10 +466,11 @@ impl<M: TextMeasurer> Stage<M> {
             events: Vec::with_capacity(1),
             presentations: Presentations::default(),
             cursor: None,
+            last_pointer_input: None,
             hover: None,
             hover_at: None,
             expand_on_hover: false,
-            expand_at: None,
+            dwell: None,
             pressed: None,
             button_press: None,
             slider: None,
@@ -574,19 +580,31 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub fn handle(&mut self, input: Input, at: Duration) {
-        // 展开过渡期间的新操作优先于尚未兑现的自动聚焦。
+        // 新操作优先于尚未兑现的悬停和自动聚焦，包含菜单、翻页等提前消费的输入。
         if matches!(
             input,
             Input::Down(..) | Input::Key(_) | Input::BeginNavigation | Input::Wheel { .. }
         ) {
+            self.dwell = None;
             self.pending_editor = None;
         }
-        self.handle_input(input, at);
+        // 滑出长按按钮可能在处理本次移动时就释放捕获，须先判断是否按住。
+        let free_move = match input {
+            Input::Move(p) => {
+                self.last_pointer_input.replace(p) != Some(p) && !self.pointer_captured()
+            }
+            Input::Down(p, _) | Input::Up(p) | Input::Wheel { point: p, .. } => {
+                self.last_pointer_input = Some(p);
+                false
+            }
+            _ => false,
+        };
+        self.handle_input(input, at, free_move);
         // 菜单、捕获和键盘导航可能提前消费输入，退出时也要重新计时。
         self.schedule_dock();
     }
 
-    fn handle_input(&mut self, input: Input, at: Duration) {
+    fn handle_input(&mut self, input: Input, at: Duration, free_move: bool) {
         // 配置重采样取代旧观测，即使旧防抖恰好到期，也不能先按过期名单隐藏。
         if matches!(input, Input::HidePolicy(_, Some(_))) {
             self.foreground_edge = None;
@@ -758,13 +776,10 @@ impl<M: TextMeasurer> Stage<M> {
             }
             Input::ExpandOnHover(enabled) => {
                 self.expand_on_hover = enabled;
-                self.expand_at = None;
+                self.dwell = None;
                 self.sync(None);
             }
-            Input::BeginNavigation => {
-                self.expand_at = None;
-                self.begin_navigation();
-            }
+            Input::BeginNavigation => self.begin_navigation(),
             Input::EndNavigation => {
                 if self.navigating() || self.menu_open() || self.inbox_open() {
                     self.exit_interaction();
@@ -784,9 +799,9 @@ impl<M: TextMeasurer> Stage<M> {
             Input::Key(key) => self.navigation_key(key, at),
             Input::KeyUp(_) => {}
             Input::Move(p) => {
-                // 浅底按胶囊防抖，展开按单元防抖，快速横穿时只展开最后停留的单元。
-                if self.pointer_move(p) && self.hover_expansion().is_some() {
-                    self.expand_at = Some(now.saturating_add(HOVER_DELAY));
+                self.pointer_move(p);
+                if free_move && self.dwell.is_none() {
+                    self.schedule_dwell(p);
                 }
             }
             Input::Leave => self.leave(),
@@ -795,7 +810,6 @@ impl<M: TextMeasurer> Stage<M> {
                 if self.editing() {
                     self.exit_interaction();
                 }
-                self.expand_at = None;
                 self.wheel_delta = 0;
                 self.pointer_move(p);
                 if self.hover.is_none() {
@@ -841,7 +855,6 @@ impl<M: TextMeasurer> Stage<M> {
                 self.close_user_expansion();
             }
             Input::Wheel { point, delta } => {
-                self.expand_at = None;
                 self.pointer_move(point);
                 let free = !self.capturing() && self.pressed.is_none();
                 // 精密滚轮按真实增量阅读，不能用切岛的节流和半格余量。
@@ -876,7 +889,7 @@ impl<M: TextMeasurer> Stage<M> {
             }
         }
         if pointer_changed {
-            self.update_density();
+            self.update_density(false);
         }
         self.collect_notices();
     }
@@ -957,9 +970,9 @@ impl<M: TextMeasurer> Stage<M> {
                     h.control().is_some() || !matches!(h.blob, BlobId::Expanded(_))
                 })
             }),
-            self.expand_at,
+            self.dwell.map(|(_, at)| at),
             self.collapse_at,
-            self.dock_switch_at,
+            self.dock_hide_at,
             // 禁用的策略仍记住观测时刻，重新启用时无需等下一次窗口事件。
             self.foreground_edge
                 .filter(|(next, _)| {
@@ -994,8 +1007,15 @@ impl<M: TextMeasurer> Stage<M> {
             if self.collapse_at.is_some() && point.is_some_and(|p| self.keeps_user_expansion(p)) {
                 self.collapse_at = None;
             }
-            self.handle(point.map_or(Input::Leave, Input::Move), now);
+            // 重采样和全局钩子没有按键状态，只校正命中、取消旧计时，不能代替自由移动。
+            self.handle_input(point.map_or(Input::Leave, Input::Move), now, false);
+            self.schedule_dock();
         }
+    }
+
+    /// 中键、侧键和水平滚轮等不映射为岛内手势的操作也会打断停稳。
+    pub fn cancel_dwell(&mut self) {
+        self.dwell = None;
     }
 
     /// 消息泵已处理到此时刻，绘制时钟不能抢在移出、按下或松手前触发动作。
@@ -1014,15 +1034,13 @@ impl<M: TextMeasurer> Stage<M> {
     fn expire_input(&mut self, now: Duration) {
         self.expire_scene(now);
         self.expire_button(None);
-        // 先处理同批次的移出、按下和设置变更，再复核单元；展开沿用点击的迁移和阅读保护。
+        // 先处理同批次的移动、按下和设置变更，再复核停稳目标。
         let through = self.now.min(self.input_through);
-        if self.expand_at.take_if(|at| *at <= through).is_some()
-            && let Some(hit) = self.hover_expansion()
-        {
-            self.activate_hit(hit.clone(), self.cursor, false);
+        if self.dwell.take_if(|(_, at)| *at <= through).is_some() {
+            self.finish_dwell();
         }
-        if self.dock_switch_at.take_if(|at| *at <= through).is_some() {
-            self.dock_bar = !self.dock_bar;
+        if self.dock_hide_at.take_if(|at| *at <= through).is_some() {
+            self.dock_bar = true;
             self.sync(None);
         }
     }
@@ -1051,7 +1069,7 @@ impl<M: TextMeasurer> Stage<M> {
             self.hover_at = None;
             self.track_pointer();
             self.feedback();
-            self.update_density();
+            self.update_density(false);
         }
     }
 

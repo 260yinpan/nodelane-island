@@ -647,6 +647,38 @@ fn mouse_screen(app: &App, message: u32, pos: POINT) -> MSG {
 }
 
 #[test]
+fn dragging_in_from_another_window_cancels_dwell_until_a_free_move() -> Result<(), Error> {
+    let _desktop = init_desktop()?;
+    let mut app = App::new(true)?;
+    let mut now = Duration::ZERO;
+    app.stage.handle(activity("live", 1), now);
+    app.stage.handle(Input::ExpandOnHover(true), now);
+    settle(&mut app.stage, &mut now);
+    let p = app.stage.frame().blobs[0].contour.center;
+    let mut moved = mouse(&app, WM_MOUSEMOVE, p);
+    for kind in [WM_MBUTTONDOWN, WM_XBUTTONDOWN, WM_MOUSEHWHEEL] {
+        app.pointer_message(&moved, now)?;
+        now += Duration::from_millis(299);
+        app.pointer_message(&mouse(&app, kind, p), now)?;
+        now += Duration::from_millis(1);
+        app.stage.expire(now);
+        assert!(app.stage.reading_owner().is_none());
+        app.pointer_message(&mouse(&app, WM_MOUSELEAVE, p), now)?;
+    }
+    app.pointer_message(&moved, now)?;
+    now += Duration::from_millis(250);
+    moved.wParam = WPARAM(MK_LBUTTON.0 as usize);
+    app.pointer_message(&moved, now)?;
+    settle(&mut app.stage, &mut now);
+    assert!(app.stage.reading_owner().is_none());
+    moved.wParam = WPARAM(0);
+    app.pointer_message(&moved, now)?;
+    settle(&mut app.stage, &mut now);
+    assert!(app.stage.reading_owner().is_some());
+    Ok(())
+}
+
+#[test]
 fn pointer_messages_hit_the_right_activity_with_a_top_or_left_taskbar() -> Result<(), Error> {
     use windows::Win32::Graphics::Gdi::ScreenToClient;
 
@@ -1335,7 +1367,7 @@ fn motion_in_the_reading_margin_keeps_primary_idle_without_a_deadline() -> Resul
         .screen(Point::new(rect.midpoint().x, rect.bottom() + 6.));
     CURSOR.set(Some(Some(margin)));
     assert!(app.input_deadline().is_none());
-    app.pointer_motion(margin, now)?;
+    app.pointer_motion(margin, now, false)?;
     assert!(app.input_deadline().is_none());
     now += Duration::from_secs(1);
     app.pointer_motion(
@@ -1344,6 +1376,7 @@ fn motion_in_the_reading_margin_keeps_primary_idle_without_a_deadline() -> Resul
             ..margin
         },
         now,
+        false,
     )?;
     assert!(app.input_deadline().is_none());
     assert!(app.hook.as_ref().unwrap().reading_cursor());

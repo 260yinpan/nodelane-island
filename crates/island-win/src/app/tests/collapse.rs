@@ -296,6 +296,59 @@ fn banner_resumes_on_mouse_leave_without_an_outside_hook() -> Result<(), Error> 
 }
 
 #[test]
+fn only_free_window_motion_can_switch_the_activity_being_read() -> Result<(), Error> {
+    desktop_fixture(
+        vec![],
+        |app, _| {
+            let mut now = Duration::ZERO;
+            let dock = BlobId::Anchor(Anchor::Dock);
+            for input in [
+                activity("first", 2),
+                activity("second", 1),
+                Input::ExpandOnHover(true),
+            ] {
+                app.stage.handle(input, now);
+            }
+            settle(&mut app.stage, &mut now);
+            let first = app.stage.segments(&dock).next().unwrap().rect.midpoint();
+            app.stage.handle(Input::Down(first, Gesture::Left), now);
+            app.stage.handle(Input::Up(first), now);
+            settle(&mut app.stage, &mut now);
+            app.draw(false, now)?;
+            let second = app.stage.segments(&dock).last().unwrap().rect.midpoint();
+            let screen = app.display.screen(second);
+            CURSOR.set(Some(Some(screen)));
+            assert!(app.input_at(screen));
+            let mut moved = mouse(app, WM_MOUSEMOVE, second);
+            moved.wParam = WPARAM(MK_MBUTTON.0 as usize);
+            app.pointer_message(&moved, now)?;
+            // 先由阅读保护重采样，随后收到没有按键标记的全局移动。
+            app.sync_cursor(now)?;
+            now += Duration::from_millis(200);
+            app.stage.expire(now);
+            let owner = |name| Owner::Activity(ActivityId::new("region", name));
+            assert_eq!(app.stage.reading_owner(), Some(&owner("first")));
+            let next = POINT {
+                x: screen.x + 1,
+                ..screen
+            };
+            CURSOR.set(Some(Some(next)));
+            app.pointer_motion(next, now, false)?;
+            now += Duration::from_millis(200);
+            app.stage.expire(now);
+            assert_eq!(app.stage.reading_owner(), Some(&owner("first")));
+            // 同坐标的真实自由移动不能被先到的钩子消息吞掉。
+            app.pointer_message(&mouse_screen(app, WM_MOUSEMOVE, next), now)?;
+            now += Duration::from_millis(150);
+            app.stage.expire(now);
+            assert_eq!(app.stage.reading_owner(), Some(&owner("second")));
+            Ok(())
+        },
+        |_| {},
+    )
+}
+
+#[test]
 fn reduced_side_readout_remains_reachable_across_the_transparent_gap() -> Result<(), Error> {
     desktop_fixture(
         vec![],

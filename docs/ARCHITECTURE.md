@@ -112,7 +112,7 @@ GPU 设备丢失（`DXGI_ERROR_DEVICE_REMOVED/RESET/HUNG`）时整条管线重�
 - `Hidden` 态：收起弹簧静止后直接 `ShowWindow(SW_HIDE)`，唤醒前 `ShowWindow(SW_SHOWNA)`。
 - 需要检测展开体或临时岛外部输入时，专用线程安装 `WH_MOUSE_LL` 并订阅外部 WinEvent。移动消息合并，鼠标按下与窗口交互分别投递，监听结束后一并卸载钩子。只接受可见外部窗口自身的事件，菜单还可由其菜单或系统菜单对象报告。捕获、移动尺寸和菜单事件的窗口进程必须与光标下根窗口的进程相同。前台激活要求顶层窗口，两者进程不同时再核对当前前台窗口。
 - UI 线程按当帧轮廓和该点的实际窗口判定岛内外。岛外按下立即收起用户展开的 Activity。阅读保护区内忽略外部窗口交互，保护区包括锚点与展开体的容错框，以及指针尚未移开时的原触发点。单独显示 Alert 时不安装岛外输入钩子，悬停由输入窗跟踪。岛外按下、导航失焦和外部窗口交互都不结束 Alert。
-- 可选的移入展开按单元计时，只有指针移入正文才启动。它与按钮长按共用消息泵已处理到的时间，避免绘制时钟先于队列中的取消消息触发动作。
+- 黑条唤出、精简单元预览和可选的停留展开共用一个[停稳计时](design/visual-and-motion.md#3-pc-交互规范)，独立于悬停浅底。只由自由移动启动，跨目标或超出起点半径重新计时。与按钮长按共用消息泵已处理到的时间，避免绘制时钟先于队列中的取消消息触发动作。
 - 只在输入窗内移动、按下或滚动时订阅一次 `TME_LEAVE`。释放捕获、区域变化或收到 `WM_MOUSELEAVE` 后复核当前光标；此时 `WindowFromPoint` 命中不代表鼠标已进入，立即重挂可能使离开消息循环投递。没有跟踪时普通胶囊清除悬停，用户展开的 Activity、更多和待阅合并 `EVENT_OBJECT_LOCATIONCHANGE` 的 `OBJID_CURSOR` 事件，覆盖低级钩子未收到移动的阅读保护区。指针静止时不轮询。越出容错框后只等待 `450 ms` 收起期限，到期复核一次。
 - Island 的普通指针交互和自绘紧凑菜单不激活窗口（`MA_NOACTIVATE`）。显式全局快捷键进入键盘导航，`Esc` 归还前台焦点，`Ctrl+,` 或应用键向偏好窗口交接焦点。快捷键注册由 Island 消息泵确认，改绑冲突时保留已生效的绑定。
 - 用户激活[正文编辑框](plugin-api/views/content.md#正文编辑框)后，输入窗临时挂载[分层编辑子窗口](adr/0006-split-render-and-input-windows.md)，仅对它翻译字符消息。此时卸载岛外输入钩子，以实际失焦区分切走和点击候选窗。`EN_CHANGE` 回到消息泵后采样草稿和选区，修复异常换行和残缺的代理对，只投递已订阅的事件。结束时补读最终值。
@@ -139,7 +139,7 @@ core 的 Arbiter 根据发布内容、待阅记录、Channel 策略、Detached �
 - **待阅**在 Alert 结束后只保留[符合条件的只读内容](adr/0008-display-model-channels-attached-expansion.md#待阅)。宿主按插件分组，显示[叠片及计数](design/visual-and-motion.md#32-待阅)。背弧由同一 SDF 合成，不占额外 Blob 或参与命中。
 - **拖动与合体**：左键拖单元撕出 Activity，左键拖单单元 Detached Blob 直接平移。右键或 `Alt`+左键整条移动，静止右键打开菜单。以指针所在屏判断吸附。Dock 松手保存边和中心比例或任务栏侧别；Detached Blob 优先与 Dock 或另一静止 Detached Blob 按目标主轴合体，其次吸附，最后自由停放。Alert 不可拖动。几何与时序见视觉规格 2.6 节。
 - **Placement**：按 Detached Blob 分组持久化显示器标识、工作区归一化坐标 `(fx, fy)`、可选吸附边 `edge` 及其内部有序 `ActivityId` 列表，由持久化线程读写 `%LOCALAPPDATA%\Island\state\placement.toml`。每次松手或融合时立即写入一次，UI 线程只投递消息。无 `edge` 时自由停放；无屏幕标识或原屏离线时回退到主屏，接回原屏可恢复；合入 Dock 即清除其 Placement。
-- Activity 默认单击展开，可在[偏好](design/preferences.md#布局与导航)中开启移入展开。切换同胶囊内的单元时，展开体水平移动；单击已展开单元、点击外部或移出后收起。单击 Idle、Dock 滚轮与聚焦快捷键共用按需候选和顺序。Dock [更多](design/visual-and-motion.md#31-dock-按需唤出与更多)在实际折叠项后补入未显示的按需项，逐行展示真实 Compact。点行正文切入 Dock 并直接展开。
+- Activity 默认单击展开，可在[偏好](design/preferences.md#布局与导航)中开启「鼠标停留时展开」。切换同胶囊内的单元时，展开体水平移动；单击已展开单元、点击外部或移出后收起。单击 Idle、Dock 滚轮与聚焦快捷键共用按需候选和顺序。Dock [更多](design/visual-and-motion.md#31-dock-按需唤出与更多)在实际折叠项后补入未显示的按需项，逐行展示真实 Compact。点行正文切入 Dock 并直接展开。
 - [滚动正文](plugin-api/views/content.md#滚动正文)按发布身份、插件代次与 Key 区分文档，以首行字节位置和行内进度恢复阅读位置。先索引显式换行，在快照同步或输入时由 DirectWrite 精排当前视口、目标视口与弹簧行程。远跳分批处理，绘制复用行布局，静止零唤醒。
 
 ## 插件运行时

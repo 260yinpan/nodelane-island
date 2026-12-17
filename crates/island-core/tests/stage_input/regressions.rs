@@ -559,7 +559,7 @@ fn fullscreen_and_prominent_clear_the_hover_expansion_of_a_minimal_segment() {
     h.ticks(180);
     assert_eq!(h.segment("third").kind, SegmentKind::Minimal);
     h.input(Input::Move(h.segment_center("third")));
-    advance_by(&mut h, Duration::from_millis(80));
+    advance_by(&mut h, Duration::from_millis(300));
     assert_eq!(h.segment("third").kind, SegmentKind::Compact);
     h.input(Input::Foreground(Foreground::Fullscreen));
     advance_by(&mut h, Duration::from_millis(150));
@@ -569,7 +569,7 @@ fn fullscreen_and_prominent_clear_the_hover_expansion_of_a_minimal_segment() {
     h.input(Input::Leave);
     h.ticks(180);
     h.input(Input::Move(h.segment_center("third")));
-    advance_by(&mut h, Duration::from_millis(80));
+    advance_by(&mut h, Duration::from_millis(300));
     assert_eq!(h.segment("third").kind, SegmentKind::Compact);
     h.input(alert("active", "urgent"));
     for hide in [false, true] {
@@ -578,7 +578,7 @@ fn fullscreen_and_prominent_clear_the_hover_expansion_of_a_minimal_segment() {
         h.ticks(180);
         assert_eq!(h.segment("third").kind, SegmentKind::Minimal);
         h.input(Input::Move(h.segment_center("third")));
-        advance_by(&mut h, Duration::from_millis(80));
+        advance_by(&mut h, Duration::from_millis(300));
         assert_eq!(h.segment("third").kind, SegmentKind::Minimal);
     }
 }
@@ -1017,7 +1017,7 @@ fn clicking_another_blob_queues_the_banner_with_remaining_stay_then_its_anchor_d
     h.ticks(100);
     h.input(Input::ExpandOnHover(true));
     h.input(Input::Move(h.segment_center("second")));
-    h.ticks(20);
+    advance_by(&mut h, Duration::from_millis(300));
     assert_eq!(
         h.stage.arbiter().decision().expanded,
         Some(Owner::Alert(id("first")))
@@ -1356,6 +1356,10 @@ fn on_demand_wheel_discards_partial_notches_from_cooldown_leave_and_other_blobs(
     let bar = h.center(Anchor::Dock);
     scroll(&mut h, bar, 120);
     h.ticks(180);
+    assert_eq!(dock_rect(&h).height, 8.);
+    h.input(Input::Move(Point::new(bar.x + 1., bar.y)));
+    h.ticks(180);
+    assert_eq!(h.center(Anchor::Dock), dock);
     scroll(&mut h, dock, 60);
     assert!(h.stage.arbiter().decision().dock.is_empty());
     scroll(&mut h, dock, 60);
@@ -1726,7 +1730,10 @@ fn auto_hide_waits_for_continuous_leave_and_hover_and_keeps_detached_content() {
         assert_eq!(h.ticks(36), 0);
         h.input(Input::Move(p));
         advance_by(&mut h, Duration::from_millis(150));
-        h.input(Input::Move(Point::new(p.x + 2., p.y)));
+        h.input(Input::Move(Point::new(p.x + 6., p.y)));
+        advance_by(&mut h, Duration::from_millis(150));
+        assert!(owners(&h, Anchor::Dock).is_empty());
+        h.input(Input::Move(Point::new(p.x + 8., p.y)));
         advance_by(&mut h, Duration::from_millis(50));
         assert_eq!(
             owners(&h, Anchor::Dock),
@@ -1830,7 +1837,7 @@ fn hover_expansion_waits_for_one_segment_and_never_toggles_it_closed() {
         h.input(Input::Move(second));
         advance_by(&mut h, Duration::from_millis(60));
         h.input(Input::Move(first));
-        advance_by(&mut h, Duration::from_millis(79));
+        advance_by(&mut h, Duration::from_millis(299));
         assert!(h.stage.arbiter().decision().expanded.is_none());
         advance_by(&mut h, Duration::from_millis(1));
         assert_eq!(
@@ -1839,9 +1846,15 @@ fn hover_expansion_waits_for_one_segment_and_never_toggles_it_closed() {
         );
         h.ticks(180);
         h.input(Input::Move(h.segment_center("second")));
-        h.ticks(180);
+        advance_by(&mut h, Duration::from_millis(149));
+        assert_eq!(
+            h.stage.arbiter().decision().expanded,
+            Some(Owner::Activity(id("first")))
+        );
+        advance_by(&mut h, Duration::from_millis(1));
         let expanded = Some(Owner::Activity(id("second")));
         assert_eq!(h.stage.arbiter().decision().expanded, expanded);
+        h.ticks(180);
         h.input(Input::Move(
             h.blob(&BlobId::Expanded(Anchor::Dock)).contour.center,
         ));
@@ -1857,15 +1870,97 @@ fn hover_expansion_waits_for_one_segment_and_never_toggles_it_closed() {
 }
 
 #[test]
+fn snapping_the_dock_away_before_the_next_frame_cancels_dwell() {
+    let mut h = Host::new(true);
+    h.upsert(snapshot("live", 1));
+    h.input(Input::ExpandOnHover(true));
+    h.ticks(180);
+    let p = h.center(Anchor::Dock);
+    h.input(Input::Move(p));
+    advance_by(&mut h, Duration::from_millis(299));
+    h.input(Input::DockPosition(island_core::DockPosition::BottomCenter));
+    assert!(h.stage.hit_test(p).is_none());
+    h.stage.expire(h.now + Duration::from_millis(1));
+    assert!(h.stage.arbiter().decision().expanded.is_none());
+}
+
+#[test]
+fn slow_motion_across_one_segment_resets_dwell_but_small_jitter_does_not() {
+    let mut h = Host::new(false);
+    h.upsert(snapshot("live", 1));
+    h.input(Input::ExpandOnHover(true));
+    h.ticks(180);
+    let p = h.center(Anchor::Dock);
+    // 每次只移动 2 DIP，但总路程超过停稳半径，横穿半秒也不能展开。
+    for dx in [-12., -10., -8., -6., -4., -2.] {
+        h.input(Input::Move(Point::new(p.x + dx, p.y)));
+        advance_by(&mut h, Duration::from_millis(90));
+        assert!(h.stage.arbiter().decision().expanded.is_none());
+    }
+    h.input(Input::Move(p));
+    advance_by(&mut h, Duration::from_millis(200));
+    h.input(Input::Move(Point::new(p.x, p.y + 4.)));
+    advance_by(&mut h, Duration::from_millis(99));
+    assert!(h.stage.arbiter().decision().expanded.is_none());
+    advance_by(&mut h, Duration::from_millis(1));
+    assert_eq!(
+        h.stage.arbiter().decision().expanded,
+        Some(Owner::Activity(id("live")))
+    );
+}
+
+#[test]
+fn five_pixels_of_jitter_at_125_percent_still_count_as_four_dip() {
+    let mut h = Host::new(true);
+    let bounds = Rect::new(0., 0., 2048., 1080.);
+    h.input(Input::Viewport(Viewport {
+        monitor: bounds,
+        work: bounds,
+    }));
+    h.upsert(snapshot("live", 1));
+    h.input(Input::ExpandOnHover(true));
+    h.ticks(180);
+    let y = h.center(Anchor::Dock).y;
+    // 按 Win32 像素中心换算，跨过 1024 DIP 后两端舍入相减略大于 4。
+    h.input(Input::Move(Point::new(1278.5 / 1.25, y)));
+    advance_by(&mut h, Duration::from_millis(299));
+    h.input(Input::Move(Point::new(1283.5 / 1.25, y)));
+    advance_by(&mut h, Duration::from_millis(1));
+    assert_eq!(h.stage.reading_owner(), Some(&Owner::Activity(id("live"))));
+}
+
+#[test]
+fn wheel_cancels_dwell_and_click_opens_immediately_without_a_second_activation() {
+    let mut h = Host::new(false);
+    h.upsert(snapshot("live", 1));
+    h.input(Input::ExpandOnHover(true));
+    h.ticks(180);
+    let p = h.center(Anchor::Dock);
+    h.input(Input::Move(p));
+    advance_by(&mut h, Duration::from_millis(299));
+    h.input(Input::Wheel { point: p, delta: 1 });
+    h.ticks(90);
+    assert!(h.stage.arbiter().decision().expanded.is_none());
+    h.input(Input::Leave);
+    h.input(Input::Move(p));
+    h.click(p);
+    let live = Some(Owner::Activity(id("live")));
+    assert_eq!(h.stage.arbiter().decision().expanded, live);
+    h.ticks(180);
+    assert_eq!(h.stage.arbiter().decision().expanded, live);
+    assert_eq!(h.stage.next_deadline(), None);
+}
+
+#[test]
 fn a_queued_leave_cancels_hover_expansion_even_if_the_frame_clock_is_ahead() {
     let mut h = Host::new(false);
     h.upsert(snapshot("live", 1));
     h.ticks(180);
     h.input(Input::ExpandOnHover(true));
     h.input(Input::Move(h.center(Anchor::Dock)));
-    let left_at = h.now + Duration::from_millis(70);
+    let left_at = h.now + Duration::from_millis(290);
     h.stage.set_input_through(Duration::ZERO);
-    advance_by(&mut h, Duration::from_millis(100));
+    advance_by(&mut h, Duration::from_millis(310));
     h.stage.handle(Input::Leave, left_at);
     h.stage.set_input_through(h.now);
     h.stage.expire(h.now);

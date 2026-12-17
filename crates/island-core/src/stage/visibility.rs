@@ -105,7 +105,7 @@ impl<M: TextMeasurer> Stage<M> {
                 self.stationary_click = None;
                 self.hover = None;
                 self.hover_at = None;
-                self.expand_at = None;
+                self.dwell = None;
                 self.collapse_at = None;
                 self.pressed = None;
             }
@@ -121,7 +121,7 @@ impl<M: TextMeasurer> Stage<M> {
                 && self.dock_can_switch();
         if bar != self.dock_bar {
             self.dock_bar = bar;
-            self.dock_switch_at = None;
+            self.dock_hide_at = None;
             self.dock_exit_point = None;
         } else if !changed {
             // 唤出期间还原窗口无需重排，但要撤销离开计时。

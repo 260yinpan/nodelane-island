@@ -97,6 +97,30 @@ fn xl_reflows_after_tearing_off_a_side_dock_and_returning_without_an_upsert() {
 }
 
 #[test]
+fn a_vertical_snapshot_falling_back_to_minimal_waits_for_a_real_dwell() {
+    let mut h = short_side();
+    h.upsert(vertical("timer", 1));
+    h.ticks(180);
+    let p = h.segment_center("timer");
+    h.input(Input::Move(p));
+    h.ticks(15);
+    h.upsert(snapshot("timer", 1));
+    h.ticks(180);
+    assert_eq!(
+        h.stage.presentation(&id("timer")),
+        Some(Presentation::Minimal)
+    );
+    assert!(h.stage.reading_owner().is_none());
+    h.input(Input::Move(Point::new(p.x + 1., p.y)));
+    h.now += Duration::from_millis(299);
+    h.stage.expire(h.now);
+    assert!(h.stage.reading_owner().is_none());
+    h.now += Duration::from_millis(1);
+    h.stage.expire(h.now);
+    assert_eq!(h.stage.reading_owner(), Some(&Owner::Activity(id("timer"))));
+}
+
+#[test]
 fn side_fallback_readout_and_expansion_keep_the_other_slots_still() {
     for (pos, reduced) in [
         (DockPosition::LeftCenter, false),

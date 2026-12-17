@@ -425,6 +425,9 @@ fn hover_debounces_once_then_redirects_and_opens_a_minimal_segment_without_scali
     h.tick(5);
     assert!(h.member(1).surface_alpha > 0.);
     assert!(h.member(3).surface_alpha < 41. / 255.);
+    h.tick(294);
+    assert_eq!(h.member(1).rect, small);
+    h.tick(5);
     assert!(h.member(1).rect.width > 26. && h.member(1).rect.width < 116.);
     h.settle();
     assert_eq!(h.member(1).kind, SegmentKind::Compact);
@@ -641,7 +644,7 @@ fn asymmetric_minimal_opens_under_the_pointer_with_only_its_natural_hit_frame() 
     let old = h.member(20).rect;
     let at = old.midpoint();
     h.input(Input::Move(at));
-    h.tick(79);
+    h.tick(299);
     assert_eq!(h.member(20).rect, old);
     h.tick(1);
     for _ in 0..160 {

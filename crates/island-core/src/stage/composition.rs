@@ -440,7 +440,8 @@ impl<M: TextMeasurer> Stage<M> {
             }
             (alert.clone(), anchor.y + 17.)
         } else {
-            if self.expand_on_hover || self.navigating() {
+            // 普通悬停也会记录单元；快照退回 Minimal 时须等停稳后才有预览起点。
+            if self.expand_on_hover || self.navigating() || self.peek_origin.is_none() {
                 return None;
             }
             let (blob, owner) = self.density_hover.as_ref()?;

@@ -421,7 +421,7 @@ impl<M: TextMeasurer> Stage<M> {
         } else {
             self.leave();
         }
-        self.update_density();
+        self.update_density(false);
     }
 
     pub(super) fn exit_interaction(&mut self) {

@@ -164,7 +164,7 @@ impl<M: TextMeasurer> Stage<M> {
         // 归位即唤出并重新计时。异屏归位没有合体飞行，按需单元也要在归还前可见。
         if target == Anchor::Dock {
             self.dock_bar = false;
-            self.dock_switch_at = None;
+            self.dock_hide_at = None;
         }
         let Some(body) = self.bodies.iter_mut().find(|b| {
             b.id == BlobId::Anchor(Anchor::Detached(id)) && b.presence != Presence::Retiring

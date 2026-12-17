@@ -642,7 +642,7 @@ impl<M: TextMeasurer> Stage<M> {
         })
     }
 
-    pub(super) fn update_density(&mut self) {
+    pub(super) fn update_density(&mut self, allow_preview: bool) {
         if self.menu_open() || self.more_open() || self.inbox_open() {
             return;
         }
@@ -671,8 +671,8 @@ impl<M: TextMeasurer> Stage<M> {
                     && matches!(h.blob, BlobId::Anchor(_))
             })
             .and_then(|h| h.owner.as_ref().map(|o| (h.blob, o.clone())));
-        if new != self.density_hover {
-            self.peek_origin = new.as_ref().and_then(|(id, owner)| {
+        if new != self.density_hover || allow_preview && self.peek_origin.is_none() {
+            let peek = new.as_ref().and_then(|(id, owner)| {
                 let b = self.body(id)?;
                 let s = b
                     .segments
@@ -689,6 +689,11 @@ impl<M: TextMeasurer> Stage<M> {
                     center_x: s.geom.x.value + extra * 0.5,
                 })
             });
+            // 尚未停稳时只移动浅底，保留原单元的位置，避免舒展先把目标推离指针。
+            if peek.is_some() && !allow_preview {
+                return;
+            }
+            self.peek_origin = peek;
             self.density_hover = new;
             if !self.placements.is_empty() {
                 self.update_parking();

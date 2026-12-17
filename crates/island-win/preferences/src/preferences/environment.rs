@@ -17,7 +17,7 @@ use island_core::{
 use std::sync::{Arc, LazyLock};
 
 pub(super) const AUTO_HIDE_HINT: &str =
-    "鼠标移出 3 秒后缩成小黑条，悬停 0.2 秒后恢复。显示提醒时不会隐藏。";
+    "鼠标移出 3 秒后缩成小黑条，在黑条上停稳 0.2 秒即可恢复。显示提醒时不会隐藏。";
 
 // 选中项和写回共用同一张表，不依赖策略枚举的声明顺序。
 fn selected_index<T: Eq, L>(options: &[(T, L)], value: T) -> usize {
@@ -495,7 +495,7 @@ impl Panel {
             ),
             WindowMode::Maximized => (
                 "最大化时隐藏 NodeLane Island",
-                "白名单应用最大化时正常显示，非白名单的停靠区缩成小黑条，悬停即可恢复。",
+                "白名单应用最大化时正常显示，其他应用最大化时停靠区缩成小黑条，停稳后恢复。",
                 policy.maximized,
                 &policy.maximized_allowlist,
             ),
@@ -653,8 +653,8 @@ impl Panel {
             ))
             .child(divider(c))
             .child(switch(
-                "鼠标移入时展开",
-                None,
+                "鼠标停留时展开",
+                Some("鼠标在活动上停稳 0.3 秒后展开，经过时不会展开。单击可立即展开。"),
                 env.expand_on_hover,
                 Command::ExpandOnHover,
             ))

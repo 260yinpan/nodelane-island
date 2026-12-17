@@ -1,12 +1,20 @@
 use super::*;
 
+enum DwellAction<'a> {
+    Reveal,
+    Preview,
+    Expand(&'a Hit),
+}
+
+// 两端像素中心各自舍入到 f32 DIP，差值最多偏一个坐标末位。
+fn rounding_error(a: f32, b: f32) -> f32 {
+    let magnitude = a.abs().max(b.abs());
+    magnitude.next_up() - magnitude
+}
+
 impl Press {
     fn reached_drag_threshold(&self, p: Point) -> bool {
-        // 两端像素中心各自舍入到 f32 DIP，差值可能少一个坐标末位；只在起拖判定时补偿。
-        let delta = |a: f32, b: f32| {
-            let magnitude = a.abs().max(b.abs());
-            (a - b).abs() + (magnitude.next_up() - magnitude)
-        };
+        let delta = |a: f32, b: f32| (a - b).abs() + rounding_error(a, b);
         delta(self.origin.x, p.x).hypot(delta(self.origin.y, p.y)) >= 4.
     }
 }
@@ -38,23 +46,13 @@ impl<M: TextMeasurer> Stage<M> {
         if self.can_hide_dock() && !self.dock_bar && self.cursor.is_some() {
             self.dock_exit_point = self.cursor.filter(|_| !over_dock);
         }
-        if !self.can_hide_dock()
-            || self.dock_bar != over_dock
-            || self.dock_bar && self.cursor == self.dock_exit_point
-            || !self.dock_can_switch()
-        {
-            self.dock_switch_at = None;
+        if !self.can_hide_dock() || self.dock_bar || over_dock || !self.dock_can_switch() {
+            self.dock_hide_at = None;
             return;
         }
-        // 只在移出 Dock 或移入黑条时设一次截止时间，连续移动和插件刷新不延后。
-        let delay = if self.dock_bar {
-            self.dock_exit_point = None;
-            DOCK_REVEAL_DELAY
-        } else {
-            DOCK_HIDE_DELAY
-        };
-        self.dock_switch_at
-            .get_or_insert(self.now.saturating_add(delay));
+        // 只在移出 Dock 时设一次收起期限，岛外移动和插件刷新不延后。
+        self.dock_hide_at
+            .get_or_insert(self.now.saturating_add(DOCK_HIDE_DELAY));
     }
 
     pub(super) fn allows_input(&self, blob: BlobId) -> bool {
@@ -269,23 +267,76 @@ impl<M: TextMeasurer> Stage<M> {
             })
     }
 
-    // 只展开可单击的活动正文，不代点控件，也不抢占提醒、更多、待阅或临时岛。
-    pub(super) fn hover_expansion(&self) -> Option<&Hit> {
+    fn dwell_action(&self) -> Option<DwellAction<'_>> {
         let hit = self.hover.as_ref()?;
+        if self.dock_bar && hit.blob.dock() {
+            return (self.dock_can_switch() && self.cursor != self.dock_exit_point)
+                .then_some(DwellAction::Reveal);
+        }
+        // 只响应活动正文，不代点控件，也不抢占提醒、更多、待阅或临时岛。
         let expanded = &self.arbiter.decision().expanded;
-        (self.expand_on_hover
-            && !self.pointer_captured()
-            && !self.navigating()
-            && !self.menu_open()
-            && self.transient().is_none()
-            && matches!(expanded, None | Some(Owner::Activity(_)))
-            && matches!(hit.blob, BlobId::Anchor(Anchor::Dock | Anchor::Detached(_)))
-            && matches!(hit.owner, Some(Owner::Activity(_)))
-            && hit.owner != *expanded
-            && !hit.blocked
-            && hit.control().is_none()
-            && self.stationary_click.is_none_or(|(id, _)| id != hit.blob))
-        .then_some(hit)
+        if self.pointer_captured()
+            || self.navigating()
+            || self.menu_open()
+            || self.transient().is_some()
+            || !matches!(expanded, None | Some(Owner::Activity(_)))
+            || !matches!(hit.blob, BlobId::Anchor(Anchor::Dock | Anchor::Detached(_)))
+            || !matches!(hit.owner, Some(Owner::Activity(_)))
+            || hit.owner == *expanded
+            || hit.blocked
+            || hit.control().is_some()
+            || self.stationary_click.is_some_and(|(id, _)| id == hit.blob)
+        {
+            return None;
+        }
+        if self.expand_on_hover {
+            return Some(DwellAction::Expand(hit));
+        }
+        // 侧边读数出现后锚点仍是 Minimal，继续移动无需再预约一次唤醒。
+        if self.peek_origin.is_some()
+            && self
+                .density_hover
+                .as_ref()
+                .is_some_and(|(blob, owner)| *blob == hit.blob && Some(owner) == hit.owner.as_ref())
+        {
+            return None;
+        }
+        // 默认点按模式只为精简单元安排预览，普通单元高亮后即可休眠。
+        self.segments(&hit.blob)
+            .any(|s| s.kind == SegmentKind::Minimal && Some(s.owner) == hit.owner.as_ref())
+            .then_some(DwellAction::Preview)
+    }
+
+    pub(super) fn schedule_dwell(&mut self, p: Point) {
+        let delay = match self.dwell_action() {
+            Some(DwellAction::Reveal) => {
+                self.dock_exit_point = None;
+                DOCK_REVEAL_DELAY
+            }
+            Some(DwellAction::Expand(_)) if self.arbiter.decision().expanded.is_some() => {
+                SWITCH_DELAY
+            }
+            Some(_) => DWELL_DELAY,
+            None => return,
+        };
+        self.dwell = Some((p, self.now.saturating_add(delay)));
+    }
+
+    pub(super) fn finish_dwell(&mut self) {
+        // 换边等操作可在两帧之间直接改变几何，不能兑现旧位置的命中。
+        if self.track_pointer() {
+            self.schedule_dock();
+            return;
+        }
+        match self.dwell_action() {
+            Some(DwellAction::Reveal) => {
+                self.dock_bar = false;
+                self.sync(None);
+            }
+            Some(DwellAction::Preview) => self.update_density(true),
+            Some(DwellAction::Expand(hit)) => self.activate_hit(hit.clone(), self.cursor, false),
+            None => {}
+        }
     }
 
     /// 用当前帧复核指针，返回命中目标是否改变。
@@ -342,7 +393,7 @@ impl<M: TextMeasurer> Stage<M> {
         let changed = hit != self.hover;
         if changed {
             // 动画或重排也会改变命中，只撤销旧目标，不能替静止的指针触发展开。
-            self.expand_at = None;
+            self.dwell = None;
             // Entry debounce belongs to the Blob, including when crossing Segments or Buttons.
             self.hover_at = hit.as_ref().and_then(|h| {
                 if self.hover.as_ref().is_some_and(|old| old.blob == h.blob) {
@@ -367,9 +418,10 @@ impl<M: TextMeasurer> Stage<M> {
             self.dock_exit_point = None;
         }
         self.cursor = None;
+        self.last_pointer_input = None;
         self.hover = None;
         self.hover_at = None;
-        self.expand_at = None;
+        self.dwell = None;
         if let Some(press) = &mut self.pressed
             && press.gesture != Gesture::Right
         {
@@ -400,8 +452,7 @@ impl<M: TextMeasurer> Stage<M> {
             .is_some_and(|(_, origin)| origin.distance(p) < 2.)
     }
 
-    /// 只有无按压时坐标和目标都改变才算移入，忽略窗口区域更新产生的同坐标消息。
-    pub(super) fn pointer_move(&mut self, p: Point) -> bool {
+    pub(super) fn pointer_move(&mut self, p: Point) {
         if self.cursor != Some(p) {
             self.stationary_wheel = false;
         }
@@ -409,8 +460,6 @@ impl<M: TextMeasurer> Stage<M> {
             self.stationary_click = None;
         }
         let previous = self.cursor.replace(p);
-        // 滑出长按按钮会在本次命中复核中释放捕获，但这次移动仍属于按压。
-        let free_move = previous != Some(p) && !self.pointer_captured();
         if !self.dragging_blob()
             && self
                 .pressed
@@ -472,9 +521,15 @@ impl<M: TextMeasurer> Stage<M> {
                 self.sync(None);
             }
         }
-        let changed = self.track_pointer();
+        self.track_pointer();
         self.feedback();
-        changed && free_move
+        // 相对本轮起点测量，慢速横穿也会累积到半径之外。恰好 4 DIP 仍算停稳。
+        if let Some((origin, _)) = self.dwell {
+            let delta = |a: f32, b: f32| ((a - b).abs() - rounding_error(a, b)).max(0.);
+            if delta(origin.x, p.x).hypot(delta(origin.y, p.y)) > 4. {
+                self.dwell = None;
+            }
+        }
     }
 
     pub(super) fn dragged_dock(&self, size: Size) -> Rect {

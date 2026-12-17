@@ -32,7 +32,11 @@ use windows::{
             Dxgi::*,
             Gdi::{ClientToScreen, HMONITOR},
         },
-        System::{SystemInformation::GetTickCount64, Threading::INFINITE},
+        System::{
+            SystemInformation::GetTickCount64,
+            SystemServices::{MK_LBUTTON, MK_MBUTTON, MK_RBUTTON, MK_XBUTTON1, MK_XBUTTON2},
+            Threading::INFINITE,
+        },
         UI::{Controls::WM_MOUSELEAVE, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
     core::w,
@@ -40,6 +44,8 @@ use windows::{
 
 pub(crate) const CANCEL_PRESS: u32 = WM_APP + 4;
 const WINDOW_BATCH: usize = 64;
+const MOUSE_BUTTONS: usize =
+    (MK_LBUTTON.0 | MK_RBUTTON.0 | MK_MBUTTON.0 | MK_XBUTTON1.0 | MK_XBUTTON2.0) as usize;
 
 fn input_time(msg: &MSG, start: Instant) -> Duration {
     if !matches!(
@@ -978,7 +984,7 @@ impl App {
         self.stage.menu_contains(p) || self.stage.frame().hit(p).is_some()
     }
 
-    fn pointer_motion(&mut self, screen: POINT, now: Duration) -> Result<(), Error> {
+    fn pointer_motion(&mut self, screen: POINT, now: Duration, direct: bool) -> Result<(), Error> {
         let p = self.point(screen);
         if !self.testing() && self.captured.is_none() {
             let inside = self.input_at(screen);
@@ -986,9 +992,16 @@ impl App {
                 // A covering HWND can receive the mouse while the global hook still reports moves.
                 return self.sync_cursor(now);
             }
-            self.track_leave(inside)?;
+            if direct || !inside {
+                self.track_leave(inside)?;
+            }
         }
-        self.stage.handle(Input::Move(p), now);
+        // 全局钩子只带坐标，外窗拖动时也会收到。只有输入窗能确认这是一次自由移动。
+        if direct || self.captured.is_some() || self.stage.menu_open() {
+            self.stage.handle(Input::Move(p), now);
+        } else {
+            self.stage.sample_pointer(Some(p), now);
+        }
         self.sync_hook(now)
     }
 
@@ -1036,7 +1049,12 @@ impl App {
                 }
                 let p = self.point(point);
                 match msg.message {
-                    WM_MOUSEMOVE => return self.pointer_motion(point, now),
+                    // 从别的窗口按住移入时，岛没有收到按下消息。撤销停稳，保留岛内的捕获手势。
+                    WM_MOUSEMOVE if !was_captured && msg.wParam.0 & MOUSE_BUTTONS != 0 => {
+                        self.track_leave(false)?;
+                        Input::Leave
+                    }
+                    WM_MOUSEMOVE => return self.pointer_motion(point, now, true),
                     WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
                         if self.captured.is_some() {
                             return Ok(());
@@ -1077,16 +1095,22 @@ impl App {
                 }
             }
             WM_MOUSELEAVE => {
+                self.stage.cancel_dwell();
                 self.tracking_leave = false;
                 if !self.testing() {
                     return self.sync_cursor(now);
                 }
                 Input::Leave
             }
+            WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_MOUSEHWHEEL => {
+                self.stage.cancel_dwell();
+                return Ok(());
+            }
             WM_MOUSEWHEEL => {
                 // 滚轮可直接送达焦点窗口，哪怕不足一格也会刷新悬停；先核实指针归属。
                 if !self.testing() && !was_captured {
                     if !self.input_at(point) {
+                        self.stage.cancel_dwell();
                         return self.sync_cursor(now);
                     }
                     self.track_leave(true)?;
@@ -1117,7 +1141,7 @@ impl App {
                 let Some(p) = self.hook.as_ref().and_then(|h| h.take_move(msg)) else {
                     return Ok(());
                 };
-                return self.pointer_motion(p, now);
+                return self.pointer_motion(p, now, false);
             }
             hook::HOST_FOREGROUND | hook::INSTALLED
                 if self

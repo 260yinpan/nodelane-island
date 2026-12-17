@@ -538,11 +538,11 @@ fn check_activity(app: &mut App, near: &Source, now: &mut Duration) -> Result<()
             assert_eq!(hrgn.contains(at, app.display), p == center);
             assert!(app.stage.keeps_user_expansion(sample));
             if event == EVENT_SYSTEM_CAPTURESTART && p == center {
-                app.pointer_motion(at, *now)?;
+                app.pointer_motion(at, *now, false)?;
                 let due = Some(*now + Duration::from_millis(450));
                 assert_eq!(app.stage.collapse_deadline(), due);
                 *now += Duration::from_millis(10);
-                app.pointer_motion(at, *now)?;
+                app.pointer_motion(at, *now, false)?;
                 assert_eq!(app.stage.collapse_deadline(), due);
             }
             deliver(app, near, event, at, *now)?;

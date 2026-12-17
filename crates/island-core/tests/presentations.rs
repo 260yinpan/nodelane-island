@@ -212,7 +212,7 @@ fn work_area_hover_and_overflow_wheel_report_each_segments_current_form() {
     h.expect([COMPACT, COMPACT, MINIMAL], &[&low]);
     h.settle();
     h.input(Input::Move(h.segment_center(&low)));
-    h.expire_after(79);
+    h.expire_after(299);
     h.expect([COMPACT, COMPACT, MINIMAL], &[]);
     h.expire_after(1);
     h.expect([COMPACT, MINIMAL, COMPACT], &[&mid, &low]);
@@ -238,6 +238,23 @@ fn work_area_hover_and_overflow_wheel_report_each_segments_current_form() {
     h.expect([None, None, COMPACT], &[&high, &low]);
     h.settle();
     h.expect([None, None, COMPACT], &[]);
+}
+
+#[test]
+fn dwelling_on_minimal_skips_the_compact_preview_when_hover_expansion_is_enabled() {
+    let [high, mid, low] = ["high", "middle", "low"].map(id);
+    let mut h = Host::new(400., [&high, &mid, &low]);
+    for (id, priority) in [(&high, 3), (&mid, 2), (&low, 1)] {
+        h.upsert(snapshot(id, priority));
+    }
+    h.input(Input::ExpandOnHover(true));
+    h.settle();
+    h.expect([COMPACT, COMPACT, MINIMAL], &[&high, &mid, &low]);
+    h.input(Input::Move(h.segment_center(&low)));
+    h.expire_after(299);
+    h.expect([COMPACT, COMPACT, MINIMAL], &[]);
+    h.expire_after(1);
+    h.expect([COMPACT, COMPACT, EXPANDED], &[&low]);
 }
 
 #[test]

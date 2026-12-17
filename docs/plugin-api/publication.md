@@ -26,7 +26,7 @@ act:set { pct = 19 }
 ```
 
 - `id` 在插件内唯一，默认 `main`，不能使用保留前缀 `\0island/transient/`（`\0` 是 NUL）。`channel` 默认 `default`。`priority` 默认为 50，限制到 0–100，用户可覆盖。超过精简触发长度时，宿主优先将低优先级 Activity 收窄为 Minimal。未提供 `minimal` 时跳过密度精简，空间不足时仍可折叠。
-- [侧边竖排](views/index.md#侧边竖排)使用 `compact.vertical`，无可见内容时依次回退到 `minimal` 和插件图标。悬停精简单元时向内显示横向 Compact，报告 `compact`；开启悬停展开时直接进入 Expanded。插件仍只处理三种呈现。
+- [侧边竖排](views/index.md#侧边竖排)使用 `compact.vertical`，无可见内容时依次回退到 `minimal` 和插件图标。鼠标在精简单元上停稳后向内显示横向 Compact，报告 `compact`；开启「鼠标停留时展开」后直接进入 Expanded。插件仍只处理三种呈现。
 - 三种发布均可用 `accent` 指定强调色，如 `"#0A84FF"`。
 - 读 `act.state` 获取当前状态。`act:set(patch)` 浅合并后重新求值 `view`；`act:finish()` 结束 Activity。
 - 在内容或活跃状态变化时更新。`view` 在插件线程根据状态构建[不可变快照](views/index.md)，不做阻塞操作。
