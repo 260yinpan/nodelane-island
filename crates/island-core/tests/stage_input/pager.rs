@@ -112,6 +112,55 @@ fn compact_center(h: &Host, slot: Slot) -> Point {
 }
 
 #[test]
+fn initial_page_is_stable_during_expansion_and_yields_to_icon_routes() {
+    let publish = |index| {
+        let mut a = observing(mapped_pages(&["first", "second", "third"]));
+        a.views.compact_leading = Some(View::symbol("Download").key("dial"));
+        a.views.compact_trailing = Some(View::symbol("Upload").key("value"));
+        let ViewKind::Pager { initial_page, .. } =
+            &mut a.views.expanded.bottom.as_mut().unwrap().kind
+        else {
+            unreachable!()
+        };
+        *initial_page = index;
+        a
+    };
+    for reduced in [false, true] {
+        let mut h = Host::new(reduced);
+        h.upsert(publish(2));
+        h.ticks(180);
+        h.click(h.center(Anchor::Dock));
+        h.ticks(16);
+        assert_eq!(indicator(&h), Some(1.));
+        // 展开中换标题并修改首显页，强制重新排版也不能跳页。
+        let mut update = publish(0);
+        update.views.expanded.center = Some(View::text("updated", TextStyle::Title));
+        h.upsert(update);
+        h.ticks(180);
+        let point = control(&h, "third");
+        h.input(Input::Wheel { point, delta: 120 });
+        assert_turn(&mut h, 1, "second");
+        h.ticks(180);
+        h.upsert(publish(1));
+        h.ticks(180);
+        h.upsert(publish(2));
+        assert_eq!(h.ticks(12), 0);
+        control(&h, "second");
+        for (slot, key) in [
+            (Slot::CompactLeading, "second"),
+            (Slot::CompactTrailing, "third"),
+        ] {
+            h.input(Input::OutsideDown);
+            h.ticks(180);
+            h.click(compact_center(&h, slot));
+            h.ticks(180);
+            control(&h, key);
+            assert!(h.stage.drain_events().next().is_none());
+        }
+    }
+}
+
+#[test]
 fn compact_dial_opens_directly_and_refresh_follows_the_turned_page() {
     use island_core::DockPosition::*;
     for (position, reduced) in [(TopCenter, false), (TopCenter, true), (RightCenter, false)] {

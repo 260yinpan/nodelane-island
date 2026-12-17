@@ -83,15 +83,12 @@ fn pager_readback_preserves_the_header_and_moves_only_the_active_mark() -> TestR
         d.activity("music", 1, views(View::pager(vec![seek.clone()])));
         d.settle();
         assert!(before.bgra == d.capture(None)?.bgra);
-        d.activity(
-            "music",
-            1,
-            views(View::pager(vec![
-                seek,
-                View::text("夜航的船，穿过星河", TextStyle::Title),
-                View::button(View::text("下一首", TextStyle::Label)).frame(Some(108.), None),
-            ])),
-        );
+        let mut pager = View::pager(vec![
+            seek,
+            View::text("夜航的船，穿过星河", TextStyle::Title),
+            View::button(View::text("下一首", TextStyle::Label)).frame(Some(108.), None),
+        ]);
+        d.activity("music", 1, views(pager.clone()));
         d.settle();
         let first = d.capture(None)?;
         let r = d.blob(BlobId::Expanded(Anchor::Dock)).contour.rect();
@@ -134,6 +131,19 @@ fn pager_readback_preserves_the_header_and_moves_only_the_active_mark() -> TestR
         let last = d.capture(None)?;
         near(d.pixel(&last, dot(9.)), white);
         assert_idle(&mut d)?;
+        // 只改首显页不提交新帧，重开后页面和指示点应与手动翻到第二页逐像素相同。
+        let island_core::view::ViewKind::Pager { initial_page, .. } = &mut pager.kind else {
+            unreachable!()
+        };
+        *initial_page = 1;
+        d.activity("music", 1, views(pager));
+        assert_idle(&mut d)?;
+        d.input(Input::OutsideDown);
+        d.settle();
+        d.open();
+        d.settle();
+        let reopened = d.capture(None)?;
+        assert!(reopened.bgra == second.bgra);
         export(
             scale,
             vec![
@@ -142,6 +152,7 @@ fn pager_readback_preserves_the_header_and_moves_only_the_active_mark() -> TestR
                 ("pager-turn", moving),
                 ("pager-second", second),
                 ("pager-last", last),
+                ("pager-reopened", reopened),
             ],
         )?;
     }

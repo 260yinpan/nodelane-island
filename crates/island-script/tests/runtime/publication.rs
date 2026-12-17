@@ -1877,16 +1877,16 @@ fn pager_reports_lua_page_numbers_recovers_and_drops_retired_callbacks() {
         "pages",
         r#"
         local ui, act, calls = island.ui, nil, 0
-        act = island.activity {state={n=0}, view=function(s)
+        act = island.activity {state={n=0, page=1}, view=function(s)
             local function changed(page, key)
                 calls = calls + 1
                 island.open_settings()
-                if calls == 1 then error("page failed") end
-                act:set {n=s.n+1, title=page..":"..tostring(key)}
+                if calls == 1 then act:set {page=0} end
+                act:set {n=s.n+1, page=page, title=page..":"..tostring(key)}
             end
             local pages = ui.pager {
-                key="details", on_change=s.n < 2 and changed or nil,
-                ui.text("one"), ui.text("two", {key="second"}),
+                key="details", initial_page=s.page, on_change=s.n < 2 and changed or nil,
+                ui.text("one"), ui.text("two"), ui.text("three", {key="third"}),
             }
             local expanded = {trailing=ui.text(s.title or "start")}
             expanded[s.n == 0 and "bottom" or "center"] = pages
@@ -1905,13 +1905,13 @@ fn pager_reports_lua_page_numbers_recovers_and_drops_retired_callbacks() {
     };
     let first = turn(&mut stage, PageDown);
     assert!(host.route(first.clone()));
-    assert!(text(&alert(&host).views.expanded.center).contains("page failed"));
+    assert!(text(&alert(&host).views.expanded.center).contains("initial_page"));
     let mut stale = first;
     if let StageEvent::PageChanged(page) = &mut stale {
         page.path.generation += 1;
     }
     assert!(host.route(stale));
-    for (key, expected) in [(PageUp, "1:nil"), (PageDown, "2:second")] {
+    for (key, expected) in [(PageDown, "3:third"), (PageUp, "2:nil")] {
         let event = turn(&mut stage, key);
         assert!(host.route(event.clone()));
         let updated = activity(&host);
@@ -1919,6 +1919,11 @@ fn pager_reports_lua_page_numbers_recovers_and_drops_retired_callbacks() {
         stage.handle(Input::Command(HostCommand::Upsert(Box::new(updated))), now);
         // 首次更新把同 Key 分页器换到另一个 Slot，第二次移除回调；旧通知均应失效。
         assert!(host.route(event));
+        // 从保存的第三页重新展开，向上翻一页应到第二页，首显本身不发通知。
+        stage.handle(Input::Key(NavigationKey::Escape), now);
+        stage.handle(Input::BeginNavigation, now);
+        stage.handle(Input::Key(NavigationKey::Enter), now);
+        assert!(stage.drain_events().next().is_none());
     }
     stage.handle(Input::Key(PageUp), now);
     assert!(stage.drain_events().next().is_none());

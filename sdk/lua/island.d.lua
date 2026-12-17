@@ -123,7 +123,8 @@
 ---@field [integer] IslandView
 
 ---@class IslandPager: IslandViewOptions
----@field open_from? table<string,string> # 单击 Compact 图元时，从其显式 Key 定位到指定页根 Key。仅决定首显页。
+---@field initial_page? integer # 开发版。首显页码，1 到实际页数，默认 1。展开期间更新只影响下次展开。
+---@field open_from? table<string,string> # Compact 图元的显式 Key 到页根 Key。展开时命中有效映射优先于 initial_page。
 ---@field on_change? fun(page: integer, key: string|nil) # 0.4.4 起，用户翻页时异步通知目标页码（从 1 开始）和页根 Key。首显、刷新和回弹不触发。
 ---@field [integer] IslandView # 1–8 pages. Give each page a stable key when reordering.
 

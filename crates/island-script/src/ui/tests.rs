@@ -1097,6 +1097,9 @@ fn pager_and_scroll_text_limits_are_checked_before_publication() -> Result<()> {
         assert(not pcall(ui.pager, {}))
         assert(not pcall(ui.pager, {true}))
         assert(not pcall(ui.pager, {pages[1], on_change=false}))
+        for _, bad in ipairs({false, "1", {}, -1, 0, 1.00000001, 3, math.huge, 0/0}) do
+            assert(not pcall(ui.pager, {initial_page=bad, pages[1], pages[2]}))
+        end
         assert(not pcall(ui.page_indicator, 0, 3))
         assert(not pcall(ui.page_indicator, 2, 1))
         assert(not pcall(ui.page_indicator, 1.5, 2))
@@ -1143,7 +1146,7 @@ fn pager_and_scroll_text_limits_are_checked_before_publication() -> Result<()> {
     assert_eq!(layout.primitives[7].page, Some(7));
     assert!(matches!(
         v.expanded.bottom.unwrap().kind,
-        ViewKind::Pager { open_from, notify: false, .. } if open_from.is_empty()
+        ViewKind::Pager { initial_page: 0, open_from, notify: false, .. } if open_from.is_empty()
     ));
     let (v, _) = views(
         lua.load("{expanded={trailing=ui.page_indicator(2,3)}}")

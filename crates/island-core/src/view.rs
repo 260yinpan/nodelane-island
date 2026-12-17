@@ -366,7 +366,9 @@ pub enum ViewKind {
     /// 同一 Expanded 内只切换这一组内容，其余 Slot 保持原位。
     Pager {
         pages: Vec<View>,
-        /// Compact 图元 Key 到页根 Key，仅单击展开时使用。
+        /// 从 0 开始的首显页下标，不改变页面顺序。
+        initial_page: u8,
+        /// Compact 图元 Key 到页根 Key，命中有效目标时优先于首显页。
         open_from: Arc<BTreeMap<Key, Key>>,
         /// 仅声明回调的分页器需要向插件投递翻页通知。
         notify: bool,
@@ -985,6 +987,7 @@ impl View {
     pub fn pager(pages: Vec<View>) -> Self {
         Self::new(ViewKind::Pager {
             pages,
+            initial_page: 0,
             open_from: Default::default(),
             notify: false,
             generation: 0,

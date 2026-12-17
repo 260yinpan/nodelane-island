@@ -149,7 +149,8 @@ fn transient_pager_coalesces_pending_turns_before_the_plugin_resumes() {
         &r#"
         local ui, pages = island.ui, {}
         local bottom = ui.pager {
-            ui.text("a"), ui.text("b"), ui.text("c", {key="end"}),
+            initial_page = 2,
+            ui.text("a"), ui.text("b"), ui.text("c"), ui.text("d", {key="end"}),
             on_change = function(n, key) table.insert(pages, n..":"..tostring(key)) end,
         }
         island.transient {view={compact={leading=ui.text("open")}, expanded={bottom=bottom}}}
@@ -182,7 +183,7 @@ fn transient_pager_coalesces_pending_turns_before_the_plugin_resumes() {
     }
     assert!(custom(&host, "report", None));
     resume.open();
-    assert_eq!(text(&host), "3:end");
+    assert_eq!(text(&host), "4:end");
 }
 
 #[test]

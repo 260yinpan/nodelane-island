@@ -38,7 +38,12 @@ enum Kind {
         gaps: f32,
         align: Align,
     },
-    Pager(u64, Arc<BTreeMap<Key, Key>>, bool),
+    Pager {
+        generation: u64,
+        initial_page: u8,
+        open_from: Arc<BTreeMap<Key, Key>>,
+        notify: bool,
+    },
     Ring(Ring),
     Button(Button, u64),
 }
@@ -97,9 +102,20 @@ pub(super) fn pager(lua: &Lua, args: Table, generation: u64) -> Result<AnyUserDa
         ))
     }
     let (pages, _, placed) = children(lua, &args)?;
-    if !(1..=usize::from(MAX_PAGES)).contains(&pages.raw_len()) {
+    let count = pages.raw_len();
+    if !(1..=usize::from(MAX_PAGES)).contains(&count) {
         return Err(Error::runtime("pager requires 1–8 pages"));
     }
+    // 与 on_change 共用从 1 开始的页码，按实际页数校验后再换算为宿主下标。
+    let initial_page = match args.raw_get("initial_page")? {
+        Value::Nil => 0,
+        Value::Integer(page) if page > 0 && page as usize <= count => page as u8 - 1,
+        _ => {
+            return Err(Error::runtime(
+                "pager initial_page must be an integer from 1 to the page count",
+            ));
+        }
+    };
     let mut open_from = BTreeMap::new();
     if let Some(routes) = args.get::<Option<Table>>("open_from")? {
         routes.for_each(|source, page| {
@@ -110,7 +126,12 @@ pub(super) fn pager(lua: &Lua, args: Table, generation: u64) -> Result<AnyUserDa
     let change: Option<Function> = args.raw_get("on_change")?;
     let element = lua.create_any_userdata(Element {
         common: Options(Some(args)).common()?,
-        kind: Kind::Pager(generation, Arc::new(open_from), change.is_some()),
+        kind: Kind::Pager {
+            generation,
+            initial_page,
+            open_from: Arc::new(open_from),
+            notify: change.is_some(),
+        },
         placed,
     })?;
     element.set_user_value(pages)?;
@@ -512,7 +533,9 @@ impl Snapshot {
                     }
                 }
             }
-            Kind::Pager(generation, _, notify) => {
+            Kind::Pager {
+                generation, notify, ..
+            } => {
                 if self.pager.is_some()
                     || !self.path.is_empty()
                     || slot.presentation() != Presentation::Expanded
@@ -608,13 +631,19 @@ impl Snapshot {
                 }
                 kind.clone()
             }
-            Kind::Pager(generation, open_from, notify) => {
+            Kind::Pager {
+                generation,
+                initial_page,
+                open_from,
+                notify,
+            } => {
                 let pages = children(available)?;
                 if !pages.iter().all(content) {
                     return Err(Error::runtime("pager pages require content"));
                 }
                 ViewKind::Pager {
                     pages,
+                    initial_page: *initial_page,
                     open_from: open_from.clone(),
                     notify: *notify,
                     generation: *generation,

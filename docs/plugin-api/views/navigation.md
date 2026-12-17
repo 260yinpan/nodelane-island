@@ -19,9 +19,15 @@ local bottom = ui.pager {
 
 - 向下滚动或向上拖动进入下一页，反向回上一页，首尾不循环。滑块上起拖始终调值，普通按钮上起拖只翻页。Esc 或失去捕获取消拖动。
 - Activity 键盘导航用 PageUp / PageDown，未聚焦滑块时也可用上下键。临时岛不接管键盘，使用滚轮或拖动翻页，按 Esc 会关闭临时岛。
-- 页根用独立 `key`，重排时跟随当前 Key，否则按位置。删除当前页后选原位置或末页。更换分页器 Key、重载或收起再展开默认从第一页开始。
+- 页根用独立 `key`，重排时跟随当前 Key，否则按位置。删除当前页后选原位置或末页。
 
 自行管理页码时用 `ui.page_indicator(page, count, opts?)`。两项都是整数，`1 ≤ page ≤ count ≤ 8`，单页不占空间。
+
+### 首显页
+
+开发版的 Activity 和 Transient 可用 `initial_page` 指定首显页。页码从 1 开始，默认 1，必须是 `1` 到实际页数之间的整数。页面按声明顺序排列，例如 `initial_page = 2` 直接显示第二页，向上滚动仍能回到第一页。
+
+收起再展开、更换分页器 Key、换到其他 Slot 或重载时，宿主按最新快照选择首显页。展开动画开始后，同一分页器更新 `initial_page` 只影响下次展开，不打断当前翻页。要恢复上次浏览的页，用 [`on_change`](#翻页通知) 把页码存入 Activity 状态，见[下方示例](#从-compact-直达某一页)。页数可变时，先把保存的页码限制在新范围内。
 
 ### 翻页通知
 
@@ -39,26 +45,39 @@ local bottom = island.ui.pager {
 ```
 
 - `page` 是切换时的目标页码，从 1 开始。`key` 是该页根节点的稳定 Key，没有时为 `nil`。上例翻到第二页收到 `2, "upload"`。
-- 滚轮、键盘或拖动松手确定了不同的目标页时，宿主异步通知插件，无需回写页码。首次展开（含 `open_from`）、刷新或重排、触边回弹、拖回原页和取消拖动都不触发。
+- 滚轮、键盘或拖动松手确定了不同的目标页时，宿主异步通知插件，无需回写页码。首显（含 `initial_page` 和 `open_from`）、刷新或重排、触边回弹、拖回原页和取消拖动都不触发。
 - 同一分页器积压的通知只保留最新一条。宿主按同一代次的最新快照查找回调，移除回调、更换分页器 Key 或移到其他 Slot 后旧通知失效。通知不能用来打开设置或激活系统通知。
 
 ### 从 Compact 直达某一页
 
-可选的 `open_from` 将 Compact 图元的显式 Key 映射到页根 Key。两端均为不含 NUL 的非空白字符串。单击或鼠标停留展开时，宿主按实际命中的 Compact 定位，包括侧边竖排、横向读数和更多行。之后仍可正常翻页；采样刷新不会把用户带回首显页。未命中映射、找不到目标页或键盘展开时从第一页开始。按钮优先处理点击，拖动仍按原手势处理。
+可选的 `open_from` 将 Compact 图元的显式 Key 映射到页根 Key。两端均为不含 NUL 的非空白字符串。单击或鼠标停留展开时，宿主按实际命中的 Compact 定位，包括侧边竖排、横向读数和更多行。有效映射优先于 `initial_page`；未命中、目标页不存在或键盘展开时使用 `initial_page`（默认第一页）。按钮优先处理点击，拖动仍按原手势处理。
 
 ```lua
-local compact = ui.hstack {
-  ui.ring(0.42, { key = "send" }),
-  ui.text("42%", { key = "pct", transition = "none" }),
-}
-local bottom = ui.pager {
-  key = "details", open_from = { send = "upload", pct = "upload" },
-  ui.text("概览", { key = "summary" }),
-  ui.text("上传详情", { key = "upload" }),
+local ui, act = island.ui
+act = island.activity {
+  state = { page = 1 },
+  view = function(s)
+    local icons = ui.hstack { spacing = 8,
+      ui.symbol("Download", { key = "receive" }),
+      ui.symbol("Upload", { key = "send" }),
+    }
+    local bottom = ui.pager {
+      key = "details", initial_page = s.page,
+      open_from = { receive = "download", send = "upload" },
+      on_change = function(page) act:set { page = page } end,
+      ui.text("概览", { key = "summary" }),
+      ui.text("下载详情", { key = "download" }),
+      ui.text("上传详情", { key = "upload" }),
+    }
+    return {
+      compact = { leading = icons, trailing = ui.text("传输") },
+      expanded = { bottom = bottom },
+    }
+  end,
 }
 ```
 
-把上例的 `compact` 放在 `compact.leading`、`bottom` 放在 `expanded.bottom`。给图元和页根使用不同的 Key，点击来源不需要包在按钮中。
+点下载图标直达第 2 页，点上传图标直达第 3 页。点「传输」恢复上次手动翻到的页。图标直达本身不触发 `on_change`，因此不会覆盖保存的页码。
 
 ## 短列表
 

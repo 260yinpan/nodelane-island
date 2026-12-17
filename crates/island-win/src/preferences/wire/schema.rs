@@ -628,7 +628,8 @@ variants!(
         pages,
         open_from,
         generation,
-        notify
+        notify,
+        initial_page
     },
     PageIndicator { index, count },
     Spacer { min },

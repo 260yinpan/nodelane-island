@@ -15,7 +15,7 @@ pub struct PageChange {
     pub key: Option<Key>,
 }
 
-// 首显映射和回调只在输入时读取，单独修改它们无需重绘或重置页坐标。
+// 首显选项和回调不参与布局比较，单独修改它们无需重绘或重置页坐标。
 fn pager_view<'a>(arbiter: &'a Arbiter, id: &ActivityId, slot: Slot) -> Option<&'a ViewKind> {
     let views = &arbiter.activity(id)?.views.expanded;
     let root = match slot {
@@ -32,8 +32,7 @@ impl<M: TextMeasurer> Stage<M> {
     pub(super) fn opening_page(
         &self,
         targets: &[Target],
-        blob: BlobId,
-        point: Point,
+        open_at: Option<(BlobId, Point)>,
     ) -> Option<u8> {
         let expanded = targets
             .iter()
@@ -43,10 +42,34 @@ impl<M: TextMeasurer> Stage<M> {
         let Owner::Activity(id) = &segment.owner else {
             return None;
         };
-        let ViewKind::Pager { open_from, .. } = pager_view(&self.arbiter, id, pager.path.slot)?
+        let ViewKind::Pager {
+            initial_page,
+            open_from,
+            ..
+        } = pager_view(&self.arbiter, id, pager.path.slot)?
         else {
             return None;
         };
+        // 键盘展开、未命中或目标页已移除时，都从插件指定的页开始。
+        if let Some((blob, point)) = open_at
+            && let Some(key) = self.compact_page(&segment.owner, open_from, blob, point)
+            && let Some(index) = pager
+                .pages
+                .iter()
+                .position(|id| matches!(id, NodeId::Stable(layout::Identity::Key(k)) if k == key))
+        {
+            return Some(index as u8);
+        }
+        Some((*initial_page).min(pager.pages.len() as u8 - 1))
+    }
+
+    fn compact_page<'a>(
+        &self,
+        owner: &Owner,
+        open_from: &'a BTreeMap<Key, Key>,
+        blob: BlobId,
+        point: Point,
+    ) -> Option<&'a Key> {
         if open_from.is_empty() {
             return None;
         }
@@ -56,7 +79,7 @@ impl<M: TextMeasurer> Stage<M> {
         // 只让已映射的显式图元按绘制顺序覆盖命中，环中心的普通文字不挡住环。
         self.content.visit(body, self.reduced, true, |cmd| {
             if cmd.interactive
-                && cmd.owner == &segment.owner
+                && cmd.owner == owner
                 && cmd.path.slot.presentation() == Presentation::Compact
                 && let NodeId::Stable(layout::Identity::Key(key)) = cmd.node
                 && let Some(target) = open_from.get(key)
@@ -78,12 +101,7 @@ impl<M: TextMeasurer> Stage<M> {
                 }
             }
         });
-        let key = page?;
-        pager
-            .pages
-            .iter()
-            .position(|id| matches!(id, NodeId::Stable(layout::Identity::Key(k)) if k == key))
-            .map(|index| index as u8)
+        page
     }
 
     pub(super) fn has_pages(&self) -> bool {
