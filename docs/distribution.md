@@ -19,7 +19,7 @@ Windows 11 与 Windows 10 22H2（Build 19045）共用同一份 x64 安装程序�
 
 覆盖安装、应用内更新和保留用户数据重装不会再次打开选择页。卸载时清空用户数据后再安装，可重新选择。从 ZIP 版迁移时，先在旧版「岛与环境」关闭开机自启并退出，安装后按需在新版重新开启。
 
-安装程序在开始菜单创建「NodeLane Island」快捷方式，为当前用户注册 `.island` 打开方式，尊重已有默认选择。双击本地插件包会打开或前置安装确认页。
+安装程序在开始菜单创建「NodeLane Island」快捷方式。首次安装默认勾选「创建桌面快捷方式」，可取消。已有同名桌面快捷方式时不会覆盖，静默升级也不会补建。安装程序为当前用户注册 `.island` 打开方式，尊重已有默认选择。双击本地插件包会打开或前置安装确认页。
 
 在 Windows「已安装的应用」中选择「NodeLane Island」卸载。**默认和静默卸载保留用户数据**，仅移除程序、快捷方式、应用注册的文件关联和指向本副本的自启项。要重置当前用户的应用数据，勾选「同时清空所有 NodeLane Island 用户数据」并确认卸载。在确认或退出运行中实例的提示处取消，均不会清空数据。
 
@@ -154,7 +154,14 @@ if ($? -and $LASTEXITCODE -eq 0) { & "$target\island.exe" }
 对通过验收的最终 **EXE 安装包和同版正式 ZIP**，在 Windows 上用 Python 3.11+、`cryptography` 40+ 运行下列命令。`$key` 指向发布机上单独保管的应用 Ed25519 原始 32 字节种子文件，私钥不入库、不随产物发布。
 
 ```powershell
-python .\scripts\update-manifest.py --setup .\dist\Island-0.4.6-windows-x64-setup.exe --zip .\dist\Island-0.4.6-windows-x64.zip --key $key --notes '更新说明'
+$notes = @'
+截图和录屏时可隐藏岛，在「岛与环境」中开启。
+减少展开动画的闪烁和抖动，鼠标划过时不易误展开。
+切换窗口或点击岛外时，提醒不再提前消失。
+适配的插件支持在岛上编辑文字、恢复上次浏览的页面，还可显示滚动文字、进度高亮和模糊背景。
+首次安装默认创建桌面快捷方式，可取消。
+'@
+python .\scripts\update-manifest.py --setup .\dist\Island-0.4.7-windows-x64-setup.exe --zip .\dist\Island-0.4.7-windows-x64.zip --key $key --notes $notes
 ```
 
 版本随 workspace 替换。脚本核对文件名、安装包 PE 的 `FileVersion` / `ProductVersion`、大小和[内置公钥](../crates/island/update-key.hex)。ZIP 须通过应用发行签名或 Windows 签名目录校验；脚本在临时目录复用 `switch-package.ps1` 核验版本和逐文件摘要。每份产物分别计算 SHA-256 并用 Ed25519 签名，生成安装包同目录的 `latest.json`。仅发布安装版时可省略 `--zip`，ZIP 客户端不会收到安装包。

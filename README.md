@@ -42,7 +42,7 @@
 
 **系统要求：Windows 11 x64 或 Windows 10 22H2 x64（Build 19045）。** 两者共用同一个安装包。安装仅对当前用户生效，无需管理员权限。
 
-1. 从[官网](https://island.nodelane.net/#get)或 [GitHub Releases](https://github.com/Wy2926/nodelane-island/releases/latest) 下载并运行 `Island-<版本>-windows-x64-setup.exe`。
+1. 从[官网](https://island.nodelane.net/#get)或 [GitHub Releases](https://github.com/Wy2926/nodelane-island/releases/latest) 下载并运行 `Island-<版本>-windows-x64-setup.exe`。首次安装默认勾选「创建桌面快捷方式」，可取消。
 2. 全新安装后首次启动会打开「插件 → 发现」。勾选想用的插件，点击「安装所选」。也可以跳过，稍后再装。
 3. 点击系统托盘的黑白 **N** 打开「NodeLane Island 插件与偏好」。在左侧「插件」下点击已安装的插件，即可进入它的设置。
 

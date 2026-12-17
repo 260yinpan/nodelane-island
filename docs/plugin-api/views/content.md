@@ -22,7 +22,7 @@ local file = ui.text("设计稿 / 冬季作品集 / 海报.pdf", {
 
 ## 单行滚动
 
-开发版的 `ui.text` 可为没有换行符的单行文字设置 `scroll`，与 `transition = "numeric"` 互斥。只有全文超过实际内容宽度时才滚动，不改变字号、布局或命中范围。预览和降低动态效果时按 `truncate` 省略。
+宿主 0.4.7 起，`ui.text` 可为没有换行符的单行文字设置 `scroll`，与 `transition = "numeric"` 互斥。只有全文超过实际内容宽度时才滚动，不改变字号、布局或命中范围。预览和降低动态效果时按 `truncate` 省略。
 
 ```lua
 local file = island.ui.text("设计稿 / 冬季作品集 / 海报.pdf", {
@@ -45,7 +45,7 @@ local file = island.ui.text("设计稿 / 冬季作品集 / 海报.pdf", {
 
 ## 片段着色
 
-开发版允许给每个片段单独设置 `progress`。`reveal = "sweep"`（默认）按比例填色，`"step"` 在进度大于零时为整段填色。填充色 `fill_color` 默认使用当前强调色；没有进度的片段保留原样。片段仍共用排版，可同时设置单行滚动。
+宿主 0.4.7 起，可给每个片段单独设置 `progress`。`reveal = "sweep"`（默认）按比例填色，`"step"` 在进度大于零时为整段填色。填充色 `fill_color` 默认使用当前强调色；没有进度的片段保留原样。片段仍共用排版，可同时设置单行滚动。
 
 ```lua
 local clock = island.clock { position_ms = 0 }
@@ -73,7 +73,7 @@ local expanded = { size = "l", center = ui.text("观测记录"), bottom = ui.scr
 
 ## 正文编辑框
 
-开发版提供 `ui.text_editor(text, opts)`。把它直接放在 Activity 的 M、L 或 XL `expanded.bottom`，与分页器互斥。下面的便签在插件本次运行期间保留正文：
+声明 `@min_host 0.4.7` 后，将 `ui.text_editor(text, opts)` 直接放在 Activity 的 M、L 或 XL `expanded.bottom`，与分页器互斥。下面的便签在插件本次运行期间保留正文：
 
 ```lua
 local ui, note = island.ui
@@ -194,7 +194,7 @@ local cover = island.ui.image("lake.jpg", {
 
 ## 图像资源
 
-开发版的 `ui.image_source(src)` 接受与 `ui.image` 相同的非空源，返回不可变资源，加载失败抛错。适合在取得图片时创建一次，在不同尺寸的图像、备用源、头像组和[全幅背景](canvas.md#全幅背景)中复用。文件随后变更不会影响已有资源。
+宿主 0.4.7 起，`ui.image_source(src)` 接受与 `ui.image` 相同的非空源，返回不可变资源，加载失败抛错。适合在取得图片时创建一次，在不同尺寸的图像、备用源、头像组和[全幅背景](canvas.md#全幅背景)中复用。文件随后变更不会影响已有资源。
 
 ```lua
 local ui = island.ui

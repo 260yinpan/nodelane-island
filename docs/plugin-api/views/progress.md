@@ -4,7 +4,7 @@
 
 ## 时钟快照与进度绑定
 
-开发版中，`island.clock { position_ms = 0, rate = 1 }` 按调用时刻创建不可变时钟快照。`position_ms` 是有限毫秒数；`rate` 为非负有限倍率，默认 `1`，`0` 暂停，`2` 表示两倍速。`clock:now_ms()` 返回当前位置。与按秒显示的 [`p.timeline`](presentation.md#时间轴) 模板不同，这里所有时间都用毫秒。
+宿主 0.4.7 起，`island.clock { position_ms = 0, rate = 1 }` 按调用时刻创建不可变时钟快照。`position_ms` 是有限毫秒数；`rate` 为非负有限倍率，默认 `1`，`0` 暂停，`2` 表示两倍速。`clock:now_ms()` 返回当前位置。与按秒显示的 [`p.timeline`](presentation.md#时间轴) 模板不同，这里所有时间都用毫秒。
 
 ```lua
 local ui = island.ui

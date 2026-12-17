@@ -83,7 +83,7 @@
 ---@class IslandViews
 ---@field compact? { leading?: IslandView, trailing?: IslandView, vertical?: IslandView } # vertical 为侧边正向单视图，缺省回退 minimal、插件图标。
 ---@field minimal? IslandView
----@field expanded? { size?: "s"|"m"|"l"|"xl", leading?: IslandView, trailing?: IslandView, center?: IslandView, bottom?: IslandView, background?: IslandView } # "xl" 仅限 Activity 和 Transient。background 接受画布或单层 zstack，开发版也支持图像。
+---@field expanded? { size?: "s"|"m"|"l"|"xl", leading?: IslandView, trailing?: IslandView, center?: IslandView, bottom?: IslandView, background?: IslandView } # "xl" 仅限 Activity 和 Transient。0.3.0 起 background 接受画布或单层 zstack，0.4.7 起也支持图像。
 
 ---@class IslandReadoutSpec
 ---@field key string # 同一行跨呈现复用，不同行使用不同 Key。
@@ -123,7 +123,7 @@
 ---@field [integer] IslandView
 
 ---@class IslandPager: IslandViewOptions
----@field initial_page? integer # 开发版。首显页码，1 到实际页数，默认 1。展开期间更新只影响下次展开。
+---@field initial_page? integer # 0.4.7 起，首显页码，1 到实际页数，默认 1。展开期间更新只影响下次展开。
 ---@field open_from? table<string,string> # Compact 图元的显式 Key 到页根 Key。展开时命中有效映射优先于 initial_page。
 ---@field on_change? fun(page: integer, key: string|nil) # 0.4.4 起，用户翻页时异步通知目标页码（从 1 开始）和页根 Key。首显、刷新和回弹不触发。
 ---@field [integer] IslandView # 1–8 pages. Give each page a stable key when reordering.
@@ -147,7 +147,7 @@
 ---@field text string
 ---@field color? IslandColor # 仅覆盖本片段的文字颜色。
 ---@field highlight? boolean # 在文字后铺同色浅底，默认关闭。
----@field progress? number|IslandProgressBinding # 0..1；仅有进度的片段参与填色。
+---@field progress? number|IslandProgressBinding # 0.4.7 起，取值 0..1；仅有进度的片段参与填色。
 
 ---@class IslandTextOptions: IslandViewOptions
 ---@field style? IslandTextStyle
@@ -155,7 +155,7 @@
 ---@field color? IslandColor
 ---@field lines? integer # 1–255，默认 1；Compact 和 Minimal 始终单行。
 ---@field truncate? "head"|"middle"|"tail" # 单行省略位置，默认 tail；多行或含换行符按 tail 处理。
----@field scroll? IslandAutoScroll|{progress: number|IslandProgressBinding} # 开发版。单行溢出时自主滚动或按 0..1 定位；不能与 numeric 共用。
+---@field scroll? IslandAutoScroll|{progress: number|IslandProgressBinding} # 0.4.7 起，单行溢出时自主滚动或按 0..1 定位；不能与 numeric 共用。
 ---@field fill_color? IslandColor # 片段进度的填充色，默认使用强调色。
 ---@field reveal? "sweep"|"step" # 默认 sweep 连续填色，step 在进度大于零时整段填色。
 
@@ -317,8 +317,8 @@
 ---@field spacer fun(min?: number, opts?: IslandViewOptions): IslandView
 ---@field text fun(content: string|(string|IslandTextSpan)[], opts?: IslandTextOptions): IslandView # 1–64 个连续片段，按原样拼接为一个 View。
 ---@field scroll_text fun(text: string, opts: IslandScrollTextOptions): IslandView # 0.3.0 起，仅限 Activity 和 Transient 的 M/L/XL expanded.bottom 根节点，与 pager 互斥。
----@field text_editor fun(text: string, opts: IslandTextEditorOptions): IslandView # 开发版。仅限 Activity 的 M/L/XL expanded.bottom 根节点，与 pager 互斥。按 CRLF 计最多 32767 个 UTF-16 单元。
----@field image_source fun(src: IslandImageSource): IslandImageResource # 开发版。同步拷贝，失败抛错。
+---@field text_editor fun(text: string, opts: IslandTextEditorOptions): IslandView # 0.4.7 起，仅限 Activity 的 M/L/XL expanded.bottom 根节点，与 pager 互斥。按 CRLF 计最多 32767 个 UTF-16 单元。
+---@field image_source fun(src: IslandImageSource): IslandImageResource # 0.4.7 起，同步拷贝，失败抛错。
 ---@field image fun(src: IslandImageSource|nil, opts?: IslandImageOptions): IslandView # nil requires a placeholder.
 ---@field avatar_group fun(items: IslandAvatar[], opts?: IslandAvatarGroupOptions): IslandView
 ---@field symbol fun(name: IslandSymbolName, opts?: IslandSymbolOptions): IslandView
@@ -676,7 +676,7 @@ function island.alert(spec) end
 ---@return IslandTransient
 function island.transient(spec) end
 
----开发版。按采样时刻创建不可变时钟快照。重用同一快照不会重置时间基准。
+---0.4.7 起，按采样时刻创建不可变时钟快照。重用同一快照不会重置时间基准。
 ---@param spec {position_ms: number, rate?: number} # rate 为非负倍率，默认 1，0 表示暂停。
 ---@return IslandClock
 function island.clock(spec) end

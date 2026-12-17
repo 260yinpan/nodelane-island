@@ -7,6 +7,7 @@ $source = [IO.File]::ReadAllText("$PSScriptRoot\island.iss")
 $source = $source.Replace('{userappdata}\Island', '{src}\Roaming').Replace('{localappdata}\Island', '{src}\Local')
 # 初始化阶段还没有选择安装目录；用临时目录检查首次安装和保留数据重装的自启策略。
 $source = $source.Replace('"{app}\island.exe"', '"{src}\island.exe"')
+$source = $source.Replace('{autodesktop}', '{src}')
 $links = 'link', 'Local\packages\link'
 
 # 只复用脚本函数，初始化时测试后立即退出。路径均相对临时 EXE，凭据只测目标名，不访问凭据库。
@@ -26,7 +27,9 @@ var
 begin
   Result := False;
   Origin := 'Test-key-' + StringOfChar('a', 64);
-  if PluginTarget(Origin + ':demo:account:1', 'Test-key-')
+  if OfferDesktopIcon
+    and SaveStringToFile(ExpandConstant('{src}\$id.lnk'), 'existing', False) and not OfferDesktopIcon
+    and PluginTarget(Origin + ':demo:account:1', 'Test-key-')
     and not PluginTarget(Origin + ':demo:', 'Test-key-')
     and not PluginTarget('Test-publisher:cli:ed25519', 'Test-key-')
     and not PluginTarget('Test-key-neighbor:cli:slot', 'Test-key-')

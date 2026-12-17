@@ -71,8 +71,12 @@ Name: "{app}\.island-welcome"; Check: FirstInstall
 [Files]
 Source: "{#Payload}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
 
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: checkedonce; Check: OfferDesktopIcon
+
 [Icons]
 Name: "{autoprograms}\{#Product}"; Filename: "{app}\island.exe"
+Name: "{autodesktop}\{#Product}"; Filename: "{app}\island.exe"; Tasks: desktopicon
 
 [Registry]
 ; 只在全新安装时补空缺的自启项。卸载时仍按完整命令核对归属。
@@ -183,6 +187,13 @@ function DefaultAutostart: Boolean;
 begin
   { 与宿主开关一致，Run 的 260 个字符包括命令两端的引号。 }
   Result := FirstInstall and (Length(ExpandConstant('"{app}\island.exe"')) <= 260);
+end;
+
+function OfferDesktopIcon: Boolean;
+begin
+  { 旧版没有任务记录，单靠 checkedonce 仍会在静默升级时补建。已有同名快捷方式不接管。 }
+  Result := (not WizardSilent or not RegKeyExists(HKCU, AppKey))
+    and not FileExists(ExpandConstant('{autodesktop}\{#SetupSetting("AppName")}.lnk'));
 end;
 
 function ValidDestination(Dir: String): Boolean;
