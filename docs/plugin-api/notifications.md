@@ -2,25 +2,56 @@
 
 `@api 1` · `@min_host 0.4.1`。`island.notifications.watch(filter, fn)` 订阅 Windows 通知中心的变化，返回可 `:cancel()` 的句柄。插件自行解析、聚合和发布 [Activity 或 Alert](publication.md)，用户通过 Channel 调整展示方式。
 
+## 选择接收范围
+
+每次 `watch` 只选一种范围。宿主按下表从上到下分配，每个应用的通知只交给一个订阅。插件可以按 `item.source` 分组，自己决定哪些消息值得显示。
+
+| `filter` | 接收范围 |
+| --- | --- |
+| `{source="Example.Mail"}` | 专属适配。精确匹配一个应用标识（AUMID），区分大小写，不接受通配符。可多次订阅 |
+| `{fallback=true}` | 用户为该插件逐项指定、且没有生效专属适配的应用 |
+| `{all=true}`（自 `0.4.7` 起） | 所有剩余应用，包括之后第一次发来通知的应用。无需预先列出 AUMID |
+
+同级按配置键字典序，再按插件内注册顺序。多个全应用订阅中只有一个生效。过滤以**生效的订阅**为准，不等待专属插件的回调结果；即使它没有发布 Alert，也不会再转交通用插件。取消、停用、卸载或换代时重新分配，交接的来源只建基线，不重放历史。
+
+### 直接处理所有应用（`@min_host 0.4.7`）
+
+```lua
+-- 未保存过选择时默认开启。用户可以在插件设置里关闭。
+local live = {}
+island.notifications.watch({all=true, default_enabled=true}, function(batch)
+  for _, id in ipairs(batch.removed) do live[id] = nil end
+  for _, changes in ipairs({batch.added, batch.updated}) do
+    for _, item in ipairs(changes) do
+      -- 这里可以按来源或内容筛选。替换时覆盖同一条记录。
+      live[item.id] = {source=item.source, name=item.app_name or item.source, texts=item.texts}
+    end
+  end
+end)
+```
+
+`batch.sources["*"]` 表示全应用订阅本身的状态，即使通知中心为空也能判断是否就绪。其余键只列出当前由本订阅接收、在通知中心发现的应用。`item.source` 始终是实际 AUMID；`item.app_name` 是可选的 Windows 显示名，可能重复或随系统语言变化，不能用作身份键。
+
 ## 启用来源
 
-Windows 后端为[实验性实现](../adr/0016-system-notifications.md)，对应应用需要使用 Windows 通知中心。插件订阅具体来源后，用户可在「插件 → 已安装」的插件设置里切换「接收 … 的系统通知」。
+Windows 后端为[实验性实现](../adr/0016-system-notifications.md)，对应应用需要使用 Windows 通知中心。用户可在「插件 → 已安装」的插件设置里切换「接收 … 的系统通知」或「接收所有应用的系统通知」。同一插件单独订阅了某个应用时，以该应用的开关为准，关闭后不会从本插件的全应用订阅收到它。
 
-自 `0.4.2` 起，专属适配可用 `watch({source="Example.Mail", default_enabled=true}, fn)` 声明默认接收。省略时默认关闭。`default_enabled` 仅接受布尔值，不能用于 `fallback`。首次修改开关时保存该插件所选的全部来源；之后以用户的列表为准，更新插件也不会重新开启已关闭的来源。
+专属适配（自 `0.4.2` 起）和全应用订阅均可用 `default_enabled=true` 声明默认接收。省略时默认关闭。`default_enabled` 仅接受布尔值，不能用于 `fallback`。首次修改开关时保存该插件所选的全部来源；之后以用户的列表为准，更新插件也不会重新开启已关闭的来源。
 
-通用订阅在 `%APPDATA%\Island\config.toml` 中指定接收的应用标识（AUMID）。用插件的 `island.notifications.key` 完整值替换下面的示例键。开发时可临时调用 `island.log.warn(island.notifications.key)`，在插件诊断中复制。可用 PowerShell `Get-StartApps` 查看已注册应用的 `AppID`。
+也可以在 `%APPDATA%\Island\config.toml` 中配置。`"*"` 只开启 `all`，不会扩大 `source` 或 `fallback` 的范围。`"*-应用ID"` 从 `all` 中排除一个应用，例如 `["*", "*-Example.Calendar"]`。开启全应用时，宿主会把已关闭的单列来源保存为例外。要恢复接收，仍有单列开关时重新打开该开关；插件已取消该订阅时，从列表中删除对应例外。
+
+用插件的 `island.notifications.key` 完整值替换下面的示例键。开发时可临时调用 `island.log.warn(island.notifications.key)`，在插件诊断中复制。可用 PowerShell `Get-StartApps` 查看已注册应用的 `AppID`。
 
 ```toml
 [notification_sources]
 "mail@Island-key-示例摘要" = ["Example.Mail"]
 "general@Island-file-示例摘要" = ["Example.Mail", "Example.Chat"]
+"inbox@Island-key-示例摘要" = ["*"]
 ```
 
-配置保存后生效。将插件的来源设为 `[]` 即全部关闭，删除该插件的键则恢复其默认值。配置不可读时停止分发；列表中的无效项会被忽略，「关于 → 诊断与文件」显示首个错误的行号。键绑定插件 ID 和签名公钥指纹，开发插件绑定入口路径。卸载保留配置，同 ID、同签名重装后沿用；换签或移动开发入口使用独立的设置。此设置只控制宿主分发，插件本身仍是[受信任的进程内代码](../adr/0003-trusted-in-process-plugins.md)。
+假设三者依次订阅了 `source="Example.Mail"`、`fallback=true`、`all=true`，则 `mail` 接收邮件，`general` 只接收 `Example.Chat`，`inbox` 接收其余应用。
 
-- `watch({source="Example.Mail"}, fn)`：精确匹配一个 AUMID，区分大小写，不接受通配符。适配多个应用可多次订阅。
-- `watch({fallback=true}, fn)`：仅接收用户为该插件指定、且没有专属适配的来源。上例中两个插件都运行时，`general` 只接收 `Example.Chat`。
-- 每个来源只交给一个订阅。专属优先；同级按配置键字典序，再按插件内注册顺序。取消、停用、卸载或换代时重新分配。交接不重放已有通知。
+配置保存后生效。将插件的来源设为 `[]` 即全部关闭，删除该插件的键则恢复其默认值。配置不可读时停止分发；列表中的无效项会被忽略，「关于 → 诊断与文件」显示首个错误的行号。键绑定插件 ID 和签名公钥指纹，开发插件绑定入口路径。卸载保留配置，同 ID、同签名重装后沿用；换签或移动开发入口使用独立的设置。此设置只控制宿主分发，插件本身仍是[受信任的进程内代码](../adr/0003-trusted-in-process-plugins.md)。
 
 ## 回调
 
@@ -28,8 +59,8 @@ Windows 后端为[实验性实现](../adr/0016-system-notifications.md)，对应
 
 | 字段 | 内容 |
 | --- | --- |
-| `sources` | 当前匹配的 `{[AUMID] = 状态}`，没有生效来源时为空表。`starting` 建立基线，`ready` 已就绪，`standby` 由其他订阅处理，`denied` Windows 未授权，`unavailable` 监听或读取失败 |
-| `added` | 新增项数组。每项含 `id`、`source`、`group`、`tag`、`texts`、`has_inline_image` 和可选的 `avatar`、`activation`、`activate`。`group` 和 `tag` 缺失时为空串，`texts` 为按原顺序排列的字符串数组，可能为空 |
+| `sources` | 当前匹配的 `{[AUMID] = 状态}`，全应用订阅另含 `"*"`，未开启时为空表。`starting` 建立基线，`ready` 已就绪，`standby` 由其他订阅处理，`denied` Windows 未授权，`unavailable` 监听或读取失败 |
+| `added` | 新增项数组。每项含 `id`、`source`、`group`、`tag`、`texts`、`has_inline_image` 和可选的 `app_name`、`avatar`、`activation`、`activate`。`group` 和 `tag` 缺失时为空串，`texts` 为按原顺序排列的字符串数组，可能为空 |
 | `updated` | 原位替换后的完整项数组。同来源、同组、同非空标签的 `id` 稳定。无标签通知按内容与重数区分，内容变化表现为撤回、再新增 |
 | `removed` | 已离开本订阅的 `id` 数组。包括系统移除、来源交接或失去访问权。用它清理插件持有的状态 |
 

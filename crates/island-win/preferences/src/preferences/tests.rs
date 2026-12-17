@@ -346,6 +346,18 @@ fn pages() {
 }
 
 #[test]
+#[ignore = "私有桌面检查系统通知接收范围"]
+fn notification_settings() {
+    let (prefs, rx) = window(Target::Settings("timer".into()));
+    shot(&prefs, "notification-settings");
+    click(&prefs, 1030., 183.);
+    assert!(rx.try_iter().any(|cmd| matches!(
+        cmd, Command::NotificationSource(1, source, true) if source == "*"
+    )));
+    prefs.shutdown().unwrap();
+}
+
+#[test]
 #[ignore = "私有桌面检查插件列表、详情和侧栏"]
 fn plugins() {
     let gate = Arc::<Mutex<()>>::default();

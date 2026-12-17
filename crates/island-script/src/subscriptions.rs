@@ -87,28 +87,32 @@ impl Subscriptions {
             lua.create_function(move |lua, (options, f): (Table, Function)| {
                 let source = match (
                     options.raw_get::<Value>("source")?,
-                    options.raw_get::<Value>("fallback")?,
+                    crate::ui::flag(&options, "fallback")?.unwrap_or(false),
+                    crate::ui::flag(&options, "all")?.unwrap_or(false),
                 ) {
-                    (Value::String(name), Value::Nil | Value::Boolean(false))
+                    (Value::String(name), false, false)
                         if crate::notifications::valid_source(&name.to_str()?) =>
                     {
                         Some(name.to_str()?.to_string())
                     }
-                    (Value::Nil, Value::Boolean(true)) => None,
+                    (Value::Nil, true, false) => None,
+                    (Value::Nil, false, true) => Some(crate::notifications::ALL.to_owned()),
                     _ => {
                         return Err(mlua::Error::runtime(
-                            "notifications.watch 需要指定 source 或 fallback=true",
+                            "notifications.watch 须从 source、fallback=true 和 all=true 中选一项",
                         ));
                     }
                 };
                 let default_enabled = crate::ui::flag(&options, "default_enabled")?;
-                if source.is_none()
-                    && (default_enabled.is_some()
-                        || options.contains_key("activation_keys")?
+                if source.is_none() && default_enabled.is_some() {
+                    return Err(mlua::Error::runtime("fallback 不能指定 default_enabled"));
+                }
+                if matches!(source.as_deref(), None | Some(crate::notifications::ALL))
+                    && (options.contains_key("activation_keys")?
                         || options.contains_key("activation_origins")?)
                 {
                     return Err(mlua::Error::runtime(
-                        "default_enabled、activation_keys 和 activation_origins 仅用于具体来源",
+                        "activation_keys 和 activation_origins 仅用于具体来源",
                     ));
                 }
                 let list = |key: &str, valid: fn(&str) -> bool| {

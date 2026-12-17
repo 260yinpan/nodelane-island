@@ -44,7 +44,7 @@ island.on("unload", function() check:cancel() end)
 | `island.after(ms, fn)` / `island.every(ms, fn)` | 延迟一次或周期执行。动效由宿主驱动 |
 | [`island.clock {position_ms, rate?}`](views/progress.md#时钟快照与进度绑定) | 0.4.7 起，创建不可变时钟快照；`clock:at(target_ms, fn)` 订阅一次时间节点 |
 | `island.wait(handle, fn)` | 在插件消息泵等待 Win32 内核句柄，如注册表变更事件 |
-| `island.notifications.watch(filter, fn)` | 订阅[指定来源的 Windows 系统通知](notifications.md)，接收状态和合并后的变化 |
+| `island.notifications.watch(filter, fn)` | 订阅[指定或所有应用的 Windows 系统通知](notifications.md)，接收状态和合并后的变化 |
 | `island.log.debug/info/warn/error(...)` | 写带插件 ID 的宿主日志。`print` 等同 `info` |
 
 ## 卸载与交接

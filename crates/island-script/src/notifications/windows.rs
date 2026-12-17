@@ -1,5 +1,5 @@
-//! 实验性 Windows 后端：WNF 只唤醒工作线程，内容来自指定 AUMID 的 WinRT 快照。
-use super::{Activation, Items, Toast, snapshot};
+//! 实验性 Windows 后端：WNF 只唤醒工作线程，通知内容按 AUMID 从 WinRT 快照读取。
+use super::{Activation, Apps, Items, Toast, snapshot};
 use std::{
     collections::BTreeMap,
     ffi::c_void,
@@ -15,7 +15,7 @@ use windows::{
     Data::Xml::Dom::XmlDocument,
     UI::Notifications::{
         Management::{UserNotificationListener, UserNotificationListenerAccessStatus},
-        ToastNotificationManager,
+        NotificationKinds, ToastNotificationManager,
     },
     Win32::{
         Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, GetDriveTypeW},
@@ -268,7 +268,9 @@ fn history(source: &str, filter: &Activation) -> windows::core::Result<Vec<Toast
     Ok(rows)
 }
 
-pub(super) fn read(source: &str, filter: &Activation) -> Result<Items, &'static str> {
+fn authorized<T>(
+    read: impl FnOnce(&UserNotificationListener) -> windows::core::Result<T>,
+) -> Result<T, &'static str> {
     let listener = UserNotificationListener::Current().map_err(|_| "unavailable")?;
     let allowed = || match listener.GetAccessStatus() {
         Ok(UserNotificationListenerAccessStatus::Allowed) => Ok(()),
@@ -276,8 +278,41 @@ pub(super) fn read(source: &str, filter: &Activation) -> Result<Items, &'static 
         Err(_) => Err("unavailable"),
     };
     allowed()?;
-    let rows = history(source, filter);
+    let result = read(&listener);
     // 读取失败也复核：若用户刚撤销系统权限，其他来源的待发内容也应清空。
     allowed()?;
-    rows.map(snapshot).map_err(|_| "unavailable")
+    result.map_err(|_| "unavailable")
+}
+
+pub(super) fn apps() -> Result<Apps, &'static str> {
+    authorized(|listener| {
+        // 全应用订阅只用通知中心发现来源；按来源路由后再读取 XML，保留分组、标签和头像。
+        let entries = listener
+            .GetNotificationsAsync(NotificationKinds::Toast)?
+            .join()?;
+        let mut apps = Apps::new();
+        for i in 0..entries.Size()? {
+            let entry = entries.GetAt(i)?;
+            // 应用可能已卸载，缺失身份的通知不能归给别的应用。
+            let Ok(info) = entry.AppInfo() else { continue };
+            let Ok(id) = info.AppUserModelId() else {
+                continue;
+            };
+            let source = id.to_string_lossy();
+            if super::valid_source(&source) {
+                apps.entry(source).or_insert_with(|| {
+                    info.DisplayInfo()
+                        .and_then(|d| d.DisplayName())
+                        .ok()
+                        .map(|name| name.to_string_lossy())
+                        .filter(|name| !name.is_empty())
+                });
+            }
+        }
+        Ok(apps)
+    })
+}
+
+pub(super) fn read(source: &str, filter: &Activation) -> Result<Items, &'static str> {
+    authorized(|_| history(source, filter)).map(snapshot)
 }

@@ -38,7 +38,13 @@ enum Command {
         reply: Sender<Result<()>>,
     },
     Overrides(Sender<Result<Table>>),
-    NotificationSource(String, String, bool, Vec<String>, Sender<Result<()>>),
+    NotificationSource(
+        String,
+        String,
+        bool,
+        BTreeMap<String, bool>,
+        Sender<Result<()>>,
+    ),
     Policy(Option<String>, Sender<Result<Option<String>>>),
     Scanned,
     Commit(Box<PreferenceDraft>, Sender<Result<Table>>),
@@ -182,7 +188,7 @@ impl ConfigWriter {
         key: String,
         source: String,
         enabled: bool,
-        defaults: Vec<String>,
+        defaults: BTreeMap<String, bool>,
     ) -> Result<()> {
         let (tx, rx) = mpsc::channel();
         self.send(Command::NotificationSource(
@@ -1036,14 +1042,32 @@ fn run(
                 let keys = ["notification_sources".into(), key];
                 let result = update_config(path, |table| {
                     let mut values = match value_at(table, &keys) {
-                        None => defaults.iter().cloned().map(Value::String).collect(),
+                        None => defaults
+                            .iter()
+                            .filter(|(_, on)| **on)
+                            .map(|(s, _)| Value::String(s.clone()))
+                            .collect(),
                         Some(v) => v.as_array().context("通知来源应为数组")?.clone(),
                     };
-                    values.retain(|v| v.as_str() != Some(&source));
+                    let exception = format!("*-{source}");
+                    values
+                        .retain(|v| v.as_str() != Some(&source) && v.as_str() != Some(&exception));
                     if enabled {
                         values.push(Value::String(source.clone()));
                     }
-                    // 关闭最后一项也要写空数组，删键会在下次扫描时恢复插件默认值。
+                    // 开启全应用时记录单列开关的例外，避免插件升级移除专属订阅后重新收到已关闭的来源。
+                    if values.iter().any(|v| v.as_str() == Some("*")) {
+                        for name in defaults.keys() {
+                            let exception = format!("*-{name}");
+                            if !values
+                                .iter()
+                                .any(|v| v.as_str() == Some(name) || v.as_str() == Some(&exception))
+                            {
+                                values.push(Value::String(exception));
+                            }
+                        }
+                    }
+                    // 关闭最后一项也要保留数组及已有例外，删键会恢复插件默认值。
                     apply(table, &keys, Some(&Value::Array(values))).map(drop)
                 });
                 let _ = reply.send(result.map(drop));

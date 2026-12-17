@@ -115,7 +115,14 @@ impl Runtime {
             plugin.spec.notification_key(),
             source,
             enabled,
-            plugin.notification_defaults,
+            plugin
+                .notification_sources
+                .into_keys()
+                .map(|s| {
+                    let default = plugin.notification_defaults.contains(&s);
+                    (s, default)
+                })
+                .collect(),
         )?;
         self.supervisor.refresh_preferences();
         Ok(())

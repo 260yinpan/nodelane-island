@@ -436,11 +436,15 @@ impl Pump<'_> {
                 return Flow::Break(());
             }
             if let Some(f) = self.subs.callback(id)
-                && let Some(batch) = state.notifications.take((state.handle, id))
+                && let Some((batch, next)) = state.notifications.pending((state.handle, id))
             {
                 // 插件可能用通知正文抛错；原生异常仍走停代路径。
                 self.worker.call(|| {
-                    match f.call(batch.table(self.lua, &self.publications.user_action)?) {
+                    let table = batch.table(self.lua, &self.publications.user_action)?;
+                    if !state.notifications.accept((state.handle, id), next) {
+                        return Ok(());
+                    }
+                    match f.call(table) {
                         Err(e) if !native_exception(&e) => {
                             Err(mlua::Error::runtime("系统通知回调失败"))
                         }

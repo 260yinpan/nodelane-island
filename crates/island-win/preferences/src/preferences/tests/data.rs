@@ -673,7 +673,11 @@ pub fn catalog() -> Snapshot {
             settings: schema.defaults(),
             schema,
             secrets: Default::default(),
-            notification_sources: Default::default(),
+            notification_sources: if id == "timer" {
+                [("*".into(), false), ("Example.Mail".into(), true)].into()
+            } else {
+                Default::default()
+            },
             reported_priority: Some(90 - i as u8 * 10),
             activities: vec![Activity {
                 id: "live".into(),

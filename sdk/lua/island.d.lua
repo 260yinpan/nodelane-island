@@ -414,6 +414,7 @@
 ---@class IslandNotification
 ---@field id string # 不透明标识；同来源、同组、同标签替换时保持不变。
 ---@field source string # 应用 AUMID
+---@field app_name? string # 0.4.7；all 订阅可用的 Windows 应用显示名。按 source 区分应用。
 ---@field group string # 未分组时为空串
 ---@field tag string # 无标签时为空串
 ---@field texts string[] # 按 Windows 提供的顺序，可能为空
@@ -423,12 +424,13 @@
 ---@field activate? fun(): true|nil # 0.4.2；在岛上控件或提醒本体的操作回调内请求原通知的主操作。Windows 接受请求时返回 true。
 
 ---@class IslandNotificationBatch
----@field sources table<string, IslandNotificationStatus> # 当前匹配的来源；空表表示未配置或已撤销。
+---@field sources table<string, IslandNotificationStatus> # 当前匹配的来源；all 订阅另含 "*" 状态。空表表示未开启。
 ---@field added IslandNotification[]
 ---@field updated IslandNotification[]
 ---@field removed string[] # 已退出本订阅的 id，不含正文。
 
----@alias IslandNotificationFilter {source: string, default_enabled?: boolean, activation_keys?: string[], activation_origins?: string[]}|{fallback: true}
+---source 专属优先，fallback 接收用户点名的剩余应用，all（0.4.7）接收其余所有应用。默认关闭。
+---@alias IslandNotificationFilter {source: string, default_enabled?: boolean, activation_keys?: string[], activation_origins?: string[]}|{fallback: true}|{all: true, default_enabled?: boolean}
 
 ---@class IslandNotifications
 ---@field key string # 配置 notification_sources 用的插件身份键

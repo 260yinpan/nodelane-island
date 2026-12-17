@@ -54,6 +54,9 @@ fn notification_grants_are_origin_bound_and_callback_failures_are_private() {
         local n = island.notifications
         assert(n.key:match("^test@Island%-file%-"))
         for _, opts in ipairs({{}, {source="*"}, {source="App",fallback=true},
+                              {all="yes"}, {all=false}, {all=true,source="App"}, {all=true,fallback=true},
+                              {all=true,activation_keys={"kind"}}, {all=true,activation_origins={"app://open"}},
+                              {all=true,default_enabled=1},
                               {fallback=true,default_enabled=true}, {source="App",default_enabled="no"},
                               {fallback=true,activation_keys={"type"}}, {source="App",activation_keys={"*"}},
                               {fallback=true,activation_origins={}}, {source="App",activation_origins={"https://open"}},
@@ -67,6 +70,11 @@ fn notification_grants_are_origin_bound_and_callback_failures_are_private() {
             error("sensitive text")
         end)
         sibling = n.watch({source="App"}, function() publish("late") end)
+        local all
+        all = n.watch({all=true}, function(batch)
+            assert(next(batch.sources) == nil)
+            all:cancel()
+        end)
         n.watch({fallback=true}, function(batch)
             assert(next(batch.sources) == nil)
             assert(#batch.added + #batch.updated + #batch.removed == 0)
@@ -89,6 +97,53 @@ fn notification_grants_are_origin_bound_and_callback_failures_are_private() {
     assert_eq!(info.recent_log.len(), 1);
     assert!(info.recent_log[0].message.contains("系统通知回调失败"));
     assert!(!info.recent_log[0].message.contains("sensitive text"));
+    assert!(info.notification_sources.is_empty());
+}
+
+#[test]
+fn notification_all_respects_saved_opt_out_and_does_not_expand_other_filters() {
+    let f = Fixture::new();
+    plugin(
+        &f,
+        r#"
+        local n = island.notifications
+        n.watch({all=true,default_enabled=true}, function(batch)
+            assert(next(batch.sources) == nil)
+            publish("off")
+        end)
+    "#,
+    );
+    let key = discover(&f.dir).unwrap().plugins[0].notification_key();
+    let config = f.dir.join("config.toml");
+    fs::write(&config, format!("[notification_sources]\n\"{key}\"=[]")).unwrap();
+    let host = f.start();
+    assert_eq!(text(&host), "off");
+    let diagnostics = host.diagnostics();
+    assert_eq!(diagnostics.plugins[0].notification_defaults, ["*"]);
+    assert!(!diagnostics.plugins[0].notification_sources["*"]);
+    drop(host);
+
+    plugin(
+        &f,
+        r#"
+        local function check(batch)
+            assert(next(batch.sources) == nil)
+            publish("limited")
+        end
+        island.notifications.watch({source="App",default_enabled=true}, check)
+        island.notifications.watch({fallback=true}, check)
+    "#,
+    );
+    fs::write(
+        &config,
+        format!("[notification_sources]\n\"{key}\"=['*','*-App']"),
+    )
+    .unwrap();
+    let host = f.start();
+    assert_eq!(text(&host), "limited");
+    let diagnostics = host.diagnostics();
+    assert_eq!(diagnostics.globals.notification_error_line, None);
+    assert!(!diagnostics.plugins[0].notification_sources["App"]);
 }
 
 #[test]

@@ -123,7 +123,17 @@ impl Panel {
         }
         if let Some(generation) = plugin.generation {
             for (source, &enabled) in &plugin.notification_sources {
-                let label = format!("接收 {source} 的系统通知");
+                let (label, description) = if source == "*" {
+                    (
+                        "接收所有应用的系统通知".to_owned(),
+                        "允许插件读取新通知的标题和内容。已由专属插件或指定订阅接收的通知会自动跳过。",
+                    )
+                } else {
+                    (
+                        format!("接收 {source} 的系统通知"),
+                        "允许插件读取新通知的标题和内容。请在应用中开启 Windows 通知。",
+                    )
+                };
                 let source = source.clone();
                 let switch = toggle(
                     key(("notification", generation, &source)),
@@ -137,12 +147,7 @@ impl Panel {
                         )
                     }),
                 );
-                body = body.child(group(c).child(setting(
-                    c,
-                    label,
-                    Some("允许插件读取新通知的标题和内容。请在应用中开启 Windows 通知。"),
-                    switch,
-                )));
+                body = body.child(group(c).child(setting(c, label, Some(description), switch)));
             }
         }
         if let Some(session) = session.filter(|_| !tabs.is_empty()) {

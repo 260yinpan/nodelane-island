@@ -231,10 +231,12 @@ impl Config {
                 continue;
             };
             for name in names {
-                if let Some(s) = name
-                    .as_str()
-                    .filter(|s| crate::notifications::valid_source(s))
-                {
+                if let Some(s) = name.as_str().filter(|s| {
+                    *s == crate::notifications::ALL
+                        || crate::notifications::valid_source(
+                            s.strip_prefix(crate::notifications::EXCEPT).unwrap_or(s),
+                        )
+                }) {
                     sources.insert(s.into());
                 } else {
                     first_error.get_or_insert_with(|| line(value));

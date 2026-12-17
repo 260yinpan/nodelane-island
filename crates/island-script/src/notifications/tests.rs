@@ -25,17 +25,33 @@ fn row(tag: &str, text: &str) -> Toast {
 
 const GENERIC: Id = (1, 0);
 const EXACT: Id = (2, 0);
+const UNIVERSAL: Id = (3, 0);
 
-fn routed() -> Arc<Hub> {
-    let hub = Arc::new(Hub::default());
-    let watch = |key: &str, source: Option<&str>| Watch {
+impl Hub {
+    fn take(&self, id: Id) -> Option<Batch> {
+        let (batch, next) = self.pending(id)?;
+        assert!(self.accept(id, next));
+        Some(batch)
+    }
+
+    fn scan(&self, read: impl Fn(&str, &Activation) -> Result<Items, &'static str>) -> bool {
+        self.scan_with(|| panic!("按来源订阅不应枚举通知中心"), read)
+    }
+}
+
+fn watch(key: &str, source: Option<&str>) -> Watch {
+    Watch {
         generation: Weak::new(),
         key: key.into(),
         source: source.map(String::from),
         default_enabled: false,
         activation: Arc::default(),
         seen: None,
-    };
+    }
+}
+
+fn routed() -> Arc<Hub> {
+    let hub = Arc::new(Hub::default());
     {
         // 用固定的合并信号代替后台线程，任何自动化测试都不读桌面通知。
         let mut r = hub.0.lock().unwrap();
@@ -51,6 +67,203 @@ fn routed() -> Arc<Hub> {
         .into(),
     ));
     hub
+}
+
+fn apps(sources: &[&str]) -> Apps {
+    sources
+        .iter()
+        .map(|s| (s.to_string(), Some(format!("{s} Name"))))
+        .collect()
+}
+
+fn message(source: &str, text: &str) -> Items {
+    snapshot(vec![Toast {
+        source: source.into(),
+        ..row("tag", text)
+    }])
+}
+
+#[test]
+fn all_discovers_first_messages_and_only_rebaselines_handed_over_sources() {
+    let hub = routed();
+    {
+        let mut r = hub.0.lock().unwrap();
+        let mut all = watch("c", Some(ALL));
+        all.default_enabled = true;
+        r.watches.insert(UNIVERSAL, all);
+        hub.route(&mut r);
+    }
+    let scan = |sources: &[&str], text| {
+        let mut read = BTreeSet::new();
+        hub.scan_with(
+            || Ok(apps(sources)),
+            |source, _| {
+                assert!(source != ALL && read.insert(source.to_owned()));
+                Ok(message(source, text))
+            },
+        );
+    };
+    scan(&["App", "Other", "Old"], "history");
+    let first = hub.take(UNIVERSAL).unwrap();
+    assert!(first.added.is_empty());
+    assert_eq!(
+        first.sources,
+        [(ALL.into(), "ready"), ("Old".into(), "ready")].into()
+    );
+    // 枚举刚结束时 App 才送到，专属已读到它，全应用还没有发现这个来源。
+    scan(&["Other", "Old", "New"], "new");
+    assert_eq!(hub.take(EXACT).unwrap().added[0].1.source, "App");
+    assert_eq!(hub.take(GENERIC).unwrap().added[0].1.source, "Other");
+    let batch = hub.take(UNIVERSAL).unwrap();
+    assert_eq!(batch.added.len(), 2);
+    let lua = Lua::new();
+    let added = batch
+        .table(&lua, &Rc::default())
+        .unwrap()
+        .get::<Table>("added")
+        .unwrap();
+    lua.load(
+        r#"
+        local items = ...
+        for _, item in ipairs(items) do
+            assert(item.source == "Old" or item.source == "New")
+            assert(item.app_name == item.source .. " Name")
+            assert(item.texts[1] == "new")
+        end
+    "#,
+    )
+    .call::<()>(added)
+    .unwrap();
+
+    // 撤掉专属和点名订阅，全应用接手时原有两项保持可见。
+    hub.configure(Some(Grants::new()));
+    let sources = ["App", "Other", "Old", "New"];
+    scan(&sources, "new");
+    let transfer = hub.take(UNIVERSAL).unwrap();
+    assert!(
+        transfer.added.is_empty() && transfer.updated.is_empty() && transfer.removed.is_empty()
+    );
+    scan(&sources, "edit");
+    let edit = hub.take(UNIVERSAL).unwrap();
+    assert_eq!((edit.added.len(), edit.updated.len()), (2, 2));
+    let app = edit
+        .added
+        .iter()
+        .find(|(_, row, _)| row.source == "App")
+        .unwrap()
+        .0
+        .clone();
+    hub.configure(Some([("b".into(), BTreeSet::from(["App".into()]))].into()));
+    assert_eq!(hub.take(UNIVERSAL).unwrap().removed, [app]);
+    scan(&["App"], "edit");
+    assert!(hub.take(EXACT).unwrap().added.is_empty());
+    assert_eq!(hub.take(UNIVERSAL).unwrap().removed.len(), 3);
+}
+
+#[test]
+fn all_selection_is_separate_from_named_sources_and_recovers_without_replay() {
+    let hub = routed();
+    {
+        let mut r = hub.0.lock().unwrap();
+        r.watches.insert(UNIVERSAL, watch("c", Some(ALL)));
+        r.watches.insert((3, 1), watch("c", Some("Private")));
+        r.watches.insert((3, 2), watch("c", None));
+        r.watches.insert((4, 0), watch("d", Some(ALL)));
+    }
+    hub.configure(Some(
+        [
+            ("c".into(), BTreeSet::from([ALL.into(), "*-Private".into()])),
+            ("d".into(), BTreeSet::from([ALL.into()])),
+        ]
+        .into(),
+    ));
+    assert!(hub.take((3, 2)).unwrap().sources.is_empty());
+    assert_eq!(hub.take((4, 0)).unwrap().sources[ALL], "standby");
+    let scan = |text| {
+        hub.scan_with(
+            || Ok(apps(&["App", "Private"])),
+            |source, _| {
+                assert_eq!(source, "App");
+                Ok(message(source, text))
+            },
+        )
+    };
+    scan("history");
+    scan("new");
+    let id = hub.take(UNIVERSAL).unwrap().added[0].0.clone();
+    assert_eq!(
+        hub.choices(3).0,
+        [(ALL.into(), true), ("Private".into(), false)].into()
+    );
+    hub.remove(3, Some(1));
+    scan("new");
+    assert!(hub.take(UNIVERSAL).is_none());
+    for error in ["unavailable", "denied"] {
+        hub.scan_with(|| Err(error), |_, _| unreachable!());
+        let failed = hub.take(UNIVERSAL).unwrap();
+        assert_eq!(failed.sources, [(ALL.into(), error)].into());
+        assert_eq!(failed.removed, std::slice::from_ref(&id));
+        scan("new");
+        assert!(hub.take(UNIVERSAL).unwrap().added.is_empty());
+        scan("changed");
+        assert_eq!(hub.take(UNIVERSAL).unwrap().added.len(), 1);
+    }
+    hub.remove(3, None);
+    assert_eq!(
+        hub.take((4, 0)).unwrap().sources,
+        [(ALL.into(), "starting")].into()
+    );
+    hub.scan_with(
+        || {
+            hub.configure(Some([("d".into(), BTreeSet::new())].into()));
+            Ok(apps(&["late"]))
+        },
+        |_, _| unreachable!(),
+    );
+    assert!(hub.take((4, 0)).unwrap().sources.is_empty());
+    assert!(!hub.choices(4).0[ALL]);
+    assert!(!hub.scan(|_, _| unreachable!()));
+}
+
+#[test]
+fn a_new_per_app_switch_revokes_an_inflight_first_message() {
+    let hub = routed();
+    hub.0
+        .lock()
+        .unwrap()
+        .watches
+        .insert(UNIVERSAL, watch("c", Some(ALL)));
+    hub.configure(Some([("c".into(), BTreeSet::from([ALL.into()]))].into()));
+    hub.scan_with(|| Ok(Apps::new()), |_, _| unreachable!());
+    assert_eq!(hub.take(UNIVERSAL).unwrap().sources[ALL], "ready");
+    let discover = || Ok(apps(&["New"]));
+    hub.scan_with(discover, |source, _| {
+        let mut r = hub.0.lock().unwrap();
+        r.watches.insert((3, 1), watch("c", Some("New")));
+        hub.route(&mut r);
+        Ok(message(source, "pending"))
+    });
+    assert!(hub.take(UNIVERSAL).is_none());
+    hub.scan_with(discover, |_, _| unreachable!());
+    assert!(hub.take(UNIVERSAL).is_none());
+
+    // 构造回调参数时专属接手，未交给 Lua 的批次不能把其他来源也标记成已消费。
+    hub.scan_with(|| Ok(apps(&["App", "Other"])), |s, _| Ok(message(s, "new")));
+    let (pending, next) = hub.pending(UNIVERSAL).unwrap();
+    assert_eq!(pending.added.len(), 2);
+    drop(pending);
+    hub.configure(Some(
+        [
+            ("c".into(), BTreeSet::from([ALL.into()])),
+            ("b".into(), BTreeSet::from(["App".into()])),
+        ]
+        .into(),
+    ));
+    assert!(!hub.accept(UNIVERSAL, next));
+    let actual = hub.take(UNIVERSAL).unwrap();
+    assert_eq!(actual.added.len(), 1);
+    assert_eq!(actual.added[0].1.source, "Other");
+    assert!(actual.removed.is_empty());
 }
 
 #[test]

@@ -447,7 +447,7 @@ fn notification_grants_never_replay_an_old_source_list() -> Result<()> {
             "p".into(),
             "Mail".into(),
             on,
-            vec!["Mail".into(), "Chat".into()],
+            [("Chat".into(), true), ("Mail".into(), true)].into(),
         )
     };
     toggle(false)?;
@@ -465,10 +465,30 @@ fn notification_grants_never_replay_an_old_source_list() -> Result<()> {
     assert!(!writer.flush()?);
     toggle(true)?;
     toggle(false)?;
-    let saved: Table = fs::read_to_string(path)?.parse()?;
+    let saved: Table = fs::read_to_string(&path)?.parse()?;
     assert_eq!(
         saved["notification_sources"]["p"],
         Value::from(vec!["News"])
+    );
+    let toggle_mixed = |source: &str, enabled| {
+        writer.notification_source(
+            "p".into(),
+            source.into(),
+            enabled,
+            [("Mail".into(), false), ("*".into(), false)].into(),
+        )
+    };
+    toggle_mixed("*", true)?;
+    let saved: Table = fs::read_to_string(&path)?.parse()?;
+    assert_eq!(
+        saved["notification_sources"]["p"],
+        Value::from(vec!["News", "*", "*-Mail"])
+    );
+    toggle_mixed("Mail", true)?;
+    let saved: Table = fs::read_to_string(path)?.parse()?;
+    assert_eq!(
+        saved["notification_sources"]["p"],
+        Value::from(vec!["News", "*", "Mail"])
     );
     Ok(())
 }

@@ -165,7 +165,7 @@ core 的 Arbiter 根据发布内容、待阅记录、Channel 策略、Detached �
 
 | 路径 | 内容 |
 |---|---|
-| `%APPDATA%\Island\config.toml` | 全局设置、顶层 [plugin_sources](design/updates-and-store.md#插件商店)（缺省预填官方源，接受空数组）、[notification_sources](plugin-api/notifications.md)（缺省用具体来源声明的默认值，空数组关闭）、`[plugins.<id>]`（`enabled`/`priority`）、`[plugins.<id>.channels.<channel>]` Channel 策略覆盖与 `[plugins.<id>.settings]` 设置覆盖 |
+| `%APPDATA%\Island\config.toml` | 全局设置、顶层 [plugin_sources](design/updates-and-store.md#插件商店)（缺省预填官方源，接受空数组）、[notification_sources](plugin-api/notifications.md)（缺省用订阅声明的默认值，`"*"` 开启全应用订阅，空数组关闭）、`[plugins.<id>]`（`enabled`/`priority`）、`[plugins.<id>.channels.<channel>]` Channel 策略覆盖与 `[plugins.<id>.settings]` 设置覆盖 |
 | `island.exe` 同级 `plugins\` | 发行方通过 `-Plugins` 选配的 `.island`，只用于初次导入 |
 | `%LOCALAPPDATA%\Island\packages\` | 受管插件文件与安装记录 `index.toml`。仅 `current` 保存签名公钥；卸载后记录只保留 ID 标记、代次和退役清单 |
 | `%LOCALAPPDATA%\Island\updates\` | 用户主动下载并校验的[宿主更新包](design/updates-and-store.md#应用升级)及 ZIP 更新程序运行副本，更新完成后可删除 |
