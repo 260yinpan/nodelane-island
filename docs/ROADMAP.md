@@ -57,7 +57,7 @@
 ## Phase 5 — 分发
 
 - 首发 [Windows x64 ZIP](distribution.md)：带版本及签名的宿主、动态 LuaJIT、VC++ 运行库、第三方许可和完整性清单。默认不带插件，可通过 `-Plugins` 附带本地签名包。整包升级或回退，用户数据单独保留。
-- [插件商店](design/updates-and-store.md#插件安装与更新)与[发布 CLI](design/plugin-publishing.md#打包与发布)：启动检查、逐项或批量更新，可开启同签自动更新。与双击本地包导入共用安装流程，原子替换安装记录后立即热重载。
+- [插件商店](design/updates-and-store.md#插件安装与更新)与[发布 CLI](design/plugin-publishing.md#打包与发布)：启动时默认同签自动更新，支持逐项或批量更新。与双击本地包导入共用安装流程，原子替换安装记录后立即热重载。
 
 退出条件：在干净 Windows 11 和 Windows 10 22H2 环境中通过签名与完整性校验、加载全部随包组件、升级与回退演练，并完成[桌面验收](qa-checklist.md)。
 

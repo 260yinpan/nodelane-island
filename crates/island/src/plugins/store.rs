@@ -9,7 +9,7 @@ use crate::config_writer::{ConfigEdit, ConfigWriter};
 use anyhow::{Context, Result, ensure};
 use island::feed::{self, Feed};
 use island_core::{
-    prefs::store::{Action, Catalog, Item, Source, Status},
+    prefs::store::{Action, Catalog, DEFAULT_AUTO_UPDATE, Item, Source, Status},
     view::DecodedImage,
 };
 use island_script::{
@@ -257,7 +257,7 @@ impl State {
             cache: root.with_file_name("store-cache"),
             root,
             sources: vec![],
-            auto_update: Some(false),
+            auto_update: Some(DEFAULT_AUTO_UPDATE),
             origins: BTreeMap::new(),
             records: BTreeMap::new(),
             query: None,
@@ -756,7 +756,7 @@ impl State {
             Action::AutoUpdate(enabled) => {
                 self.config.submit(vec![ConfigEdit::new(
                     &[source::AUTO_UPDATE],
-                    Some(&false.into()),
+                    Some(&DEFAULT_AUTO_UPDATE.into()),
                     Some(&enabled.into()),
                 )])?;
                 self.config.flush()?;

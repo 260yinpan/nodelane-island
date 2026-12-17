@@ -1,4 +1,4 @@
-use super::{Command, Panel, Target, panel::Page, sources::Sources, ui::*};
+use super::{Command, Panel, panel::Page, sources::Sources, ui::*};
 use gpui::{prelude::*, *};
 use gpui_component::{
     Disableable,
@@ -12,6 +12,7 @@ use island_core::prefs::{
     store::{Action, Item, Source, Status},
     window::Plugin,
 };
+use std::sync::Arc;
 
 const INSTALLED: usize = 0;
 const DISCOVER: usize = 1;
@@ -820,7 +821,7 @@ impl Panel {
             Status::Busy => button("installing", "处理中…").disabled(true),
             Status::Incompatible => button("incompatible", "不兼容").disabled(true),
             Status::Installed if self.market.tab == DISCOVER => {
-                let target = Target::Settings(item.id.as_str().into());
+                let id: Arc<str> = item.id.as_str().into();
                 let trigger = self
                     .plugin_focus
                     .as_ref()
@@ -832,8 +833,7 @@ impl Panel {
                     .when_some(trigger, |b, (_, f)| b.track_focus(f))
                     .on_click(cx.listener(move |p, _, w, cx| {
                         cx.stop_propagation();
-                        p.target = Some(target.clone());
-                        p.route_target(w, cx);
+                        p.go_settings(id.clone(), None, w, cx);
                     }))
             }
             Status::Installed => button("installed", "已安装").disabled(true),

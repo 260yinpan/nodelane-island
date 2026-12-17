@@ -154,7 +154,7 @@ if ($? -and $LASTEXITCODE -eq 0) { & "$target\island.exe" }
 对通过验收的最终 **EXE 安装包和同版正式 ZIP**，在 Windows 上用 Python 3.11+、`cryptography` 40+ 运行下列命令。`$key` 指向发布机上单独保管的应用 Ed25519 原始 32 字节种子文件，私钥不入库、不随产物发布。
 
 ```powershell
-python .\scripts\update-manifest.py --setup .\dist\Island-0.4.5-windows-x64-setup.exe --zip .\dist\Island-0.4.5-windows-x64.zip --key $key --notes '更新说明'
+python .\scripts\update-manifest.py --setup .\dist\Island-0.4.6-windows-x64-setup.exe --zip .\dist\Island-0.4.6-windows-x64.zip --key $key --notes '更新说明'
 ```
 
 版本随 workspace 替换。脚本核对文件名、安装包 PE 的 `FileVersion` / `ProductVersion`、大小和[内置公钥](../crates/island/update-key.hex)。ZIP 须通过应用发行签名或 Windows 签名目录校验；脚本在临时目录复用 `switch-package.ps1` 核验版本和逐文件摘要。每份产物分别计算 SHA-256 并用 Ed25519 签名，生成安装包同目录的 `latest.json`。仅发布安装版时可省略 `--zip`，ZIP 客户端不会收到安装包。

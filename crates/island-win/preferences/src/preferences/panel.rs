@@ -42,7 +42,8 @@ impl Page {
 
 pub(super) struct Panel {
     pub service: Service,
-    pub target: Option<Target>,
+    // 直达可能等待插件回执，菜单焦点跟随这一次请求一起替换或取消。
+    pub target: Option<(Target, Option<FocusHandle>)>,
     ready: bool,
     pub detail: Option<Detail>,
     pub plugin_focus: Option<(Arc<str>, FocusHandle)>,
@@ -62,6 +63,7 @@ pub(super) struct Panel {
     pub reduced: bool,
     pub focus: FocusHandle,
     pub scroll: ScrollHandle,
+    pub plugin_scroll: ScrollHandle,
     visible_channels: Vec<ChannelId>,
     visible_icons: Vec<(String, String)>,
     pub submitted: HashSet<u64>,
@@ -124,7 +126,7 @@ impl Panel {
         Self {
             service,
             snapshot: Arc::default(),
-            target: Some(target),
+            target: Some((target, None)),
             ready: false,
             detail: None,
             plugin_focus: None,
@@ -143,6 +145,7 @@ impl Panel {
             page: Page::Overview,
             focus,
             scroll: ScrollHandle::new(),
+            plugin_scroll: ScrollHandle::new(),
             visible_channels: Vec::new(),
             visible_icons: Vec::new(),
             submitted: HashSet::new(),
@@ -398,7 +401,7 @@ impl Panel {
                 cx.notify();
             }
             if target != Target::Home {
-                self.target = Some(target);
+                self.target = Some((target, None));
             }
         }
         if let Some((serial, next, images)) = self.service.take() {
@@ -580,20 +583,52 @@ impl Panel {
         }
     }
 
-    fn navigation(&self, compact: bool, width: Pixels, cx: &Context<Self>) -> Div {
+    fn navigation(
+        &self,
+        compact: bool,
+        width: Pixels,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let c = self.colors;
+        let item = |button: Button, selected: bool, height: Pixels| {
+            let button = focus_target(button)
+                .ghost()
+                .disabled(self.leaving.is_some() || self.installing())
+                .toggled(selected)
+                .w_full()
+                .h(height)
+                .px(if compact { Pixels::ZERO } else { space::MD });
+            div()
+                .relative()
+                .flex_shrink_0()
+                .rounded(radius::ITEM)
+                .child(button)
+                .when(selected, |d| {
+                    d.bg(c.pressed).child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top((height - layout::NAV_MARK.height) * 0.5)
+                            .h(layout::NAV_MARK.height)
+                            .w(layout::NAV_MARK.width)
+                            .rounded_full()
+                            .bg(c.accent),
+                    )
+                })
+        };
         let mut nav = column()
             .gap(space::XS)
             .w(width)
             .h_full()
             .flex_shrink_0()
-            .pt(space::LG)
+            .py(space::LG)
             .px(space::SM)
             .bg(c.nav)
             .border_r(stroke::LINE)
             .border_color(c.line);
         for (page, label, glyph) in Page::ALL {
-            let selected = page == self.page;
+            let selected = page == self.page && self.detail.is_none();
             let content = row()
                 .w_full()
                 .gap(space::MD)
@@ -605,35 +640,59 @@ impl Panel {
                 .when(!compact && page == Page::Plugins, |d| {
                     d.child(caption(c, self.snapshot.plugins.len().to_string()))
                 });
-            let item = Button::new(label)
-                .ghost()
-                .disabled(self.leaving.is_some() || self.installing())
-                .toggled(selected)
+            let button = Button::new(label)
                 .accessibility_label(label)
-                .w_full()
-                .h(layout::NAV_ITEM)
-                .px(if compact { Pixels::ZERO } else { space::MD })
                 .when(compact, |b| b.tooltip(label))
                 .child(content)
                 .on_click(cx.listener(move |p, _, w, cx| p.navigate(page, w, cx)));
+            nav = nav.child(item(button, selected, layout::NAV_ITEM));
+
+            let plugins = &self.snapshot.plugins;
+            if page != Page::Plugins || plugins.is_empty() {
+                continue;
+            }
+            let mut list = column().gap(space::XS);
+            for plugin in plugins.iter() {
+                let id = plugin.id.clone();
+                let selected = self.detail.as_ref().is_some_and(|d| d.id == id);
+                let content = row()
+                    .w_full()
+                    .when(compact, |d| d.justify_center())
+                    .child(tile_icon(
+                        c,
+                        &id,
+                        plugin.icon.as_ref(),
+                        plugin.image.as_deref().and_then(|i| self.images.get(i)),
+                        space::XL,
+                    ))
+                    .when(!compact, |d| {
+                        d.child(div().min_w_0().truncate().child(plugin.name.clone()))
+                    });
+                let key = key(("nav-plugin", &id));
+                let focus = w
+                    .use_keyed_state(key, cx, |_, cx| cx.focus_handle())
+                    .read(cx)
+                    .clone();
+                let button = Button::new(key)
+                    .track_focus(&focus)
+                    .accessibility_label(format!("打开 {} 的设置", plugin.name))
+                    .tooltip(plugin.name.clone())
+                    .child(content)
+                    .on_click(cx.listener(move |p, _, w, cx| {
+                        p.go_settings(id.clone(), Some(focus.clone()), w, cx);
+                    }));
+                list = list.child(item(button, selected, control::HEIGHT));
+            }
+            // 只有二级菜单收缩、滚动，插件再多也能直接访问后面的一级入口。
+            let height = (control::HEIGHT + space::XS) * plugins.len() - space::XS;
             nav = nav.child(
-                div()
-                    .relative()
-                    .rounded(radius::ITEM)
-                    .when(selected, |d| d.bg(c.pressed))
-                    .child(item)
-                    .when(selected, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .top((layout::NAV_ITEM - layout::NAV_MARK.height) * 0.5)
-                                .h(layout::NAV_MARK.height)
-                                .w(layout::NAV_MARK.width)
-                                .rounded_full()
-                                .bg(c.accent),
-                        )
-                    }),
+                viewport("plugin-nav", &self.plugin_scroll, list)
+                    .flex_initial()
+                    .h(height)
+                    .when(!compact, |d| d.ml(space::XL))
+                    .id("plugin-submenu")
+                    .role(Role::Group)
+                    .aria_label("已安装插件设置"),
             );
         }
         nav
@@ -766,7 +825,7 @@ impl Render for Panel {
             .flex_1()
             .h_full()
             .gap_0()
-            .child(viewport("page", &self.scroll, body))
+            .child(viewport("page", &self.scroll, div().child(body)))
             .when_some(notification, |d, bar| {
                 d.child(row().justify_center().pb(space::LG).child(bar))
             })
@@ -786,7 +845,7 @@ impl Render for Panel {
                     p.gallery_key(&e.keystroke, cx);
                 }
             }))
-            .child(self.navigation(compact, nav_width, cx))
+            .child(self.navigation(compact, nav_width, w, cx))
             .child(content)
             .children(drawer)
     }

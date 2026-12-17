@@ -314,12 +314,7 @@ fn startup_updates_continue_after_failure_and_leave_changed_keys_and_stale_cache
         ),
     )?;
     let (routes, writers) = crate::plugins::preferences::connect(PluginRouter::default())?;
-    let mut state = State::new(&routes, &writers.config, || {})?;
-    state.sync()?;
-    assert_eq!(state.auto_update, Some(false));
-    state.handle(Action::AutoUpdate(true))?;
     let saved = || -> Result<_> { Ok(fs::read_to_string(&config)?.parse::<toml::Table>()?) };
-    assert_eq!(saved()?["plugin_auto_update"].as_bool(), Some(true));
     let supervisor = Supervisor::installed(routes.clone(), |_| true)?;
     let store = Service::start(&routes, &writers.config, &supervisor, Ok(()), true)?;
     let view = send(&store, Action::UpdateAll(vec![]))?;
@@ -336,7 +331,11 @@ fn startup_updates_continue_after_failure_and_leave_changed_keys_and_stale_cache
     assert_eq!(retry.updates.len(), 2);
     assert_eq!(requests.try_iter().count(), 1);
     assert!(!send(&store, Action::AutoUpdate(false))?.auto_update);
+    assert_eq!(saved()?["plugin_auto_update"].as_bool(), Some(false));
+    assert_eq!(source::load(&writers.config)?.1, Some(false));
+    assert!(send(&store, Action::AutoUpdate(true))?.auto_update);
     assert!(!saved()?.contains_key("plugin_auto_update"));
+    assert_eq!(source::load(&writers.config)?.1, Some(true));
     drop(store);
     supervisor.shutdown()?;
     Ok(())

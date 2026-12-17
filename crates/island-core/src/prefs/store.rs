@@ -62,7 +62,9 @@ pub struct Item {
     pub ticket: String,
 }
 
-#[derive(Clone, Default)]
+pub const DEFAULT_AUTO_UPDATE: bool = true;
+
+#[derive(Clone)]
 pub struct Catalog {
     pub sources: Vec<Source>,
     /// 以规范化地址关联每个离线源，源名可重复或修改。
@@ -80,6 +82,26 @@ pub struct Catalog {
     pub more: bool,
     pub busy: bool,
     pub error: Option<String>,
+}
+
+impl Default for Catalog {
+    fn default() -> Self {
+        Self {
+            sources: vec![],
+            offline: BTreeMap::new(),
+            check_errors: vec![],
+            filter: None,
+            items: vec![],
+            updates: vec![],
+            auto_update: DEFAULT_AUTO_UPDATE,
+            managed: BTreeSet::new(),
+            detail: None,
+            last_install: None,
+            more: false,
+            busy: false,
+            error: None,
+        }
+    }
 }
 
 #[derive(Clone)]

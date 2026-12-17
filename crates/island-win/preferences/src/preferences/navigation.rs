@@ -3,7 +3,7 @@ use super::{
     panel::Page,
     ui::{Severity, button, confirm, info_bar, key, tile_link},
 };
-use gpui::{Context, Div, ParentElement, ScrollHandle, Window, prelude::*};
+use gpui::{Context, Div, FocusHandle, ParentElement, ScrollHandle, Window, prelude::*};
 use gpui_component::WindowExt;
 use island_core::{
     activity::ChannelId,
@@ -17,6 +17,7 @@ pub(super) struct Detail {
     pub tab: Option<String>,
     from: Page,
     scroll: ScrollHandle,
+    menu_focus: Option<FocusHandle>,
 }
 
 #[derive(Clone, Copy)]
@@ -220,13 +221,19 @@ impl Panel {
             self.channel_target = None;
             self.page = detail.from;
             self.scroll = detail.scroll;
-            let trigger = self.plugin_focus.as_ref().filter(|(id, _)| {
-                self.snapshot
-                    .plugins
-                    .iter()
-                    .any(|p| p.id == *id && (self.page == Page::Plugins || p.health.running()))
+            // 二级菜单与卡片独立滚动，返回时只恢复原入口；插件已卸载则回到窗口。
+            let index = self.snapshot.plugins.iter().position(|p| {
+                p.id == detail.id && (self.page == Page::Plugins || p.health.running())
             });
-            trigger.map_or(&self.focus, |(_, f)| f).focus(w, cx);
+            let trigger = match (index, &detail.menu_focus) {
+                (Some(i), Some(focus)) => {
+                    self.plugin_scroll.scroll_to_item(i);
+                    focus
+                }
+                (Some(_), None) => self.plugin_focus.as_ref().map_or(&self.focus, |(_, f)| f),
+                (None, _) => &self.focus,
+            };
+            trigger.focus(w, cx);
             cx.notify();
         }
     }
@@ -242,24 +249,31 @@ impl Panel {
         let id = id.clone();
         tile_link(self.colors, key(("plugin", &id)), label)
             .when_some(trigger, |link, (_, f)| link.track_focus(f))
-            .on_click(cx.listener(move |p, _, w, cx| p.open_plugin(id.clone(), false, w, cx)))
+            .on_click(cx.listener(move |p, _, w, cx| p.open_plugin(id.clone(), false, None, w, cx)))
     }
 
     fn open_plugin(
         &mut self,
         id: Arc<str>,
         diagnostics: bool,
+        menu_focus: Option<FocusHandle>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !self.select_plugin(id.clone(), diagnostics, cx) {
             return;
         }
-        self.plugin_focus = (!diagnostics).then(|| (id.clone(), cx.focus_handle()));
+        // 从卡片或托盘直达时也露出选中项，之后允许用户独立滚动二级菜单。
+        if let Some(index) = self.snapshot.plugins.iter().position(|p| p.id == id) {
+            self.plugin_scroll.scroll_to_item(index);
+        }
+        self.plugin_focus =
+            (!diagnostics && menu_focus.is_none()).then(|| (id.clone(), cx.focus_handle()));
         self.detail = Some(Detail {
             id,
             diagnostics,
             tab: None,
+            menu_focus,
             from: self.page,
             scroll: std::mem::take(&mut self.scroll),
         });
@@ -297,6 +311,17 @@ impl Panel {
         self.channel_target = Some(id);
     }
 
+    pub fn go_settings(
+        &mut self,
+        id: Arc<str>,
+        menu_focus: Option<FocusHandle>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.target = Some((Target::Settings(id), menu_focus));
+        self.route_target(w, cx);
+    }
+
     pub fn navigate(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
         if !self.installing()
             && self.leaving.is_none()
@@ -324,22 +349,26 @@ impl Panel {
         if self.installing() {
             return;
         }
-        let Some(target) = self.target.take() else {
+        let Some((target, menu_focus)) = self.target.take() else {
             return;
         };
         if matches!(target, Target::Home) {
             return;
         }
-        // 外部直达不能越过用户正在处理的确认或草稿。
+        // 直达不能越过用户正在处理的确认或草稿。
         if self.draft().is_some() || self.market.sources.editing() || w.has_active_dialog(cx) {
             self.completed("请先完成当前编辑，再打开目标页面。".into(), cx);
             return;
         }
         // 同一插件只切分段，重新挂载会丢失搜索词等会话状态。
         if let Target::Settings(id) | Target::Diagnostic(id) = &target
-            && let Some(detail) = &self.detail
+            && let Some(detail) = &mut self.detail
             && detail.id == *id
         {
+            if menu_focus.is_some() {
+                detail.menu_focus = menu_focus;
+                self.plugin_focus = None;
+            }
             let diagnostics = matches!(target, Target::Diagnostic(_));
             if detail.diagnostics != diagnostics
                 && self.commit_fields(w, cx)
@@ -355,7 +384,7 @@ impl Panel {
                 return;
             }
             if self.pending_actions() {
-                self.target = Some(target);
+                self.target = Some((target, menu_focus));
                 self.leave_when_ready(Leave::Back, w, cx);
                 return;
             }
@@ -373,7 +402,7 @@ impl Panel {
             Target::Import(path) => {
                 // 已在确认的操作先收到回执；多次唤起只保留最近一次。
                 if self.store_request.is_some() {
-                    self.target = Some(target);
+                    self.target = Some((target, menu_focus));
                 } else {
                     self.switch_page(Page::Plugins, w, cx);
                     self.open_package(path.clone(), w, cx);
@@ -385,7 +414,7 @@ impl Panel {
         };
         let Some(plugin) = self.snapshot.plugins.iter().find(|p| p.id == *id) else {
             if self.snapshot.scanning {
-                self.target = Some(target);
+                self.target = Some((target, menu_focus));
             } else {
                 self.error = Some(format!("找不到插件「{id}」"));
                 self.navigate(Page::Plugins, w, cx);
@@ -398,15 +427,13 @@ impl Panel {
             self.go_channel(channel.clone(), w, cx);
         } else {
             // 从发现直达设置只收起商店浮层，原列表的滚动位置交给详情保存。
-            if self.page == Page::Plugins
-                && self.detail.is_none()
-                && matches!(target, Target::Settings(_))
-            {
+            let settings = matches!(target, Target::Settings(_));
+            if self.page == Page::Plugins && self.detail.is_none() && settings {
                 self.close_drawer(w, cx);
             } else {
                 self.navigate(Page::Plugins, w, cx);
             }
-            self.open_plugin(id.clone(), !matches!(target, Target::Settings(_)), w, cx);
+            self.open_plugin(id.clone(), !settings, menu_focus, w, cx);
             if let Target::Channel(channel) = target {
                 self.channel_target = Some(channel);
             }

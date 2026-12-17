@@ -145,7 +145,7 @@ core 的 Arbiter 根据发布内容、待阅记录、Channel 策略、Detached �
 公开接口见[插件 API 参考](plugin-api/index.md)。架构层面的要点：
 
 - **LuaJIT 动态链接与统一 CRT**：`island.exe`、`lua51.dll` 与插件 C 模块统一使用动态 UCRT（`/MD`）并共享同一份 `lua51.dll`，防止双 Lua 运行时或跨模块 `FILE*` 崩溃（[ADR-0002](adr/0002-luajit-dynamic-lua51-dll.md)）。
-- **受管加载**：正式模式仅按安装记录加载。商店、随包初装与本地导入共用[插件检查](design/updates-and-store.md#客户端插件检查)。启动检查已有插件，支持逐项、批量与可选的同签自动更新。签名公钥指纹用于隔离凭据。
+- **受管加载**：正式模式仅按安装记录加载。商店、随包初装与本地导入共用[插件检查](design/updates-and-store.md#客户端插件检查)。启动时默认自动更新符合条件的同签插件，支持逐项或批量手动更新。签名公钥指纹用于隔离凭据。
 - **安装生效**：[安装记录的原子替换](adr/0014-managed-plugin-installations.md)是唯一生效点。下载、验签、解包或写入失败时明确报错，原记录有效，旧版继续运行。替换成功立即热重载，保留停用及 Safe Mode 状态。新版初始化失败仍保留新版，按运行诊断和重载流程处理。
 - **开发源码**：仅 Debug 或 `dev-tools` 构建显式传入 [`--dev-plugins DIR`](plugin-api/runtime.md) 时加载并监听指定目录的源码。同 ID 受管插件优先。
 - **无条件信任**：VM 用 `Lua::unsafe_new_with(StdLib::ALL, …)` 创建，`ffi`、`debug`、`io`、`os`、`package.loadlib` 全开；不做沙箱、不做权限弹窗（[ADR-0003](adr/0003-trusted-in-process-plugins.md)）。

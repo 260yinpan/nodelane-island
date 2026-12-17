@@ -536,6 +536,80 @@ fn plugins() {
 }
 
 #[test]
+#[ignore = "私有桌面检查插件二级菜单、在途编辑与窄窗滚动"]
+fn plugin_submenu() {
+    let (tx, rx) = mpsc::channel();
+    let prefs = Preferences::new(move || {
+        let mut snapshot = data::catalog();
+        let mut plugins = snapshot.plugins.to_vec();
+        for i in 0..10 {
+            let mut plugin = plugins[0].clone();
+            plugin.id = format!("extra-{i}").into();
+            plugin.name = format!("长名称插件 {i} 的测试实例");
+            plugin.health = island_core::prefs::PluginHealth::Disabled;
+            plugin.policy.enabled = false;
+            plugins.push(plugin);
+        }
+        snapshot.plugins = plugins.into();
+        Box::new(Fixture(snapshot, tx.clone(), Arc::default()))
+    });
+    prefs.open(Target::About).unwrap();
+    drive(&prefs, |_, w, _| w.resize(layout::DEFAULT));
+    settle(&prefs);
+    click(&prefs, 100., 200.);
+    assert!(drive(&prefs, |p, _, _| p
+        .detail
+        .as_ref()
+        .is_some_and(|d| !d.diagnostics && &*d.id == "clock")));
+    click(&prefs, 100., 200.);
+    assert_eq!(
+        rx.try_iter()
+            .filter(|c| matches!(c, Command::Select(_)))
+            .count(),
+        1
+    );
+    // 等回执时菜单暂时禁用，返回后焦点仍应恢复。
+    action(&prefs, "pending");
+    keypress(&prefs, "escape");
+    action(&prefs, "done");
+    assert!(drive(&prefs, |p, _, _| p.detail.is_none()));
+    keypress(&prefs, "enter");
+    assert!(drive(&prefs, |p, _, _| p.snapshot.detail.as_deref()
+        == Some("clock")));
+    action(&prefs, "pending");
+    click(&prefs, 100., 164.);
+    assert!(drive(&prefs, |p, _, _| p.leaving.is_some()
+        && p.snapshot.detail.as_deref() == Some("clock")));
+    action(&prefs, "done");
+    assert!(drive(&prefs, |p, _, _| p
+        .detail
+        .as_ref()
+        .is_some_and(|d| !d.diagnostics && &*d.id == "timer")));
+    drive(&prefs, |_, w, _| w.resize(layout::MIN));
+    prefs.open(Target::Diagnostic("extra-9".into())).unwrap();
+    shot(&prefs, "plugin-submenu-scrolled");
+    assert!(drive(&prefs, |p, _, _| p.plugin_scroll.offset().y < px(0.)));
+    click(&prefs, 28., 360.);
+    assert!(drive(&prefs, |p, _, _| p
+        .detail
+        .as_ref()
+        .is_some_and(|d| !d.diagnostics && &*d.id == "extra-9")));
+    click(&prefs, 28., 124.);
+    assert!(drive(&prefs, |p, _, _| p.detail.is_none()
+        && p.page == super::panel::Page::Plugins));
+    // 同名卡片在右侧屏外，返回后应能从原菜单项继续用键盘切换。
+    click(&prefs, 28., 360.);
+    keypress(&prefs, "escape");
+    keypress(&prefs, "shift-tab");
+    keypress(&prefs, "enter");
+    assert!(drive(&prefs, |p, _, _| p
+        .detail
+        .as_ref()
+        .is_some_and(|d| !d.diagnostics && &*d.id == "extra-8")));
+    prefs.shutdown().unwrap();
+}
+
+#[test]
 #[ignore = "私有桌面检查发现卡片与商店详情直达插件设置"]
 fn discover_open() {
     use island_core::prefs::{SettingSpec, SettingType, SettingsSchema};
@@ -839,7 +913,12 @@ fn package_updates() {
     );
     keypress(&prefs, "escape");
     click(&prefs, 510., 100.);
+    assert!(drive(&prefs, |p, _, _| p.snapshot.store.auto_update));
     click(&prefs, 781., 47.);
+    store_receipt(&prefs);
+    assert!(!drive(&prefs, |p, _, _| p.snapshot.store.auto_update));
+    click(&prefs, 781., 47.);
+    store_receipt(&prefs);
     assert!(drive(&prefs, |p, _, _| p.snapshot.store.auto_update));
     click(&prefs, 1026., 47.);
     assert!(rx.try_iter().any(
@@ -868,6 +947,8 @@ fn draft() {
     type_input(&prefs, "draft");
     prefs.open(Target::Settings("timer".into())).unwrap();
     settle(&prefs);
+    assert!(drive(&prefs, |p, _, _| p.draft().is_some()));
+    click(&prefs, 100., 164.);
     assert!(drive(&prefs, |p, _, _| p.draft().is_some()));
     click(&prefs, 50., 37.);
     assert!(drive(&prefs, |_, w, cx| w.has_active_dialog(cx)));
@@ -1134,7 +1215,7 @@ fn environment() {
 
     let (prefs, rx) = window(Target::Home);
     let next = || rx.recv_timeout(Duration::from_secs(2));
-    click(&prefs, 80., 167.);
+    click(&prefs, 80., 348.);
     drive(&prefs, |p, _, cx| {
         Arc::make_mut(&mut p.snapshot).environment.dock_position = Custom {
             edge: island_core::DockEdge::Right,
@@ -1253,7 +1334,7 @@ fn environment() {
     );
     shot(&prefs, "about-downloading");
     second_click(590., 115.);
-    click(&prefs, 30., 167.);
+    click(&prefs, 30., 348.);
     shot(&prefs, "environment-compact-dark");
     drive(&prefs, |p, _, cx| {
         p.scroll.set_offset(point(px(0.), px(-435.)));
@@ -1262,7 +1343,7 @@ fn environment() {
     shot(&prefs, "allowlists-compact-dark");
     assert!(drive(&prefs, |p, _, _| !p.installing()
         && p.page == Page::Environment));
-    click(&prefs, 30., 211.);
+    click(&prefs, 30., 392.);
     click(&prefs, 590., 115.);
     assert!(matches!(next(), Ok(Command::CancelDownload(7))));
     click(&prefs, 590., 115.);

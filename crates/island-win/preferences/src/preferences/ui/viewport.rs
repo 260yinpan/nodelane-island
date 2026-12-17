@@ -58,7 +58,8 @@ pub fn focus_target<T: ParentElement + InteractiveElement>(el: T) -> T {
     .capture_key_up(move |e, w, cx| guard(&e.keystroke.key, w, cx))
 }
 
-pub fn viewport(id: &'static str, scroll: &ScrollHandle, body: Div) -> Div {
+// 需要按序号滚到某项时，各行必须是滚动容器的直接子元素。
+pub fn viewport(id: &'static str, scroll: &ScrollHandle, content: Div) -> Div {
     let handle = scroll.clone();
     div()
         .relative()
@@ -66,12 +67,11 @@ pub fn viewport(id: &'static str, scroll: &ScrollHandle, body: Div) -> Div {
         .min_w_0()
         .flex_1()
         .child(
-            div()
+            content
                 .id(id)
                 .size_full()
                 .overflow_y_scroll()
                 .track_scroll(scroll)
-                .child(body)
                 .on_action(move |action: &Reveal, w, _| {
                     let Some(rect) = action.0.get() else { return };
                     let area = handle.bounds();
@@ -161,7 +161,7 @@ impl Drawer {
             .child(viewport(
                 "drawer-body",
                 &state.scroll,
-                self.body.p(drawer::INSET).gap(drawer::GAP),
+                div().child(self.body.p(drawer::INSET).gap(drawer::GAP)),
             ))
             .when_some(self.footer, |pane, footer| {
                 pane.child(divider(c))

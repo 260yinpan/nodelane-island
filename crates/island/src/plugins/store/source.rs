@@ -2,7 +2,7 @@ use super::release::Candidate;
 use crate::config_writer::{ConfigEdit, ConfigWriter};
 use anyhow::{Context, Result, ensure};
 use island::feed::{self, Feed};
-use island_core::prefs::store::Source;
+use island_core::prefs::store::{DEFAULT_AUTO_UPDATE, Source};
 use island_script::{
     managed::Record,
     package::{self, version},
@@ -64,8 +64,10 @@ pub(super) fn configured(value: Option<&Value>) -> Result<Vec<Source>> {
 
 pub(super) fn load(config: &ConfigWriter) -> Result<(Vec<Source>, Option<bool>)> {
     let values = config.overrides()?;
-    // 缺省关闭；类型错误单独提示，不能阻断手动检查和本地管理。
-    let auto_update = values.get(AUTO_UPDATE).map_or(Some(false), Value::as_bool);
+    // 仅缺省时采用默认值；类型错误时停用自动更新，但仍允许手动管理。
+    let auto_update = values
+        .get(AUTO_UPDATE)
+        .map_or(Some(DEFAULT_AUTO_UPDATE), Value::as_bool);
     Ok((configured(values.get(SOURCES))?, auto_update))
 }
 
