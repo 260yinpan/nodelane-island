@@ -4,7 +4,7 @@ use crate::native::FONTS;
 use island_core::{
     TextMeasurer,
     layout::ScrollRun,
-    view::{Size, Text, TextSpan, TextStyle, Truncate},
+    view::{NEWLINES, ScrollStyle, Size, Text, TextSpan, TextStyle, Truncate},
 };
 use std::{
     cell::{Cell, RefCell, RefMut},
@@ -37,9 +37,6 @@ impl Face {
 }
 
 const WIDTH_TOLERANCE: f32 = 1e-3;
-const NEWLINES: [char; 7] = [
-    '\r', '\n', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
-];
 
 fn grapheme_ends(text: &str) -> impl Iterator<Item = u32> {
     text.graphemes(true).scan(0, |end, g| {
@@ -506,7 +503,7 @@ impl TextLayouts {
 }
 
 impl TextMeasurer for TextLayouts {
-    fn scroll_lines(&self, content: &Arc<str>, style: TextStyle, width: f32) -> Arc<[usize]> {
+    fn scroll_lines(&self, content: &Arc<str>, style: &ScrollStyle, width: f32) -> Arc<[usize]> {
         self.index_scroll(content, style, width)
     }
 

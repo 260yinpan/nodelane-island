@@ -1,0 +1,569 @@
+use super::*;
+use island_core::{
+    DockPosition,
+    activity::ExpandedSize,
+    layout::Paint,
+    view::{Color, EditorEvent, EditorOptions, ScrollStyle, TextSelection, ViewKind},
+};
+use windows::Win32::UI::{
+    Controls::{EM_GETFIRSTVISIBLELINE, EM_GETSEL, EM_REPLACESEL, EM_SCROLLCARET, EM_SETSEL},
+    Input::Ime::{ImmGetContext, ImmReleaseContext},
+};
+
+fn fixture(
+    test: impl FnOnce(&mut App, &mailbox::InputReceiver, HWND) -> Result<(), Error> + Send,
+) -> Result<(), Error> {
+    desktop_fixture(
+        vec![],
+        |app, _| {
+            let previous = Window::new(w!("阅读"), WINDOW_EX_STYLE(0), app.display.work)?;
+            previous.visible(true);
+            keyboard::tests::FOREGROUND.set(Some(previous.0));
+            let (_tx, rx) = mailbox::channel(&app.monitor_point)?;
+            test(app, &rx, previous.0)
+        },
+        |_| {},
+    )
+}
+
+fn note(text: &str, options: EditorOptions) -> Input {
+    let mut input = activity("editor", 1);
+    let Input::Command(HostCommand::Upsert(a)) = &mut input else {
+        unreachable!()
+    };
+    a.views.expanded.bottom = Some(
+        View::new(ViewKind::TextEditor {
+            content: text.into(),
+            placeholder: "输入".into(),
+            options: options.into(),
+            generation: 3,
+        })
+        .key("body"),
+    );
+    input
+}
+
+fn single_line() -> EditorOptions {
+    let mut options = EditorOptions {
+        autofocus: true,
+        submit_on_enter: true,
+        ..Default::default()
+    };
+    options.style.multiline = false;
+    options
+}
+
+fn autofocus(app: &mut App, input: Input, now: &mut Duration) -> Result<HWND, Error> {
+    app.stage.handle(input, *now);
+    settle(&mut app.stage, now);
+    app.draw(false, *now)?;
+    app.begin_navigation(*now)?;
+    app.stage.handle(Input::Key(NavigationKey::Enter), *now);
+    settle(&mut app.stage, now);
+    app.sync_hook(*now)?;
+    Ok(app.editor.as_ref().unwrap().hwnd())
+}
+
+#[test]
+fn editor_commits_valid_characters_after_a_truncated_surrogate_and_deletion() -> Result<(), Error> {
+    fixture(|app, rx, _| {
+        let mut now = Duration::ZERO;
+        let mut options = single_line();
+        options.max_length = 6;
+        let h = autofocus(app, note("AB", options), &mut now)?;
+        // 代理对的两半可跨消息批次到达，采样不能把完整的 emoji 误删。
+        for unit in "😀D".encode_utf16() {
+            // SAFETY: 只给本线程持有焦点的 EDIT 投递字符。
+            unsafe { PostMessageW(Some(h), WM_CHAR, WPARAM(unit.into()), LPARAM(1))? };
+            app.messages(rx, Instant::now() - now, &mut |_| {})?;
+        }
+        let truncated = [0xd83d_u16, 0];
+        // SAFETY: 只向本线程 EDIT 同步传入 NUL 结尾的缓冲。模拟粘贴截断后，采样前又删除了前缀。
+        unsafe {
+            SendMessageW(h, EM_SETSEL, Some(WPARAM(2)), Some(LPARAM(2)));
+            SendMessageW(
+                h,
+                EM_REPLACESEL,
+                Some(WPARAM(1)),
+                Some(LPARAM(truncated.as_ptr() as isize)),
+            );
+            SendMessageW(h, EM_SETSEL, None, Some(LPARAM(2)));
+            SendMessageW(h, WM_CLEAR, None, None);
+            let len = GetWindowTextLengthW(h) as usize;
+            SendMessageW(h, EM_SETSEL, Some(WPARAM(len - 1)), Some(LPARAM(-1)));
+            PostMessageW(Some(h), WM_KEYDOWN, WPARAM(VK_TAB.0.into()), LPARAM(1))?;
+        }
+        app.messages(rx, Instant::now() - now, &mut |_| {})?;
+        let events = app.stage.drain_events().collect::<Vec<_>>();
+        assert!(
+            matches!(&events[..], [StageEvent::TextEditor(e)] if e.kind == EditorEvent::Commit && &*e.text == "😀D"
+            && e.selection == TextSelection { start: 1, length: 1 }),
+            "{events:?}"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn editor_readonly_blocks_alt_backspace_without_discarding_undo() -> Result<(), Error> {
+    fixture(|app, rx, _| {
+        let mut now = Duration::ZERO;
+        let h = autofocus(app, note("ABC", single_line()), &mut now)?;
+        // SAFETY: 本线程编辑框中建立一条可撤销的输入，再走消息泵的 Alt+Backspace 路径。
+        unsafe { SendMessageW(h, WM_CHAR, Some(WPARAM('D' as usize)), Some(LPARAM(1))) };
+        for readonly in [true, false] {
+            let mut options = single_line();
+            options.readonly = readonly;
+            app.stage.handle(note("ABC", options), now);
+            app.sync_hook(now)?;
+            // SAFETY: 不修改全局键盘状态，位 29 表示系统组合键。
+            unsafe {
+                PostMessageW(
+                    Some(h),
+                    WM_SYSKEYDOWN,
+                    WPARAM(VK_BACK.0.into()),
+                    LPARAM(0x200e0001),
+                )?
+            };
+            app.messages(rx, Instant::now() - now, &mut |_| {})?;
+            // SAFETY: 读取同一 EDIT 的原生正文长度。
+            assert_eq!(
+                unsafe { GetWindowTextLengthW(h) },
+                if readonly { 4 } else { 3 }
+            );
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn editor_repairs_pasted_text_with_consistent_caret_and_native_undo() -> Result<(), Error> {
+    fixture(|app, rx, _| {
+        let mut now = Duration::ZERO;
+        // 直接送入截断后的高代理，兼容整对拒绝而非截断的系统版本。
+        let truncated = [0xd83d, 0];
+        for (multiline, max_length, paste, expected) in [
+            (false, 5, PCWSTR(truncated.as_ptr()), "ABCD"),
+            (true, 6, w!("\u{2028}"), "ABCD\n"),
+            (true, 8, w!("a\nb"), "ABCDa\nb"),
+            (true, 7, w!("a\nb"), "ABCDa b"),
+        ] {
+            let mut options = EditorOptions {
+                max_length,
+                autofocus: true,
+                selection: Some(TextSelection {
+                    start: 4,
+                    length: 1,
+                }),
+                events: EditorEvent::Change.bit(),
+                ..Default::default()
+            };
+            options.style.multiline = multiline;
+            let h = autofocus(app, note("ABCDX", options), &mut now)?;
+            // SAFETY: 用同步替换选区模拟粘贴，不读写用户剪贴板。
+            unsafe {
+                SendMessageW(
+                    h,
+                    EM_REPLACESEL,
+                    Some(WPARAM(1)),
+                    Some(LPARAM(paste.0 as isize)),
+                )
+            };
+            app.messages(rx, Instant::now() - now, &mut |_| {})?;
+            let events = app.stage.drain_events().collect::<Vec<_>>();
+            let [StageEvent::TextEditor(edit)] = &events[..] else {
+                panic!("{events:?}")
+            };
+            assert_eq!(&*edit.text, expected);
+            assert_eq!(edit.selection.start, expected.chars().count());
+            assert_eq!(edit.selection.length, 0);
+            let mut buf = [0; 10];
+            // SAFETY: 核对本线程控件中的文字和光标，再投递 Ctrl+Z 的字符消息。
+            unsafe {
+                let len = GetWindowTextW(h, &mut buf) as usize;
+                assert_eq!(
+                    String::from_utf16(&buf[..len]).unwrap(),
+                    expected.replace('\n', "\r\n")
+                );
+                assert_eq!(
+                    SendMessageW(h, EM_GETSEL, None, None).0 as usize,
+                    len | len << 16
+                );
+                PostMessageW(Some(h), WM_CHAR, WPARAM(0x1a), LPARAM(1))?;
+            }
+            app.messages(rx, Instant::now() - now, &mut |_| {})?;
+            let events = app.stage.drain_events().collect::<Vec<_>>();
+            assert!(
+                matches!(&events[..], [StageEvent::TextEditor(e)] if &*e.text == "ABCDX"),
+                "粘贴 {expected:?} 后撤销未恢复原文：{events:?}"
+            );
+            app.stage.handle(Input::EndNavigation, now);
+            app.sync_hook(now)?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn editor_owns_child_focus_and_commits_once_on_blur() -> Result<(), Error> {
+    fixture(|app, rx, previous| {
+        let original = note(&"第一行\n第二行\n".repeat(10), EditorOptions::default());
+        let mut now = Duration::ZERO;
+        app.stage.handle(original.clone(), now);
+        let click = |app: &mut App, p: Point, now| -> Result<(), Error> {
+            CURSOR.set(Some(Some(app.display.screen(p))));
+            for kind in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+                app.pointer_message(&mouse(app, kind, p), now)?;
+            }
+            Ok(())
+        };
+        settle(&mut app.stage, &mut now);
+        app.draw(false, now)?;
+        click(app, app.stage.frame().blobs[0].contour.center, now)?;
+        settle(&mut app.stage, &mut now);
+        app.draw(false, now)?;
+        assert_eq!(keyboard::foreground_window(), previous);
+        let mut point = None;
+        app.stage.draw_commands(|c| {
+            if matches!(c.paint, Paint::ScrollText(_)) {
+                point = Some(c.rect.midpoint());
+            }
+        });
+        let point = point.unwrap();
+        click(app, point, now)?;
+        let child = app.editor.as_ref().unwrap().hwnd();
+        assert!(app.hook.is_none(), "候选窗在岛外也不应触发外点收起");
+        let start = Instant::now() - now;
+        // SAFETY: 在隔离桌面的本线程控件中滚到文末，再分两次送入一格滚轮。
+        let first = unsafe {
+            let end = GetWindowTextLengthW(child);
+            SendMessageW(
+                child,
+                EM_SETSEL,
+                Some(WPARAM(end as usize)),
+                Some(LPARAM(end as isize)),
+            );
+            SendMessageW(child, EM_SCROLLCARET, None, None);
+            for (p, delta) in [(Point::new(0., 0.), 120), (point, 20), (point, 100)] {
+                let pos = app.display.screen(p);
+                let lp = LPARAM(((pos.y as u16 as isize) << 16) | pos.x as u16 as isize);
+                PostMessageW(Some(child), WM_MOUSEWHEEL, WPARAM(delta << 16), lp)?;
+            }
+            SendMessageW(child, EM_GETFIRSTVISIBLELINE, None, None).0
+        };
+        app.messages(rx, start, &mut |_| {})?;
+        // 新快照改用单行时，应保留正在编辑的多行控件以及它的 Enter 换行策略。
+        app.stage.handle(note("单行", single_line()), now);
+        app.sync_hook(now)?;
+        // SAFETY: 只向本线程创建的编辑子窗口投递按键，输入上下文原样归还。
+        unsafe {
+            assert!(first > 3);
+            assert_eq!(
+                SendMessageW(child, EM_GETFIRSTVISIBLELINE, None, None).0,
+                first - 3
+            );
+            assert_eq!(GetFocus(), child);
+            assert_eq!(GetParent(child)?, app.input_window.0);
+            assert!(IsWindowVisible(child).as_bool());
+            let context = ImmGetContext(child);
+            assert!(!context.is_invalid());
+            let _ = ImmReleaseContext(child, context);
+            SendMessageW(child, EM_SETSEL, None, Some(LPARAM(-1)));
+            PostMessageW(Some(child), WM_CHAR, WPARAM('岛' as usize), LPARAM(1))?;
+            PostMessageW(
+                Some(child),
+                WM_KEYDOWN,
+                WPARAM(VK_RETURN.0.into()),
+                LPARAM(1),
+            )?;
+        }
+        app.messages(rx, start, &mut |_| {})?;
+        app.stage.handle(original, now);
+        app.sync_hook(now)?;
+        assert_eq!(app.editor.as_ref().unwrap().hwnd(), child);
+        CURSOR.set(Some(None));
+        app.sync_cursor(now)?;
+        settle(&mut app.stage, &mut now);
+        app.draw(false, now)?;
+        let frames = app.stats.frame;
+        // SAFETY: 只向当前线程持有焦点的编辑子窗口投递字符。
+        unsafe {
+            assert_eq!(GetFocus(), child);
+            PostMessageW(Some(child), WM_CHAR, WPARAM('内' as usize), LPARAM(1))?;
+        }
+        app.messages(rx, Instant::now() - now, &mut |_| {})?;
+        let changed = app.advance(0., now)?;
+        assert!(!app.needs_clock() && !app.needs_draw(changed));
+        eprintln!(
+            "editor_setup_frames={frames} missed_periods={} typing_draw={changed}",
+            app.stats.dropped
+        );
+        // SAFETY: 同一 UI 线程真实切换窗口焦点，验证异步失焦通知及重复通知去重。
+        unsafe {
+            keyboard::tests::FOREGROUND.set(Some(previous));
+            let _ = SetFocus(Some(previous));
+        }
+        app.messages(rx, Instant::now() - now, &mut |_| {})?;
+        assert!(app.editor.is_none() && app.keyboard_focus.is_none());
+        assert_eq!(keyboard::foreground_window(), previous);
+        let events = app.stage.drain_events().collect::<Vec<_>>();
+        assert!(
+            matches!(&events[..], [StageEvent::TextEditor(e)]
+                if e.kind == EditorEvent::Commit && e.path.generation == 3 && e.text.as_ref() == "岛\n内"),
+            "{events:?}"
+        );
+        // 键盘从导航焦点切到原生控件，Tab 结束未改动的编辑时只归还一次焦点。
+        settle(&mut app.stage, &mut now);
+        app.draw(false, now)?;
+        app.begin_navigation(now)?;
+        let press = |app: &mut App, key: VIRTUAL_KEY, now| -> Result<(), Error> {
+            // SAFETY: 本线程独占隔离桌面中的父输入窗与编辑子窗口。
+            unsafe {
+                let hwnd = app.editor.as_ref().map_or(app.input_window.0, |e| e.hwnd());
+                assert_eq!(GetFocus(), hwnd);
+                PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(key.0.into()), LPARAM(1))?;
+            }
+            app.messages(rx, Instant::now() - now, &mut |_| {})?;
+            Ok(())
+        };
+        press(app, VK_RETURN, now)?;
+        settle(&mut app.stage, &mut now);
+        assert!(app.user_expanded() && app.stage.focus_ring().is_some());
+        app.draw(false, now)?;
+        assert_eq!(
+            app.stage
+                .focused_button()
+                .and_then(|b| b.accessible_name.as_deref()),
+            Some("编辑正文")
+        );
+        press(app, VK_RETURN, now)?;
+        assert!(app.editor.is_some());
+        press(app, VK_TAB, now)?;
+        assert!(app.editor.is_none() && app.stage.drain_events().next().is_none());
+        assert_eq!(keyboard::foreground_window(), previous);
+        Ok(())
+    })
+}
+
+#[test]
+fn editor_keeps_draft_selection_and_undo_while_migration_covers_it() -> Result<(), Error> {
+    fixture(|app, rx, _| {
+        let mut now = Duration::ZERO;
+        let mut note = note(
+            "ABC",
+            EditorOptions {
+                autofocus: true,
+                events: EditorEvent::Submit.bit(),
+                max_length: 5,
+                ..Default::default()
+            },
+        );
+        let Input::Command(HostCommand::Upsert(a)) = &mut note else {
+            unreachable!()
+        };
+        a.views.compact_leading = Some(View::text("图", TextStyle::Title).key("icon"));
+        a.views.expanded.size = ExpandedSize::M;
+        a.views.expanded.center = Some(View::text("便签", TextStyle::Title));
+        a.views.expanded.bottom.as_mut().unwrap().common.opacity = 0.3;
+        app.stage
+            .handle(Input::DockPosition(DockPosition::BottomCenter), now);
+        let h = autofocus(app, note.clone(), &mut now)?;
+        let alpha = || -> Result<u8, Error> {
+            let mut alpha = 0;
+            // SAFETY: 只读隔离桌面上本线程创建的分层编辑框。
+            unsafe { GetLayeredWindowAttributes(h, None, Some(&raw mut alpha), None)? };
+            Ok(alpha)
+        };
+        assert_eq!(alpha()?, 77);
+        // SAFETY: 四个字符后只余一个 UTF-16 单元，真实按键路径必须拒绝不完整的 CRLF。
+        unsafe {
+            PostMessageW(Some(h), WM_CHAR, WPARAM('D' as usize), LPARAM(1))?;
+            PostMessageW(
+                Some(h),
+                WM_KEYDOWN,
+                WPARAM(VK_RETURN.0.into()),
+                LPARAM(0x001C0001),
+            )?;
+        }
+        app.messages(rx, Instant::now() - now, &mut |_| {})?;
+        // SAFETY: 为换档前的草稿设置非空选区。
+        unsafe {
+            assert_eq!(GetWindowTextLengthW(h), 4);
+            SendMessageW(h, EM_SETSEL, Some(WPARAM(1)), Some(LPARAM(3)));
+        }
+
+        // 底部 Dock 的图标迁入顶行时穿过正文，不能把临时遮挡当作文档退场。
+        let Input::Command(HostCommand::Upsert(a)) = &mut note else {
+            unreachable!()
+        };
+        a.views.expanded.size = ExpandedSize::L;
+        a.views.expanded.leading = a.views.compact_leading.clone();
+        a.views.expanded.bottom.as_mut().unwrap().common.opacity = 1.;
+        app.stage.handle(note, now);
+        app.sync_hook(now)?;
+        assert_eq!(alpha()?, 0);
+        for _ in 0..180 {
+            now += Duration::from_millis(7);
+            if !app.advance(0.007, now)? {
+                break;
+            }
+            assert_eq!(app.editor.as_ref().unwrap().hwnd(), h);
+        }
+        assert_eq!(alpha()?, 255);
+        // SAFETY: 查询同一编辑框，并用系统撤销栈恢复修改前的正文。
+        unsafe {
+            assert_eq!(GetFocus(), h);
+            assert_eq!(SendMessageW(h, EM_GETSEL, None, None).0, 1 | 3 << 16);
+            let mut buf = [0; 8];
+            assert_eq!(GetWindowTextW(h, &mut buf), 4);
+            assert_eq!(&buf[..4], &[65, 66, 67, 68]);
+            assert_ne!(SendMessageW(h, WM_UNDO, None, None).0, 0);
+            assert_eq!(GetWindowTextLengthW(h), 3);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn editor_autofocus_selection_limits_readonly_and_exit_events() -> Result<(), Error> {
+    use EditorEvent::*;
+
+    fixture(|app, rx, previous| {
+        let mut now = Duration::ZERO;
+        let drain = |app: &mut App| {
+            app.stage
+                .drain_events()
+                .filter_map(|event| match event {
+                    StageEvent::TextEditor(e) => Some((e.kind, e.text.to_string(), e.selection)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        for (multiline, cancel) in [(false, false), (true, true), (true, false)] {
+            let text = if multiline { "😀\n甲" } else { "😀甲" };
+            let selected = TextSelection {
+                start: usize::from(multiline) + 1,
+                length: 1,
+            };
+            let input = |readonly, selection| {
+                note(
+                    text,
+                    EditorOptions {
+                        style: ScrollStyle {
+                            role: TextStyle::Title,
+                            font: Some("Consolas".into()),
+                            size: 18.,
+                            multiline,
+                        },
+                        color: Color::rgb(0x56D3AA),
+                        autofocus: true,
+                        readonly,
+                        selection: Some(selection),
+                        max_length: if multiline { 5 } else { 3 },
+                        submit_on_enter: true,
+                        events: Focus.bit()
+                            | Change.bit()
+                            | SelectionChange.bit()
+                            | Commit.bit()
+                            | Submit.bit()
+                            | Cancel.bit()
+                            | Blur.bit(),
+                    },
+                )
+            };
+            let h = autofocus(app, input(true, selected), &mut now)?;
+            app.draw(false, now)?;
+            let send = |app: &mut App, msg, key| -> Result<(), Error> {
+                // SAFETY: 消息只发给本轮获焦的隔离桌面 EDIT。
+                unsafe { PostMessageW(Some(h), msg, WPARAM(key), LPARAM(1))? };
+                app.messages(rx, Instant::now() - now, &mut |_| {})?;
+                Ok(())
+            };
+            // SAFETY: 只查询测试子窗口的原生样式与选区，返回值按 UTF-16 计。
+            unsafe {
+                assert_eq!(GetFocus(), h);
+                assert_eq!(GetWindowLongW(h, GWL_STYLE) & ES_MULTILINE != 0, multiline);
+                let start = if multiline { 4 } else { 2 };
+                assert_eq!(
+                    SendMessageW(h, EM_GETSEL, None, None).0,
+                    start | (start + 1) << 16
+                );
+            }
+            assert_eq!(drain(app), [(Focus, text.to_string(), selected)]);
+            if multiline && !cancel {
+                // 多行也能改为 Enter 确认；正文未变时不能误报提交。
+                send(app, WM_KEYDOWN, VK_RETURN.0.into())?;
+                assert_eq!(
+                    drain(app),
+                    [
+                        (Submit, text.to_string(), selected),
+                        (Blur, text.to_string(), selected)
+                    ]
+                );
+                assert!(app.editor.is_none());
+                continue;
+            }
+            send(app, WM_CHAR, '只' as usize)?;
+            assert!(drain(app).is_empty());
+            app.stage.handle(input(false, selected), now);
+            app.sync_hook(now)?;
+            send(app, WM_CHAR, '乙' as usize)?;
+            send(app, WM_CHAR, '丙' as usize)?;
+            let draft = text.replace('甲', "乙");
+            let end = TextSelection {
+                start: selected.start + 1,
+                length: 0,
+            };
+            assert_eq!(
+                drain(app),
+                [
+                    (Change, draft.clone(), end),
+                    (SelectionChange, draft.clone(), end)
+                ]
+            );
+            // 只剩一个单元时，输入非 BMP 字符不能留下半个代理对，破坏后续编辑。
+            send(app, WM_CHAR, VK_BACK.0.into())?;
+            for unit in "😀".encode_utf16() {
+                send(app, WM_CHAR, unit.into())?;
+            }
+            send(app, WM_CHAR, '乙' as usize)?;
+            let recovered = drain(app);
+            assert!(
+                matches!(recovered.last(), Some((SelectionChange, t, s)) if t == &draft && *s == end),
+                "{multiline}: {recovered:?}"
+            );
+            // 更新选区只移动光标，不覆盖本地正文；同参数刷新不会再次强制移焦。
+            let start = TextSelection::default();
+            app.stage.handle(input(false, start), now);
+            app.sync_hook(now)?;
+            app.messages(rx, Instant::now() - now, &mut |_| {})?;
+            assert_eq!(drain(app), [(SelectionChange, draft.clone(), start)]);
+            send(app, WM_KEYDOWN, VK_RIGHT.0.into())?;
+            let moved = drain(app);
+            assert!(
+                matches!(moved.last(), Some((SelectionChange, t, s)) if t == &draft && s.start == 1 && s.length == 0),
+                "{moved:?}"
+            );
+            if cancel {
+                send(app, WM_KEYDOWN, VK_ESCAPE.0.into())?;
+                assert_eq!(
+                    drain(app),
+                    [
+                        (Cancel, text.to_string(), selected),
+                        (Blur, text.to_string(), selected)
+                    ]
+                );
+            } else {
+                send(app, WM_KEYDOWN, VK_RETURN.0.into())?;
+                let events = drain(app);
+                assert!(
+                    matches!(&events[..], [(Commit, t, _), (Submit, u, _), (Blur, v, _)] if [t, u, v] == [&draft; 3]),
+                    "{events:?}"
+                );
+            }
+            assert!(app.editor.is_none() && app.keyboard_focus.is_none());
+            assert_eq!(keyboard::foreground_window(), previous);
+        }
+        Ok(())
+    })
+}

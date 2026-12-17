@@ -1,4 +1,5 @@
 use super::*;
+use island_core::view::editor_units;
 use std::{cell::Ref, sync::Weak};
 use windows::Win32::Foundation::{E_INVALIDARG, E_UNEXPECTED};
 
@@ -6,7 +7,7 @@ type Row = (usize, IDWriteTextLayout1);
 
 pub(super) struct Document {
     content: Weak<str>,
-    style: TextStyle,
+    style: ScrollStyle,
     width: f32,
     lines: Weak<[usize]>,
     measured: Vec<bool>,
@@ -20,6 +21,23 @@ impl Document {
 
     fn owns(&self, run: &ScrollRun) -> bool {
         std::ptr::eq(self.lines.as_ptr(), Arc::as_ptr(&run.lines))
+    }
+
+    // 换行、光标命中和实际绘制必须使用同一字族；不污染共用的系统字体缓存。
+    fn shape(&self, layouts: &TextLayouts, text: &str, lines: usize) -> Result<IDWriteTextLayout1> {
+        let face = Face::Text(self.style.role, self.style.size);
+        let layout = layouts.shape(text, face, self.width, lines, None)?;
+        if let Some(font) = &self.style.font
+            && !text.is_empty()
+        {
+            let range = DWRITE_TEXT_RANGE {
+                startPosition: 0,
+                length: text.encode_utf16().count() as u32,
+            };
+            // SAFETY: 布局复制字族名称，范围为本行完整的 UTF-16 文本。
+            unsafe { layout.SetFontFamilyName(&HSTRING::from(font.as_ref()), range)? };
+        }
+        Ok(layout)
     }
 }
 
@@ -35,7 +53,7 @@ impl TextLayouts {
     pub(super) fn index_scroll(
         &self,
         content: &Arc<str>,
-        style: TextStyle,
+        style: &ScrollStyle,
         width: f32,
     ) -> Arc<[usize]> {
         let mut docs = self.0.scroll.borrow_mut();
@@ -45,7 +63,7 @@ impl TextLayouts {
         let mut scan = 0;
         let mut rows = Vec::new();
         for doc in docs.iter().rev() {
-            if doc.style == style
+            if doc.style == *style
                 && doc.width == width
                 && let Some(old) = doc.content.upgrade()
                 && (Arc::ptr_eq(&old, content) || content.starts_with(&*old))
@@ -70,18 +88,18 @@ impl TextLayouts {
         }
         // 先索引强制换行。只有进入阅读范围的段落才交给 DirectWrite。
         for (i, ch) in content[scan..].char_indices() {
-            if NEWLINES.contains(&ch) {
+            if style.multiline && NEWLINES.contains(&ch) {
                 let next = scan + i + ch.len_utf8();
                 if ch != '\r' || !content[next..].starts_with('\n') {
                     starts.push(next);
                 }
             }
         }
-        measured.resize(starts.len(), false);
+        measured.resize(starts.len(), !style.multiline);
         let lines = Arc::from(starts);
         docs.push(Document {
             content: Arc::downgrade(content),
-            style,
+            style: style.clone(),
             width,
             lines: Arc::downgrade(&lines),
             measured,
@@ -147,7 +165,6 @@ impl TextLayouts {
     ) -> Result<bool> {
         // 临时排版按字素分块，块尾未完的一行与下一块一起重排。
         const BLOCK: usize = 1024;
-        let face = Face::text(doc.style);
         let mut budget = BLOCK;
         while let Some(&start) = starts.last().filter(|&&s| s < text.len()) {
             if starts.len() > wanted {
@@ -162,7 +179,7 @@ impl TextLayouts {
                     .map_or(tail.len(), |(offset, _)| offset)
             };
             let block = &tail[..end];
-            let layout = self.shape(block, face, doc.width, block.len() + 1, None)?;
+            let layout = doc.shape(self, block, block.len() + 1)?;
             let mut metrics = DWRITE_TEXT_METRICS::default();
             // SAFETY: 由同一只读排版报告实际行数，再写入等长缓冲。
             let rows = unsafe {
@@ -211,7 +228,7 @@ impl TextLayouts {
                 && let Err(at) = doc.rows.binary_search_by_key(&i, |row| row.0)
             {
                 let text = row_text(run, i)?;
-                let layout = self.shape(text, Face::text(doc.style), doc.width, 1, None)?;
+                let layout = doc.shape(self, text, 1)?;
                 doc.rows.insert(at, (i, layout));
             }
         }
@@ -224,6 +241,35 @@ impl TextLayouts {
         })
         .map_err(|_| E_UNEXPECTED.into())
     }
+
+    /// 在用户看到的 DirectWrite 行上命中字形，再交给可能重新折行的系统编辑框。
+    pub(crate) fn editor_caret(&self, run: &ScrollRun, x: f32, y: f32) -> Result<usize> {
+        let line = run.style.line_height();
+        let row = (y / line) as usize;
+        let Some(&start) = run.lines.get(row) else {
+            return Ok(editor_units(&run.content));
+        };
+        let rows = self.scroll_rows(run)?;
+        let (_, layout) = rows.iter().find(|(i, _)| *i == row).ok_or(E_UNEXPECTED)?;
+        let (mut trailing, mut hit) = Default::default();
+        // SAFETY: 只读本线程持有的行排版，输出参数均指向本地有效存储。
+        unsafe {
+            layout.HitTestPoint(
+                x,
+                y % line,
+                &mut trailing,
+                &mut Default::default(),
+                &mut hit,
+            )?;
+        }
+        // 点击行尾空白时，光标落在换行符之前，不能插到 CR 和 LF 之间。
+        let end = row_text(run, row)?
+            .trim_end_matches(NEWLINES)
+            .encode_utf16()
+            .count();
+        let offset = hit.textPosition + if trailing.as_bool() { hit.length } else { 0 };
+        Ok(editor_units(&run.content[..start]) + end.min(offset as usize))
+    }
 }
 
 #[cfg(test)]
@@ -235,11 +281,28 @@ mod tests {
 
     fn document(layouts: &TextLayouts, content: Arc<str>, width: f32) -> ScrollRun {
         ScrollRun {
-            lines: layouts.scroll_lines(&content, STYLE, width),
+            lines: layouts.scroll_lines(&content, &STYLE.into(), width),
             content,
-            style: STYLE,
+            editor: None,
+            style: STYLE.into(),
             color: None,
         }
+    }
+
+    #[test]
+    fn editor_caret_counts_crlf_and_surrogates_but_not_soft_breaks() -> Result<()> {
+        let _apartment = Apartment::init()?;
+        let layouts = TextLayouts::new()?;
+        let mut run = document(&layouts, "甲😀\n一二三四五六七八九十".into(), 52.);
+        run.lines = layouts.wrap_scroll(&run, 0..12)?.0.unwrap();
+        layouts.cache_scroll(&run, 0..run.lines.len())?;
+        let line = STYLE.metrics().line_height;
+        assert_eq!(layouts.editor_caret(&run, 51., 0.5 * line)?, 3);
+        assert_eq!(layouts.editor_caret(&run, 0., 1.2 * line)?, 5);
+        let wrapped = run.content[run.lines[1]..run.lines[2]].chars().count();
+        assert_eq!(layouts.editor_caret(&run, 0., 2.1 * line)?, 5 + wrapped);
+        assert_eq!(layouts.editor_caret(&run, 0., 20. * line)?, 15);
+        Ok(())
     }
 
     #[test]

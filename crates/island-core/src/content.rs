@@ -49,7 +49,7 @@ pub struct DrawCommand<'a> {
     /// 按钮底从禁用（-1）经常态（0）到选中（1），与悬停和按下独立。
     pub button_state: f32,
     pub interactive: bool,
-    /// 不可用控件和换入中的提醒控件仍遮挡下层动作。
+    /// 不可用控件、换入中的提醒控件和正文编辑框仍遮挡下层动作。
     pub blocks_input: bool,
     /// This element is being handed between its anchor and attached expansion.
     pub migrating: bool,
@@ -1415,13 +1415,12 @@ impl Content {
         press: Option<(&BlobId, &Owner, &NodeId)>,
         reduced: bool,
     ) {
-        // 开关迁回只读的锚点后也要释放原来的悬停和按压。
+        // 只驱动会绘制反馈的控件；开关迁回只读锚点后也要释放原来的悬停和按压。
         for t in self.tracks.iter_mut().filter(|t| {
-            t.item.paint.interactive()
-                || matches!(
-                    t.item.paint,
-                    Paint::Button(_) | Paint::Toggle(_) | Paint::Choice(_)
-                )
+            matches!(
+                t.item.paint,
+                Paint::Button(_) | Paint::Toggle(_) | Paint::Choice(_) | Paint::Slider(_)
+            )
         }) {
             let id = Some((&t.blob, &t.owner, &t.item.id));
             t.feedback.target = if !t.live || !t.item.paint.interactive() {
@@ -1708,9 +1707,11 @@ impl Content {
                 alpha *= crate::geometry::smoothstep(22., 32., body.geom.height.value);
             }
             let disabled = t.item.paint.blocks_input();
-            let reserved = disabled || hit_test && t.alert_control();
-            // 新轨道的首帧透明度为零，只有命中遍历需要按原 Z 序保留遮挡。
-            if alpha <= 0. && !(hit_test && reserved && t.live && t.item.opacity > 0.) {
+            let reserved =
+                disabled || hit_test && (t.alert_control() || t.item.paint.editor().is_some());
+            // 首帧淡入或跨 Slot 迁移暂时遮住正文时，保留命中占位以续接已获焦的编辑框。
+            let keep_hit = hit_test && reserved && t.live && t.item.opacity > 0.;
+            if alpha <= 0. && !keep_hit {
                 continue;
             }
             let mut thumb_radius = 0.;
@@ -1741,7 +1742,7 @@ impl Content {
                     Paint::Text(_) | Paint::ScrollText(_) | Paint::Symbol(_)
                 ) {
                     alpha *= coverage;
-                    if alpha <= 0. {
+                    if alpha <= 0. && !keep_hit {
                         continue;
                     }
                 }

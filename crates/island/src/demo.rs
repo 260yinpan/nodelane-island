@@ -156,6 +156,7 @@ fn spectrum(playing: bool, track: usize) -> View {
 
 struct Demo {
     policy: PluginPolicy,
+    note: Option<Arc<str>>,
     covers: [Cover; 3],
     track: usize,
     playing: bool,
@@ -172,6 +173,7 @@ impl Demo {
     fn new() -> Self {
         Self {
             policy: Self::policy(),
+            note: None,
             covers: std::array::from_fn(cover),
             track: 0,
             playing: true,
@@ -184,6 +186,44 @@ impl Demo {
             reveal: None,
             hidden: false,
         }
+    }
+
+    fn publish_note(&self, out: &InputSender) -> Result<(), Error> {
+        let Some(text) = &self.note else {
+            return Ok(());
+        };
+        let accent = Color::rgb(0xffd469);
+        out.send(snapshot(
+            "note",
+            40,
+            ActivityViews {
+                compact_leading: Some(symbol("Edit", accent)),
+                compact_trailing: Some(View::text("便签", TextStyle::Label)),
+                minimal: Some(symbol("Edit", accent)),
+                expanded: ExpandedViews {
+                    size: ExpandedSize::L,
+                    leading: Some(badge("Edit", accent)),
+                    center: Some(titles("便签", "仅在本次演示中保留")),
+                    trailing: Some(
+                        View::accent_button(View::text("完成", TextStyle::Label), accent)
+                            .key("done")
+                            .frame(Some(64.), Some(36.)),
+                    ),
+                    bottom: Some(
+                        View::new(ViewKind::TextEditor {
+                            content: text.clone(),
+                            placeholder: "点击这里，写点什么…".into(),
+                            options: Default::default(),
+                            generation: 0,
+                        })
+                        .key("body"),
+                    ),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            accent,
+        ))
     }
 
     fn music(&self) -> Input {
@@ -510,7 +550,7 @@ impl Demo {
             name: Some("NodeLane Island 演示".into()),
             ..Default::default()
         };
-        for name in ["music", "timer", "download", "level"] {
+        for name in ["music", "timer", "download", "level", "note"] {
             p.channels.insert(
                 name.into(),
                 ChannelPolicy::Activity {
@@ -555,7 +595,7 @@ impl Demo {
         ] {
             out.send(input)?;
         }
-        Ok(())
+        self.publish_note(out)
     }
 
     fn menu(
@@ -605,6 +645,13 @@ impl Demo {
         Ok(out.send(Input::Configure(PLUGIN.into(), self.policy.clone()))?)
     }
     fn event(&mut self, out: &InputSender, event: StageEvent) -> Result<(), Error> {
+        if let StageEvent::TextEditor(edit) = &event
+            && edit.kind == island_core::view::EditorEvent::Commit
+            && edit.id == id("note")
+        {
+            self.note = Some(edit.text.clone());
+            return self.publish_note(out);
+        }
         if let StageEvent::SliderCommit {
             owner: Owner::Activity(owner),
             node: NodeId::Stable(Identity::Key(key)),
@@ -634,6 +681,7 @@ impl Demo {
             return Ok(());
         }
         match (owner.id.as_ref(), key.0.as_ref()) {
+            ("note", "done") => out.send(Input::OutsideDown)?,
             ("music", key) => {
                 match key {
                     "previous" | "next" | "queue-next" | "queue-later" => {
@@ -657,12 +705,13 @@ impl Demo {
                 self.solo = key == "solo";
                 out.send(Input::OutsideDown)?;
                 if self.solo {
-                    for name in ["music", "download"] {
+                    for name in ["music", "download", "note"] {
                         out.send(Input::Command(HostCommand::End(id(name))))?;
                     }
                 } else {
                     out.send(self.music())?;
                     out.send(self.download())?;
+                    self.publish_note(out)?;
                 }
                 out.send(self.timer())?;
             }
@@ -694,7 +743,7 @@ impl Demo {
             ("level", "idle") => {
                 out.send(Input::OutsideDown)?;
                 self.tick = None;
-                for name in ["music", "timer", "download"] {
+                for name in ["music", "timer", "download", "note"] {
                     out.send(Input::Command(HostCommand::End(id(name))))?;
                 }
             }
@@ -807,6 +856,10 @@ fn run_demo(
         let _ = loaded.recv();
     }
     let mut demo = Demo::new();
+    // 自检使用固定三单元场景，原生编辑需要可激活的交互桌面。
+    if !fixture {
+        demo.note = Some("".into());
+    }
     demo.publish(out)?;
     loop {
         demo.expire(out, Instant::now())?;

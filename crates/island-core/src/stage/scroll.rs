@@ -1,5 +1,5 @@
 use super::*;
-use crate::{content::Track, layout::ScrollRun, view::TextStyle};
+use crate::{content::Track, layout::ScrollRun, view::ScrollStyle};
 use std::ops::Range;
 
 /// 只保留另一篇正文的阅读起点，切换或关闭不需要留存原文。
@@ -13,7 +13,7 @@ pub(super) struct Bookmark {
 pub(super) struct Pending {
     pub target: Target,
     width: f32,
-    style: TextStyle,
+    style: ScrollStyle,
     content: Arc<str>,
 }
 
@@ -32,13 +32,27 @@ impl Target {
                     .lines
                     .partition_point(|&start| start <= byte)
                     .saturating_sub(1);
-                (row as f32 + fraction) * run.style.metrics().line_height
+                (row as f32 + fraction) * run.style.line_height()
             }
         }
     }
 }
 
 impl Track {
+    pub(super) fn autofocus(&self, arbiter: &Arbiter) -> Option<Hit> {
+        let Owner::Activity(id) = &self.owner else {
+            return None;
+        };
+        (self.item.paint.editor()?.autofocus && arbiter.activity_live(id)).then(|| Hit {
+            blob: self.blob,
+            owner: Some(self.owner.clone()),
+            button: Some((self.item.id.clone(), self.item.path.clone())),
+            toggle: None,
+            slider: None,
+            blocked: false,
+        })
+    }
+
     fn run(&self) -> &ScrollRun {
         let Paint::ScrollText(run) = &self.item.paint else {
             unreachable!("滚动状态只借用正文图元")
@@ -57,7 +71,7 @@ impl Track {
 
     fn anchor(&self) -> Target {
         let run = self.run();
-        let row = self.scroll_y / run.style.metrics().line_height;
+        let row = self.scroll_y / run.style.line_height();
         Target::Anchor {
             byte: run.lines.get(row as usize).copied().unwrap_or_default(),
             fraction: row.fract(),
@@ -70,7 +84,7 @@ impl Track {
 
     // 同时覆盖当前位置、目标与反向打断的弹簧余量。
     fn range(&self, a: f32, b: f32) -> Range<usize> {
-        let line = self.run().style.metrics().line_height;
+        let line = self.run().style.line_height();
         let first = (a.min(b) / line) as usize;
         let end = ((a.max(b) + self.item.rect.height) / line).ceil() as usize;
         first.saturating_sub(4)..end + 4
@@ -78,13 +92,67 @@ impl Track {
 }
 
 impl<M: TextMeasurer> Stage<M> {
+    pub fn editing(&self) -> bool {
+        self.editor.is_some()
+    }
+
+    pub(super) fn begin_editing(&mut self, hit: Hit, point: Option<Point>) {
+        self.invalidate_scroll(hit.blob);
+        self.navigation = None;
+        self.editor = Some((hit, point));
+        self.hold_reading();
+    }
+
+    /// 使用实时墨迹而非目标布局；同 Key 刷新只调整位置，不重置平台持有的草稿。
+    pub fn editor_view(&self) -> Option<(DrawCommand<'_>, Option<Point>)> {
+        let (hit, point) = self.editor.as_ref()?;
+        let Owner::Activity(id) = hit.owner.as_ref()? else {
+            return None;
+        };
+        if !self.arbiter.activity_live(id) {
+            return None;
+        }
+        Some((self.editor_target(hit)?, *point))
+    }
+
+    pub(super) fn editor_target(&self, hit: &Hit) -> Option<DrawCommand<'_>> {
+        let (node, path) = hit.button.as_ref()?;
+        if path.slot != layout::Slot::Bottom {
+            return None;
+        }
+        let mut result = None;
+        self.content
+            .visit(self.body(&hit.blob)?, self.reduced, true, |cmd| {
+                // 已获焦的同一文档不重复走淡入阈值。退场、隐藏或撤回后不再保留热区。
+                if (cmd.interactive || self.editing() && cmd.blocks_input)
+                    && cmd.node == node
+                    && cmd.path == path
+                    && Some(cmd.owner) == hit.owner.as_ref()
+                    && cmd.paint.editor().is_some()
+                {
+                    result = Some(cmd);
+                }
+            });
+        result
+    }
+
+    pub fn editor_event(&mut self, edit: TextEdit) {
+        if self.arbiter.activity_live(&edit.id) {
+            self.events.push(StageEvent::TextEditor(edit));
+        }
+    }
+
     pub(super) fn sync_scroll(&mut self, mut old: Option<Bookmark>) {
         let pending = self.pending_scroll.take();
         let Some(s) = self.content.scroll() else {
+            self.pending_editor = None;
             self.scroll_drag = None;
             self.bookmark = None;
             return;
         };
+        if self.pending_editor.is_some() && self.pending_editor != s.autofocus(&self.arbiter) {
+            self.pending_editor = None;
+        }
         // 连续切换或重排时保留原文位置，不能把临时显示的首屏存成书签。
         if let Some(b) = &mut old
             && let Some(anchor @ Target::Anchor { .. }) = pending.as_ref().map(|p| p.target)
@@ -140,7 +208,7 @@ impl<M: TextMeasurer> Stage<M> {
         let Some(s) = self.content.scroll() else {
             return;
         };
-        let line = s.run().style.metrics().line_height;
+        let line = s.run().style.line_height();
         let step = if page {
             (s.item.rect.height - line).max(line)
         } else {
@@ -165,7 +233,7 @@ impl<M: TextMeasurer> Stage<M> {
         };
         let rect = s.item.rect;
         let run = s.run();
-        let line = run.style.metrics().line_height;
+        let line = run.style.line_height();
         let mut y = target.offset(run).clamp(0., run.max_scroll(rect.height));
         let current = s.scroll_y + s.progress.value;
         let near = (current - y).abs() <= rect.height;
@@ -195,7 +263,7 @@ impl<M: TextMeasurer> Stage<M> {
                 self.pending_scroll = Some(Pending {
                     target,
                     width: rect.width,
-                    style: s.run().style,
+                    style: s.run().style.clone(),
                     content: s.run().content.clone(),
                 });
                 if !sync {
@@ -222,6 +290,11 @@ impl<M: TextMeasurer> Stage<M> {
             return;
         }
         let blob = s.blob;
+        self.invalidate_scroll(blob);
+    }
+
+    // 滚动和借还编辑焦点都会改变正文层，沿用所属 Blob 的光栅缓存失效机制。
+    pub(super) fn invalidate_scroll(&mut self, blob: BlobId) {
         if let Some(body) = self.body_mut(&blob) {
             body.invalidate_content();
         }

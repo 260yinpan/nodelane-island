@@ -11,7 +11,7 @@ use crate::native::{Desktop, Projection};
 use content::{Layers, Painter};
 use island_core::{
     Stage, TextMeasurer,
-    layout::Slot,
+    layout::{Paint, Slot},
     scene::{Anchor, BlobId, Cluster, Frame, MAX_CLUSTER_BLOBS},
 };
 use navigation::{MenuCache, Overlay};
@@ -666,7 +666,11 @@ impl Painter {
             }
             let mut result = Ok(());
             stage.draw_cluster(c, |cmd| {
-                if result.is_err() {
+                // 原生编辑子窗可半透明，下面不能再绘制阅读态的旧正文。
+                if result.is_err()
+                    || stage.editing()
+                        && matches!(cmd.paint, Paint::ScrollText(run) if run.editor.is_some())
+                {
                     return;
                 }
                 let slot = c

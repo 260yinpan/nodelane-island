@@ -631,8 +631,8 @@ impl Painter {
                 Paint::ScrollText(run) => {
                     let rows = self.layouts.scroll_rows(run)?;
                     let Size { width, height } = c.layout_size;
-                    let line = run.style.metrics().line_height;
-                    let total = line * run.lines.len() as f32;
+                    let line = run.style.line_height();
+                    let overflow = run.max_scroll(height);
                     let origin = text_origin(
                         r.center().0 - (width + SCROLL_GUTTER) * c.scale * 0.5,
                         r.center().1 - height * c.scale * 0.5,
@@ -640,7 +640,7 @@ impl Painter {
                     );
                     let bounds = Rect::new(origin.X, origin.Y, width, height);
                     dc.PushAxisAlignedClip(&rect(bounds), D2D1_ANTIALIAS_MODE_ALIASED);
-                    let ink = self.ink(text_color(run.style, run.color), c.opacity);
+                    let ink = self.ink(text_color(run.style.role, run.color), c.opacity);
                     for (i, layout) in rows.iter() {
                         let y = *i as f32 * line - c.scroll_y;
                         if y < height && y + line > 0. {
@@ -654,9 +654,9 @@ impl Painter {
                         }
                     }
                     dc.PopAxisAlignedClip();
-                    if total > height {
-                        let h = (height * height / total).max(16.).min(height);
-                        let t = (c.scroll_y / (total - height)).clamp(0., 1.);
+                    if overflow > 0. {
+                        let h = (height * height / (height + overflow)).max(16.).min(height);
+                        let t = (c.scroll_y / overflow).clamp(0., 1.);
                         let thumb = Rect::new(
                             bounds.right() + SCROLL_GUTTER - 3.,
                             bounds.y + t * (height - h),

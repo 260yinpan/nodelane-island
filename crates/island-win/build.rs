@@ -16,6 +16,13 @@ fn bytes(blob: &ID3DBlob) -> &[u8] {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    // 分层子窗口要求进程声明系统兼容性，桌面联测与宿主使用同一份清单。
+    println!("cargo::rerun-if-changed=compat.manifest");
+    println!("cargo::rustc-link-arg=/MANIFEST:EMBED");
+    println!(
+        "cargo::rustc-link-arg=/MANIFESTINPUT:{}/compat.manifest",
+        env!("CARGO_MANIFEST_DIR")
+    );
     println!("cargo::rerun-if-changed=src/render/blob.hlsl");
     let source = include_bytes!("src/render/blob.hlsl");
     let output = PathBuf::from(env::var_os("OUT_DIR").ok_or("missing Cargo OUT_DIR")?);

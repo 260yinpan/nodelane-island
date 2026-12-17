@@ -165,6 +165,32 @@
 ---@field key string # 每篇文档独立，在 Expanded 的内容 Slot 中唯一，不能留空、全为空白或含 NUL。
 ---@field style? IslandTextStyle # 默认 label。
 
+---@class IslandTextSelection
+---@field start integer # 从 0 开始的 Unicode 标量偏移，LF 和单个非 BMP 字符各计 1。
+---@field length? integer # 默认 0 表示光标。回调总会提供长度。
+
+---@alias IslandEditorCallback fun(text: string, selection: IslandTextSelection)
+
+---@class IslandTextEditorOptions: IslandColorOptions
+---@field key string # 同一文档使用稳定 Key，切换文档必须换 Key。
+---@field placeholder? string # 正文为空时显示，默认「点击输入…」。
+---@field multiline? boolean # 默认 true。单行正文和提示不能含换行。
+---@field enter_behavior? "newline"|"submit" # 多行默认换行，也可设为确认；单行仅支持确认。
+---@field max_length? integer # 1..32767，默认 32767。按 UTF-16 计，换行计 CRLF。
+---@field readonly? boolean # 只读时仍可选取和复制，可省略所有回调。
+---@field autofocus? boolean # 默认 false。仅点击或键盘展开时自动进入编辑。
+---@field style? IslandTextStyle # 默认 subtitle。
+---@field font? string # 本机字族名称，最多 31 个 UTF-16 单元。
+---@field font_size? number # 8..48 DIP，默认沿用 style 字号。
+---@field selection? IslandTextSelection # 入场或参数变化时设置；超出正文的部分截到文末。
+---@field on_focus? IslandEditorCallback # 进入编辑，选区已就位。
+---@field on_change? IslandEditorCallback # 输入后的草稿全文，LF 换行，可合并。
+---@field on_selection_change? IslandEditorCallback # 光标或选区移动。
+---@field on_commit? IslandEditorCallback # 退出编辑且正文有变化时回传全文。用新快照确认。
+---@field on_submit? IslandEditorCallback # 显式确认，正文未变也通知。
+---@field on_cancel? IslandEditorCallback # 声明后 Esc 放弃草稿，回传入场正文和选区；否则 Esc 提交改动。
+---@field on_blur? IslandEditorCallback # 编辑结束时最后通知。可编辑时至少提供 on_change、on_commit、on_submit、on_blur 之一。
+
 ---@class IslandStepperOptions: IslandColorOptions
 ---@field key string # Non-empty, stable and unique within the presentation. Change it when switching targets.
 ---@field min number # First tick.
@@ -260,6 +286,7 @@
 ---@field spacer fun(min?: number, opts?: IslandViewOptions): IslandView
 ---@field text fun(content: string|(string|IslandTextSpan)[], opts?: IslandTextOptions): IslandView # 1–64 个连续片段，按原样拼接为一个 View。
 ---@field scroll_text fun(text: string, opts: IslandScrollTextOptions): IslandView # 0.3.0 起，仅限 Activity 和 Transient 的 M/L/XL expanded.bottom 根节点，与 pager 互斥。
+---@field text_editor fun(text: string, opts: IslandTextEditorOptions): IslandView # 开发版。仅限 Activity 的 M/L/XL expanded.bottom 根节点，与 pager 互斥。按 CRLF 计最多 32767 个 UTF-16 单元。
 ---@field image fun(src: IslandImageSource|nil, opts?: IslandImageOptions): IslandView # nil requires a placeholder.
 ---@field avatar_group fun(items: IslandAvatar[], opts?: IslandAvatarGroupOptions): IslandView
 ---@field symbol fun(name: IslandSymbolName, opts?: IslandSymbolOptions): IslandView

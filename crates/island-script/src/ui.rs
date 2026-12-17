@@ -11,12 +11,13 @@ pub(crate) use options::{color, flag, read_array};
 pub(crate) use tree::{Action, Actions, transient_views, validate_alert, views};
 
 use island_core::view::{
-    Color, ContentTransition, MAX_PAGES, Progress, ProgressBar, Series, SeriesKind, Stack, Symbol,
-    SymbolId, Text, TextSpan, TextStyle, Truncate, ViewKind,
+    Color, ContentTransition, EDITOR_LIMIT, EditorEvent, EditorOptions, MAX_PAGES, NEWLINES,
+    Progress, ProgressBar, ScrollStyle, Series, SeriesKind, Stack, Symbol, SymbolId, Text,
+    TextSelection, TextSpan, TextStyle, Truncate, ViewKind, editor_units,
 };
 use mlua::{AnyUserData, Error, FromLua, Lua, Result, Table, Value};
 use options::{Finite, Options};
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 use tree::leaf;
 
 pub(crate) fn symbol(name: &str) -> Result<SymbolId> {
@@ -51,6 +52,10 @@ pub(crate) fn install(lua: &Lua, source_dir: &Path, generation: u64) -> Result<T
     ui.set(
         "scroll_text",
         lua.create_function(move |lua, args| scroll_text(lua, args, generation))?,
+    )?;
+    ui.set(
+        "text_editor",
+        lua.create_function(move |lua, args| text_editor(lua, args, generation))?,
     )?;
     for (name, kind) in [
         ("waveform", SeriesKind::Waveform),
@@ -276,9 +281,10 @@ fn progress(lua: &Lua, (v, opts): (Finite, Options)) -> Result<AnyUserData> {
     )
 }
 
-fn text_style(opts: &Options) -> Result<TextStyle> {
+fn text_style(opts: &Options, default: TextStyle) -> Result<TextStyle> {
     Ok(match opts.get::<String>("style")?.as_deref() {
-        None | Some("label") => TextStyle::Label,
+        None => default,
+        Some("label") => TextStyle::Label,
         Some("metric") => TextStyle::Metric,
         Some("title") => TextStyle::Title,
         Some("subtitle") => TextStyle::Subtitle,
@@ -292,15 +298,160 @@ fn valid_key(s: &str) -> bool {
     !s.trim().is_empty() && !s.contains('\0')
 }
 
-fn scroll_text(lua: &Lua, (content, args): (Value, Table), generation: u64) -> Result<AnyUserData> {
+// 两种正文都依赖稳定 Key，不能让 Lua 把数值隐式转成字符串。
+fn document_text(name: &str, content: Value, args: &Table) -> Result<mlua::LuaString> {
     let Value::String(content) = content else {
-        return Err(Error::runtime("scroll_text requires a UTF-8 string"));
+        return Err(Error::runtime(format!("{name} requires a UTF-8 string")));
     };
-    if !matches!(args.raw_get("key")?, Value::String(s) if valid_key(s.to_str()?.as_ref())) {
+    if !matches!(args.raw_get("key")?, Value::String(s) if valid_key(&s.to_str()?)) {
+        return Err(Error::runtime(format!(
+            "{name} requires a nonempty string key without NUL"
+        )));
+    }
+    Ok(content)
+}
+
+const EDITOR_CALLBACKS: [(&str, EditorEvent); 7] = [
+    ("on_commit", EditorEvent::Commit),
+    ("on_change", EditorEvent::Change),
+    ("on_focus", EditorEvent::Focus),
+    ("on_blur", EditorEvent::Blur),
+    ("on_submit", EditorEvent::Submit),
+    ("on_cancel", EditorEvent::Cancel),
+    ("on_selection_change", EditorEvent::SelectionChange),
+];
+
+fn editor_index(v: Value) -> Result<usize> {
+    match v {
+        Value::Integer(n) if (0..=EDITOR_LIMIT as i64).contains(&n) => Ok(n as usize),
+        _ => Err(Error::runtime(
+            "text_editor index must be an integer in 0..32767",
+        )),
+    }
+}
+
+fn text_editor(lua: &Lua, (content, args): (Value, Table), generation: u64) -> Result<AnyUserData> {
+    let content = document_text("text_editor", content, &args)?;
+    let opts = Options(Some(args.clone()));
+    let multiline = flag(&args, "multiline")?.unwrap_or(true);
+    let readonly = flag(&args, "readonly")?.unwrap_or(false);
+    let submit_on_enter = match args.raw_get("enter_behavior")? {
+        Value::Nil => !multiline,
+        Value::String(s) if s == "submit" => true,
+        Value::String(s) if s == "newline" && multiline => false,
+        _ => {
+            return Err(Error::runtime(
+                "enter_behavior must be submit or, for multiline, newline",
+            ));
+        }
+    };
+    let max_length = match args.raw_get("max_length")? {
+        Value::Nil => EDITOR_LIMIT,
+        value => editor_index(value)?,
+    };
+    if max_length == 0 {
+        return Err(Error::runtime("max_length must be in 1..32767"));
+    }
+    let selection = if let Some(t) = args.raw_get::<Option<Table>>("selection")? {
+        Some(TextSelection {
+            start: editor_index(t.raw_get("start")?)?,
+            length: match t.raw_get("length")? {
+                Value::Nil => 0,
+                v => editor_index(v)?,
+            },
+        })
+    } else {
+        None
+    };
+    let role = text_style(&opts, TextStyle::Subtitle)?;
+    let size = opts.number("font_size")?.unwrap_or(role.metrics().size);
+    if !(8.0..=48.0).contains(&size) {
+        return Err(Error::runtime("font_size must be in 8..48 DIP"));
+    }
+    let optional_text = |field: &str| -> Result<Option<Arc<str>>> {
+        match args.raw_get(field)? {
+            Value::Nil => Ok(None),
+            Value::String(s) if valid_key(&s.to_str()?) => Ok(Some(s.to_str()?.as_ref().into())),
+            _ => Err(Error::runtime(format!(
+                "{field} must be a nonempty UTF-8 string without NUL"
+            ))),
+        }
+    };
+    let font = optional_text("font")?;
+    // LOGFONTW 字族字段含结尾 NUL 共 32 个 UTF-16 单元，不能截断后选错字族。
+    if font.as_ref().is_some_and(|s| s.encode_utf16().count() > 31) {
+        return Err(Error::runtime("font must be at most 31 UTF-16 units"));
+    }
+    let placeholder = optional_text("placeholder")?.unwrap_or_else(|| "点击输入…".into());
+    // 先合并 CRLF，再统一阅读态识别的硬换行；常见的 LF 正文无需临时副本。
+    let raw = content.to_str()?;
+    let normalized = raw
+        .contains(|c| c != '\n' && NEWLINES.contains(&c))
+        .then(|| raw.replace("\r\n", "\n").replace(NEWLINES, "\n"));
+    let content = normalized.as_deref().unwrap_or(&raw);
+    if content.contains('\0') || editor_units(content) > max_length {
         return Err(Error::runtime(
-            "scroll_text requires a nonempty string key without NUL",
+            "text_editor content contains NUL or exceeds max_length (UTF-16 with CRLF)",
         ));
     }
+    if !multiline && (content.contains('\n') || placeholder.contains(NEWLINES)) {
+        return Err(Error::runtime(
+            "single-line text_editor does not accept line breaks",
+        ));
+    }
+    let mut events = 0;
+    let mut callbacks = Vec::new();
+    for (name, event) in EDITOR_CALLBACKS {
+        if let Some(f) = args.raw_get::<Option<mlua::Function>>(name)? {
+            events |= event.bit();
+            callbacks.push((event, f));
+        }
+    }
+    if !readonly
+        && events
+            & (EditorEvent::Commit.bit()
+                | EditorEvent::Change.bit()
+                | EditorEvent::Submit.bit()
+                | EditorEvent::Blur.bit())
+            == 0
+    {
+        return Err(Error::runtime(
+            "editable text_editor needs on_commit, on_change, on_submit or on_blur",
+        ));
+    }
+    let element = leaf(
+        lua,
+        &opts,
+        ViewKind::TextEditor {
+            content: content.into(),
+            placeholder,
+            options: EditorOptions {
+                style: ScrollStyle {
+                    role,
+                    font,
+                    size,
+                    multiline,
+                },
+                color: opts.color("color")?.unwrap_or(Color::TEXT_PRIMARY),
+                max_length,
+                readonly,
+                autofocus: flag(&args, "autofocus")?.unwrap_or(false),
+                submit_on_enter,
+                selection,
+                events,
+            }
+            .into(),
+            generation,
+        },
+    )?;
+    for (event, f) in callbacks {
+        element.set_nth_user_value(2 + event as usize, f)?;
+    }
+    Ok(element)
+}
+
+fn scroll_text(lua: &Lua, (content, args): (Value, Table), generation: u64) -> Result<AnyUserData> {
+    let content = document_text("scroll_text", content, &args)?;
     let opts = Options(Some(args));
     for field in ["lines", "truncate", "transition"] {
         if opts.get::<Value>(field)?.is_some() {
@@ -314,7 +465,7 @@ fn scroll_text(lua: &Lua, (content, args): (Value, Table), generation: u64) -> R
         &opts,
         ViewKind::ScrollText {
             content: content.to_str()?.as_ref().into(),
-            style: text_style(&opts)?,
+            style: text_style(&opts, TextStyle::Label)?,
             color: opts.color("color")?,
             generation,
         },
@@ -333,7 +484,7 @@ fn text(lua: &Lua, (content, opts): (Value, Options)) -> Result<AnyUserData> {
         Some("middle") => Truncate::Middle,
         _ => return Err(Error::runtime("truncate must be head, middle or tail")),
     };
-    let style = text_style(&opts)?;
+    let style = text_style(&opts, TextStyle::Label)?;
     let transition = match opts.get::<String>("transition")?.as_deref() {
         None => None,
         Some("numeric") => Some(ContentTransition::Numeric),

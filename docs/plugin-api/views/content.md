@@ -35,6 +35,104 @@ local expanded = { size = "l", center = ui.text("观测记录"), bottom = ui.scr
 - 未读段落按需排版，滚动条长度可能随实际行数调整。首次跳到无换行超长段落的深处时，宿主会分批完成排版。
 - 正文可上下拖动，滚轮每格移动三行，到首尾不切岛。Activity 键盘导航时 `↑` / `↓` 逐行，聚焦滑块时优先调值。`PageUp` / `PageDown` 每次一屏并保留一行，最少移动一行。临时岛不抢焦点。
 
+## 正文编辑框
+
+开发版提供 `ui.text_editor(text, opts)`。把它直接放在 Activity 的 M、L 或 XL `expanded.bottom`，与分页器互斥。下面的便签在插件本次运行期间保留正文：
+
+```lua
+local ui, note = island.ui
+note = island.activity {
+    id = "note",
+    state = { text = "" },
+    view = function(s)
+        return {
+            compact = { leading = ui.symbol("Edit") },
+            expanded = {
+                size = "l",
+                center = ui.text("便签"),
+                bottom = ui.text_editor(s.text, {
+                    key = "body",
+                    placeholder = "点击这里，写点什么…",
+                    on_commit = function(text) note:set { text = text } end,
+                }),
+            },
+        }
+    end,
+}
+```
+
+点击正文或用键盘聚焦后按 `Enter` / `Space` 原地编辑，移出时保持展开。输入法组词时由输入法优先处理按键。插件负责用新快照确认内容并持久化。
+
+### 编辑选项
+
+`text` 是不含 NUL 的 UTF-8 纯文本。多行正文中的 CRLF、CR、LF 和其他硬换行（含 U+2028、U+2029）统一为 LF。支持[通用布局选项](index.md#栈布局)，另有：
+
+| 选项 | 规则 |
+| --- | --- |
+| `key` | 必填，遵循[滚动正文](#滚动正文)的唯一性要求。同一 Activity 用 `set` 连续刷新同一 Key 时保留草稿、撤销栈和选区。切换文档须换 Key。 |
+| `placeholder` | 空正文提示，默认「点击输入…」，不能全为空白或含 NUL，不写入正文。 |
+| `multiline` | 默认 `true`。`false` 使用单行编辑框，输入时水平滚动；正文与提示不能含换行。切换单行与多行在下次进入编辑时生效。 |
+| `enter_behavior` | 多行默认 `"newline"`；设为 `"submit"` 后 `Enter` 确认、`Shift+Enter` 换行。单行仅支持 `"submit"`，可省略。`Ctrl+Enter` 始终确认。 |
+| `max_length` | 整数 1–32,767，默认 32,767，按 Windows UTF-16 单元计。换行占 CRLF 两个单元，替换选区后空间不足时按回车换行无效。粘贴后若有单个换行符无法补成 CRLF，会用空格保留分隔。传入正文超限会报错。编辑时调低上限不会截断已有草稿。 |
+| `readonly` | 默认 `false`。只读时可以聚焦、移动光标、选择和复制，不接受修改。 |
+| `autofocus` | 默认 `false`。设为 `true` 后，用户单击或用键盘展开 Activity 时自动聚焦一次。悬停展开、预览和刷新不抢焦点。 |
+| `style`、`font`、`font_size`、`color` | `style` 沿用 `ui.text` 的字号角色，默认 `subtitle`。可用本机字族名（最多 31 个 UTF-16 单元）和 8–48 DIP 的字号覆盖。正文颜色接受 `#RRGGBB` / `#RRGGBBAA`，默认为白色。 |
+| `selection` | `{ start = 0, length = 0 }`，两项均为 0–32,767 的整数，省略 `length` 表示光标。进入编辑时优先于点击位置；在新快照中改变选区值可再次定位，越界截到文末。 |
+
+选区按 **从 0 开始的 Unicode 标量** 计数，和 `max_length` 的单位不同。`"😀\n甲"` 中的 `甲` 对应 `{ start = 2, length = 1 }`。组合字符可占多个位置。未指定 `selection` 时点击按字形定位，键盘激活和自动聚焦定位到末尾。
+
+### 编辑事件
+
+所有回调均为 `function(text, selection)`，参数是该次事件的完整正文和选区。只需文字时可省略第二个形参。可编辑时至少提供 `on_change`、`on_commit`、`on_submit`、`on_blur` 之一；只读时均可省略。
+
+| 回调 | 触发条件 |
+| --- | --- |
+| `on_focus` | 取得原生焦点，初始选区已就位。 |
+| `on_change` | 草稿变化，包括粘贴、删除、撤销和输入法上屏。适合做预览；不要把它当成不可撤销的保存。 |
+| `on_selection_change` | 光标或选区改变，包括只移动光标。 |
+| `on_commit` | 结束时正文不同于入场值，且没有取消。 |
+| `on_submit` | `Ctrl+Enter` 或配置为确认的 `Enter`。在 `on_commit` 之后调用，正文未变也通知。 |
+| `on_cancel` | **声明后才会使 `Esc` 放弃草稿**，传入入场正文和初始选区，跳过 `on_commit`、`on_submit`。若已在 `on_change` 更新插件状态，可在这里恢复。 |
+| `on_blur` | 结束编辑的最后一条通知。取消时传入恢复后的值。 |
+
+`Tab`、失焦和未声明 `on_cancel` 时的 `Esc` 都会提交改动，但不触发 `on_submit`。插件按钮（如「完成」）引起的提交先于按钮回调。在 `on_commit` 中将 `opacity` 设为 0 时，只要保留同一文档和回调，后续确认和失焦通知仍会送达。回调不授予打开偏好或激活通知的权限。
+
+同一文档相邻的同类草稿、选区或提交快照可合并，不能依赖回调逐键计数。严重积压时优先保留草稿、提交、确认、取消和失焦各自的最新值，保留确认所需的提交，撤销依赖被覆盖版本的待处理操作。切换 Key、撤回和换代后不再交付旧事件，即使使用原 ID 和 Key 重建也不会继承旧草稿。重载宽限期内旧快照只读。
+
+### 单行标题示例
+
+点击展开后自动选中标题。输入时更新光标读数，按 `Enter` 确认或按 `Esc` 恢复。`selection` 只在入场时选中全文，更新读数时不会拉回光标。
+
+```lua
+local ui, title = island.ui
+title = island.activity {
+    id = "title",
+    state = { text = "周六去图书馆", status = "修改标题" },
+    view = function(s)
+        return {
+            compact = { leading = ui.symbol("Edit") },
+            expanded = {
+                size = "m",
+                center = ui.text(s.status),
+                bottom = ui.text_editor(s.text, {
+                    key = "title", multiline = false, max_length = 64,
+                    autofocus = true, selection = { start = 0, length = 64 },
+                    style = "title", font = "Microsoft YaHei UI", font_size = 18,
+                    color = "#76E5C4",
+                    on_focus = function() title:set { status = "修改标题" } end,
+                    on_change = function(_, sel)
+                        title:set { status = "光标位置 " .. sel.start }
+                    end,
+                    on_commit = function(text) title:set { text = text } end,
+                    on_submit = function() title:set { status = "已确认" } end,
+                    on_cancel = function(text) title:set { text = text, status = "已取消" } end,
+                }),
+            },
+        }
+    end,
+}
+```
+
 ## 图标
 
 `ui.symbol("Sync", { size = 16, color = "#0A84FF" })` 接受 `IslandSymbolName` 语义名或单个系统图标字形，未知名称报错。与 `@icon`、偏好页共用符号名。优先使用语义名；直接传字形时需确认 Win11 的 Segoe Fluent Icons 和 Win10 的 Segoe MDL2 Assets 均有该码位。

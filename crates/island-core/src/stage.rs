@@ -44,7 +44,7 @@ use crate::{
         self, Anchor, BlobId, Body, BridgeMotion, Cluster, Frame, GroupId, Presence, Segment,
         SegmentKind, SegmentMotion,
     },
-    view::{ButtonHold, Color, Rect, Size},
+    view::{ButtonHold, Color, EditorEvent, Rect, Size, TextSelection},
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -210,9 +210,20 @@ pub enum StageEvent {
         path: ViewPath,
         value: f32,
     },
+    TextEditor(TextEdit),
     PageChanged(PageChange),
     Placements(Vec<DetachedGroup>),
     Menu(MenuAction),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextEdit {
+    pub id: ActivityId,
+    pub node: NodeId,
+    pub path: ViewPath,
+    pub text: Arc<str>,
+    pub selection: TextSelection,
+    pub kind: EditorEvent,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -256,7 +267,7 @@ struct Park {
 pub struct Hit {
     pub blob: BlobId,
     pub owner: Option<Owner>,
-    /// 开关复用按钮的命中与按压，额外记录请求值。
+    /// 编辑框和开关复用按钮的命中路径；开关额外记录请求值。
     pub button: Option<(NodeId, ViewPath)>,
     pub toggle: Option<bool>,
     pub slider: Option<(NodeId, ViewPath)>,
@@ -397,6 +408,8 @@ pub struct Stage<M> {
     inbox: inbox::Inbox,
     selector: Option<Selector>,
     navigation: Option<Navigation>,
+    editor: Option<(Hit, Option<Point>)>,
+    pending_editor: Option<Hit>,
     collapse_at: Option<Duration>,
     manual_hidden: bool,
     hide_policy: HidePolicy,
@@ -464,6 +477,8 @@ impl<M: TextMeasurer> Stage<M> {
             inbox: inbox::Inbox::default(),
             selector: None,
             navigation: None,
+            editor: None,
+            pending_editor: None,
             collapse_at: None,
             manual_hidden: false,
             hide_policy: HidePolicy::default(),
@@ -559,6 +574,13 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub fn handle(&mut self, input: Input, at: Duration) {
+        // 展开过渡期间的新操作优先于尚未兑现的自动聚焦。
+        if matches!(
+            input,
+            Input::Down(..) | Input::Key(_) | Input::BeginNavigation | Input::Wheel { .. }
+        ) {
+            self.pending_editor = None;
+        }
         self.handle_input(input, at);
         // 菜单、捕获和键盘导航可能提前消费输入，退出时也要重新计时。
         self.schedule_dock();
@@ -769,6 +791,10 @@ impl<M: TextMeasurer> Stage<M> {
             }
             Input::Leave => self.leave(),
             Input::Down(p, gesture) => {
+                // 编辑框内的按下由系统控件消费。到达这里的是它以外的新操作。
+                if self.editing() {
+                    self.exit_interaction();
+                }
                 self.expand_at = None;
                 self.wheel_delta = 0;
                 self.pointer_move(p);
@@ -993,7 +1019,7 @@ impl<M: TextMeasurer> Stage<M> {
         if self.expand_at.take_if(|at| *at <= through).is_some()
             && let Some(hit) = self.hover_expansion()
         {
-            self.activate_hit(hit.clone(), self.cursor);
+            self.activate_hit(hit.clone(), self.cursor, false);
         }
         if self.dock_switch_at.take_if(|at| *at <= through).is_some() {
             self.dock_bar = !self.dock_bar;
@@ -1235,6 +1261,14 @@ impl<M: TextMeasurer> Stage<M> {
         });
         if self.concealed() && self.bodies.iter().all(|b| b.hidden.is_settled()) {
             self.discard_expansion();
+        }
+        // 先兑现自动聚焦，再把正文的内容版本写入本帧。
+        if let Some(hit) = self.pending_editor.take() {
+            if self.editor_target(&hit).is_some() {
+                self.begin_editing(hit, None);
+            } else {
+                self.pending_editor = Some(hit);
+            }
         }
         self.rebuild_frame(dt);
         self.record_alert_frame();

@@ -57,7 +57,7 @@ pub(super) fn cycle(current: Option<usize>, count: usize, reverse: bool) -> usiz
 
 impl<M: TextMeasurer> Stage<M> {
     pub fn navigating(&self) -> bool {
-        self.navigation.is_some()
+        self.navigation.is_some() || self.editor.is_some()
     }
 
     pub fn focus_ring(&self) -> Option<FocusRing> {
@@ -199,7 +199,7 @@ impl<M: TextMeasurer> Stage<M> {
                             })
                     })
                     .map(|(_, p)| Hit {
-                        button: (p.paint.button() || p.paint.toggle_request().is_some())
+                        button: (!matches!(p.paint, Paint::Slider(_)))
                             .then(|| (p.id.clone(), p.path.clone())),
                         toggle: p.paint.toggle_request(),
                         slider: matches!(p.paint, Paint::Slider(_))
@@ -302,6 +302,23 @@ impl<M: TextMeasurer> Stage<M> {
     // 只在选取或重新解析焦点时构建读屏名称，避免逐帧格式化和朗读活动正文。
     fn focus_navigation(&mut self, focus: Hit) {
         let name: Option<Arc<str>> = match (focus.blob, focus.owner.as_ref(), &self.selector) {
+            // 键盘展开会在正文淡入前确定焦点。读屏名称取目标图元，激活仍须复核实时命中。
+            (BlobId::Expanded(_), Some(Owner::Activity(_)), _)
+                if let Some((node, path)) = &focus.button
+                    && let Some(t) = self.content.scroll()
+                    && t.item.id == *node
+                    && t.item.path == *path
+                    && let Some(options) = t.item.paint.editor() =>
+            {
+                Some(
+                    if options.readonly {
+                        "只读正文"
+                    } else {
+                        "编辑正文"
+                    }
+                    .into(),
+                )
+            }
             (_, Some(Owner::Alert(id)), _) if focus.alert_action(&self.arbiter).is_some() => {
                 Some(format!("打开{}提醒", self.arbiter.plugin_name(&id.plugin)).into())
             }
@@ -347,6 +364,10 @@ impl<M: TextMeasurer> Stage<M> {
 
     pub(super) fn reconcile_interaction(&mut self) {
         self.reconcile_menu();
+        // 编辑焦点不能像导航焦点一样回退到相邻目标。
+        if self.editor.is_some() && self.editor_view().is_none() {
+            self.exit_interaction();
+        }
         // 同一对象上报读数不能压过正在拖动的手指；也在这里撤销失效的捕获。
         if self.slider.is_some()
             && let Some(p) = self.cursor
@@ -404,15 +425,25 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn exit_interaction(&mut self) {
+        self.pending_editor = None;
         let menu = self.menu.take();
         let navigation = self.navigation.take();
-        if menu.is_some() || navigation.is_some() {
+        let editor = self.editor.take();
+        if let Some((hit, _)) = &editor {
+            self.invalidate_scroll(hit.blob);
+        }
+        if editor.is_some() || menu.is_some() || navigation.is_some() {
             self.dirty = true;
             self.resume_pointer();
         }
     }
 
     pub(super) fn navigation_key(&mut self, key: NavigationKey, at: Duration) {
+        if self.editor.is_some() && key == NavigationKey::Escape {
+            self.exit_interaction();
+            self.close_user_expansion();
+            return;
+        }
         // 按下到松手或失去捕获期间，菜单不能截走手势的结束事件；Esc 仍可退出导航。
         if key != NavigationKey::Escape && (self.pressed.is_some() || self.capturing()) {
             return;
@@ -481,7 +512,7 @@ impl<M: TextMeasurer> Stage<M> {
                 if self.begin_button_press(&hit, Some(key), at) {
                     self.feedback();
                 } else {
-                    self.activate_hit(hit, None);
+                    self.activate_hit(hit, None, true);
                 }
             }
             NavigationKey::Left

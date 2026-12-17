@@ -552,6 +552,19 @@ impl Pump<'_> {
                 self.publications
                     .action(&owner, &node, &path, ui::Action::Slider, value)
             }),
+            PluginEvent::TextEditor(edit) => self.worker.call(|| {
+                let selection = self.lua.create_table_from([
+                    ("start", edit.selection.start),
+                    ("length", edit.selection.length),
+                ])?;
+                self.publications.action(
+                    &Owner::Activity(edit.id),
+                    &edit.node,
+                    &edit.path,
+                    ui::Action::Editor(edit.kind),
+                    (edit.text.as_ref(), selection),
+                )
+            }),
             PluginEvent::PageChanged(page) => self.worker.call(|| {
                 self.publications.action(
                     &Owner::Activity(page.id),

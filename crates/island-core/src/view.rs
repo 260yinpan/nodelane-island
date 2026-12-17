@@ -256,6 +256,108 @@ pub struct View {
 /// 右侧每页保留一枚指示点，限制短呈现的密度与同时预排的页数。
 pub const MAX_PAGES: u8 = 8;
 
+/// 正文排版、单行输入校验和系统粘贴共用同一组硬换行符。
+pub const NEWLINES: [char; 7] = [
+    '\r', '\n', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
+];
+
+/// 原生编辑框按 UTF-16 计数，换行占 CRLF 两个单元。
+pub const EDITOR_LIMIT: usize = 32767;
+
+/// 插件正文已统一为 LF，系统控件的长度和选区坐标还要计入每个 CR。
+pub fn editor_char_units(c: char) -> usize {
+    c.len_utf16() + usize::from(c == '\n')
+}
+
+pub fn editor_units(text: &str) -> usize {
+    text.chars().map(editor_char_units).sum()
+}
+
+/// 阅读和原生编辑共用字号；单行不参与软换行和纵向滚动。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScrollStyle {
+    pub role: TextStyle,
+    pub font: Option<Arc<str>>,
+    pub size: f32,
+    pub multiline: bool,
+}
+
+impl From<TextStyle> for ScrollStyle {
+    fn from(role: TextStyle) -> Self {
+        Self {
+            role,
+            font: None,
+            size: role.metrics().size,
+            multiline: true,
+        }
+    }
+}
+
+impl ScrollStyle {
+    pub fn line_height(&self) -> f32 {
+        let m = self.role.metrics();
+        m.line_height * (self.size / m.size)
+    }
+}
+
+/// 插件以 LF 正文中的 Unicode 标量计数，零起点，长度为零表示光标。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TextSelection {
+    pub start: usize,
+    pub length: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditorEvent {
+    Commit,
+    Change,
+    Focus,
+    Blur,
+    Submit,
+    Cancel,
+    SelectionChange,
+}
+
+impl EditorEvent {
+    pub const fn bit(self) -> u8 {
+        1 << self as u8
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EditorOptions {
+    pub style: ScrollStyle,
+    pub color: Color,
+    pub max_length: usize,
+    pub readonly: bool,
+    pub autofocus: bool,
+    pub submit_on_enter: bool,
+    pub selection: Option<TextSelection>,
+    /// 只传订阅位，不把 Lua 回调带到 UI 线程。
+    pub events: u8,
+}
+
+impl EditorOptions {
+    pub fn listens(&self, event: EditorEvent) -> bool {
+        self.events & event.bit() != 0
+    }
+}
+
+impl Default for EditorOptions {
+    fn default() -> Self {
+        Self {
+            style: TextStyle::Subtitle.into(),
+            color: Color::TEXT_PRIMARY,
+            max_length: EDITOR_LIMIT,
+            readonly: false,
+            autofocus: false,
+            submit_on_enter: false,
+            selection: None,
+            events: EditorEvent::Commit.bit(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ViewKind {
     HStack(Stack),
@@ -284,6 +386,14 @@ pub enum ViewKind {
         content: Arc<str>,
         style: TextStyle,
         color: Option<Color>,
+        generation: u64,
+    },
+    /// 阅读时复用滚动正文，只有用户激活后才挂载系统编辑框。
+    TextEditor {
+        content: Arc<str>,
+        placeholder: Arc<str>,
+        options: Arc<EditorOptions>,
+        /// 连续在场的文档代次；撤回重建时即便 Key 相同也不可继承旧草稿。
         generation: u64,
     },
     Image(Image),

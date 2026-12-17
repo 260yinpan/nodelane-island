@@ -20,6 +20,7 @@ use std::cell::Cell;
 use windows::Win32::Graphics::Gdi::{
     CreateRectRgn, DeleteObject, EqualRgn, GetWindowRgn, HRGN, PtInRegion, RGN_ERROR,
 };
+use windows::Win32::System::Threading::GetCurrentThreadId;
 
 #[test]
 #[ignore = "briefly activates Island on the input desktop; run alone with a visible external foreground"]

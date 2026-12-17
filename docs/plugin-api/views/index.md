@@ -2,7 +2,7 @@
 
 用 `island.ui` 构建单个 View，填入 [Activity、Alert 或 Transient](../publication.md) 的 Slot。只想组合图标、标题和读数？从[呈现模板](presentation.md)开始。
 
-- [文字、图标和图像](content.md) · [滚动正文](content.md#滚动正文)
+- [文字、图标和图像](content.md) · [滚动正文](content.md#滚动正文) · [正文编辑框](content.md#正文编辑框)
 - [按钮、开关、滑块和选择](controls.md)
 - [分页与短列表](navigation.md)
 - [进度、仪表与采样图](progress.md)

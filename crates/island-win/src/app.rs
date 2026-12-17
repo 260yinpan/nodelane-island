@@ -1,3 +1,4 @@
+mod editor;
 mod transient;
 
 #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
@@ -31,15 +32,8 @@ use windows::{
             Dxgi::*,
             Gdi::{ClientToScreen, HMONITOR},
         },
-        System::{
-            SystemInformation::GetTickCount64,
-            Threading::{GetCurrentThreadId, INFINITE},
-        },
-        UI::{
-            Controls::WM_MOUSELEAVE,
-            Input::{Ime::ImmDisableIME, KeyboardAndMouse::*},
-            WindowsAndMessaging::*,
-        },
+        System::{SystemInformation::GetTickCount64, Threading::INFINITE},
+        UI::{Controls::WM_MOUSELEAVE, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
     core::w,
 };
@@ -86,6 +80,7 @@ struct App {
     menu_keys: hook::MenuKeys,
     unobserved_expansion: Option<Owner>,
     hotkeys: Option<Hotkeys<Registration>>,
+    editor: Option<editor::Editor>,
     keyboard_focus: Option<KeyboardFocus>,
     tracker: monitor::Tracker,
     renderer: Option<Renderer>,
@@ -130,11 +125,6 @@ impl App {
 
     fn new(test: bool) -> Result<Self, Error> {
         let target = primary_monitor();
-        // SAFETY: Only this Island popup thread is affected. Its windows accept navigation
-        // keys, never text composition. Disable the default IME before creating either HWND.
-        unsafe {
-            let _ = ImmDisableIME(GetCurrentThreadId());
-        }
         let mut app = Self::on_monitor(test, target, IslandScale::default())?;
         app._power = Some(DisplayPower::subscribe(app.render_window.0)?);
         app.inputs.reserve(mailbox::CAPACITY);
@@ -168,6 +158,7 @@ impl App {
             menu_keys: hook::MenuKeys::default(),
             unobserved_expansion: None,
             hotkeys: None,
+            editor: None,
             keyboard_focus: None,
             tracker: monitor::Tracker::default(),
             renderer: None,
@@ -583,6 +574,18 @@ impl App {
                 self.discard_renderer();
             }
             self.transient_message(&msg, now);
+            if msg.hwnd == self.input_window.0 && msg.message == EDITOR_CHANGED {
+                if let Some(editor) = &mut self.editor
+                    && editor.hwnd().0 as usize == msg.wParam.0
+                {
+                    editor.changed(&mut self.stage);
+                }
+                continue;
+            }
+            if self.editor.as_ref().is_some_and(|e| e.hwnd() == msg.hwnd) {
+                self.editor_message(&msg, now)?;
+                continue;
+            }
             if (msg.hwnd == self.input_window.0
                 || msg.hwnd.is_invalid() && msg.message == hook::MENU_KEY)
                 && self.keyboard_message(&msg, now)?
@@ -685,9 +688,13 @@ impl App {
             return Ok(true);
         }
         if msg.message == FOCUS_LOST {
-            // SAFETY: GetFocus inspects this UI thread's focus; discard a stale loss
-            // notification if a subsequent navigation already regained the HWND.
-            if self.keyboard_focus.is_some() && unsafe { GetFocus() } != self.input_window.0 {
+            // 父窗移焦给 EDIT 也会收到失焦通知，按当前交互实际要求的焦点去重。
+            let expected = self
+                .editor
+                .as_ref()
+                .map_or(self.input_window.0, editor::Editor::hwnd);
+            // SAFETY: 只读取本线程焦点，失效的异步通知不能结束后续交互。
+            if self.keyboard_focus.is_some() && unsafe { GetFocus() } != expected {
                 self.stage.handle(Input::EndNavigation, now);
                 self.sync_hook(now)?;
             }
@@ -781,6 +788,7 @@ impl App {
         }
         self.stage.handle(Input::CancelInteraction, now);
         self.sync_transient(now);
+        self.sync_editor(now);
         self.keyboard_focus = None;
         // 菜单或更多关闭后可退回普通钩子，普通钩子失败后不再为同一展开体逐帧重试。
         if !pointer_popup {
@@ -801,13 +809,16 @@ impl App {
             return Ok(());
         }
         self.sync_transient(now);
+        let was_editing = self.editor.is_some();
+        self.sync_editor(now);
         let menu = self.stage.menu_open();
         let navigating = self.stage.navigating();
         if let Some(focus) = &mut self.keyboard_focus {
             focus.describe_button(self.stage.focused_button());
         }
         if !navigating && let Some(focus) = self.keyboard_focus.take() {
-            if self.captured.is_some() {
+            // 点击编辑框外的控件时，新手势已捕获，归还编辑焦点不能取消这次点击。
+            if self.captured.is_some() && !was_editing {
                 self.release_capture()?;
                 self.stage.handle(Input::CaptureLost, now);
             }
@@ -827,8 +838,10 @@ impl App {
         };
         let interacting = menu || navigating || escape_only;
         let expanded = self.stage.reading_owner();
-        // 单独显示 Alert 时，输入窗的移动和离开消息足以维护悬停，无需监听岛外操作。
-        if !interacting && matches!(expanded, None | Some(Owner::Alert(_))) {
+        // 编辑时以系统失焦为准，岛外的输入法候选窗和系统编辑菜单都不应被当成外点。
+        // 单独显示 Alert 时，输入窗的移动和离开消息足以维护悬停。
+        if self.stage.editing() || !interacting && matches!(expanded, None | Some(Owner::Alert(_)))
+        {
             self.hook = None;
             self.unobserved_expansion = None;
         } else if (interacting || expanded != self.unobserved_expansion.as_ref())
@@ -957,7 +970,8 @@ impl App {
 
     fn input_at(&self, screen: POINT) -> bool {
         // SAFETY: WindowFromPoint only queries the topmost input window at this screen pixel.
-        unsafe { WindowFromPoint(screen) == self.input_window.0 }
+        let hwnd = unsafe { WindowFromPoint(screen) };
+        hwnd == self.input_window.0 || self.editor.as_ref().is_some_and(|e| e.hwnd() == hwnd)
     }
 
     fn hits_island(&self, p: Point) -> bool {
@@ -1142,7 +1156,6 @@ impl App {
         if outside_down {
             // 一次操作可能同时投递按下和窗口事件，退役本代监听，避免影响下一次交互。
             self.hook = None;
-            self.keyboard_focus = None;
             if self.captured.is_some() && !self.stage.capturing() {
                 self.release_capture()?;
             }

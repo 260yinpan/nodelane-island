@@ -880,7 +880,7 @@ impl<M: TextMeasurer> Stage<M> {
                     self.feedback();
                     return;
                 }
-                self.activate_hit(hit, Some(p));
+                self.activate_hit(hit, Some(p), true);
                 return;
             }
         }
@@ -901,7 +901,7 @@ impl<M: TextMeasurer> Stage<M> {
         ready
     }
 
-    pub(super) fn activate_hit(&mut self, hit: Hit, click_point: Option<Point>) {
+    pub(super) fn activate_hit(&mut self, hit: Hit, click_point: Option<Point>, explicit: bool) {
         if hit.blocked || !self.allows_input(hit.blob) {
             return;
         }
@@ -909,7 +909,18 @@ impl<M: TextMeasurer> Stage<M> {
             self.activate_inbox(hit, click_point);
             return;
         }
+        if let Some(Owner::Activity(id)) = &hit.owner
+            && self.editor_target(&hit).is_some()
+        {
+            // 重载宽限期仍可阅读旧快照，但不能把草稿交给新代。
+            if self.arbiter.activity_live(id) {
+                self.begin_editing(hit, click_point);
+            }
+            self.feedback();
+            return;
+        }
         let mut open_at = None;
+        let mut opened = false;
         if let Some(id) = hit.alert_action(&self.arbiter) {
             // 借用带版本的结束回执，避免同 ID 更新后旧点击打开新的目标。
             self.arbiter.finish(id, AlertEndReason::Activated, self.now);
@@ -960,7 +971,7 @@ impl<M: TextMeasurer> Stage<M> {
                     }
                     self.arbiter.click_activity(&id, self.now);
                     if self.arbiter.decision().expanded != before {
-                        let opened =
+                        opened =
                             matches!(self.arbiter.decision().expanded, Some(Owner::Activity(_)));
                         if opened {
                             open_at = click_point.map(|p| (hit.blob, p));
@@ -1000,6 +1011,13 @@ impl<M: TextMeasurer> Stage<M> {
             }
         }
         self.sync_content(None, None, open_at);
+        // 只有明确点击或键盘展开才授权一次。等正文实际可交互后再挂载，悬停不借焦点。
+        if explicit && opened {
+            self.pending_editor = self
+                .content
+                .scroll()
+                .and_then(|s| s.autofocus(&self.arbiter));
+        }
     }
 }
 

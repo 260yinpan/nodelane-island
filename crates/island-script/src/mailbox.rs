@@ -1,4 +1,4 @@
-//! 普通事件有界合并，Alert 结局按在途版本留存，两者按同一投递顺序消费。
+//! 普通事件和编辑通知分别有界合并，Alert 结局按在途版本留存，共用投递顺序。
 //! A plugin producing many distinct snapshots can wait for outbox space. Revoking
 //! its generation releases that wait even if the UI never consumes another command.
 use crate::{
@@ -10,9 +10,11 @@ use island_core::{
         ActivityId, ActivityViews, AlertEndReason, AlertId, AlertSnapshot, ExpandedViews,
         HOST_ALERT_CHANNEL, HostCommand, PREVIEW_ALERT_PREFIX,
     },
+    arbiter::Owner,
+    layout::{Identity, NodeId},
     prefs::{PreviewResponse, PreviewUnavailable},
-    stage::Input,
-    view::{TextStyle, View, Width},
+    stage::{Input, TextEdit},
+    view::{EditorEvent, Key, TextStyle, View, ViewKind, Width},
 };
 use std::{
     collections::{HashMap, VecDeque, hash_map},
@@ -124,6 +126,9 @@ enum AlertSlot {
 #[derive(Default)]
 struct Incoming {
     queue: VecDeque<(u64, PluginEvent)>,
+    // 正文与偏好输入互不挤占。历史提交有上限，每个在途编辑框仍能交付最后一份全文。
+    editors: HashMap<ActivityId, (Key, u64)>,
+    edits: VecDeque<(u64, TextEdit)>,
     next_order: u64,
     alerts: HashMap<AlertId, AlertSlot>,
     ended: VecDeque<(u64, AlertId, u64, AlertEndReason)>,
@@ -138,25 +143,109 @@ struct Incoming {
 
 impl Incoming {
     fn is_empty(&self) -> bool {
-        self.queue.is_empty() && self.ended.is_empty() && self.transient_event.is_none()
+        self.queue.is_empty()
+            && self.edits.is_empty()
+            && self.ended.is_empty()
+            && self.transient_event.is_none()
+    }
+
+    // 迟到或已被覆盖的通知不入队，也不唤醒插件。
+    fn enqueue_edit(&mut self, edit: TextEdit) -> bool {
+        use EditorEvent::*;
+
+        if !matches!((self.editors.get(&edit.id), &edit.node),
+            (Some((key, generation)), NodeId::Stable(Identity::Key(node)))
+            if node == key && edit.path.generation == *generation)
+        {
+            return false;
+        }
+        // 只合并相邻的同类快照，不能跨过按钮、焦点交接或显式确认。
+        if matches!(edit.kind, Change | SelectionChange | Commit)
+            && self.edits.back().is_some_and(|(last, old)| {
+                *last + 1 == self.next_order && old.id == edit.id && old.kind == edit.kind
+            })
+        {
+            self.edits.pop_back();
+        } else if self.edits.len() >= CAPACITY {
+            let transient = |kind| matches!(kind, SelectionChange | Focus);
+            if let Some(i) = self.edits.iter().position(|(_, e)| transient(e.kind)) {
+                self.edits.remove(i);
+            } else if transient(edit.kind) {
+                return false;
+            } else if let Some(group) = self.superseded_edit(&edit.id, edit.kind) {
+                // 同一序号区间中只撤销依赖该文档旧版本的动作，不影响后续版本。
+                self.edits
+                    .retain(|(at, old)| !group.contains(at) || old.id != edit.id);
+                self.queue.retain(|(at, event)| match event {
+                    PluginEvent::Click { owner, .. }
+                    | PluginEvent::ButtonHold { owner, .. }
+                    | PluginEvent::SliderCommit { owner, .. } => {
+                        !group.contains(at)
+                            || !matches!(owner, Owner::Activity(id) if id == &edit.id)
+                    }
+                    _ => true,
+                });
+            }
+        }
+        self.edits.push_back((self.next_order, edit));
+        true
+    }
+
+    // 聚焦和选区已优先淘汰。按结束编辑时的通知顺序倒查，缺少订阅时仍视作同一组。
+    // 只有整组各自都有更新值才能淘汰，不能让确认越过它所依赖的提交。
+    fn superseded_edit(&self, id: &ActivityId, mut next: EditorEvent) -> Option<Range<u64>> {
+        use EditorEvent::*;
+
+        let mut group = self.next_order..self.next_order;
+        let mut kinds = next.bit();
+        let mut newer = 0;
+        for (at, old) in self.edits.iter().rev() {
+            if &old.id != id {
+                continue;
+            }
+            if !matches!(
+                (old.kind, next),
+                (Change, Commit | Submit | Cancel | Blur)
+                    | (Commit, Submit | Blur)
+                    | (Submit | Cancel, Blur)
+            ) {
+                if kinds & !newer == 0 {
+                    return Some(group);
+                }
+                newer |= kinds;
+                kinds = 0;
+                group.end = group.start;
+            }
+            group.start = *at;
+            kinds |= old.kind.bit();
+            next = old.kind;
+        }
+        (kinds & !newer == 0).then_some(group)
     }
 
     fn pop(&mut self) -> Option<PluginEvent> {
+        // 空队列用尚未分配的下一序号，排在所有待处理事件之后。
+        let ordinary = self.queue.front().map_or(self.next_order, |e| e.0);
+        let edit = self.edits.front().map_or(self.next_order, |e| e.0);
+        let ended = self.ended.front().map_or(self.next_order, |e| e.0);
         // 先撤销已关闭的 Transient，避免积压的异步结果继续发送用户内容。
         if let Some((first, event)) = &self.transient_event
             && (matches!(event, PluginEvent::TransientEnded(_))
-                || self.queue.front().is_none_or(|(order, _)| first < order)
-                    && self.ended.front().is_none_or(|(order, ..)| first < order))
+                || *first < ordinary.min(edit).min(ended))
         {
             return self.transient_event.take().map(|(_, event)| event);
         }
         // 共用投递序号，确保按钮点击先于同一次操作产生的 Alert 结局。
-        if let Some((first, ..)) = self.ended.front()
-            && self.queue.front().is_none_or(|(order, _)| first < order)
-        {
+        if ended < ordinary.min(edit) {
             let (_, id, revision, reason) = self.ended.pop_front().expect("已检查队首");
             self.alerts.remove(&id);
             return Some(PluginEvent::AlertEnded(id, revision, reason));
+        }
+        if edit < ordinary {
+            return self
+                .edits
+                .pop_front()
+                .map(|(_, e)| PluginEvent::TextEditor(e));
         }
         self.queue.pop_front().map(|(_, event)| event)
     }
@@ -210,6 +299,20 @@ impl Inbox {
         if !inbox.closed {
             inbox.transient = id.cloned();
             inbox.transient_event = None;
+        }
+    }
+
+    fn track_editor(&self, id: &ActivityId, document: Option<(Key, u64)>) {
+        let mut inbox = self.pending.lock().expect("inbox lock");
+        if inbox.closed || inbox.editors.get(id) == document.as_ref() {
+            return;
+        }
+        // 文档切换或撤回后，不把旧草稿留到同名编辑框再次出现时交付。
+        if inbox.editors.remove(id).is_some() {
+            inbox.edits.retain(|(_, edit)| &edit.id != id);
+        }
+        if let Some(document) = document {
+            inbox.editors.insert(id.clone(), document);
         }
     }
 
@@ -354,6 +457,10 @@ impl Inbox {
                 return true;
             }
             inbox.transient_event = Some((order, event));
+        } else if let PluginEvent::TextEditor(edit) = event {
+            if !inbox.enqueue_edit(edit) {
+                return true;
+            }
         } else {
             Self::enqueue_ordinary(&mut inbox.queue, order, event);
         }
@@ -435,6 +542,8 @@ impl Inbox {
             return;
         }
         inbox.closed = true;
+        inbox.editors.clear();
+        inbox.edits.clear();
         inbox.transient = None;
         inbox.transient_event = None;
         if let Some(slot) = inbox.selected.take() {
@@ -472,8 +581,11 @@ impl Inbox {
     pub fn batch_len(&self) -> usize {
         // 终态也计入每轮预算，剩余工作由 finish_batch 继续唤醒。
         let inbox = self.pending.lock().expect("inbox lock");
-        (inbox.queue.len() + inbox.ended.len() + usize::from(inbox.transient_event.is_some()))
-            .min(CAPACITY)
+        (inbox.queue.len()
+            + inbox.edits.len()
+            + inbox.ended.len()
+            + usize::from(inbox.transient_event.is_some()))
+        .min(CAPACITY)
     }
 
     pub fn finish_batch(&self) {
@@ -847,6 +959,16 @@ impl Sender {
             HostCommand::End(_) if matches!(key, Subject::Transient(_)) => {
                 self.state.inbox.track_transient(None);
             }
+            HostCommand::Upsert(a) => {
+                let document = a.views.expanded.bottom.as_ref().and_then(|v| match v.kind {
+                    ViewKind::TextEditor { generation, .. } => {
+                        Some((v.common.key.clone()?, generation))
+                    }
+                    _ => None,
+                });
+                self.state.inbox.track_editor(&a.id, document);
+            }
+            HostCommand::End(id) => self.state.inbox.track_editor(id, None),
             _ => {}
         }
         // Unload callbacks may still fail and deserve the generation's one host Alert.
@@ -978,6 +1100,131 @@ impl Sender {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_keeps_commits_across_actions_and_queue_pressure() {
+        use island_core::layout::{Slot, ViewPath};
+        let inbox = Inbox::new().unwrap();
+        let id = ActivityId::new("test", "note");
+        let key = Key::from("body");
+        inbox.track_editor(&id, Some((key.clone(), 1)));
+        let path = ViewPath {
+            slot: Slot::Bottom,
+            children: Arc::default(),
+            generation: 1,
+        };
+        let emit = |kind, text: &str| {
+            inbox.push(PluginEvent::TextEditor(TextEdit {
+                id: id.clone(),
+                node: NodeId::Stable(Identity::Key(key.clone())),
+                path: path.clone(),
+                text: text.into(),
+                selection: Default::default(),
+                kind,
+            }))
+        };
+        let post = |text: &str| emit(EditorEvent::Commit, text);
+        let save = || {
+            inbox.push(PluginEvent::Click {
+                owner: Owner::Activity(id.clone()),
+                node: NodeId::Path(path.clone()),
+                path: path.clone(),
+                toggle: None,
+            })
+        };
+        assert!(post("草稿") && post("甲") && save());
+        assert!(post("乙"));
+        assert!(matches!(inbox.pop(), Some(PluginEvent::TextEditor(e)) if &*e.text == "甲"));
+        assert!(matches!(inbox.pop(), Some(PluginEvent::Click { .. })));
+        for i in 0..=CAPACITY {
+            assert!(inbox.push(PluginEvent::Presentation(i.to_string().into(), None)));
+        }
+        assert!(matches!(inbox.pop(), Some(PluginEvent::TextEditor(e)) if &*e.text == "乙"));
+
+        // 占满所有不可淘汰的输入槽后，新正文仍必须先于保存到达。
+        while inbox.pop().is_some() {}
+        for _ in 0..CAPACITY - 1 {
+            assert!(post("旧") && save());
+        }
+        assert!(post("待送") && save() && post("最新") && save());
+        assert!(emit(EditorEvent::SelectionChange, "下一次移焦"));
+        let events: Vec<_> = std::iter::from_fn(|| inbox.pop()).collect();
+        assert!(matches!(&events[events.len() - 2..],
+            [PluginEvent::TextEditor(e), PluginEvent::Click { .. }] if &*e.text == "最新"));
+        assert_eq!(events.len(), CAPACITY * 2);
+        assert!(events.as_chunks::<2>().0.iter().all(|pair| matches!(
+            pair,
+            [PluginEvent::TextEditor(_), PluginEvent::Click { .. }]
+        )));
+        for kind in [
+            EditorEvent::Blur,
+            EditorEvent::Submit,
+            EditorEvent::Cancel,
+            EditorEvent::Change,
+        ] {
+            for _ in 0..CAPACITY {
+                assert!(emit(kind, "旧") && save());
+            }
+            assert!(emit(kind, "最新") && save());
+            let events: Vec<_> = std::iter::from_fn(|| inbox.pop()).collect();
+            assert_eq!(events.len(), CAPACITY * 2);
+            assert!(matches!(&events[events.len() - 2..],
+                [PluginEvent::TextEditor(e), PluginEvent::Click { .. }] if e.kind == kind && &*e.text == "最新"));
+        }
+        // 显式确认填满历史后，Tab 只提交下一版。不能挤掉最后一次确认所依赖的正文。
+        use EditorEvent::{Blur, Change, Commit, Submit};
+        for kinds in [&[Commit, Submit][..], &[Change, Commit, Submit, Blur]] {
+            let count = CAPACITY / kinds.len();
+            for n in 1..=count {
+                for &kind in kinds {
+                    assert!(emit(kind, &n.to_string()));
+                }
+                assert!(save());
+            }
+            assert!(post("Tab"));
+            let mut events = std::iter::from_fn(|| inbox.pop()).collect::<Vec<_>>();
+            assert!(matches!(events.pop(), Some(PluginEvent::TextEditor(e)) if &*e.text == "Tab"));
+            assert_eq!(events.len(), (count - 1) * (kinds.len() + 1));
+            let mut last = 0;
+            for group in events.chunks_exact(kinds.len() + 1) {
+                let PluginEvent::TextEditor(first) = &group[0] else {
+                    panic!()
+                };
+                let n = first.text.parse::<usize>().unwrap();
+                assert!(n > last);
+                last = n;
+                for (event, kind) in group.iter().zip(kinds) {
+                    assert!(
+                        matches!(event, PluginEvent::TextEditor(e) if e.kind == *kind && e.text == first.text)
+                    );
+                }
+                assert!(matches!(group.last(), Some(PluginEvent::Click { .. })));
+            }
+            assert_eq!(last, count);
+        }
+        assert!(emit(EditorEvent::Focus, "甲") && emit(EditorEvent::Change, "乙"));
+        assert!(emit(EditorEvent::Change, "丙") && post("丙") && emit(EditorEvent::Blur, "丙"));
+        for (kind, text) in [
+            (EditorEvent::Focus, "甲"),
+            (EditorEvent::Change, "丙"),
+            (EditorEvent::Commit, "丙"),
+            (EditorEvent::Blur, "丙"),
+        ] {
+            assert!(
+                matches!(inbox.pop(), Some(PluginEvent::TextEditor(e)) if e.kind == kind && &*e.text == text)
+            );
+        }
+        assert!(post("换文档"));
+        inbox.track_editor(&id, Some((Key::from("other"), 2)));
+        assert!(post("迟到的原文"));
+        inbox.track_editor(&id, Some((key.clone(), 3)));
+        assert!(post("同 Key 旧代迟到的原文"));
+        assert!(inbox.pop().is_none());
+        inbox.track_editor(&id, Some((key.clone(), 1)));
+        assert!(post("撤回"));
+        inbox.track_editor(&id, None);
+        assert!(inbox.pop().is_none());
+    }
 
     #[test]
     fn coalesced_wakes_survive_overflow_once() {

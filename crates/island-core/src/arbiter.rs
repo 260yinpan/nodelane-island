@@ -317,6 +317,11 @@ impl Arbiter {
         self.activities.get(id).map(|a| a.snapshot.as_ref())
     }
 
+    /// 重载宽限期只保留外观，旧插件已不能接收用户正文。
+    pub(crate) fn activity_live(&self, id: &ActivityId) -> bool {
+        self.activities.get(id).is_some_and(|a| a.grace.is_none())
+    }
+
     pub(crate) fn plugin_name<'a>(&'a self, id: &'a Arc<str>) -> &'a Arc<str> {
         self.policies
             .get(id)

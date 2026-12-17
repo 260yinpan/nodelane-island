@@ -15,7 +15,7 @@ use island_core::{
     arbiter::Owner,
     layout::{Identity, NodeId, ViewPath},
     prefs::{PrefsActionEvent, PreviewRequest},
-    stage::{ButtonRepeat, Input, PageChange, StageEvent},
+    stage::{ButtonRepeat, Input, PageChange, StageEvent, TextEdit},
     view::ButtonHold,
 };
 use std::{
@@ -73,6 +73,7 @@ pub enum PluginEvent {
         value: f32,
     },
     PageChanged(PageChange),
+    TextEditor(TextEdit),
     AlertEnded(AlertId, u64, AlertEndReason),
     TransientExpanded(ActivityId),
     TransientEnded(ActivityId),
@@ -619,6 +620,9 @@ impl PluginRouter {
             ),
             StageEvent::PageChanged(page) => {
                 (self.sender(&page.id.plugin), PluginEvent::PageChanged(page))
+            }
+            StageEvent::TextEditor(edit) => {
+                (self.sender(&edit.id.plugin), PluginEvent::TextEditor(edit))
             }
             StageEvent::AlertEnded(id, revision, reason) => (
                 self.sender(&id.plugin),

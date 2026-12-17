@@ -128,6 +128,8 @@ cargo run --locked -p island -- --stats
 cargo run --locked -p island -- --demo
 ```
 
+在 `--demo` 中展开「便签」，点击[正文编辑框](docs/plugin-api/views/content.md#正文编辑框)即可输入。`Enter` 换行，「完成」或 `Ctrl+Enter` 提交并收起；正文只保留到本次演示结束。
+
 提交前执行以下检查。核对 `island-core` 无依赖，`island-win` 与 `island-script` 互不依赖，宿主不依赖插件仓库。
 
 ```powershell

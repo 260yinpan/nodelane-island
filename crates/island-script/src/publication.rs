@@ -12,7 +12,7 @@ use island_core::{
     },
     arbiter::Owner,
     layout::{NodeId, ViewPath},
-    view::Color,
+    view::{Color, Key},
 };
 use mlua::{Error, Function, Lua, Result, Table, UserData, UserDataFields, UserDataMethods, Value};
 use std::{
@@ -110,6 +110,8 @@ fn accent(spec: &Table) -> Result<Option<Color>> {
 #[derive(Clone)]
 struct Activity {
     icon: Option<island_core::view::View>,
+    // view 可重入 set。各层状态副本共享当前文档，按实际发布顺序续接代次。
+    editor: Rc<Cell<Option<(Key, u64)>>>,
     channel: Arc<str>,
     priority: u8,
     accent: Option<Color>,
@@ -124,6 +126,7 @@ impl Activity {
             None => lua.create_table()?,
         };
         Ok(Self {
+            editor: Rc::default(),
             icon: lua
                 .app_data_ref::<island_core::view::View>()
                 .map(|icon| icon.clone()),
@@ -143,7 +146,7 @@ impl Activity {
     }
 
     fn snapshot(&self, id: &ActivityId) -> Result<(HostCommand, Actions)> {
-        let (active, mut views, actions) = match &self.view {
+        let (active, mut views, mut actions) = match &self.view {
             Some(view) => {
                 let table = view.call(&self.state)?;
                 let active = ui::flag(&table, "active")?.unwrap_or(false);
@@ -152,6 +155,8 @@ impl Activity {
             }
             None => Default::default(),
         };
+        let document = actions.bind_editor(views.expanded.bottom.as_mut(), self.editor.take());
+        self.editor.set(document);
         views.plugin_icon = self.icon.clone();
         let snapshot = ActivitySnapshot {
             id: id.clone(),
@@ -382,8 +387,8 @@ impl Publications {
         let Some(callback) = callback else {
             return Ok(());
         };
-        // 翻页只通知目标页，不授予打开设置或激活系统通知的权限。
-        if action == Action::PageChanged {
+        // 翻页和编辑通知都不授予打开设置或激活系统通知的权限。
+        if matches!(action, Action::PageChanged | Action::Editor(_)) {
             return callback.call(args);
         }
         self.invoke(callback, args)

@@ -7,8 +7,8 @@ use island_core::{
     },
     arbiter::Owner,
     layout::{self, Monospace},
-    stage::{Gesture, Input, NavigationKey, StageEvent},
-    view::{Color, ContentTransition, Rect, TextStyle, View, ViewKind},
+    stage::{Gesture, Input, NavigationKey, StageEvent, TextEdit},
+    view::{Color, ContentTransition, EditorEvent, Rect, TextStyle, View, ViewKind},
 };
 use island_script::{HostAction, PluginEvent, PluginHost, UnloadResult};
 use std::{sync::mpsc, time::Duration};
@@ -1523,6 +1523,245 @@ fn actions_keep_three_equal_columns_and_one_target_per_icon_label_pair() {
             assert_eq!(p.rect.height, 38.);
         }
     }
+}
+
+fn edit(a: &ActivitySnapshot, text: &str) -> TextEdit {
+    let layout = layout::expanded(&a.views, a.views.expanded.size, 1280., &Monospace);
+    let body = layout
+        .primitives
+        .into_iter()
+        .find(|p| matches!(p.paint, layout::Paint::ScrollText(_)))
+        .unwrap();
+    TextEdit {
+        id: a.id.clone(),
+        node: body.id,
+        path: body.path,
+        text: text.into(),
+        selection: Default::default(),
+        kind: EditorEvent::Commit,
+    }
+}
+
+fn editor_commit(a: &ActivitySnapshot, value: &str) -> StageEvent {
+    StageEvent::TextEditor(edit(a, value))
+}
+
+#[test]
+fn text_editor_reentrant_set_cannot_revive_an_old_document() {
+    let f = Fixture::new();
+    f.plugin(
+        "notes",
+        r#"
+        local ui, note = island.ui
+        note = island.activity {
+            state={key="A", body="初稿"},
+            view=function(s)
+                if s.body == "切回" then note:set {key="B", body="插入"} end
+                return {expanded={bottom=ui.text_editor(s.body, {
+                    key=s.key, on_commit=function(text)
+                        assert(text ~= "迟到", "stale editor")
+                        note:set {body=text}
+                    end,
+                })}}
+            end,
+        }
+    "#,
+    );
+    let host = f.start();
+    let document = |a: &ActivitySnapshot| {
+        let ViewKind::TextEditor {
+            content,
+            generation,
+            ..
+        } = &a.views.expanded.bottom.as_ref().unwrap().kind
+        else {
+            panic!("expected editor")
+        };
+        (content.clone(), *generation)
+    };
+    let first = activity(&host);
+    assert!(host.route(editor_commit(&first, "切回")));
+    // 发件箱可以合并中间的 B，但 A → B → A 的文档代次必须中断。
+    let mut current = activity(&host);
+    if &*document(&current).0 == "插入" {
+        current = activity(&host);
+    }
+    assert_eq!(&*document(&current).0, "切回");
+    assert_ne!(document(&current).1, document(&first).1);
+    assert!(host.route(editor_commit(&first, "迟到")));
+    assert!(host.route(editor_commit(&current, "新稿")));
+    assert_eq!(&*document(&activity(&host)).0, "新稿");
+}
+
+#[test]
+fn text_editor_commits_to_the_live_generation_and_recovers_from_lua_errors() {
+    let f = Fixture::new();
+    f.plugin(
+        "notes",
+        r#"
+        local ui, note = island.ui
+        local opts = {key="body", on_commit=function(text)
+            if text == "fail" then error("rejected edit") end
+            if text == "reopen" then
+                note:finish()
+                note = island.activity {
+                    state={body="重建"},
+                    view=function(s)
+                        return {expanded={bottom=ui.text_editor(s.body, {
+                            key="body", on_commit=function(value)
+                                assert(value ~= "迟到", "stale editor reached recreated activity")
+                                note:set {body=value}
+                            end,
+                        })}}
+                    end,
+                }
+                return
+            end
+            note:set {body=text}
+        end}
+        assert(not pcall(ui.text_editor, "a\0b", opts))
+        assert(not pcall(ui.text_editor, ("😀"):rep(16383).."\n", opts))
+        assert(not pcall(ui.text_editor, "a\u{2028}b", {key="b", readonly=true, max_length=3}))
+        assert(not pcall(ui.text_editor, "", {key="body"}))
+        assert(not pcall(ui.text_editor, "", {key=" ", on_commit=opts.on_commit}))
+        local view = {compact={leading=ui.text("记")}, expanded={bottom=ui.text_editor("", opts)}}
+        assert(not pcall(island.alert, {view=view}))
+        assert(not pcall(island.transient, {view=view}))
+        note = island.activity {
+            state={body="一\r\n二\u{2028}三\u{2029}四"},
+            view=function(s)
+                return {expanded={bottom=ui.text_editor(s.body, opts)}}
+            end,
+        }
+    "#,
+    );
+    let mut host = f.start();
+    let old = activity(&host);
+    assert!(matches!(&old.views.expanded.bottom.as_ref().unwrap().kind,
+        ViewKind::TextEditor { content, .. } if &**content == "一\n二\n三\n四"));
+    let spec = host.plugins()[0].clone();
+    // SAFETY: 重载的是测试目录里同一份受信任的临时插件。
+    assert_eq!(
+        unsafe { host.reload(spec, None) }.unwrap(),
+        UnloadResult::Exited
+    );
+    let current = activity(&host);
+    assert!(host.route(editor_commit(&old, "旧文档")));
+    assert!(host.route(editor_commit(&current, "fail")));
+    assert!(text(&alert(&host).views.expanded.center).contains("rejected edit"));
+    assert!(host.route(editor_commit(&current, "新正文\n😀")));
+    assert!(
+        matches!(&activity(&host).views.expanded.bottom.unwrap().kind,
+        ViewKind::TextEditor { content, .. } if &**content == "新正文\n😀")
+    );
+    // 允许发件箱合并 End/Upsert，但同一 VM 内撤回后重建也必须隔离旧草稿。
+    assert!(host.route(editor_commit(&current, "reopen")));
+    let mut command = next(&host);
+    if matches!(command, HostCommand::End(_)) {
+        command = next(&host);
+    }
+    let HostCommand::Upsert(reopened) = command else {
+        panic!("expected recreated editor")
+    };
+    assert!(host.route(editor_commit(&current, "迟到")));
+    assert!(host.route(editor_commit(&reopened, "新稿")));
+    assert!(
+        matches!(&activity(&host).views.expanded.bottom.unwrap().kind,
+        ViewKind::TextEditor { content, .. } if &**content == "新稿")
+    );
+}
+
+#[test]
+fn text_editor_validates_options_and_routes_the_current_callbacks_with_selection() {
+    use island_core::view::TextSelection;
+    let f = Fixture::new();
+    f.plugin("editor", r##"
+        local ui, log, note = island.ui, ""
+        local function record(name)
+            return function(text, sel)
+                assert(text == "😀\n甲" and sel.start == 2 and sel.length == 1)
+                island.open_settings()
+                log = log .. name
+                if name == "M" or name == "X" then note:set { hidden=true } end
+            end
+        end
+        assert(ui.text_editor("只读", {key="r",readonly=true}))
+        assert(ui.text_editor("😀", {key="s",multiline=false,max_length=2,on_submit=record("S")}))
+        for _, pair in ipairs({
+            {"max_length",0}, {"max_length",32768}, {"max_length",1.5}, {"max_length",2},
+            {"multiline",false}, {"readonly",1}, {"autofocus","true"}, {"enter_behavior","return"},
+            {"selection",{start=-1}}, {"selection",{start=0,length=1.2}}, {"selection",{}},
+            {"font",("a"):rep(32)}, {"font","a\0b"}, {"font_size",0/0}, {"font_size",49},
+            {"style","body"}, {"color","#xyz"}, {"on_change",false}, {"on_cancel",1}
+        }) do
+            local opts = {key="e",on_commit=function() end}
+            opts[pair[1]] = pair[2]
+            assert(not pcall(ui.text_editor, "😀\n", opts), pair[1])
+        end
+        assert(not pcall(ui.text_editor, "", {key="e",readonly=true,multiline=false,enter_behavior="newline"}))
+        note = island.activity {
+            state={ log="" },
+            view=function(s)
+                return { expanded={ center=ui.text(s.log), bottom=ui.text_editor("😀\n甲", {
+                    key="body", opacity=s.hidden and 0 or 1, autofocus=true, selection={start=2,length=1}, max_length=5,
+                    font="Consolas", font_size=18, style="title", color="#56D3AA", enter_behavior="submit",
+                    on_focus=record("F"), on_change=record("C"), on_selection_change=record("R"),
+                    on_commit=record("M"), on_submit=record("S"), on_cancel=record("X"), on_blur=record("B")
+                }) } }
+            end
+        }
+        island.on("report", function() note:set { log=log, hidden=false } end)
+    "##);
+    let host = f.start();
+    let actions = host_actions(&host);
+    let a = activity(&host);
+    let ViewKind::TextEditor { options, .. } = &a.views.expanded.bottom.as_ref().unwrap().kind
+    else {
+        unreachable!()
+    };
+    assert_eq!(options.style.font.as_deref(), Some("Consolas"));
+    assert_eq!(
+        (options.style.size, options.style.role),
+        (18., TextStyle::Title)
+    );
+    assert_eq!(options.color, Color::rgb(0x56D3AA));
+    assert!(options.autofocus && options.submit_on_enter && options.max_length == 5);
+    let selection = TextSelection {
+        start: 2,
+        length: 1,
+    };
+    assert_eq!(options.selection, Some(selection));
+    let input = edit(&a, "😀\n甲");
+    let send = |kind| {
+        assert!(host.route(StageEvent::TextEditor(TextEdit {
+            kind,
+            selection,
+            ..input.clone()
+        })))
+    };
+    // 提交或取消回调先隐藏编辑框，仍须向同一文档交付后续确认、失焦通知。
+    let finish = |events: &[EditorEvent], expected| {
+        let hidden = activity(&host).views.expanded.bottom.unwrap();
+        assert_eq!(hidden.common.opacity, 0.);
+        for &event in events {
+            send(event);
+        }
+        send_event(&host, "editor", "report");
+        assert_eq!(text(&activity(&host).views.expanded.center), expected);
+    };
+    for kind in [
+        EditorEvent::Focus,
+        EditorEvent::Change,
+        EditorEvent::SelectionChange,
+        EditorEvent::Commit,
+    ] {
+        send(kind);
+    }
+    finish(&[EditorEvent::Submit, EditorEvent::Blur], "FCRMSB");
+    send(EditorEvent::Focus);
+    send(EditorEvent::Cancel);
+    finish(&[EditorEvent::Blur], "FCRMSBFXB");
+    assert!(actions.try_recv().is_err());
 }
 
 #[test]

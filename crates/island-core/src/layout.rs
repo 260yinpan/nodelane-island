@@ -17,16 +17,16 @@ pub trait TextMeasurer {
     }
 
     /// 每行的 UTF-8 起点。平台可先按显式换行建立索引，显示前再按字形补齐软换行。
-    fn scroll_lines(&self, content: &Arc<str>, style: TextStyle, width: f32) -> Arc<[usize]> {
-        let columns = ((width / style.metrics().size) as usize).max(1);
+    fn scroll_lines(&self, content: &Arc<str>, style: &ScrollStyle, width: f32) -> Arc<[usize]> {
+        if !style.multiline {
+            return Arc::from([0]);
+        }
+        let columns = ((width / style.size) as usize).max(1);
         let mut lines = vec![0];
         let mut column = 0;
         let mut chars = content.char_indices().peekable();
         while let Some((i, ch)) = chars.next() {
-            if matches!(
-                ch,
-                '\r' | '\n' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
-            ) {
+            if NEWLINES.contains(&ch) {
                 if ch == '\r' {
                     chars.next_if(|&(_, c)| c == '\n');
                 }
@@ -179,14 +179,21 @@ pub const SCROLL_GUTTER: f32 = 8.;
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScrollRun {
     pub content: Arc<str>,
-    pub style: TextStyle,
+    /// 空正文展示占位文字，进入编辑时仍取原值。
+    pub editor: Option<(Arc<str>, Arc<EditorOptions>)>,
+    pub style: ScrollStyle,
     pub color: Option<Color>,
     pub lines: Arc<[usize]>,
 }
 
 impl ScrollRun {
-    pub(crate) fn max_scroll(&self, height: f32) -> f32 {
-        (self.lines.len() as f32 * self.style.metrics().line_height - height).max(0.)
+    pub fn max_scroll(&self, height: f32) -> f32 {
+        // 单行使用原生水平滚动，字号超过视口也不产生纵向滚动条。
+        if self.style.multiline {
+            (self.lines.len() as f32 * self.style.line_height() - height).max(0.)
+        } else {
+            0.
+        }
     }
 }
 
@@ -258,13 +265,23 @@ impl PartialEq for Paint {
 }
 
 impl Paint {
-    pub(crate) fn button(&self) -> bool {
+    fn button(&self) -> bool {
         matches!(self, Self::Button(b) if b.enabled())
             || matches!(self, Self::Choice(o) if !o.disabled)
     }
 
+    pub(crate) fn editor(&self) -> Option<&EditorOptions> {
+        match self {
+            Self::ScrollText(run) => run.editor.as_ref().map(|(_, options)| options.as_ref()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn interactive(&self) -> bool {
-        self.button() || matches!(self, Self::Slider(_)) || self.toggle_request().is_some()
+        self.button()
+            || matches!(self, Self::Slider(_))
+            || self.toggle_request().is_some()
+            || self.editor().is_some()
     }
 
     pub(crate) fn blocks_input(&self) -> bool {
@@ -717,6 +734,7 @@ impl<'a> Measure<'a> {
                 | ViewKind::Segmented { generation, .. }
                 | ViewKind::Pager { generation, .. }
                 | ViewKind::ScrollText { generation, .. }
+                | ViewKind::TextEditor { generation, .. }
                 | ViewKind::Toggle { generation, .. } => generation,
                 _ => 0,
             },
@@ -798,7 +816,7 @@ impl<'a> Measure<'a> {
                 parent_axis.size(min.max(0.), 0.)
             }
             ViewKind::Text(t) => self.text.measure_text(t, width, self.lines(t)),
-            ViewKind::ScrollText { .. } => {
+            ViewKind::ScrollText { .. } | ViewKind::TextEditor { .. } => {
                 if slot != Slot::Bottom || !path.is_empty() || top.is_none() {
                     return None;
                 }
@@ -931,7 +949,7 @@ impl<'a> Measure<'a> {
         if let NodeId::Stable(Identity::Key(key)) = &n.id
             && !matches!(
                 n.view.kind,
-                ViewKind::Pager { .. } | ViewKind::ScrollText { .. }
+                ViewKind::Pager { .. } | ViewKind::ScrollText { .. } | ViewKind::TextEditor { .. }
             )
         {
             out.keys.insert(key.clone());
@@ -1029,33 +1047,53 @@ impl<'a> Measure<'a> {
                 return;
             }
             ViewKind::Spacer { .. } => return,
-            ViewKind::ScrollText {
-                content,
-                style,
-                color,
-                ..
-            } => {
+            ViewKind::ScrollText { content, .. } | ViewKind::TextEditor { content, .. } => {
                 let width = rect.width - SCROLL_GUTTER;
                 if width <= 0. || opacity <= 0. || out.pager.is_some() {
                     return;
                 }
+                let (content, style, color, editor) = match &n.view.kind {
+                    ViewKind::ScrollText { style, color, .. } => {
+                        (content, (*style).into(), *color, None)
+                    }
+                    ViewKind::TextEditor {
+                        placeholder,
+                        options,
+                        ..
+                    } => (
+                        if content.is_empty() {
+                            placeholder
+                        } else {
+                            content
+                        },
+                        options.style.clone(),
+                        Some(if content.is_empty() {
+                            Color::TEXT_TERTIARY
+                        } else {
+                            options.color
+                        }),
+                        Some((content.clone(), options.clone())),
+                    ),
+                    _ => unreachable!(),
+                };
                 // 标题和按钮刷新时保留正文排版，不与另一篇同文的退场图层共享缓存。
                 let lines = if let Some(old) = self.previous_scroll
                     && old.id == n.id
                     && old.path == n.path
                     && old.rect.width == rect.width
                     && let Paint::ScrollText(run) = &old.paint
-                    && run.style == *style
+                    && run.style == style
                     && run.content == *content
                 {
                     run.lines.clone()
                 } else {
-                    self.text.scroll_lines(content, *style, width)
+                    self.text.scroll_lines(content, &style, width)
                 };
                 Paint::ScrollText(ScrollRun {
                     content: content.clone(),
-                    style: *style,
-                    color: *color,
+                    editor,
+                    style,
+                    color,
                     lines,
                 })
             }

@@ -29,7 +29,7 @@ fn body(d: &Desktop) -> (Rect, f32, usize, usize) {
             && c.interactive
         {
             let rows = d.gpu.layouts.scroll_rows(run).unwrap();
-            let h = run.style.metrics().line_height;
+            let h = run.style.line_height();
             let first = (c.scroll_y / h) as usize;
             let last = ((c.scroll_y + c.layout_size.height) / h).ceil() as usize;
             assert!(rows.len() <= 32);
@@ -40,6 +40,47 @@ fn body(d: &Desktop) -> (Rect, f32, usize, usize) {
         }
     });
     result.unwrap()
+}
+
+#[test]
+fn editor_hides_cached_reading_text_only_while_the_native_window_is_active() -> TestResult {
+    let mut d = Desktop::new(1., false)?;
+    let mut note = reader("", "note");
+    let view = note.expanded.bottom.as_mut().unwrap();
+    view.common.opacity = 0.3;
+    view.kind = ViewKind::TextEditor {
+        content: "原文".into(),
+        placeholder: "输入".into(),
+        options: Default::default(),
+        generation: 1,
+    };
+    d.activity("note", 1, note);
+    d.settle();
+    d.open();
+    d.settle();
+    // 只回读宿主层。原生子窗半透明时，下面不能再有阅读态的字形或占位提示。
+    let r = body(&d).0;
+    let brightest = |d: &mut Desktop| -> Result<u8> {
+        let image = d.capture(None)?;
+        let mut peak = 0;
+        for y in r.y.ceil() as i32..r.bottom().floor() as i32 {
+            for x in r.x.ceil() as i32..r.right().floor() as i32 {
+                peak = peak.max(pixel(&image, x, y)[0]);
+            }
+        }
+        Ok(peak)
+    };
+    let reading = brightest(&mut d)?;
+    assert!(reading > 0);
+    d.input(Input::Down(r.midpoint(), Gesture::Left));
+    d.input(Input::Up(r.midpoint()));
+    d.settle();
+    assert!(d.stage.editing());
+    assert_eq!(brightest(&mut d)?, 0);
+    d.input(Input::CancelInteraction);
+    d.settle();
+    assert_eq!(brightest(&mut d)?, reading);
+    Ok(())
 }
 
 #[test]

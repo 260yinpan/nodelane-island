@@ -8,8 +8,8 @@ use island_core::{
     activity::{ActivityViews, ExpandedSize, ExpandedViews, Presentation},
     layout::{Identity, NodeId, Slot, ViewPath, segmented_cell},
     view::{
-        Align, Button, ButtonHold, Common, Key, MAX_PAGES, Rect, Ring, RingView, SegmentedOption,
-        Size, Stack, View, ViewKind,
+        Align, Button, ButtonHold, Common, EditorEvent, Key, MAX_PAGES, Rect, Ring, RingView,
+        SegmentedOption, Size, Stack, View, ViewKind,
     },
 };
 use mlua::{AnyUserData, Error, FromLua, Function, Lua, Result, Table, Value};
@@ -337,6 +337,7 @@ pub(crate) enum Action {
     Button,
     Choice,
     PageChanged,
+    Editor(EditorEvent),
     Hold(ButtonHold),
     /// 当前快照允许请求的目标值。
     Toggle(bool),
@@ -358,6 +359,30 @@ pub(crate) struct Actions {
 }
 
 impl Actions {
+    // End 和下一次 Upsert 可能合并，不能只靠 VM 代次和 Key 识别一篇连续在场的文档。
+    // 直接复用 ViewPath 的代次校验，让焦点、输入收件箱和回调同时失效。
+    pub(crate) fn bind_editor(
+        &mut self,
+        bottom: Option<&mut View>,
+        previous: Option<(Key, u64)>,
+    ) -> Option<(Key, u64)> {
+        let view = bottom?;
+        let ViewKind::TextEditor { generation, .. } = &mut view.kind else {
+            return None;
+        };
+        let key = view.common.key.as_ref()?;
+        let document = previous
+            .filter(|(old, _)| old == key)
+            .unwrap_or_else(|| (key.clone(), crate::mailbox::next_revision()));
+        *generation = document.1;
+        for callback in &mut self.callbacks {
+            if matches!(callback.action, Action::Editor(_)) {
+                callback.path.generation = *generation;
+            }
+        }
+        Some(document)
+    }
+
     pub(crate) fn get(
         &self,
         node: &NodeId,
@@ -475,6 +500,18 @@ impl Snapshot {
             Kind::Built(ViewKind::Slider { generation, .. }) if room.is_some() => {
                 register(*generation, Action::Slider, 2)?;
             }
+            // 编辑通知来自已激活的文档，不是新命中。提交时隐藏同 Key 编辑框仍须交付确认和失焦。
+            Kind::Built(ViewKind::TextEditor {
+                options,
+                generation,
+                ..
+            }) if controls => {
+                for (_, event) in super::EDITOR_CALLBACKS {
+                    if options.listens(event) {
+                        register(*generation, Action::Editor(event), 2 + event as usize)?;
+                    }
+                }
+            }
             Kind::Pager(generation, _, notify) => {
                 if self.pager.is_some()
                     || !self.path.is_empty()
@@ -551,15 +588,17 @@ impl Snapshot {
         };
         let kind = match &element.kind {
             Kind::Built(kind) => {
-                if matches!(kind, ViewKind::ScrollText { .. })
-                    && (slot != Slot::Bottom
-                        || !self.path.is_empty()
-                        || self.actions.expanded_size == ExpandedSize::S
-                        || self.pager.is_some()
-                        || key.is_none())
+                if matches!(
+                    kind,
+                    ViewKind::ScrollText { .. } | ViewKind::TextEditor { .. }
+                ) && (slot != Slot::Bottom
+                    || !self.path.is_empty()
+                    || self.actions.expanded_size == ExpandedSize::S
+                    || self.pager.is_some()
+                    || key.is_none())
                 {
                     return Err(Error::runtime(
-                        "scroll_text requires a unique key and the root of expanded.bottom in M, L or XL without pager",
+                        "scroll_text and text_editor require a unique key and the root of expanded.bottom in M, L or XL without pager",
                     ));
                 }
                 // 头像已在构造时解码，不经 Lua 子树；按布局的树序占用 Key，避免后续动作误接。
@@ -741,6 +780,9 @@ pub(crate) fn validate_alert(views: &ActivityViews) -> Result<()> {
             ViewKind::ScrollText { .. } => {
                 return Err(Error::runtime("Alert does not support scroll_text"));
             }
+            ViewKind::TextEditor { .. } => {
+                return Err(Error::runtime("Alert does not support text_editor"));
+            }
             _ => {}
         }
     }
@@ -750,6 +792,12 @@ pub(crate) fn validate_alert(views: &ActivityViews) -> Result<()> {
 pub(crate) fn transient_views(table: Table) -> Result<(ActivityViews, Actions)> {
     let (views, actions) = views(table)?;
     validate_content(&views, "Transient")?;
+    if matches!(
+        views.expanded.bottom.as_ref().map(|v| &v.kind),
+        Some(ViewKind::TextEditor { .. })
+    ) {
+        return Err(Error::runtime("Transient does not support text_editor"));
+    }
     if actions
         .callbacks
         .iter()

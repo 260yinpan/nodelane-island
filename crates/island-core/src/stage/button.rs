@@ -178,7 +178,7 @@ impl<M: TextMeasurer> Stage<M> {
         if !press.fired
             && let Some(hit) = self.held_hit(&press)
         {
-            self.activate_hit(hit, None);
+            self.activate_hit(hit, None, true);
         } else {
             self.feedback();
         }

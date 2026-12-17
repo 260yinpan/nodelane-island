@@ -40,6 +40,152 @@ fn body(h: &Host) -> (Rect, f32, Arc<[usize]>) {
 }
 
 #[test]
+fn editor_requires_activation_and_only_holds_its_own_document() {
+    let note = |key: &str, text: &str| {
+        let mut a = article(key, text);
+        a.views.expanded.bottom.as_mut().unwrap().kind = ViewKind::TextEditor {
+            content: text.into(),
+            placeholder: "写点什么".into(),
+            options: Default::default(),
+            generation: 1,
+        };
+        a
+    };
+    let mut h = Host::new(false);
+    let mut dim = note("one", "");
+    dim.views.expanded.bottom.as_mut().unwrap().common.opacity = 0.3;
+    h.upsert(dim);
+    h.ticks(180);
+    h.click(h.center(Anchor::Dock));
+    h.ticks(180);
+    assert!(!h.stage.navigating());
+    let rect = body(&h).0;
+    let point = rect.midpoint();
+    // 编辑框有点击热区，但没有按钮悬停反馈。
+    let away = Point::new(point.x, rect.y - 10.);
+    h.input(Input::Move(away));
+    h.ticks(180);
+    for p in [point, away] {
+        h.input(Input::Move(p));
+        assert_eq!(h.ticks(180), 0);
+    }
+    h.click(point);
+    let (cmd, at) = h.stage.editor_view().unwrap();
+    assert_eq!(at, Some(point));
+    assert!(
+        matches!(cmd.paint, Paint::ScrollText(run) if run.editor.as_ref().unwrap().0.is_empty() && &*run.content == "写点什么")
+    );
+    h.input(Input::Leave);
+    h.upsert(note("one", "外部刷新"));
+    assert!(h.stage.editing(), "提高目标透明度不能中断同一篇草稿");
+    h.ticks(180);
+    assert!(h.stage.editing());
+    assert!(h.stage.next_deadline().is_none());
+    h.upsert(note("two", "另一篇"));
+    assert!(!h.stage.editing());
+    h.input(Input::BeginNavigation);
+    h.ticks(180);
+    let focus = h.stage.focus_ring().unwrap();
+    assert!(focus.contour.rect().contains(point.x, point.y));
+    assert_eq!(
+        h.stage.focused_button().unwrap().accessible_name.as_deref(),
+        Some("编辑正文")
+    );
+    h.input(Input::Key(NavigationKey::Enter));
+    assert!(h.stage.focus_ring().is_none());
+    assert!(h.stage.editor_view().unwrap().1.is_none());
+    h.input(Input::Reload("test".into()));
+    assert!(!h.stage.editing());
+    h.click(point);
+    assert!(!h.stage.editing());
+    assert!(h.stage.drain_events().next().is_none());
+    h.upsert(note("two", "新代接管"));
+    h.ticks(30);
+    h.click(point);
+    assert!(h.stage.editing());
+    h.input(Input::OutsideDown);
+    assert!(!h.stage.navigating());
+    assert!(h.stage.arbiter().decision().expanded.is_none());
+}
+
+#[test]
+fn editor_single_line_never_scrolls_vertically_even_with_an_oversized_font() {
+    use island_core::view::{EditorOptions, ScrollStyle};
+    let mut a = article("line", "标题");
+    a.views.expanded.size = ExpandedSize::M;
+    a.views.expanded.bottom.as_mut().unwrap().kind = ViewKind::TextEditor {
+        content: "标题".into(),
+        placeholder: "输入".into(),
+        options: Arc::new(EditorOptions {
+            style: ScrollStyle {
+                size: 48.,
+                multiline: false,
+                ..TextStyle::Subtitle.into()
+            },
+            ..Default::default()
+        }),
+        generation: 1,
+    };
+    let mut h = Host::new(true);
+    h.upsert(a);
+    h.ticks(180);
+    h.click(h.center(Anchor::Dock));
+    h.ticks(180);
+    let rect = body(&h).0;
+    assert!(rect.height < 48.);
+    h.input(Input::Wheel {
+        point: rect.midpoint(),
+        delta: -120,
+    });
+    h.ticks(10);
+    near(body(&h).1, 0.);
+}
+
+#[test]
+fn editor_autofocus_requires_a_fresh_explicit_expansion_of_the_same_document() {
+    use island_core::view::EditorOptions;
+    let note = |key: &str| {
+        let mut a = article(key, "");
+        a.views.expanded.bottom.as_mut().unwrap().kind = ViewKind::TextEditor {
+            content: "草稿".into(),
+            placeholder: "请输入".into(),
+            options: Arc::new(EditorOptions {
+                autofocus: true,
+                ..Default::default()
+            }),
+            generation: 1,
+        };
+        a
+    };
+    let mut h = Host::new(false);
+    h.upsert(note("one"));
+    h.input(Input::ExpandOnHover(true));
+    h.ticks(180);
+    h.input(Input::Move(h.center(Anchor::Dock)));
+    h.ticks(180);
+    assert!(h.stage.reading_owner().is_some() && !h.stage.editing());
+    h.upsert(note("one"));
+    h.ticks(90);
+    assert!(!h.stage.editing());
+    h.input(Input::OutsideDown);
+    h.ticks(180);
+    h.click(h.center(Anchor::Dock));
+    h.upsert(note("two"));
+    h.ticks(180);
+    assert!(!h.stage.editing(), "不能把一次点击借给换入的文档");
+    h.input(Input::OutsideDown);
+    h.ticks(180);
+    h.input(Input::BeginNavigation);
+    h.input(Input::Key(NavigationKey::Enter));
+    h.ticks(180);
+    assert!(h.stage.editing() && h.stage.focus_ring().is_none());
+    h.input(Input::CancelInteraction);
+    h.upsert(note("two"));
+    h.ticks(180);
+    assert!(!h.stage.editing());
+}
+
+#[test]
 fn precision_wheel_reaches_both_ends_and_only_scrolls_over_text() {
     let mut h = open(true, &"甲\r\n\n乙\u{2028}".repeat(8));
     let (rect, _, lines) = body(&h);

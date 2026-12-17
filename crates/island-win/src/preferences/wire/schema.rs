@@ -667,7 +667,26 @@ variants!(
         style,
         color,
         generation
+    },
+    TextEditor {
+        content,
+        placeholder,
+        options,
+        generation
     }
+);
+record!(ScrollStyle, role, font, size, multiline);
+record!(TextSelection, start, length);
+record!(
+    EditorOptions,
+    style,
+    color,
+    max_length,
+    readonly,
+    autofocus,
+    submit_on_enter,
+    selection,
+    events
 );
 record!(
     Button,

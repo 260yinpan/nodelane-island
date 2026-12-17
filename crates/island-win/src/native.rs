@@ -17,7 +17,7 @@ use windows::{
             Com::*, LibraryLoader::GetModuleHandleW, Power::*, RemoteDesktop::*,
             SystemServices::GUID_SESSION_DISPLAY_STATUS,
         },
-        UI::{HiDpi::*, WindowsAndMessaging::*},
+        UI::{HiDpi::*, Input::Ime::ImmAssociateContext, WindowsAndMessaging::*},
     },
     core::{Error, PCWSTR, Result, w},
 };
@@ -25,6 +25,7 @@ use windows::{
 pub(crate) const ENVIRONMENT: u32 = WM_APP + 1;
 pub(crate) const CHECK_DEVICE: u32 = WM_APP + 5;
 pub(crate) const FOCUS_LOST: u32 = WM_APP + 19;
+pub(crate) const EDITOR_CHANGED: u32 = WM_APP + 22;
 const CLASS: PCWSTR = w!("Island.Blob");
 const BASE: WINDOW_EX_STYLE =
     WINDOW_EX_STYLE(WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0);
@@ -83,12 +84,26 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
     // pointers escape a synchronous message, including WM_DPICHANGED's suggested RECT.
     unsafe {
         match msg {
+            WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
+                // 只读 EDIT 改发 WM_CTLCOLORSTATIC；父窗只保存预混黑底的 COLORREF。
+                let dc = HDC(w.0 as _);
+                SetTextColor(dc, COLORREF(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as u32));
+                SetBkColor(dc, COLORREF(0));
+                LRESULT(GetStockObject(BLACK_BRUSH).0 as isize)
+            }
+            WM_COMMAND if w.0 >> 16 == EN_CHANGE as usize => {
+                // 系统菜单粘贴、撤销和输入法也会同步通知；回到消息泵再取最终文本与选区。
+                let _ = PostMessageW(Some(hwnd), EDITOR_CHANGED, WPARAM(l.0 as usize), LPARAM(0));
+                LRESULT(0)
+            }
             WM_MOVE if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0 != 0 => {
                 let _ = PostMessageW(Some(hwnd), ENVIRONMENT, WPARAM(msg as usize), LPARAM(0));
                 LRESULT(0)
             }
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-            WM_KILLFOCUS => {
+            WM_KILLFOCUS | WM_COMMAND
+                if msg == WM_KILLFOCUS || w.0 >> 16 == EN_KILLFOCUS as usize =>
+            {
                 // Return the foreground after this synchronous USER32 focus change finishes.
                 let _ = PostMessageW(Some(hwnd), FOCUS_LOST, WPARAM(0), LPARAM(0));
                 LRESULT(0)
@@ -200,6 +215,9 @@ impl Window {
             )?
         };
         let window = Self(hwnd);
+        // 仅顶层窗口禁用输入法，编辑子窗口保留自己的系统输入上下文。
+        // SAFETY: 新建的窗口属于当前线程，不接管系统默认 HIMC 的所有权。
+        unsafe { ImmAssociateContext(hwnd, Default::default()) };
         if style.contains(WS_EX_LAYERED) {
             // SAFETY: The window has WS_EX_LAYERED and is owned by this thread.
             unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)? };
@@ -238,7 +256,7 @@ impl Window {
     }
 
     pub fn visible(&self, visible: bool) {
-        // SAFETY: The calling thread owns this unactivatable top-level window.
+        // SAFETY: 当前线程持有窗口，只改变可见性，不激活父窗或控件。
         unsafe {
             let _ = ShowWindow(self.0, if visible { SW_SHOWNA } else { SW_HIDE });
         }
@@ -262,7 +280,7 @@ impl Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
-        // SAFETY: The creating thread owns this unique top-level HWND.
+        // SAFETY: 窗口只在创建线程销毁，编辑子窗口先于父窗口释放。
         unsafe {
             let _ = DestroyWindow(self.0);
         }
