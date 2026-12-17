@@ -746,7 +746,7 @@ impl<M: TextMeasurer> Stage<M> {
             Input::EndNavigation => {
                 if self.navigating() || self.menu_open() || self.inbox_open() {
                     self.exit_interaction();
-                    self.close();
+                    self.close_user_expansion();
                 }
             }
             Input::CancelInteraction | Input::Key(NavigationKey::Escape)
@@ -773,7 +773,7 @@ impl<M: TextMeasurer> Stage<M> {
                 self.wheel_delta = 0;
                 self.pointer_move(p);
                 if self.hover.is_none() {
-                    self.close();
+                    self.close_user_expansion();
                 } else if let Some(hit) = self.hover.as_ref().filter(|h| self.allows_input(h.blob))
                 {
                     if gesture == Gesture::Left && hit.slider.is_some() {
@@ -812,7 +812,7 @@ impl<M: TextMeasurer> Stage<M> {
             Input::OutsideDown => {
                 self.exit_interaction();
                 self.leave();
-                self.close();
+                self.close_user_expansion();
             }
             Input::Wheel { point, delta } => {
                 self.expand_at = None;
@@ -883,6 +883,15 @@ impl<M: TextMeasurer> Stage<M> {
         }
         self.dirty |= !self.frame.blobs.is_empty();
         self.sync_content(None, Some(now), None);
+    }
+
+    fn close_user_expansion(&mut self) {
+        // 岛外按下、输入窗命中落空或导航失焦只取消交互，不算用户处理了 Alert。
+        if !matches!(self.arbiter.decision().expanded, Some(Owner::Alert(_))) {
+            self.close();
+        } else if self.pressed.take().is_some() {
+            self.feedback();
+        }
     }
 
     fn close(&mut self) {

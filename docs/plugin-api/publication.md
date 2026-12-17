@@ -61,7 +61,7 @@ a:update { view = warning(10) }
 | `banner` | Expanded，默认停留 3 秒，悬停暂停，移出后至少保留 450 ms。`ttl` 默认 10 秒，从首次入队起算 |
 | `prominent` | 强制 Expanded-XL，最长 30 秒。抢占用户展开和 banner，后者带剩余时长回队。用户可开启 `break_fullscreen` |
 
-同渠道、同等级更新仅重置正在显示的 `peek` 的停留时间。
+同渠道、同等级更新仅重置正在显示的 `peek` 的停留时间。点击岛外或操作其他窗口不关闭提醒，也不触发 `on_end("user")`。
 
 `on_end(reason)` 接收 `timeout`（停留到期）、`user`（用户处理）、`preempted`（同渠道其他 peek 替换）、`suppressed`（渠道关闭、隐藏或无法显示 peek）或 `expired`（排队过期）。主动撤回和卸载不回传。
 

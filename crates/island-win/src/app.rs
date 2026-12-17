@@ -827,7 +827,8 @@ impl App {
         };
         let interacting = menu || navigating || escape_only;
         let expanded = self.stage.reading_owner();
-        if !interacting && expanded.is_none() {
+        // 单独显示 Alert 时，输入窗的移动和离开消息足以维护悬停，无需监听岛外操作。
+        if !interacting && matches!(expanded, None | Some(Owner::Alert(_))) {
             self.hook = None;
             self.unobserved_expansion = None;
         } else if (interacting || expanded != self.unobserved_expansion.as_ref())
@@ -983,9 +984,7 @@ impl App {
             hook.take_down(msg)
         } else {
             hook.take_window_interaction(msg)
-        };
-        let screen = screen?;
-        let p = self.point(screen);
+        }?;
         let inside = self
             .surfaces()
             .any(|w| w.input_at(screen) && w.hits_island(w.point(screen)));
@@ -1000,17 +999,10 @@ impl App {
         if inside {
             return None;
         }
-        if msg.message == hook::DOWN {
-            return Some(Input::OutsideDown);
-        }
-        if self.stage.menu_open() || self.stage.navigating() {
-            return None;
-        }
-        let dismiss = match &self.stage.arbiter().decision().expanded {
-            Some(Owner::Activity(_)) => !self.stage.keeps_user_expansion(p),
-            Some(Owner::Alert(_)) => msg.message == hook::POINTER_INTERACTION,
-            _ => false,
-        };
+        let expanded = &self.stage.arbiter().decision().expanded;
+        let dismiss = msg.message == hook::DOWN
+            || matches!(expanded, Some(Owner::Activity(_)))
+                && !self.stage.keeps_user_expansion(self.point(screen));
         dismiss.then_some(Input::OutsideDown)
     }
 
@@ -1148,8 +1140,7 @@ impl App {
         let outside_down = matches!(input, Input::OutsideDown);
         self.stage.handle(input, now);
         if outside_down {
-            // A single interaction can queue both a button down and a WinEvent.
-            // Retire this activation even if closing immediately reveals a queued Alert.
+            // 一次操作可能同时投递按下和窗口事件，退役本代监听，避免影响下一次交互。
             self.hook = None;
             self.keyboard_focus = None;
             if self.captured.is_some() && !self.stage.capturing() {

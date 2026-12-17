@@ -1074,6 +1074,9 @@ fn fullscreen_exception_only_reveals_the_permitted_prominent_and_its_anchor() {
     near(expanded.contour.blob.height, 260.);
     assert_eq!(expanded.stroke_alpha, (0.60, 0.30));
     h.input(Input::OutsideDown);
+    assert!(!h.stage.concealed());
+    h.input(Input::BeginNavigation);
+    h.input(Input::Key(island_core::stage::NavigationKey::Escape));
     h.ticks(180);
     assert!(h.stage.frame().blobs.is_empty());
     assert_eq!(
@@ -1299,21 +1302,26 @@ fn disabling_the_activity_channel_during_drag_releases_capture_and_does_not_park
 }
 
 #[test]
-fn outside_click_resumes_the_queue_without_leaving_the_next_banner_hovered() {
+fn outside_click_resumes_the_hovered_banner_without_skipping_to_the_next() {
     let mut h = Host::new(true);
     h.upsert(snapshot("resident", 1));
     h.ticks(180);
     h.input(alert("first", "alert"));
     h.input(alert("queued", "alert"));
     h.ticks(140);
+    let remaining = h.stage.arbiter().next_deadline().unwrap() - h.now;
     let inside = h.blob(&BlobId::Expanded(Anchor::Dock)).contour.center;
     h.input(Input::Move(inside));
     h.ticks(600);
+    h.input(Input::OutsideDown);
     assert_eq!(
         h.stage.arbiter().decision().expanded,
         Some(Owner::Alert(id("first")))
     );
-    h.input(Input::OutsideDown);
+    assert_eq!(h.stage.arbiter().next_deadline(), Some(h.now + remaining));
+    assert!(h.stage.drain_events().next().is_none());
+    h.now += remaining;
+    h.stage.expire(h.now);
     assert_eq!(
         h.stage.arbiter().decision().expanded,
         Some(Owner::Alert(id("queued")))
@@ -1327,7 +1335,7 @@ fn outside_click_resumes_the_queue_without_leaving_the_next_banner_hovered() {
     assert_eq!(
         h.stage.drain_events().collect::<Vec<_>>(),
         [
-            StageEvent::AlertEnded(id("first"), 0, AlertEndReason::User),
+            StageEvent::AlertEnded(id("first"), 0, AlertEndReason::Timeout),
             StageEvent::AlertEnded(id("queued"), 0, AlertEndReason::Timeout),
         ]
     );

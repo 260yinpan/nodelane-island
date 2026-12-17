@@ -165,9 +165,10 @@ fn only_presented_unhandled_timeouts_are_collected_and_outcomes_are_unchanged() 
     h.ticks(75);
     h.input(Input::Command(HostCommand::Dismiss(id("reused"))));
     h.ticks(165);
-    publish(&mut h, message("test", "outside"));
+    publish(&mut h, message("test", "closed"));
     h.ticks(75);
-    h.input(Input::OutsideDown);
+    h.input(Input::BeginNavigation);
+    h.input(Input::Key(NavigationKey::Escape));
     h.input(Input::Hidden(true));
     publish(&mut h, message("test", "suppressed"));
     h.input(Input::Hidden(false));
@@ -179,6 +180,8 @@ fn only_presented_unhandled_timeouts_are_collected_and_outcomes_are_unchanged() 
     let mut queued = message("other", "expired");
     queued.ttl = Duration::from_millis(50);
     publish(&mut h, queued);
+    h.ticks(20);
+    h.input(Input::OutsideDown);
     h.ticks(300);
     assert_eq!(labels(&h), ["1"]);
     let reasons: Vec<_> = h
@@ -525,7 +528,13 @@ fn held_clear_never_deletes_another_row_after_removal_or_preemption() {
     h.input(Input::Up(p));
     h.input(Input::OutsideDown);
     h.ticks(190);
-    assert_eq!(labels(&h), ["1"]);
+    // 旧行仍在，抢占的提醒也应在自然超时后进入待阅。
+    assert_eq!(labels(&h), ["2"]);
+    h.click(entry(&h).unwrap());
+    h.ticks(180);
+    let rows = labels(&h);
+    assert!(rows.iter().any(|s| s == "survives"));
+    assert!(rows.iter().any(|s| s == "urgent"));
 }
 
 #[test]

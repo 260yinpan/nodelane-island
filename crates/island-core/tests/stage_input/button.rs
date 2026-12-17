@@ -22,7 +22,14 @@ fn only_explicit_activation_of_the_current_alert_runs_its_main_action() {
     show(&mut h, 2);
     h.input(Input::Up(p));
     assert!(h.stage.drain_events().next().is_none());
+    h.input(left_down(p));
+    assert!(h.stage.pointer_captured());
     h.input(Input::OutsideDown);
+    assert!(!h.stage.pointer_captured());
+    h.input(Input::Up(p));
+    assert!(h.stage.drain_events().next().is_none());
+    h.input(Input::BeginNavigation);
+    h.input(Input::Key(Key::Escape));
     assert!(h.stage.drain_events().eq([StageEvent::AlertEnded(
         id("mail"),
         2,

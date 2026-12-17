@@ -982,8 +982,7 @@ impl<M: TextMeasurer> Stage<M> {
                 None if hit.blob.dock()
                     && matches!(self.arbiter.decision().expanded, Some(Owner::Alert(_))) =>
                 {
-                    // A blank anchor dismisses a banner. A prominent Alert
-                    // waits for its own button, an outside click or its deadline.
+                    // 只有 banner 允许点击空白锚点关闭，prominent 的锚点不接收操作。
                     self.close();
                 }
                 None if hit.blob.dock() && self.arbiter.decision().dock.is_empty() => {

@@ -42,7 +42,7 @@
 
 - `Arbiter` 与 `Stage` 将常驻部分建模为 `Dock`（有序可见单元列表）和若干 `DetachedGroup`（各自拥有坐标与有序 `ActivityId` 列表）。
 - Alert 仍只附着在 Dock，Transient 由宿主就近定位。两者均不可拖动。全局同一时刻最多一个展开体（[ADR-0008](0008-display-model-channels-attached-expansion.md)）。
-- 展开和临时岛共用岛外输入监听，结束后卸载，见[窗口与输入](../ARCHITECTURE.md#窗口与输入)。
+- 用户展开和临时岛共用岛外输入监听，结束后卸载。单独显示 Alert 无需监听，见[窗口与输入](../ARCHITECTURE.md#窗口与输入)。
 
 ## Phase 1 多单元融合与 16 个 Detached Blob 并发运动实测（2026-12-11）
 

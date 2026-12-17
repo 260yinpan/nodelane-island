@@ -268,6 +268,33 @@ fn untracked_dock_releases_on_demand_after_leave_even_if_the_pixel_still_hits() 
 }
 
 #[test]
+fn banner_resumes_on_mouse_leave_without_an_outside_hook() -> Result<(), Error> {
+    desktop_fixture(
+        vec![],
+        |app, _| {
+            let id = win_events::push_alert(app, "notice", DEFAULT_ALERT_CHANNEL, Duration::ZERO);
+            let deadline = app.stage.arbiter().next_deadline().unwrap();
+            let enter = Duration::from_secs(1);
+            app.advance(enter.as_secs_f32(), enter)?;
+            app.draw(false, enter)?;
+            let p = app.stage.frame().blobs.last().unwrap().contour.center;
+            CURSOR.set(Some(Some(app.display.screen(p))));
+            app.pointer_message(&mouse(app, WM_MOUSEMOVE, p), enter)?;
+            assert!(app.tracking_leave && app.hook.is_none());
+            assert_eq!(app.stage.arbiter().next_deadline(), None);
+
+            let pause = Duration::from_secs(4);
+            CURSOR.set(Some(None));
+            app.pointer_message(&mouse(app, WM_MOUSELEAVE, p), enter + pause)?;
+            assert!(!app.tracking_leave && app.hook.is_none());
+            win_events::assert_alert_stays(app, &Owner::Alert(id), deadline + pause);
+            Ok(())
+        },
+        |_| {},
+    )
+}
+
+#[test]
 fn reduced_side_readout_remains_reachable_across_the_transparent_gap() -> Result<(), Error> {
     desktop_fixture(
         vec![],
@@ -528,22 +555,17 @@ fn failed_hook_install_during_navigation_keeps_prominent_until_timeout() -> Resu
             let id = win_events::push_alert(app, "alarm", "urgent", start.elapsed());
             let owner = Owner::Alert(id.clone());
             let deadline = app.stage.arbiter().next_deadline().unwrap();
-            // 第一次在 Alert 展开时失败，第二次由用户主动进入导航触发。
-            for navigate in [false, true] {
-                let wait_for_failure = fail_next_hook();
-                if navigate {
-                    app.begin_navigation(start.elapsed())?;
-                    assert!(app.stage.navigating());
-                } else {
-                    app.sync_hook(start.elapsed())?;
-                }
-                wait_for_failure();
-                assert!(app.messages(&rx, start, &mut |_| {})?);
-                win_events::assert_alert_stays(app, &owner, deadline);
-                assert!(!app.stage.navigating() && app.keyboard_focus.is_none());
-                assert_eq!(keyboard::foreground_window(), external.window);
-                assert!(app.hook.is_none());
-            }
+            app.sync_hook(start.elapsed())?;
+            assert!(app.hook.is_none());
+            let wait_for_failure = fail_next_hook();
+            app.begin_navigation(start.elapsed())?;
+            assert!(app.stage.navigating());
+            wait_for_failure();
+            assert!(app.messages(&rx, start, &mut |_| {})?);
+            win_events::assert_alert_stays(app, &owner, deadline);
+            assert!(!app.stage.navigating() && app.keyboard_focus.is_none());
+            assert_eq!(keyboard::foreground_window(), external.window);
+            assert!(app.hook.is_none());
             app.stage.expire(deadline);
             assert_eq!(win_events::ended(app), [(id, AlertEndReason::Timeout)]);
             Ok(external)

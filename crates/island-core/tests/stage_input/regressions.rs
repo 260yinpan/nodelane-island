@@ -302,7 +302,7 @@ fn returning_hidden_on_demand_members_only_removes_the_placement() {
             );
             h.stage
                 .draw_commands(|cmd| assert_ne!(*cmd.owner, Owner::Activity(id("parked"))));
-            h.input(Input::OutsideDown);
+            h.input(Input::Command(HostCommand::Dismiss(id("active"))));
             h.input(Input::Foreground(Foreground::Normal));
         } else {
             h.input(Input::Hidden(false));
@@ -527,7 +527,7 @@ fn prominent_cancels_a_pending_press_or_menu_on_a_detached_blob() {
     h.input(Input::Move(Point::new(p.x + 5., p.y)));
     assert!(!h.stage.capturing());
     h.input(Input::Up(p));
-    h.input(Input::OutsideDown);
+    h.input(Input::Command(HostCommand::Dismiss(id("active"))));
     assert!(h.stage.arbiter().decision().expanded.is_none());
     h.input(Input::Down(p, Gesture::Right));
     h.input(Input::Up(p));
@@ -958,6 +958,8 @@ fn dock_alerts_keep_a_short_resident_in_full_compact_and_prominent_does_not_rest
             );
         }
         h.input(alert("incoming", channel));
+        let deadline = h.stage.arbiter().next_deadline().unwrap();
+        h.input(Input::OutsideDown);
         for _ in 0..180 {
             h.tick();
             if channel == "alert" {
@@ -976,8 +978,21 @@ fn dock_alerts_keep_a_short_resident_in_full_compact_and_prominent_does_not_rest
             ),
             6.,
         );
+        // 岛外连点、输入窗收到落在轮廓外的按下，以及先到的失焦消息都不能提前结束提醒。
+        h.click(viewport().work.midpoint());
+        h.input(Input::BeginNavigation);
+        assert!(h.stage.navigating());
+        h.input(Input::EndNavigation);
         h.input(Input::OutsideDown);
-        assert!(h.stage.arbiter().decision().expanded.is_none());
+        assert!(!h.stage.navigating());
+        assert_eq!(h.stage.arbiter().next_deadline(), Some(deadline));
+        assert_eq!(
+            h.stage.arbiter().decision().expanded,
+            Some(Owner::Alert(id("incoming")))
+        );
+        assert!(h.stage.drain_events().next().is_none());
+        let left = deadline - h.now;
+        advance_by(&mut h, left);
         h.ticks(180);
         assert!(h.stage.arbiter().decision().expanded.is_none());
         assert_eq!(
@@ -985,7 +1000,7 @@ fn dock_alerts_keep_a_short_resident_in_full_compact_and_prominent_does_not_rest
             [StageEvent::AlertEnded(
                 id("incoming"),
                 0,
-                AlertEndReason::User
+                AlertEndReason::Timeout
             )]
         );
     }
@@ -1102,7 +1117,7 @@ fn hidden_prominents_expose_only_the_current_content_even_across_an_interrupted_
             let left = h.stage.arbiter().next_deadline().unwrap() - h.now;
             advance_by(&mut h, left);
         } else {
-            h.input(Input::OutsideDown);
+            h.input(Input::Command(HostCommand::Dismiss(id("first"))));
         }
         if !queued {
             assert!(h.stage.arbiter().decision().expanded.is_none());
@@ -1118,7 +1133,7 @@ fn hidden_prominents_expose_only_the_current_content_even_across_an_interrupted_
             assert_fullscreen_frame(&h, &id("second"));
         }
         assert_eq!(h.blob(&BlobId::Expanded(Anchor::Dock)).opacity, 1.);
-        h.input(Input::OutsideDown);
+        h.input(Input::Command(HostCommand::Dismiss(id("second"))));
         h.ticks(180);
         assert!(h.stage.frame().blobs.is_empty() && h.stage.is_settled());
         assert_eq!(h.stage.next_deadline(), None);

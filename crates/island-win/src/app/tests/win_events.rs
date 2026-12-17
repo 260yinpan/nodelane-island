@@ -410,6 +410,9 @@ fn pending_hit_test_allows_reading_changes_collapse_reopen_and_quit() -> Result<
     })));
     let alert = push_alert(&mut app, "reopened", DEFAULT_ALERT_CHANNEL, now);
     app.sync_hook(now)?;
+    assert!(app.hook.is_none());
+    app.stage.handle(Input::BeginNavigation, now);
+    app.sync_hook(now)?;
     let new_worker = starting.recv_timeout(timeout).unwrap();
     let stale = MSG {
         message: hook::DOWN,
@@ -418,6 +421,7 @@ fn pending_hit_test_allows_reading_changes_collapse_reopen_and_quit() -> Result<
     };
     assert!(app.hook.as_ref().unwrap().take_down(&stale).is_none());
     app.pointer_message(&stale, now)?;
+    assert!(app.stage.navigating());
     assert_eq!(
         app.stage.arbiter().decision().expanded,
         Some(Owner::Alert(alert))
@@ -557,13 +561,8 @@ fn check_activity(app: &mut App, near: &Source, now: &mut Duration) -> Result<()
             queued.clone().map(Owner::Alert)
         );
         if let Some(id) = queued {
-            assert!(
-                app.hook
-                    .as_ref()
-                    .unwrap()
-                    .take_window_interaction(&msg)
-                    .is_none()
-            );
+            assert!(app.hook.is_none());
+            let deadline = app.stage.arbiter().next_deadline().unwrap();
             assert!(app.stage.hit_test(app.display.point(at)).is_none());
             app.pointer_message(&msg, *now)?;
             app.pointer_message(
@@ -573,16 +572,10 @@ fn check_activity(app: &mut App, near: &Source, now: &mut Duration) -> Result<()
                 },
                 *now,
             )?;
-            assert_eq!(
-                app.stage.arbiter().decision().expanded,
-                Some(Owner::Alert(id.clone()))
-            );
-            assert!(
-                ended(app).is_empty(),
-                "replaying a retired message ended an Alert"
-            );
             app.stage.handle(Input::OutsideDown, *now);
-            assert_eq!(ended(app), [(id, AlertEndReason::User)]);
+            assert_alert_stays(app, &Owner::Alert(id.clone()), deadline);
+            app.stage
+                .handle(Input::Command(HostCommand::Dismiss(id)), *now);
             app.sync_hook(*now)?;
         }
         eprintln!("Activity event={event} protected=3 outside=closed");
@@ -681,55 +674,33 @@ pub(super) fn assert_alert_stays(app: &mut App, owner: &Owner, deadline: Duratio
     assert!(ended(app).is_empty(), "ignored input ended the Alert");
 }
 
-fn check_alerts(
-    app: &mut App,
-    near: &Source,
-    foreground: HWND,
-    now: &mut Duration,
-) -> Result<(), Error> {
+fn check_alerts(app: &mut App, near: &Source, now: &mut Duration) -> Result<(), Error> {
     for channel in ["alert", "urgent"] {
-        for close in [
-            EVENT_SYSTEM_FOREGROUND,
-            EVENT_SYSTEM_CAPTURESTART,
-            EVENT_SYSTEM_MOVESIZESTART,
-        ] {
-            settle(&mut app.stage, now);
-            let id = push_alert(app, channel, channel, *now);
-            let owner = Owner::Alert(id.clone());
-            assert_eq!(
-                app.stage.arbiter().decision().expanded.as_ref(),
-                Some(&owner)
-            );
-            let deadline = app
-                .stage
-                .arbiter()
-                .next_deadline()
-                .expect("active Alert has a deadline");
-            installed(app, *now)?;
-            let work = app.display.viewport().work;
-            let at = align(app, near, Point::new(work.midpoint().x, work.bottom() - 8.))?;
-            assert!(app.stage.hit_test(app.display.point(at)).is_none());
-            for event in [
-                EVENT_SYSTEM_MENUSTART,
-                EVENT_SYSTEM_MENUPOPUPSTART,
-                EVENT_SYSTEM_FOREGROUND,
-            ] {
-                *now += Duration::from_millis(10);
-                let target = if event == EVENT_SYSTEM_FOREGROUND {
-                    foreground
-                } else {
-                    near.window
-                };
-                near.emit(target, event, OBJID_WINDOW, CHILDID_SELF)?;
-                let msg = interaction(app, hook::WINDOW_INTERACTION, at);
-                app.pointer_message(&msg, *now)?;
-                assert_alert_stays(app, &owner, deadline);
-            }
-            deliver(app, near, close, at, *now)?;
-            assert!(app.stage.arbiter().decision().expanded.is_none());
-            assert_eq!(ended(app), [(id, AlertEndReason::User)]);
-            eprintln!("Alert channel={channel} close_event={close} user_outcomes=1");
+        settle(&mut app.stage, now);
+        let id = push_alert(app, channel, channel, *now);
+        let owner = Owner::Alert(id.clone());
+        let deadline = app.stage.arbiter().next_deadline().unwrap();
+        app.sync_hook(*now)?;
+        assert!(app.hook.is_none());
+        assert_alert_stays(app, &owner, deadline);
+
+        // 模拟导航借用监听，不激活测试窗口。外部窗口操作不能被当成处理了提醒。
+        app.stage.handle(Input::BeginNavigation, *now);
+        installed(app, *now)?;
+        let work = app.display.viewport().work;
+        let at = align(app, near, Point::new(work.midpoint().x, work.bottom() - 8.))?;
+        assert!(app.stage.hit_test(app.display.point(at)).is_none());
+        for event in EVENTS {
+            deliver(app, near, event, at, *now)?;
+            assert!(app.stage.navigating());
         }
+        app.stage.handle(Input::EndNavigation, *now);
+        app.sync_hook(*now)?;
+        assert!(app.hook.is_none());
+        assert_alert_stays(app, &owner, deadline);
+        *now = deadline;
+        app.stage.expire(*now);
+        assert_eq!(ended(app), [(id, AlertEndReason::Timeout)]);
     }
     Ok(())
 }
@@ -742,12 +713,13 @@ fn check_prominent_filters(
 ) -> Result<(), Error> {
     settle(&mut app.stage, now);
     let id = push_alert(app, "filtered", "urgent", *now);
-    let owner = Owner::Alert(id.clone());
+    let owner = Owner::Alert(id);
     let deadline = app
         .stage
         .arbiter()
         .next_deadline()
         .expect("prominent has a deadline");
+    app.stage.handle(Input::BeginNavigation, *now);
     installed(app, *now)?;
     let work = app.display.viewport().work;
     let outside = Point::new(work.midpoint().x, work.bottom() - 8.);
@@ -782,14 +754,15 @@ fn check_prominent_filters(
     place(near.window, None)?;
     assert!(app.input_at(at) && app.stage.hit_test(app.display.point(at)).is_some());
     app.pointer_message(&down, *now)?;
+    assert!(app.stage.navigating());
     assert_alert_stays(app, &owner, deadline);
 
     assert_eq!(align(app, near, outside)?, at);
     assert!(!app.input_at(at) && app.stage.hit_test(app.display.point(at)).is_none());
     app.pointer_message(&down, *now)?;
-    assert!(app.stage.arbiter().decision().expanded.is_none());
-    assert_eq!(ended(app), [(id, AlertEndReason::User)]);
-    eprintln!("prominent filtered=4 deadline=unchanged inside_down=kept outside_down=user");
+    assert!(!app.stage.navigating() && app.hook.is_none());
+    assert_alert_stays(app, &owner, deadline);
+    eprintln!("prominent filtered=4 deadline=unchanged inside_down=kept outside_down=kept");
     Ok(())
 }
 
@@ -833,7 +806,7 @@ fn external_interaction_winevents_close_only_when_the_cursor_is_outside() -> Res
     );
     check_activity(&mut app, &near, &mut now)?;
     check_filters(&mut app, &near, &far, foreground, &mut now)?;
-    check_alerts(&mut app, &near, foreground, &mut now)?;
+    check_alerts(&mut app, &near, &mut now)?;
     check_prominent_filters(&mut app, &near, &far, &mut now)?;
     // SAFETY: Read the final foreground root while both non-activating children are still live.
     assert_eq!(

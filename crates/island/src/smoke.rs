@@ -549,7 +549,7 @@ impl DesktopProbe for Probe {
             }
             Banner if settled && active("low") => {
                 self.capture("Expanded-S", &s)?;
-                s.outside()?;
+                s.button("dismiss")?;
                 FullscreenConsole
             }
             FullscreenConsole if settled => {

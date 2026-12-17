@@ -275,9 +275,9 @@ impl AlertSnapshot {
 pub enum AlertEndReason {
     /// Stay duration elapsed (including the 30 s upper bound of `prominent`).
     Timeout,
-    /// Clicked outside, clicked the anchor, or pressed a button inside the Alert.
+    /// 用户主动关闭提醒或点击提醒中的按钮。
     User,
-    /// 明确激活提醒本体，不能用点外部或 Esc 的关闭回执代替。
+    /// 明确激活提醒本体，不能用关闭回执代替。
     Activated,
     /// A `peek` Alert was replaced in place by a new `peek` on the same Channel with a different `id`.
     Preempted,
