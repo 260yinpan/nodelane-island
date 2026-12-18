@@ -1,0 +1,47 @@
+name: PR 3 portable validation
+on:
+  push:
+    branches: ['ci/pr3-portable-b2a2b1b1']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: b2a2b1b149036b0aeb4390f7d22d238c1f5520e9
+          submodules: recursive
+          persist-credentials: false
+      - name: Verify sources and prepare pinned Rust
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne 'b2a2b1b149036b0aeb4390f7d22d238c1f5520e9') { throw 'wrong source' }
+          if ((git -C third_party/luajit rev-parse HEAD) -ne (git rev-parse HEAD:third_party/luajit)) { throw 'wrong LuaJIT' }
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo +1.100.1 -V
+      - name: Build portable host and run focused tests
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cargo +1.100.1 build --locked --release -p island --bin island || exit /b 1
+          cargo +1.100.1 test --release --locked -p island-core --test stage_input avoidance:: || exit /b 1
+          cargo +1.100.1 test --release --locked -p island-win --lib close_buttons:: || exit /b 1
+      - name: Record SHA256
+        shell: pwsh
+        run: |
+          $sum=(Get-FileHash 'target/release/island.exe' -Algorithm SHA256).Hash
+          Write-Host "PR3_SHA256=$sum"
+          Set-Content -Encoding ascii -Path target/release/pr3.txt -Value @('b2a2b1b149036b0aeb4390f7d22d238c1f5520e9',$sum)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pr3-host-x64
+          path: |
+            target/release/island.exe
+            target/release/pr3.txt
+          if-no-files-found: error
+          retention-days: 1
