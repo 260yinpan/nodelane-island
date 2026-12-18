@@ -235,85 +235,103 @@ pub(super) fn watch(
             let _ = uia.RemoveStructureChangedEventHandler(strip, &structure);
             let _ = uia.RemovePropertyChangedEventHandler(strip, &property);
         };
-        let mut subscribed: Option<IUIAutomationElement> = None;
+        let mut subscribed: Vec<(Source, IUIAutomationElement)> = Vec::new();
         let mut rechecked = None;
         while rx.recv().is_ok() {
             // 仅事件到达后在工作线程合并 100 ms 内的变更，避免拖动窗口或标签时连续遍历。
             // 通道容量为一；读取最新快照前最多再消费一次，不因事件持续到达而饿死。
             std::thread::sleep(Duration::from_millis(100));
             let _ = rx.try_recv();
-            let (generation, source) = {
+            let (generation, sources) = {
                 let state = mailbox.lock().unwrap_or_else(|e| e.into_inner());
-                (state.generation, state.source)
+                (state.generation, state.sources.clone())
             };
-            let Some(source) = source.filter(|s| Source::current() == Some(*s)) else {
-                if let Some(old) = subscribed.take() {
-                    remove(&old);
+            subscribed.retain(|(s, strip)| {
+                if sources.contains(s) {
+                    return true;
                 }
-                continue;
-            };
-            let hwnd = HWND(source.hwnd as *mut _);
-            let mut band = source.window;
-            band.bottom = band.bottom.min(band.top.saturating_add(256));
-            let mut scan = Scan {
-                walker: &walker,
-                cache: &cache,
-                band,
-                remaining: 384,
-                deadline: Instant::now() + Duration::from_millis(500),
-                strip: None,
-                buttons: Vec::new(),
-            };
-            if let Ok(root) = uia.ElementFromHandle(hwnd) {
+                remove(strip);
+                false
+            });
+            for source in sources {
+                if mailbox.lock().unwrap_or_else(|e| e.into_inner()).generation != generation {
+                    break;
+                }
+                if Source::lookup(source.hwnd) != Some(source) {
+                    continue;
+                }
+                let hwnd = HWND(source.hwnd as *mut _);
+                let mut band = source.window;
+                band.bottom = band.bottom.min(band.top.saturating_add(256));
+                let mut scan = Scan {
+                    walker: &walker,
+                    cache: &cache,
+                    band,
+                    remaining: 384,
+                    deadline: Instant::now() + Duration::from_millis(500),
+                    strip: None,
+                    buttons: Vec::new(),
+                };
+                let Ok(root) = uia.ElementFromHandle(hwnd) else {
+                    continue;
+                };
                 scan.children(&root, 12, None);
-            }
-            if mailbox.lock().unwrap_or_else(|e| e.into_inner()).generation != generation {
-                continue;
-            }
-            let same = subscribed
-                .as_ref()
-                .zip(scan.strip.as_ref())
-                .is_some_and(|(a, b)| uia.CompareElements(a, b).is_ok_and(|v| v.as_bool()));
-            if !same {
-                if let Some(old) = subscribed.take() {
-                    remove(&old);
+                // 超时或预算用尽不代表已确认标签消失。
+                if scan.buttons.is_empty()
+                    && (scan.remaining == 0 || Instant::now() >= scan.deadline)
+                {
+                    continue;
                 }
-                if let Some(strip) = scan.strip {
-                    let changes = uia.AddStructureChangedEventHandler(
-                        &strip,
-                        TreeScope_Subtree,
-                        None,
-                        &structure,
-                    );
-                    let geometry = uia.AddPropertyChangedEventHandlerNativeArray(
-                        &strip,
-                        TreeScope_Subtree,
-                        None,
-                        &property,
-                        &[UIA_BoundingRectanglePropertyId, UIA_IsOffscreenPropertyId],
-                    );
-                    if changes.is_ok() || geometry.is_ok() {
-                        subscribed = Some(strip);
-                        // 首次订阅后复核，覆盖遍历到订阅之间关闭标签的竞态。
-                        // 部分提供程序每次返回新的元素身份；同一代最多主动复核一次。
-                        if rechecked != Some(generation)
-                            && let Some(tx) = wake.upgrade()
-                        {
-                            rechecked = Some(generation);
-                            let _ = tx.try_send(());
+                if mailbox.lock().unwrap_or_else(|e| e.into_inner()).generation != generation {
+                    continue;
+                }
+                let slot = subscribed.iter().position(|(s, _)| *s == source);
+                let same = slot
+                    .map(|i| &subscribed[i].1)
+                    .zip(scan.strip.as_ref())
+                    .is_some_and(|(a, b)| uia.CompareElements(a, b).is_ok_and(|v| v.as_bool()));
+                if !same {
+                    if let Some(i) = slot {
+                        remove(&subscribed.swap_remove(i).1);
+                    }
+                    if let Some(strip) = scan.strip {
+                        let changes = uia.AddStructureChangedEventHandler(
+                            &strip,
+                            TreeScope_Subtree,
+                            None,
+                            &structure,
+                        );
+                        let geometry = uia.AddPropertyChangedEventHandlerNativeArray(
+                            &strip,
+                            TreeScope_Subtree,
+                            None,
+                            &property,
+                            &[UIA_BoundingRectanglePropertyId, UIA_IsOffscreenPropertyId],
+                        );
+                        if changes.is_ok() || geometry.is_ok() {
+                            subscribed.push((source, strip));
+                            // 首次订阅后复核，覆盖遍历到订阅之间关闭标签的竞态。
+                            // 部分提供程序每次返回新的元素身份；同一代最多主动复核一次。
+                            if rechecked != Some(generation)
+                                && let Some(tx) = wake.upgrade()
+                            {
+                                rechecked = Some(generation);
+                                let _ = tx.try_send(());
+                            }
                         }
                     }
                 }
-            }
-            if Source::current() == Some(source) {
-                mailbox.lock().unwrap_or_else(|e| e.into_inner()).publish(
-                    generation,
-                    scan.buttons,
-                    || PostMessageW(Some(target), CHANGED, WPARAM(0), LPARAM(0)).is_ok(),
-                );
+                if Source::lookup(source.hwnd) == Some(source) {
+                    mailbox.lock().unwrap_or_else(|e| e.into_inner()).publish(
+                        generation,
+                        source,
+                        scan.buttons,
+                        || PostMessageW(Some(target), CHANGED, WPARAM(0), LPARAM(0)).is_ok(),
+                    );
+                }
             }
         }
-        if let Some(strip) = subscribed {
+        for (_, strip) in subscribed {
             remove(&strip);
         }
     }

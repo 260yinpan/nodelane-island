@@ -367,6 +367,9 @@ impl App {
         };
         if refresh {
             watcher.refresh(self.display);
+            if let Some(foreground) = &self.foreground {
+                foreground.track_buttons(watcher.handles());
+            }
         } else {
             watcher.receive();
         }

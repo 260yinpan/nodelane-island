@@ -210,3 +210,26 @@ fn no_available_space_or_invalid_snapshot_keeps_home_and_sleeps() {
         assert_eq!(h.stage.next_deadline(), None);
     }
 }
+
+#[test]
+fn focus_changes_keep_home_blocked_and_new_obstacles_extend_the_route() {
+    let (mut h, home) = compact(true);
+    let original = button(home);
+    let elsewhere = Rect::new(40., home.bottom() + 80., 32., 30.);
+    h.input(Input::CloseButtons(vec![original]));
+    h.ticks(150);
+    let first = h.blob(&DOCK).contour.rect();
+    for items in [vec![elsewhere, original], vec![original]] {
+        h.input(Input::CloseButtons(items));
+        h.ticks(180);
+        near(h.blob(&DOCK).contour.rect().x, first.x);
+        assert_eq!(h.stage.next_deadline(), None);
+    }
+    let second = button(first);
+    h.input(Input::CloseButtons(vec![second, original]));
+    h.ticks(180);
+    near(h.blob(&DOCK).contour.rect().x, second.right() + 6.);
+    h.input(Input::CloseButtons(vec![elsewhere]));
+    h.ticks(360);
+    near(h.blob(&DOCK).contour.rect().x, home.x);
+}

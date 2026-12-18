@@ -34,6 +34,7 @@ struct HookState {
     check_order: AtomicBool,
     // Only compare HWND identity; a hide or destroy callback can arrive after it is gone.
     sampled_foreground: AtomicPtr<c_void>,
+    button_owners: std::sync::Mutex<Vec<usize>>,
 }
 
 thread_local! {
@@ -243,10 +244,20 @@ unsafe extern "system" fn win_event(
             return;
         };
         let sampled = HWND(state.sampled_foreground.load(Ordering::Acquire));
-        if !window_event(event, object, child, hwnd, sampled, || {
-            // SAFETY: Both queries read USER32 handles without sending to the source window.
-            unsafe { GetForegroundWindow() == hwnd && GetAncestor(hwnd, GA_ROOT) == hwnd }
-        }) {
+        let tracked = object == OBJID_WINDOW.0
+            && child == CHILDID_SELF as i32
+            && !hwnd.is_invalid()
+            && state
+                .button_owners
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&(hwnd.0 as usize));
+        if !tracked
+            && !window_event(event, object, child, hwnd, sampled, || {
+                // SAFETY: Both queries read USER32 handles without sending to the source window.
+                unsafe { GetForegroundWindow() == hwnd && GetAncestor(hwnd, GA_ROOT) == hwnd }
+            })
+        {
             return;
         }
         // 前台切换可能与位置通知合并，甚至切走又切回同一 HWND。拖动外窗时不逐次查 Z 序。
@@ -430,6 +441,16 @@ impl Watcher {
             }
             _ => None,
         }
+    }
+
+    pub fn track_buttons(&self, handles: impl Iterator<Item = usize>) {
+        let mut owners = self
+            .hooks
+            .button_owners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        owners.clear();
+        owners.extend(handles);
     }
 
     pub fn sample(

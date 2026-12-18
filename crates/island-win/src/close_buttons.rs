@@ -75,7 +75,11 @@ struct Source {
 
 impl Source {
     fn current() -> Option<Self> {
-        let hwnd = crate::keyboard::foreground_window();
+        Self::lookup(crate::keyboard::foreground_window().0 as usize)
+    }
+
+    fn lookup(handle: usize) -> Option<Self> {
+        let hwnd = HWND(handle as *mut _);
         let (pid, info) = external_window(hwnd)?;
         Some(Self {
             hwnd: hwnd.0 as usize,
@@ -103,38 +107,49 @@ impl Source {
 #[derive(Default)]
 struct Mailbox {
     generation: u64,
-    source: Option<Source>,
-    ready: Option<Vec<RECT>>,
+    sources: Vec<Source>,
+    ready: Vec<(Source, Vec<RECT>)>,
     posted: bool,
 }
 
 impl Mailbox {
-    fn request(&mut self, source: Option<Source>) {
+    fn request(&mut self, sources: Vec<Source>) {
         self.generation = self.generation.wrapping_add(1);
-        self.source = source;
-        self.ready = None;
+        self.sources = sources;
+        self.ready.clear();
     }
 
-    fn publish(&mut self, generation: u64, tabs: Vec<RECT>, post: impl FnOnce() -> bool) {
-        if self.generation == generation && self.source.is_some() {
-            self.ready = Some(tabs);
+    fn publish(
+        &mut self,
+        generation: u64,
+        source: Source,
+        tabs: Vec<RECT>,
+        post: impl FnOnce() -> bool,
+    ) {
+        if self.generation == generation && self.sources.contains(&source) {
+            self.ready.retain(|(s, _)| *s != source);
+            self.ready.push((source, tabs));
             self.posted = self.posted || post();
         }
     }
 
-    fn take(&mut self, current: Option<Source>) -> Option<Vec<RECT>> {
+    fn take(&mut self) -> Vec<(Source, Vec<RECT>)> {
         self.posted = false;
-        self.ready.take().filter(|_| self.source == current)
+        std::mem::take(&mut self.ready)
     }
+}
+
+struct Owner {
+    source: Source,
+    caption: Option<RECT>,
+    tabs: Vec<RECT>,
 }
 
 #[derive(Default)]
 pub(super) struct Watcher {
     mailbox: Arc<Mutex<Mailbox>>,
     signal: Option<Arc<SyncSender<()>>>,
-    source: Option<Source>,
-    caption: Option<RECT>,
-    tabs: Vec<RECT>,
+    owners: Vec<Owner>,
     sent: Vec<Rect>,
 }
 
@@ -172,48 +187,132 @@ impl Watcher {
         self.sent.clear();
     }
 
-    pub fn refresh(&mut self, d: Display) {
-        let source = Source::current().filter(|s| intersection(d.rect, s.window).is_some());
-        self.caption = source.and_then(Source::caption);
-        if self.source != source {
-            self.tabs.clear();
-            self.source = source;
+    // 焦点变化只增加候选，不表示原窗口已消失。按 HWND 和 PID 分别复核。
+    fn reconcile(
+        &mut self,
+        focus: Option<Source>,
+        screen: RECT,
+        lookup: impl Fn(usize) -> Option<Source>,
+        caption: impl Fn(Source) -> Option<RECT>,
+    ) {
+        let relevant = |s: &Source| {
+            intersection(screen, s.window).is_some()
+                && s.window.top < screen.top.saturating_add(256)
+        };
+        let focus = focus.filter(relevant);
+        self.owners.retain_mut(|owner| {
+            let old = owner.source;
+            let Some(now) = focus
+                .filter(|s| s.hwnd == old.hwnd)
+                .or_else(|| lookup(old.hwnd))
+                .filter(relevant)
+            else {
+                return false;
+            };
+            if old.pid != now.pid {
+                return false;
+            }
+            if old.window != now.window {
+                // 平移已有按钮，在异步重测期间避免先发空快照。裁掉移出窗口的旧坐标。
+                let dx = now.window.left.saturating_sub(old.window.left);
+                let dy = now.window.top.saturating_sub(old.window.top);
+                owner.tabs.retain_mut(|r| {
+                    r.left = r.left.saturating_add(dx);
+                    r.right = r.right.saturating_add(dx);
+                    r.top = r.top.saturating_add(dy);
+                    r.bottom = r.bottom.saturating_add(dy);
+                    intersection(*r, now.window).is_some()
+                });
+            }
+            owner.source = now;
+            owner.caption = caption(now);
+            true
+        });
+        if let Some(s) = focus {
+            let entry = if let Some(i) = self.owners.iter().position(|o| o.source == s) {
+                self.owners.remove(i)
+            } else {
+                Owner {
+                    source: s,
+                    caption: caption(s),
+                    tabs: Vec::new(),
+                }
+            };
+            self.owners.insert(0, entry);
         }
+    }
+
+    pub fn handles(&self) -> impl Iterator<Item = usize> + '_ {
+        self.owners.iter().map(|o| o.source.hwnd)
+    }
+
+    fn accept(&mut self, source: Source, tabs: Vec<RECT>) {
+        if let Some(owner) = self.owners.iter_mut().find(|o| o.source == source) {
+            owner.tabs = tabs;
+        }
+    }
+
+    fn buttons(&self) -> impl Iterator<Item = RECT> + Clone + '_ {
+        self.owners.iter().enumerate().flat_map(move |(i, o)| {
+            o.caption
+                .into_iter()
+                .chain(o.tabs.iter().copied())
+                .filter(move |b| {
+                    !self.owners[..i]
+                        .iter()
+                        .any(|top| intersection(top.source.window, *b) == Some(*b))
+                })
+        })
+    }
+
+    pub fn refresh(&mut self, d: Display) {
+        self.reconcile(Source::current(), d.rect, Source::lookup, Source::caption);
+        // 全部被上层窗口盖住的标签行暂不遍历；保留缓存，露出时重新核验。
+        let sources = self
+            .owners
+            .iter()
+            .enumerate()
+            .filter(|(i, o)| {
+                if *i == 0 {
+                    return true;
+                }
+                let mut band = o.source.window;
+                band.bottom = band.bottom.min(band.top.saturating_add(256));
+                !self.owners[..*i]
+                    .iter()
+                    .any(|upper| intersection(upper.source.window, band) == Some(band))
+            })
+            .map(|(_, o)| o.source)
+            .collect();
         self.mailbox
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .request(source);
+            .request(sources);
         if let Some(signal) = &self.signal {
             let _ = signal.try_send(());
         }
     }
 
     pub fn receive(&mut self) {
-        let current = Source::current();
         let ready = self
             .mailbox
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take(current);
-        if let Some(tabs) = ready {
-            self.tabs = tabs;
-        } else if current != self.source {
-            self.caption = None;
-            self.tabs.clear();
+            .take();
+        for (source, tabs) in ready {
+            if Source::lookup(source.hwnd) == Some(source) {
+                self.accept(source, tabs);
+            }
         }
     }
 
     pub fn snapshot(&mut self, d: Display, origin: f32) -> Option<Vec<Rect>> {
-        let buttons = self
-            .caption
-            .into_iter()
-            .chain(self.tabs.iter().copied())
-            .filter_map(|r| project(d, origin, r));
+        let buttons = self.buttons().filter_map(|r| project(d, origin, r));
         if buttons.clone().eq(self.sent.iter().copied()) {
             return None;
         }
-        self.sent.clear();
-        self.sent.extend(buttons);
+        let result = buttons.collect();
+        self.sent = result;
         Some(self.sent.clone())
     }
 }
@@ -224,6 +323,6 @@ impl Drop for Watcher {
         self.mailbox
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .request(None);
+            .request(Vec::new());
     }
 }

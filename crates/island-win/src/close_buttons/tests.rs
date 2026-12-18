@@ -6,28 +6,30 @@ use windows::Win32::UI::Accessibility::{
 
 #[test]
 fn pending_wake_delivers_only_the_latest_matching_generation() {
-    let source = Some(Source {
+    let source = Source {
         hwnd: 1,
         pid: 2,
         window: rect(0, 0, 800, 600),
-    });
+    };
     let mut m = Mailbox::default();
-    m.request(source);
+    m.request(vec![source]);
     let old = m.generation;
-    m.publish(old, vec![rect(10, 0, 30, 20)], || true);
-    m.request(source);
-    m.publish(old, vec![], || panic!("stale result"));
-    assert!(m.ready.is_none());
+    m.publish(old, source, vec![rect(10, 0, 30, 20)], || true);
+    m.request(vec![source]);
+    m.publish(old, source, vec![], || panic!("stale result"));
+    assert!(m.ready.is_empty());
     let fresh = vec![rect(30, 0, 50, 20)];
-    m.publish(m.generation, fresh.clone(), || panic!("duplicate wake"));
-    assert_eq!(m.take(source), Some(fresh));
-    m.publish(m.generation, vec![], || false);
+    m.publish(m.generation, source, fresh.clone(), || {
+        panic!("duplicate wake")
+    });
+    assert_eq!(m.take().pop().unwrap().1, fresh);
+    m.publish(m.generation, source, vec![], || false);
     assert!(!m.posted);
-    m.publish(m.generation, vec![], || true);
-    assert_eq!(m.take(None), None);
-    m.request(None);
-    m.publish(old, vec![], || panic!("retired source"));
-    assert!(m.ready.is_none());
+    m.publish(m.generation, source, vec![], || true);
+    m.request(vec![]);
+    assert!(m.take().is_empty());
+    m.publish(old, source, vec![], || panic!("retired source"));
+    assert!(m.ready.is_empty());
 }
 
 #[test]
@@ -40,8 +42,15 @@ fn reproject_on_scale_change_and_clear_after_loss_once() {
         hz: 60,
     };
     let mut w = Watcher::default();
-    w.tabs.push(rect(20, 4, 44, 28));
-    w.caption = Some(rect(100, 0, 240, 40));
+    w.owners.push(Owner {
+        source: Source {
+            hwnd: 1,
+            pid: 2,
+            window: monitor,
+        },
+        tabs: vec![rect(20, 4, 44, 28)],
+        caption: Some(rect(100, 0, 240, 40)),
+    });
     assert_eq!(w.snapshot(d, 0.).unwrap().len(), 2);
     assert!(w.snapshot(d, 0.).is_none());
     w.viewport_changed();
@@ -54,9 +63,9 @@ fn reproject_on_scale_change_and_clear_after_loss_once() {
             Rect::new(4810., 2., 12., 12.)
         ])
     );
-    w.tabs.clear();
+    w.owners[0].tabs.clear();
     assert_eq!(w.snapshot(d, 4800.).unwrap().len(), 1);
-    w.caption = None;
+    w.owners[0].caption = None;
     assert_eq!(w.snapshot(d, 4800.), Some(vec![]));
     assert!(w.snapshot(d, 4800.).is_none());
 }
@@ -193,4 +202,102 @@ fn document_groups_reject_ribbon_and_unrelated_icons() {
     row.group(band, rect(-700, 0, -400, 50), None);
     assert!(row.collect(&mut hits));
     assert_eq!(hits, vec![rect(-1130, 15, -1110, 35)]);
+}
+
+#[test]
+fn unrelated_focus_keeps_buttons_until_the_owner_goes_away() {
+    let screen = rect(0, 0, 1600, 900);
+    let a = Source {
+        hwnd: 1,
+        pid: 10,
+        window: rect(0, 0, 1100, 700),
+    };
+    let b = Source {
+        hwnd: 2,
+        pid: 20,
+        window: rect(50, 300, 500, 700),
+    };
+    let mut w = Watcher::default();
+    let hit = rect(790, 0, 810, 30);
+    w.reconcile(Some(a), screen, |_| Some(a), |_| None);
+    w.accept(a, vec![hit]);
+    for focus in [Some(b), None, Some(b)] {
+        w.reconcile(
+            focus,
+            screen,
+            |h| if h == 1 { Some(a) } else { Some(b) },
+            |_| None,
+        );
+        assert!(w.buttons().any(|r| r == hit));
+    }
+    w.reconcile(Some(b), screen, |_| None, |_| None);
+    w.accept(a, vec![hit]);
+    assert!(!w.buttons().any(|r| r == hit));
+}
+
+#[test]
+fn distinct_windows_merge_and_reused_handle_cannot_resurrect_tabs() {
+    let screen = rect(0, 0, 1600, 900);
+    let a = Source {
+        hwnd: 1,
+        pid: 10,
+        window: rect(0, 0, 850, 600),
+    };
+    let b = Source {
+        hwnd: 2,
+        pid: 20,
+        window: rect(860, 0, 1230, 700),
+    };
+    let mut w = Watcher::default();
+    let tab = rect(790, 0, 810, 30);
+    let cap = rect(1170, 0, 1230, 35);
+    w.reconcile(Some(a), screen, |_| Some(a), |_| None);
+    w.accept(a, vec![tab]);
+    w.reconcile(Some(b), screen, |_| Some(a), |s| (s == b).then_some(cap));
+    assert!(w.buttons().any(|r| r == tab));
+    assert!(w.buttons().any(|r| r == cap));
+    w.reconcile(
+        Some(b),
+        screen,
+        |_| Some(Source { pid: 99, ..a }),
+        |_| Some(cap),
+    );
+    w.accept(a, vec![tab]);
+    assert_eq!(w.buttons().collect::<Vec<_>>(), vec![cap]);
+}
+
+#[test]
+fn covered_tabs_reappear_when_cover_moves_and_stale_coordinates_are_rejected() {
+    let screen = rect(0, 0, 1600, 900);
+    let a = Source {
+        hwnd: 1,
+        pid: 10,
+        window: rect(0, 0, 1000, 700),
+    };
+    let b = Source {
+        hwnd: 2,
+        pid: 20,
+        window: rect(600, 0, 1200, 500),
+    };
+    let tab = rect(790, 0, 810, 30);
+    let mut w = Watcher::default();
+    w.reconcile(Some(a), screen, |_| None, |_| None);
+    w.accept(a, vec![tab]);
+    w.reconcile(Some(b), screen, |_| Some(a), |_| None);
+    assert_eq!(w.buttons().count(), 0);
+    let aside = Source {
+        window: rect(900, 0, 1500, 500),
+        ..b
+    };
+    w.reconcile(Some(aside), screen, |_| Some(a), |_| None);
+    assert_eq!(w.buttons().collect::<Vec<_>>(), vec![tab]);
+    let moved = Source {
+        window: rect(40, 0, 1040, 700),
+        ..a
+    };
+    w.reconcile(Some(aside), screen, |_| Some(moved), |_| None);
+    w.accept(a, vec![]);
+    assert_eq!(w.buttons().collect::<Vec<_>>(), vec![rect(830, 0, 850, 30)]);
+    w.accept(moved, vec![]);
+    assert_eq!(w.buttons().count(), 0);
 }
