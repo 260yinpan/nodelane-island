@@ -144,3 +144,53 @@ fn empty_or_unanchored_caption_does_not_create_an_obstacle() {
         assert_eq!(caption(w, invalid), None);
     }
 }
+
+#[test]
+fn document_groups_use_one_visible_button_even_when_unsorted() {
+    let band = rect(0, 0, 2560, 256);
+    let mut row = tabs::DocumentRow::default();
+    for x in [161, 465, 769, 1377, 1073] {
+        row.group(band, rect(x, 0, x + 304, 50), None);
+    }
+    let mut hits = Vec::new();
+    assert!(!row.collect(&mut hits));
+    let mut row = tabs::DocumentRow::default();
+    for x in [161, 465, 769, 1377, 1073] {
+        row.group(
+            band,
+            rect(x, 0, x + 304, 50),
+            (x == 1073).then_some(rect(1345, 15, 1365, 35)),
+        );
+    }
+    assert!(row.collect(&mut hits));
+    hits.sort_by_key(|r| r.left);
+    assert_eq!(
+        hits,
+        [433, 737, 1041, 1345, 1649].map(|x| rect(x, 15, x + 20, 35))
+    );
+}
+
+#[test]
+fn document_groups_reject_ribbon_and_unrelated_icons() {
+    let band = rect(-1600, -10, 0, 246);
+    let mut hits = Vec::new();
+    for (tab, icon) in [
+        (rect(-1400, 70, -1100, 120), rect(-1130, 85, -1110, 105)),
+        (rect(-1400, 0, -1100, 50), rect(-1390, 15, -1370, 35)),
+        (rect(-1400, 0, -1100, 50), rect(-1150, 0, -1100, 50)),
+    ] {
+        let mut row = tabs::DocumentRow::default();
+        row.group(band, tab, Some(icon));
+        assert!(!row.collect(&mut hits));
+    }
+    assert!(hits.is_empty());
+    let mut row = tabs::DocumentRow::default();
+    row.group(
+        band,
+        rect(-1400, 0, -1100, 50),
+        Some(rect(-1130, 15, -1110, 35)),
+    );
+    row.group(band, rect(-700, 0, -400, 50), None);
+    assert!(row.collect(&mut hits));
+    assert_eq!(hits, vec![rect(-1130, 15, -1110, 35)]);
+}

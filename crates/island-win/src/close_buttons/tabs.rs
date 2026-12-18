@@ -56,6 +56,78 @@ pub(super) fn tab_close(tab: RECT, button: RECT, label: &str) -> bool {
     .any(|name| label.eq_ignore_ascii_case(name))
 }
 
+/// 有些文档栏只把当前文档的关闭按钮暴露在普通分组中。
+/// 按右侧内距为同排相邻的等宽分组留位，避免读取文档名或依赖悬停。
+#[derive(Default)]
+pub(super) struct DocumentRow {
+    groups: Vec<RECT>,
+    sample: Option<(RECT, RECT)>,
+}
+
+impl DocumentRow {
+    pub(super) fn group(&mut self, band: RECT, r: RECT, button: Option<RECT>) {
+        let h = r.bottom.saturating_sub(r.top);
+        let w = r.right.saturating_sub(r.left);
+        if !(18..=128).contains(&h)
+            || !(2 * h..=12 * h).contains(&w)
+            || !(0..=h / 2).contains(&r.top.saturating_sub(band.top))
+            || intersection(band, r) != Some(r)
+        {
+            return;
+        }
+        self.groups.push(r);
+        let Some(b) = button.filter(|&b| intersection(r, b) == Some(b)) else {
+            return;
+        };
+        let size = b.right - b.left;
+        if (h / 4..=h / 2).contains(&size)
+            && (b.bottom - b.top - size).abs() <= 2
+            && r.right - b.right <= h / 2
+            && ((b.top - r.top) - (r.bottom - b.bottom)).abs() <= h / 5
+        {
+            self.sample = Some((r, b));
+        }
+    }
+    pub(super) fn collect(&mut self, out: &mut Vec<RECT>) -> bool {
+        let Some((tab, b)) = self.sample else {
+            return false;
+        };
+        self.groups.retain(|t| {
+            t.top == tab.top
+                && t.bottom == tab.bottom
+                && ((t.right - t.left) - (tab.right - tab.left)).abs() <= 2
+        });
+        self.groups.sort_unstable_by_key(|r| r.left);
+        let Some(i) = self.groups.iter().position(|&t| t == tab) else {
+            return false;
+        };
+        let mut start = i;
+        let mut end = i + 1;
+        while start > 0
+            && self.groups[start]
+                .left
+                .abs_diff(self.groups[start - 1].right)
+                <= 2
+        {
+            start -= 1;
+        }
+        while end < self.groups.len()
+            && self.groups[end].left.abs_diff(self.groups[end - 1].right) <= 2
+        {
+            end += 1;
+        }
+        for t in &self.groups[start..end] {
+            let right = t.right - (tab.right - b.right);
+            out.push(RECT {
+                left: right - (b.right - b.left),
+                right,
+                ..b
+            });
+        }
+        true
+    }
+}
+
 struct Scan<'a> {
     walker: &'a IUIAutomationTreeWalker,
     cache: &'a IUIAutomationCacheRequest,
@@ -67,11 +139,18 @@ struct Scan<'a> {
 }
 
 impl Scan<'_> {
-    fn children(&mut self, parent: &IUIAutomationElement, depth: u8, tab: Option<RECT>) {
+    fn children(
+        &mut self,
+        parent: &IUIAutomationElement,
+        depth: u8,
+        tab: Option<RECT>,
+    ) -> Option<RECT> {
         if depth == 0 {
-            return;
+            return None;
         }
         let mut previous: Option<IUIAutomationElement> = None;
+        let mut row = DocumentRow::default();
+        let mut direct = None;
         // SAFETY: 逐个读取当前 MTA 的元素；只有标签内的按钮才读标识和名称。
         unsafe {
             while self.remaining > 0 && Instant::now() < self.deadline {
@@ -100,6 +179,7 @@ impl Scan<'_> {
                 if kind == UIA_TabItemControlTypeId && intersection(self.band, bounds).is_some() {
                     self.children(node, depth - 1, Some(bounds));
                 } else if kind == UIA_ButtonControlTypeId {
+                    direct = Some(bounds);
                     if let Some(tab) = tab
                         && intersection(self.band, bounds) == Some(bounds)
                         && (node
@@ -115,10 +195,17 @@ impl Scan<'_> {
                     if kind == UIA_TabControlTypeId {
                         self.strip.get_or_insert_with(|| node.clone());
                     }
-                    self.children(node, depth - 1, tab);
+                    let child = self.children(node, depth - 1, tab);
+                    if tab.is_none() && kind == UIA_GroupControlTypeId {
+                        row.group(self.band, bounds, child);
+                    }
                 }
             }
         }
+        if row.collect(&mut self.buttons) {
+            self.strip.get_or_insert_with(|| parent.clone());
+        }
+        direct
     }
 }
 
