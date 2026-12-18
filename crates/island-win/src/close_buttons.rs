@@ -33,6 +33,20 @@ fn intersection(a: RECT, b: RECT) -> Option<RECT> {
 
 // DWM 给出整组标题栏按钮相对于窗口（含不可见边框）的边界，不能按按钮数等分。
 fn caption(window: RECT, local: RECT) -> Option<RECT> {
+    // 部分自绘标题栏只报告右侧锚点和高度。仅对紧贴右上角的零宽矩形，
+    // 用标题栏高度估算一个关闭按钮的范围；保留原生按钮组的精确边界。
+    let mut local = local;
+    if local.left == local.right {
+        let height = local.bottom.checked_sub(local.top)?;
+        let width = window.right.checked_sub(window.left)?;
+        let inset = width.checked_sub(local.right)?;
+        if height <= 0 || !(0..=height).contains(&inset) || !(0..=height).contains(&local.top) {
+            return None;
+        }
+        local.left = local.right.checked_sub(height.checked_mul(2)?)?;
+        local.right = width;
+        local.bottom = local.bottom.checked_add(height / 2)?;
+    }
     let r = RECT {
         left: window.left.checked_add(local.left)?,
         top: window.top.checked_add(local.top)?,

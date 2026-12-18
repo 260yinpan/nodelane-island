@@ -117,3 +117,30 @@ fn reject_non_close_buttons_and_unrelated_content() {
     assert!(!container(UIA_EditControlTypeId));
     assert!(container(UIA_TabControlTypeId));
 }
+
+#[test]
+fn custom_caption_with_zero_width_reserves_only_the_close_corner() {
+    for (width, anchor) in [(1331, 1323), (1377, 1369)] {
+        let w = rect(-1600, -10, -1600 + width, 900);
+        let r = caption(w, rect(anchor, 0, anchor, 37)).expect("custom close corner");
+        assert!(r.left <= w.right - 52 && r.left > w.right - 100);
+        assert_eq!(r.right, w.right);
+        assert_eq!(r.top, w.top);
+        assert!(r.bottom >= w.top + 40);
+    }
+}
+
+#[test]
+fn empty_or_unanchored_caption_does_not_create_an_obstacle() {
+    let w = rect(0, 0, 800, 600);
+    for invalid in [
+        RECT::default(),
+        rect(400, 0, 400, 32),
+        rect(790, 250, 790, 282),
+        rect(801, 0, 801, 32),
+        rect(790, 0, 790, 0),
+        rect(790, 0, 790, i32::MAX),
+    ] {
+        assert_eq!(caption(w, invalid), None);
+    }
+}
