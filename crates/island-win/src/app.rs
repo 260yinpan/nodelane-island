@@ -4,7 +4,8 @@ mod transient;
 #[cfg(any(test, debug_assertions, feature = "dev-tools"))]
 use crate::probe::{self, Sample};
 use crate::{
-    DisplayCounts, Error, HotkeyStatus, InputSender, Options, Stats, foreground, hook,
+    DisplayCounts, Error, HotkeyStatus, InputSender, Options, Stats, close_buttons, foreground,
+    hook,
     keyboard::{self, Hotkeys, KeyboardFocus, Registration},
     mailbox::{self, Message},
     monitor,
@@ -82,6 +83,7 @@ fn cursor_position() -> Option<POINT> {
 struct App {
     transient: Option<Box<transient::Transient>>,
     foreground: Option<foreground::Watcher>,
+    close_buttons: Option<close_buttons::Watcher>,
     hook: Option<hook::OutsideHook>,
     menu_keys: hook::MenuKeys,
     unobserved_expansion: Option<Owner>,
@@ -160,6 +162,7 @@ impl App {
         Ok(Self {
             transient: None,
             foreground: None,
+            close_buttons: None,
             hook: None,
             menu_keys: hook::MenuKeys::default(),
             unobserved_expansion: None,
@@ -312,10 +315,15 @@ impl App {
             self.region = InputRegion::default();
             self.redraw = true;
         }
+        if let Some(watcher) = &mut self.close_buttons {
+            watcher.viewport_changed();
+        }
         if moved || layout_changed {
             self.sample_foreground(now, None);
             self.update_region()?;
             self.sync_cursor(now)?;
+        } else {
+            self.sync_close_buttons(now, true);
         }
         Ok(())
     }
@@ -353,7 +361,26 @@ impl App {
         }
     }
 
+    fn sync_close_buttons(&mut self, now: Duration, refresh: bool) {
+        let Some(watcher) = &mut self.close_buttons else {
+            return;
+        };
+        if refresh {
+            watcher.refresh(self.display);
+        } else {
+            watcher.receive();
+        }
+        let origin = self
+            .desktop
+            .as_ref()
+            .map_or(0., |d| d.dock(self.display).monitor.x);
+        if let Some(buttons) = watcher.snapshot(self.display, origin) {
+            self.stage.handle(Input::CloseButtons(buttons), now);
+        }
+    }
+
     fn sample_foreground(&mut self, now: Duration, update: Option<HidePolicy>) {
+        self.sync_close_buttons(now, true);
         let policy = update.as_ref().unwrap_or_else(|| self.stage.hide_policy());
         let (changed, ordinary) = self
             .foreground
@@ -569,6 +596,9 @@ impl App {
                 }
             }
             if msg.hwnd == self.render_window.0 {
+                if msg.message == close_buttons::CHANGED {
+                    self.sync_close_buttons(now, false);
+                }
                 cursor_moved |= self.tracker.message(&msg);
                 if msg.message == taskbar::CHANGED
                     && let Some(gaps) = self.taskbar.as_ref().and_then(taskbar::Watcher::take)
@@ -1468,6 +1498,7 @@ pub fn run<F: FnMut(StageEvent)>(
             })
             .ok();
         app.foreground = Some(foreground::Watcher::start()?);
+        app.close_buttons = Some(close_buttons::Watcher::start(app.render_window.0));
         app.sample_foreground(Duration::ZERO, None);
     }
     run_app(app, options, connect)

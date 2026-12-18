@@ -47,7 +47,15 @@ impl<M: TextMeasurer> Stage<M> {
 
     pub(super) fn dock_rect(&self, viewport: Viewport, size: Size) -> Rect {
         let Some(slot) = self.taskbar_slot().filter(|r| size.width <= r.width) else {
-            return self.dock_position.rect(viewport, size);
+            let home = self.dock_position.rect(viewport, size);
+            return if self.dock_position.edge() == DockEdge::Top
+                && self.dock_drag.is_none()
+                && !self.dock_bar
+            {
+                self.avoidance.place(home, viewport)
+            } else {
+                home
+            };
         };
         let x = if self.dock_position == DockPosition::TaskbarLeft {
             slot.x

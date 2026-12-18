@@ -37,6 +37,7 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn schedule_dock(&mut self) {
+        self.review_avoidance(false);
         let over_dock = self
             .hover
             .as_ref()
@@ -624,6 +625,7 @@ impl<M: TextMeasurer> Stage<M> {
             };
         }
         if self.dock_position != original {
+            self.avoidance.reset_position();
             self.events.push(StageEvent::Menu(MenuAction::DockPosition(
                 self.dock_position,
             )));

@@ -186,7 +186,8 @@ pub(super) fn observe(hwnd: HWND, bounds: RECT, policy: &HidePolicy) -> (Context
     (context, !window.dwExStyle.contains(WS_EX_TOPMOST))
 }
 
-const EVENTS: [u32; 10] = [
+const EVENTS: [u32; 11] = [
+    EVENT_OBJECT_NAMECHANGE,
     EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZESTART,
     EVENT_SYSTEM_MINIMIZEEND,
@@ -215,7 +216,7 @@ fn window_event(
         // or has already lost activation by the time this callback runs.
         EVENT_SYSTEM_FOREGROUND => true,
         _ if hwnd.is_invalid() => false,
-        EVENT_OBJECT_LOCATIONCHANGE => foreground_root(),
+        EVENT_OBJECT_LOCATIONCHANGE | EVENT_OBJECT_NAMECHANGE => foreground_root(),
         EVENT_OBJECT_DESTROY => hwnd == sampled_foreground,
         EVENT_OBJECT_HIDE
         | EVENT_OBJECT_SHOW
@@ -770,6 +771,25 @@ mod tests {
             hwnd,
             || true
         ));
+    }
+
+    #[test]
+    fn title_changes_refresh_only_the_current_foreground_root() {
+        assert!(EVENTS.contains(&EVENT_OBJECT_NAMECHANGE));
+        let hwnd = HWND(std::ptr::without_provenance_mut(1));
+        for current in [true, false] {
+            assert_eq!(
+                window_event(
+                    EVENT_OBJECT_NAMECHANGE,
+                    OBJID_WINDOW.0,
+                    0,
+                    hwnd,
+                    hwnd,
+                    || current
+                ),
+                current
+            );
+        }
     }
 
     #[test]
